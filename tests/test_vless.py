@@ -1663,10 +1663,16 @@ class Profiles(unittest.TestCase):
                          CURRENT=root/"current", CTL=root/"ctl", UNIT=root/"units")
             paths["UNIT"].mkdir()
             with (patch.multiple(m, **paths), patch.object(m, "check"), patch.object(m, "system") as system,
+                  # The network lab exercises real root-owned sockets. This rollback
+                  # fixture must never inspect or create the host's nginx files.
+                  patch.object(https, "prepare_private") as prepare,
+                  patch.object(https.page_style, "FRONT", root/"homepage.conf"),
+                  patch.object(https, "SITE", root/"subscriptions.conf"),
                   patch.object(m, "reserve"), patch.object(n, "down"),
                   patch.object(n, "discover", return_value=[self.c["fake"]]),
                   patch.object(n, "present", return_value=(False,)*3), patch.object(m, "activate") as activate):
                 m.apply(self.c, root/"release", fresh=True)
+                prepare.assert_called_once_with()
                 before = {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
                 self.assertEqual(m.STATE.stat().st_mode & 0o777, 0o600)
                 changed = copy.deepcopy(self.c)
