@@ -76,6 +76,43 @@ esac
 """
 
 
+def install_component(root, tmp, port, binary_args):
+    # Replace only the external download and public SNI in the disposable bundle.
+    import runpy
+    import zipfile
+    import io
+
+    build = runpy.run_path(str(root / "overlay/bin/component_bundle.py"))["build"]
+    bundle = tmp / "components.pyz"
+    with zipfile.ZipFile(io.BytesIO(build(root))) as src, zipfile.ZipFile(bundle, "w") as dst:
+        for name in src.namelist():
+            content = src.read(name)
+            if name == "vless/components.py":
+                fixture = [*binary_args, "--sni", "lab.test", "--base", "https://sub.example/az"]
+                content = content.replace(b'"--download"', ("*" + repr(fixture)).encode())
+            dst.writestr(name, content)
+    shim = tmp / "systemd-run"
+    shim.write_text(
+        '#!/bin/sh\nwhile [ "$1" != /usr/bin/python3 ]; do shift || exit 1; done\nexec "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    def call(op, **kw):
+        result = json.loads(
+            subprocess.check_output(
+                ["python3", "-IB", bundle], input=json.dumps(dict(op=op, **kw)).encode()
+            )
+        )
+        assert "error" not in result, result
+        return result
+
+    plan = call("plan", kind="vless", value=f"vpn.example {port}")
+    call("start", issued=int(time.time()), **plan)
+    assert call("status")["state"] == "ok"
+    shim.unlink()
+    print("VLESS component installed via confirmed bundle", flush=True)
+
+
 def exercise(tmp, ips, sessions, app_dns):
     import network as n
     if not Path("/.dockerenv").exists() or os.getenv("AZ_DISPOSABLE_LAB") != "1":
@@ -161,6 +198,13 @@ def exercise(tmp, ips, sessions, app_dns):
             finally:
                 proc.terminate()
 
+    if os.getenv("AZ_TEST_SHARED_HTTPS") == "1":
+        import shared_https
+        return shared_https.exercise(tmp, install, args, ctl, run, fails, sessions, app_dns)
+    panel = root / "tests/netlab/adminpanel.sh"
+    order = os.getenv("AZ_PANEL_ORDER") if os.getenv("AZ_PANEL_LAB") == "1" else None
+    if order == "before":
+        subprocess.run(["bash", panel, "install"], check=True)
     import vless_warp
     with vless_warp.legacy_mapping(run):
         fails(*install, *opts, "--sni", "wrong-cert.test", *args)
@@ -172,6 +216,8 @@ def exercise(tmp, ips, sessions, app_dns):
         if not fresh_xhttp and os.getenv("AZ_TEST_MANAGED_TLS"):
             import vless_https_port
             vless_https_port.lifecycle(tmp, install, args, ctl, run, fails, sessions, plan["port"])
+        elif not fresh_xhttp and os.getenv("AZ_TEST_COMPONENT"):
+            install_component(root,tmp,plan["port"],args)
         else:
             run(*install, *opts, *fresh_xhttp, *args)
         if fresh_xhttp:
@@ -200,6 +246,16 @@ def exercise(tmp, ips, sessions, app_dns):
     run(ctl, "sync")
     assert reserve.read_bytes() == wanted
     first = json.loads(run(ctl, "export", "alice"))
+    if order:
+        prior = invocation.read_bytes()
+        if order == "after":
+            subprocess.run(["bash", panel, "install"], check=True)
+        subprocess.run(["bash", panel, "check"], check=True)
+        assert invocation.read_bytes() == prior
+        assert first == json.loads(run(ctl, "export", "alice"))
+        for exchange in sessions:
+            exchange()
+        print("Panel", order, "VLESS: identity, export, live AWG and API OK", flush=True)
     before_export = invocation.read_text()
     run(ctl, "settings", "--sni", "blocked.test", "--plan")
     fails(ctl, "settings", "--sni", "wrong-cert.test", "--yes")
@@ -465,6 +521,15 @@ def exercise(tmp, ips, sessions, app_dns):
                     writer.parent.mkdir(exist_ok=True)
                     assert not writer.exists()
                     shutil.copyfile(root / "overlay/bin/awg_stats.py", writer)
+
+                    # The installed wrapper must forward stdin. Ignore mismatched credentials.
+                    run(ctl, "stats", "--record")
+                    with sqlite3.connect(writer.parent / "stats.db") as db:
+                        who, uid = db.execute("SELECT name,identity FROM vless_clients WHERE active=1 LIMIT 1").fetchone()
+                    def observe(identity):
+                        return json.loads(subprocess.check_output([ctl, "observe"], text=True,
+                                          input=json.dumps({who: identity})))
+                    assert uid in observe(uid) and observe("0"*64) == {}
 
                     def history():
                         run(ctl, "stats", "--record")

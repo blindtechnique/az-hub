@@ -373,6 +373,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     sessions = [awg_session(os.environ["AWG_PEER"], v) for v in (True, False)] if os.getenv("AWG_PEER") else []
     for exchange in sessions:
         exchange()
+    if os.getenv("AZ_TEST_SHARED_HTTPS") == "1":
+        from vless_lifecycle import exercise
+        return exercise(tmp, n.IPS, sessions, app_dns)
     if xhttp:
         if os.getenv("AZ_TEST_XHTTP_ONLY"):
             c.update(port=0, xhttp_port=443)
@@ -408,6 +411,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         cli = start("xray", "run", "-c", "client.json")
         time.sleep(.4)
         assert fetch(real) == p.addr(c, mode)
+        from shared_443 import exercise as shared_443
+        shared_443(tmp, c, p.addr(c, mode), fetch, sessions)
         assert udp_echo(fake if mode == "az" else real) == p.addr(c, mode)
         if os.getenv("AZ_TEST_QUIC"):
             from vless_quic import exchange as quic

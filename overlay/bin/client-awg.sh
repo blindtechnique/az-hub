@@ -7,8 +7,8 @@
 #   awg-client activate NAME SERVICE    повторить применение сохранённого ключа
 #   awg-client repair-exports            пересобрать ссылки и QR из .conf
 #   awg-client sync-dns                  сверить DNS полного VPN со штатным
-#   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|testa|testb|testc]
-#   TestA, TestB и TestC меняют только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
+#   client-awg.sh add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h] [--client-preset default|quic|dns|random]
+#   Варианты quic, dns и random меняют только MTU, J и I нового клиента. По умолчанию используется профиль слоя.
 #   client-awg.sh del   <name> [antizapret|vpn]    # удалить клиента
 #   client-awg.sh list  [antizapret|vpn]           # список
 #   client-awg.sh regen-all [awg2|awg3|awg31]            # пересоздать конфиги всех
@@ -244,7 +244,7 @@ add_client() {
     resolve_service "$svc"; load_obfuscation
     if [ "${4:-default}" != default ]; then
         if [ "$LAYER" = 3 ] && [ "$PROFILE_SUFFIX" = 3 ] && ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?[[:space:]]*$" "$STATE_ENV"; then
-            die "TestA, TestB и TestC доступны только на слоях 2.0 и 3.1"
+            die "Дополнительные варианты маскировки доступны только на слоях 2.0 и 3.1"
         fi
         MTU=1280
         AWG_OBFUSCATION="$(python3 "$(dirname "$STATE_TOOL")/client_testa.py" "$4" <<<"$AWG_OBFUSCATION")" \
@@ -587,8 +587,14 @@ case "${1:-}" in
         while [ $# -gt 0 ]; do
             case "$1" in
                 --client-preset)
-                    [[ -z "$preset" && "${2:-}" =~ ^(default|testa|testb|testc)$ ]] || die "Укажите один --client-preset default|testa|testb|testc"
-                    preset="$2"; shift 2 ;;
+                    [[ -z "$preset" && "${2:-}" =~ ^(default|quic|dns|random|testa|testb|testc)$ ]] || die "Укажите один --client-preset default|quic|dns|random"
+                    case "$2" in
+                        quic) preset=testa ;;
+                        dns) preset=testb ;;
+                        random) preset=testc ;;
+                        *) preset="$2" ;;
+                    esac
+                    shift 2 ;;
                 --ttl) [ -n "${2:-}" ] && [ -z "$ttl" ] || die "Укажите один срок --ttl"; ttl="$2"; shift 2 ;;
                 antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31) svc="$1"; shift ;;
                 # Раньше здесь стоял молчаливый `*) shift`, и любое незнакомое

@@ -103,8 +103,8 @@ esac''')
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         old = self.profile.read_bytes()
-        for preset in ("testa", "testb", "testc"):
-            self.call(CLI, "add", preset, self.svc, "--client-preset", preset, "--ttl", "6h")
+        for preset, alias in (("testa", "quic"), ("testb", "dns"), ("testc", "random")):
+            self.call(CLI, "add", preset, self.svc, "--client-preset", alias, "--ttl", "6h")
         self.assertEqual(self.profile.read_bytes(), old)
         # Simulate a client issued by the original TestA release.
         import testa_original

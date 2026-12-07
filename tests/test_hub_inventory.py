@@ -1,0 +1,383 @@
+import json
+import asyncio
+import io
+import os
+import sqlite3
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
+from az_clients import compare, inspect, summary
+import az_clients as hub
+import awg_stats as stats
+import aiogram_stub
+aiogram_stub.install()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bot"))
+os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42")
+import awg_bot as bot
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def put(self, name, content):
+        path = self.root / "etc" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def snapshot(self):
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob("*") if p.is_file()}
+
+    def call(self, *args):
+        return hub.request(self.root, *args)
+
+    def apply(self, op, key, arg=""):
+        plan = self.call(op, key, arg)
+        return self.call(op, key, arg, plan["confirm"])
+
+    def pair(self):
+        self.put("wireguard/antizapret.conf", "# Client = alex\n[Peer]\nPublicKey = key1\n")
+        self.put("antizapret-vless/state.json", json.dumps(dict(users=dict(
+            alex=dict(az="a", vpn="b", expires=0, quota=dict(limit=1234))))))
+        return self.call("list")["clients"]
+
+    def test_confirm_merge_publish_detach_and_reissue(self):
+        a, b = self.pair()
+        before = self.snapshot()
+        plan = self.call("merge", a["id"], b["id"])
+        self.assertEqual(before, self.snapshot())
+        self.apply("describe", b["id"], "private")
+        with self.assertRaises(ValueError):
+            self.call("merge", a["id"], b["id"], plan["confirm"])
+        self.apply("merge", a["id"], b["id"])
+        item, = self.call("list")["clients"]
+        self.assertEqual(item["description"], "private")
+        self.assertFalse(item["public"])
+        key = item["id"]
+        old = self.call("publish", key)
+        self.apply("publish", key)
+        item = self.call("show", key)
+        vl = next(r for r in item["profiles"] if r["source"] == "vless")
+        self.assertEqual(item["public"], [vl["ref"]])
+        self.apply("hide", key)
+        with self.assertRaises(ValueError):
+            self.call("publish", key, "", old["confirm"])
+        self.apply("publish", key)
+        self.apply("describe", key, "new private text")
+        self.assertFalse(self.call("show", key)["public"])
+        self.apply("detach", key, vl["ref"])
+        self.assertEqual(len(self.call("list")["clients"]), 2)
+        self.assertEqual((self.root / hub.STORE).stat().st_mode & 0o777, 0o600)
+        self.assertTrue(before.items() <= self.snapshot().items())
+        self.put("wireguard/antizapret.conf", "# Client = alex\n[Peer]\nPublicKey = new\n")
+        self.assertFalse(any(c["description"] for c in self.call("list")["clients"]))
+
+    def test_shared_page_selection_and_delivery(self):
+        async def exercise():
+            state = AsyncMock()
+            data = {}
+            async def store(**kw):
+                data.update(kw)
+            state.update_data.side_effect = store
+            state.get_data.side_effect = lambda: dict(data)
+            state.clear.side_effect = data.clear
+            c = SimpleNamespace(message=AsyncMock())
+            opts = dict(shared=False,options={"a":"alex · WireGuard","b":"alex · VPN"})
+            plan = dict(confirm="digest",labels=["WireGuard"],description="",replacing=False)
+            with patch.object(bot,"hub_call",AsyncMock(side_effect=[opts,opts,opts,plan,{"url":"https://example.org/page"}])) as call, \
+                 patch.object(bot,"show",AsyncMock()), patch.object(bot,"vl_link",AsyncMock()) as link, \
+                 patch.object(bot,"main_menu",return_value=None), patch.object(bot,"menu_header",return_value="menu"):
+                await bot.hub_menu(c,state,"sharing:id")
+                self.assertEqual(data["share_selection"][1],[])
+                await bot.hub_menu(c,state,"toggle:id:a")
+                await bot.hub_menu(c,state,"issue:id")
+                call.assert_awaited_with("share","id","a")
+                link.assert_not_called()
+                await bot.hub_menu(c,state,"apply:"+data["hub_pending"][0])
+                call.assert_awaited_with("share","id","a","digest")
+                link.assert_awaited_once()
+                c.message.answer.assert_awaited_once()
+                self.assertNotIn("hub_pending",data)
+        asyncio.run(exercise())
+
+    def test_card_traffic_matches_credentials(self):
+        a, b = self.pair()
+        self.apply("merge", a["id"], b["id"])
+        item = self.call("show", a["id"])
+        vl = next(r for r in item["profiles"] if r["source"] == "vless")
+        with sqlite3.connect(self.root / hub.STORE.parent / "stats.db") as db:
+            db.executescript(stats.SCHEMA)
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('key1',10,20),('stale',500,500)")
+            db.execute("INSERT INTO vless_daily VALUES(?, 'az','20260101',11,22,0)", (vl["traffic_id"],))
+        item = self.call("show", a["id"])
+        self.assertEqual(sum(r["total"] for r in item["traffic"].values()), 63)
+
+    def test_hub_navigation(self):
+        with patch.multiple(bot, SERVICES_ENV=str(self.put("services.env","LAYER2=1\nLAYER3=1\n")),
+                            VLESS=sys.executable, hub_script=lambda: Path(hub.__file__),
+                            primary_version=lambda:"3.1", page_enabled=lambda legacy=True:True,
+                            standalone_vless=lambda:False, kb=lambda rows:rows):
+            menu = bot.main_menu()
+            self.assertEqual([[label for label, _ in row] for row in menu], [
+                ["👥 Клиенты"], ["ℹ️ Информация","🩺 Диагностика"], ["🧩 Компоненты"], ["🔄 Обновление"],
+                ["💾 Бэкап","♻️ Восстановить"]])
+            with patch.object(bot,"show",AsyncMock()) as show:
+                for key, expected in (("component:2","reconf:preset:2"), ("component:3","reconf3:preset"),
+                                      ("component:page","clients:menu"), ("component:list","component:page")):
+                    asyncio.run(bot.component_menu(None,key))
+                    self.assertIn(expected,str(show.await_args.args[2]))
+                    self.assertEqual(show.await_args.args[2][-1], bot.back("menu:main" if key=="component:list" else "component:list"))
+            self.put("services.env","LAYER2=0\nLAYER3=1\n")
+            self.assertNotIn("component:2",str(bot.component_buttons()))
+
+    def test_unified_card(self):
+        a,b = self.pair()
+        self.apply("merge",a["id"],b["id"])
+        card = self.call("show",a["id"])
+        uid = next(r["traffic_id"] for r in card["profiles"] if r["service"]=="vless")
+        now = int(time.time())
+        day = time.strftime("%Y-%m-%d",time.gmtime(now))
+        with sqlite3.connect(self.root/hub.STORE.parent/"stats.db") as db:
+            db.executescript(stats.SCHEMA)
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life,last_handshake,endpoint) VALUES('key1',10,20,?,'8.8.8.8:10')",(now,))
+            db.execute("INSERT INTO daily VALUES('key1',?,2,3)",(day,))
+            db.execute("INSERT INTO connections(pubkey,ts,ip) VALUES('key1',?,'9.9.9.9')",(now-7200,))
+            db.execute("INSERT INTO geoip VALUES('9.9.9.9','<City>','','A&B',?)",(now,))
+            db.execute("INSERT INTO vless_daily VALUES(?,'az',?,4,5,0)",(uid,day))
+            db.execute("INSERT INTO vless_daily VALUES(?,'vpn','2000-01-01',6,7,0)",(uid,))
+        with patch.object(bot,"vl_call",AsyncMock(return_value=dict(online=True,addresses=[
+                dict(ip="8.8.8.8",provider="ISP",city="Москва")]))):
+            text,menu = asyncio.run(bot.hub_card(self.call("show",a["id"])))
+        for value in ("Доступ открыт","Лимит 1,2 КБ · VLESS","Всего    ↓ 32 Б    ↑ 20 Б",
+                      "Сегодня    ↓ 8 Б    ↑ 6 Б","VLESS    22 Б","ISP · Москва · сейчас",
+                      "A&amp;B · &lt;City&gt; · 2 ч назад","✅ VLESS · AntiZapret","✅ VLESS · Полный VPN"):
+            self.assertIn(value,text)
+        self.assertEqual(text.count("8.8.8.8"),1)
+        self.assertEqual(sum(b.callback_data.startswith("hub:open:") for row in menu.inline_keyboard for b in row),2)
+        self.assertEqual(card["revision"],self.call("show",a["id"])["revision"])
+        self.put("antizapret-vless/state.json",json.dumps(dict(users=dict(
+            alex=dict(az="a",vpn="b",expires=1,quota=dict(limit=1234,up=1234))))))
+        expired = self.call("show",a["id"])
+        with patch.object(bot,"vl_call",AsyncMock(side_effect=RuntimeError)):
+            text,_ = asyncio.run(bot.hub_card(expired))
+        self.assertIn("Доступ открыт частично",text)
+        self.assertIn("срок истёк",text)
+        self.assertIn("До 01.01.1970",text)
+        self.assertIn("Без ограничения срока",text)
+        vl = next(r for r in expired["profiles"] if r["service"]=="vless")
+        vl["expires"] = 0
+        self.assertEqual(bot.card_access(vl,now)[0],"лимит исчерпан")
+
+    def test_return_after_forget(self):
+        cards = self.pair()
+        a, b = sorted(cards, key=lambda c: c["profiles"][0]["service"])
+        self.apply("merge", a["id"], b["id"])
+        path = self.root / "etc/wireguard/antizapret.conf"
+        old = path.read_text()
+        path.unlink()
+        self.apply("forget", a["id"])
+        path.write_text(old)
+        self.assertEqual(len(self.call("list")["clients"]), 2)
+
+    def test_last_ip_poll_offline_reissue_and_limits(self):
+        import subprocess
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vless"))
+        import online
+        now = int(time.time())
+        uid = "a"*64
+        path = str(self.root / "stats.db")
+        with patch.object(stats, "DB_PATH", path), patch.dict(os.environ, AWG_STATS_DB=path, AZ_GEO_LOOKUP="0"), patch.object(online, "STATS", Path(stats.__file__)):
+            stats.init_db()
+            with stats.db() as db:
+                db.execute("INSERT INTO vless_clients VALUES(?,?,1,?)", (uid,"alex",now))
+                db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)", (uid,"az","2026-01-01",22,33,now))
+                db.execute("INSERT INTO geoip VALUES('8.8.8.8','<City>','','A&B',?)",(now,))
+            proc = subprocess.CompletedProcess([],0,json.dumps({uid:"8.8.8.8"}))
+            with patch.object(stats.subprocess, "run", return_value=proc) as run:
+                stats.poll_addresses()
+                self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"alex":uid})
+            offline = online.client(lambda _: {}, "alex", uid)
+            self.assertFalse(offline["online"])
+            self.assertEqual(offline["addresses"], [])
+            self.assertEqual(offline["last_seen"]["provider"], "A&B")
+            with patch.object(bot, "vl_call", AsyncMock(return_value=offline)):
+                text = asyncio.run(bot.vl_addresses("alex"))
+                for value in ("Офлайн", "8.8.8.8", "A&amp;B", "&lt;City&gt;", "UTC"):
+                    self.assertIn(value, text)
+            self.assertNotIn("last_seen", online.client(lambda _: {}, "alex", "b"*64))
+            self.assertEqual(stats.remember({uid:"1.1.1.1"},now+2)["ip"], "1.1.1.1")
+            self.assertEqual(stats.remember({uid:"8.8.8.8"},now-1)["ip"], "1.1.1.1")
+            with stats.db() as db:
+                for i in range(5):
+                    db.execute("INSERT INTO samples(ts) VALUES(?)",(now+i,))
+                    db.execute("INSERT INTO connections(pubkey,ts) VALUES('k',?)",(now+i,))
+                    db.execute("INSERT INTO geoip(ip,ts) VALUES(?,?)",(str(i),now+i))
+                db.execute("INSERT INTO totals(pubkey,rx_life) VALUES('k',999)")
+            with patch.multiple(stats, MAX_GEO=2, MAX_LAST=1, MAX_SAMPLES=2, MAX_CONNECTIONS=2):
+                stats.prune()
+            with stats.db() as db:
+                for table, count in (("samples",2),("connections",2),("geoip",2),("vless_last",1)):
+                    self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],count)
+                self.assertEqual(db.execute("SELECT rx_life FROM totals").fetchone()[0],999)
+                self.assertEqual(db.execute("SELECT up+down FROM vless_daily").fetchone()[0],55)
+            with stats.db() as db:
+                db.execute("CREATE TABLE payload AS SELECT zeroblob(1200000) AS padding")
+            with patch.dict(os.environ, AZ_STATS_TARGET_MIB="1"):
+                stats.prune()
+            with stats.db() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM samples").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT ts FROM connections").fetchall(),[(now+4,)])
+                self.assertEqual(db.execute("SELECT rx_life FROM totals").fetchone()[0],999)
+                self.assertEqual(db.execute("SELECT up+down FROM vless_daily").fetchone()[0],55)
+            self.assertIsNone(stats.remember({uid:""},now+91*86400))
+
+    def test_geo_shared_cache_and_opt_out(self):
+        with patch.object(stats, "DB_PATH", str(self.root / "stats.db")), patch.dict(os.environ, AZ_GEO_LOOKUP="1"):
+            stats.init_db()
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"city":"City","isp":"Network"}')) as lookup:
+                self.assertEqual(stats.geoip("8.8.8.8")["isp"], "Network")
+                self.assertEqual(stats.geoip("8.8.8.8")["city"], "City")
+                stats.geoip("172.29.10.1")
+                os.environ["AZ_GEO_LOOKUP"] = "0"
+                self.assertEqual(stats.geoip("1.1.1.1")["city"], "")
+                lookup.assert_called_once()
+
+    def test_bot_search_and_confirmation(self):
+        a, b = self.pair()
+        self.apply("describe", a["id"], "<private>")
+        data = self.call("list")
+        _, markup = bot.hub_list(data, query="PRIVATE")
+        buttons = [x.callback_data for row in markup.inline_keyboard for x in row]
+        names = [x.text for row in markup.inline_keyboard for x in row if x.callback_data.startswith("hub:card:")]
+        self.assertRegex(names[0], r"^alex · [12]$")
+        self.assertIn("hub:card:" + a["id"], buttons)
+        self.assertNotIn("hub:card:" + b["id"], buttons)
+        state = AsyncMock()
+        with patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)), patch.object(bot, "show", AsyncMock()), patch.object(bot, "vl_call", AsyncMock(return_value=dict(online=False, addresses=[]))):
+            text, markup = asyncio.run(bot.hub_plan(state, "merge", a["id"], b["id"]))
+            self.assertIn("&lt;private&gt;", text)
+            self.assertEqual(len(self.call("list")["clients"]), 2)
+            state.get_data.return_value = state.update_data.await_args.kwargs
+            with self.assertRaises(ValueError):
+                asyncio.run(bot.hub_menu(None, state, "apply:old"))
+            action = markup.inline_keyboard[0][0].callback_data.removeprefix("hub:")
+            asyncio.run(bot.hub_menu(None, state, action))
+            self.assertEqual(len(self.call("list")["clients"]), 1)
+
+    def test_creation_offers_new_profile_and_delete_rechecks_key(self):
+        a, b = self.pair()
+        vl = next(c for c in (a,b) if c["profiles"][0]["service"] == "vless")
+        script = Path(hub.__file__)
+        chat = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat,
+                             data="cldel:vanilla:alex", answer=AsyncMock())
+        state = AsyncMock()
+        state.get_data.return_value = {}
+        with (patch.object(bot, "hub_script", return_value=script),
+              patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)),
+              patch.object(bot, "is_admin", return_value=True),
+              patch.object(bot, "standalone_vless", return_value=False),
+              patch.object(bot, "show", AsyncMock()) as show,
+              patch.object(bot, "run_client_sh") as delete):
+            menu = asyncio.run(bot.after_creation("alex", "vless"))
+            self.assertEqual(menu.inline_keyboard[0][0].callback_data,"hub:pick:"+vl["id"]+":0")
+            self.assertEqual(len(self.call("list")["clients"]),2)
+            asyncio.run(bot.on_cb(cb,state))
+            delete.assert_not_called()
+            self.assertIn("оба режима",show.await_args.args[1])
+            state.get_data.return_value = state.update_data.await_args.kwargs
+            cb.data = state.get_data.return_value["profile_delete"][0]
+            self.put("wireguard/antizapret.conf", "# Client = alex\n[Peer]\nPublicKey = changed\n")
+            asyncio.run(bot.on_cb(cb,state))
+            delete.assert_not_called()
+            self.assertIn("изменился",show.await_args.args[1])
+
+    def test_create_menu_checks_installed_tools(self):
+        with (patch.object(bot,"has_awg_layer",return_value=True),
+              patch.object(bot,"has_wireguard",return_value=True),
+              patch.object(bot,"has_openvpn",return_value=True),
+              patch.object(bot.os,"access",side_effect=lambda path,mode: path==bot.VLESS)):
+            menu = [b.callback_data for row in bot.clients_menu(installed_only=True).inline_keyboard for b in row]
+            self.assertIn("vl:add",menu)
+            for absent in ("awg:menu","vanilla:add","ovpn:menu","temp:menu"):
+                self.assertNotIn(absent,menu)
+
+    def test_bot_pages_and_callback_size(self):
+        self.put("antizapret-vless/state.json", json.dumps(dict(users={
+            "x"*28 + str(i): dict(az=str(i), vpn="b", expires=0) for i in range(32)})))
+        data = self.call("list")
+        for parent in ("", data["clients"][0]["id"]):
+            text, markup = bot.hub_list(data, page=1, parent=parent)
+            buttons = [x.callback_data for row in markup.inline_keyboard for x in row]
+            self.assertTrue(all(len(x.encode()) <= 64 for x in buttons))
+            self.assertTrue(any(x.endswith(":2") for x in buttons))
+
+    def test_stock_and_layers(self):
+        self.put("wireguard/antizapret.conf", "# Client = alex\n# PrivateKey = SECRET\n[Peer]\nPublicKey = SECRET1\n")
+        self.put("openvpn/easyrsa3/pki/ca.crt", "CA")
+        self.put("openvpn/easyrsa3/pki/index.txt",
+                 "V\t301231235959Z\t\t01\tunknown\t/CN=antizapret-server\n"
+                 "R\t301231235959Z\t250101010101Z\t02\tunknown\t/CN=alex\n")
+        before = self.snapshot()
+        stock = inspect(self.root)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(len(stock["same_name"]["alex"]), 2)
+        awg = "amnezia/amneziawg/"
+        self.put(awg + "services.env", "AZ3_IFACE='my-az'\nLAYER3=0\n")
+        self.put(awg + "obfuscation3.env", "AWG_RandomTrailers='on'\n")
+        self.put(awg + "my-az.conf", "[Peer]\n# alex\nPublicKey = SECRET2\nPresharedKey = SECRET\n")
+        self.put(awg + "vpn-awg.conf", "[Peer]\n# Alex\nPublicKey = SECRET3\n")
+        self.put(awg + "az-awg31.conf", "[Peer]\n# alex\nPublicKey = SECRET4\n")
+        self.put("antizapret-vless/state.json", json.dumps(dict(users=dict(
+            alex=dict(az="SECRET5", vpn="SECRET6", token="SECRET", expires=1)))))
+        before = self.snapshot()
+        merged = inspect(self.root)
+        self.assertEqual(merged, inspect(self.root))
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(merged["issues"])
+        self.assertNotIn("SECRET", json.dumps(merged))
+        self.assertEqual(len(merged["records"]), 6)
+        self.assertEqual(list(merged["same_name"]), ["alex"])
+        self.assertEqual(len(set(merged["same_name"]["alex"])), 5)
+        self.assertTrue(set(stock["same_name"]["alex"]) <= set(merged["same_name"]["alex"]))
+        self.assertEqual(next(r for r in merged["records"] if r["source"] == "awg3/antizapret")["version"], "3.1")
+        self.assertNotIn("alex", json.dumps(summary(merged)))
+        self.assertEqual(compare(stock, merged)["added"], 4)
+        self.assertFalse(any(compare(merged, inspect(self.root)).values()))
+
+    def test_deadlines_and_reissued_keys(self):
+        path = self.put("amnezia/amneziawg/vpn-awg.conf", "[Peer]\n# a\nPublicKey = FIRST\n")
+        ledger = self.root / "opt/antizapret-awg/expiry.tsv"
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text("a\tvpn\t1000\n")
+        old = inspect(self.root)
+        self.assertEqual(old["records"][0]["expires"], 1000)
+        ledger.write_text("a\tvpn\t2000\n")
+        self.assertEqual(compare(old, inspect(self.root))["changed"], 1)
+        path.write_text("[Peer]\n# a\nPublicKey = SECOND\n")
+        diff = compare(old, inspect(self.root))
+        self.assertEqual((diff["missing"], diff["added"], diff["changed"]), (1, 1, 0))
+
+    def test_partial_data(self):
+        self.put("wireguard/vpn.conf", "[Peer]\nPublicKey = SECRET\n")
+        self.put("antizapret-vless/state.json", "{SECRET")
+        self.put("amnezia/amneziawg/services.env", "LAYER2=1\nAZ_IFACE=../../bad\n")
+        data = inspect(self.root)
+        self.assertEqual(len(data["records"]), 1)
+        self.assertIsNone(data["records"][0]["name"])
+        self.assertCountEqual(data["issues"], ["unnamed:wg/vpn", "invalid:vless",
+                                               "invalid-interface:awg2/antizapret", "missing:awg2/vpn"])
+        self.assertNotIn("SECRET", json.dumps(data))
+
+
+if __name__ == "__main__":
+    unittest.main()

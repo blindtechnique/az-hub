@@ -72,6 +72,15 @@ run "alpha installer" bash tests/test_alpha_install.sh
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
+run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
+run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
+run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
+run "AZ Hub: отдельная установка страницы и откат" "$PY" tests/test_page_setup.py
+run "AZ Hub: права общей страницы и выдача файлов" "$PY" tests/test_hub_share.py
+if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+    run "AZ Hub: переключение подключений и QR" node tests/test_connection_page.mjs
+    run "AZ Hub: длинные QR с имитацией QUIC" node tests/test_qr_page.mjs
+fi
 run "askyn: ответ на вопрос про бота не теряется" \
     bash tests/test_install_askyn.sh install.sh
 run "слои: раздельные пресеты и порты 2.0/3.0" \
@@ -177,7 +186,7 @@ run "кнопка в боте сравнивает со своей веткой"
 
 run "AmneziaWG 3.1, совместимость и откат" "$PY" tests/test_awg31.py
 run "Independent parallel 3.1" "$PY" tests/test_parallel31.py
-run "TestA, TestB и TestC — выбор профиля в боте" "$PY" tests/test_bot_testa.py
+run "AWG — выбор маскировки в боте" "$PY" tests/test_bot_testa.py
 
 head_ "Бот"
 run "меню обфускации: предупреждение, фон, исход" "$PY" tests/test_bot_obfuscation.py

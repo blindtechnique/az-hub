@@ -1,4 +1,5 @@
-from profiles import addr, listeners, backends, INBOUND, XHTTP
+import entry
+from profiles import addr, entry_ports, backends, INBOUND, XHTTP
 
 XSOCKET = "az-vless-xhttp.socket"
 XPROXY = "az-vless-xhttp.service"
@@ -10,20 +11,22 @@ ETC = "/etc/antizapret-vless"
 
 
 def proxy_service(c, tag):
+    target = "--https-only" if tag == INBOUND and not c["port"] else f"{addr(c, 'transit')}:{backends(c)[tag]}"
+    web = f"BindReadOnlyPaths={entry.SOCKET_DIR}:{entry.MOUNT}\n" if tag == INBOUND else ""
     return f"""[Unit]
 Requires=az-vless.service
 After=az-vless.service
 [Service]
 DynamicUser=yes
 LimitNOFILE=65536
-ExecStart=/usr/bin/python3 -I {ROOT}/entry.py {addr(c, 'transit')}:{backends(c)[tag]}
+{web}ExecStart=/usr/bin/python3 -I {ROOT}/entry.py {target}
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 """
 
 
 def units(c):
-    sockets = "\n".join(f"ListenStream=0.0.0.0:{port}" for port in listeners(c))
+    sockets = "\n".join(f"ListenStream=0.0.0.0:{port}" for port in entry_ports(c))
     result = {
         "az-vless-net.service": f"""[Unit]
 Description=AntiZapret VLESS private network
@@ -70,7 +73,8 @@ StandardInput=socket
 StandardOutput=socket
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/root/antizapret/client/wireguard -/root/antizapret/client/amneziawg -/root/antizapret/client/openvpn
 PrivateTmp=yes
 RuntimeMaxSec=10
 """,
@@ -88,9 +92,10 @@ Type=oneshot
 ExecStart={CTL} sync
 """,
     }
-    if c["port"]:
+    if entry_ports(c):
+        label = "Public Reality TCP listener" if c["port"] else "AZ Hub HTTPS listener"
         result["az-vless-entry.socket"] = f"""[Unit]
-Description=Public Reality TCP listener
+Description={label}
 [Socket]
 {sockets}
 [Install]

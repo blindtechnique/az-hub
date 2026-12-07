@@ -192,7 +192,7 @@ class Doctor(unittest.TestCase):
             for text in ("10.74.1.0/24","TCP через Fake IP проверен","NAT WARP","не проверялся"):
                 self.assertIn(text,report)
             self.assertNotIn("XHTTP", report)
-            for port, expected in ((0, "XHTTP выключен"), (24443, "XHTTP · TCP 24443")):
+            for port, expected in ((0, "XHTTP REALITY выключен"), (24443, "XHTTP REALITY · TCP 24443")):
                 ctl.write_text("#!/bin/sh\necho '" + json.dumps(dict(data, xhttp_port=port)) + "'\n")
                 self.assertIn(expected, check())
 

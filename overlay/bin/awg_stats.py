@@ -26,6 +26,8 @@ peer-pubkey с именем клиента (по комментарию '# name'
 """
 
 import json
+from html import escape
+from http.client import HTTPException
 import os
 import re
 import sqlite3
@@ -143,6 +145,12 @@ def _ifaces():
 IFACES = _ifaces()
 ONLINE_WINDOW = 180          # сек: свежий handshake = онлайн
 SAMPLE_RETENTION_DAYS = 14
+MAX_GEO = 4096
+MAX_LAST = 4096
+MAX_SAMPLES = 250000
+MAX_CONNECTIONS = 50000
+ADDRESS_DAYS = 90
+DEFAULT_DB_MIB = 128
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS peers (
@@ -166,10 +174,16 @@ CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
 CREATE TABLE IF NOT EXISTS connections (
     pubkey TEXT, ts INTEGER, ip TEXT, rx_start INTEGER, tx_start INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_conn_ts ON connections(ts);
 CREATE INDEX IF NOT EXISTS idx_conn_pubkey ON connections(pubkey, ts);
 CREATE TABLE IF NOT EXISTS geoip (
     ip TEXT PRIMARY KEY, city TEXT, country TEXT, isp TEXT, ts INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_geo_ts ON geoip(ts);
+CREATE TABLE IF NOT EXISTS vless_last (
+    identity TEXT PRIMARY KEY, ip TEXT NOT NULL, seen INTEGER NOT NULL, checked INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_last_checked ON vless_last(checked);
 CREATE TABLE IF NOT EXISTS vless_clients (
     identity TEXT PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, seen INTEGER NOT NULL
 );
@@ -245,6 +259,57 @@ def ingest_vless(snapshot):
                              ON CONFLICT(identity,mode,day) DO UPDATE SET
                              up=up+excluded.up,down=down+excluded.down,activity=excluded.activity""",
                           (uid, email.rsplit("@", 1)[1], day, du, dd, now))
+
+
+def trim_addresses(c, now):
+    cutoff = now - ADDRESS_DAYS * 86400
+    c.execute("DELETE FROM geoip WHERE ts < ?", (cutoff,))
+    c.execute("DELETE FROM geoip WHERE rowid IN (SELECT rowid FROM geoip ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET ?)", (MAX_GEO,))
+    c.execute("DELETE FROM vless_last WHERE checked < ? OR (seen > 0 AND seen < ?)", (cutoff, cutoff))
+    c.execute("DELETE FROM vless_last WHERE rowid IN (SELECT rowid FROM vless_last ORDER BY checked DESC,rowid DESC LIMIT -1 OFFSET ?)", (MAX_LAST,))
+
+
+def remember(observations, now):
+    import ipaddress
+    last = None
+    with db() as c:
+        for uid, raw in observations.items():
+            if not re.fullmatch(r"[0-9a-f]{64}", uid):
+                raise ValueError("invalid identity")
+            ip = ipaddress.ip_address(raw) if raw else None
+            if ip and (not ip.is_global or ip.is_multicast):
+                ip = None
+            c.execute("""INSERT INTO vless_last VALUES(?,?,?,?)
+                         ON CONFLICT(identity) DO UPDATE SET checked=max(checked,excluded.checked),
+                         ip=CASE WHEN excluded.seen >= seen THEN excluded.ip ELSE ip END,
+                         seen=max(seen,excluded.seen)""", (uid, str(ip) if ip else "", now if ip else 0, now))
+        trim_addresses(c, now)
+        if len(observations) == 1:
+            row = c.execute("SELECT ip,seen FROM vless_last WHERE identity=? AND seen>0",
+                            (next(iter(observations)),)).fetchone()
+            if row:
+                last = dict(ip=row[0], seen=row[1])
+    return last
+
+
+def poll_addresses():
+    # Probe only recently active credentials, oldest check first. No network
+    # lookup of locations and no SQLite transaction or AWG lock during Xray I/O.
+    now = int(time.time())
+    try:
+        with db() as c:
+            users = dict(c.execute("""SELECT name,identity FROM vless_clients
+                JOIN vless_daily USING(identity) LEFT JOIN vless_last USING(identity)
+                WHERE active=1 AND activity>=? GROUP BY identity
+                ORDER BY coalesce(checked,0),max(activity) DESC,identity LIMIT 8""", (now-600,)))
+        if users:
+            proc = subprocess.run([VLESS, "observe"], input=json.dumps(users), text=True,
+                                  capture_output=True, timeout=11, check=True)
+            observations = json.loads(proc.stdout)
+            remember({uid: observations[uid] for uid in users.values() if uid in observations}, now)
+    except (OSError, ValueError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+        # Older VLESS installations have no observe command.
+        pass
 
 
 def refresh_vless():
@@ -450,7 +515,7 @@ def poll(dump_override: dict = None):
                     new_ips.add(entry["ip"])
     for ip in new_ips:      # гео-резолв вне транзакции (свои соединения к БД)
         geoip(ip)
-    prune(SAMPLE_RETENTION_DAYS)
+    prune(SAMPLE_RETENTION_DAYS, initialized=True)
 
 
 OVPN_STATUS_DIR = os.environ.get("AWG_OVPN_STATUS_DIR", "/etc/openvpn/server/logs")
@@ -490,29 +555,39 @@ def parse_openvpn_status() -> list:
     return out
 
 
-def geoip(ip: str) -> dict:
-    """GeoIP через ip-api.com (бесплатно, без ключа), с кэшем в SQLite. Best-effort."""
-    if not ip or ip.startswith(("10.", "192.168.", "127.")) or ip.startswith("172.16."):
-        return {"city": "", "country": "", "isp": "локальный"}
-    with db() as c:
-        row = c.execute("SELECT city,country,isp FROM geoip WHERE ip=?", (ip,)).fetchone()
-        if row:
-            return {"city": row[0], "country": row[1], "isp": row[2]}
-    city = country = isp = ""
+def geoip(ip: str, timeout=4) -> dict:
+    """Shared optional lookup. Keep successful cache entries across upgrades."""
+    import ipaddress
+    import urllib.request
+    empty = dict(city="", country="", isp="")
     try:
-        import urllib.request
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return empty
+    if not address.is_global or address.is_multicast:
+        return dict(empty, isp="локальный")
+    ip = str(address)
+    try:
+        with db() as c:
+            row = c.execute("SELECT city,country,isp FROM geoip WHERE ip=?", (ip,)).fetchone()
+        if row and any(row):
+            return dict(zip(empty, row))
+        if os.environ.get("AZ_GEO_LOOKUP") == "0" or os.path.exists("/etc/az-hub/no-geo"):
+            return empty
         url = f"http://ip-api.com/json/{ip}?fields=city,country,isp"
-        with urllib.request.urlopen(url, timeout=4) as r:
-            import json as _j
-            d = _j.loads(r.read().decode())
-            city, country, isp = d.get("city", ""), d.get("country", ""), d.get("isp", "")
-    except Exception:  # noqa: BLE001
-        pass
-    with db() as c:
-        c.execute("""INSERT INTO geoip(ip,city,country,isp,ts) VALUES(?,?,?,?,?)
-                     ON CONFLICT(ip) DO UPDATE SET city=?,country=?,isp=?,ts=?""",
-                  (ip, city, country, isp, int(time.time()), city, country, isp, int(time.time())))
-    return {"city": city, "country": country, "isp": isp}
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            data = json.loads(r.read(16384))
+        result = {k: data[k][:160] if isinstance(data.get(k), str) else "" for k in empty}
+        if any(result.values()):
+            with db() as c:
+                c.execute("""INSERT INTO geoip(ip,city,country,isp,ts) VALUES(?,?,?,?,?)
+                             ON CONFLICT(ip) DO UPDATE SET city=excluded.city,country=excluded.country,
+                             isp=excluded.isp,ts=excluded.ts""", (ip, *result.values(), int(time.time())))
+                trim_addresses(c, int(time.time()))
+        return result
+    except (OSError, HTTPException, ValueError, AttributeError, sqlite3.Error):
+        return empty
+
 
 
 def geo_str(ip: str) -> str:
@@ -525,10 +600,42 @@ def geo_str(ip: str) -> str:
     return loc or isp or "?"
 
 
-def prune(days: int = SAMPLE_RETENTION_DAYS):
+def detail_budget_exceeded(c):
+    # A hard SQLite max_page_count would also stop accounting and quota updates.
+    try:
+        limit = int(os.environ.get("AZ_STATS_TARGET_MIB", DEFAULT_DB_MIB))
+        if limit < 1:
+            limit = DEFAULT_DB_MIB
+    except ValueError:
+        limit = DEFAULT_DB_MIB
+    pages = c.execute("PRAGMA page_count").fetchone()[0] - c.execute("PRAGMA freelist_count").fetchone()[0]
+    return pages * c.execute("PRAGMA page_size").fetchone()[0] > limit * 1024 * 1024
+
+
+def prune(days: int = SAMPLE_RETENTION_DAYS, *, initialized=False):
+    if not initialized:
+        init_db()
     cutoff = int(time.time()) - days * 86400
     with db() as c:
         c.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+        trim_addresses(c, int(time.time()))
+        # Bound work per poll under disk pressure. Reuse freed pages without
+        # exclusive VACUUM. Never trim daily counters, quotas or lifetime totals.
+        pressure = detail_budget_exceeded(c)
+        count = c.execute("SELECT count(*) FROM samples").fetchone()[0]
+        keep = min(MAX_SAMPLES, max(0, count-5000)) if pressure else MAX_SAMPLES
+        if count > keep:
+            c.execute("""DELETE FROM samples WHERE rowid IN
+                         (SELECT rowid FROM samples ORDER BY ts,rowid LIMIT ?)""", (min(10000, count-keep),))
+        count = c.execute("SELECT count(*) FROM connections").fetchone()[0]
+        if count > MAX_CONNECTIONS or pressure:
+            # Always keep the newest endpoint per peer, including offline peers.
+            c.execute("""DELETE FROM connections WHERE rowid IN
+                         (SELECT a.rowid FROM connections a WHERE a.rowid !=
+                          (SELECT b.rowid FROM connections b WHERE b.pubkey=a.pubkey
+                           ORDER BY b.ts DESC,b.rowid DESC LIMIT 1)
+                          ORDER BY a.ts,a.rowid LIMIT ?)""",
+                      (2000 if pressure else min(2000, count-MAX_CONNECTIONS),))
 
 
 # ── форматирование ───────────────────────────────────────────────────────────
@@ -700,7 +807,7 @@ def client(name: str, origin: str = None) -> str:
             srx = max(0, live[2] - conn[2]); stx = max(0, live[3] - conn[3])
             out.append(f"Сессия с {dt(conn[0])}: ↓{human(srx)} ↑{human(stx)}")
         if cur_ip:
-            out.append(f"IP сейчас: <code>{cur_ip}</code> · {geo_str(cur_ip)}")
+            out.append(f"IP сейчас: <code>{cur_ip}</code> · {escape(geo_str(cur_ip))}")
 
         # история подключений — общая по всем ключам клиента
         marks = ",".join("?" for _ in per)
@@ -710,7 +817,7 @@ def client(name: str, origin: str = None) -> str:
         if conns:
             out.append("\n🔌 Подключения (последние 10):")
             for ts, ip in conns:
-                out.append(f"  {dt(ts)} · <code>{ip}</code> · {geo_str(ip)}")
+                out.append(f"  {dt(ts)} · <code>{ip}</code> · {escape(geo_str(ip))}")
         return "\n".join(out)
 
 
@@ -837,6 +944,16 @@ def main():
     if needs_vless and os.path.isfile(VLESS):
         if not refresh_vless():
             warning = "⚠️ Нет свежего снимка VLESS. Показаны сохранённые данные. Проверьте az-vless stats --record."
+    if cmd == "last-vless":
+        init_db()
+        print(json.dumps(remember(json.load(sys.stdin), int(time.time()))))
+        return
+    if cmd == "geo-batch":
+        from concurrent.futures import ThreadPoolExecutor
+        addresses = list(dict.fromkeys(json.load(sys.stdin)))[:5]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            print(json.dumps(dict(zip(addresses, pool.map(lambda ip: geoip(ip, 1.5), addresses)))))
+        return
     if cmd == "ingest-vless":
         snapshot = json.load(sys.stdin)
         fh = state_lock()
@@ -861,6 +978,8 @@ def main():
         finally:
             if fh is not None:
                 fh.close()
+        if os.path.isfile(VLESS) and not warning:
+            poll_addresses()
     elif cmd == "overview":
         print(overview())
     elif cmd == "server":

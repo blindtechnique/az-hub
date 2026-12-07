@@ -1,0 +1,66 @@
+"""Installation decisions, compatibility and rollback without a live VPN."""
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"vless"))
+import page_setup as p
+
+
+class PageSetup(unittest.TestCase):
+    def test_managed_upgrade_preserves_xhttp_and_custom_sites(self):
+        for tls in (0,8443,9443):
+            current = p.https.render("test.example",[8443,7443],tls,"10.20.0.2:14445")
+            legacy = p.https.without_page_includes(current)
+            base = "https://test.example:8443/connect"
+            self.assertEqual(p.managed_site(base,legacy),current)
+            self.assertEqual(p.managed_site(base,current),current)
+            with self.assertRaises(ValueError):
+                p.managed_site(base,legacy+b"# manual\n")
+
+    def test_first_default_and_decline_are_persistent(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            policy = Path(folder)/"page.json"
+            marker = Path(folder)/"base"
+            marker.write_text("https://test.example:8443/az")
+            stack.enter_context(patch.multiple(p,POLICY=policy,BASE=marker))
+            stack.enter_context(patch.object(p.os,"geteuid",return_value=0))
+            stack.enter_context(patch.object(sys,"argv",["page","--first"]))
+            stack.enter_context(patch.object(p.sp,"run",return_value=type("Result",(),{"returncode":0})()))
+            deploy = stack.enter_context(patch.object(p,"deploy"))
+            with patch("builtins.input",return_value=""):
+                p.main()
+            deploy.assert_called_once_with(dict(enabled=True,managed=True,base="https://test.example:8443/connect"))
+            with patch("builtins.input",return_value="нет"):
+                p.main()
+            self.assertFalse(json.loads(policy.read_bytes())["enabled"])
+            p.main()
+            self.assertEqual(deploy.call_count,1)
+
+    def test_probe_failure_rolls_back(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            site = root/"site"
+            site.write_bytes(b"old")
+            site.chmod(0o600)
+            policy = root/"policy"
+            stack.enter_context(patch.multiple(p,POLICY=policy,APP=root/"app"))
+            stack.enter_context(patch.object(p,"files",return_value={
+                site:(b"new",0o644),root/"added":(b"temporary",0o644)}))
+            stack.enter_context(patch.object(p.tempfile,"mkdtemp",return_value=str(root/"backup")))
+            stack.enter_context(patch.object(p.sp,"run"))
+            stack.enter_context(patch.object(p,"run"))
+            stack.enter_context(patch.object(p,"check",side_effect=ValueError("probe")))
+            with self.assertRaisesRegex(ValueError,"probe"):
+                p.deploy(dict(managed=True,base="https://test.example/connect"))
+            self.assertEqual(site.read_bytes(),b"old")
+            self.assertEqual(site.stat().st_mode & 0o777,0o600)
+            self.assertFalse((root/"added").exists() or policy.exists())
+
+
+if __name__=="__main__":
+    unittest.main()

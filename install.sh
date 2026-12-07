@@ -7,6 +7,10 @@
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
 # в любом сочетании. На действующем сервере открывается меню управления.
 #
+# Страница подключения (работает и без VLESS):
+#   --page                      настройка HTTPS и отдельной службы страницы
+#   --page --off                прекратить новую выдачу, сохранить прежние ссылки
+#   --page-tools                обновить управление клиентами и бота
 # Отдельный модуль VLESS:
 #   --vless                     мастер установки в терминале
 #   --vless-tools               статистика, Доктор и бот без обновления AWG
@@ -63,6 +67,13 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --page)
+        shift
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/vless/page_setup.py" "$@"
+        ;;
+    --page-tools)
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/vless/management.py" "$@"
+        ;;
     --vless-tools)
         shift
         exec python3 "$(dirname "${BASH_SOURCE[0]}")/vless/management.py" "$@"
@@ -621,6 +632,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
         return 2
     fi
     log "Установка бота…"
+    python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
     mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/awg_bot.py" "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
@@ -996,6 +1008,7 @@ menu_existing() {
     echo "   7) Посмотреть или сменить UDP-порты 2.0 и 3.1"
     echo "   8) Домен маскировки клиентов 3.1"
     echo "   9) Добавить отдельный профиль 3.1"
+    echo "  12) Страница подключения по HTTPS"
     if [[ -f "$REPO_DIR/vless/setup_vless.py" ]]; then
         echo "  10) VLESS Reality · установка и настройки"
         if [ -x /usr/local/bin/az-vless ]; then
@@ -1043,6 +1056,7 @@ menu_existing() {
         7) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --ports ;;
         8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
         9) exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31 ;;
+        12) exec bash "$REPO_DIR/install.sh" --page ;;
         11) exec bash "$REPO_DIR/install.sh" --vless-tools ;;
         10)
             [[ -f "$REPO_DIR/vless/setup_vless.py" ]] || { err "Нет модуля VLESS"; exit 2; }
@@ -1096,6 +1110,7 @@ install_components() {
     echo "  1) AmneziaWG 2.0"
     echo "  2) AmneziaWG 3.1"
     echo "  3) AmneziaWG 2.0 и 3.1"
+    echo "  6) Страница подключения для штатных WireGuard, AWG 1.5 и OpenVPN"
     if [ "$installed" = 1 ]; then
         echo "  4) Настройки установленного VLESS Reality"
         echo "  5) Бот, статистика и Доктор для VLESS"
@@ -1118,6 +1133,7 @@ install_components() {
                 fi
                 exec bash "$REPO_DIR/install.sh" --vless
                 ;;
+            6) exec bash "$REPO_DIR/install.sh" --page ;;
             5) if [ "$installed" = 1 ]; then
                    exec bash "$REPO_DIR/install.sh" --vless-tools
                fi
@@ -1136,6 +1152,7 @@ install_components() {
         export AZ_VLESS_TOOLS_INSTALLED=1
         exec bash "$REPO_DIR/install.sh" --vless
     fi
+    bash "$REPO_DIR/install.sh" --page --first
 }
 
 main() {

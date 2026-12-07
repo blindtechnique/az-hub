@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Деревья нашего города</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#faf9f2;color:#20352f;font:17px/1.6 system-ui,sans-serif}
+main,header,footer{width:min(1100px,90%);margin:auto}
+header,footer,summary{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+header,footer{padding:22px 0;font-size:14px}header{border-bottom:1px solid #bbc7b9;font-weight:600}
+a{color:inherit;text-underline-offset:4px}header b{border-left:6px solid #307465;padding-left:12px;letter-spacing:.14em;font-size:12px}
+h1,h2{font:normal clamp(40px,7vw,84px)/1.06 Georgia,serif;letter-spacing:-.04em;margin:0;overflow-wrap:anywhere}
+.intro{padding:clamp(36px,7vw,80px) 0 42px}.intro p{max-width:680px;color:#48564d;font-size:19px;overflow-wrap:anywhere}
+section{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}article{min-width:0}
+svg{display:block;width:100%;height:auto;border-radius:4px}h2{font-size:34px;margin:18px 0 6px}
+i{color:#54635a;font-family:Georgia,serif}summary{border-top:1px solid #bbc7b9;margin-top:20px;padding:13px 0;cursor:pointer;font-size:15px;font-weight:600;list-style:none}
+summary::-webkit-details-marker{display:none}summary:after{content:"+";font:24px Georgia}details[open] summary:after{content:"−"}
+details p{margin:0 0 1em}footer{border-top:1px solid #bbc7b9;margin-top:44px}
+@media(max-width:740px){section{grid-template-columns:1fr}svg{max-height:290px}header b{letter-spacing:.06em}}
+</style>
+<header id="top"><b>ПОЛЕВОЙ АТЛАС</b><a href="#trees">Определитель</a></header>
+<main><div class="intro"><h1>Деревья нашего города</h1><p>Как отличить липу, клён и дуб на прогулке. Выберите лист и откройте заметку о дереве.</p></div>
+<section id="trees" aria-label="Деревья">
+<article>
+<svg viewBox="0 0 320 250" aria-label="Лист липы" role="img" style="background:#dbe6cc">
+<g transform="rotate(24 160 125)"><path fill="#457054" d="M160 198C39 223 52 116 113 76Q145 55 160 22Q168 56 213 82C292 144 243 233 160 198Z"/>
+<path d="M156 244L160 42M158 193L84 152M158 193L224 156M159 159L96 115M159 159L219 110M160 114L132 84M160 114L188 79" fill="none" stroke="#c4d69d" stroke-width="3"/></g></svg>
+<h2>Липа</h2><i>Tilia cordata</i>
+<details><summary>Как узнать липу</summary><p>Лист похож на сердце с вытянутым кончиком. У основания одна половинка обычно чуть крупнее другой. На нижней стороне в углах жилок видны пучки рыжих волосков.</p><p>Летом поищите рядом с цветками узкий светлый листочек. Осенью он помогает плодам кружиться на ветру.</p></details></article>
+<article>
+<svg viewBox="0 0 320 250" aria-label="Лист клёна" role="img" style="background:#f2dfbd">
+<g transform="rotate(-16 160 125)"><path fill="#bb542f" d="M160 199L70 210L93 181L31 133L73 136L63 107L116 142L89 58L126 75L128 46L147 62L160 9L176 63L196 43L194 77L230 55L206 141L261 102L247 138L292 128L227 182L251 213Z"/>
+<path d="M161 247L160 43M160 196L109 85M160 196L211 88M160 196L59 144M160 196L263 143" fill="none" stroke="#f7bc77" stroke-width="3"/></g></svg>
+<h2>Клён</h2><i>Acer platanoides</i>
+<details><summary>Как узнать клён</summary><p>У остролистного клёна крупный лист с острыми выступами. Листья и почки расположены парами друг напротив друга.</p><p>Весной жёлто-зелёные цветки появляются до того, как развернутся листья. К осени созревают парные крылатки с широко разведёнными крылышками.</p></details></article>
+<article>
+<svg viewBox="0 0 320 250" aria-label="Лист дуба" role="img" style="background:#d4e1e1">
+<g transform="rotate(30 160 125)"><path fill="#315e61" d="M160 216C127 240 140 202 118 196C60 180 131 160 106 149C52 126 77 104 113 108C134 100 73 47 126 65C155 76 121 17 160 14C198 14 168 75 194 63C243 37 198 108 211 105C266 84 255 133 213 149C191 165 260 178 200 197C176 205 191 238 160 216Z"/>
+<path d="M160 246V32M160 111L115 72M160 111L207 72M160 157L91 119M160 157L229 117M160 201L111 178M160 201L213 176" fill="none" stroke="#afcbb8" stroke-width="3"/></g></svg>
+<h2>Дуб</h2><i>Quercus robur</i>
+<details><summary>Как узнать дуб</summary><p>У дуба черешчатого листья с округлыми лопастями и очень коротким черешком. У основания листа заметны два маленьких «ушка».</p><p>Посмотрите на ветку осенью. Жёлуди сидят на длинной плодоножке по одному или небольшими группами. Зимой дуб можно узнать по скоплениям почек на концах побегов.</p></details></article>
+</section></main><footer>Деревья средней полосы<a href="#top">Наверх ↑</a></footer></html>

@@ -1,0 +1,427 @@
+"""Explicit, revocable grants for the combined connection page. No key copies."""
+import base64
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+import stat
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import az_clients as registry
+
+MODES = {"az": "AntiZapret", "vpn": "Полный VPN", "both": "AntiZapret + полный VPN"}
+LIMIT = 2 * 1024 * 1024
+ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError, subprocess.SubprocessError)
+
+
+def require(ok, message="Профиль недоступен или изменился"):
+    if not ok:
+        raise ValueError(message)
+
+
+def read(root, path, limit=LIMIT):
+    path = root / path
+    require(path.resolve() == path and stat.S_ISREG(path.stat().st_mode))
+    with path.open("rb") as stream:
+        value = stream.read(limit + 1)
+    require(0 < len(value) <= limit)
+    return value
+
+
+PAGE = Path("etc/az-hub/page.json")
+
+
+def preferences(root):
+    return json.loads(read(root, PAGE)) if (root / PAGE).exists() else {}
+
+
+def settings(root, standalone=None):
+    config = preferences(root)
+    if standalone is None:
+        standalone = bool(config.get("base"))
+    state, feed = {}, {}
+    try:
+        state = json.loads(read(root, "etc/antizapret-vless/state.json", 32*LIMIT))
+        feed = json.loads(read(root, "etc/antizapret-vless/feed.json", 128*LIMIT))
+    except ERRORS as exc:
+        if not standalone:
+            raise ValueError("Настройте страницу через bash install.sh --page") from exc
+    base = state.get("base", "").rstrip("/")
+    if standalone and base:
+        # VLESS JSON is served by the subscription handler even for /connect pages.
+        downloads = ("https://" + urlsplit(base).hostname + "/az"
+                     if state.get("shared_443") in ("on", "only") else base)
+        for page in feed.get("pages", {}).values():
+            for row in page.get("combined", []):
+                for file in row[4]:
+                    file[2] = downloads + "/" + file[2]
+            for files in page.get("files", {}).values():
+                for mode, token in files.items():
+                    files[mode] = downloads + "/" + token
+    if standalone:
+        base = config.get("base", "")
+        if config.get("managed"):
+            marker = read(root, "etc/az-subscription/base").decode().strip()
+            base = marker.removesuffix("/az") + "/connect"
+    if state.get("shared_443") in ("on", "only") and (not standalone or config.get("managed")):
+        base = "https://" + urlsplit(state["base"]).hostname + ("/connect" if standalone else "/az")
+    url = urlsplit(base)
+    require(url.scheme == "https" and url.hostname and not url.query and not url.fragment,
+            "Настройте страницу через bash install.sh --page")
+    return base, config.get("title") or state.get("title") or url.hostname, feed.get("pages", {})
+
+
+def openssl(data, *args):
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True, timeout=2).stdout
+
+
+def check_wg(text, row, mode):
+    # Derive the public key from the exact bytes being served. Never trust a filename.
+    require(len(re.findall(r"(?im)^\s*\[peer\]\s*$", text)) == 1)
+    keys = re.findall(r"(?im)^\s*PrivateKey\s*=\s*(\S+)[ \t]*$", text)
+    require(len(keys) == 1)
+    private = base64.b64decode(keys[0], validate=True)
+    require(len(private) == 32)
+    der = bytes.fromhex("302e020100300506032b656e04220420") + private
+    pub = openssl(der, "pkey", "-inform", "DER", "-pubout", "-outform", "DER")
+    key = base64.b64encode(pub[-32:]).decode()
+    require(registry.fingerprint(row["source"], key) == row["ref"])
+    routes = re.findall(r"(?im)^[ \t]*AllowedIPs[ \t]*=(.+)$", text)
+    require(routes)
+    if mode == "az":
+        networks = [ipaddress.ip_network(v.strip(), strict=False)
+                    for route in routes for v in route.split(",") if v.strip()]
+        require(networks)
+        for version in (4, 6):
+            merged = ipaddress.collapse_addresses(n for n in networks if n.version == version)
+            require(all(n.prefixlen for n in merged))
+
+
+def check_openvpn(root, text, row):
+    def block(tag):
+        found = re.findall(r"(?is)<" + tag + r">\s*(.*?)\s*</" + tag + ">", text)
+        require(len(found) == 1)
+        return found[0].encode() + b"\n"
+
+    ca = read(root, "etc/openvpn/easyrsa3/pki/ca.crt")
+    cert = block("cert")
+    require(text.count("-----BEGIN CERTIFICATE-----") == 2)
+    require(len(re.findall(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", text)) == 1)
+    serial = openssl(cert, "x509", "-noout", "-serial").decode().strip().split("=")[1]
+    require(int(serial, 16) == int(row["serial"], 16))
+    require(openssl(cert, "x509", "-noout", "-pubkey") ==
+            openssl(block("key"), "pkey", "-passin", "pass:", "-pubout"))
+    require(openssl(block("ca"), "x509", "-outform", "DER") == openssl(ca, "x509", "-outform", "DER"))
+    openssl(cert, "verify", "-purpose", "sslclient", "-trusted", str(root / "etc/openvpn/easyrsa3/pki/ca.crt"))
+
+
+def stock_file(root, tree, mode, name, suffix):
+    service = "antizapret" if mode == "az" else "vpn"
+    stem = service + "-" + name.removeprefix("antizapret-").removeprefix("vpn-")
+    folder = root / "root/antizapret/client" / tree / service
+    paths = [p for p in folder.glob(stem + "*" + suffix)
+             if re.fullmatch(re.escape(stem) + r"(?:-\([^/]+\))?" + re.escape(suffix), p.name)]
+    if tree == "wireguard":
+        paths += [p for p in folder.glob(stem + "*-wg.conf")
+                  if re.fullmatch(re.escape(stem) + r"(?:-\([^/]+\))?-wg\.conf", p.name)]
+    require(len(paths) == 1)
+    return read(root, paths[0])
+
+
+def allowed(row, issues):
+    origin = row["source"].partition("/")[0]
+    if "duplicate:" + row["source"] in issues:
+        return False
+    if origin.startswith("awg"):
+        return not set(issues).intersection({"invalid:expiry", "duplicate:expiry", "unreadable:expiry.tsv", "outside-root:expiry.tsv"})
+    return True
+
+
+def source(root, row, fmt, mode, pages):
+    name = row["name"]
+    require(name and registry.SAFE_NAME.fullmatch(name) and mode in MODES)
+    origin, _, tunnel = row["source"].partition("/")
+    expiry = row.get("expires", 0)
+    if origin == "openvpn":
+        require(row["certificate_record"] == "V" and fmt == "ovpn")
+        expiry = int(datetime.strptime(expiry, "%y%m%d%H%M%SZ" if len(expiry)==13 else
+                                       "%Y%m%d%H%M%SZ").replace(tzinfo=timezone.utc).timestamp())
+    require(not expiry or expiry > time.time())
+    if origin == "vless":
+        require(fmt == "vless")
+        found = [(k, p) for k, p in pages.items() if p.get("_ref") == row["ref"]
+                 and p["client"] == name and ((mode == "both" and "both" in {r[2] for r in p["choices"]}) or
+                      {r[2] for r in p["choices"]} == {mode})
+                 and (not p["expires"] or p["expires"] > time.time())]
+        require(len(found) == 1)
+        path, page = found[0]
+        return registry.fingerprint(path), page, expiry
+    require(mode != "both")
+    if origin == "openvpn":
+        raw = stock_file(root, "openvpn", mode, name, ".ovpn")
+        text = raw.decode("utf-8-sig")
+        check_openvpn(root, text, row)
+        if mode == "az":
+            require(not re.search(r"(?im)^\s*redirect-gateway\b", text))
+    else:
+        require(tunnel == ("antizapret" if mode == "az" else "vpn"))
+        if origin == "wg":
+            require(fmt in ("wg", "am"))
+            raw = stock_file(root, "wireguard" if fmt == "wg" else "amneziawg",
+                             mode, name, ".conf" if fmt == "wg" else "-am.conf")
+        else:
+            require(origin.startswith("awg") and fmt == "awg")
+            svc = row["service"]
+            raw = read(root, registry.STORE.parent / "clients" / svc / f"{svc}-{name}-am.conf")
+        check_wg(raw.decode("utf-8-sig").replace("\r\n", "\n"), row, mode)
+    return hashlib.sha256(raw).hexdigest(), raw, expiry
+
+
+def formats(row):
+    origin, _, tunnel = row["source"].partition("/")
+    if origin == "wg":
+        return ("wg", "am"), ("az" if tunnel == "antizapret" else "vpn",)
+    if tunnel:
+        return ("awg",), ("az" if tunnel == "antizapret" else "vpn",)
+    return (row["service"],), tuple(MODES) if origin == "vless" else ("az", "vpn")
+
+
+def choices(root, card, pages, issues):
+    result = {}
+    for row in card["profiles"]:
+        if not allowed(row, issues):
+            continue
+        formats_here, modes = formats(row)
+        for fmt in formats_here:
+            for mode in modes:
+                try:
+                    digest, _, _ = source(root, row, fmt, mode, pages)
+                except ERRORS:
+                    continue
+                label = {"wg":"WireGuard", "am":"AmneziaWG 1.5", "ovpn":"OpenVPN",
+                         "vless":"VLESS"}.get(fmt, row["label"].split(" · ")[0])
+                key = registry.fingerprint(row["ref"], fmt, mode, digest)[:20]
+                result[key] = dict(ref=row["ref"], fmt=fmt, mode=mode, digest=digest,
+                                   label=f'{row["name"]} · {label} · {MODES[mode]}')
+    return result
+
+
+PRESET_FILES = {"default": "standard", "testa": "quic", "testb": "dns", "testc": "random"}
+
+
+def alternatives(root, row, raw):
+    """Only change client padding, initial packets and MTU. Keep the issued file intact."""
+    if row.get("version") != "3.1":
+        return {}
+    try:
+        import client_testa
+    except ImportError:
+        return {}
+    lines = raw.decode("utf-8-sig").splitlines()
+    active = client_testa.saved_preset(lines) or "default"
+    result = {}
+    for preset in ("default", *client_testa.PRESETS):
+        if preset == active:
+            continue
+        try:
+            if preset == "default":
+                import shlex
+                suffix = "31" if row["source"].startswith("awg31/") else "3"
+                def values(filename):
+                    env = {}
+                    for line in read(root, "etc/amnezia/amneziawg/" + filename).decode().splitlines():
+                        key, sep, value = line.partition("=")
+                        if sep:
+                            parts = shlex.split(value, comments=True)
+                            if len(parts) == 1:
+                                env[key] = parts[0]
+                    return env
+                layer = values("obfuscation" + suffix + ".env")
+                services = values("services.env")
+                params = {"MTU": services.get("MTU"+suffix, "1380")}
+                for field in ("Jc", "Jmin", "Jmax", "I1", "I2", "I3", "I4", "I5"):
+                    src = layer
+                    prefix = "AWG_"
+                    if field.startswith("I") and services.get("AWG_MIMIC"+suffix+"_HOST"):
+                        src, prefix = services, "AWG_MIMIC"+suffix+"_"
+                    if src.get(prefix+field):
+                        params[field] = src[prefix+field]
+                require(all(k in params for k in ("Jc","Jmin","Jmax")))
+            else:
+                params = {"MTU":"1280"}
+                for line in client_testa.render("", preset).splitlines():
+                    if "=" in line:
+                        k,v = line.split("=",1)
+                        params[k.strip()] = v.strip()
+            result[preset] = dict(token=secrets.token_hex(32), params=params)
+        except ERRORS + (ImportError,):
+            continue
+    return result
+
+
+def variant(raw, preset, params):
+    fields = {"MTU","Jc","Jmin","Jmax","I1","I2","I3","I4","I5"}
+    require(set(params) <= fields and all("\n" not in v and "\r" not in v for v in params.values()))
+    header, peer = raw.decode("utf-8-sig").split("[Peer]")
+    lines = [line for line in header.splitlines() if line.partition("=")[0].strip() not in fields
+             and not line.strip().startswith("# awg-client-preset")]
+    if preset != "default":
+        lines.append("# awg-client-preset = " + preset)
+    lines.extend(f"{k} = {v}" for k,v in params.items())
+    return ("\n".join(lines) + "\n\n[Peer]" + peer).encode()
+
+
+def issue(root, groups, card, op, arg, confirm, issues):
+    key = card["id"]
+    group = groups.get(key, {})
+    old = group.get("share")
+    if op == "unshare":
+        require(old, "Общая ссылка уже отключена")
+        selected = old["items"]
+        base = ""
+    else:
+        config = preferences(root)
+        if config.get("enabled") is False and op != "link":
+            if op == "options" and old:
+                return dict(options={}, shared=True, current=[v["label"] for v in old["items"]])
+            raise ValueError("Выдача новых страниц отключена")
+        standalone = bool(old.get("standalone")) if op == "link" and old else bool(config.get("base"))
+        if op == "options" and old and card["missing"]:
+            return dict(options={}, shared=True, current=[v["label"] for v in old["items"]])
+        try:
+            base, _, pages = settings(root, standalone)
+        except ERRORS:
+            if op == "options" and old:
+                return dict(options={}, shared=True, current=[v["label"] for v in old["items"]])
+            raise
+        if op == "link":
+            require(old, "Сначала создайте страницу")
+            return dict(url=base + "/" + old["token"])
+        require(not card["missing"], "Проверьте отсутствующие профили")
+        available = choices(root, card, pages, issues)
+        if op == "options":
+            return dict(options={k:v["label"] for k,v in available.items()}, shared=bool(old),
+                        current=[v["label"] for v in old["items"]] if old else [])
+        ids = list(dict.fromkeys(arg.split(",")))
+        require(1 <= len(ids) <= 32 and all(i in available for i in ids),
+                "Выберите доступные профили заново")
+        selected = [available[i] for i in ids]
+        vl = [v["ref"] for v in selected if v["fmt"] == "vless"]
+        require(len(vl) == len(set(vl)), "Для двух режимов VLESS выберите один пункт «AntiZapret + полный VPN»")
+    token = registry.fingerprint(op, key, card["revision"], base, selected)[:24]
+    if not confirm:
+        return dict(action=op, confirm=token, replacing=bool(old),
+                    labels=[v["label"] for v in selected],
+                    description=card["description"] if op == "share" and card["public"] else "")
+    require(confirm == token, "План изменился. Проверьте его заново")
+    if not group:
+        group = groups[key] = dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[])
+    group["generation"] = secrets.token_hex(12)
+    if op == "unshare":
+        del group["share"]
+        group["public"] = [r["ref"] for r in card["profiles"]
+                           if r["source"] == "vless" and r["ref"] in group["public"]]
+        return dict(saved=True, id=key)
+    for item in selected:
+        if item["fmt"] != "vless":
+            item["file"] = secrets.token_hex(32)
+            row = next(r for r in card["profiles"] if r["ref"] == item["ref"])
+            if row.get("version") == "3.1":
+                digest, raw, _ = source(root, row, item["fmt"], item["mode"], pages)
+                require(digest == item["digest"])
+                item["variants"] = alternatives(root, row, raw)
+    group["share"] = dict(token=secrets.token_hex(32), items=selected, standalone=standalone)
+    return dict(saved=True, id=key, url=base + "/" + group["share"]["token"])
+
+
+def downloads(item, standalone):
+    """Map opaque URLs to a single preset and representation of the same grant."""
+    if "file" not in item:
+        return {}
+    files = {item["file"]: ("", False)}
+    files.update({v["token"]: (k, False) for k,v in item.get("variants", {}).items()})
+    if standalone and item["fmt"] in ("am", "awg"):
+        files.update({registry.fingerprint("amnezia", key): (preset, True)
+                      for key, (preset, _) in files.items()})
+    return files
+
+
+def amnezia(content, name, stock):
+    import importlib
+    export = importlib.import_module("awg-export")
+    text = content.decode("utf-8-sig").replace("\r\n", "\n")
+    conf = export.parse_conf(text)
+    require(conf["peer"].get("Endpoint") and conf["peer"].get("PublicKey"))
+    uri = export.build_vpn_uri(conf, name, stock_15=stock)
+    export.verify_uri(uri, text, name)
+    return name + ".vpn", uri.encode("ascii")
+
+
+def resolve(root, token, standalone=False):
+    """Only an exact random capability can select a grant. Never accept a path."""
+    require(re.fullmatch("[0-9a-f]{64}", token))
+    groups = registry.load(root / registry.STORE)
+    for group in groups.values():
+        grant = group.get("share")
+        if not grant or bool(grant.get("standalone")) != standalone:
+            continue
+        landing = secrets.compare_digest(grant["token"], token)
+        items = grant["items"] if landing else [
+            i for i in grant["items"] if token in downloads(i, standalone)]
+        if not items:
+            continue
+        _, title, pages = settings(root, standalone)
+        inventory = registry.inspect(root)
+        current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
+                   if allowed(r, inventory["issues"])}
+        bundles = []
+        names = []
+        for item in items:
+            try:
+                ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
+                require(ref in group["refs"])
+                row = current[ref]
+                digest, content, expiry = source(root, row, fmt, mode, pages)
+                require(digest == item["digest"])
+                if not landing:
+                    ext = "ovpn" if fmt == "ovpn" else "conf"
+                    kind = row["source"].split("/")[0] if fmt == "awg" else fmt
+                    filename = f'{mode}-{kind}-{row["name"]}.{ext}'
+                    preset, app = downloads(item, standalone)[token]
+                    if preset:
+                        content = variant(content, preset, item["variants"][preset]["params"])
+                        filename = filename[:-5]+"-"+PRESET_FILES[preset]+".conf"
+                    if app:
+                        return amnezia(content, filename[:-5], fmt == "am")
+                    return filename, content
+                if fmt == "vless":
+                    bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined") if k in content}
+                else:
+                    bundle = dict(expires=expiry, file=item["file"], format=fmt, mode=mode,
+                                  variants={k:v["token"] for k,v in item.get("variants",{}).items()})
+                    if bundle["variants"]:
+                        markers = {line.strip() for line in content.decode("utf-8-sig").splitlines()}
+                        bundle["issued"] = next((k for k in PRESET_FILES
+                            if "# awg-client-preset = " + k in markers), "default")
+                    if standalone and fmt in ("am", "awg"):
+                        bundle["amnezia"] = {preset: key for key,(preset,app) in downloads(item, True).items() if app}
+                bundle["label"] = item["label"].split(" · ", 1)[-1]
+                if any(other["ref"] != ref and other["label"].endswith(" · " + bundle["label"])
+                       for other in items):
+                    bundle["label"] += " (" + row["name"] + ")"
+                bundles.append(bundle)
+                names.append(row["name"])
+            except ERRORS:
+                continue
+        if landing and bundles:
+            page = dict(title=title, client=" / ".join(dict.fromkeys(names)), bundles=bundles)
+            if group["public"]:
+                page["description"] = group["description"]
+            return "", json.dumps(page).encode()
+        break
+    return None

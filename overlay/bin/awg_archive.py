@@ -272,7 +272,9 @@ def snapshot(folder, etc, dest):
             copy(item, config / item.name)
     if (dest / "clients").exists():
         copy(dest / "clients", folder / CLIENTS)
-    for name in ("expiry.tsv", "install-state.env", "bot.env"):
+    # Keep metadata in the private backup. Restoring an older AWG snapshot
+    # must never republish notes that the administrator subsequently hid.
+    for name in ("expiry.tsv", "install-state.env", "bot.env", "client-registry.json"):
         if (dest / name).exists():
             copy(dest / name, state / name)
     if (dest / "stats.db").exists():

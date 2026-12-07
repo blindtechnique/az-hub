@@ -40,14 +40,14 @@ def build(tmp, case, *, xhttp=False):
         shutil.copyfile(HERE / name, context / name)
     # Never send the checkout, .git, private conf/ or local backups to Docker.
     run("git", "archive", "-o", context / "source.tar", "HEAD", "--",
-        "install.sh", "vless", "tests", "overlay", "bot", "patches", "update.sh")
+        "install.sh", "vless", "tests", "overlay", "bot", "hub", "patches", "update.sh")
     if xhttp:
         # Test local generator changes without copying secrets or unrelated files.
         with (context / "Dockerfile").open("a", encoding="utf-8") as dockerfile:
             for directory, names in {
-                "tests": ("vless_lab.py", "vless_xhttp.py"),
+                "tests": ("vless_lab.py", "vless_xhttp.py", "shared_443.py"),
                 "vless": ("profiles.py", "manage.py", "options.py", "online.py", "entry.py", "feed.py", "network.py", "units.py",
-                          "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js"),
+                          "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "home-nginx.conf", "home.html", "home-stars.html", "home-clouds.html", "home-coffee.html"),
             }.items():
                 for name in names:
                     shutil.copyfile(ROOT / directory / name, context / name)
@@ -89,6 +89,8 @@ def main():
     if args.xhttp:
         docker.extend(["-e", "AZ_TEST_XHTTP=1", "-e", "AZ_TEST_XHTTP_TLS=1"])
     if case == "standard" and not args.xhttp:
+        run(*docker, "-e", "AZ_TEST_SHARED_HTTPS=1", image, "python3", "-B", "tests/vless_lab.py")
+        run(*docker, image, "python3", "-B", "tests/page_lab.py")
         run(*docker, image, "python3", "-B", "tests/vless_https_port.py")
         run(*docker, image, "python3", "-B", "tests/vless_forward.py")
         docker.extend(["-e", "AZ_TEST_MANAGED_TLS=1"])

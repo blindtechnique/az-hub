@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Как читать облака · Линия горизонта</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:0 6%;max-width:1270px;background:var(--paper);color:var(--ink);font:17px/1.55 system-ui,sans-serif}
+header,footer,summary{display:flex;align-items:center;justify-content:space-between;gap:14px}
+header,footer{padding:23px 0;font-size:14px}
+header{border-bottom:1px solid var(--line)}
+header b{letter-spacing:.14em;font-size:13px;text-transform:uppercase}
+a{color:inherit;text-underline-offset:4px}
+h1{font:normal clamp(41px,7vw,84px)/1.08 Georgia,serif;letter-spacing:-.035em;margin:clamp(36px,6vw,72px) 0 16px}
+main>p{max-width:690px;font-size:19px;margin:0 0 40px}
+section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px}
+svg{display:block;width:100%;height:auto}
+small{display:block;margin-top:18px;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);font-size:12px;font-weight:650}
+h2{font:normal 32px/1.14 Georgia,serif;margin:6px 0 15px}
+summary{border-top:1px solid var(--line);padding:14px 0;cursor:pointer;font-size:15px;font-weight:600;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font:24px Georgia}details[open] summary:after{content:"−"}
+details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px}
+:root{--paper:#eff6f6;--ink:#153740;--line:#acc4c9;--accent:#246478}svg{border-radius:48% 48% 5px 5px}header b:before{content:"◒ ";color:#277f96}h1{font-style:italic}
+@media(max-width:760px){section{grid-template-columns:1fr}header b{font-size:11px;letter-spacing:.06em}main>p{font-size:17px}h2{font-size:29px}}
+</style>
+<header id="top"><b>Линия горизонта</b><a href="#guide">Определитель</a></header>
+<main><h1>Как читать облака</h1><p>Карманный определитель для прогулок. Посмотрите, виден ли сквозь облако солнечный свет, есть ли у него чёткий край и какую часть неба оно занимает.</p>
+<section id="guide" aria-label="Определитель">
+<article>
+<svg viewBox="0 0 320 250" aria-label="Перистые" role="img">
+<defs><linearGradient id="air1" x2="0" y2="1"><stop stop-color="#3979ad"/><stop offset="1" stop-color="#fee7c0"/></linearGradient></defs>
+<rect width="320" height="250" fill="url(#air1)"/>
+<g fill="#fff" opacity=".89"><path d="M17 135Q127 86 223 35Q190 71 84 115Q163 85 204 76Q108 109 17 135Z"/><path d="M68 148Q206 99 303 46Q253 87 194 107L252 92Z"/><path d="M32 99L162 39Q136 64 32 99Z"/></g>
+<path fill="#648793" d="M0 200L38 179 57 184 97 164 151 197 213 172 244 181 289 156 320 170V250H0Z"/>
+<path fill="#345962" d="M0 193Q75 191 179 225Q242 184 320 189V250H0Z"/>
+<path fill="#193943" d="M0 238Q75 208 149 230T320 211V250H0Z"/>
+</svg>
+<small>Верхний ярус · Cirrus</small><h2>Перистые</h2>
+<details><summary>Тонкие нити</summary><p>Белые волокна напоминают след кисти или птичье перо. Они состоят из ледяных кристаллов. На закате перистые облака ещё долго остаются освещёнными, когда земля уже в тени.</p></details>
+</article>
+<article>
+<svg viewBox="0 0 320 250" aria-label="Кучевые" role="img">
+<defs><linearGradient id="air2" x2="0" y2="1"><stop stop-color="#3185bb"/><stop offset="1" stop-color="#cce8eb"/></linearGradient></defs>
+<rect width="320" height="250" fill="url(#air2)"/>
+<path fill="#fff9e8" d="M18 143Q26 116 61 117Q61 84 98 88C98 28 182 19 194 80Q229 77 235 109Q278 102 301 142Z"/>
+<path fill="#c0d2df" d="M18 143Q39 116 98 131Q112 99 147 110Q200 64 235 123Q270 111 301 142Z"/>
+<path fill="#648793" d="M0 200L38 179 57 184 97 164 151 197 213 172 244 181 289 156 320 170V250H0Z"/>
+<path fill="#345962" d="M0 193Q75 191 179 225Q242 184 320 189V250H0Z"/>
+<path fill="#193943" d="M0 238Q75 208 149 230T320 211V250H0Z"/>
+</svg>
+<small>Нижний ярус · Cumulus</small><h2>Кучевые</h2>
+<details><summary>Башни с плоским основанием</summary><p>Сверху у такого облака отдельные выпуклости с яркими краями. Нижняя граница выглядит почти прямой. У небольших кучевых облаков в один день основания часто находятся примерно на одной высоте.</p></details>
+</article>
+<article>
+<svg viewBox="0 0 320 250" aria-label="Слоистые" role="img">
+<defs><linearGradient id="air3" x2="0" y2="1"><stop stop-color="#8595a6"/><stop offset="1" stop-color="#f5debd"/></linearGradient></defs>
+<rect width="320" height="250" fill="url(#air3)"/>
+<path fill="#b8c2ca" d="M0 92Q97 80 177 93T320 84V128Q210 139 0 123Z"/><path fill="#748798" d="M0 0H320V79Q242 96 166 82T0 95Z"/><path fill="#d7d4ce" d="M0 145L251 137 320 147 165 154Z"/>
+<path fill="#648793" d="M0 200L38 179 57 184 97 164 151 197 213 172 244 181 289 156 320 170V250H0Z"/>
+<path fill="#345962" d="M0 193Q75 191 179 225Q242 184 320 189V250H0Z"/>
+<path fill="#193943" d="M0 238Q75 208 149 230T320 211V250H0Z"/>
+</svg>
+<small>Нижний ярус · Stratus</small><h2>Слоистые</h2>
+<details><summary>Сплошная пелена</summary><p>Серый слой закрывает небо от края до края. Отдельные клубы различить трудно. На холмах нижняя кромка иногда касается склонов. Под таким слоем бывает мелкая морось.</p></details>
+</article>
+</section></main>
+<footer>Дневник погоды<a href="#top">Наверх ↑</a></footer></html>

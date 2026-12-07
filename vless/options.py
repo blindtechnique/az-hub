@@ -35,6 +35,10 @@ def arguments(a, install=False):
     a.add_argument("--plan", action="store_true")
     if install:
         return
+    a.add_argument("--shared-443", choices=("on", "keep", "only", "off"),
+                   help="on сохраняет порты, keep возвращает раздельную выдачу, only закрывает старые HTTPS-порты, off убирает совместный HTTPS")
+    a.add_argument("--disable-reality", action="store_true",
+                   help="Оставить настроенный XHTTP TLS и HTTPS, отключить все входы REALITY")
     a.add_argument("--subscription-port", type=int, help="Новый HTTPS-порт штатной подписки с сохранением старых ссылок")
     a.add_argument("--rotate-keys", action="store_true", help="Создать новую пару X25519 для REALITY")
     a.add_argument("--rotate-sid", action="store_true", help="Выдать новый Short ID, сохранив прежние")
@@ -91,6 +95,10 @@ def key_schedule(c, days, now):
 
 def change(old, a, now):
     c = copy.deepcopy(old)
+    if getattr(a, "shared_443", None) == "off":
+        c.pop("shared_443", None)
+    elif getattr(a, "shared_443", None):
+        c["shared_443"] = a.shared_443
     if getattr(a, "xhttp_port", None) is not None:
         if a.xhttp_port:
             c["xhttp_port"] = a.xhttp_port
@@ -115,6 +123,22 @@ def change(old, a, now):
             c["tls_port"] = tls
         else:
             c.pop("tls_port", None)
+    if getattr(a, "shared_443", None) == "on" and not c.get("tls_port") and tls is None:
+        c["tls_port"] = urlsplit(c["base"]).port or 0
+    if old.get("shared_443"):
+        p.require(c["base"] == old["base"] and c.get("tls_port") == old.get("tls_port"),
+                  "Перед сменой резервных портов отключите общий HTTPS отдельным шагом")
+    if c.get("shared_443") == "only" and old.get("shared_443") != "only":
+        p.require(old.get("shared_443") == "on", "Сначала включите выдачу на 443 с сохранением портов")
+    if getattr(a, "disable_reality", False):
+        p.require(all(getattr(a, key, None) is None for key in
+                      ("port", "xhttp_port", "xhttp_tls_port", "primary", "shared_443", "base")),
+                  "Отключайте REALITY отдельно от смены портов, адреса подписки и транспорта")
+        p.require(old.get("tls_port"), "Сначала включите XHTTP TLS на своём домене и проверьте подключение")
+        c["port"] = 0
+        c.pop("old_ports", None)
+        c.pop("xhttp_port", None)
+        c["primary"] = "tls"
     selected = getattr(a, "primary", None)
     if selected:
         c["primary"] = selected
@@ -140,6 +164,11 @@ def change(old, a, now):
         schedule(c, a.sid_days, now)
     if a.rotate_sid:
         rotate(c, now)
+    if not c["port"] and not c.get("xhttp_port"):
+        p.require(not a.key_days and not a.sid_days and not a.rotate_keys and not a.rotate_sid,
+                  "Для смены ключей и Short ID сначала включите REALITY")
+        schedule(c, 0, now)
+        key_schedule(c, 0, now)
     if a.retire:
         c.pop("old_" + a.retire, None)
     p.validate(c)
@@ -149,10 +178,11 @@ def change(old, a, now):
 
 def summary(c):
     due = c.get("sid_due", 0)
-    return dict(**{k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")},
+    return dict(app_subscriptions=True, can_disable_reality=True, **{k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")},
                 **defaults(c), titles=p.titles(c), automatic_title=not c.get("title"),
                 happ_flags=flags(c), xhttp_port=c.get("xhttp_port", 0), primary=p.primary(c),
-                tls_port=c.get("tls_port", 0),
+                tls_port=c.get("tls_port", 0), shared_443=c.get("shared_443", "off"),
+                advertised_base=p.advertised(c)["base"], advertised_tls_port=p.advertised(c).get("tls_port", 0),
                 old_ports=c.get("old_ports", []), old_sni=c.get("old_sni", []),
                 sid_label=hashlib.sha256(c["sid"].encode()).hexdigest()[:8],
                 old_ids=len(c.get("old_ids", [])), reserve=len(c.get("next_ids", [])),
@@ -170,6 +200,12 @@ def impact(old, c, a):
                or bool(old["base"]) != bool(c["base"]))
     if restart:
         notes.append("VLESS переподключится. Службы AWG не перезапускаются.")
+    if (old["port"] or old.get("xhttp_port")) and not (c["port"] or c.get("xhttp_port")):
+        notes.append("REALITY отключится на всех портах. Останется XHTTP TLS на домене подписки. "
+                     "До подтверждения проверьте XHTTP TLS. Обновите общие подписки Happ и v2rayNG. "
+                     "Отдельные ссылки REALITY, включая sing-box, перестанут работать.")
+        if old.get("key_days") or old.get("sid_days"):
+            notes.append("Автосмена ключей и Short ID остановится. При возврате REALITY настройте её заново.")
     if c.get("tls_port") != old.get("tls_port"):
         notes.append("nginx перечитает настройки HTTPS. Сертификат и SNI принадлежат домену подписки.")
         if c.get("tls_port") in p.public_ports(old):
@@ -228,6 +264,14 @@ def impact(old, c, a):
         notes.append("Обновите подписки и файлы перед отключением прежних значений.")
     confirm = restart or bool(a.key_days) or a.existing or bool(a.retire) or old["host"] != c["host"] or (
         old["base"] and old["base"] != c["base"])
+    if old.get("shared_443") != c.get("shared_443"):
+        confirm = True
+        notes.append({
+            "on": "Новые подписки, страницы и XHTTP TLS перейдут на 443. Прежние HTTPS-порты останутся открыты.",
+            "keep": "Новые ссылки и XHTTP TLS вернутся на раздельные порты. Уже выданные адреса на 443 продолжат работать.",
+            "only": "Закроются ВСЕ прежние HTTPS-порты AZ-Hub. Ссылки и XHTTP TLS на них перестанут работать. Сначала переведите клиентов на 443. Другие входы REALITY сохранятся.",
+            "off": "Ссылки, страницы и XHTTP TLS на 443 перестанут работать. Для плавного перехода сначала выберите keep. REALITY и включённая главная сохранятся.",
+        }[c.get("shared_443", "off")])
     return dict(restart=restart, confirm=bool(confirm), notes=notes)
 
 

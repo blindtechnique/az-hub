@@ -138,6 +138,9 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
         snapshot = online.client(lambda user: online.query(n.NS, "xray", user), "alice")
         assert snapshot["online"] and snapshot["addresses"][0]["ip"] == "93.184.216.1"
 
+        observed = online.observe(lambda user: online.query(n.NS, "xray", user), {"alice": "credential"})
+        assert observed == {"credential": "93.184.216.1"}
+
         def check_source(profile, source):
             test = deepcopy(profile)
             outbound = test["outbounds"][0]
@@ -169,6 +172,18 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
             conf = conf.replace("/etc/letsencrypt/live/sub.test/fullchain.pem", str(tmp/"own.crt"))
             conf = conf.replace("/etc/letsencrypt/live/sub.test/privkey.pem", str(tmp/"own.key"))
             conf = conf.replace("error_log /dev/null crit;", "error_log stderr info;")
+            import page_style
+            home = Path("/opt/az-hub-page/public.html")
+            assert Path("/.dockerenv").exists() and not home.exists()
+            home.parent.mkdir(parents=True, exist_ok=True)
+            snippet = Path(page_style.__file__).with_name("home-nginx.conf").read_text()
+            conf = conf.replace("include /etc/az-subscription/pages/*.conf;", snippet)
+
+            def root_status():
+                return n.run("curl", "-qsS", "--noproxy", "*", "--cacert", str(tmp/"ca.crt"),
+                             "--resolve", "sub.test:443:127.0.0.1", "-o", "/dev/null",
+                             "-w", "%{http_code}", "https://sub.test/")
+
             path = tmp/"nginx.conf"
             path.write_text(f"daemon off; pid {tmp}/nginx.pid; events {{}} http {{\n{conf}\n}}")
             nginx = start("nginx", "-p", str(tmp), "-c", str(path))
@@ -184,6 +199,10 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
                 # Only the isolated test trusts this temporary CA. Keep hostname verification enabled.
                 tls = client["outbounds"][0]["streamSettings"]["tlsSettings"]
                 tls["certificates"] = [dict(usage="verify", certificateFile=str(tmp/"ca.crt"))]
+            assert root_status() == "404"
+            home.write_bytes(page_style.landing(page_style.DEFAULT))
+            home.chmod(0o644)
+            assert root_status() == "200"
             check_source(tls_full, "93.184.217.3")
             for client in (tls_az, tls_ng):
                 stream = client["outbounds"][0]["streamSettings"]
@@ -200,6 +219,11 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
             with session(start, tls_ng_full, "own-ng-full"):
                 assert fetch(SITE) == vpn
                 exchange(old, vpn)
+                home.unlink()
+                assert root_status() == "404"
+                assert fetch(SITE) == vpn
+                exchange(old, vpn)
+            print("Public root on and off alongside live XHTTP TLS and REALITY OK", flush=True)
             wrong = deepcopy(tls_full)
             wrong["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"] = "invalid.test"
             with session(start, wrong, "wrong-cert"):

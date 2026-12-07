@@ -104,12 +104,13 @@ class ClientPresets(unittest.TestCase):
                 patch.object(bot.bot, "send_message", new_callable=AsyncMock), patch.object(bot, "FSInputFile"):
             path = Path(root) / "vpn/vpn-phone-am.conf"
             path.parent.mkdir()
-            for label in ("TestA", "TestB", "TestC", ""):
-                path.write_text("# awg-client-preset = " + label.lower() if label else "[Interface]")
+            for key, label in (("testa", "Имитация QUIC"), ("testb", "Имитация DNS"),
+                               ("testc", "Случайный пакет"), ("", "Стандартный")):
+                path.write_text("# awg-client-preset = " + key if key else "[Interface]")
                 asyncio.run(bot.send_snapshot(42, "vpn", "phone", str(path), "", ""))
                 caption = send.await_args.kwargs["caption"]
-                self.assertEqual([x for x in ("TestA", "TestB", "TestC") if x in caption],
-                                 [label] if label else [])
+                self.assertIn(label, caption)
+                self.assertNotRegex(caption, r"(?i)test[abc]")
 
     def test_packet_shapes(self):
         import re

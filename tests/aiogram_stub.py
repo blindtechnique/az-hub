@@ -108,7 +108,7 @@ def install():
         "aiogram.fsm.storage": {},
         "aiogram.fsm.storage.memory": dict(MemoryStorage=MemoryStorage),
         "aiogram.exceptions": dict(TelegramBadRequest=TelegramBadRequest),
-        "aiogram.types": dict(Message=Message, FSInputFile=FSInputFile,
+        "aiogram.types": dict(Message=Message, FSInputFile=FSInputFile, BufferedInputFile=FSInputFile,
                               CallbackQuery=CallbackQuery, BotCommand=BotCommand,
                               InlineKeyboardMarkup=InlineKeyboardMarkup,
                               InlineKeyboardButton=InlineKeyboardButton),

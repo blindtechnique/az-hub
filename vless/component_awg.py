@@ -1,0 +1,269 @@
+"""Add only a missing pair of AWG interfaces. Never run migration or regen-all."""
+
+import ipaddress
+import json
+import os
+import re
+import runpy
+import subprocess as sp
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "overlay/bin"
+sys.path[:0] = [str(TOOLS), str(ROOT / "overlay/obfuscation")]
+import awg_obfuscate as gen2
+import parallel31 as aw
+
+WG = Path("/etc/wireguard")
+BASE = Path("/root/antizapret")
+DEPS = ROOT / "patches/antizapret-awg-integration.sh"
+TWO = [
+    ("antizapret", "antizapret-awg", "AZ", "STOCK_AZ_SUBNET"),
+    ("vpn", "vpn-awg", "VPN", "STOCK_VPN_SUBNET"),
+]
+
+
+def require(cond, message):
+    if not cond:
+        raise ValueError(message)
+
+
+def stock(mode):
+    conf = WG / (mode + ".conf")
+    raw = conf.read_text().split("[Peer]", 1)[0]
+    addresses = re.findall(r"(?mi)^\s*Address\s*=\s*([0-9.]+/\d+)", raw)
+    require(len(addresses) == 1, "Проверьте адрес штатного WireGuard")
+    addr = ipaddress.IPv4Interface(addresses[0])
+    require(addr.network.prefixlen == 24 and addr.is_private, "Нужна штатная частная сеть WireGuard /24")
+    return addr
+
+
+def inspect(kind, host, ports):
+    state = aw.ETC / "services.env"
+    old = aw.read_state(state) if state.exists() else {}
+    require(
+        not any((aw.ETC / f).exists() for f in (".migrate-in-progress", ".restore-in-progress")),
+        "Сначала завершите миграцию или восстановление",
+    )
+    require(not state.exists() or bool(old), "Пустой файл настроек AWG")
+    require(not old or old.get("MODE") in ("parallel", "keep"), "Проверьте режим действующего AWG")
+    require(
+        (WG / "ips").is_file() and (WG / "ips").read_text().strip(),
+        "Нет маршрутов AntiZapret в wireguard/ips",
+    )
+    az, vpn = stock("antizapret"), stock("vpn")
+    require(
+        az.network.supernet(new_prefix=16) != vpn.network.supernet(new_prefix=16),
+        "Пересекаются диапазоны AntiZapret и VPN",
+    )
+    export = runpy.run_path(str(TOOLS / "awg-export.py"))
+    setup = BASE / "setup"
+    dns = str(az.ip)
+    if setup.exists() and export["setting"](setup.read_text(), "VPN_DNS") == "2":
+        pair = export["native_vpn_dns"](BASE, WG)
+        require(pair, "Не удалось определить штатный DNS полного VPN")
+        dns = ",".join(pair)
+    two = kind == "awg2"
+    primary = old.get("LAYER3") == "1"
+    modern = primary and aw.read_profile_flag(aw.ETC / "obfuscation3.env", "RandomTrailers") == "on"
+    installed = (
+        bool(old) and old.get("LAYER2", "1") == "1" if two else modern or old.get("LAYER31") == "1"
+    )
+    require(not installed, "Эта версия уже установлена")
+    suffix = "" if two else "31" if primary else "3"
+    group = TWO if two else aw.TARGETS if primary else aw.PRIMARY
+    # Older single-version installations reserve placeholder fields for the absent pair.
+    unused = tuple(prefix + "_" for _, _, prefix, _ in group)
+    pool = {k: v for k, v in old.items() if not k.startswith(unused)}
+    group = [
+        (svc, iface, prefix, "STOCK_SUBNET" + str(n)) for n, (svc, iface, prefix, _) in enumerate(group)
+    ]
+    for n, addr in enumerate((az, vpn)):
+        pool["STOCK_SUBNET" + str(n)] = str(addr.ip).rsplit(".", 1)[0]
+    targets = aw.allocate(pool, ports or None, group)
+    profile = "obfuscation" + suffix
+    paths = [aw.ETC / (profile + x) for x in (".env", ".meta")]
+    services = []
+    for svc, iface, prefix, port, net in targets:
+        unit = ("awg-quick@" if two else "awg3@") + iface
+        require(
+            all(
+                aw.run("systemctl", cmd, "--quiet", unit, check=False).returncode
+                for cmd in ("is-enabled", "is-active")
+            ),
+            "Интерфейс уже используется",
+        )
+        paths.extend(aw.ETC / (iface + ext) for ext in (".conf", ".env", ".v3"))
+        paths.append(aw.DEST / "clients" / svc)
+        services.append(
+            dict(
+                unit=unit,
+                iface=iface,
+                prefix=prefix,
+                port=port,
+                net=str(net),
+                dns=str(az.ip) if prefix.startswith("AZ") else dns,
+            )
+        )
+    require(
+        not any(os.path.lexists(p) for p in paths), "Остались файлы этой версии. Перезапись запрещена."
+    )
+    return dict(kind=kind, suffix=suffix, host=host, services=services)
+
+
+def deploy_tools(stack, two):
+    dest = aw.DEST
+    dest.mkdir(parents=True, exist_ok=True)
+    aw.ensure_client_dependencies(dest)
+    for folder in (TOOLS, ROOT / "overlay/obfuscation"):
+        for f in folder.iterdir():
+            target = dest / f.name
+            if f.suffix in (".py", ".sh") and not os.path.lexists(target):
+                aw.replace(stack, target, f.read_bytes(), 0o755)
+    for name, script in (
+        ("awg-client", "client-awg.sh"),
+        ("awg-obfuscation", "awg-obfuscation.sh"),
+        ("awg-backup", "awg-backup.sh"),
+        ("awg-doctor", "awg-doctor.sh"),
+    ):
+        link = aw.BIN / name
+        if not os.path.lexists(link):
+            link.symlink_to(dest / script)
+            stack.callback(link.unlink, missing_ok=True)
+        require(link.resolve() == (dest / script).resolve(), "Обнаружена другая команда управления AWG")
+    if not (dest / ".layer-branch").exists():
+        aw.replace(stack, dest / ".layer-branch", b"alpha\n", 0o644)
+    if not os.path.lexists(aw.BIN / "az-awg2-update"):
+        aw.replace(stack, aw.BIN / "az-awg2-update", (ROOT / "update.sh").read_bytes(), 0o755)
+    stack.callback(aw.run, "systemctl", "daemon-reload")
+    for name in ("awg-expire.service", "awg-expire.timer"):
+        if not (aw.UNITS / name).exists():
+            aw.replace(stack, aw.UNITS / name, (ROOT / "bot" / name).read_bytes(), 0o644)
+    if not two:
+        aw.prepare_runtime(stack, dest, aw.UNITS, aw.BIN)
+    aw.run("systemctl", "daemon-reload")
+
+
+def profile(two, mtu):
+    gen = gen2 if two else aw.gen
+    params = gen.generate(
+        preset="medium", mtu=mtu, **({} if two else dict(random_trailers="on", disable_cookies="on"))
+    )
+    if two:
+        return gen.to_env(params), gen.to_interface_block(params), ""
+    native = gen.to_interface_block(params, v3=False)
+    keys = {gen.UAPI_NAMES[k] for k in gen.IFACE_KEYS_20}
+    extra = "\n".join(
+        line for line in gen.to_uapi(params).splitlines() if line.partition("=")[0] not in keys
+    )
+    return gen.to_env(params), native, extra
+
+
+def start(stack, item, mtu, native, extra, envfile, two):
+    iface, unit, port = item["iface"], item["unit"], item["port"]
+    gateway = ipaddress.ip_network(item["net"])[1]
+    key = aw.run("awg", "genkey").stdout.strip()
+    require(key and aw.run("awg", "pubkey", data=key + "\n").stdout.strip(), "Ошибка создания ключа")
+    conf = f"[Interface]\nPrivateKey = {key}\nAddress = {gateway}/24\nListenPort = {port}\nMTU = {mtu}\n{native}\n"
+    files = {".conf": conf}
+    if not two:
+        files[".env"] = f"SUBNET={item['net']}\nPORT={port}\nMTU={mtu}\nNAT=0\nDNS={item['dns']}\n"
+        files[".v3"] = extra + "\n"
+    for ext, value in files.items():
+        path = aw.ETC / (iface + ext)
+        require(not os.path.lexists(path), "Конфигурация уже существует")
+        aw.replace(stack, path, value.encode())
+    stack.callback(aw.stop_new, unit)
+    aw.run("systemctl", "enable", "--now", unit)
+    aw.run("systemctl", "is-active", "--quiet", unit)
+    require(
+        aw.run("awg", "show", iface, "listen-port").stdout.strip() == str(port),
+        "Не подтверждён порт AWG",
+    )
+    links = json.loads(aw.run("ip", "-j", "-4", "addr", "show", "dev", iface).stdout)
+    require(
+        any(
+            a["local"] == str(gateway) and a["prefixlen"] == 24
+            for link in links
+            for a in link["addr_info"]
+        ),
+        "Не подтверждён адрес AWG",
+    )
+    if two:
+        aw.run(
+            sys.executable,
+            aw.DEST / "awg2-verify-profile.py",
+            envfile,
+            aw.ETC / (iface + ".conf"),
+            iface,
+        )
+    else:
+        aw.run(sys.executable, aw.DEST / "awg3-uapi.py", "verify", iface, aw.ETC / (iface + ".v3"))
+
+
+def install(plan):
+    two = plan["kind"] == "awg2"
+    suffix = plan["suffix"]
+    mtu = 1320 if two else 1380
+    aw.ETC.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state = aw.ETC / "services.env"
+    original = state.read_text() if state.exists() else "MODE=parallel\nLAYER2=0\nLAYER3=0\n"
+    fields = {
+        "LAYER" + (suffix or "2"): 1,
+        "MTU" + suffix: mtu,
+        "AWG_ENDPOINT" + (suffix or "2"): plan["host"],
+    }
+    sp.run(["bash", DEPS, "--component-deps", "2" if two else "31"], check=True)
+    with ExitStack() as undo:
+        deploy_tools(undo, two)
+        env, native, extra = profile(two, mtu)
+        stem = aw.ETC / ("obfuscation" + suffix)
+        envfile = stem.with_suffix(".env")
+        aw.replace(undo, envfile, (env + "\n").encode())
+        meta = f"META_PRESET=medium\nMETA_TEMPLATE=auto\nMETA_FP=chrome\nMETA_HOST=\nMETA_MTU={mtu}\n"
+        aw.replace(undo, stem.with_suffix(".meta"), meta.encode())
+        if not (aw.ETC / "server_host").exists():
+            aw.replace(undo, aw.ETC / "server_host", (plan["host"] + "\n").encode())
+        for item in plan["services"]:
+            prefix = item["prefix"] + "_"
+            split = int(prefix.startswith("AZ"))
+            for k, v in dict(
+                IFACE=item["iface"],
+                PORT=item["port"],
+                DNS=item["dns"],
+                SPLIT=split,
+                SUBNET=item["net"].rsplit(".", 1)[0],
+            ).items():
+                fields[prefix + k] = v
+            if not split and "," in item["dns"]:
+                fields[prefix + "DNS_AUTO"] = item["dns"]
+            start(undo, item, mtu, native, extra, envfile, two)
+        updated = aw.merge_state(original, fields)
+        if suffix == "3" and "LAYER2=" not in original and state.exists():
+            updated = aw.merge_state(updated, {"LAYER2": 1})
+        aw.replace(undo, state, updated.encode())
+        saved = aw.DEST / "install-state.env"
+        enabled = aw.read_state(state)
+        version = (
+            "both"
+            if enabled.get("LAYER2", "1") == "1" and enabled.get("LAYER3") == "1"
+            else "2"
+            if two
+            else "3"
+        )
+        original_install = saved.read_text() if saved.exists() else "AWG_BOT_INSTALL=1\n"
+        aw.replace(undo, saved, aw.merge_state(original_install, {"AWG_VER": version}).encode())
+        timer = "awg-expire.timer"
+        if not state_before_timer(timer):
+            undo.callback(aw.run, "systemctl", "disable", "--now", timer, check=False)
+            aw.run("systemctl", "enable", "--now", timer)
+        undo.pop_all()
+
+
+def state_before_timer(timer):
+    return any(
+        aw.run("systemctl", cmd, "--quiet", timer, check=False).returncode == 0
+        for cmd in ("is-enabled", "is-active")
+    )

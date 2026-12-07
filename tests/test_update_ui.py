@@ -72,7 +72,7 @@ class UpdateUI(unittest.TestCase):
         (self.root / ".layer-rev").write_text("a"*40)
         os.utime(self.root / ".layer-rev", (1704067200, 1704067200))
         with patch.object(b, "VLESS", str(self.root / "az-vless")), patch.object(b.os, "access", return_value=True), patch.object(b, "run", return_value=(0, "Xray 26.11.9 (Xray)", "")):
-            self.assertIn("Слой · 202401010000", b.versions())
+            self.assertIn("AZ-Hub · 202401010000", b.versions())
             self.assertIn("Xray · 26.11.9", b.versions())
         self.assertEqual(b.run(["sh", "-c", 'test -z "$AWG_BOT_TOKEN$AWG_BOT_ADMINS"'])[0], 0)
 

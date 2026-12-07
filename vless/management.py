@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("awg_stats.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("awg_stats.py", "az_clients.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):
@@ -185,9 +185,11 @@ def deploy(files, start_bot, existing):
 
 def install(args):
     az = BIN / "az-vless"
-    require(os.access(az, os.X_OK), "Сначала установите VLESS через bash install.sh --vless")
-    help_text = sp.run([az, "stats", "--help"], capture_output=True, timeout=10).stdout
-    require(b"--record" in help_text, "Сначала обновите старый модуль через --vless-update")
+    page_only = getattr(args, "page_tools", False)
+    if not page_only:
+        require(os.access(az, os.X_OK), "Сначала установите VLESS через bash install.sh --vless")
+        help_text = sp.run([az, "stats", "--help"], capture_output=True, timeout=10).stdout
+        require(b"--record" in help_text, "Сначала обновите старый модуль через --vless-update")
     bot_unit = UNITS / BOT
     original = bot_unit.read_bytes() if bot_unit.is_file() else None
     existing = original is not None
@@ -201,6 +203,9 @@ def install(args):
     else:
         print("Можно подключить Telegram-бота отдельно. Для нового бота могут понадобиться python3-venv и зависимости.")
     files = {DEST / name: ((ROOT / "overlay/bin" / name).read_bytes(), 0o755) for name in SCRIPTS}
+    import runpy
+    bundle = runpy.run_path(str(ROOT / "overlay/bin/component_bundle.py"))
+    files[DEST / "components.pyz"] = (bundle["build"](ROOT), 0o600)
     if not AWG.exists() and not (DEST / ".layer-branch").exists():
         files[DEST / ".vless-tools"] = (b"standalone\n", 0o600)
     for name in ("awg-stats.service", TIMER):
@@ -236,6 +241,8 @@ def install(args):
         require(original == current and not (env in files and env.exists()),
                 "Настройки бота изменились. Повторите запуск")
         deploy(files, start, existing)
+    if page_only:
+        return
     # ingest-vless takes the same lock. Run it only after releasing ours.
     if sp.run([az, "stats", "--record"], capture_output=True, timeout=20).returncode:
         raise ValueError("Инструменты установлены, но первый опрос не удался. Проверьте az-vless stats --record")
@@ -244,6 +251,7 @@ def install(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--page-tools",action="store_true",help="Управление клиентами без требования VLESS")
     parser.add_argument("--plan", action="store_true", help="показать план без записи")
     parser.add_argument("--yes", action="store_true", help="обновить инструменты без подтверждения")
     parser.add_argument("--bot", action="store_true", help="также подключить нового бота, если его ещё нет")

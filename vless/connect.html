@@ -14,6 +14,7 @@ main{max-width:530px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
 header,footer{padding:0 5px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
 .mark{flex:none;background:var(--button);color:white;border-radius:17px;padding:11px;display:flex}
+.page-icon{flex:none;border-radius:30%;object-fit:cover}
 h1{font-size:clamp(21px,5.6vw,28px);line-height:1.2;overflow-wrap:anywhere;margin:3px 0}
 small,footer,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
 small{font-weight:600}
@@ -31,20 +32,54 @@ button,.open{cursor:pointer;font-weight:600}
 button[aria-pressed=true]{color:var(--brand);background:var(--soft);border-color:var(--brand)}
 :focus-visible{outline:3px solid var(--brand);outline-offset:2px}
 .open{display:block;text-align:center;text-decoration:none;background:var(--button);color:#fff;border:0;margin:22px 0 10px;padding:13px}
+summary{cursor:pointer;font-weight:600;padding:12px 0}
+#files a{flex:1 1 140px;text-align:center;border:1px solid var(--line);border-radius:11px;padding:12px;text-decoration:none;font-weight:600}
+#files a:hover{background:var(--soft)}
+#picker{margin-bottom:12px;padding-block:12px}
+#picker label{margin-top:0}
+#native h2{margin:0;font-size:20px}
+#nativeApp .open{margin-bottom:9px}
+#nativeApp:not([hidden])+#nativeFiles .open{margin-top:9px;background:var(--paper);color:inherit;border:1px solid var(--line)}
+#nativeKey{font-size:16px;margin-top:8px}
+#nativeQR{text-align:center;margin-top:15px}
+#nativeCode{width:min(100%,300px);height:auto;image-rendering:pixelated}
 #qr{text-align:center;margin-top:16px}
 #code{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
 p{margin:10px 0 0}
 footer{margin-top:16px}
 #status{color:var(--green)}
+#description{white-space:pre-wrap}
 #manual input{font-size:16px}
 [hidden]{display:none!important}
 </style>
 <main>
 <header>
 <div class="mark"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M16 2 28 7v8c0 7-5 12-12 15C9 27 4 22 4 15V7Z"/><path d="m10 16 4 4 8-9"/></svg></div>
-<div><small>Подключение VPN</small><h1 id="title">AntiZapret</h1><small id="client" hidden></small></div>
+<div><small>Подключение VPN</small><h1 id="title">AntiZapret</h1><small id="client" hidden></small><p id="description" hidden></p></div>
 </header>
 <noscript>Включите JavaScript или запросите отдельную подписку у администратора.</noscript>
+<section id="picker" hidden>
+<label for="bundle">Выберите подключение</label><select id="bundle"></select>
+</section>
+<section id="native" hidden>
+<h2 id="nativeTitle"></h2>
+<p id="nativeMode"></p>
+<p id="nativeExpiry"></p>
+<div id="variants" hidden>
+<label for="variant">Маскировка AmneziaWG 3.1</label><select id="variant"></select>
+<p>Начните с выданного варианта. Если связь нестабильна, попробуйте другой. Все варианты используют один ключ, поэтому подключайте только один одновременно.</p>
+</div>
+<div id="nativeApp" hidden>
+<a class="open" id="nativeOpen" rel="noreferrer">Открыть в AmneziaVPN</a>
+<button id="nativeCopy">Скопировать ключ</button>
+<input id="nativeKey" aria-label="Ключ AmneziaVPN" readonly hidden autocomplete="off" spellcheck="false">
+<p id="nativeStatus" role="status"></p>
+</div>
+<div id="nativeFiles"></div>
+<button id="nativeToggle" aria-controls="nativeQR" aria-expanded="false" hidden>Показать QR</button>
+<div id="nativeQR" hidden><img id="nativeCode" alt="QR-код конфигурации"></div>
+<p id="nativeHelp" role="status"></p>
+</section>
 <section id="panel" hidden>
 <dl>
 <div><dt>Доступ</dt><dd id="expires"></dd></div>
@@ -53,8 +88,8 @@ footer{margin-top:16px}
 </dl>
 <div class="label" id="appLabel">Приложение</div>
 <div class="row" id="apps" role="group" aria-labelledby="appLabel"></div>
-<label for="scope">Профили</label><select id="scope"></select>
-<label for="transport">Подключение</label><select id="transport"></select>
+<label id="scopeLabel" for="scope">Профили</label><select id="scope"></select>
+<label id="transportLabel" for="transport">Транспорт</label><select id="transport"></select>
 <p id="hint"></p>
 <a class="open" id="open">Добавить подписку</a>
 <div class="row"><button id="copy">Скопировать ссылку</button><button id="toggle" aria-controls="qr" aria-expanded="false">Показать QR</button></div>
@@ -62,6 +97,11 @@ footer{margin-top:16px}
 <div id="manual" hidden><label for="url">Ссылка для ручного импорта</label><input id="url" readonly></div>
 <div id="qr" hidden><img id="code" alt="QR-код выбранной подписки"><p id="scan"></p></div>
 <p id="help"></p>
+<div id="download" hidden>
+<details><summary>Скачать JSON</summary>
+<div class="row" id="files"></div>
+<p>Файл для выбранного приложения. После изменения настроек его нужно скачать заново.</p></details>
+</div>
 </section>
 <footer>Это личная ссылка. Каждый, у кого она есть, может пользоваться вашим доступом.</footer>
 </main>
@@ -77,105 +117,300 @@ const qrLibrary=(()=>{
  const page=/*@PAGE@*/null
  const el=id=>document.getElementById(id)
  const appNames={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box'}
- const entries={tcp:'TCP REALITY',xhttp:'XHTTP REALITY',tls:'XHTTP TLS'}
+ const entries={all:'Все доступные · выбор в приложении',tcp:'TCP REALITY',xhttp:'XHTTP REALITY',tls:'XHTTP TLS'}
  const modes={az:'AntiZapret',both:'AntiZapret + полный VPN',vpn:'Только полный VPN'}
  const hints={az:'Через VPN идут только выбранные сайты.',both:'В приложении можно переключаться между AntiZapret и полным VPN.',vpn:'Весь трафик внутри VPN идёт через сервер.'}
  const unique=xs=>[...new Set(xs)]
- const apps=Object.keys(appNames).filter(a=>page.choices.some(row=>row[0]===a))
- let app=apps[0],scan='',revision=0
+ let revision=0,keyRevision=0
  const entry=el('transport'),mode=el('scope')
  el('title').textContent=page.title
+ if(page.description){
+  el('description').textContent=page.description
+  el('description').hidden=false
+ }
  if(page.client){
   el('client').textContent='Профиль · '+page.client
   el('client').hidden=false
  }
- el('expires').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'short'}):'Бессрочно'
- function size(n){
-  let i=0
-  while(n>=1024&&i<4){n/=1024;i++}
-  return n.toLocaleString('ru-RU',{maximumFractionDigits:1})+' '+['Б','КБ','МБ','ГБ','ТБ'][i]
+ const bundles=page.bundles||[page]
+ const picker=el('bundle')
+ if(bundles.length>1){
+  picker.replaceChildren(...bundles.map((b,i)=>new Option(b.label,String(i))))
+  el('picker').hidden=false
+  picker.onchange=()=>select(bundles[Number(picker.value)])
  }
- if(page.usage){
-  const {up,down,limit}=page.usage
-  el('usageLabel').textContent='Использовано'
-  el('usage').textContent=size(up+down)+' из '+size(limit)
-  el('meter').max=limit
-  el('meter').value=up+down
-  el('meter').hidden=false
- }
- function options(select,values,names,preferred){
-  select.replaceChildren(...values.map(v=>new Option(names[v],v)))
-  select.value=values.includes(preferred)?preferred:values[0]
-  select.disabled=values.length===1
- }
- function hideQR(){
-  el('qr').hidden=true
-  el('toggle').setAttribute('aria-expanded','false')
-  el('toggle').textContent='Показать QR'
- }
- function update(){
-  revision++
-  hideQR()
-  el('manual').hidden=true
-  el('status').textContent=''
-  const row=page.choices.find(([a,t,s])=>a===app&&t===entry.value&&s===mode.value)
-  const link=row[3]
-  let raw=link,deep
-  if(app==='singbox'){
-   deep=link
-   raw=new URL(link).searchParams.get('url')
-  }else if(app==='happ'){
-   deep='happ://add/'+raw
-  }else{
-   // v2rayNG 2.4.5 decodes the URL twice. Preserve the encoded group name.
-   deep='v2rayng://install-config?url='+encodeURIComponent(raw.replaceAll('%','%25'))
+ // Match the native AWG exporter's compact QR. Only the hex digits of
+ // I1 may change case. Keep DNS, packet syntax, base64 keys and every route.
+ function compactConfig(text){
+  const lines=[]
+  for(const line of text.split(/\r?\n/)){
+   if(!line.trim()||line.trimStart().startsWith('#'))continue
+   const match=line.match(/^[ \t]*([A-Za-z][A-Za-z0-9]*)[ \t]*=(.*)$/)
+   if(!match){lines.push(line);continue}
+   const key=match[1],value=match[2].trim()
+   if(key==='AllowedIPs'&&value!=='0.0.0.0/0, ::/0'){
+    lines.push('AllowedIPs = '+value.split(',').map(a=>a.trim()).join(','))
+   }else if(['DNS','I1','AllowedIPs'].includes(key))lines.push(line)
+   else lines.push(key+'='+value)
   }
-  scan=app==='singbox'?deep:raw
-  el('url').value=raw
-  el('open').href=deep
-  el('open').textContent='Открыть в '+appNames[app]
-  el('hint').textContent=hints[mode.value]
-  el('scan').textContent='Отсканируйте код в '+appNames[app]+'.'
-  el('help').textContent=app==='singbox'?'Если приложение не открылось, создайте удалённый профиль по ссылке или отсканируйте QR.':'Если приложение не открылось, добавьте подписку по ссылке. После импорта обновите её в приложении.'
+  return lines.join('\n')+'\n'
  }
- function chooseTransport(){
-  options(entry,page.choices.filter(([a,t,s])=>a===app&&s===mode.value).map(r=>r[1]),entries,entry.value)
-  update()
+ function configQR(text){
+  const {generate,mode}=qrLibrary
+  const bytes=s=>new TextEncoder().encode(s)
+  // Version 40-L holds 2953 bytes. Keep the original if it fits.
+  if(bytes(text).length<=2953)return generate(text)
+  if(!text.trimStart().startsWith('[Interface]')||!text.includes('[Peer]'))throw Error('format')
+  for(const candidate of [text,compactConfig(text)]){
+   // A single QR cannot hold more than 7089 characters even in numeric mode.
+   if(candidate.length>7089)continue
+   const hex=/^[ \t]*I1[ \t]*=[ \t]*<b 0x((?:[a-fA-F0-9]{2})+)>[ \t]*\r?$/m.exec(candidate)
+   let optimized=candidate
+   if(hex){
+    const start=hex.index+hex[0].indexOf('0x')+2
+    const left=candidate.slice(0,start),right=candidate.slice(start+hex[1].length)
+    const digits=hex[1].toUpperCase()
+    try{
+     return generate(mode.multi(mode.bytes(bytes(left)),mode.alphaNumeric(digits),mode.bytes(bytes(right))))
+    }catch{
+     // Automatic segmentation can also compress numeric parts of route lists.
+     optimized=left+digits+right
+    }
+   }
+   try{return generate(optimized)}catch{}
+  }
+  return null
  }
- function chooseApp(a){
-  app=a
-  for(const b of el('apps').children)b.setAttribute('aria-pressed',String(b.value===a))
-  const scopes=unique(page.choices.filter(r=>r[0]===app).map(r=>r[2]))
-  options(mode,Object.keys(modes).filter(s=>scopes.includes(s)),modes,mode.value||'both')
-  chooseTransport()
+ function clearKey(){
+  keyRevision++
+  el('nativeApp').hidden=true
+  el('nativeOpen').removeAttribute('href')
+  el('nativeCopy').onclick=null
+  el('nativeKey').hidden=true
+  el('nativeKey').value=''
+  el('nativeStatus').textContent=''
  }
- for(const a of apps){
-  const b=document.createElement('button')
-  b.textContent=appNames[a];b.value=a;b.onclick=()=>chooseApp(a)
-  el('apps').append(b)
- }
- entry.onchange=update
- mode.onchange=chooseTransport
- el('copy').onclick=async()=>{
-  const current=revision
+ async function loadKey(token){
+  clearKey()
+  if(!token)return
+  const current=keyRevision
   try{
-   await navigator.clipboard.writeText(el('url').value)
-   if(current===revision)el('status').textContent='Ссылка скопирована'
+   const response=await fetch(new URL(token,location.href).href,{cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'})
+   if(!response.ok)throw Error()
+   const key=await response.text()
+   if(current!==keyRevision||!/^vpn:\/\/[A-Za-z0-9_-]+$/.test(key))return
+   el('nativeOpen').href=key
+   el('nativeStatus').textContent='Если приложение не открылось, скопируйте ключ и вставьте его в AmneziaVPN.'
+   el('nativeCopy').onclick=async()=>{
+    try{
+     await navigator.clipboard.writeText(key)
+     if(current===keyRevision)el('nativeStatus').textContent='Ключ скопирован. Вставьте его в AmneziaVPN.'
+    }catch{
+     if(current!==keyRevision)return
+     const field=el('nativeKey')
+     field.value=key
+     field.hidden=false
+     field.select()
+     el('nativeStatus').textContent='Скопируйте выделенный ключ и вставьте его в AmneziaVPN.'
+    }
+   }
+   el('nativeApp').hidden=false
   }catch{
-   if(current!==revision)return
-   el('manual').hidden=false;el('url').select()
-   el('status').textContent='Скопируйте выделенную ссылку'
+   if(current===keyRevision)el('nativeHelp').textContent='Ключ AmneziaVPN недоступен. Скачайте файл .conf.'
   }
  }
- el('toggle').onclick=()=>{
-  if(!el('qr').hidden){hideQR();return}
-  try{el('code').src=qrLibrary.generate(scan).toDataURL({scale:8,off:[255,255,255,255]})}
-  catch{el('status').textContent='QR недоступен. Скопируйте ссылку.';return}
-  el('qr').hidden=false
-  el('toggle').setAttribute('aria-expanded','true')
-  el('toggle').textContent='Скрыть QR'
+ function select(page){
+  clearKey()
+  revision++
+  el('panel').hidden=true
+  el('native').hidden=true
+  el('nativeToggle').setAttribute('aria-expanded','false')
+  el('nativeQR').hidden=true
+  el('nativeCode').removeAttribute('src')
+  el('code').removeAttribute('src')
+  el('qr').hidden=true
+  el('url').value=''
+  if(page.file){
+   el('native').hidden=false
+   el('nativeTitle').hidden=bundles.length>1
+   el('nativeTitle').textContent=page.label
+   el('nativeMode').textContent=hints[page.mode]
+   el('nativeExpiry').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU'):''
+   const openvpn=page.format==='ovpn'
+   const help=openvpn?'Импортируйте файл .ovpn в приложение OpenVPN.':'Импортируйте файл .conf в '+(page.format==='wg'?'WireGuard.':'AmneziaWG.')
+   el('nativeHelp').textContent=help
+   const link=document.createElement('a')
+   link.className='open'
+   link.href=new URL(page.file,location.href).href
+   link.download=''
+   link.textContent=openvpn?'Скачать .ovpn':'Скачать .conf'
+   el('nativeFiles').replaceChildren(link)
+   const toggle=el('nativeToggle')
+   const variants=Object.entries(page.variants||{})
+   el('variants').hidden=!variants.length
+   const variant=el('variant')
+   const names={default:'Стандартный',testa:'Имитация QUIC',testb:'Имитация DNS',testc:'Случайный пакет'}
+   const issued=names[page.issued]?names[page.issued]+' · выданный вариант':'Выданный вариант'
+   variant.replaceChildren(new Option(issued,page.file),...variants.map(([k,v])=>new Option(names[k]||'Другой вариант',v)))
+   loadKey(page.amnezia?.[''])
+   variant.onchange=()=>{
+    revision++
+    link.href=new URL(variant.value,location.href).href
+    const preset=variants.find(([,token])=>token===variant.value)?.[0]||''
+    loadKey(page.amnezia?.[preset])
+    el('nativeToggle').setAttribute('aria-expanded','false')
+    el('nativeQR').hidden=true
+    el('nativeCode').removeAttribute('src')
+    toggle.textContent='Показать QR'
+    el('nativeHelp').textContent=help
+   }
+   toggle.hidden=openvpn
+   toggle.textContent='Показать QR'
+   toggle.onclick=async()=>{
+    if(!el('nativeQR').hidden){
+     el('nativeToggle').setAttribute('aria-expanded','false')
+     el('nativeQR').hidden=true
+     toggle.textContent='Показать QR'
+     return
+    }
+    const current=++revision
+    let failure="Не удалось загрузить конфиг. Обновите страницу и повторите попытку."
+    try{
+     const response=await fetch(link.href,{cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'})
+     if(!response.ok)throw Error()
+     const text=await response.text()
+     if(current!==revision)return
+     failure='Не удалось построить QR. '+help
+     const matrix=configQR(text)
+     if(!matrix){
+      el('nativeHelp').textContent='Конфиг слишком большой для одного QR. Скачайте .conf или откройте его в приложении.'
+      return
+     }
+     el('nativeHelp').textContent=help
+     el('nativeCode').src=matrix.toDataURL({scale:8,off:[255,255,255,255]})
+     toggle.setAttribute('aria-expanded','true')
+     el('nativeQR').hidden=false
+     toggle.textContent='Скрыть QR'
+    }catch{
+     if(current===revision)el('nativeHelp').textContent=failure
+    }
+   }
+   return
+  }
+  const choices=[...(page.combined||[]),...page.choices]
+  const apps=Object.keys(appNames).filter(a=>choices.some(row=>row[0]===a))
+  let app=apps[0],scan=''
+  el('apps').replaceChildren()
+  el('usageLabel').textContent='Трафик'
+  el('usage').textContent='Без лимита'
+  el('meter').hidden=true
+  mode.replaceChildren()
+  entry.replaceChildren()
+  el('expires').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'short'}):'Бессрочно'
+  function size(n){
+   let i=0
+   while(n>=1024&&i<4){n/=1024;i++}
+   return n.toLocaleString('ru-RU',{maximumFractionDigits:1})+' '+['Б','КБ','МБ','ГБ','ТБ'][i]
+  }
+  if(page.usage){
+   const {up,down,limit}=page.usage
+   el('usageLabel').textContent='Использовано'
+   el('usage').textContent=size(up+down)+' из '+size(limit)
+   el('meter').max=limit
+   el('meter').value=up+down
+   el('meter').hidden=false
+  }
+  function options(select,values,names,preferred){
+   select.replaceChildren(...values.map(v=>new Option(names[v],v)))
+   select.value=values.includes(preferred)?preferred:values[0]
+   select.disabled=values.length===1
+  }
+  function hideQR(){
+   el('qr').hidden=true
+   el('toggle').setAttribute('aria-expanded','false')
+   el('toggle').textContent='Показать QR'
+  }
+  function update(){
+   revision++
+   hideQR()
+   el('manual').hidden=true
+   el('status').textContent=''
+   const row=choices.find(([a,t,s])=>a===app&&t===entry.value&&s===mode.value)
+   const files=page.files?.[row.slice(0,3).join('-')]||{}
+   const downloads=row[4]||Object.entries(files).map(([scope,token])=>[null,scope,token])
+   el('files').replaceChildren(...downloads.map(([kind,scope,token])=>{
+    const a=document.createElement('a')
+    a.href=new URL(token,location.href).href
+    a.download=''
+    a.textContent=(scope==='az'?'AntiZapret':'VPN (full)')+(kind?' · '+entries[kind]:'')+'.json'
+    return a
+   }))
+   el('download').hidden=!el('files').children.length
+   const link=row[3]
+   let raw=link,deep
+   if(app==='singbox'){
+    deep=link
+    raw=new URL(link).searchParams.get('url')
+   }else if(app==='happ'){
+    deep='happ://add/'+raw
+   }else{
+    // v2rayNG 2.4.5 decodes the URL twice. Preserve the encoded group name.
+    deep='v2rayng://install-config?url='+encodeURIComponent(raw.replaceAll('%','%25'))
+   }
+   scan=app==='singbox'?deep:raw
+   el('url').value=raw
+   el('open').href=deep
+   el('open').textContent='Открыть в '+appNames[app]
+   el('hint').textContent=hints[mode.value]+(entry.value==='all'?' Выберите транспорт в приложении после импорта.':'')
+   el('scan').textContent='Отсканируйте код в '+appNames[app]+'.'
+   el('help').textContent=app==='singbox'?'Если приложение не открылось, создайте удалённый профиль по ссылке или отсканируйте QR.':'Если приложение не открылось, добавьте подписку по ссылке. После импорта обновите её в приложении.'
+  }
+  function chooseTransport(){
+   const kinds=choices.filter(([a,t,s])=>a===app&&s===mode.value).map(r=>r[1])
+   options(entry,kinds,entries,entry.value)
+   entry.hidden=kinds.length===1
+   el('transportLabel').hidden=entry.hidden
+   update()
+  }
+  function chooseApp(a){
+   app=a
+   entry.value=""
+   for(const b of el('apps').children)b.setAttribute('aria-pressed',String(b.value===a))
+   const scopes=unique(choices.filter(r=>r[0]===app).map(r=>r[2]))
+   options(mode,Object.keys(modes).filter(s=>scopes.includes(s)),modes,mode.value||'both')
+   mode.hidden=scopes.length===1
+   el('scopeLabel').hidden=mode.hidden
+   chooseTransport()
+  }
+  for(const a of apps){
+   const b=document.createElement('button')
+   b.textContent=appNames[a];b.value=a;b.onclick=()=>chooseApp(a)
+   el('apps').append(b)
+  }
+  entry.onchange=update
+  mode.onchange=chooseTransport
+  el('copy').onclick=async()=>{
+   const current=revision
+   try{
+    await navigator.clipboard.writeText(el('url').value)
+    if(current===revision)el('status').textContent='Ссылка скопирована'
+   }catch{
+    if(current!==revision)return
+    el('manual').hidden=false;el('url').select()
+    el('status').textContent='Скопируйте выделенную ссылку'
+   }
+  }
+  el('toggle').onclick=()=>{
+   if(!el('qr').hidden){hideQR();return}
+   try{el('code').src=qrLibrary.generate(scan).toDataURL({scale:8,off:[255,255,255,255]})}
+   catch{el('status').textContent='QR недоступен. Скопируйте ссылку.';return}
+   el('qr').hidden=false
+   el('toggle').setAttribute('aria-expanded','true')
+   el('toggle').textContent='Скрыть QR'
+  }
+  chooseApp(app)
+  el('panel').hidden=false
  }
- chooseApp(app)
- el('panel').hidden=false
+ select(bundles[0])
 })()
 </script>

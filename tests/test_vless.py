@@ -613,6 +613,65 @@ class Profiles(unittest.TestCase):
             m.FEED.write_text(json.dumps(data))
             self.assertNotIn("happ", m.subscriptions(c, "alice"))
 
+    def test_app_subscriptions(self):
+        c = dict(self.c, port=443, base="https://sub.example:8443/az", tls_port=8443,
+                 xhttp_port=24443, primary="tls", shared_443="on", update_hours=2,
+                 title="Example", happ_az_flag="CZ", happ_vpn_flag="DE")
+        u = self.u
+        u["transport"] = {"happ": ["safari", True]}
+        def build():
+            return json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        data = build()
+        def get(path):
+            a,b = socket.socketpair()
+            with a,b:
+                b.sendall(f"GET {path} HTTP/1.0\r\n\r\n".encode())
+                feed.Feed(a, ("127.0.0.1", 0), data)
+                a.shutdown(socket.SHUT_WR)
+                with b.makefile("rb") as response:
+                    return response.read().split(b"\r\n\r\n", 1)
+        self.assertEqual(len(data["groups"]), 6)
+        for app in ("happ", "v2rayng"):
+            for scope, modes in (("az", ["az"]), ("vpn", ["vpn"]), ("both", ["az","vpn"])):
+                path = m.mobile_path(c,u,f"app-{app}-{scope}")
+                url = m.app_link(c,u,data,app,scope)[app]
+                self.assertEqual(url.split("#")[0], "https://sub.example/az"+path)
+                headers, raw = get(path)
+                self.assertIn(b"Profile-Update-Interval: 2",headers)
+                self.assertIn(b"Profile-Title: ",headers)
+                self.assertEqual(b"dns-from-json-enable" in headers,app=="happ")
+                items = json.loads(raw)
+                self.assertEqual(len(items),3*len(modes))
+                self.assertEqual(len({x["remarks"] for x in items}),len(items))
+                if scope != "both":
+                    self.assertNotIn(u["vpn" if scope=="az" else "az"],str(items))
+                page = data["pages"][m.mobile_path(c,u,"page-"+scope)]
+                row, = [r for r in page["combined"] if r[:3]==[app,"all",scope]]
+                self.assertEqual(row[3],url)
+                self.assertEqual(len(row[4]),len(items))
+                for profile,(kind,mode,token) in zip(items,row[4]):
+                    self.assertEqual(json.loads(get("/"+token)[1]),profile)
+                    self.assertIn(u[mode],str(profile))
+                    self.assertTrue(profile["remarks"].endswith({"tcp":"TCP REALITY","tls":"XHTTP TLS","xhttp":"XHTTP REALITY"}[kind]))
+                    stream=profile["outbounds"][0]["streamSettings"]
+                    self.assertEqual(stream["security"],"tls" if kind=="tls" else "reality")
+                    if app=="happ":
+                        self.assertEqual(stream[stream["security"]+"Settings"]["fingerprint"],"safari")
+                self.assertEqual(row[4][0][0],"tls")
+        az = data["pages"][m.mobile_path(c,u,"page-az")]
+        self.assertEqual({r[2] for r in az["combined"]},{"az"})
+        self.assertNotIn(m.mobile_path(c,u,"app-happ-both"),str(az))
+        self.assertEqual(m.app_link(c,u,data,"singbox","both"),{})
+        stable = m.mobile_path(c,u,"app-happ-az")
+        c.pop("xhttp_port")
+        data = build()
+        self.assertEqual(len(json.loads(get(stable)[1])),2)
+        data["groups"][stable]["expires"]=1
+        self.assertIn(b"404",get(stable)[0])
+        u["token"]="d"*64
+        data=build()
+        self.assertIn(b"404",get(stable)[0])
+
     def test_private_connection_pages(self):
         c, user = self.c, self.u
         def build():
@@ -631,10 +690,10 @@ class Profiles(unittest.TestCase):
         self.assertNotIn(m.mobile_path(c, user, "happ"), str(page))
         self.assertNotIn(m.mobile_path(c, user, "vpn"), str(page))
         page["title"] = "</script><b>unsafe"
-        def fetch(method):
+        def fetch(method, path=paths["az"]):
             a, b = socket.socketpair()
             with a, b:
-                b.sendall(f"{method} {paths['az']} HTTP/1.0\r\n\r\n".encode())
+                b.sendall(f"{method} {path} HTTP/1.0\r\n\r\n".encode())
                 feed.Feed(a, ("127.0.0.1", 0), data)
                 a.shutdown(socket.SHUT_WR)
                 with b.makefile("rb") as response:
@@ -646,7 +705,24 @@ class Profiles(unittest.TestCase):
         self.assertNotIn(b"</script><b>unsafe", body)
         self.assertNotIn(b"@NONCE@", body)
         self.assertEqual(fetch("HEAD").split(b"\r\n\r\n", 1)[1], b"")
+        for scope, path in paths.items():
+            for key, files in data["pages"][path]["files"].items():
+                grant = key.split("-")[-1]
+                self.assertEqual(set(files), {"az", "vpn"} if grant == "both" else {grant})
+                for mode, token in files.items():
+                    h, raw = fetch("GET", "/" + token).split(b"\r\n\r\n", 1)
+                    self.assertIn(b"Content-Disposition: attachment", h)
+                    self.assertIn(b"no-store", h)
+                    self.assertIsInstance(json.loads(raw), dict)
+                    self.assertIn(user[mode].encode(), raw)
+                    self.assertNotIn(user["vpn" if mode == "az" else "az"].encode(), raw)
+                    self.assertNotIn(b"_ref", raw)
+                    if mode == "vpn":
+                        self.assertNotIn(token.encode(), body)
+        token = page["files"]["happ-tcp-az"]["az"]
+        self.assertIn(b"404", fetch("GET", "/" + token + "?mode=vpn"))
         page["expires"] = 1
+        self.assertIn(b"404", fetch("GET", "/" + token))
         self.assertIn(b"404", fetch("GET"))
         user["token"] = p.new_user()["token"]
         self.assertTrue(set(paths.values()).isdisjoint(build()["pages"]))
@@ -672,7 +748,7 @@ class Profiles(unittest.TestCase):
                 msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
                 expected = [("add", "alice", "--days", "7"), ("subscriptions", "alice", "--page", "az")]
                 if not page:
-                    expected.append(("subscriptions", "alice", "--happ", "az"))
+                    expected.append(("subscriptions", "alice", "--app", "happ", "--access", "az"))
                 self.assertEqual([x.args for x in call.await_args_list], expected)
                 if links:
                     self.assertEqual(link.await_args.args[-1], links["page" if page else "happ"])
@@ -686,7 +762,7 @@ class Profiles(unittest.TestCase):
                               text="alice", answer=AsyncMock())
         with (patch.object(bot, "vl_call", AsyncMock()), patch.object(bot, "kb"),
               patch.object(bot, "vl_page_link", AsyncMock(return_value=False)),
-              patch.object(bot, "vl_happ", AsyncMock(side_effect=RuntimeError)),
+              patch.object(bot, "vl_default", AsyncMock(side_effect=RuntimeError)),
               patch.object(bot, "menu_header", return_value="home"),
               patch.object(bot, "main_menu", return_value="keyboard")):
             asyncio.run(bot.vl_name(msg, AsyncMock()))
@@ -1017,6 +1093,66 @@ class Profiles(unittest.TestCase):
         args = m.parser().parse_args(["settings", "--xhttp-tls-port", "9443"])
         self.assertTrue(options.impact(c, options.change(c, args, 1), args)["confirm"])
 
+    def test_disable_reality_keeps_tls_and_credentials(self):
+        args = m.parser().parse_args(["settings", "--disable-reality"])
+        with self.assertRaises(ValueError):
+            options.change(self.c, args, 1)
+        for shared in ("off", "on", "keep", "only"):
+            old = dict(self.c, port=443, old_ports=[28443], xhttp_port=24443, tls_port=8443,
+                       base="https://sub.example:8443/az", shared_443=shared, primary="tcp")
+            options.schedule(old, 3, 1)
+            c = options.change(old, args, 1)
+            self.assertTrue(options.impact(old, c, args)["confirm"])
+            self.assertEqual(c["sid_days"], 0)
+            self.assertEqual(c["private"], old["private"])
+            self.assertEqual(c["users"], old["users"])
+            self.assertEqual(p.inputs(c), {"tls": 8443})
+            self.assertEqual(p.public_ports(c), [] if shared=="off" else [443])
+            self.assertEqual(p.advertised(c)["base"], p.advertised(old)["base"])
+            generated = units.units(c)
+            self.assertNotIn(units.XSOCKET, generated)
+            if shared == "off":
+                self.assertNotIn(m.ENTRY, generated)
+            else:
+                self.assertIn("--https-only", generated[m.PROXY])
+                self.assertNotIn("28443", generated[m.ENTRY])
+            restore = m.parser().parse_args(["settings", "--port", "443", "--primary", "tcp"])
+            restored = options.change(c, restore, 2)
+            self.assertNotIn("--https-only", units.units(restored)[m.PROXY])
+            self.assertIn("realitySettings", json.dumps(p.server(restored)))
+
+    def test_shared_https_preserves_endpoints_and_rejects_sni_collisions(self):
+        base = "https://sub.example:8443/az"
+        c = dict(self.c, port=443, base=base, tls_port=9443)
+        def switch(old, mode):
+            args = m.parser().parse_args(["settings", "--shared-443", mode])
+            new = options.change(old, args, 1)
+            p.validate(new)
+            self.assertTrue(options.impact(old, new, args)["confirm"])
+            return new
+        with self.assertRaises(ValueError):
+            switch(c, "only")
+        for overrides in (dict(port=24443), dict(sni="sub.example"),
+                          dict(old_sni=["sub.example"])):
+            with self.assertRaises(ValueError):
+                switch(dict(c, **overrides), "on")
+        shared = switch(c, "on")
+        self.assertEqual((shared["base"], shared["tls_port"]), (base, 9443))
+        self.assertEqual(p.advertised(shared)["base"], "https://sub.example/az")
+        self.assertEqual(p.advertised(shared)["tls_port"], 443)
+        self.assertEqual(p.server(shared), p.server(c))
+        only = switch(shared, "only")
+        keep = switch(only, "keep")
+        self.assertEqual(p.advertised(keep)["base"], base)
+        self.assertEqual(p.advertised(keep)["tls_port"], 9443)
+        self.assertEqual(p.server(switch(keep, "off")), p.server(c))
+        plain = https.render("sub.example", [8443, 10443], 9443, "127.0.0.1:14445")
+        for mode in ("on", "only"):
+            body = https.shared_config(plain, "sub.example", "127.0.0.1:14445", mode)
+            self.assertEqual(https.unpack(body), (plain, mode))
+            self.assertEqual(body.count(b"real_ip_header proxy_protocol;"), 1)
+            self.assertNotIn(b"listen 443 ssl", body)
+
     def test_managed_https_preserves_links_and_rolls_back(self):
         c = dict(self.c, base="https://sub.example:8443/az", xhttp_port=24443)
         with (tempfile.TemporaryDirectory() as td, patch.object(options, "MANAGED", Path(td)/"base"),
@@ -1264,7 +1400,7 @@ class Profiles(unittest.TestCase):
                 asyncio.run(bot.vl_menu(cb, state, action))
                 return [value for row in show.await_args.args[2] for _, value in row]
             self.assertIn("vl:field:xhttp-port", menu("settings"))
-            self.assertIn("XHTTP · TCP 24443", show.await_args.args[1])
+            self.assertIn("XHTTP REALITY · TCP 24443", show.await_args.args[1])
             menu("field:xhttp-port")
             state.update_data.assert_awaited_with(field="xhttp-port")
             state.get_data.return_value = dict(field="xhttp-port")
@@ -1273,11 +1409,19 @@ class Profiles(unittest.TestCase):
                     msg.text = port
                     asyncio.run(bot.vl_setting_input(msg, state))
                     call.assert_awaited_with("settings", "--xhttp-port=" + port, "--prepare", "42")
+            self.assertEqual(menu("download:alice"), ["vl:app-happ-az:alice", "vl:app-v2rayng-az:alice",
+                "vl:app-singbox-az:alice", "vl:appfull:alice", "vl:separate:alice", "vl:user:alice"])
+            self.assertIn("vl:app-v2rayng-both:alice", menu("appfull:alice"))
+            self.assertEqual(menu("separate:alice"), ["vl:tcp:alice", "vl:xhttp:alice", "vl:download:alice"])
+            info.pop("app_subscriptions")  # Previous CLI keeps its original navigation.
             self.assertEqual(menu("download:alice"), ["vl:tcp:alice", "vl:xhttp:alice", "vl:user:alice"])
             self.assertIn("vl:field:subscription-port", menu("settings"))
             self.assertIn("vl:field:only-xhttp", menu("inputs"))
             info["tls_port"] = 8443
             self.assertIn("vl:primary:tls", menu("inputs"))
+            self.assertIn("vl:inputs:disable-reality", menu("inputs"))
+            asyncio.run(bot.vl_menu(cb, state, "inputs:disable-reality"))
+            call.assert_awaited_with("settings", "--disable-reality", "--prepare", "42")
             self.assertIn("vl:tls-xhttp:alice", menu("download:alice"))
             self.assertIn("vl:tls-xhapp:alice", menu("tls-xhttp:alice"))
             info["tls_port"] = 0
@@ -1348,9 +1492,9 @@ class Profiles(unittest.TestCase):
         def read(email):
             return {"alice@az": {"8.8.8.8": "15", "192.168.240.1": "20"},
                     "alice@vpn": {"8.8.8.8": 25, "1.1.1.1": 10}}[email]
-        with patch.object(online, "location", return_value=("A&B", "<City>")) as lookup:
+        with patch.object(online, "locations", return_value={"8.8.8.8": {"isp": "A&B", "city": "<City>"}}) as lookup:
             result = online.client(read, "alice")
-            self.assertEqual(lookup.call_count, 2)
+            lookup.assert_called_once_with(["8.8.8.8", "1.1.1.1"])
             self.assertEqual(result["total"], 2)
             self.assertEqual(result["addresses"][0]["modes"], ["az", "vpn"])
             self.assertEqual(result["addresses"][0]["last"], 25)
@@ -1358,7 +1502,6 @@ class Profiles(unittest.TestCase):
             text = asyncio.run(bot.vl_addresses("alice"))
             self.assertIn("<code>8.8.8.8</code>", text)
             self.assertIn("A&amp;B · &lt;City&gt;", text)
-            self.assertNotIn("DB-IP", text)
             self.assertNotIn("192.168.", text)
         with patch.object(bot, "vl_call", AsyncMock(side_effect=RuntimeError)):
             self.assertIn("недоступны", asyncio.run(bot.vl_addresses("alice")))
@@ -1377,23 +1520,6 @@ class Profiles(unittest.TestCase):
             self.assertLess(text.index("Офлайн"), text.index("Доступ открыт"))
             self.assertFalse(any("online" in (b.callback_data or "")
                                  for row in keyboard.inline_keyboard for b in row))
-
-    def test_geo_failed_download_keeps_both_previous_databases(self):
-        import gzip
-        import online
-        from unittest.mock import MagicMock
-        reader = MagicMock()
-        reader.open_database.return_value.__enter__.return_value.metadata.return_value.database_type = "DBIP-ASN-Lite"
-        files = [io.BytesIO(gzip.compress(b"new")), io.BytesIO(b"broken")]
-        for stream in files:
-            stream.geturl = lambda: "https://download.db-ip.com/free/"
-        with (tempfile.TemporaryDirectory() as tmp, patch.object(online, "GEO", Path(tmp)),
-              patch.dict(sys.modules, maxminddb=reader), patch("urllib.request.urlopen", side_effect=files)):
-            for name in ("asn.mmdb", "city.mmdb"):
-                (Path(tmp) / name).write_bytes(b"old")
-            with self.assertRaises(gzip.BadGzipFile):
-                online.update_geo()
-            self.assertEqual(sorted(path.read_bytes() for path in Path(tmp).iterdir()), [b"old", b"old"])
 
     def test_download_menu_only_lists_formats(self):
         chat = SimpleNamespace(type="private", id=42)
@@ -1516,7 +1642,8 @@ class Profiles(unittest.TestCase):
                 VLESS=sys.executable, kb=lambda rows: rows):
             (Path(tmp)/".vless-tools").touch()
             menu = str(bot.main_menu())
-            for action in ("vl:menu", "info:server", "doctor:run"):
+            self.assertIn("vl:menu", str(bot.component_buttons()))
+            for action in ("component:list", "info:server", "doctor:run"):
                 self.assertIn(action, menu)
             self.assertNotIn("clients:menu", menu)
             Path(bot.SERVICES_ENV).touch()
@@ -1525,9 +1652,9 @@ class Profiles(unittest.TestCase):
     def test_bot_hidden_when_disabled(self):
         with patch.object(bot, "kb", side_effect=lambda rows: rows), patch.object(bot, "layers_available", return_value=(True, False)):
             with patch.object(bot, "VLESS", "/no/such/az-vless"):
-                self.assertNotIn("vl:menu", str(bot.main_menu()))
+                self.assertNotIn("vl:menu", str(bot.component_buttons()))
             with patch.object(bot, "VLESS", sys.executable):
-                self.assertIn("vl:menu", str(bot.main_menu()))
+                self.assertIn("vl:menu", str(bot.component_buttons()))
 
     def test_rollback(self):
         with tempfile.TemporaryDirectory() as td:

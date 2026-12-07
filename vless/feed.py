@@ -5,6 +5,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -13,6 +14,35 @@ import time
 
 
 ETC = Path("/etc/antizapret-vless")
+REGISTRY = Path("/opt/antizapret-awg/client-registry.json")
+
+
+def page_descriptions(data, registry=REGISTRY):
+    """Only explicitly published text crosses into the public response."""
+    pages = data.get("pages", {})
+    for page in pages.values():
+        page.pop("description", None)
+    try:
+        if registry.is_symlink():
+            return
+        saved = json.loads(registry.read_bytes())
+        if saved["version"] != 1:
+            return
+        visible = {}
+        for group in saved["groups"].values():
+            text = group["description"]
+            if not isinstance(text, str) or not 0 < len(text) <= 400:
+                continue
+            for ref in group["public"]:
+                if ref in group["refs"]:
+                    visible[ref] = text
+        for page in pages.values():
+            if page.get("_ref") in visible:
+                page["description"] = visible[page["_ref"]]
+        return any(group.get("share") for group in saved["groups"].values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # An unavailable registry must not break existing links.
+        return
 
 
 def experiments(az, vpn):
@@ -116,7 +146,29 @@ def as_xhttp(profile, port, pair, tls_host=None):
     return profiles.xhttp_profile(profile, port, tls_host)
 
 
+def app_profile(data, group, spec):
+    app, mode, kind = group["target"], spec["mode"], spec["kind"]
+    if mode == "az":
+        template = data["mobile"][app]
+    elif app == "happ":
+        template = data["mobile"]["vpn"] if "mobile" in data else data["happ_vpn"]
+    else:
+        template = data["ng_vpn"]
+    profile = with_id(template, spec["uid"], group)
+    if app == "happ":
+        reality(profile)["fingerprint"] = spec["happ_fp"]
+    pair = spec["transport"]
+    transport(profile, pair)
+    if kind != "tcp":
+        as_xhttp(profile, spec["port"], pair, spec["host"] or None)
+    label = {"tcp": "TCP REALITY", "xhttp": "XHTTP REALITY", "tls": "XHTTP TLS"}[kind]
+    profile["remarks"] += " · " + label
+    return profile
+
+
 def render(data, item):
+    if "profiles" in item:
+        return [app_profile(data, item, spec) for spec in item["profiles"]]
     if item.get("scope") == "vpn":
         return render_full(data, item)
     result = render_base(data, item)
@@ -206,12 +258,22 @@ class Response(BaseHTTPRequestHandler):
 
 
 class Feed(Response):
+    def end_headers(self):
+        if self.server.get("_standalone"):
+            self.send_header("X-AZ-Page", "1")
+        super().end_headers()
+
     def send_page(self, page):
         # No external scripts, fonts, analytics, remote QR service or referrers.
         root = Path(__file__).resolve().parent
         nonce = secrets.token_hex(16)
-        payload = json.dumps(page, ensure_ascii=True).replace("<", "\\u003c")
-        body = (root.joinpath("connect.html").read_text(encoding="utf-8")
+        public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files", "combined", "bundles") if k in page}
+        template = root.joinpath("connect.html").read_text(encoding="utf-8")
+        if "_appearance" in self.server:
+            import page_style
+            template = page_style.decorate(template, public, self.server["_appearance"])
+        payload = json.dumps(public, ensure_ascii=True).replace("<", "\\u003c")
+        body = (template
                 .replace("@NONCE@", nonce)
                 .replace("/*@QR@*/", root.joinpath("lean-qr.js").read_text(encoding="utf-8"))
                 .replace("/*@PAGE@*/null", payload)).encode()
@@ -221,16 +283,81 @@ class Feed(Response):
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
-        self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'; "
+        connect = "connect-src 'self'; " if "bundles" in public else ""
+        self.send_header("Content-Security-Policy", connect + "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'; "
                          f"form-action 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def send_download(self, grant):
+        page = self.server["pages"].get(grant["page"])
+        grouped = "group" in grant
+        item = self.server.get("groups", {}).get(grant["group"]) if grouped else self.server.get(grant["source"])
+        if not page or not item or any(x["expires"] and x["expires"] <= time.time() for x in (page, item)):
+            return self.send_error(404)
+        if grouped:
+            spec = next((s for s in item["profiles"] if s["kind"] == grant["kind"] and s["mode"] == grant["mode"]), None)
+            if not spec:
+                return self.send_error(404)
+            profile = app_profile(self.server, item, spec)
+        elif item.get("target") == "vpn":
+            full = item["download_full"]
+            profile = transport(with_id(self.server["ng_vpn"], full["uid"], full), full["transport"])
+        else:
+            profile = render(self.server, item)
+            if isinstance(profile, list):
+                profile = profile[grant["index"]]
+        body = json.dumps(profile, ensure_ascii=False, indent=2).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Disposition", 'attachment; filename="' + grant["filename"] + '"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def do_GET(self):
+        group = self.server.get("groups", {}).get(self.path)
+        if group:
+            if group["expires"] and group["expires"] <= time.time():
+                return self.send_error(404)
+            return self.send_profile(render(self.server, group), group["target"], group["expires"],
+                                     self.server["titles"], group.get("usage"), group["scope"])
+        download = self.server.get("downloads", {}).get(self.path)
+        if download:
+            return self.send_download(download)
         page = self.server.get("pages", {}).get(self.path)
         if page and (not page["expires"] or page["expires"] > time.time()):
             return self.send_page(page)
+        channel = self.server.get("_share_channel")
+        if channel and re.fullmatch("/[a-f0-9]{64}", self.path) and self.path not in self.server:
+            channel.sendall(self.path[1:].encode("ascii"))
+            with channel.makefile("rb") as stream:
+                name = stream.readline(256)
+                body = stream.read()
+            if not body:
+                return self.send_error(404)
+            if name == b"page\n":
+                return self.send_page(json.loads(body))
+            if not re.fullmatch(rb"[A-Za-z0-9_.@-]+\.(?:conf|ovpn|vpn)\n", name):
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="' + name.strip().decode() + '"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
         item = self.server.get(self.path) if self.path.startswith("/") else None
         if (not item or item.get("target") not in (None, "happ", "v2rayng", "v2rayng-tun", "singbox", "vpn")
                 or (item["expires"] and item["expires"] <= time.time())):
@@ -266,6 +393,58 @@ def preview(path):
             server.handle_request()
 
 
+def share_worker(channel, standalone=False):
+    # The privileged side accepts just one opaque ID. HTTP parsing and responses
+    # stay in the unprivileged child. No request-controlled filename or command.
+    with channel:
+        channel.settimeout(6)
+        try:
+            with channel.makefile("rb") as stream:
+                raw = stream.read(64)
+            if not re.fullmatch(b"[a-f0-9]{64}", raw):
+                return
+            if not standalone:
+                sys.path.insert(0, str(REGISTRY.parent))
+            import az_share
+            result = az_share.resolve(Path("/"), raw.decode("ascii"), standalone=standalone)
+            if result:
+                name, body = result
+                channel.sendall((name or "page").encode("ascii") + b"\n" + body)
+        except Exception:
+            # Fail closed. Exceptions can include private paths or credentials.
+            return
+
+
+def serve(data, shared, standalone=False):
+    import pwd
+    if shared:
+        reader, writer = socket.socketpair()
+        child = os.fork()
+        if child:
+            reader.close()
+            share_worker(writer, standalone)
+            _, status = os.waitpid(child, 0)
+            return os.waitstatus_to_exitcode(status)
+        writer.close()
+        reader.settimeout(7)
+        data["_standalone"] = standalone
+        data["_share_channel"] = reader
+    import page_style
+    data["_appearance"] = page_style.for_request()
+    nobody = pwd.getpwnam("nobody")
+    os.setgroups([])
+    os.setgid(nobody.pw_gid)
+    os.setuid(nobody.pw_uid)
+    try:
+        with socket.socket(fileno=sys.stdin.fileno()) as conn:
+            conn.settimeout(5)
+            Feed(conn, ("127.0.0.1", 0), data)
+    finally:
+        if shared:
+            reader.close()
+    return 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] in ("--happ-experiments", "--happ-tls"):
         toggle(sys.argv[2], sys.argv[3], tls=sys.argv[1] == "--happ-tls")
@@ -276,18 +455,10 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             pass
         sys.exit(0)
-    import pwd
-
     if len(sys.argv) != 1:
         raise SystemExit("Usage: feed.py --happ-experiments NAME on|off or --happ-tls NAME on|firefox|off")
     # Isolated mode (-I) omits the root-owned release directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     data = json.loads((ETC / "feed.json").read_bytes())
     select_experiments(data, ETC / "happ-experiments")
-    nobody = pwd.getpwnam("nobody")
-    os.setgroups([])
-    os.setgid(nobody.pw_gid)
-    os.setuid(nobody.pw_uid)
-    with socket.socket(fileno=sys.stdin.fileno()) as conn:
-        conn.settimeout(5)
-        Feed(conn, ("127.0.0.1", 0), data)
+    sys.exit(serve(data, page_descriptions(data)))

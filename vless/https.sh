@@ -2,12 +2,13 @@
 # Optional HTTPS endpoint for a fresh server. Existing web servers stay manual.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
-domain='' port=8443 plan=0 prepare=0
+domain='' port=8443 plan=0 prepare=0 page=0
 while (($#)); do
     case "$1" in
         --host) domain=${2:?}; shift 2 ;;
         --port) port=${2:?}; shift 2 ;;
         --plan) plan=1; shift ;;
+        --page-site) prepare=1; page=1; shift ;;
         --prepare-site) prepare=1; shift ;;
         *) echo 'Usage: --vless-https --host sub.example [--port 8443] [--plan]' >&2; exit 2 ;;
     esac
@@ -30,7 +31,7 @@ if ((plan)); then
 fi
 ((EUID == 0)) || die 'Нужен root'
 if ((prepare)); then
-    ! command -v az-vless >/dev/null || die 'VLESS уже установлен. Настройте HTTPS без --prepare-site'
+    ((page)) || ! command -v az-vless >/dev/null || die 'VLESS уже установлен. Настройте HTTPS без --prepare-site'
 else
     command -v az-vless >/dev/null || die 'Сначала установите VLESS'
     old=$(az-vless settings | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"])')
@@ -77,7 +78,11 @@ put() {
     fi
     rm -f "$tmp"
 }
-install -d -m 755 "$web/.well-known/acme-challenge" "$(dirname "$hook")"
+install -d -m 755 "$(dirname "$http")" "$web/.well-known/acme-challenge" "$(dirname "$hook")"
+if ((page)); then
+    install -d -m 700 "$state/guard"
+    echo 'if (!-f /etc/systemd/system/az-vless-feed.socket) { return 404; }' | put "$state/guard/standalone.conf" 644
+fi
 render http | put "$http" 644
 nginx -t
 systemctl enable --now nginx
@@ -87,15 +92,20 @@ certbot certonly --non-interactive --agree-tos --register-unsafely-without-email
 printf '%s\n' '#!/bin/sh' 'set -eu' '/usr/sbin/nginx -t' '/usr/bin/systemctl reload nginx' | put "$hook" 755
 if [[ -f $tls && $prepare == 0 ]]; then
     # A managed site may already serve retained ports and XHTTP TLS.
-    az-vless settings | python3 -IB -c '
+    mode=$(az-vless settings | python3 -IB -c '
 import json,sys
 sys.path.insert(0,sys.argv[1])
 import subscription_port
 c=json.load(sys.stdin)
 c["base"]=sys.argv[2]
 before,expected=subscription_port.transport(c)
-if before != expected: sys.exit("Проверьте конфигурацию nginx")
-' "$src" "$base"
+if before not in (expected, subscription_port.without_page_includes(expected)): sys.exit("Проверьте конфигурацию nginx")
+print(c.get("shared_443", "off"))
+' "$src" "$base")
+    if [[ $mode == on || $mode == only ]]; then
+        port=443
+        base="https://$domain/az"
+    fi
 else
     render tls | put "$tls" 644
 fi

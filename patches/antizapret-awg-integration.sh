@@ -31,7 +31,7 @@
 set -euo pipefail
 
 PRESET="medium"; TEMPLATE=""; FP="chrome"; MTU=1320; HOST=""
-PREPARE_GO31=0; UPDATE=0; MIGRATE=0; CLI_AZ_PORT=""; CLI_VPN_PORT=""
+COMPONENT_DEPS=""; PREPARE_GO31=0; UPDATE=0; MIGRATE=0; CLI_AZ_PORT=""; CLI_VPN_PORT=""
 # Слой 3.0 настраивается отдельно. Пусто = «как у слоя 2.0»: именно так вели
 # себя все установки до появления раздельных пресетов, и менять им профиль
 # молча нельзя. Объявляем здесь, потому что скрипт работает под set -u.
@@ -84,6 +84,7 @@ while [ $# -gt 0 ]; do
         --template3) TEMPLATE3="$2"; shift 2 ;;
         --az3-port) CLI_AZ3_PORT="$2"; shift 2 ;;
         --vpn3-port) CLI_VPN3_PORT="$2"; shift 2 ;;
+        --component-deps) COMPONENT_DEPS="$2"; shift 2 ;;
         --prepare-go31) PREPARE_GO31=1; shift ;;
         --update) UPDATE=1; shift ;;
         --plan) PLAN=1; shift ;;
@@ -567,7 +568,7 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/awg-selftest.py" \
@@ -1340,6 +1341,22 @@ plan_report() {
 }
 
 main() {
+    if [ -n "${COMPONENT_DEPS:-}" ]; then
+        export NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive
+        umask 022
+        case "$COMPONENT_DEPS" in
+            2)
+                if ! command -v awg >/dev/null || ! modinfo amneziawg >/dev/null 2>&1; then
+                    install_awg
+                fi
+                modprobe amneziawg ;;
+            31) command -v awg >/dev/null || apt-get install -y amneziawg-tools || install_awg ;;
+            *) return 2 ;;
+        esac
+        command -v awg >/dev/null
+        command -v awg-quick >/dev/null
+        return
+    fi
     if [ "$PREPARE_GO31" = 1 ]; then
         [ "$PLAN" = 0 ] || return 0
         # Отдельный путь со старого AWG2. Не запускаем DKMS, генерацию

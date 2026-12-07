@@ -93,7 +93,7 @@ def new_initial():
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError as exc:
-        raise RuntimeError("Для нового TestA установите python3-cryptography") from exc
+        raise RuntimeError("Для имитации QUIC установите python3-cryptography") from exc
 
     dcid, scid = secrets.token_bytes(8), secrets.token_bytes(8)
     public = X25519PrivateKey.generate().public_key().public_bytes(

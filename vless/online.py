@@ -1,80 +1,25 @@
-"""Read recent authenticated source addresses on demand. No client IP history."""
+"""Read authenticated source addresses and retain at most the last observation."""
 import ipaddress
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 
-GEO = Path("/var/lib/az-vless/geo")
+STATS = Path("/opt/antizapret-awg/awg_stats.py")
 
 
-def update_geo():
-    """Fetch whole monthly databases. Never send a client address to a lookup service."""
-    import datetime
-    import gzip
-    import tempfile
-    import urllib.error
-    import urllib.request
-    try:
-        import maxminddb
-    except ImportError as exc:
-        raise ValueError("Установите python3-maxminddb") from exc
-    GEO.mkdir(mode=0o700, parents=True, exist_ok=True)
-    month = datetime.date.today().replace(day=1)
-    with tempfile.TemporaryDirectory(dir=GEO) as staging:
-        for kind in ("asn", "city"):
-            path = Path(staging, kind + ".mmdb")
-            for date in (month, month - datetime.timedelta(days=1)):
-                url = f"https://download.db-ip.com/free/dbip-{kind}-lite-{date:%Y-%m}.mmdb.gz"
-                try:
-                    request = urllib.request.Request(url, headers={
-                        "User-Agent": "AZ-Hub/1.0 (+https://github.com/blindtechnique/az-hub)"})
-                    response = urllib.request.urlopen(request, timeout=45)
-                except urllib.error.HTTPError as exc:
-                    if exc.code == 404 and date == month:
-                        continue
-                    raise
-                try:
-                    with response, gzip.GzipFile(fileobj=response) as src, path.open("wb") as out:
-                        if not response.geturl().startswith("https://"):
-                            raise ValueError("Нужен HTTPS для загрузки DB-IP")
-                        while chunk := src.read(1024 * 1024):
-                            if out.tell() + len(chunk) > 512 * 1024 * 1024:
-                                raise ValueError("Слишком большая база DB-IP")
-                            out.write(chunk)
-                except EOFError as exc:
-                    raise ValueError("Неполная загрузка базы DB-IP " + kind) from exc
-                break
-            try:
-                with maxminddb.open_database(str(path)) as reader:
-                    if kind not in reader.metadata().database_type.lower():
-                        raise ValueError(kind)
-                    reader.get("1.1.1.1")
-            except Exception as exc:
-                raise ValueError("Повреждена база DB-IP " + kind) from exc
-        for path in Path(staging).iterdir():
-            path.replace(GEO / path.name)
-    print("Обновлены локальные базы DB-IP Lite (https://db-ip.com/)")
-
-
-def record(database, address):
-    try:
-        import maxminddb
-        with maxminddb.open_database(str(GEO / database)) as reader:
-            value = reader.get(address)
-            return value if isinstance(value, dict) else {}
-    except Exception:
-        # Optional readers (native or Python) use different corruption exceptions.
-        # A broken database must never hide the authenticated address.
+def locations(addresses):
+    if not addresses or not STATS.is_file():
         return {}
-
-
-def location(address):
-    provider = record("asn.mmdb", address).get("autonomous_system_organization")
-    city = record("city.mmdb", address).get("city")
-    names = city.get("names") if isinstance(city, dict) else None
-    label = (names.get("ru") or names.get("en")) if isinstance(names, dict) else None
-    return provider if isinstance(provider, str) else "", label if isinstance(label, str) else ""
+    try:
+        result = subprocess.run([sys.executable, "-I", str(STATS), "geo-batch"],
+                                input=json.dumps(addresses), text=True, capture_output=True,
+                                timeout=3, check=True)
+        values = json.loads(result.stdout)
+        return values if isinstance(values, dict) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
 
 
 def query(namespace, binary, email):
@@ -91,7 +36,7 @@ def query(namespace, binary, email):
     return response.get("ips", {})
 
 
-def client(read, name):
+def current(read, name):
     seen = {}
     active = False
     for mode in ("az", "vpn"):
@@ -111,6 +56,42 @@ def client(read, name):
                 item["modes"].append(mode)
             item["last"] = max(item["last"], stamp)
     rows = sorted(seen.values(), key=lambda item: item["last"], reverse=True)[:5]
-    for item in rows:
-        item["provider"], item["city"] = location(item["ip"])
     return dict(online=active, addresses=rows, total=len(seen))
+
+
+def observe(read, users):
+    """Bound the periodic poll. A failed probe must never erase a known address."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(pair):
+        name, identity = pair
+        try:
+            rows = current(read, name)["addresses"]
+            return identity, rows[0]["ip"] if rows else ""
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return identity, ""
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(one, list(users.items())[:8]))
+
+
+def client(read, name, identity=None):
+    result = current(read, name)
+    rows = list(result["addresses"])
+    if identity and STATS.is_file():
+        try:
+            observed = {identity: rows[0]["ip"] if rows else ""}
+            proc = subprocess.run([sys.executable, "-I", str(STATS), "last-vless"],
+                                  input=json.dumps(observed), text=True, capture_output=True,
+                                  timeout=2, check=True)
+            last = json.loads(proc.stdout)
+            if last and not result["online"]:
+                result["last_seen"] = last
+                rows.append(last)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    geo = locations([item["ip"] for item in rows])
+    for item in rows:
+        place = geo.get(item["ip"], {})
+        item.update(provider=place.get("isp", ""), city=place.get("city", ""))
+    return result

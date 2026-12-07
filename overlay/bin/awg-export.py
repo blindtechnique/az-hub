@@ -338,8 +338,11 @@ def build_amnezia_json(conf: dict, name: str) -> dict:
     }
 
 
-def build_vpn_uri(conf: dict, name: str) -> str:
+def build_vpn_uri(conf: dict, name: str, *, stock_15=False) -> str:
     js = build_amnezia_json(conf, name)
+    if stock_15:
+        # The stock profile has no S3/S4. Synthesized zero defaults are not a version marker.
+        js["containers"][0]["awg"]["protocol_version"] = "1.5"
     raw = json.dumps(js, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     packed = qcompress(raw)
     b64 = base64.urlsafe_b64encode(packed).decode("ascii").rstrip("=")

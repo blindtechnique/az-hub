@@ -73,6 +73,10 @@ def prepare(dest, units, interactive, branch):
     if not script.is_file():
         raise ValueError("Есть служба awg-bot, но отсутствует " + str(script))
     edits = [(script, (REPO / "bot/awg_bot.py").read_bytes(), 0o755)]
+    builder = REPO / "overlay/bin/component_bundle.py"
+    if builder.is_file():
+        import runpy
+        edits.append((dest / "components.pyz", runpy.run_path(str(builder))["build"](REPO), 0o600))
     env = dest / "bot.env"
     state = dest / "install-state.env"
     service = unit.read_text()

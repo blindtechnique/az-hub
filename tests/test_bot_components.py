@@ -1,0 +1,362 @@
+import asyncio
+import json
+import os
+import subprocess as sp
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / p) for p in ("vless", "bot", "overlay/bin")]
+import aiogram_stub
+import component_awg as a
+import component_bundle
+import page_style
+import components as c
+
+aiogram_stub.install()
+os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43")
+import awg_bot as bot
+
+
+class Components(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = r = Path(tmp.name)
+        self.bundle = r / "components.pyz"
+        self.bundle.write_bytes(b"local")
+        for d in ("etc", "wg", "base", "units", "dest", "bin"):
+            (r / d).mkdir()
+        for p in (
+            patch.multiple(
+                c,
+                STORE=r / "jobs",
+                LOCK=r / "lock",
+                BASE=r / "base-url",
+                PAGE=r / "page",
+                STATE=r / "state",
+            ),
+            patch.multiple(a, WG=r / "wg", BASE=r / "base"),
+            patch.multiple(
+                a.aw,
+                ETC=r / "etc",
+                DEST=r / "dest",
+                BIN=r / "bin",
+                UNITS=r / "units",
+                LOCK=r / "awg.lock",
+                VLESS_RESERVATION=r / "reservation",
+                run=self.command,
+            ),
+            patch.object(a.aw, "stage_engine"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.active = set()
+        self.inject_failure = False
+        for i, name in enumerate(("antizapret", "vpn")):
+            (a.WG / (name + ".conf")).write_text(
+                f"Address = 10.{60 + i}.8.1/24\n[Peer]\nPublicKey = old\n"
+            )
+        (a.WG / "ips").write_text(", 198.18.0.0/15")
+        (a.BASE / "setup").write_text("VPN_DNS=2\n")
+        (a.WG / "templates").mkdir()
+        (a.WG / "templates/vpn-client-wg.conf").write_text("DNS = 1.1.1.1, 1.0.0.1\n")
+
+    def command(self, *args, **kw):
+        rc, out = 0, ""
+        if args[0] == "systemctl":
+            unit = args[-1]
+            self.assertFalse(str(unit).startswith(("antizapret.", "wg-quick", "kresd")))
+            if args[1] == "enable":
+                if self.inject_failure and "@vpn" in unit:
+                    raise RuntimeError("second unit failed")
+                self.active.add(unit)
+            elif args[1] == "disable":
+                self.active.discard(unit)
+            elif args[1].startswith("is-"):
+                rc = int(unit not in self.active)
+        elif args[0] == "ip":
+            out = "[]"
+            if "addr" in args:
+                text = (a.aw.ETC / (args[-1] + ".conf")).read_text()
+                ip = text.split("Address = ")[1].split("/")[0]
+                out = json.dumps([dict(addr_info=[dict(local=ip, prefixlen=24)])])
+        elif args[0] == "awg":
+            out = "sample"
+            if args[1] == "show":
+                out = (
+                    (a.aw.ETC / (args[2] + ".conf"))
+                    .read_text()
+                    .split("ListenPort = ")[1]
+                    .splitlines()[0]
+                )
+        if rc and kw.get("check", True):
+            raise RuntimeError(args)
+        return sp.CompletedProcess(args, rc, out)
+
+    def test_add_31_after_2(self):
+        self.add_both("awg2", "awg31")
+
+    def test_add_2_after_31(self):
+        self.add_both("awg31", "awg2")
+
+    def add_both(self, first, second):
+        with patch.object(a.sp, "run"):
+            before = {p: p.read_bytes() for p in a.WG.rglob("*") if p.is_file()}
+            one = c.plan(self.bundle, first, "vpn.example.org 25001 25002")
+            self.assertIn("1.1.1.1,1.0.0.1", one["text"])
+            self.assertIn("10.60.8.1", one["text"])
+            a.install(one["awg"])
+            for p in a.aw.ETC.glob("*.conf"):
+                with p.open("a") as f:
+                    f.write("[Peer]\nPublicKey = retained\n")
+                before[p] = p.read_bytes()
+            two = c.plan(self.bundle, second, "other.example.org")
+            self.assertEqual(two["digest"], c.plan(self.bundle, second, two["value"])["digest"])
+            a.install(two["awg"])
+            self.assertTrue(all(p.read_bytes() == v for p, v in before.items()))
+            state = a.aw.read_state(a.aw.ETC / "services.env")
+            self.assertEqual((state["LAYER2"], state["LAYER3"]), ("1", "1"))
+            self.assertNotEqual(state["AZ3_SUBNET"], state["AZ_SUBNET"])
+            with self.assertRaises(ValueError):
+                c.plan(self.bundle, first, "vpn.example.org")
+
+    def test_rollback_and_placeholders(self):
+        path = a.aw.ETC / "services.env"
+        original = "MODE=parallel\nLAYER2=0\nLAYER3=1\nAZ_IFACE=antizapret-awg\nVPN_IFACE=vpn-awg\n"
+        path.write_text(original)
+        (a.aw.ETC / "obfuscation3.env").write_text("AWG_RandomTrailers=on\n")
+        self.inject_failure = True
+        with patch.object(a.sp, "run"), self.assertRaisesRegex(RuntimeError, "second unit"):
+            a.install(c.plan(self.bundle, "awg2", "vpn.example.org")["awg"])
+        self.assertEqual(path.read_text(), original)
+        self.assertFalse(self.active)
+        self.assertFalse(list(a.aw.ETC.glob("*.conf")))
+        self.assertFalse((a.aw.ETC / "obfuscation.env").exists())
+
+    def test_bundle_and_web_plans(self):
+        self.bundle.write_bytes(component_bundle.build(ROOT))
+        data = sp.check_output([sys.executable, "-IB", self.bundle], input=b'{"op":"status"}')
+        self.assertIn("state", json.loads(data))
+        c.BASE.write_text("https://example.org:8443/az")
+        with (
+            patch.object(c, "run", return_value='{"az":"a","vpn":"b","transit":"c","fake":"d"}') as cmd,
+            patch.object(c, "free_tcp"),
+            patch.object(c.shutil, "which", return_value=None),
+            patch.object(c.platform, "machine", return_value="x86_64"),
+        ):
+            page = c.plan(self.bundle, "page", "")
+            self.assertIn("--yes", page["commands"][0])
+            self.assertIn("--plan", cmd.call_args.args[0])
+            vl = c.plan(self.bundle, "vless", "entry.example.org 443")
+            self.assertIn("https://example.org:8443/az", vl["commands"][0])
+            self.assertNotIn("--plan", vl["commands"][0])
+            c.STATE.touch()
+            with self.assertRaises(ValueError):
+                c.plan(self.bundle, "vless", "entry.example.org")
+            with self.assertRaises(ValueError):
+                c.plan(self.bundle, "page", "attacker.example.org")
+            with self.assertRaises(ValueError):
+                c.plan(self.bundle, "awg2", "--help 22 23")
+
+    def test_stale_and_concurrent(self):
+        plan = c.request(self.bundle, dict(op="plan", kind="awg2", value="vpn.example.org"))
+        request = dict(plan, issued=int(time.time()), op="start")
+        with patch.object(c, "active", return_value=True), self.assertRaises(ValueError):
+            c.request(self.bundle, request)
+        with patch.object(c, "active", return_value=False), patch.object(c.sp, "run") as run:
+            with self.assertRaises(ValueError):
+                c.request(self.bundle, dict(request, issued=0))
+            run.assert_not_called()
+            job = c.request(self.bundle, request)["job"]
+            self.assertIn("--collect", run.call_args.args[0])
+        self.bundle.write_bytes(b"changed")
+        with (
+            patch.object(a, "install") as install,
+            patch("traceback.print_exc"),
+            self.assertRaises(ValueError),
+        ):
+            c.worker(self.bundle, job)
+        install.assert_not_called()
+        self.assertEqual(c.request(self.bundle, dict(op="status"))["state"], "error")
+
+    def test_appearance(self):
+        cfg = self.root / "appearance.json"
+        home = self.root / "public.html"
+        (self.root / "page_style.py").touch()
+        (self.root / "page.json").write_text('{"managed":true,"base":"https://example.org/connect"}')
+        with patch.multiple(page_style, CONFIG=cfg, HOME=home):
+
+            def change(**kw):
+                return c.request(self.bundle, dict(op="appearance", **kw))
+
+            rev = change()["revision"]
+            for bad in ("<svg/>", "javascript:alert(1)", "a"*100001, "YWJj"):
+                with self.assertRaises(ValueError):
+                    change(key="icon", value=bad, apply=True, revision=rev)
+            self.assertFalse(change()["settings"]["icon"])
+            self.assertFalse(change()["settings"]["public"])
+            with self.assertRaises(ValueError):
+                change(key="accent", value="#abc;url(x)")
+            change(key="heading", value="private", revision=rev, apply=True)
+            with self.assertRaises(ValueError):
+                change(key="public", value=True, revision=rev, apply=True)
+            self.assertFalse(home.exists())
+            unlink = type(home).unlink
+
+            def refuse_home(path, *args, **kwargs):
+                if path == home:
+                    raise OSError("read-only public directory")
+                return unlink(path, *args, **kwargs)
+
+            with patch.object(type(home), "unlink", refuse_home):
+                change(key="heading", value="changed", revision=change()["revision"], apply=True)
+            self.assertEqual(change()["settings"]["heading"], "changed")
+            rendered = page_style.decorate(
+                "<title>Old</title>", {}, dict(page_style.read(), tab="</title><script>@NONCE@")
+            )
+            self.assertNotIn("<script>", rendered)
+            self.assertNotIn("@NONCE@", rendered)
+            cfg.write_text("broken")
+            self.assertEqual(page_style.for_request(), page_style.DEFAULT)
+
+    def test_public_sites(self):
+        cfg = self.root / "appearance.json"
+        home = self.root / "public.html"
+        (self.root / "page_style.py").touch()
+        (self.root / "page.json").write_text('{"managed":false,"base":"https://example.org/connect"}')
+        with patch.multiple(page_style, CONFIG=cfg, HOME=home):
+            def apply(key, value):
+                return page_style.action(dict(key=key, value=value, apply=True,
+                                              revision=page_style.revision(page_style.read())))
+
+            for key in ("site", "welcome", "message"):
+                with self.assertRaises(ValueError):
+                    apply(key, "home.html")
+            seen = set()
+            for site in page_style.SITES:
+                cfg.unlink(missing_ok=True)
+                with patch.object(page_style.secrets, "choice", return_value=site) as choose:
+                    page_style.action(dict(key="public", value=True))
+                    choose.assert_not_called()
+                    apply("public", True)
+                    content = home.read_bytes()
+                    seen.add(content)
+                    self.assertIn(b"<details>", content)
+                    self.assertNotIn(b"<script", content)
+                    self.assertNotIn(b"/connect/", content)
+                    apply("accent", "#abc123")
+                    apply("heading", "Private")
+                    apply("reset", False)
+                    self.assertEqual(home.read_bytes(), content)
+                    with patch.object(type(home), "unlink", side_effect=OSError("read-only")), self.assertRaises(OSError):
+                        apply("public", False)
+                    self.assertTrue(page_style.read()["public"])
+                    self.assertEqual(home.read_bytes(), content)
+                    apply("public", False)
+                    self.assertFalse(home.exists())
+                    apply("public", True)
+                    self.assertEqual(home.read_bytes(), content)
+                    choose.assert_called_once_with(page_style.SITES)
+            self.assertEqual(len(seen), len(page_style.SITES))
+            cfg.write_text('{"heading":"Old","public":true,"welcome":"Old title","message":"Old text"}')
+            self.assertEqual(page_style.read()["heading"], "Old")
+            self.assertEqual(page_style.read()["site"], "home.html")
+
+    def test_icon_owner_preview_before_write(self):
+        async def exercise():
+            user = SimpleNamespace(id=42, type="private")
+            photo = SimpleNamespace(file_id="file", file_size=10)
+            msg = SimpleNamespace(chat=user, from_user=user, photo=[photo], document=None,
+                                  answer=AsyncMock(), answer_photo=AsyncMock())
+            state = AsyncMock()
+            state.get_data.return_value = dict(style_field="icon")
+            async def download(file_id, destination, timeout):
+                destination.write(b"image")
+            with patch.object(bot.bot, "download", create=True, new=AsyncMock(side_effect=download)) as fetch, \
+                 patch.object(bot, "component_call", AsyncMock(return_value=dict(icon="cG5n"))) as call, \
+                 patch.object(bot, "style_plan", AsyncMock()) as plan:
+                msg.from_user = SimpleNamespace(id=43)
+                await bot.style_icon(msg, state)
+                fetch.assert_not_called()
+                msg.from_user = user
+                photo.file_size = 6000000
+                await bot.style_icon(msg, state)
+                fetch.assert_not_called()
+                photo.file_size = 10
+                for msg.photo, msg.document in (([photo], None), (None, photo)):
+                    await bot.style_icon(msg, state)
+                    call.assert_awaited_with("icon", value="aW1hZ2U=")
+                    plan.assert_awaited_with(msg, state, "icon", "cG5n")
+                self.assertEqual(msg.answer_photo.await_count, 2)
+        asyncio.run(exercise())
+
+    def test_owner_confirm_once_and_navigation(self):
+        async def exercise():
+            owner = SimpleNamespace(id=42, type="private")
+            cb = SimpleNamespace(
+                message=SimpleNamespace(chat=owner), from_user=owner, answer=AsyncMock()
+            )
+            state = AsyncMock()
+            data = {}
+            state.clear.side_effect = data.clear
+            state.get_data.side_effect = lambda: dict(data)
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            with (
+                patch.object(bot, "show", AsyncMock()) as show,
+                patch.object(bot, "component_call", AsyncMock()) as call,
+                patch.object(bot, "standalone_vless", return_value=False),
+                patch.object(bot, "run", return_value=(0, "ok", "")),
+            ):
+                call.return_value = dict(
+                    settings=page_style.DEFAULT, revision="old", managed=True, root="/"
+                )
+                cb.message.answer = AsyncMock()
+                await bot.style_action(cb, state, "on")
+                self.assertFalse(call.await_args.kwargs.get("apply"))
+                key = "save:" + data["style_pending"][0]
+                cb.from_user = SimpleNamespace(id=43)
+                await bot.style_action(cb, state, key)
+                self.assertEqual(call.await_count, 1)
+                cb.from_user = owner
+                await bot.style_action(cb, state, key)
+                call.assert_awaited_with(
+                    "appearance", key="public", value=True, revision="old", apply=True
+                )
+                await bot.style_action(cb, state, key)
+                self.assertEqual(call.await_count, 2)
+                call.reset_mock()
+                call.side_effect = [
+                    dict(kind="page", value="", digest="sha", text="plan"),
+                    dict(job="id"),
+                    dict(state="ok", message="ok"),
+                ]
+                await bot.component_preview(AsyncMock(), state, "page", "")
+                action = "component:apply:" + data["component_pending"][0]
+                cb.from_user = cb.message.chat = SimpleNamespace(id=43, type="private")
+                await bot.component_action(cb, state, action)
+                self.assertEqual(call.await_count, 1)
+                cb.from_user = cb.message.chat = owner
+                await bot.component_action(cb, state, action)
+                await bot.component_action(cb, state, action)
+                self.assertEqual([x.args[0] for x in call.await_args_list], ["plan", "start", "status"])
+                for key, home in (
+                    ("obf:show", "component:2"),
+                    ("obf:show:3", "component:3"),
+                    ("reconf:preset:2", "component:2"),
+                    ("reconf3:preset", "component:3"),
+                ):
+                    cb.data = key
+                    await bot.on_cb(cb, state)
+                    self.assertEqual(show.await_args.args[2].inline_keyboard[-1][0].callback_data, home)
+
+        asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    unittest.main()

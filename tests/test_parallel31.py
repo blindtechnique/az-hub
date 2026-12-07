@@ -272,7 +272,10 @@ class Independent(unittest.TestCase):
         (repo / "patches").mkdir()
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
-        shutil.copy(ROOT.parent / "bot/awg_bot.py", repo / "bot")
+        for name in ("awg_bot.py","awg-expire.service","awg-expire.timer"):
+            shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
+        shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(ROOT.parent / "patches/kmod-udp-tunnel-sig.py",repo / "patches")
         (self.d / "up.sh").touch()
         shutil.copyfile(ROOT.parent / "update.sh", repo / "update.sh")
         installer = repo / "install.sh"

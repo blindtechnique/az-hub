@@ -1,5 +1,8 @@
 """Add a listener to the installer-owned HTTPS site before advertising it."""
+import json
 import re
+import entry
+import page_style
 import socket
 import ssl
 import time
@@ -38,6 +41,68 @@ def render(host, ports, tls=0, backend=""):
     return template.replace(line, "\n".join(listeners)).encode()
 
 
+def without_page_includes(body):
+    return body.replace(b"    include /etc/az-subscription/pages/*.conf;\n", b"").replace(
+        b"        include /etc/az-subscription/guard/*.conf;\n", b"")
+
+
+DIVIDER = b"# End of original AZ-Hub listeners\n"
+
+
+def prepare_private():
+    # Only root and the entry service (via its private bind mount) may submit
+    # PROXY headers. Never trust a PROXY header on a public TCP listener.
+    for path, mode in ((entry.PRIVATE, 0o700), (entry.SOCKET_DIR, 0o755)):
+        if not path.exists():
+            path.mkdir(mode=mode)
+            path.chmod(mode)
+        p.require(not path.is_symlink() and path.is_dir() and path.stat().st_uid == 0
+                  and path.stat().st_mode & 0o777 == mode, "Проверьте права " + str(path))
+
+
+def shared_config(original, host, backend, mode):
+    if mode == "off":
+        return original
+    p.require(backend and re.fullmatch(r"[a-z0-9.-]+", host), "Нужен управляемый XHTTP TLS")
+    # Reuse the exact token, guard, rate limit and gRPC rules of the managed site.
+    web = render(host, [443], 443, backend).decode().split("\n", 1)[1]
+    web = web.replace("    listen 443 ssl http2 default_server;",
+                      f"    listen unix:{entry.SOCKET_DIR}/https.sock ssl http2 proxy_protocol;\n"
+                      "    set_real_ip_from unix:;\n    real_ip_header proxy_protocol;")
+    web = web.replace("        if ($server_port != 443) { return 404; }\n", "")
+    web = web.replace("    include /etc/az-subscription/pages/*.conf;",
+                      "    include /opt/az-hub-page/[n]ginx.conf;\n" + page_style.home_location())
+    p.require(web.count("    listen ") == 1 and "listen unix:" in web and
+              "real_ip_header proxy_protocol;" in web and "location ^~ /az-stream/" in web
+              and "location = / {" in web and "$server_port" not in web,
+              "Шаблон nginx несовместим с общим HTTPS")
+    if mode == "only":
+        # Keep a reversible copy of the alternate listeners, with just the
+        # shared rate-limit zone active. No extra public TCP socket is opened.
+        first, rest = original.split(b"\n", 1)
+        original = first + b"\n" + b"".join(b"# saved " + line for line in rest.splitlines(True))
+    return entry.HTTPS_MARKER + host.encode() + b"\n" + original + DIVIDER + web.encode()
+
+
+def unpack(body):
+    if not body.startswith(entry.HTTPS_MARKER):
+        return body, "off"
+    saved, sep, _ = body.partition(b"\n")[2].partition(DIVIDER)
+    p.require(sep, "Повреждена конфигурация общего HTTPS")
+    if b"\n# saved " in saved:
+        return re.sub(rb"(?m)^# saved ", b"", saved), "only"
+    return saved, "on"
+
+
+def validate_page(host):
+    policy = Path("/etc/az-hub/page.json")
+    if policy.exists():
+        data = json.loads(policy.read_bytes())
+        if data.get("base"):
+            p.require(data.get("managed") and urlsplit(data["base"]).hostname == host,
+                      "Для общего порта нужна управляемая страница на домене подписки")
+
+
 def current(c):
     base = c["base"]
     url = urlsplit(base)
@@ -48,30 +113,43 @@ def current(c):
               "Автосмена порта доступна для штатной HTTPS-подписки")
     p.require(SITE.is_file() and not SITE.is_symlink(), "Не найден штатный сайт nginx")
     original = SITE.read_bytes()
-    ports = [int(n) for n in re.findall(rb"(?m)^    listen ([0-9]+) ssl(?: http2)? default_server;$", original)]
-    match = re.search(rb"if \(\$server_port != ([0-9]+)\)", original)
+    plain, mode = unpack(original)
+    ports = [int(n) for n in re.findall(rb"(?m)^    listen ([0-9]+) ssl(?: http2)? default_server;$", plain)]
+    match = re.search(rb"if \(\$server_port != ([0-9]+)\)", plain)
     tls = int(match[1]) if match else 0
-    expected = config(c, ports, tls)
+    expected = config(dict(c, shared_443=mode), ports, tls)
     legacy = expected.replace(b"        grpc_set_header X-Forwarded-For $remote_addr;\n", b"")
-    p.require(url.port in ports and original in (expected, legacy),
+    # Sites installed before independent connection pages have no optional includes.
+    accepted = [expected, legacy]
+    accepted += [without_page_includes(body) for body in (expected, legacy)]
+    p.require(url.port in ports and original in accepted,
               "Конфигурация nginx изменена вручную. Автоматическая смена отключена")
     return host, original, ports, tls
 
 
 def config(c, ports, tls):
     backend = p.addr(c, "transit") + ":14445" if tls else ""
-    return render(urlsplit(c["base"]).hostname, ports, tls, backend)
+    host = urlsplit(c["base"]).hostname
+    mode = c.get("shared_443", "off")
+    if mode != "off":
+        validate_page(host)
+    return shared_config(render(host, ports, tls, backend), host, backend, mode)
 
 
 def transport(c, releasing=()):
     _, original, ports, previous = current(c)
     tls = c.get("tls_port", 0)
+    if unpack(original)[1] == "only" and c.get("shared_443") != "only":
+        for port in set(ports) | {previous}:
+            p.require(not network.run("ss", "-H", "-ltn", "sport", "=", f":{port}").strip(),
+                      f"Нельзя вернуть HTTPS, TCP {port} уже занят")
     if tls and tls != previous and tls not in ports and tls not in releasing:
         p.require(not network.run("ss", "-H", "-ltn", "sport", "=", f":{tls}").strip(), f"TCP {tls} занят")
     return original, config(c, ports, tls)
 
 
 def plan(c, port):
+    p.require(not c.get("shared_443"), "Сначала отключите общий HTTPS для смены резервного порта подписки")
     host, original, ports, tls = current(c)
     p.require(tls == c.get("tls_port", 0), "Проверьте вход XHTTP TLS")
     p.require(1 <= port <= 65535 and port not in (80, 18089) and port not in p.public_ports(c),
@@ -104,7 +182,15 @@ def reload_site():
 
 
 def check_tls(c):
-    host, port = urlsplit(c["base"]).hostname, c["tls_port"]
+    host = urlsplit(c["base"]).hostname
+    if c.get("shared_443"):
+        check_h2(host, 443)
+        probe(host, 443)
+    if c.get("shared_443") != "only":
+        check_h2(host, c["tls_port"])
+
+
+def check_h2(host, port):
     context = ssl.create_default_context()
     context.set_alpn_protocols(["h2"])
     # nginx reload is asynchronous. Wait for a worker with HTTP/2 enabled.
@@ -118,6 +204,15 @@ def check_tls(c):
             pass
         time.sleep(.25)
     raise ValueError(f"Проверьте сертификат и HTTP/2 на TCP {port}")
+
+
+def verify_switch(c):
+    check_tls(c)
+    host, original, ports, _ = current(c)
+    p.require(original == config(c, ports, c["tls_port"]), "Проверьте общий HTTPS")
+    if c.get("shared_443") != "only":
+        for port in ports:
+            probe(host, port)
 
 
 def publish(c, port, write, commit):

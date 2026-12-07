@@ -375,7 +375,12 @@ else
         case "$out" in *WARN*) bad "штатный MTU test$letter" "$out" ;; *) ok "test$letter допускает MTU 1280" ;; esac
         sed -i 's/1280/1420/' "$D/x-c2-am.conf"
         out="$(mtu 1420 "$D")"
-        case "$out" in *WARN*Test*) ok "неверный MTU test$letter замечен" ;; *) bad "пропущен MTU test$letter" "$out" ;; esac
+        case "$letter" in
+            a) expected="Имитация QUIC" ;;
+            b) expected="Имитация DNS" ;;
+            c) expected="Случайный пакет" ;;
+        esac
+        case "$out" in *WARN*"$expected"*) ok "неверный MTU test$letter замечен" ;; *) bad "пропущен MTU test$letter" "$out" ;; esac
     done
 
     D="$WORK/m3"; mkm "$D" 1420 1280

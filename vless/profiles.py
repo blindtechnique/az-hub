@@ -19,6 +19,7 @@ INBOUND = "clients"
 XHTTP = "clients-xhttp"
 TLS = "clients-tls"
 XHTTP_TARGETS = ("happ", "happ-az", "v2rayng", "v2rayng-tun")
+APP_KEYS = tuple(f"app-{app}-{scope}" for app in ("happ", "v2rayng") for scope in ("az", "both", "vpn"))
 PAGE_KEYS = ("page-az", "page-both", "page-vpn")
 XHTTP_LINKS = tuple(prefix + t for prefix in ("xhttp-", "tls-")
                     for t in (*XHTTP_TARGETS, "v2rayng-both", "v2rayng-vpn"))
@@ -81,12 +82,24 @@ def listeners(c):
     return ([c["port"]] if c["port"] else []) + c.get("old_ports", [])
 
 
+def entry_ports(c):
+    # Keep the shared HTTPS socket when retiring the last REALITY inbound.
+    return listeners(c) or ([443] if c.get("shared_443") in ("on", "only", "keep") else [])
+
+
 def primary(c):
     return c.get("primary", next(iter(inputs(c)), ""))
 
 
 def inputs(c):
     return {k: v for k, v in (("tcp", c["port"]), ("xhttp", c.get("xhttp_port")), ("tls", c.get("tls_port"))) if v}
+
+
+def advertised(c):
+    """Change only the published endpoints. Keep the original listeners for rollback."""
+    if c.get("shared_443") in ("on", "only"):
+        return dict(c, base="https://" + urlsplit(c["base"]).hostname + "/az", tls_port=443)
+    return c
 
 
 def public_ports(c):
@@ -104,6 +117,15 @@ def public_ports(c):
             and tls not in ports, "Проверьте порт XHTTP TLS")
     if tls:
         require(urlsplit(c.get("base", "")).hostname, "Для XHTTP TLS нужна штатная HTTPS-подписка")
+    mode = c.get("shared_443", "off")
+    require(mode in ("off", "on", "keep", "only"), "Неизвестный режим общего порта")
+    if mode != "off":
+        require((c["port"] == 443 or (not c["port"] and not port)) and tls and tls != 443, "Сначала включите TCP REALITY на 443 и XHTTP TLS на порту HTTPS")
+        if not c["port"]:
+            return [443]
+        host = urlsplit(c["base"]).hostname
+        require(host not in {n.lower().rstrip(".") for n in [c["sni"], *c.get("old_sni", [])]},
+                "Домен HTTPS совпадает с текущим или прежним SNI REALITY")
     return ports
 
 
@@ -189,7 +211,7 @@ def validate(c):
         # Older key rotations saved a NekoBox digest. Accept it on disk only.
         for target, digest in user.get("legacy_links", {}).items():
             require(target in ("happ", "happ-az", "v2rayng", "v2rayng-tun", "nekobox", "singbox", "vpn",
-                               *XHTTP_LINKS, *PAGE_KEYS)
+                               *XHTTP_LINKS, *PAGE_KEYS, *APP_KEYS)
                     and re.fullmatch("[a-f0-9]{64}", digest) and digest not in saved_links,
                     "Некорректный сохранённый адрес подписки")
             saved_links.add(digest)
@@ -287,10 +309,10 @@ def server(c):
                 clients.append(dict(id=u[mode], email=name + "@" + mode, flow=FLOW))
     inbounds = []
     for tag, port in backends(c).items():
-        stream = reality(c, True)
+        stream = {"security": "none"} if tag == TLS else reality(c, True)
         users = clients
         if tag in (XHTTP, TLS):
-            stream = xhttp_stream(stream if tag == XHTTP else {"security": "none"})
+            stream = xhttp_stream(stream)
             users = [dict(id=u["id"], email=u["email"]) for u in clients]
         stream["sockopt"] = (dict(trustedXForwardedFor=["X-Forwarded-For"]) if tag == TLS
                              else dict(acceptProxyProtocol=True))

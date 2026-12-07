@@ -19,6 +19,9 @@ class Components(unittest.TestCase):
         (self.root / "patches/antizapret-awg-integration.sh").touch()
         (self.root / "vless").mkdir()
         (self.root / "vless/manage.py").touch()
+        (self.root / "vless/page_setup.py").write_text(
+            "import sys\nassert sys.argv[1:] in ([], ['--first'])\n"
+        )
         (self.root / "vless/setup_vless.py").write_text(
             "import os, sys\nwith open(os.environ['TRACE'], 'a') as f: print(sys.argv[1], file=f)\n"
             "sys.exit(int(os.getenv('VLESS_RC', '0')))\n"

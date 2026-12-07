@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vless"))
@@ -42,6 +43,7 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
                              "python3", "-I", str(m.CURRENT/"feed.py")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def download(url):
+        time.sleep(2.1)  # Respect the real nginx limit of 30 requests per minute.
         return json.loads(run("curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "5",
                               "--resolve", f"{host}:{urlsplit(url).port}:127.0.0.1", url))
 
@@ -65,7 +67,81 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
                    "--resolve", f"{host}:19443:127.0.0.1", page)
         assert old in html and "qrLibrary" in html and "/*@PAGE@*/" not in html
         assert links("--happ", "both")["happ"] not in html
+        # Exercise the installed socket handler, including its privilege drop.
+        registry = Path("/opt/antizapret-awg/client-registry.json")
+        assert not registry.exists()
+        cli = ["python3", "-B", str(Path(__file__).resolve().parents[1] / "overlay/bin/az_clients.py")]
+        card, = json.loads(run(*cli, "list"))["clients"]
+        before_feed = m.FEED.read_bytes()
+        def edit(action, value=""):
+            cmd = [*cli, action, card["id"], value]
+            token = json.loads(run(*cmd))["confirm"]
+            run(*cmd, "--confirm", token)
+        def body():
+            return run("curl", "-q", "-fsS", "--noproxy", "*", "--resolve",
+                       f"{host}:19443:127.0.0.1", page)
+        edit("describe", "private-marker")
+        assert "private-marker" not in body()
+        edit("describe", "public-marker</script>")
+        edit("publish")
+        visible = body()
+        assert "public-marker" in visible and "public-marker</script>" not in visible
+        assert "_ref" not in visible and links("--happ", "both")["happ"] not in visible
+        edit("hide")
+        assert "public-marker" not in body() and m.FEED.read_bytes() == before_feed
+        # A separate grant may combine WG and VLESS. The original URL keeps its scope.
+        import base64
+        wg = Path("/etc/wireguard/antizapret.conf")
+        export = Path("/root/antizapret/client/wireguard/antizapret/antizapret-hub-wg.conf")
+        assert not wg.exists() and not export.exists()
+        for target in (wg, export):
+            target.parent.mkdir(parents=True, exist_ok=True)
+        priv = subprocess.check_output(["openssl","genpkey","-algorithm","X25519","-outform","DER"])
+        pub = subprocess.check_output(["openssl","pkey","-inform","DER","-pubout","-outform","DER"],input=priv)
+        wg.write_text("# Client = hub\n[Peer]\nPublicKey = "+base64.b64encode(pub[-32:]).decode()+"\n")
+        export.write_text("[Interface]\nPrivateKey = "+base64.b64encode(priv[-32:]).decode()+
+                          "\n[Peer]\nAllowedIPs = 10.29.0.0/16\n")
+        for script in ("az_clients.py", "az_share.py"):
+            shutil.copyfile(Path(cli[-1]).with_name(script), registry.parent/script)
+        other, = [c for c in json.loads(run(*cli,"list"))["clients"] if c["name"]=="hub"]
+        edit("merge", other["id"])
+        opts = json.loads(run(*cli,"options",card["id"]))["options"]
+        keys = [k for k,v in opts.items() if v.endswith(" · AntiZapret")]
+        assert len(keys)==2, list(opts.values())
+        edit("share", ",".join(keys))
+        url = json.loads(run(*cli,"link",card["id"]))["url"]
+        def get(url, status=False):
+            time.sleep(2.1)
+            flags = ["-o","/dev/null","-w","%{http_code}"] if status else ["-f"]
+            return run("curl","-q","-sS","--noproxy","*","--max-time","10","--resolve",
+                       f"{host}:19443:127.0.0.1",*flags,url)
+        shared = get(url)
+        payload = json.JSONDecoder().raw_decode(shared.split("const page=",1)[1])[0]
+        token, = [b["file"] for b in payload["bundles"] if "file" in b]
+        assert old in shared and links("--happ","both")["happ"] not in shared
+        legacy_page = get(page)
+        assert token not in legacy_page and url not in legacy_page
+        assert get(base+"/"+token).strip()==export.read_text().strip()
+        edit("unshare")
+        assert get(url,True).strip()=="404" and get(base+"/"+token,True).strip()=="404"
+        assert m.FEED.read_bytes()==before_feed
+        print("Combined HTTPS page, legacy scope, file and revocation verified", flush=True)
+        wg.unlink()
+        export.unlink()
+        registry.unlink()
         mobile, = download(old)
+        data = json.loads(m.FEED.read_bytes())
+        def files(scope):
+            url = links("--page", scope)["page"]
+            return data["pages"]["/" + url.rsplit("/", 1)[1]]["files"]
+        token = files("az")["happ-tls-az"]["az"]
+        assert token in visible and download(base + "/" + token) == mobile
+        pair = files("both")["v2rayng-tls-both"]
+        assert pair["vpn"] not in visible
+        for mode, key in pair.items():
+            profile = download(base + "/" + key)
+            assert profile["outbounds"][0]["streamSettings"]["security"] == "tls"
+            assert profile["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] == m.read()["users"]["secure"][mode]
         assert mobile == json.loads(run(ctl, "export", "secure", "--android", "happ"))
         assert "realitySettings" not in json.dumps(mobile)
         invocation = Path("/tmp/vl-units/invocation")

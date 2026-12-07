@@ -11,7 +11,9 @@ server {
     server_tokens off;
     if ($host != HOST_NAME) { return 404; }
     if ($args != "") { return 404; }
+    include /etc/az-subscription/pages/*.conf;
     location ~ "^/az/((?:(?:happ|v2rayng|v2rayng-tun)-)?[0-9a-f]{64})$" {
+        include /etc/az-subscription/guard/*.conf;
         limit_except GET { deny all; }
         limit_req zone=az_sub burst=10 nodelay;
         limit_req_status 429;

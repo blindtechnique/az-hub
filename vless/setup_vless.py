@@ -42,6 +42,8 @@ def yes(label):
 
 
 def transports(current=None):
+    if current is None:
+        print("Для общего порта выберите TCP Reality на 443. Совместный XHTTP TLS можно включить при настройке HTTPS.")
     current = current or {"port": 443}
     tcp, xhttp = current["port"], current.get("xhttp_port", 0)
     mode = ask("Входы (1 TCP Reality, 2 XHTTP Reality, 3 оба REALITY, 4 только XHTTP TLS на своём домене)",
@@ -72,7 +74,9 @@ def install():
     port, sni, extra = "443", options.DEFAULT_SNI, []
     xhttp = 0
     own = 0
-    if yes("Расширенные настройки?"):
+    advanced = yes("Расширенные настройки?")
+    shared = "0"
+    if advanced:
         extra.extend(["--update-hours", ask("Интервал обновления подписки в часах", "6")])
         az_flag = ask("Значок AntiZapret в Happ, например CZ или 🇨🇿, Enter без флага")
         extra.extend(["--happ-az-flag", az_flag, "--happ-vpn-flag",
@@ -101,14 +105,22 @@ def install():
         domain = host
     https = None
     if own or yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?"):
-        name = ask("Домен подписки", domain).lower()
-        tls = ask("TCP-порт подписки", str(own or 8443))
+        from urllib.parse import urlsplit
+        existing = urlsplit(options.MANAGED.read_text().strip()) if options.MANAGED.is_file() else None
+        name = ask("Домен подписки", existing.hostname if existing else domain).lower()
+        tls = ask("TCP-порт подписки", str(existing.port if existing else own or 8443))
+        if advanced and port == "443" and not own:
+            shared = ask("Общий HTTPS и XHTTP TLS на TCP 443 (0 оставить раздельно, 1 сохранить также порт подписки, 2 только 443 для HTTPS)", "0")
+            p.require(shared in ("0", "1", "2"), "Выберите 0, 1 или 2")
+            if shared != "0":
+                p.require(name != sni.lower().rstrip("."), "Домен подписки должен отличаться от SNI REALITY")
+                print("После выпуска сертификата включится XHTTP TLS. Для ACME оставьте TCP 80.")
         if own:
             cmd.extend(["--base", f"https://{name}:{tls}/az"])
         p.require(not {int(port), xhttp}.intersection({80, int(tls)}), "Для ACME, подписки и входов REALITY нужны разные TCP-порты")
         https = ["bash", str(ROOT / "https.sh"), "--host", name, "--port", tls]
         subprocess.run([*https, "--plan"], check=True, stdout=subprocess.DEVNULL)
-        resume = own and options.MANAGED.is_file() and options.MANAGED.read_text().strip() == f"https://{name}:{tls}/az"
+        resume = options.MANAGED.is_file() and options.MANAGED.read_text().strip() == f"https://{name}:{tls}/az"
         p.require(resume or not Path("/etc/nginx").exists(), "Для существующего nginx используйте --vless-https --plan")
         for n in ([] if resume else ["80", tls]) + ([str(own)] if own and own != int(tls) else []):
             p.require(not subprocess.check_output(["ss", "-Hlnt", "sport = :" + n]).strip(), "Занят TCP " + n)
@@ -118,18 +130,24 @@ def install():
     print("Будет загружен Xray 26.11.9 для Linux amd64 с проверкой SHA-256. AWG не перенастраивается.")
     if not yes("Начать установку?"):
         return
-    if own:
+    if own and not resume:
         subprocess.run([*https, "--prepare-site"], check=True)
     subprocess.run(cmd, check=True)
     if https and not own:
         print("VLESS установлен. Если выпуск сертификата прервётся, повторите только", *https)
         print("Для отдельной настройки бота, статистики и Доктора используйте bash install.sh --vless-tools.")
         subprocess.run(https, check=True)
+    if shared != "0":
+        subprocess.run(["az-vless", "settings", "--shared-443", "on", "--yes"], check=True)
+        if shared == "2":
+            subprocess.run(["az-vless", "settings", "--shared-443", "only", "--yes"], check=True)
     if os.environ.get("AZ_VLESS_TOOLS_INSTALLED") != "1":
         print("VLESS установлен. Теперь можно добавить общую статистику, Доктор и Telegram-бота.")
         print("Этот шаг можно повторить отдельно через bash install.sh --vless-tools.")
         subprocess.run([sys.executable, str(ROOT / "management.py")], check=True)
     subprocess.run(["az-vless", "doctor"], check=True)
+    if sys.stdin.isatty() and (ROOT / "page_setup.py").is_file():
+        subprocess.run([sys.executable, str(ROOT / "page_setup.py"), "--first"], check=True)
     print("Готово. Создайте клиента в боте или командой az-vless add ИМЯ.")
 
 
@@ -149,10 +167,12 @@ def configure():
                ("Смена ключей REALITY в днях, 0 выключает", "key-days"),
                ("Проверить HTTPS подписки", "certificate"),
                ("TCP-порт XHTTP Reality (0 выключает)", "xhttp-port"),
-               ("Входы REALITY и основной транспорт", "transports"),
+               ("Входы VLESS и основной транспорт", "transports"),
                ("Порт XHTTP TLS на домене подписки, 0 выключает", "xhttp-tls-port"),
                ("Основной транспорт tcp/xhttp/tls", "primary"),
-               ("HTTPS-порт штатной подписки", "subscription-port")]
+               ("HTTPS-порт штатной подписки", "subscription-port"),
+               ("Общий 443 (on — выдавать 443 и сохранить порты, keep — разнести с сохранением 443, only — закрыть прежние HTTPS-порты, off — снять HTTPS с 443)", "shared-443"),
+               ("Отключить REALITY и оставить настроенный XHTTP TLS", "disable-reality")]
     for i, (label, _) in enumerate(choices, 1):
         print(i, label)
     number = int(ask("Выберите пункт, 0 для выхода", "0"))
@@ -166,7 +186,7 @@ def configure():
         cmd.append("--" + flag)
     if flag == "certificate":
         cmd.append("status")
-    elif flag not in ("rotate-sid", "rotate-keys", "transports"):
+    elif flag not in ("rotate-sid", "rotate-keys", "transports", "disable-reality"):
         cmd.append(ask(label))
     if flag in ("fingerprint", "happ-fingerprint", "sniffing") and yes("Применить и к существующим клиентам?"):
         cmd.append("--existing")

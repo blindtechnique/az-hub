@@ -96,7 +96,7 @@ except subprocess.CalledProcessError:
     try:
         with open("/etc/antizapret-vless/state.json") as state:
             config = json.load(state)
-            if config.get("port") == 0:
+            if config.get("port") == 0 and config.get("shared_443") not in ("on", "only", "keep"):
                 units.remove("az-vless-entry.socket")
             port = int(config.get("xhttp_port", 0))
         if 1 <= port <= 65535:
@@ -114,10 +114,10 @@ except subprocess.CalledProcessError:
 else:
     print(f"OK|Вход TCP {int(data['port'])} и Xray работают" if int(data["port"]) else "INFO|TCP Reality выключен")
     if data.get("tls_port"):
-        print(f"OK|XHTTP TLS · TCP {int(data['tls_port'])} · HTTPS и внутренний вход проверены")
+        print(f"OK|XHTTP TLS · TCP {int(data.get('advertised_tls_port') or data['tls_port'])} · HTTPS и внутренний вход проверены")
     if "xhttp_port" in data:
         port = int(data["xhttp_port"])
-        print(f"OK|XHTTP · TCP {port} · локальный вход работает" if port else "INFO|XHTTP выключен")
+        print(f"OK|XHTTP REALITY · TCP {port} · локальный вход работает" if port else "INFO|XHTTP REALITY выключен")
     print("OK|Состав клиентов и синхронизация проверены")
     az, vpn, fake = (ipaddress.IPv4Network(data[k]) for k in ("az", "vpn", "fake"))
     print("SECTION|DNS и Fake IP")
@@ -446,7 +446,12 @@ check_client_mtu() {  # check_client_mtu <объявленный MTU> <ката�
         preset="$(sed -nE 's/^[[:space:]]*# awg-client-preset = test([abc])[[:space:]]*$/\1/p' "$f")"
         if [ -n "$preset" ]; then
             if [ "$got" != 1280 ]; then
-                warn "$label: Test${preset^^} $(basename "$f"), ожидался MTU 1280" \
+                case "$preset" in
+                    a) preset="Имитация QUIC" ;;
+                    b) preset="Имитация DNS" ;;
+                    c) preset="Случайный пакет" ;;
+                esac
+                warn "$label: $preset $(basename "$f"), ожидался MTU 1280" \
                      "выполни awg-client regen-all и заново импортируй профиль"
             fi
             continue

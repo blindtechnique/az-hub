@@ -465,7 +465,7 @@ def configure_mimic(args, etc=ETC, dest=DEST):
              for path in client_endpoints.client_files(dest, svc + slot)]
     regular = [path for path in files if not client_testa.saved_preset(path.read_text().splitlines())]
     if len(regular) != len(files):
-        print(f"Клиенты TestA, TestB и TestC сохранят свой I1 ({len(files) - len(regular)}).")
+        print(f"Клиенты с индивидуальной маскировкой сохранят свой I1 ({len(files) - len(regular)}).")
     files = regular
     update = files and bot_upgrade.yes(f"Обновить также сохранённые файлы 3.1 ({len(files)}), ссылки и QR?")
     print("Прежние клиенты смогут подключаться. Для новой маскировки импортируйте обновлённый файл.")
