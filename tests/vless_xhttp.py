@@ -6,6 +6,8 @@ import ipaddress
 import json
 import os
 import socket
+from pathlib import Path
+import online
 import time
 
 import feed
@@ -75,7 +77,7 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
     public, inner = c["xhttp_port"], p.backends(c)[TAG]
     generated = units.units(c)
     assert f"ListenStream=0.0.0.0:{public}\n" in generated[units.XSOCKET]
-    assert f"systemd-socket-proxyd {backend}:{inner}\n" in generated[units.XPROXY]
+    assert f"entry.py {backend}:{inner}\n" in generated[units.XPROXY]
     data = json.loads(m.build(dict(c, base=c.get("base") or "https://sub.test/az"), nets, m.XR)[m.FEED])
 
     def subscription(target):
@@ -94,8 +96,8 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
     core = start(*ns, "setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups",
                  "xray", "run", "-c", str(path))
     for outside, inside in ([(c["port"], 14443)] if c["port"] else []) + [(public, inner)]:
-        bridge = start("systemd-socket-activate", "-l", f"127.0.0.1:{outside}",
-                       "/usr/lib/systemd/systemd-socket-proxyd", f"{backend}:{inside}")
+        bridge = start("systemd-socket-activate", "-l", f"0.0.0.0:{outside}",
+                       "python3", "-I", str(Path(units.__file__).with_name("entry.py")), f"{backend}:{inside}")
         wait_port(outside, bridge)
     for _ in range(80):
         assert core.poll() is None
@@ -125,10 +127,31 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
         return
 
     tcp = p.client(c, u, "vpn", nets)
+    tcp["outbounds"][0]["settings"]["vnext"][0]["address"] = "93.184.216.1"
     tcp["inbounds"][0]["port"] = 10812
     vpn, az = p.addr(c, "vpn"), p.addr(c, "az")
     with session(start, tcp, "legacy"), ExitStack() as stack:
         old = hold(stack, 10812, vpn)
+        email = next(name for name, user in c["users"].items() if user == u) + "@vpn"
+        assert "93.184.216.1" in online.query(n.NS, "xray", email), online.query(n.NS, "xray", email)
+        assert not online.query(n.NS, "xray", "missing@az")
+        snapshot = online.client(lambda user: online.query(n.NS, "xray", user), "alice")
+        assert snapshot["online"] and snapshot["addresses"][0]["ip"] == "93.184.216.1"
+
+        def check_source(profile, source):
+            test = deepcopy(profile)
+            outbound = test["outbounds"][0]
+            outbound["sendThrough"] = source
+            outbound["settings"]["vnext"][0]["address"] = "93.184.216.1"
+            outbound["streamSettings"]["xhttpSettings"]["extra"]["headers"] = {
+                "X-Forwarded-For": "8.8.8.8", "X-Real-IP": "8.8.8.8"}
+            n.run("ip", "addr", "add", source + "/32", "dev", "lo")
+            with session(start, test, "source"), ExitStack() as live:
+                hold(live, test["inbounds"][0]["port"], vpn)
+                seen = online.query(n.NS, "xray", email)
+                assert source in seen and "8.8.8.8" not in seen, seen
+
+        check_source(full, "93.184.217.2")
         if c.get("tls_port"):
             with open("/etc/hosts", "a") as hosts:
                 hosts.write("\n127.0.0.1 sub.test\n")
@@ -161,6 +184,7 @@ def exercise(c, u, nets, cfg, tmp, start, sessions, fetch, app_dns, udp_echo):
                 # Only the isolated test trusts this temporary CA. Keep hostname verification enabled.
                 tls = client["outbounds"][0]["streamSettings"]["tlsSettings"]
                 tls["certificates"] = [dict(usage="verify", certificateFile=str(tmp/"ca.crt"))]
+            check_source(tls_full, "93.184.217.3")
             for client in (tls_az, tls_ng):
                 stream = client["outbounds"][0]["streamSettings"]
                 assert stream["security"] == "tls" and "realitySettings" not in stream

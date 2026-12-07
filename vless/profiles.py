@@ -292,13 +292,15 @@ def server(c):
         if tag in (XHTTP, TLS):
             stream = xhttp_stream(stream if tag == XHTTP else {"security": "none"})
             users = [dict(id=u["id"], email=u["email"]) for u in clients]
+        stream["sockopt"] = (dict(trustedXForwardedFor=["X-Forwarded-For"]) if tag == TLS
+                             else dict(acceptProxyProtocol=True))
         inbounds.append(dict(tag=tag, listen=addr(c, "transit"), port=port, protocol="vless",
                              settings=dict(clients=users, decryption="none"), streamSettings=stream))
     # The DNS outbound must not recursively invoke the built-in resolver.
     # Access records include the client identity and destination. The stats API
     # uses independent counters and does not need a request log.
     return dict(log=dict(access="none", loglevel="warning"), stats={},
-                policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True)}),
+                policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True, statsUserOnline=True)}),
                 api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService"]),
                 dns=az_dns(addr(c, "az", 1)),
                 inbounds=inbounds,

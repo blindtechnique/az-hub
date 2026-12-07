@@ -30,6 +30,7 @@ def render(host, ports, tls=0, backend=""):
         grpc_read_timeout 5m;
         grpc_send_timeout 5m;
         grpc_set_header Host $host;
+        grpc_set_header X-Forwarded-For $remote_addr;
         grpc_pass grpc://{backend};
     }}
 """
@@ -50,7 +51,9 @@ def current(c):
     ports = [int(n) for n in re.findall(rb"(?m)^    listen ([0-9]+) ssl(?: http2)? default_server;$", original)]
     match = re.search(rb"if \(\$server_port != ([0-9]+)\)", original)
     tls = int(match[1]) if match else 0
-    p.require(url.port in ports and original == config(c, ports, tls),
+    expected = config(c, ports, tls)
+    legacy = expected.replace(b"        grpc_set_header X-Forwarded-For $remote_addr;\n", b"")
+    p.require(url.port in ports and original in (expected, legacy),
               "Конфигурация nginx изменена вручную. Автоматическая смена отключена")
     return host, original, ports, tls
 

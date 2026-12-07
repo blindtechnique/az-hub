@@ -16,7 +16,7 @@ After=az-vless.service
 [Service]
 DynamicUser=yes
 LimitNOFILE=65536
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd {addr(c, 'transit')}:{backends(c)[tag]}
+ExecStart=/usr/bin/python3 -I {ROOT}/entry.py {addr(c, 'transit')}:{backends(c)[tag]}
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 """

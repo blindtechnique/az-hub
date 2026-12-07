@@ -15,6 +15,7 @@ import html
 import json
 import os
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -35,6 +36,7 @@ from aiogram.types import (
 
 TOKEN = os.environ.get("AWG_BOT_TOKEN", "")
 ADMINS = {int(x) for x in os.environ.get("AWG_BOT_ADMINS", "").replace(" ", "").split(",") if x}
+OWNER = next((int(x) for x in os.environ.get("AWG_BOT_ADMINS", "").split(",") if x.strip()), None)
 CLIENT_SH = os.environ.get("AWG_CLIENT_SH", "/usr/local/bin/awg-client")
 OBF_SH = os.environ.get("AWG_OBF_SH", "/usr/local/bin/awg-obfuscation")
 BACKUP_SH = os.environ.get("AWG_BACKUP_SH", "/usr/local/bin/awg-backup")
@@ -70,6 +72,7 @@ _pending_restore = set()
 
 
 class Flow(StatesGroup):
+    admin_id = State()
     name = State()
     azcfg_input = State()
     vless_name = State()
@@ -190,6 +193,9 @@ async def notify_update(text):
     pending = set(ADMINS)
     for attempt in range(30):
         for admin in list(pending):
+            if admin not in ADMINS:
+                pending.discard(admin)
+                continue
             try:
                 await bot.send_message(admin, text, parse_mode="HTML")
             except Exception:
@@ -231,8 +237,18 @@ def is_admin(cid: int) -> bool:
     return cid in ADMINS
 
 
+def private_admin(event):
+    message = getattr(event, "message", None) or event
+    chat = getattr(message, "chat", None)
+    sender = getattr(event, "from_user", None)
+    return bool(chat and sender and chat.type == "private" and sender.id == chat.id and is_admin(sender.id))
+
+
 def run(cmd: list, timeout: int = 180, env: dict = None) -> tuple:
     try:
+        env = dict(os.environ if env is None else env)
+        env.pop("AWG_BOT_TOKEN", None)
+        env.pop("AWG_BOT_ADMINS", None)
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout, stdin=subprocess.DEVNULL, env=env)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
@@ -599,10 +615,10 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
     if stamp:
         text = f"{text}\n\n<i>обновлено {time.strftime('%H:%M:%S')}</i>"
     try:
-        await c.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        await c.message.edit_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
     except TelegramBadRequest:
         try:
-            await c.message.answer(text, parse_mode="HTML", reply_markup=markup)
+            await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1599,6 +1615,30 @@ async def vl_settings(c, state, op, value):
     return await show(c, "Откройте настройки заново.", nav)
 
 
+async def vl_addresses(name):
+    heading = "🌐 <b>IP подключений</b>"
+    try:
+        data = await asyncio.wait_for(vl_call("online", name), timeout=5)
+        rows = data["addresses"]
+        if not data["online"]:
+            return "\n⚪ Офлайн · Xray не видит активных подключений"
+        lines = ["\n🟢 Онлайн · есть подключения в Xray", heading]
+        if not rows:
+            lines.append("Публичный IP недоступен")
+        for row in rows:
+            modes = " + ".join("AntiZapret" if mode == "az" else "VPN" for mode in row["modes"])
+            provider = html.escape(row["provider"][:60] or "Провайдер неизвестен")
+            city = html.escape(row["city"][:45] or "Город неизвестен")
+            lines.extend([f"<code>{html.escape(row['ip'])}</code> · {modes}", f"{provider} · {city}"])
+        if data["total"] > len(rows):
+            lines.append(f"Показано {len(rows)} из {data['total']}")
+        if any(row["provider"] or row["city"] for row in rows):
+            lines.append('<i>Сеть и примерный город по данным <a href="https://db-ip.com/">DB-IP</a></i>')
+        return "\n".join(lines)
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError, asyncio.TimeoutError):
+        return "\n⚪ Статус и IP временно недоступны"
+
+
 def vl_status(info):
     reasons = []
     if info.get("expired"):
@@ -1830,6 +1870,8 @@ async def vl_menu(c, state, action):
                 [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
         lines = [await asyncio.to_thread(stats, "client", name, "vless")]
         reason = vl_status(info)
+        if modern and not reason:
+            lines.append(await vl_addresses(name))
         lines.append("\n⏸ Доступ приостановлен · " + reason if reason else "\n🟢 Доступ открыт")
         lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
                      if info["expires"] else "Без ограничения срока")
@@ -1855,6 +1897,131 @@ async def vl_menu(c, state, action):
 
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
 
+def versions():
+    def marker(name):
+        try:
+            value = (UPDATE_ROOT / name).read_text().strip()
+            return value if re.fullmatch(r"[\w./-]{1,80}", value) else ""
+        except OSError:
+            return ""
+    branch, rev = marker(".layer-branch"), marker(".layer-rev")
+    version = " · ".join(filter(None, (branch, rev[:12] if len(rev) == 40 else rev))) or "нет отметки версии"
+    lines = ["Слой · " + html.escape(version)]
+    if os.access(VLESS, os.X_OK):
+        rc, out, _ = run(["/opt/antizapret-vless/current/xray", "version"], timeout=3)
+        match = re.match(r"Xray ([\w.-]+)", out)
+        lines.append("Xray · " + (match[1] if not rc and match else "версия недоступна"))
+    return "\n".join(lines)
+
+
+def save_admins(actor, target, add):
+    """The first configured ID is the owner. Keep the installer's fallback in sync."""
+    if actor != OWNER or actor not in ADMINS or target == OWNER or not 0 < target < 2**52:
+        raise ValueError("Недопустимый администратор")
+    if (target in ADMINS) == add:
+        raise ValueError("Список уже изменился")
+    updated = ADMINS | {target} if add else ADMINS - {target}
+    value = ",".join(map(str, [OWNER, *sorted(updated - {OWNER})]))
+    config = UPDATE_ROOT / "bot.env"
+    state = UPDATE_ROOT / "install-state.env"
+    field = re.compile(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""")
+    changes = []
+    for path in (state, config):
+        if path.is_symlink():
+            raise ValueError("Проверьте файлы установки через SSH")
+        if path == state and not path.exists():
+            continue
+        original = path.read_text()
+        if path == state and "AWG_BOT_ADMINS=" not in original:
+            continue
+        matches = field.findall(original)
+        if len(matches) != 1 or original.count("AWG_BOT_ADMINS=") != 1:
+            raise ValueError("Проверьте список администраторов через SSH")
+        ids = [int(x) for x in matches[0][1].split(",") if x.strip()]
+        if not ids or ids[0] != OWNER or set(ids) != ADMINS:
+            raise ValueError("Список изменён вне бота. Проверьте настройки через SSH")
+        changes.append((path, original, field.sub(lambda m: "AWG_BOT_ADMINS=" + m[1] + value + m[1], original)))
+
+    def write_private(path, content):
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                f.write(content.encode())
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+    done = []
+    try:
+        for path, original, new in changes:
+            if path.read_text() != original:
+                raise ValueError("Файл настроек изменился. Откройте список заново")
+            write_private(path, new)
+            done.append((path, original))
+    except Exception:
+        for path, original in reversed(done):
+            write_private(path, original)
+        raise
+    ADMINS.clear()
+    ADMINS.update(updated)
+    os.environ["AWG_BOT_ADMINS"] = value
+    _pending_restore.discard(target)
+    _azcfg_edit.pop(target, None)
+
+
+async def admin_confirmation(state, target, add):
+    nonce = secrets.token_hex(8)
+    await state.clear()
+    await state.update_data(admin_change=(nonce, target, add, time.monotonic() + 120))
+    verb = "Дать права администратора" if add else "Отозвать права администратора"
+    warning = "\nАдминистратор сможет выдавать ключи, получать резервные копии и менять настройки сервера." if add else "\nУже выданные VPN-ключи останутся действительными."
+    return (f"{verb} для Telegram ID {target}?{warning}",
+            kb([[("Подтвердить в течение 2 минут", "admins:apply:" + nonce)], back("admins:list")]))
+
+
+@dp.message(Flow.admin_id, F.text)
+async def admin_input(m: Message, state: FSMContext):
+    if not private_admin(m) or m.from_user.id != OWNER:
+        return
+    value = m.text.strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", value) or int(value) >= 2**52 or int(value) in ADMINS:
+        return await m.answer("Нужен числовой Telegram ID нового администратора.", reply_markup=kb([back("admins:list")]))
+    text, markup = await admin_confirmation(state, int(value), True)
+    await m.answer(text, reply_markup=markup)
+
+
+async def admins_menu(c, state, action):
+    if not private_admin(c) or c.from_user.id != OWNER:
+        return
+    note = ""
+    if action == "admins:add":
+        await state.clear()
+        await state.set_state(Flow.admin_id)
+        return await show(c, "Введите числовой Telegram ID нового администратора.", kb([back("admins:list")]))
+    if action.startswith("admins:remove:"):
+        value = action.split(":")[-1]
+        if value.isdecimal() and int(value) in ADMINS - {OWNER}:
+            return await show(c, *await admin_confirmation(state, int(value), False))
+    if action.startswith("admins:apply:"):
+        change = (await state.get_data()).get("admin_change")
+        if change and action == "admins:apply:" + change[0] and time.monotonic() <= change[3]:
+            try:
+                save_admins(c.from_user.id, change[1], change[2])
+                note = "Список обновлён.\n"
+            except ValueError as exc:
+                note = html.escape(str(exc)) + "\n"
+            except OSError:
+                note = "Не удалось записать настройки. Проверьте bot.env через SSH.\n"
+        else:
+            note = "Подтверждение устарело.\n"
+    await state.clear()
+    rows = [[("Убрать " + str(uid), f"admins:remove:{uid}")] for uid in sorted(ADMINS - {OWNER})]
+    rows.extend([[("➕ Добавить администратора", "admins:add")], back("info:server")])
+    return await show(c, note + f"<b>Администраторы</b>\nВладелец · <code>{OWNER}</code>\nСменить владельца можно через SSH.", kb(rows))
+
+
 @dp.callback_query()
 async def on_cb(c: CallbackQuery, state: FSMContext):
     if not is_admin(c.message.chat.id):
@@ -1865,6 +2032,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d.startswith("vl:"):
         return await vl_menu(c, state, d[3:])
 
+    if d.startswith("admins:"):
+        return await admins_menu(c, state, d)
+
     if standalone_vless() and d not in ("menu:main", "info:server", "doctor:run"):
         await state.clear()
         return await show(c, menu_header(), main_menu())
@@ -1874,8 +2044,11 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, menu_header(), main_menu())
 
     if d == "info:server":
-        return await show(c, await asyncio.to_thread(stats, "server"),
-                          kb([[("🔄 Обновить", "info:server")], back()]), stamp=True)
+        rows = [[("🔄 Обновить", "info:server")]]
+        if c.message.chat.id == OWNER:
+            rows.append([("👤 Администраторы", "admins:list")])
+        body = await asyncio.to_thread(stats, "server")
+        return await show(c, body + "\n\n" + await asyncio.to_thread(versions), kb(rows + [back()]), stamp=True)
 
     if d == "clients:menu":
         return await show(c, "👥 <b>Клиенты</b>", clients_menu())
@@ -2491,7 +2664,9 @@ async def report_pending():
     for text, flag in jobs:
         sent = False
         for attempt in range(30):                 # до ~5 минут ожидания сети
-            for admin in ADMINS:
+            for admin in list(ADMINS):
+                if admin not in ADMINS:
+                    continue
                 try:
                     await bot.send_message(admin, text, parse_mode="HTML")
                     sent = True
@@ -2505,8 +2680,10 @@ async def report_pending():
 
 async def main():
     from aiogram.types import BotCommand
+    dp.message.filter(private_admin)
+    dp.callback_query.filter(private_admin)
     await bot.set_my_commands([BotCommand(command="start", description="Меню")])
-    print(f"AntiZapret-AWG bot up. Admins: {sorted(ADMINS)}")
+    print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}")
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     asyncio.create_task(report_pending())
     await dp.start_polling(bot)

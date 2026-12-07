@@ -49,7 +49,14 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
         run(*install, "--host", "vpn.example", "--sni", host, "--port", "0", "--base", base,
             "--xhttp-tls-port", "19443", *args)
         assert json.loads(run(ctl, "doctor"))["primary"] == "tls"
+        current = https.SITE.read_bytes()
+        legacy = current.replace(b"        grpc_set_header X-Forwarded-For $remote_addr;\n", b"")
+        assert legacy != current
+        https.SITE.write_bytes(legacy)
+        run("python3", str(Path(m.__file__)), "update", *args)
+        assert https.SITE.read_bytes() == current
         run(ctl, "add", "secure")
+        assert json.loads(run(ctl, "online", "secure")) == dict(online=False, addresses=[], total=0)
         def links(*flags):
             return json.loads(run(ctl, "subscriptions", "secure", *flags))
         old = links()["happ"]

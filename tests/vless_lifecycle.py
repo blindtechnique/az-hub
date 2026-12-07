@@ -23,6 +23,10 @@ mkdir -p "$dir"
 stop() {
     if [[ $1 == az-vless.service && -f $dir/pid ]]; then
         kill "$(cat "$dir/pid")" 2>/dev/null || true
+        if [[ -f $dir/bridges ]]; then
+            while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$dir/bridges"
+            rm -f "$dir/bridges"
+        fi
         rm -f "$dir/pid"
         sleep .15
     fi
@@ -39,6 +43,14 @@ start() {
         ip netns exec az-vless setpriv --reuid=nobody --regid=nogroup --clear-groups \
             /opt/antizapret-vless/current/xray run -c /tmp/fixture-server.json </dev/null >/tmp/vl-xray-log 2>&1 &
         echo $! >"$dir/pid"
+        relay=/opt/antizapret-vless/current/entry.py
+        if [[ -f $relay ]]; then
+            backend=$(python3 -c 'import json; print(json.load(open("/tmp/fixture-server.json"))["inbounds"][0]["listen"])')
+            for port in 14443 14444; do
+                systemd-socket-activate -l "127.0.0.1:$port" python3 -I "$relay" "$backend:$port" </dev/null >/dev/null 2>&1 &
+                echo $! >>"$dir/bridges"
+            done
+        fi
         tr -d '-' </proc/sys/kernel/random/uuid >"$dir/invocation"
     fi
     touch "$dir/$1"
@@ -103,7 +115,8 @@ def exercise(tmp, ips, sessions, app_dns):
             endpoint["port"] = public_port
         else:
             xhttp = cfg["outbounds"][0]["streamSettings"]["network"] == "xhttp"
-            endpoint.update(address=backend, port=14444 if xhttp else 14443)
+            endpoint.update(address="127.0.0.1" if Path("/opt/antizapret-vless/current/entry.py").exists() else backend,
+                            port=14444 if xhttp else 14443)
         # v2rayNG needs a routing object even for full VPN. Only AZ has a
         # direct outbound and a rule selecting it. Check both independently.
         split = any(o.get("tag") == "direct" for o in cfg["outbounds"])
@@ -414,7 +427,8 @@ def exercise(tmp, ips, sessions, app_dns):
         cfg = copy.deepcopy(profile)
         settings = json.loads(run(ctl, "settings"))
         backend = str(ipaddress.ip_network(settings["transit"])[2])
-        cfg["outbounds"][0]["settings"]["vnext"][0].update(address=backend, port=14443)
+        cfg["outbounds"][0]["settings"]["vnext"][0].update(
+            address="127.0.0.1" if Path("/opt/antizapret-vless/current/entry.py").exists() else backend, port=14443)
         cfg["inbounds"][0]["port"] = 10812
         path = tmp / "persistent-client.json"
         path.write_text(json.dumps(cfg))
@@ -699,7 +713,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     import ipaddress
     backend = str(ipaddress.ip_network(plan["transit"])[2])
     with subprocess.Popen(["systemd-socket-activate", "-l", f"93.184.216.1:{plan['port']}",
-                           "-l", "93.184.216.1:28443", "/usr/lib/systemd/systemd-socket-proxyd",
+                           "-l", "93.184.216.1:28443", "python3", "-I", str(root / "vless/entry.py"),
                            backend + ":14443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proxy:
         try:
             time.sleep(.3)

@@ -21,6 +21,7 @@ import android_profile
 import feed as delivery
 import options
 import network as net
+import online
 import upstream
 import profiles as p
 import subscription_port
@@ -36,7 +37,7 @@ UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
-         "android_profile.py", "singbox.py", "options.py", "setup_vless.py",
+         "android_profile.py", "singbox.py", "options.py", "setup_vless.py", "online.py", "entry.py",
          "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js")
 SUBSCRIPTIONS = (*android_profile.TARGETS, "singbox")
 LINK_KEYS = (*SUBSCRIPTIONS, "happ-az", "vpn", *p.XHTTP_LINKS, *p.PAGE_KEYS)
@@ -854,8 +855,8 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     files = build(c, nets, binary, verify=not periodic)
     site = subscription_port.SITE
     # A custom nginx edit must not take unrelated REALITY clients offline during quota sync.
-    # Only own the site during a transport change. Doctor checks drift separately.
-    if c.get("tls_port") != (old or {}).get("tls_port") or (recovering and c.get("tls_port")):
+    # Also migrate the managed nginx header on upgrade. Doctor checks drift separately.
+    if c.get("tls_port") != (old or {}).get("tls_port") or ((release or recovering) and c.get("tls_port")):
         releasing = p.public_ports(old) if old else ()
         files[site] = subscription_port.transport(c, releasing)[1]
     files.update({UNIT / name: content.encode() for name, content in units.units(c).items()})
@@ -1220,6 +1221,8 @@ def parser():
     a = sub.add_parser("confirm")
     a.add_argument("nonce")
     a.add_argument("admin", type=int)
+    sub.add_parser("online").add_argument("name")
+    sub.add_parser("geo-update")
     a = sub.add_parser("doctor")
     a.add_argument("--domain", default="")
     a.add_argument("--require-warp-route", choices=p.MODES,
@@ -1361,6 +1364,11 @@ def main(a):
             subscription_port.check_tls(c)
         print(json.dumps(dict(checks, **report, primary=p.primary(c), tls_port=c.get("tls_port", 0), xhttp_port=c.get("xhttp_port", 0),
                               **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
+    elif cmd == "online":
+        p.require(a.name in c["users"], "Неизвестный клиент")
+        p.require(json.loads(SERVER.read_bytes())["policy"]["levels"]["0"].get("statsUserOnline"),
+                  "Передача адресов ещё не включена")
+        print(json.dumps(online.client(lambda email: online.query(net.NS, XR, email), a.name)))
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
                                   pages=bool(c["base"]),
@@ -1427,7 +1435,9 @@ if __name__ == "__main__":
     try:
         p.require(os.geteuid() == 0, "Нужен root")
         # systemd invokes network lifecycle while the administrator holds the lock.
-        if args.cmd == "net-up":
+        if args.cmd == "geo-update":
+            online.update_geo()
+        elif args.cmd == "net-up":
             with net.allocation_lock():
                 net.up(read())
         elif args.cmd == "net-down":

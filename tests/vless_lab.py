@@ -399,7 +399,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     tmp.chmod(0o755)
     start(*ns, "setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups",
           "xray", "run", "-c", str(tmp / "srv.json"))
-    start("systemd-socket-activate", "-l", "127.0.0.1:443", "/usr/lib/systemd/systemd-socket-proxyd",
+    start("systemd-socket-activate", "-l", "127.0.0.1:443", sys.executable, "-I", str(Path(units.__file__).with_name("entry.py")),
           p.addr(c, "transit") + ":14443")
     time.sleep(.6)
     for mode in p.MODES:

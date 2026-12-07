@@ -1343,6 +1343,40 @@ class Profiles(unittest.TestCase):
                     call.assert_awaited_with("export", "alice", "--xhttp", *args)
                     self.assertEqual(events, ["file", "home"])
 
+    def test_client_addresses(self):
+        import online
+        def read(email):
+            return {"alice@az": {"8.8.8.8": "15", "192.168.240.1": "20"},
+                    "alice@vpn": {"8.8.8.8": 25, "1.1.1.1": 10}}[email]
+        with patch.object(online, "location", return_value=("A&B", "<City>")) as lookup:
+            result = online.client(read, "alice")
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(result["total"], 2)
+            self.assertEqual(result["addresses"][0]["modes"], ["az", "vpn"])
+            self.assertEqual(result["addresses"][0]["last"], 25)
+        with patch.object(bot, "vl_call", AsyncMock(return_value=result)):
+            text = asyncio.run(bot.vl_addresses("alice"))
+            self.assertIn("<code>8.8.8.8</code>", text)
+            self.assertIn("A&amp;B · &lt;City&gt;", text)
+            self.assertNotIn("192.168.", text)
+        with patch.object(bot, "vl_call", AsyncMock(side_effect=RuntimeError)):
+            self.assertIn("недоступны", asyncio.run(bot.vl_addresses("alice")))
+
+    def test_addresses_inline_below_traffic(self):
+        chat = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat)
+        info = {"alice": dict(expires=0)}
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=[info, dict(online=False, addresses=[], total=0)])) as call,
+              patch.object(bot, "stats", return_value="traffic"),
+              patch.object(bot, "show", AsyncMock()) as show):
+            asyncio.run(bot.vl_menu(cb, AsyncMock(), "user:alice"))
+            call.assert_awaited_with("online", "alice")
+            text, keyboard = show.await_args.args[1:]
+            self.assertLess(text.index("traffic"), text.index("Офлайн"))
+            self.assertLess(text.index("Офлайн"), text.index("Доступ открыт"))
+            self.assertFalse(any("online" in (b.callback_data or "")
+                                 for row in keyboard.inline_keyboard for b in row))
+
     def test_download_menu_only_lists_formats(self):
         chat = SimpleNamespace(type="private", id=42)
         cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat)

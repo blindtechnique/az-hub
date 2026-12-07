@@ -38,6 +38,43 @@ class UpdateUI(unittest.TestCase):
             self.addCleanup(mock.stop)
         (self.root / (".layer-branch" if AZ else ".branch")).write_text("beta\n")
 
+    def test_owner_admin_changes(self):
+        env = self.root / "bot.env"
+        env.write_text("AWG_BOT_TOKEN=keep\nAWG_BOT_ADMINS=11,22\n")
+        fallback = self.root / "install-state.env"
+        fallback.write_text("AWG_BOT_ADMINS='11,22'\n")
+        chat = SimpleNamespace(id=33, type="private")
+        event = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=SimpleNamespace(id=33))
+        with patch.object(b, "ADMINS", {11, 22}), patch.dict(os.environ):
+            for args in [(22, 33, True), (11, 11, False), (11, -1, True)]:
+                with self.assertRaises(ValueError):
+                    b.save_admins(*args)
+            self.assertFalse(b.private_admin(event))
+            b.save_admins(11, 33, True)
+            self.assertTrue(b.private_admin(event))
+            chat.type = "group"
+            self.assertFalse(b.private_admin(event))
+            chat.type = "private"
+            event.from_user.id = 22
+            self.assertFalse(b.private_admin(event))
+            event.from_user.id = 33
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(fallback.read_text(), "AWG_BOT_ADMINS='11,22,33'\n")
+            b.save_admins(11, 33, False)
+            self.assertFalse(b.private_admin(event))
+            self.assertEqual(env.read_text(), "AWG_BOT_TOKEN=keep\nAWG_BOT_ADMINS=11,22\n")
+            env.write_text("AWG_BOT_ADMINS=11\n")
+            with self.assertRaises(ValueError):
+                b.save_admins(11, 44, True)
+            self.assertEqual(fallback.read_text(), "AWG_BOT_ADMINS='11,22'\n")
+
+    def test_version_markers_and_child_environment(self):
+        (self.root / ".layer-rev").write_text("a"*40)
+        with patch.object(b.os, "access", return_value=True), patch.object(b, "run", return_value=(0, "Xray 26.11.9 (Xray)", "")):
+            self.assertIn("beta · aaaaaaaaaaaa", b.versions())
+            self.assertIn("Xray · 26.11.9", b.versions())
+        self.assertEqual(b.run(["sh", "-c", 'test -z "$AWG_BOT_TOKEN$AWG_BOT_ADMINS"'])[0], 0)
+
     def script(self, text):
         self.cli.write_text("#!/bin/bash\n" + text)
         self.cli.chmod(0o700)
