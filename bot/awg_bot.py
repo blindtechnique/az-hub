@@ -1632,8 +1632,6 @@ async def vl_addresses(name):
             lines.extend([f"<code>{html.escape(row['ip'])}</code> · {modes}", f"{provider} · {city}"])
         if data["total"] > len(rows):
             lines.append(f"Показано {len(rows)} из {data['total']}")
-        if any(row["provider"] or row["city"] for row in rows):
-            lines.append('<i>Сеть и примерный город по данным <a href="https://db-ip.com/">DB-IP</a></i>')
         return "\n".join(lines)
     except (RuntimeError, ValueError, OSError, KeyError, TypeError, asyncio.TimeoutError):
         return "\n⚪ Статус и IP временно недоступны"
@@ -1898,19 +1896,21 @@ async def vl_menu(c, state, action):
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
 
 def versions():
-    def marker(name):
+    # A tools-only upgrade can replace the bot without changing the AWG revision.
+    dates = []
+    for path in (UPDATE_ROOT / ".layer-rev", UPDATE_ROOT / "bot/awg_bot.py", Path(VLESS)):
         try:
-            value = (UPDATE_ROOT / name).read_text().strip()
-            return value if re.fullmatch(r"[\w./-]{1,80}", value) else ""
+            dates.append(path.stat().st_mtime)
         except OSError:
-            return ""
-    branch, rev = marker(".layer-branch"), marker(".layer-rev")
-    version = " · ".join(filter(None, (branch, rev[:12] if len(rev) == 40 else rev))) or "нет отметки версии"
-    lines = ["Слой · " + html.escape(version)]
+            pass
+    version = time.strftime("%Y%m%d%H%M", time.gmtime(max(dates))) if dates else "нет даты установки"
+    lines = ["Слой · " + version]
     if os.access(VLESS, os.X_OK):
         rc, out, _ = run(["/opt/antizapret-vless/current/xray", "version"], timeout=3)
         match = re.match(r"Xray ([\w.-]+)", out)
         lines.append("Xray · " + (match[1] if not rc and match else "версия недоступна"))
+        if Path("/var/lib/az-vless/geo/asn.mmdb").is_file() or Path("/var/lib/az-vless/geo/city.mmdb").is_file():
+            lines.append('<a href="https://db-ip.com/">DB-IP Lite</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>')
     return "\n".join(lines)
 
 

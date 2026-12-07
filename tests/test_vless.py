@@ -1358,6 +1358,7 @@ class Profiles(unittest.TestCase):
             text = asyncio.run(bot.vl_addresses("alice"))
             self.assertIn("<code>8.8.8.8</code>", text)
             self.assertIn("A&amp;B · &lt;City&gt;", text)
+            self.assertNotIn("DB-IP", text)
             self.assertNotIn("192.168.", text)
         with patch.object(bot, "vl_call", AsyncMock(side_effect=RuntimeError)):
             self.assertIn("недоступны", asyncio.run(bot.vl_addresses("alice")))
@@ -1376,6 +1377,23 @@ class Profiles(unittest.TestCase):
             self.assertLess(text.index("Офлайн"), text.index("Доступ открыт"))
             self.assertFalse(any("online" in (b.callback_data or "")
                                  for row in keyboard.inline_keyboard for b in row))
+
+    def test_geo_failed_download_keeps_both_previous_databases(self):
+        import gzip
+        import online
+        from unittest.mock import MagicMock
+        reader = MagicMock()
+        reader.open_database.return_value.__enter__.return_value.metadata.return_value.database_type = "DBIP-ASN-Lite"
+        files = [io.BytesIO(gzip.compress(b"new")), io.BytesIO(b"broken")]
+        for stream in files:
+            stream.geturl = lambda: "https://download.db-ip.com/free/"
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(online, "GEO", Path(tmp)),
+              patch.dict(sys.modules, maxminddb=reader), patch("urllib.request.urlopen", side_effect=files)):
+            for name in ("asn.mmdb", "city.mmdb"):
+                (Path(tmp) / name).write_bytes(b"old")
+            with self.assertRaises(gzip.BadGzipFile):
+                online.update_geo()
+            self.assertEqual(sorted(path.read_bytes() for path in Path(tmp).iterdir()), [b"old", b"old"])
 
     def test_download_menu_only_lists_formats(self):
         chat = SimpleNamespace(type="private", id=42)

@@ -70,10 +70,28 @@ class UpdateUI(unittest.TestCase):
 
     def test_version_markers_and_child_environment(self):
         (self.root / ".layer-rev").write_text("a"*40)
-        with patch.object(b.os, "access", return_value=True), patch.object(b, "run", return_value=(0, "Xray 26.11.9 (Xray)", "")):
-            self.assertIn("beta · aaaaaaaaaaaa", b.versions())
+        os.utime(self.root / ".layer-rev", (1704067200, 1704067200))
+        with patch.object(b, "VLESS", str(self.root / "az-vless")), patch.object(b.os, "access", return_value=True), patch.object(b, "run", return_value=(0, "Xray 26.11.9 (Xray)", "")):
+            self.assertIn("Слой · 202401010000", b.versions())
             self.assertIn("Xray · 26.11.9", b.versions())
         self.assertEqual(b.run(["sh", "-c", 'test -z "$AWG_BOT_TOKEN$AWG_BOT_ADMINS"'])[0], 0)
+
+    def test_admin_confirmation_requires_owner_and_fresh_nonce(self):
+        chat = SimpleNamespace(id=11, type="private")
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat)
+        state = AsyncMock()
+        state.get_data.return_value = {"admin_change": ("nonce", 33, True, 120)}
+        with (patch.object(b, "save_admins") as save, patch.object(b, "show", AsyncMock()),
+              patch.object(b.time, "monotonic", return_value=121) as clock):
+            asyncio.run(b.admins_menu(cb, state, "admins:apply:nonce"))
+            clock.return_value = 119
+            asyncio.run(b.admins_menu(cb, state, "admins:apply:wrong"))
+            chat.id = 22
+            asyncio.run(b.admins_menu(cb, state, "admins:apply:nonce"))
+            save.assert_not_called()
+            chat.id = 11
+            asyncio.run(b.admins_menu(cb, state, "admins:apply:nonce"))
+            save.assert_called_once_with(11, 33, True)
 
     def script(self, text):
         self.cli.write_text("#!/bin/bash\n" + text)
