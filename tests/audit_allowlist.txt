@@ -1,0 +1,30 @@
+# Места, где конструкция из аудита есть, но не стреляет. Каждая строка —
+# разбор, а не отписка: почему именно здесь код возврата никуда не попадает.
+#
+# Формат:  файл :: правило :: код :: обоснование
+#
+# Если код изменится, строка перестанет к чему-либо относиться, и аудит
+# сообщит об этом отдельно — чтобы список не гнил.
+overlay/bin/awg-doctor.sh :: pipe-predicate :: if ss -lunH 2>/dev/null | awk '{print $(NF-1)}' | grep -qE ":$p\$"; then ok "порт $p слушается" :: producer это ss по одному протоколу: десятки строк, в буфер трубы влезает целиком, SIGPIPE не наступает
+overlay/bin/awg-reintegrate.sh :: pipe-fallible :: iptables -w -t nat -S PREROUTING 2>/dev/null | grep -E 'dport (52443|52080) .*REDIRECT' \ :: файл идёт без set -e: восстановление после обновления ванили не должно падать из-за отсутствующего правила
+overlay/bin/awg-reintegrate.sh :: pipe-predicate :: if ! ip -d link show "$i" 2>/dev/null | grep -q amneziawg; then :: producer это ip link по одному интерфейсу: несколько строк, до переполнения буфера трубы далеко
+overlay/bin/awg-upstream-check.sh :: pipe-fallible :: new="$(git ls-remote "https://github.com/blindtechnique/az-hub.git" "refs/heads/$branch" 2>/dev/null | cut -c1-12)" :: файл идёт без set -e: проверка обновлений при отказе сети просто ничего не показывает
+overlay/bin/awg-upstream-check.sh :: pipe-fallible :: | awk -F/ '{print $NF}' | grep -E '^v[0-9]' | sort -V | tail -1 :: файл идёт без set -e: проверка обновлений при отказе сети просто ничего не показывает
+overlay/bin/awg3-datapath.sh :: colon-plus-flag :: log "$IFACE настроен (MTU ${MTU:-1380}${SUBNET:+, подсеть $SUBNET}${NAT:+, NAT=$NAT})" :: строка лога: NAT это 0 или 1, и «NAT=0» в сообщении читается верно; на поведение не влияет
+overlay/bin/awg3-datapath.sh :: pipe-fallible :: awg-quick strip "$IFACE" | grep -vE '^__AWG3?_OBFUSCATION__$' > "$stripped" :: отказ awg-quick strip означает отсутствующий конфиг интерфейса — продолжать в этом случае нечего, смерть здесь и есть верный исход
+overlay/bin/client-awg.sh :: pipe-fallible :: cpriv="$(awg genkey)"; cpub="$(printf '%s' "$cpriv" | awg pubkey)" :: отказ awg genkey означает сломанные утилиты — продолжать создание клиента нечем, и смерть здесь верный исход
+overlay/bin/client-awg.sh :: pipe-fallible :: cpub="$(printf '%s' "$cpriv" | awg pubkey)" \ :: отказ закрыт `|| die` в той же строке: и сообщение, и код уходят вызывающему
+overlay/bin/client-awg.sh :: pipe-fallible :: printf '%s' "$priv" | awg pubkey :: последняя команда server_pubkey: её код и есть ответ, вызывающий закрывает его `|| die`
+patches/antizapret-awg-integration.sh :: pipe-fallible :: [ -z "$rev" ] && rev="$(git ls-remote https://github.com/blindtechnique/az-hub.git "refs/heads/$branch" 2>/dev/null | cut -c1-12)" :: вся группа закрыта `|| true` строкой ниже: ревизия слоя не обязательна
+patches/antizapret-awg-integration.sh :: pipe-fallible :: _valid_key() { [ -n "$1" ] && printf '%s' "$1" | awg pubkey >/dev/null 2>&1; } :: предикат: код возврата и есть ответ, вызывается только в условии
+patches/antizapret-awg-integration.sh :: pipe-fallible :: _valid_key3() { [ -n "$1" ] && printf '%s' "$1" | awg pubkey >/dev/null 2>&1; } :: предикат: код возврата и есть ответ, вызывается только в условии
+patches/antizapret-awg-integration.sh :: pipe-fallible :: sha="$(curl -fsSL 'https://go.dev/dl/?mode=json' | python3 -c " :: python3 в хвосте конвейера отдаёт 0 и на пустом входе; проверка `[ -n "$sha" ]` ниже теперь достижима
+
+# Привязка stdin к терминалу при установке через bash <(curl…): там stdin занят
+# потоком скрипта, и read берёт данные оттуда, а не с клавиатуры. Вечность
+# перенаправления здесь ЗАМЫСЕЛ — оно нужно на весь диалог. Гибель оболочки
+# исключена проверкой [ -r /dev/tty ] прямо перед exec.
+install.sh :: exec-unbraced :: exec < /dev/tty :: ограждено [ -r /dev/tty ] выше по условию; вечное перенаправление stdin здесь и есть цель
+install.sh :: exec-unbraced :: [ -r /dev/tty ] && exec < /dev/tty :: проверка стоит в той же строке; перенаправление нужно на весь диалог удаления
+overlay/bin/awg-upstream-check.sh :: pipe-predicate :: if printf '%s' "$hdr" | grep -q WGDEVICE_A_HEADER_PROTECTION_KEY; then :: producer это printf одной переменной с заголовочным файлом апстрима (десятки КБ) — меньше 64 КБ буфера трубы, SIGPIPE не наступает
+overlay/bin/awg-upstream-check.sh :: pipe-predicate :: if printf '%s' "$hdr" | grep -q WGDEVICE_A_RANDOM_TRAILERS; then :: producer это printf одной переменной с заголовочным файлом апстрима (десятки КБ) — меньше 64 КБ буфера трубы, SIGPIPE не наступает
