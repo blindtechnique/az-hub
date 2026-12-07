@@ -22,7 +22,7 @@ install)
     export LOCAL_ANTIZAPRET_ENABLED=true
     bash ../scripts/systemd-exec-panel.sh </dev/null >/tmp/panel-server.log 2>&1 &
     echo $! >/tmp/panel.pid
-    for i in {1..60}; do
+    for _ in {1..60}; do
         if health 2>/dev/null; then echo "AdminPanelAZ API and UI ready"; exit 0; fi
         kill -0 "$(cat /tmp/panel.pid)" || exit 1
         sleep 1
@@ -31,7 +31,8 @@ install)
 site)
     ROOT_DIR=$PWD
     ENV_FILE=$PWD/backend/.env
-    source scripts/nginx-common.sh
+    test -f "$ENV_FILE"
+    source "$ROOT_DIR/scripts/nginx-common.sh"
     nginx_common_init
     dir=/etc/nginx-page-lab/conf.d
     mkdir -p "$dir"
