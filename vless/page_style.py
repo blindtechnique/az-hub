@@ -251,7 +251,7 @@ server {{
 """.encode()
 
 
-def front_plan(host, enabled):
+def front_plan(host, enabled, *, installing=False):
     if not re.fullmatch(r"[a-z0-9.-]+", host):
         raise ValueError("Проверьте домен страницы.")
     body = f"""# Managed by AZ-Hub
@@ -274,7 +274,7 @@ server {{
         return existing, None
     snippet = HOME.parent / "home-nginx.conf"
     guard = b"if ($server_port != 443)"
-    if (
+    if not installing and (
         not snippet.is_file()
         or guard not in snippet.read_bytes()
         or guard not in Path("/etc/az-subscription/pages/az-hub.conf").read_bytes()
@@ -364,15 +364,27 @@ def revision(s):
     return hashlib.sha256(encode(s)).hexdigest()
 
 
+def home_policy():
+    # Keep external nginx and earlier installations on their original domain.
+    page = CONFIG.parent / "page.json"
+    old = json.loads(page.read_bytes()) if page.exists() else {}
+    if old.get("base"):
+        return old
+    base = Path("/etc/az-subscription/base")
+    return dict(managed=True, base=base.read_text().strip()) if base.is_file() else {}
+
+
 def action(data):
     import fcntl
 
-    if not (HOME.parent / "page_style.py").is_file():
+    if not (HOME.parent / "page_style.py").is_file() and not (HOME.parent / "home-nginx.conf").is_file():
         raise ValueError("Обновите страницу командой bash install.sh --page.")
     CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with CONFIG.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        policy = json.loads((CONFIG.parent / "page.json").read_bytes())
+        policy = home_policy()
+        if not policy.get("base"):
+            raise ValueError("Сначала настройте HTTPS для заглушки или страницы подключения.")
         host = urlsplit(policy.get("base", "")).hostname or ""
         old = read()
         key = data.get("key")

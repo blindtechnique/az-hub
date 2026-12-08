@@ -687,6 +687,14 @@ def menu_header() -> str:
     return "🔐 <b>AZ-Hub</b>" + address + "\nГлавное меню"
 
 
+def home_installed():
+    try:
+        style = json.loads(Path("/etc/az-hub/appearance.json").read_bytes())
+        return bool(style.get("site") or style.get("public"))
+    except (OSError, ValueError):
+        return False
+
+
 def component_buttons():
     entries = []
     if not standalone_vless():
@@ -702,6 +710,8 @@ def component_buttons():
         entries.append(("🔐 VLESS", "vl:settings" if hub_script().is_file() else "vl:menu"))
     if page_enabled(False) or Path("/etc/az-hub/page.json").exists():
         entries.append(("🌐 Страница подключения", "component:page"))
+    if home_installed():
+        entries.append(("🏠 Заглушка", "component:home"))
     return entries
 
 
@@ -724,6 +734,7 @@ COMPONENTS = {
     "awg31": "AmneziaWG 3.1",
     "vless": "VLESS Reality",
     "page": "Страница подключения",
+    "home": "Заглушка",
 }
 
 
@@ -771,6 +782,7 @@ def missing_components():
         awg31=has_parallel31() or (l3 and primary_version() == "3.1"),
         vless=os.access(VLESS, os.X_OK),
         page=page_enabled(False),
+        home=home_installed(),
     )
     return [k for k in COMPONENTS if not present[k]]
 
@@ -832,9 +844,11 @@ async def component_action(c, state, action):
             kind = action.split(":")[-1]
             if kind not in missing_components():
                 raise ValueError("Компонент уже установлен или недоступен.")
-            if kind == "page" and Path("/etc/az-subscription/base").is_file():
+            if kind in ("page", "home") and (Path("/etc/az-subscription/base").is_file() or (kind == "home" and page_enabled(False))):
                 return await component_preview(c.message, state, kind, "")
-            if kind == "page":
+            if kind == "home":
+                prompt = "Введите домен заглушки, например site.example.org. Потребуются HTTPS 443 и TCP 80 для сертификата."
+            elif kind == "page":
                 prompt = (
                     "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
                 )
@@ -893,13 +907,18 @@ def style_summary(info):
     def line(key):
         return STYLE_FIELDS[key] + " · " + html.escape(values[key])
 
-    state = "включена" if s["public"] else "выключена"
     lines = [
         "🎨 <b>Страница подключения</b>",
         *(line(k) for k in ("heading", "tab", "accent")),
         "Иконка · " + ("Своя" if s.get("icon") else "Стандартная"),
-        "",
-        "🌐 <b>Публичная главная</b> · " + state,
+    ]
+    return "\n".join(lines)
+
+
+def home_summary(info):
+    status = "🟢 Включена" if info["settings"]["public"] else "⚪ Выключена"
+    lines = [
+        "🏠 <b>Заглушка</b> · " + status,
         html.escape(info["root"]),
         "",
         "При первом включении сервер случайно выберет сайт и сохранит его. Он открывается только на HTTPS 443. С REALITY можно использовать один порт, если домен сайта отличается от SNI. "
@@ -913,21 +932,35 @@ def style_summary(info):
     return "\n".join(lines)
 
 
+async def home_menu(c, prefix=""):
+    try:
+        info = await component_call("appearance")
+    except ValueError as exc:
+        return await show(c, html.escape(str(exc)), kb([back("component:list")]))
+    rows = []
+    if private_admin(c) and c.from_user.id == OWNER:
+        rows.append([("Выключить", "style:off") if info["settings"]["public"] else ("Включить", "style:on")])
+    return await show(c, prefix + home_summary(info), kb(rows + [back("component:list")]))
+
+
 async def style_plan(message, state, key, value):
+    target = "component:home" if key == "public" else "style:menu"
     await state.clear()
     try:
         info = await component_call("appearance", key=key, value=value)
     except ValueError as e:
-        return await message.answer(html.escape(str(e)), reply_markup=kb([back("style:menu")]))
+        return await message.answer(html.escape(str(e)), reply_markup=kb([back(target)]))
     nonce = secrets.token_hex(10)
     await state.update_data(style_pending=(nonce, time.time(), key, value, info["revision"]))
     note = (
         "Сбросить оформление страницы подключения? Публичная главная останется без изменений." if key == "reset" else "Применить для всех клиентов?"
     )
+    if key == "public":
+        note = ("Включить" if value else "Выключить") + " заглушку на 443?"
     return await message.answer(
-        style_summary(info) + "\n\n" + note,
+        (home_summary(info) if key == "public" else style_summary(info)) + "\n\n" + note,
         parse_mode="HTML",
-        reply_markup=kb([[("Применить", "style:save:" + nonce)], [("Отмена", "style:menu")]]),
+        reply_markup=kb([[("Применить", "style:save:" + nonce)], [("Отмена", target)]]),
     )
 
 
@@ -936,7 +969,8 @@ async def style_action(c, state, action):
         return await show(c, "Оформление доступно владельцу в личном чате.", kb([back()]))
     pending = (await state.get_data()).get("style_pending")
     await state.clear()
-    nav = back("style:menu")
+    home = action in ("on", "off") or (action.startswith("save:") and pending and pending[2] == "public")
+    nav = back("component:home" if home else "style:menu")
     try:
         if action.startswith("save:"):
             if not pending or action != "save:" + pending[0] or not 0 <= time.time() - pending[1] <= 120:
@@ -944,6 +978,8 @@ async def style_action(c, state, action):
             info = await component_call(
                 "appearance", key=pending[2], value=pending[3], revision=pending[4], apply=True
             )
+            if pending[2] == "public":
+                return await home_menu(c, "✅ Сохранено.\n\n")
             prefix = "✅ Сохранено. Обновите страницу в браузере.\n\n"
         elif action in ("on", "off", "reset"):
             return await style_plan(
@@ -976,16 +1012,11 @@ async def style_action(c, state, action):
         else:
             info = await component_call("appearance")
             prefix = ""
-        toggle = (
-            ("Выключить главную", "style:off")
-            if info["settings"]["public"]
-            else ("Включить главную", "style:on")
-        )
         rows = [[("Иконка страницы", "style:icon")]] + [[(STYLE_FIELDS[k], "style:" + k)] for k in STYLE_FIELDS]
         return await show(
             c,
             prefix + style_summary(info),
-            kb(rows + [[toggle], [("Сбросить оформление", "style:reset")], back("component:page")]),
+            kb(rows + [[("Сбросить оформление", "style:reset")], back("component:page")]),
         )
     except ValueError as e:
         return await show(c, html.escape(str(e)), kb([back("component:page")]))
@@ -1021,6 +1052,8 @@ async def component_menu(c, action):
         return await show(c, "\n".join(text), kb(rows + [back()]))
     if action not in {cb for _, cb in entries}:
         return await show(c, "Компонент недоступен.", kb([back()]))
+    if action == "component:home":
+        return await home_menu(c)
     if action == "component:page":
         status = "🟢 Выдача включена" if page_enabled(False) else "⚪ Новая выдача недоступна"
         text = (
@@ -1033,7 +1066,7 @@ async def component_menu(c, action):
         )
         rows = [[("👥 Клиенты", "clients:menu")]]
         if getattr(getattr(c, "from_user", None), "id", None) == OWNER:
-            rows.insert(0, [("🎨 Оформление и главная", "style:menu")])
+            rows.insert(0, [("🎨 Оформление", "style:menu")])
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""

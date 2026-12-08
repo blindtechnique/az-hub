@@ -10,6 +10,7 @@
 #   --check                     показать службы и порты без изменения сервера
 # Страница подключения (работает и без VLESS):
 #   --page                      настройка HTTPS и отдельной службы страницы
+#   --home [--on|--off]         установить или переключить заглушку на HTTPS 443
 #   --page --off                прекратить новую выдачу, сохранить прежние ссылки
 #   --page-tools                обновить управление клиентами и бота
 # Отдельный модуль VLESS:
@@ -75,6 +76,10 @@ case "${1:-}" in
     --hub-backup)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" "$@"
+        ;;
+    --home)
+        shift
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/vless/page_setup.py" --home "$@"
         ;;
     --page)
         shift
@@ -1117,6 +1122,7 @@ menu_existing() {
     echo "   8) Домен маскировки клиентов 3.1"
     echo "   9) Добавить отдельный профиль 3.1"
     echo "  12) Страница подключения по HTTPS"
+    echo "  13) Заглушка на HTTPS 443"
     if [[ -f "$REPO_DIR/vless/setup_vless.py" ]]; then
         echo "  10) VLESS Reality · установка и настройки"
         if [ -x /usr/local/bin/az-vless ]; then
@@ -1165,6 +1171,7 @@ menu_existing() {
         8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
         9) exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31 ;;
         12) exec bash "$REPO_DIR/install.sh" --page ;;
+        13) exec bash "$REPO_DIR/install.sh" --home ;;
         11) exec bash "$REPO_DIR/install.sh" --vless-tools ;;
         10)
             [[ -f "$REPO_DIR/vless/setup_vless.py" ]] || { err "Нет модуля VLESS"; exit 2; }
@@ -1223,6 +1230,7 @@ install_components() {
     echo "  2) AmneziaWG 3.1"
     echo "  3) AmneziaWG 2.0 и 3.1"
     echo "  6) Страница подключения для штатных WireGuard, AWG 1.5 и OpenVPN"
+    echo "  7) Заглушка на HTTPS 443"
     if [ "$installed" = 1 ]; then
         echo "  4) Настройки установленного VLESS Reality"
         echo "  5) Бот, статистика и Доктор для VLESS"
@@ -1246,6 +1254,7 @@ install_components() {
                 exec bash "$REPO_DIR/install.sh" --vless
                 ;;
             6) exec bash "$REPO_DIR/install.sh" --page ;;
+            7) exec bash "$REPO_DIR/install.sh" --home ;;
             5) if [ "$installed" = 1 ]; then
                    exec bash "$REPO_DIR/install.sh" --vless-tools
                fi

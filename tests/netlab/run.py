@@ -91,6 +91,7 @@ def main():
     if case == "standard" and not args.xhttp:
         run(*docker, "-e", "AZ_TEST_SHARED_HTTPS=1", image, "python3", "-B", "tests/vless_lab.py")
         run(*docker, image, "python3", "-B", "tests/page_lab.py")
+        run(*docker, "-e", "AZ_HOME_ONLY=1", image, "python3", "-B", "tests/page_lab.py")
         run(*docker, image, "python3", "-B", "tests/vless_https_port.py")
         run(*docker, image, "python3", "-B", "tests/vless_forward.py")
         docker.extend(["-e", "AZ_TEST_MANAGED_TLS=1"])

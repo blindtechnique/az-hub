@@ -30,6 +30,7 @@ LABEL = {
     "awg31": "AmneziaWG 3.1",
     "vless": "VLESS Reality",
     "page": "Страница подключения",
+    "home": "Заглушка",
 }
 CERT = (
     "Для нового HTTPS нужны A-запись домена и открытые TCP 80 и порт HTTPS. "
@@ -107,7 +108,23 @@ def plan(bundle, kind, value):
     base = BASE.read_text().strip() if BASE.exists() else ""
     lines = [LABEL[kind]]
     result = dict(kind=kind, commands=[])
-    if kind == "page":
+    if kind == "home":
+        old = json.loads(PAGE.read_text()) if PAGE.exists() else {}
+        cmd = ["bash", str(ROOT / "install.sh"), "--home", "--on"]
+        if base or old.get("base"):
+            check(not args, "Используйте действующий домен HTTPS.")
+            lines.append("Сохранится действующий домен HTTPS.")
+        else:
+            check(len(args) == 1, "Введите домен заглушки.")
+            host = profiles.hostname(args[0])
+            check("." in host and not host.replace(".", "").isdigit(), "Для HTTPS нужен домен.")
+            check(run(["getent","ahostsv4",host],preview=True).strip(), "Нет A-записи домена.")
+            cmd += ["--host", host]
+            lines.extend([f"https://{host}/", CERT])
+        lines.append(run(cmd + ["--plan"], preview=True).strip())
+        lines.append("Заглушка включится на HTTPS 443. Шаблон выбирается один раз. Доступ клиентам не выдаётся.")
+        result["commands"].append(cmd)
+    elif kind == "page":
         old = json.loads(PAGE.read_text()) if PAGE.exists() else {}
         check(not (old.get("enabled") and old.get("base")), "Выдача уже включена.")
         cmd = ["bash", str(ROOT / "install.sh"), "--page"]
@@ -123,7 +140,8 @@ def plan(bundle, kind, value):
             cmd += ["--host", host, "--port", tls]
             lines.extend([f"https://{host}:{tls}/connect/", CERT])
         run(cmd + ["--plan"], preview=True)
-        result["commands"].append(cmd + ["--yes"])
+        result["commands"].append(cmd + ["--yes", "--no-home"])
+        lines.append("Заглушка управляется отдельно в меню компонентов.")
         lines.append("Откроется выдача новых страниц. Состав старых ссылок сохранится.")
     elif kind == "vless":
         check(
@@ -193,7 +211,7 @@ def plan(bundle, kind, value):
     result["value"] = " ".join(args)
     result["text"] = "\n".join(lines)
     # Temporary extraction directories differ between preview and execution.
-    paths = [PAGE, BASE, awg.aw.ETC / "services.env", awg.WG / "antizapret.conf", awg.WG / "vpn.conf"]
+    paths = [PAGE, PAGE.with_name("appearance.json"), BASE, awg.aw.ETC / "services.env", awg.WG / "antizapret.conf", awg.WG / "vpn.conf"]
     stamp = [digest(bundle.read_bytes())] + [
         digest(p.read_bytes()) if p.exists() else None for p in paths
     ]
@@ -266,6 +284,7 @@ def worker(bundle, job):
             check(current["digest"] == request["digest"], "План изменился. Запросите новый.")
             for path in (
                 PAGE,
+                PAGE.with_name("appearance.json"),
                 BASE,
                 awg.aw.ETC / "services.env",
                 awg.aw.DEST / "install-state.env",
@@ -282,8 +301,12 @@ def worker(bundle, job):
             else:
                 for cmd in current["commands"]:
                     run(cmd)
-                unit = "az-vless.service" if current["kind"] == "vless" else "az-hub-page.socket"
-                run(["systemctl", "is-active", "--quiet", unit])
+                if current["kind"] == "home":
+                    import page_style
+                    check(page_style.read()["public"], "Заглушка не включена.")
+                else:
+                    unit = "az-vless.service" if current["kind"] == "vless" else "az-hub-page.socket"
+                    run(["systemctl", "is-active", "--quiet", unit])
             status("ok", title + " · установка завершена. Откройте главное меню.", job)
     except Exception as exc:
         import traceback

@@ -161,7 +161,7 @@ class Hub:
     def snapshot(self, stage, credentials=False):
         data = stage / "hub"
         data.mkdir(parents=True)
-        require(self.awg or self.v.exists() or self.page.exists() or self.reg.exists(),
+        require(self.awg or self.v.exists() or self.page.exists() or self.style.exists() or self.reg.exists(),
                 "Не найдены компоненты AZ-Hub")
         if self.awg:
             awg.snapshot(stage, self.etc, self.dest, hub_only=True, include=layout(self.etc)[0])
@@ -280,12 +280,17 @@ class Hub:
     def page_plan(self, data, args):
         saved = data / self.page.name
         require(saved.exists() == self.page.exists(), "Сначала подготовьте страницу подключения")
-        if not saved.exists():
+        if not saved.exists() and not (data / self.style.name).exists():
             return None
         import page_style as style
-        policy = read(self.page)
-        for key in ("enabled", "managed", "base"):
-            require(policy.get(key) == read(saved).get(key), "Не совпадает настройка страницы " + key)
+        policy = read(self.page) if self.page.exists() else {}
+        if saved.exists():
+            for key in ("enabled", "managed", "base"):
+                require(policy.get(key) == read(saved).get(key), "Не совпадает настройка страницы " + key)
+        if not policy.get("base") and (data / self.style.name).exists():
+            policy = style.home_policy()
+            require(policy.get("base") and (style.HOME.parent / "home-nginx.conf").is_file(),
+                    "Сначала подготовьте заглушку через bash install.sh --home")
         require(not self.style.is_symlink() and style.CONFIG == self.style, "Проверьте путь оформления")
         old = style.read()
         new = style.validate(read(data / self.style.name)) if (data / self.style.name).exists() else dict(style.DEFAULT)
