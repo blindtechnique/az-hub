@@ -71,6 +71,22 @@ main
         self.assertEqual(run.returncode, rc, run.stdout + run.stderr)
         return trace.read_text().splitlines()
 
+    def test_base_requires_both_confirmations_before_packages(self):
+        guard = self.root / "overlay/bin/base_network.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("import sys\nassert sys.stdin.isatty() and sys.argv[1:] == ['preview']\nprint('a'*64)\n")
+        script = self.root / "install.sh"
+        script.write_text(script.read_text().removesuffix("main\n") + """
+base_installed() { return 1; }
+preflight_base() { :; }
+apt-get() { echo packages >>"$TRACE"; exit 91; }
+main
+""")
+        for answers in ("\n", "no\n", "typo\nn\n", "y\n\n"):
+            with self.subTest(answers=answers):
+                self.assertEqual(self.launch(answers, "--install-base", rc=2), [])
+        self.assertEqual(self.launch("да\ny\n", "--install-base", rc=91), ["packages"])
+
     def test_install_channel(self):
         def channel(explicit=""):
             self.assertEqual(self.launch(None, "--plan", AWG_REPO_BRANCH=explicit), ["plan"])

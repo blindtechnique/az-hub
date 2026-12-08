@@ -286,7 +286,15 @@ install_base() {
     fi
     log "Установка базового AntiZapret (GubernievS)…"
     preflight_base
-    python3 -B "$REPO_DIR/overlay/bin/host_guard.py" base
+    local network_plan
+    network_plan="$(python3 -B "$REPO_DIR/overlay/bin/base_network.py" preview)" || return 2
+    if [[ "$network_plan" != unchanged ]]; then
+        [[ "$network_plan" =~ ^[0-9a-f]{64}$ ]] || return 2
+        ask_yn "Если вход по IPv4 проверен, сохранить копию и отключить блок IPv6? [y/N] " n || {
+            log "Установка отменена. Сетевой файл сохранён без изменений."
+            return 2
+        }
+    fi
     if [ -t 0 ]; then
         echo "Базовая установка изменит сеть, DNS и пакеты ОС. Сохраните доступ к консоли хостера."
         ask_yn "Это чистый VPS. Установить AntiZapret? [y/N] " n || return 2
@@ -308,6 +316,7 @@ install_base() {
     elif systemctl is-active --quiet ssh.service; then ssh_unit=ssh.service
     fi
     local result=0
+    python3 -B "$REPO_DIR/overlay/bin/base_network.py" apply "$network_plan" || return 2
     AZ_BASE_SOURCE="$tmp" bash "$tmp/setup.sh" || result=$?
     if [[ -n "$ssh_unit" ]] && ! systemctl is-active --quiet ssh.socket ssh.service; then
         systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }

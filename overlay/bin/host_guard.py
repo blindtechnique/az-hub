@@ -1,5 +1,6 @@
 """Read-only checks on the host. Never restart, stop or reconfigure foreign services."""
 import argparse
+import glob
 import ipaddress as ip
 import json
 import os
@@ -90,7 +91,60 @@ def verify(before, attempts=5):
                      + ". Проверьте доступ и журнал. Чужие службы автоматически не перезапускаются.")
 
 
-def inventory(base=False):
+INTERFACES = Path("/etc/network/interfaces")
+
+
+def inet6_stanzas(root):
+    """Inspect common ifupdown includes without evaluating shell expressions."""
+    pending = [root] if os.path.lexists(root) else []
+    seen = set()
+    while pending:
+        path = pending.pop()
+        real = path.resolve(strict=True)
+        if real in seen:
+            continue
+        seen.add(real)
+        if not real.is_file():
+            raise ValueError(f"Проверьте файл ifupdown {path}")
+        for line in path.read_text().replace("\\\n", " ").splitlines():
+            fields = line.split("#", 1)[0].split()
+            if not fields:
+                continue
+            if fields[0] == "iface" and len(fields) >= 3 and fields[2] == "inet6":
+                yield f"{path} (iface {fields[1]} inet6)"
+            if fields[0] in ("source", "source-directory"):
+                for pattern in fields[1:]:
+                    if any(c in pattern for c in "$~" + chr(96)):
+                        raise ValueError(f"Проверьте нестандартное включение ifupdown в {path}")
+                    for match in glob.glob(str(path.parent / pattern)):
+                        child = Path(match)
+                        if fields[0] == "source":
+                            pending.append(child)
+                        elif child.is_dir():
+                            pending.extend(p for p in child.iterdir() if re.fullmatch(r"[a-zA-Z0-9_-]+", p.name))
+
+
+def check_base_network(required):
+    try:
+        conflicts = sorted(inet6_stanzas(INTERFACES))
+    except (OSError, RuntimeError, ValueError) as exc:
+        message = f"Не удалось проверить ifupdown перед установкой базы. {exc}"
+    else:
+        if not conflicts:
+            return
+        message = ("AntiZapret отключает IPv6. В ifupdown найдены настройки IPv6 в "
+                   + ", ".join(conflicts)
+                   + ". После перезагрузки возможны зависание и потеря SSH. "
+                     "Для простой статической схемы мастер может предложить исправление. Проверьте вход по IPv4 и согласуйте настройки сети "
+                     "с хостером. Если нужен IPv6, пропустите --install-base. См. docs/coexistence.md.")
+    if required:
+        raise ValueError(message)
+    print("Предупреждение для --install-base. " + message)
+
+
+def inventory(base=False, *, inspect_base=True):
+    if inspect_base:
+        check_base_network(base)
     found = sorted({name for path, name in MARKERS.items() if os.path.lexists(path)})
     active = services()
     print("AZ-Hub · Проверка сервера")
@@ -291,7 +345,7 @@ def main():
     elif args.action == "verify":
         verify(json.load(sys.stdin))
     else:
-        inventory(args.action == "base")
+        inventory(args.action == "base", inspect_base=args.action != "fresh")
         if args.action == "fresh":
             check_fresh(args.target)
 
