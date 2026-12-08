@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 import management
+import page_style
 import subscription_port as https
 
 SRC = Path(__file__).resolve().parent
@@ -184,17 +185,41 @@ def yes(label, default=True):
     return az_prompt.confirm(label, default)
 
 
+def public_home(first=False):
+    current = page_style.action({})
+    enabled = current["settings"]["public"]
+    print("Публичная главная (заглушка) ·", current["root"])
+    print("Обычный сайт только на HTTPS 443. При первом включении AZ Hub выберет шаблон.")
+    print("На главной нет имён клиентов и ссылок. Личные страницы и подписки останутся по своим адресам.")
+    if not current["managed"]:
+        print("Для своего nginx потребуется вручную подключить home-nginx.conf.")
+    wanted = yes("Включить публичную главную?", enabled or (first and current["managed"]))
+    if wanted != enabled:
+        request = dict(key="public", value=wanted)
+        page_style.action(request)  # Check port ownership before publishing.
+        page_style.action(dict(request, apply=True, revision=current["revision"]))
+    print("Публичная главная включена." if wanted else "Публичная главная выключена.")
+    if wanted and not current["managed"]:
+        print("Подключите /opt/az-hub-page/home-nginx.conf в свободном корне HTTPS-сайта на 443.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host")
     parser.add_argument("--port",type=int)
     parser.add_argument("--external-base",help="https://example.org/connect для своего nginx")
     parser.add_argument("--yes",action="store_true")
+    parser.add_argument("--home", action="store_true", help="Настроить только публичную главную на 443")
     parser.add_argument("--off",action="store_true",help="Отключить новую выдачу, сохранить выданные адреса")
     parser.add_argument("--first",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--plan",action="store_true")
     args = parser.parse_args()
     old = config()
+    if args.home:
+        require(len(sys.argv) == 2, "Используйте --page --home отдельно от остальных параметров")
+        require(os.geteuid() == 0, "Нужен root")
+        require(old.get("base"), "Сначала установите страницу подключения через bash install.sh --page")
+        return public_home()
     if args.first and old:
         print("Сохранён прежний выбор страницы подключения.")
         return
@@ -265,6 +290,12 @@ def main():
         if result.returncode:
             print("Загрузка иконок недоступна. Для неё установите python3-pil.")
     deploy(policy)
+    if not args.yes:
+        try:
+            public_home(first=not old.get("base") and not page_style.CONFIG.exists())
+        except (ValueError, OSError, sp.SubprocessError) as exc:
+            print("Личная страница установлена. Проверьте публичную главную отдельно.", exc, file=sys.stderr)
+            print("Повторить настройку можно через bash install.sh --page --home", file=sys.stderr)
     if external:
         print("Подключите /opt/az-hub-page/nginx.conf внутри HTTPS server. См. инструкцию для своего nginx.")
     print("Выдача через карточку клиента или python3 /opt/antizapret-awg/az_clients.py options ID")
