@@ -44,7 +44,7 @@ unit=${!#}
 iface=${unit#*@}
 tool=/opt/antizapret-awg/awg3-datapath.sh
 case "$1:$unit" in
-  daemon-reload:*|enable:awg-expire.timer|reset-failed:*) ;;
+  list-units:*|daemon-reload:*|enable:awg-expire.timer|reset-failed:*) ;;
   is-active:awg-quick@*) ip link show "$iface" >/dev/null 2>&1 ;;
   enable:awg-quick@*)
     amneziawg-go "$iface" >/tmp/"$iface".log 2>&1

@@ -14,7 +14,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="Local Ubuntu 24.04 image with systemd, AWG tools and Xray")
     parser.add_argument("--segno", required=True, type=Path, help="Local segno wheel")
+    parser.add_argument("--panels", type=Path, help="Directory with the two pinned web panel archives")
     args = parser.parse_args()
+    mounts = []
+    if args.panels:
+        for name in ("xui.tar.gz", "mt.tar.gz"):
+            mounts.extend(["-v", str((args.panels/name).resolve(strict=True))+":/fixtures/"+name+":ro"])
     env = dict(os.environ, BACKUP_PASS=secrets.token_urlsafe(32), AZ_MOVE_LAB="1")
 
     def docker(*cmd, **kw):
@@ -35,14 +40,19 @@ def main():
                           "--stop-signal=SIGRTMIN+3", "--sysctl=net.ipv4.conf.default.route_localnet=1",
                           "--sysctl=net.ipv4.ip_forward=1", "-v", str(ROOT)+":/work:ro",
                           "-v", str(args.segno.resolve(strict=True))+":/segno.whl:ro",
-                          "-w", "/tmp", args.image, "bash", "-ec", start, capture_output=True, text=True).stdout.strip()
+                          *mounts, "-w", "/tmp", args.image, "bash", "-ec", start, capture_output=True, text=True).stdout.strip()
             stack.callback(docker, "rm", "-f", host)
             # Docker can accept exec before PID 1 has opened its private bus.
             docker("exec", host, "bash", "-ec",
                    "for i in {1..100}; do test ! -S /run/systemd/private || "
                    "exec systemctl is-system-running --wait; sleep .2; done; "
                    "echo 'systemd bus did not start' >&2; exit 1")
-            exercise(host, "stock", "awg31", "awg2", "vless", "page")
+            exercise(host, "stock")
+            if args.panels:
+                exercise(host, "start_panels")
+            exercise(host, "conflicts", "awg31", "awg2", "vless", "page")
+            if args.panels:
+                exercise(host, "verify_panels")
             return host
 
         source = boot()
@@ -54,6 +64,9 @@ def main():
         data = docker("exec", source, "tar", "-C", "/tmp", "-cf", "-", "transfer", stdout=sp.PIPE).stdout
         docker("exec", "-i", target, "tar", "-C", "/tmp", "-xf", "-", input=data)
         exercise(target, "restore", "first_poll", "restart", "verify", "devices")
+        if args.panels:
+            exercise(source, "verify_panels")
+            exercise(target, "verify_panels")
         print("Migration and service restart passed")
 
 

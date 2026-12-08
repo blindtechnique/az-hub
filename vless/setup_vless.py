@@ -13,6 +13,8 @@ import options
 import profiles as p
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT.parent / "overlay/bin"))
+import host_guard
 URL = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
 ARCHIVE = "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 BINARY = "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
@@ -130,6 +132,7 @@ def install():
     print("Будет загружен Xray 26.11.9 для Linux amd64 с проверкой SHA-256. AWG не перенастраивается.")
     if not yes("Начать установку?"):
         return
+    protected = host_guard.snapshot()
     if own and not resume:
         subprocess.run([*https, "--prepare-site"], check=True)
     subprocess.run(cmd, check=True)
@@ -148,6 +151,7 @@ def install():
     subprocess.run(["az-vless", "doctor"], check=True)
     if sys.stdin.isatty() and (ROOT / "page_setup.py").is_file():
         subprocess.run([sys.executable, str(ROOT / "page_setup.py"), "--first"], check=True)
+    host_guard.verify(protected)
     print("Готово. Создайте клиента в боте или командой az-vless add ИМЯ.")
 
 

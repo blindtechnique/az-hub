@@ -27,6 +27,7 @@ def resume(root):
     case.local, case.system = root / "bin", root / "systemd" / "units"
     case.enabled, case.running, case.fault = set(), {"unit", "awg-bot"}, ""
     su.JOURNAL, su.ETC, su.DEST = root / "journal", root / "etc", root / "opt"
+    su.host_guard.snapshot = lambda: {"units": [], "ports": {}}
     assert su.BIN == su.JOURNAL / "bin"
     su.UNIT, su.LOCK = case.system / "awg-bot.service", root / "lock"
     su.rollback.LOCAL, su.rollback.SYSTEM = case.local, case.system

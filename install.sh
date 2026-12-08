@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — установка AZ-AWG2 с AmneziaWG 2.0 и 3.1, Telegram-ботом и VLESS Reality.
+# install.sh — установка AZ-Hub с AmneziaWG 2.0 и 3.1, Telegram-ботом и VLESS Reality.
 #
 # Выполняйте команды от root из полной копии выбранной ветки проекта.
 # На чистом VPS начните с bash install.sh --install-base, проверьте SSH
@@ -7,6 +7,7 @@
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
 # в любом сочетании. На действующем сервере открывается меню управления.
 #
+#   --check                     показать службы и порты без изменения сервера
 # Страница подключения (работает и без VLESS):
 #   --page                      настройка HTTPS и отдельной службы страницы
 #   --page --off                прекратить новую выдачу, сохранить прежние ссылки
@@ -67,6 +68,10 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --check)
+        [[ $# == 1 ]] || { echo "--check запускается отдельно" >&2; exit 2; }
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/host_guard.py" inventory
+        ;;
     --hub-backup)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" "$@"
@@ -281,6 +286,11 @@ install_base() {
     fi
     log "Установка базового AntiZapret (GubernievS)…"
     preflight_base
+    python3 -B "$REPO_DIR/overlay/bin/host_guard.py" base
+    if [ -t 0 ]; then
+        echo "Базовая установка изменит сеть, DNS и пакеты ОС. Сохраните доступ к консоли хостера."
+        ask_yn "Это чистый VPS. Установить AntiZapret? [y/N] " n || return 2
+    fi
     apt-get update
     apt-get install -y git
     local tmp ref ssh_unit=""
@@ -609,7 +619,30 @@ collect_choices() {
             fi
         fi
     fi
-    mkdir -p "$(dirname "$STATE")"; umask 077
+    # The state is sourced as shell code. Never allow input to escape its quotes.
+    local value
+    for value in "$PRESET" "$TEMPLATE" "$PRESET3" "$TEMPLATE3" "$FP" "$HOST" "$MTU"; do
+        [[ "$value" =~ ^[a-zA-Z0-9._-]*$ ]] || { log "Недопустимый параметр AWG. Проверьте домен и профиль."; return 2; }
+    done
+    if [[ -n "$HOST" ]] && ! python3 - "$HOST" <<'PY'
+import re, sys
+host = sys.argv[1]
+sys.exit(not (len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                     for label in host.split("."))))
+PY
+    then
+        log "Проверьте домен. Введите имя без схемы, пути и порта."
+        return 2
+    fi
+    umask 077
+    if [ "${DEFER_STATE:-0}" = 1 ]; then
+        FINAL_STATE="$STATE"
+        STATE="$(mktemp /run/az-hub-install.XXXXXXXX)"
+        trap 'rm -f -- "$PENDING_STATE"' EXIT
+        PENDING_STATE="$STATE"
+    else
+        mkdir -p "$(dirname "$STATE")"
+    fi
     cat > "$STATE" <<EOF
 AWG_PRESET='$PRESET'
 AWG_TEMPLATE='$TEMPLATE'
@@ -623,6 +656,15 @@ AWG_MTU='$MTU'
 AWG_HOST='$HOST'
 AWG_VER='$AWG_VER'
 EOF
+}
+
+publish_choices() {
+    [ -n "${PENDING_STATE:-}" ] || return 0
+    mkdir -p "$(dirname "$FINAL_STATE")"
+    install -m 600 "$PENDING_STATE" "$FINAL_STATE"
+    rm -f -- "$PENDING_STATE"
+    trap - EXIT
+    STATE="$FINAL_STATE"
 }
 
 setup_stats() {
@@ -842,8 +884,14 @@ awg_layer() {
     local -a options3=()
     [ -z "${CLI_TRAILERS:-}" ] || options3+=(--random-trailers "$CLI_TRAILERS")
     [ -z "${CLI_COOKIES:-}" ] || options3+=(--disable-cookies "$CLI_COOKIES")
-    AWG_REPO_BRANCH="$REPO_BRANCH" \
-    bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
+    local -a guard_lock=()
+    local expect_fresh=0
+    if [ "$PLAN" = 0 ] && ! layer_installed; then
+        guard_lock=(flock --nonblock --close /run/az-hub-first-awg.lock)
+        expect_fresh=1
+    fi
+    AZ_EXPECT_FRESH="$expect_fresh" AZ_HUB_WIZARD=1 AWG_REPO_BRANCH="$REPO_BRANCH" \
+    "${guard_lock[@]}" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
         --preset "$P" ${T:+--template "$T"} --fp "$F" --mtu "$M" ${H:+--host "$H"} \
         ${AZ_PORT_CHOICE:+--az-port "$AZ_PORT_CHOICE"} \
         ${VPN_PORT_CHOICE:+--vpn-port "$VPN_PORT_CHOICE"} \
@@ -852,6 +900,7 @@ awg_layer() {
         ${VPN3_PORT_CHOICE:+--vpn3-port "$VPN3_PORT_CHOICE"}
     # план на этом кончается: ни статистику, ни бота он не трогает
     [ "$PLAN" = 1 ] && return 0
+    publish_choices
     setup_stats
     setup_bot
     if [ -t 0 ]; then configure_endpoints; fi
@@ -935,6 +984,20 @@ migrate_layer() {
 }
 
 # ── полное удаление слоя AmneziaWG (ваниль не трогается) ─────────────────────
+remove_managed_dropins() {
+    # Preserve administrator overrides, including other files in the same directory.
+    local rel src dir
+    for rel in awg-quick@.service.d/override.conf awg-quick@{antizapret,vpn}-awg.service.d/override.conf antizapret.service.d/awg-reintegrate.conf; do
+        dir="/etc/systemd/system/${rel%/*}"
+        src="$REPO_DIR/overlay/systemd/$rel"
+        case "$rel" in awg-quick@*) src="$REPO_DIR/overlay/systemd/awg-quick@.service.d/override.conf" ;; esac
+        if [ ! -L "$dir" ] && [ ! -L "$dir/${rel##*/}" ] && [ -f "$dir/${rel##*/}" ] && cmp -s "$src" "$dir/${rel##*/}"; then
+            rm -f -- "$dir/${rel##*/}"
+            rmdir "$dir" 2>/dev/null || true
+        fi
+    done
+}
+
 remove_layer() {
     layer_installed || { log "Слой AmneziaWG не установлен — удалять нечего."; exit 0; }
     local AZ_IFACE="" VPN_IFACE="" AZ_SUBNET="" VPN_SUBNET=""
@@ -969,9 +1032,7 @@ remove_layer() {
           /etc/systemd/system/awg-stats.service /etc/systemd/system/awg-stats.timer \
           /etc/systemd/system/awg-expire.service /etc/systemd/system/awg-expire.timer \
           /etc/systemd/system/awg-reintegrate.service
-    rm -rf /etc/systemd/system/awg-quick@.service.d
-    rm -f /etc/systemd/system/antizapret.service.d/awg-reintegrate.conf
-    rmdir /etc/systemd/system/antizapret.service.d 2>/dev/null || true
+    remove_managed_dropins
     systemctl daemon-reload 2>/dev/null || true
     rm -f /usr/local/bin/az-awg2-update
     rm -f /usr/local/bin/awg-obfuscation /usr/local/bin/awg-client /usr/local/bin/awg-backup
@@ -1171,6 +1232,15 @@ install_components() {
 }
 
 main() {
+    DEFER_STATE=0; PENDING_STATE=""
+    local item
+    for item in "$CLI_PRESET" "$CLI_PRESET3"; do
+        case "$item" in ""|router|low|medium|high|paranoid) ;; *) log "Неизвестный профиль AWG. Допустимы router, low, medium, high, paranoid."; exit 2 ;; esac
+    done
+    for item in "$CLI_TEMPLATE" "$CLI_TEMPLATE3"; do
+        case "$item" in ""|quic|tls|web|voip|dns|mixed) ;; *) log "Неизвестный шаблон AWG. Допустимы quic, tls, web, voip, dns, mixed."; exit 2 ;; esac
+    done
+    case "$CLI_FP" in ""|chrome|firefox|safari) ;; *) log "Укажите chrome, firefox или safari."; exit 2 ;; esac
     # Validate explicit port pairs before plan, service cleanup or state writes.
     if (( UPDATE + MIGRATE + INSTALL_BASE + UNINSTALL + INSTALL_BOT + REMOVE_BOT > 1 )); then
         echo "Выберите одно действие установки, обновления или удаления за запуск." >&2
@@ -1202,18 +1272,15 @@ main() {
        && [ "$REMOVE_BOT" = 0 ] && [ "$PLAN" = 0 ]; then
         exec < /dev/tty
     fi
-    # План — раньше всего остального: ниже уже чистится устаревший awg-resume,
+    # План — раньше всего остального,
     # а --update и --migrate уходят своей дорогой и сделали бы настоящую
     # работу вместо отчёта о ней.
     if [ "$PLAN" = 1 ]; then
         plan_entry
         exit $?
     fi
-    # чистим устаревший awg-resume от прошлых версий установщика (больше не нужен)
     if [ -f /etc/systemd/system/awg-resume.service ]; then
-        systemctl disable --now awg-resume.service 2>/dev/null || true
-        rm -f /etc/systemd/system/awg-resume.service
-        systemctl daemon-reload 2>/dev/null || true
+        log "Найден устаревший awg-resume.service. Проверьте его вручную перед установкой."
     fi
     if [ "$REMOVE_BOT" = 1 ]; then
         remove_bot_only
@@ -1264,6 +1331,7 @@ main() {
     if layer_installed && [ "$RECONFIGURE" = 0 ] && [ -z "$CLI_PRESET" ]; then
         menu_existing   # выполняет выбранное действие и завершает скрипт
     fi
+    if ! layer_installed && [ ! -f "$STATE" ]; then DEFER_STATE=1; fi
     if [ "$SETUP_MENU" = 1 ] && [ -t 0 ] && ! layer_installed && [ ! -f "$STATE" ]; then
         install_components
         return

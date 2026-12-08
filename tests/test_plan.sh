@@ -156,7 +156,7 @@ D3="$WORK/empty"; mkdir -p "$D3/etc" "$D3/dest"
 rm -f "$D3/etc/services.env"
 out="$(plan "$D3" both)"
 inc "названа операция"        "$out" "ПЕРВАЯ УСТАНОВКА"
-inc "сказано, что ломать нечего" "$out" "ломать нечего"
+inc "названы новые интерфейсы" "$out" "интерфейсы слоя"
 [ -f "$D3/etc/services.env" ] && bad "план создал services.env" || ok "ничего не создано"
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -270,6 +270,7 @@ else
           log() { printf 'LOG %s\n' "$*"; }
           if [ "$2" = 1 ]; then base_installed() { return 0; }
           else base_installed() { return 1; }; fi
+          layer_installed() { return 1; }
           awg_layer() { echo "ВЫЗВАН_AWG_LAYER"; }
           eval "$PE"
           plan_entry; printf 'rc=%s\n' "$?" )

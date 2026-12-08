@@ -52,6 +52,8 @@ class Components(unittest.TestCase):
                 VLESS_RESERVATION=r / "reservation",
                 run=self.command,
             ),
+            patch.object(a.host_guard, "check_targets"),
+            patch.object(a.host_guard, "snapshot", return_value={"units": [], "ports": {}}),
             patch.object(a.aw, "stage_engine"),
         ):
             p.start()
@@ -125,6 +127,15 @@ class Components(unittest.TestCase):
             self.assertNotEqual(state["AZ3_SUBNET"], state["AZ_SUBNET"])
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, first, "vpn.example.org")
+
+    def test_lost_listener_undoes_new_component(self):
+        plan = c.plan(self.bundle, "awg2", "vpn.example.org")["awg"]
+        with patch.object(a.sp, "run"), patch.object(a.host_guard, "verify", side_effect=ValueError("ssh.socket")):
+            with self.assertRaisesRegex(ValueError, "ssh.socket"):
+                a.install(plan)
+        self.assertFalse(self.active)
+        self.assertFalse((a.aw.ETC / "services.env").exists())
+        self.assertFalse(list(a.aw.ETC.glob("*.conf")))
 
     def test_rollback_and_placeholders(self):
         path = a.aw.ETC / "services.env"

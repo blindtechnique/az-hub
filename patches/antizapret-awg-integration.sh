@@ -548,6 +548,7 @@ for rel in json.load(sys.stdin):
 
 # ── 2. overlay ───────────────────────────────────────────────────────────────
 deploy_overlay() {
+    python3 -B "$OVERLAY/bin/host_guard.py" dropins || return 1
     log "Развёртывание overlay в $DEST"
     python3 "$OVERLAY/bin/client_testa.py" --ensure-crypto || return 1
     mkdir -p "$DEST"
@@ -583,9 +584,15 @@ deploy_overlay() {
     ln -sf "$DEST/awg-backup.sh" /usr/local/bin/awg-backup
     install -m 755 "$OVERLAY/../update.sh" /usr/local/bin/az-awg2-update || return 1
     ln -sf "$DEST/awg-doctor.sh" /usr/local/bin/awg-doctor
-    mkdir -p /etc/systemd/system/awg-quick@.service.d
-    cp "$OVERLAY/systemd/awg-quick@.service.d/override.conf" \
-        /etc/systemd/system/awg-quick@.service.d/override.conf
+    # New installs scope resource limits to our own AWG 2 interfaces.
+    # Older installs retain their original drop-ins during updates.
+    if [ ! -e "$SERVICES" ] && [ "${LAYER2:-0}" = 1 ]; then
+        local unit
+        for unit in antizapret-awg vpn-awg; do
+            install -D -m 644 "$OVERLAY/systemd/awg-quick@.service.d/override.conf" \
+                "/etc/systemd/system/awg-quick@$unit.service.d/override.conf" || return 1
+        done
+    fi
     # самовосстановление после обновления AntiZapret. Три якоря:
     #  1) drop-in ExecStartPost на antizapret.service — самый надёжный: срабатывает
     #     при КАЖДОМ старте antizapret (загрузка/авто-апдейт/setup), переживает rm -rf;
@@ -593,7 +600,7 @@ deploy_overlay() {
     #  3) хук в custom-up.sh — на старте antizapret (пока его не стёр setup.sh).
     mkdir -p /etc/systemd/system/antizapret.service.d
     cp "$OVERLAY/systemd/antizapret.service.d/awg-reintegrate.conf" \
-        /etc/systemd/system/antizapret.service.d/awg-reintegrate.conf 2>/dev/null || true
+        /etc/systemd/system/antizapret.service.d/awg-reintegrate.conf || return 1
     cp "$OVERLAY/../bot/awg-reintegrate.service" /etc/systemd/system/ 2>/dev/null || true
     local cu=/root/antizapret/custom-up.sh
     if [ -f "$cu" ] && ! grep -q 'awg-reintegrate' "$cu"; then
@@ -1236,12 +1243,27 @@ plan_clients() {  # plan_clients <сервис…> → сколько конфи
     echo "$n"
 }
 
+guard_new_interfaces() {
+    local -a targets=()
+    if [ "$LAYER2" = 1 ]; then
+        targets+=(--target "$AZ_IFACE" "$AZ_PORT" "$AZ_SUBNET" --target "$VPN_IFACE" "$VPN_PORT" "$VPN_SUBNET")
+    fi
+    if [ "$LAYER3" = 1 ]; then
+        targets+=(--target "$AZ3_IFACE" "$AZ3_PORT" "$AZ3_SUBNET" --target "$VPN3_IFACE" "$VPN3_PORT" "$VPN3_SUBNET")
+    fi
+    python3 -B "$OVERLAY/bin/host_guard.py" fresh "${targets[@]}"
+}
+
 plan_report() {
     if [ ! -f "$SERVICES" ]; then
         log "План: ПЕРВАЯ УСТАНОВКА"
         log "  Будет создано: интерфейсы слоя, случайные UDP-порты, ключи сервера,"
         log "  новый профиль обфускации."
-        log "  Выданных клиентов ещё нет — ломать нечего."
+        if [ "${AZ_HUB_WIZARD:-0}" = 1 ]; then
+            plan_services
+            guard_new_interfaces
+            log "Автоматические порты при установке могут отличаться. Это только план."
+        fi
         return 0
     fi
 
@@ -1400,6 +1422,7 @@ main() {
         plan_report
         return 0
     fi
+    python3 -B "$OVERLAY/bin/host_guard.py" dropins || return 1
     # ── МИГРАЦИЯ старых режимов
     if [ "$MIGRATE" = 1 ]; then
         install_awg
@@ -1474,6 +1497,22 @@ main() {
         fi
     fi
     log "Слой AmneziaWG поверх AntiZapret (parallel: ваниль не трогается), версии: $AWG_VER"
+    local first=0 before="" answer
+    if [ "${AZ_EXPECT_FRESH:-0}" = 1 ] && [ -e "$SERVICES" ]; then
+        err "AWG уже установлен. Откройте мастер заново."; return 1
+    fi
+    if [ ! -f "$SERVICES" ]; then
+        first=1
+        plan_services
+        if [ -t 0 ] && [ "${AZ_HUB_WIZARD:-0}" = 1 ]; then
+            guard_new_interfaces
+            read -rp "Установить указанные компоненты AWG? [да/Нет] " answer || return 2
+            case "$answer" in да|Да|ДА|д|Д|y|Y|yes|YES) ;; *) log "Отменено без установки AWG"; return 2 ;; esac
+        fi
+        [ ! -e "$SERVICES" ] || { err "План изменился. Запустите мастер повторно."; return 1; }
+        guard_new_interfaces
+        before="$(python3 -B "$OVERLAY/bin/host_guard.py" snapshot)"
+    fi
     # kernel-модуль нужен только слою 2.0; для чистого 3.0 его не ставим
     case "$AWG_VER" in
         2|both) install_awg ;;
@@ -1481,8 +1520,13 @@ main() {
     esac
     case "$AWG_VER" in 2|both) audit_kernel ;; esac
     case "$AWG_VER" in 3|both) install_awg3 ;; esac
+    if [ "$first" = 1 ]; then
+        # Package installation can take minutes. Recheck the exact approved allocation.
+        guard_new_interfaces
+    else
+        plan_services
+    fi
     deploy_overlay
-    plan_services
     write_services
     resolve_host
 
@@ -1522,6 +1566,10 @@ main() {
         err "и раздай клиентам обновлённые конфиги."
     fi
     echo
+    if [ "$first" = 1 ]; then
+        python3 -B "$OVERLAY/bin/host_guard.py" verify <<<"$before"
+        log "Проверены прежние службы и слушающие порты."
+    fi
     log "Готово. Клиенты:"
     [ "$LAYER2" = 1 ] && {
         log "  awg-client add myphone antizapret    # 2.0, split-routing"

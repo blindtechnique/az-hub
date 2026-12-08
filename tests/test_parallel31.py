@@ -92,6 +92,10 @@ class Independent(unittest.TestCase):
         self.engine.start()
         self.addCleanup(self.engine.stop)
         self.fail = False
+        for guard in (patch.object(p.host_guard, "check_targets"),
+                      patch.object(p.host_guard, "snapshot", return_value={"units": [], "ports": {}})):
+            guard.start()
+            self.addCleanup(guard.stop)
         stub = patch.object(p, "run", self.run_command)
         stub.start()
         self.addCleanup(stub.stop)
@@ -302,7 +306,7 @@ case "$1 $2 $3" in
   "is-active --quiet awg3@"*) test -f "$3" ;;
   "is-enabled "*) exit 1 ;;
   "enable --now awg3@"*) touch "$3" ;;
-  "daemon-reload  "|"restart "*) exit 0 ;;
+  "daemon-reload  "|"restart "*|"list-units "*) exit 0 ;;
   *) exit 94 ;;
 esac''',
             "ip": r'''case "$*" in
@@ -310,6 +314,9 @@ esac''',
   *) echo '[]' ;;
 esac''',
             "ss": "exit 0",
+            "nft": """echo '{"nftables":[]}'""",
+            "iptables": "echo nft",
+            "ip6tables": "echo nft",
             "awg": PEER + '''if [ "$1" = show ]; then . "./$2.env"; echo "$PORT"; else echo sample; fi''',
         }.items():
             stub = self.d / name

@@ -52,6 +52,7 @@ class PageSetup(unittest.TestCase):
             stack.enter_context(patch.object(p,"files",return_value={
                 site:(b"new",0o644),root/"added":(b"temporary",0o644)}))
             stack.enter_context(patch.object(p.tempfile,"mkdtemp",return_value=str(root/"backup")))
+            stack.enter_context(patch.object(p.host_guard,"snapshot",return_value={"units": [], "ports": {}}))
             stack.enter_context(patch.object(p.sp,"run"))
             stack.enter_context(patch.object(p,"run"))
             stack.enter_context(patch.object(p,"check",side_effect=ValueError("probe")))

@@ -1,0 +1,303 @@
+"""Read-only checks on the host. Never restart, stop or reconfigure foreign services."""
+import argparse
+import ipaddress as ip
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess as sp
+import sys
+import time
+
+ETC = Path("/etc/amnezia/amneziawg")
+WG = Path("/etc/wireguard")
+UNITS = Path("/etc/systemd/system")
+DEST = Path("/opt/antizapret-awg")
+RESERVATION = Path("/etc/antizapret-vless/reserved.json")
+WATCH = re.compile(r"^(ssh[d]?|antizapret|adminpanel|az-panel|x-ui|3x-ui|xray|sing-box|"
+                   r"mtproto|mtproxy|telemt|mtg|nginx|apache2|caddy|traefik|haproxy|"
+                   r"docker|containerd|kresd|dnsmasq|wg-quick|awg-quick|awg3|openvpn|az-vless|warp)", re.I)
+MARKERS = {
+    "/opt/mtproxyl": "MTProxyL", "/etc/mtproxyl-panel": "MTProxyL Panel",
+    "/opt/AdminPanelAZ": "AdminPanelAZ", "/etc/x-ui": "3x-ui / x-ui", "/usr/local/x-ui": "3x-ui / x-ui",
+    "/etc/nginx": "nginx", "/etc/caddy": "Caddy", "/etc/apache2": "Apache",
+    "/etc/telemt": "Telemt", "/opt/MTProxy": "MTProxy", "/etc/mtproxy": "MTProxy",
+    "/var/lib/docker/containers": "Docker", "/etc/az-subscription": "HTTPS AZ-Hub",
+    "/etc/antizapret-vless/state.json": "VLESS AZ-Hub", "/root/antizapret": "AntiZapret",
+    "/etc/amnezia/amneziawg/services.env": "AWG AZ-Hub",
+}
+
+
+def run(*cmd):
+    try:
+        return sp.run(cmd, check=True, capture_output=True, text=True, timeout=15).stdout
+    except (OSError, sp.SubprocessError) as exc:
+        raise ValueError(f"Не удалось выполнить проверку {cmd[0]} {cmd[1]}. Проверьте права и зависимости.") from exc
+
+
+def listeners():
+    result = {}
+    for line in run("ss", "-Hlnutp").splitlines():
+        fields = line.split()
+        proto, address = fields[0], fields[4]
+        owners = sorted(set(re.findall(r'\("([^"]+)",pid=', line)))
+        result[f"{proto} {address}"] = ",".join(owners) or "?"
+    return result
+
+
+def services():
+    rows = run("systemctl", "list-units", "--type=service,socket", "--state=active",
+               "--plain", "--no-legend", "--no-pager")
+    return sorted({line.split()[0] for line in rows.splitlines() if WATCH.match(line.strip())})
+
+
+def dns_answers(address):
+    # A local, non-recursive localhost A question. NXDOMAIN also proves a reply.
+    query = os.urandom(2) + bytes.fromhex("00000001000000000000") + b"\x09localhost\x00\x00\x01\x00\x01"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(.6)
+            sock.connect((address, 53))
+            sock.send(query)
+            data = sock.recv(4096)
+            return len(data) >= 12 and data[:2] == query[:2] and bool(data[2] & 128) and (data[3] & 15) in (0, 3)
+    except OSError:
+        return False
+
+
+def snapshot():
+    # Ignore transient UDP source sockets. Keep DNS, known VPN listeners and kernel sockets.
+    ports = {k: v for k, v in listeners().items() if k.startswith("tcp ") or k.endswith(":53")
+             or v == "?" or any(WATCH.match(x) for x in v.split(","))}
+    dns = [addr for addr in ("127.1.1.1", "127.2.2.2") if dns_answers(addr)]
+    return dict(units=services(), ports=ports, dns=dns)
+
+
+def verify(before, attempts=5):
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(1)
+        now = snapshot()
+        lost = sorted(set(before["units"]) - set(now["units"]))
+        lost.extend(k for k, v in before["ports"].items()
+                    if k not in now["ports"] or (v != "?" and now["ports"][k] != v))
+        lost.extend("DNS "+addr for addr in before.get("dns", []) if addr not in now.get("dns", []))
+        if not lost:
+            return
+    raise ValueError("После установки изменились службы или порты: " + ", ".join(lost)
+                     + ". Проверьте доступ и журнал. Чужие службы автоматически не перезапускаются.")
+
+
+def inventory(base=False):
+    found = sorted({name for path, name in MARKERS.items() if os.path.lexists(path)})
+    active = services()
+    print("AZ-Hub · Проверка сервера")
+    print("Найдены файлы    " + (", ".join(found) or "нет известных установок"))
+    print("Активны          " + (", ".join(active) or "нет известных служб"))
+    blockers = [u for u in active if not re.match(r"^(sshd?|kresd)([.@-])", u)]
+    ssh_ports = set()
+    if base and "ssh.socket" in active:
+        listen = run("systemctl", "show", "ssh.socket", "-p", "Listen", "--value")
+        ssh_ports.update(re.findall(r"(?:^|:|\s)(\d+)\s+\(Stream\)", listen))
+    for endpoint, owner in sorted(listeners().items()):
+        print(f"  {endpoint:<34} {owner}")
+        address = endpoint.split()[1].rsplit(":", 1)[0].split("%")[0].strip("[]")
+        if address not in ("::1",) and not address.startswith("127.") and not (
+                endpoint.startswith("tcp ") and set(owner.split(",")) <= {"sshd", "sshd-session", "systemd"}
+                and ("ssh" in owner or endpoint.rsplit(":", 1)[-1] in ssh_ports)):
+            if owner not in ("systemd-network", "systemd-networkd", "dhclient", "chronyd"):
+                blockers.append(endpoint)
+    if base and (found or blockers):
+        raise ValueError("Для --install-base нужен отдельный чистый VPS. Обнаружены другие службы или файлы. "
+                         "Если AntiZapret уже работает, запустите bash install.sh без --install-base.")
+    print("Проверьте также остановленные приложения и внешние правила проброса портов.")
+
+
+def match_port(value, port, lookup, depth=0):
+    if depth > 4:
+        raise ValueError("Слишком сложное правило NAT")
+    if isinstance(value, int) or str(value).isdigit():
+        return int(value) == port
+    if isinstance(value, str) and value.startswith("@"):
+        return match_port(lookup(value[1:]), port, lookup, depth+1)
+    if isinstance(value, list):
+        return any(match_port(x, port, lookup, depth+1) for x in value)
+    if isinstance(value, dict):
+        if "range" in value:
+            lo, hi = value["range"]
+            return int(lo) <= port <= int(hi)
+        for key in ("set", "elem", "val"):
+            if key in value:
+                return match_port(value[key], port, lookup, depth+1)
+    raise ValueError("Не удалось определить диапазон портов NAT")
+
+
+def nat_conflict(rule, port):
+    expr = rule.get("expr", [])
+    if not any("dnat" in e or "redirect" in e or "vmap" in e or
+               e.get("xt", {}).get("name") in ("DNAT", "REDIRECT") for e in expr):
+        return False
+
+    def lookup(name):
+        data = json.loads(run("nft", "-j", "-n", "list", "set", rule["family"], rule["table"], name))
+        return next(x["set"].get("elem", []) for x in data["nftables"] if "set" in x)
+
+    # Ignore port-independent address maps (AntiZapret Fake IP) and DNS redirects
+    # scoped to a different destination port. Unknown port translations fail closed.
+    address_scope = False
+    for e in expr:
+        m = e.get("match", {})
+        left, right, op = m.get("left"), m.get("right"), m.get("op")
+        if not isinstance(left, dict):
+            continue
+        p = left.get("payload", {})
+        if p.get("protocol") in ("tcp", "icmp", "icmpv6"):
+            return False
+        if left.get("meta", {}).get("key") == "l4proto" or p.get("field") in ("protocol", "nexthdr"):
+            if op == "==" and right in ("tcp", 6, "icmp", 1, "icmpv6", 58):
+                return False
+        if p.get("field") == "daddr":
+            address_scope = True
+        if p.get("field") == "dport" and op in ("==", "in", "!="):
+            if match_port(right, port, lookup) == (op == "!="):
+                return False
+    if address_scope and rule.get("table") == "antizapret" and any(isinstance(e.get("dnat", {}).get("addr"), dict)
+                             and "map" in e["dnat"]["addr"] and "port" not in e["dnat"] for e in expr):
+        return False
+    return True
+
+
+def legacy_conflict(line, port):
+    words = shlex.split(line)
+    if not words or words[0] != "-A" or not {"DNAT", "REDIRECT"}.intersection(words):
+        return False
+    if "-p" in words and words[words.index("-p")+1] in ("tcp", "icmp", "6"):
+        return False
+    for flag in ("--dport", "--dports", "--destination-port"):
+        if flag in words:
+            pos = words.index(flag)
+            matches = False
+            for part in words[pos+1].split(","):
+                a, sep, b = part.partition(":")
+                matches |= int(a or 0) <= port <= int((b or 65535) if sep else a)
+            return matches != (words[pos-1] == "!")
+    return True
+
+
+def check_nat(ports):
+    items = json.loads(run("nft", "-j", "-n", "-t", "list", "ruleset"))["nftables"]
+    rules = [x["rule"] for x in items if x.get("rule", {}).get("family") in ("ip", "ip6", "inet")]
+    legacy = []
+    for binary in ("iptables", "ip6tables"):
+        if "legacy" in run(binary, "--version"):
+            legacy.extend(run(binary+"-save", "-t", "nat").splitlines())
+    for port in ports:
+        if any(nat_conflict(r, port) for r in rules) or any(legacy_conflict(r, port) for r in legacy):
+            raise ValueError(f"Возможен конфликт UDP {port} с NAT. Проверьте правила и выберите другой порт.")
+
+
+def check_targets(targets):
+    links = {r["ifname"] for r in json.loads(run("ip", "-j", "link", "show"))}
+    networks = []
+    for row in json.loads(run("ip", "-j", "-4", "route", "show", "table", "all")):
+        dst = row.get("dst", "default")
+        if dst not in ("default", "0.0.0.0/0") and row.get("type") not in ("unreachable", "blackhole", "prohibit", "throw"):
+            networks.append(ip.ip_network(dst, strict=False))
+    if RESERVATION.exists():
+        networks.extend(ip.ip_network(x) for x in json.loads(RESERVATION.read_text()))
+    used = {int(k.rsplit(":", 1)[1]) for k in listeners() if k.startswith("udp ")}
+    ports = []
+    for t in targets:
+        name, port, net = t["iface"], int(t["port"]), ip.IPv4Network(t["net"])
+        paths = [ETC / (name+ext) for ext in (".conf", ".env", ".v3")]
+        paths.extend([Path("/run/amneziawg", name+".sock"), UNITS / (t["unit"]+".service")])
+        if name in links or any(os.path.lexists(x) for x in paths):
+            raise ValueError(f"Имя {name} уже используется. Проверьте интерфейс, службу и файлы AWG.")
+        if port in used or not 1 <= port <= 65535:
+            raise ValueError(f"UDP {port} занят или недопустим")
+        if net.prefixlen != 24 or not net.is_private or any(net.overlaps(n) for n in networks):
+            raise ValueError(f"Подсеть {net} занята или не подходит для AWG. Проверьте маршруты и сети Docker.")
+        used.add(port)
+        ports.append(port)
+        networks.append(net)
+    check_nat(ports)
+
+
+def check_dropins():
+    source = Path(__file__).resolve().parents[1] / "systemd"
+    template = "awg-quick@.service.d/override.conf"
+    hook = "antizapret.service.d/awg-reintegrate.conf"
+    files = {template: template, hook: hook}
+    for mode in ("antizapret", "vpn"):
+        files[f"awg-quick@{mode}-awg.service.d/override.conf"] = template
+    for rel, original in files.items():
+        path = UNITS / rel
+        if path.parent.is_symlink() or path.is_symlink() or (
+                path.exists() and (not path.is_file() or path.read_bytes() != (source / original).read_bytes())):
+            raise ValueError(f"Чужая настройка systemd {path}. Проверьте её перед установкой.")
+
+
+def check_fresh(rows):
+    if not rows:
+        raise ValueError("Нет интерфейсов для проверки")
+    if Path("/root/antizapret/custom-up.sh").is_symlink():
+        raise ValueError("Проверьте ссылку custom-up.sh перед установкой")
+    for mode in ("antizapret", "vpn"):
+        path = WG / (mode+".conf")
+        raw = path.read_text().split("[Peer]", 1)[0] if path.is_file() else ""
+        addresses = re.findall(r"(?m)^Address\s*=\s*([0-9.]+/24)\b", raw)
+        if len(addresses) != 1:
+            raise ValueError(f"Проверьте штатную подсеть /24 в {path}")
+        addr = ip.IPv4Interface(addresses[0])
+        if not addr.is_private or addr.ip != addr.network[1]:
+            raise ValueError(f"Ожидается частная подсеть со шлюзом .1 в {path}")
+        for iface, _, subnet in rows:
+            if iface.startswith(mode+"-") and ip.IPv4Network(subnet+".0/24").supernet(new_prefix=16) != addr.network.supernet(new_prefix=16):
+                raise ValueError(f"Подсеть {iface} не соответствует {path}")
+    for name, script in (("awg-client", "client-awg.sh"), ("awg-backup", "awg-backup.sh"),
+                         ("awg-obfuscation", "awg-obfuscation.sh"), ("awg-doctor", "awg-doctor.sh")):
+        link = Path("/usr/local/bin", name)
+        if os.path.lexists(link) and link.resolve() != (DEST / script).resolve():
+            raise ValueError(f"Команда {link} уже принадлежит другой установке")
+    for suffix in ("", "3"):
+        for ext in (".env", ".meta"):
+            profile = ETC / ("obfuscation"+suffix+ext)
+            if os.path.lexists(profile):
+                raise ValueError(f"Найден прежний профиль {profile}. Проверьте установку перед продолжением.")
+    check_dropins()
+    targets = []
+    for name, port, net in rows:
+        unit = ("awg3@" if name.endswith("3") else "awg-quick@") + name
+        targets.append(dict(iface=name, port=port, net=net+".0/24", unit=unit))
+    check_targets(targets)
+    print("Новые интерфейсы")
+    for t in targets:
+        print(f"  {t['iface']:<20} UDP {t['port']:<6} {t['net']}")
+    print("Будут настроены службы AWG и DNS. Возможен перезапуск AntiZapret и краткий перерыв связи.")
+    print("Сохраните снимок VPS. Полного автоматического отката первой установки нет.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("inventory", "base", "fresh", "dropins", "snapshot", "verify"))
+    parser.add_argument("--target", nargs=3, action="append", default=[])
+    args = parser.parse_args()
+    if args.action == "dropins":
+        check_dropins()
+    elif args.action == "snapshot":
+        print(json.dumps(snapshot()))
+    elif args.action == "verify":
+        verify(json.load(sys.stdin))
+    else:
+        inventory(args.action == "base")
+        if args.action == "fresh":
+            check_fresh(args.target)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, IndexError, OSError, StopIteration) as exc:
+        sys.exit(f"Проверка сервера не пройдена. {exc}")

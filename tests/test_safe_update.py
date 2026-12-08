@@ -35,7 +35,9 @@ class Update(unittest.TestCase):
             az.start()
             self.addCleanup(az.stop)
         self.fault = ""
-        for mock in (patch.multiple(su, JOURNAL=self.root / "journal", ETC=self.root / "etc", DEST=self.root / "opt",
+        for mock in (patch.object(su.host_guard, "UNITS", self.system),
+                     patch.object(su.host_guard, "snapshot", return_value={"units": [], "ports": {}}),
+                     patch.multiple(su, JOURNAL=self.root / "journal", ETC=self.root / "etc", DEST=self.root / "opt",
                                     UNIT=self.system / "awg-bot.service", LOCK=self.root / "lock",
                                     active=self.running.__contains__, run=self.command),
                      patch.multiple(su.rollback, LOCAL=self.local, SYSTEM=self.system, enabled=self.enabled.__contains__),
@@ -322,6 +324,28 @@ class Update(unittest.TestCase):
         self.assertEqual(self.enabled, {"awg-stats.timer"})
         self.assertIn("awg-stats.timer", self.running)
         self.assertNotIn("awg-expire.timer", self.running)
+
+    def test_foreign_override_blocks_update_before_backup(self):
+        path = self.system / "awg-quick@.service.d/override.conf"
+        path.parent.mkdir()
+        path.write_text("custom")
+        with self.assertRaisesRegex(ValueError, "systemd"):
+            su.main(ROOT)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(path.read_text(), "custom")
+
+    def test_other_service_lost_triggers_rollback_and_recheck(self):
+        with patch.object(su.host_guard, "verify", side_effect=[ValueError("ssh.socket"), None]) as verify:
+            self.fails("guard", ["backup", "update", "doctor", "live"])
+            self.assertEqual(verify.call_count, 2)
+
+    def test_persistent_listener_failure_needs_manual_check(self):
+        with patch.object(su.host_guard, "verify", side_effect=ValueError("ssh.socket")):
+            with self.assertRaises(su.UpdateFailure) as result:
+                su.main(ROOT)
+        self.assertEqual(result.exception.code, 3)
+        self.assertEqual(json.loads((self.root / "result.json").read_text())["phase"], "recovery_failed")
+        self.assertEqual((su.DEST / "awg-doctor.sh").read_text(), "old doctor")
 
     def test_failed_restart(self):
         self.fails("restart", ["backup", "update", "doctor"])

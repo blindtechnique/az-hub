@@ -33,6 +33,7 @@ class Components(unittest.TestCase):
         src = src.replace('$(id -u)', '0')
         for prefix in ('/etc/', '/opt/', '/usr/local/', '/root/'):
             src = src.replace(prefix, str(self.root) + prefix)
+        src = src.replace("/run/az-hub-install.", str(self.root / "az-hub-install."))
         src = src.removesuffix("\nmain\n")
         self.assertTrue(src.rstrip().endswith('}'))
         src = src.replace("collect_choices() {", "real_choices() {")
@@ -44,7 +45,7 @@ collect_choices() {
     echo "choose $CLI_AWG_VER" >>"$TRACE"
     if [ "${REAL_CHOICES:-0}" = 1 ]; then real_choices "$@"; fi
 }
-awg_layer() { echo awg >>"$TRACE"; return "${AWG_RC:-0}"; }
+awg_layer() { publish_choices; echo awg >>"$TRACE"; return "${AWG_RC:-0}"; }
 menu_existing() { echo existing >>"$TRACE"; exit 0; }
 update_layer() { echo update >>"$TRACE"; }
 plan_entry() { echo plan >>"$TRACE"; echo "$REPO_BRANCH" > "$TRACE.channel"; }
@@ -89,6 +90,7 @@ main
                      ("--awg-ports", "1234,5555,2345"), ("--awg3-ports", ""),
                      ("--awg3-ports", "1234,65536", "--plan"),
                      ("--awg-ports", "1234,2345", "--awg3-ports", "3456,2345"),
+                     ("--preset", "medum"), ("--template3", "qiuc"), ("--fp", "ff"),
                      ("--update", "--remove-bot")):
             with self.subTest(args=args):
                 self.assertEqual(self.launch(None, *args, rc=2), [])
@@ -113,6 +115,13 @@ main
                                      REAL_CHOICES="1"), ["choose 3", "awg"])
         self.assertIn("AWG_MTU='1288'", state.read_text())
         self.assertIn("AWG_PRESET3='high'", state.read_text())
+
+    def test_custom_host_is_data(self):
+        for host in ("https://bad.example/", "example.org';exit 0;#", "a..b"):
+            with self.subTest(host=host):
+                self.assertEqual(self.launch("1\nn\n3\n0\n1\n1\n2\n"+host+"\nn\n",
+                                             REAL_CHOICES="1", rc=2), ["choose 2"])
+                self.assertFalse((self.root / "opt/antizapret-awg/install-state.env").exists())
 
     def test_all_combinations(self):
         for number, version in enumerate(("2", "3", "both"), 1):

@@ -15,6 +15,8 @@ import management
 import subscription_port as https
 
 SRC = Path(__file__).resolve().parent
+sys.path.insert(0, str(SRC.parent / "overlay/bin"))
+import host_guard
 APP = Path("/opt/az-hub-page")
 TOOLS = Path("/opt/antizapret-awg")
 POLICY = Path("/etc/az-hub/page.json")
@@ -124,6 +126,7 @@ def check(base):
 
 
 def deploy(policy):
+    protected = host_guard.snapshot()
     desired = files(policy)
     APP.mkdir(parents=True,exist_ok=True)
     APP.chmod(0o755)
@@ -155,6 +158,7 @@ def deploy(policy):
             if https.SITE in desired and https.unpack(desired[https.SITE][0])[1] == "only":
                 base = "https://" + urlsplit(base).hostname + ":443/connect"
             check(base)
+        host_guard.verify(protected)
         if previous[POLICY] != desired[POLICY]:
             management.replace(POLICY,*desired[POLICY])
     except BaseException:
