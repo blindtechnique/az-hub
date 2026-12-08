@@ -167,6 +167,18 @@ def start_update():
     return "⏳ Обновление запущено. Бот может перезапуститься. Итог придёт отдельным сообщением."
 
 
+def legacy_update_source():
+    old = "https://raw.githubusercontent.com/blindtechnique/az-awg2/"
+    if INSTALL_SH_URL.startswith(old):
+        return True
+    if INSTALL_SH_URL.startswith(OFFICIAL):
+        try:
+            return b"github.com/blindtechnique/az-awg2.git" in Path(UPDATE_CLI).read_bytes()
+        except OSError:
+            pass
+    return False
+
+
 def run_update():
     # Credentials are read by systemd, never passed on the command line or to git.
     env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
@@ -175,6 +187,8 @@ def run_update():
     def execute(args):
         return subprocess.run(args, stdin=subprocess.DEVNULL, env=env).returncode
 
+    if legacy_update_source():
+        raise ValueError("Обновление указывает на старый проект az-awg2. Обновите AZ-Hub через SSH.")
     if INSTALL_SH_URL.startswith(OFFICIAL) and INSTALL_SH_URL.endswith("/install.sh"):
         # Prefer the channel recorded by the last installation over an old bot URL.
         branch_file = UPDATE_ROOT / ".layer-branch"
@@ -614,9 +628,13 @@ async def watch_unit(c: CallbackQuery, unit: str, logfile: str, title: str,
 
 
 
+def match_button(text, action):
+    return InlineKeyboardButton(text="🟢 " + text, callback_data=action, style="success")
+
+
 def kb(rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
+        [item if isinstance(item, InlineKeyboardButton) else InlineKeyboardButton(text=item[0], callback_data=item[1]) for item in row] for row in rows])
 
 
 def back(cb="menu:main"):
@@ -816,7 +834,7 @@ async def component_action(c, state, action):
         return await show(
             c,
             icon + " " + html.escape(result["message"]),
-            kb([[("🔄 Обновить статус", "component:status")], nav, back()]),
+            kb([[("🔄 Обновить статус", "component:status")], nav]),
         )
     except ValueError as exc:
         return await show(c, html.escape(str(exc)), kb([nav]))
@@ -1000,7 +1018,7 @@ def upd_menu() -> InlineKeyboardMarkup:
     return kb([
         [("🔎 Проверить обновления", "upd:check")],
         [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
-        [("🛡 Безопасное обновление AWG", "upd:awg")],
+        [("🛡 Безопасное обновление AZ-Hub", "upd:awg")],
         [("📋 Результат обновления", "upd:result")],
         [("🛠 Перенастроить обфускацию", "reconf:preset")],
         back(),
@@ -2486,7 +2504,9 @@ async def hub_call(op, key="", arg="", confirm=""):
     # Notes are private. Keep them out of process arguments and error logs.
     def call():
         env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
-        proc = subprocess.run([sys.executable, "-IB", str(hub_script()), "request"],
+        # Генератор QUIC использует системный python3-cryptography.
+        python = "/usr/bin/python3" if op in ("share", "repair-quic") else sys.executable
+        proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
                               input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
                               capture_output=True, text=True, timeout=15, env=env)
         data = json.loads(proc.stdout)
@@ -2523,7 +2543,7 @@ def hub_list(data, page=0, query="", parent=""):
         suffix = f' · {numbers[item["id"]]}' if counts[name] > 1 else ""
         label = ("Совпадает имя · " if same else "") + name + suffix
         action = "hub:merge:" + parent + ":" if parent else "hub:card:"
-        rows.append([(label[:90], action + item["id"])])
+        rows.append([match_button(label[:90], action + item["id"]) if same else (label[:90], action + item["id"])])
     if pages > 1:
         rows.append([("⬅️", prefix + str((page-1) % pages)), (f"{page+1}/{pages}", prefix + str(page)),
                      ("➡️", prefix + str((page+1) % pages))])
@@ -2863,6 +2883,134 @@ async def hub_share_plan(c, state, op, key, arg):
                                             back("hub:card:"+key)]))
 
 
+def installed_profiles():
+    options = {}
+    if has_awg_layer() and os.access(CLIENT_SH, os.X_OK):
+        l2, l3 = layers_available()
+        for suffix, enabled in (("", l2), ("3", l3), ("31", has_parallel31())):
+            if enabled:
+                for mode in ("antizapret", "vpn"):
+                    svc = mode + suffix
+                    options[svc] = SVC_TITLE[svc]
+    if os.access(UPSTREAM_SH, os.X_OK):
+        if has_wireguard():
+            options["vanilla"] = "WireGuard / AWG 1.5 · оба режима"
+        if has_openvpn():
+            options["ovpn"] = "OpenVPN"
+    if os.access(VLESS, os.X_OK):
+        options["vless"] = "VLESS"
+    return options
+
+
+async def attach_create(name, svc, preset, duration):
+    if svc == "vless":
+        await vl_call("add", name, "--days", duration)
+        return
+    if svc in ("vanilla", "ovpn"):
+        args = ["4", name] if svc == "vanilla" else ["1", name, duration]
+        result = await asyncio.to_thread(run_client_sh, args)
+    else:
+        args = [CLIENT_SH, "add", name, svc]
+        if preset in CLIENT_PRESETS:
+            args.extend(["--client-preset", preset])
+        if duration:
+            args.extend(["--ttl", duration])
+        result = await asyncio.to_thread(run, args)
+    if result[0]:
+        raise RuntimeError("Не удалось создать профиль")
+
+
+async def attach_menu(c, state, key, step="", pending=None):
+    """The user selects a protocol in a card. Never infer ownership from a name alone."""
+    data = await hub_call("list")
+    card = next((i for i in data["clients"] if i["id"] == key), None)
+    if not card or card["missing"]:
+        raise ValueError("Проверьте отсутствующие профили в карточке.")
+    names = [n for n in card["names"] if NAME_RE.fullmatch(n)]
+    nav = back("hub:card:" + key)
+    if not names:
+        return await show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
+    choice = {}
+    if step:
+        if (not pending or pending["key"] != key or pending["revision"] != card["revision"]
+                or not 0 <= time.time() - pending["time"] <= 120 or step not in pending["actions"]):
+            return await show(c, "Выбор устарел. Откройте карточку заново.", kb([nav]))
+        choice = pending["actions"][step]
+    nonce = secrets.token_hex(5)
+    actions = {}
+    rows = []
+
+    def option(label, **values):
+        token = nonce + str(len(actions))
+        actions[token] = dict(choice, **values)
+        rows.append([(label, "hub:attach:" + key + ":" + token)])
+
+    name = choice.get("name", names[0] if len(names) == 1 else "")
+    svc = choice.get("service")
+    installed = installed_profiles()
+    used = {r["service"] for other in data["clients"] for r in other["profiles"]
+            if r["name"] == name and r.get("certificate_record", "V") == "V"}
+    available = {k:v for k,v in installed.items() if k not in used}
+    if not name:
+        text = "В карточке несколько имён. Какое использовать для нового профиля?"
+        for n in names:
+            option(n, name=n)
+    elif not svc:
+        text = f"Добавить протокол · <b>{html.escape(name)}</b>\n\n"
+        text += "Выберите подключение." if available else "Свободных протоколов нет."
+        for k, label in available.items():
+            option(label, service=k)
+        if used.intersection(installed):
+            text += "\nУже созданные профили с этим именем скрыты."
+            rows.append([("Объединить с существующим", "hub:pick:" + key + ":0")])
+    elif svc not in available:
+        return await show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
+    else:
+        text = f"<b>{html.escape(name)}</b> · {installed[svc]}\n\n"
+        presets = {"default": "Стандартный", **CLIENT_PRESETS}
+        needs_preset = svc in SVC_TITLE and not (svc.endswith("3") and primary_version() == "3.0")
+        durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
+                     {"0":"Бессрочно", "1":"1 день", "7":"7 дней", "30":"30 дней", "365":"1 год"} if svc == "vless" else
+                     {"":"Бессрочно"} if svc == "vanilla" else
+                     {"":"Бессрочно", "1h":"1 час", "6h":"6 часов", "1d":"1 день", "7d":"7 дней", "30d":"30 дней"})
+        if needs_preset and "preset" not in choice:
+            text += "Выберите маскировку."
+            for k, label in presets.items():
+                option(label, preset=k)
+        elif len(durations) > 1 and "duration" not in choice:
+            text += "Срок нового подключения"
+            for k, label in durations.items():
+                option(label, duration=k)
+        else:
+            preset, duration = choice.get("preset", "default"), choice.get("duration", "")
+            arg = json.dumps([name, svc])
+            plan = await hub_call("attach", key, arg)
+            if "confirm" in choice:
+                if plan["confirm"] != choice["confirm"]:
+                    raise ValueError("Карточка изменилась. Выберите протокол заново.")
+                await show(c, text + "Добавляю подключение…", kb([nav]))
+                try:
+                    await attach_create(name, svc, preset, duration)
+                    await hub_call("attach", key, arg, plan["confirm"])
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                    return await show(c, "Не удалось подтвердить добавление. Проверьте список клиентов. "
+                                      "Если профиль создан отдельно, выберите «Объединить».", kb([nav]))
+                body, markup = await hub_card(await hub_call("show", key))
+                return await show(c, "✅ Подключение добавлено\n\n" + body, markup)
+            if needs_preset:
+                text += presets[preset] + "\n"
+            text += durations[duration] + "\n\nДобавить подключение в эту карточку?"
+            text += "\nСрок и лимиты других профилей не переносятся. Ранее выданные ссылки останутся без изменений."
+            option("✅ Добавить", confirm=plan["confirm"])
+    if step:
+        rows.append(back("hub:new:" + key))
+        rows.append([("К карточке", "hub:card:" + key)])
+    else:
+        rows.append(nav)
+    await state.update_data(attach=dict(key=key, revision=card["revision"], time=time.time(), actions=actions))
+    return await show(c, text, kb(rows))
+
+
 async def hub_menu(c, state, action):
     op, _, rest = action.partition(":")
     key, _, arg = rest.partition(":")
@@ -2890,13 +3038,10 @@ async def hub_menu(c, state, action):
         return await show(c, *hub_list(await hub_call("list"), int(arg), parent=key))
     if op in ("merge", "publish", "hide", "forget"):
         return await show(c, *await hub_plan(state, op, key, arg))
+    if op == "attach" or (op == "new" and key):
+        return await attach_menu(c, state, key, arg, data.get("attach"))
     if op == "new":
-        text = "Выберите установленный протокол."
-        if key:
-            card = await hub_call("show", key)
-            text += "\nИспользуйте имя <code>" + html.escape(card["names"][0] if card["names"] else "") + "</code>."
-            text += "\nПосле создания подтвердите объединение карточек."
-        return await show(c, text, clients_menu(installed_only=True))
+        return await show(c, "Выберите установленный протокол.", clients_menu(installed_only=True))
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
     if op == "edit":
@@ -2937,8 +3082,8 @@ async def after_creation(name, service):
             r["name"] == name and r["service"] == service and r.get("certificate_record", "V") == "V"
             for r in card["profiles"])), None)
         if created and len(matches) > 1:
-            menu.inline_keyboard.insert(0, [InlineKeyboardButton(
-                text="Совпало имя · проверить объединение", callback_data="hub:pick:" + created["id"] + ":0")])
+            menu.inline_keyboard.insert(0, [match_button(
+                "Совпало имя · проверить объединение", "hub:pick:" + created["id"] + ":0")])
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return menu
@@ -3245,15 +3390,18 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         az, lay = ch.get("antizapret", {}), ch.get("layer", {})
 
         def _line(name, info, action):
+            if not info.get("remote"):
+                return f"• {name} — не удалось получить версию с GitHub"
             if not info.get("known"):
-                return f"• {name}: не с чем сравнить (обновись — запомню версию)"
+                reason = "локальная сборка" if info.get("local", "").startswith("local-") else "исходная версия неизвестна"
+                return f"• {name} — {reason}, сравнение недоступно"
             if info.get("changed"):
-                return f"• {name}: 🟢 есть изменения кода → {action}"
+                return f"• {name}: 🟢 версия отличается → {action}"
             return f"• {name}: ✅ актуально, обновлять не обязательно"
 
         txt = ("🔎 <b>Проверка обновлений (код, не списки)</b>\n\n"
                + _line("AntiZapret", az, "обнови из терминала (см. ниже)") + "\n"
-               + _line("Слой AWG 2.0/3", lay, "кнопка «Обновить AWG 2.0/3»") + "\n\n"
+               + _line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»") + "\n\n"
                "Полное обновление AntiZapret делается штатной командой в терминале "
                "сервера:\n<code>bash &lt;(wget -qO- --no-hsts --inet4-only "
                "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/main/"
@@ -3367,13 +3515,16 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d == "upd:result":
         return await show(c, update_text(read_update()),
                           kb([[("🔄 Обновить статус", "upd:result")], back("upd:menu")]))
+    if d in ("upd:awg", "updawg:go", "updawg:safe") and legacy_update_source():
+        return await show(c, "Обновление пока указывает на старый проект az-awg2. "
+                          "Установите обновление AZ-Hub через SSH по инструкции в README.", kb([back("upd:menu")]))
     if (d in ("upd:awg", "updawg:go", "updawg:safe") and INSTALL_SH_URL.startswith(OFFICIAL)
             and not os.access(UPDATE_CLI, os.X_OK)):
-        return await show(c, "В установленной версии AWG нет команды безопасного обновления. "
-                          "Для обновления самого AWG воспользуйтесь инструкцией в README через SSH.",
+        return await show(c, "В установленной версии AZ-Hub нет команды безопасного обновления. "
+                          "Для обновления AZ-Hub воспользуйтесь инструкцией в README через SSH.",
                           kb([back("upd:menu")]))
     if d in ("upd:awg", "updawg:go"):
-        return await show(c, "🛡 <b>Безопасное обновление AWG</b>\n\n"
+        return await show(c, "🛡 <b>Безопасное обновление AZ-Hub</b>\n\n"
                           "Сначала сохраню и проверю бэкап. После установки проверю настройки, "
                           "клиентов и туннели. При ошибке верну предыдущую версию и повторю проверку.\n\n"
                           "Возможен короткий разрыв связи. Итог получат администраторы.",
@@ -3631,11 +3782,11 @@ async def report_pending():
     # (сообщение, каким флагом пометить после успешной отправки)
     jobs = []
     if st.get("awg_upd") == "ok" and not st.get("awg_reported"):
-        jobs.append(("✅ <b>Слой AWG 2.0/3 обновлён</b>, бот перезапущен. "
+        jobs.append(("✅ <b>AZ-Hub обновлён</b>, бот перезапущен. "
                      "Клиенты и обфускация не менялись.",
                      dict(awg_reported=True, awg_upd=None)))
     elif st.get("awg_upd") == "fail" and not st.get("awg_reported"):
-        jobs.append(("❌ <b>Обновление AWG 2.0/3 не удалось.</b> "
+        jobs.append(("❌ <b>Обновление AZ-Hub не удалось.</b> "
                      "Лог: /var/log/az-awg-update.log",
                      dict(awg_reported=True, awg_upd=None)))
     if not jobs:
@@ -3661,6 +3812,11 @@ async def main():
     from aiogram.types import BotCommand
     dp.message.filter(private_admin)
     dp.callback_query.filter(private_admin)
+    if hub_script().is_file():
+        try:
+            await hub_call("repair-quic")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("Не удалось проверить варианты QUIC на ранее выданных страницах.", file=sys.stderr)
     await bot.set_my_commands([BotCommand(command="start", description="Меню")])
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}")
     # в фоне: ретраи ожидания сети не должны задерживать старт polling

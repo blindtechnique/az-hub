@@ -7,8 +7,9 @@
 <title>Подключение VPN</title>
 <style nonce="@NONCE@">
 *{box-sizing:border-box}
-:root{--bg:#f1f5f9;--paper:#fff;--fg:#16253a;--dim:#50637a;--line:#d5dfe9;--brand:#135cbb;--soft:#e8f2ff;--button:#145dc1;--green:#08754b}
-@media(prefers-color-scheme:dark){:root{--bg:#101621;--paper:#192331;--fg:#f1f5fc;--dim:#adbed2;--line:#43546a;--brand:#90c4ff;--soft:#203c5c;--green:#77dbaf}}
+:root{color-scheme:light;--bg:#f1f5f9;--paper:#fff;--fg:#16253a;--dim:#50637a;--line:#d5dfe9;--brand:#135cbb;--soft:#e8f2ff;--button:#145dc1;--green:#08754b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101621;--paper:#192331;--fg:#f1f5fc;--dim:#adbed2;--line:#43546a;--brand:#90c4ff;--soft:#203c5c;--green:#77dbaf}}
+html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
 main{max-width:530px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
 header,footer{padding:0 5px}
@@ -26,6 +27,7 @@ progress{width:100%;height:10px;accent-color:var(--green)}
 label,.label{display:block;font-weight:600;margin:16px 0 7px}
 button,select,input,a{font:inherit;color:inherit}
 button,select,input,.open{border:1px solid var(--line);border-radius:11px;background:var(--paper);min-height:47px;padding:10px;width:100%}
+select option{background:var(--paper);color:var(--fg)}
 button,.open{cursor:pointer;font-weight:600}
 .row{display:flex;gap:7px;flex-wrap:wrap}
 .row button{flex:1 1 80px;padding:8px 5px;font-size:14px}

@@ -214,7 +214,31 @@ def choices(root, card, pages, issues):
 PRESET_FILES = {"default": "standard", "testa": "quic", "testb": "dns", "testc": "random"}
 
 
-def alternatives(root, row, raw):
+def repair_quic(root, groups, inventory):
+    """Fill the missing variant on an existing AWG grant without rotating any URL."""
+    rows = {r["ref"]: dict(r, service=registry.service(r)) for r in inventory["records"]
+            if r.get("version") == "3.1" and allowed(r, inventory["issues"])}
+    count = 0
+    for group in groups.values():
+        for item in group.get("share", {}).get("items", []):
+            ref = item["ref"]
+            if (item["fmt"] != "awg" or ref not in rows or ref not in group["refs"]
+                    or "variants" not in item or "testa" in item["variants"]):
+                continue
+            try:
+                digest, raw, _ = source(root, rows[ref], "awg", item["mode"], {})
+            except ERRORS:
+                continue
+            if digest != item["digest"]:
+                continue
+            extra = alternatives(root, rows[ref], raw, only="testa")
+            if extra:
+                item["variants"].update(extra)
+                count += 1
+    return count
+
+
+def alternatives(root, row, raw, only=None):
     """Only change client padding, initial packets and MTU. Keep the issued file intact."""
     if row.get("version") != "3.1":
         return {}
@@ -226,7 +250,7 @@ def alternatives(root, row, raw):
     active = client_testa.saved_preset(lines) or "default"
     result = {}
     for preset in ("default", *client_testa.PRESETS):
-        if preset == active:
+        if preset == active or (only and preset != only):
             continue
         try:
             if preset == "default":
@@ -259,7 +283,9 @@ def alternatives(root, row, raw):
                         k,v = line.split("=",1)
                         params[k.strip()] = v.strip()
             result[preset] = dict(token=secrets.token_hex(32), params=params)
-        except ERRORS + (ImportError,):
+        except ERRORS + (ImportError,) as exc:
+            if preset == "testa":
+                raise ValueError("Не удалось подготовить имитацию QUIC. Проверьте python3-cryptography.") from exc
             continue
     return result
 

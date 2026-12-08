@@ -399,6 +399,30 @@ def traffic(root, card):
     return result
 
 
+def attach(groups, view, key, arg, confirm):
+    """Bind only the newly created service. Existing grants retain their exact scope."""
+    card = view.get(key)
+    name, svc = json.loads(arg)
+    if not card or card["missing"] or name not in card["names"]:
+        raise ValueError("Карточка изменилась. Выберите клиента заново.")
+    matches = [(owner, r) for owner, other in view.items() for r in other["profiles"]
+               if r["service"] == svc and r["name"] == name and r.get("certificate_record", "V") == "V"]
+    token = fingerprint("attach", card["revision"], name, svc)[:24]
+    if not confirm:
+        if matches:
+            raise ValueError("Профиль уже существует. Для связи с другой карточкой используйте «Объединить».")
+        return dict(confirm=token)
+    sources = [r["source"] for _, r in matches]
+    valid = (len(sources) == 1 if svc != "vanilla" else
+             sorted(sources) == ["wg/antizapret", "wg/vpn"])
+    if confirm != token or not valid or any(owner == key or owner in groups for owner, _ in matches):
+        raise ValueError("Не удалось однозначно определить новый профиль. Проверьте карточки.")
+    group = groups.setdefault(key, dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    group["refs"].extend(r["ref"] for _, r in matches)
+    group["generation"] = secrets.token_hex(12)
+    return dict(saved=True, id=key)
+
+
 def request(root, op, key="", arg="", confirm=""):
     import fcntl
     path = Path(root) / STORE
@@ -417,12 +441,22 @@ def request(root, op, key="", arg="", confirm=""):
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
             return dict(view[key], traffic=traffic(root, view[key]))
-        if op in ("options", "share", "link", "unshare"):
+        if op == "attach":
+            result = attach(groups, view, key, arg, confirm)
+            if confirm:
+                save(path, groups)
+            return result
+        if op in ("options", "share", "link", "unshare", "repair-quic"):
             import sys
             here = str(Path(__file__).resolve().parent)
             if here not in sys.path:
                 sys.path.insert(0, here)
             import az_share
+            if op == "repair-quic":
+                count = az_share.repair_quic(Path(root).resolve(), groups, inventory)
+                if count:
+                    save(path, groups)
+                return dict(repaired=count)
             # Revocation must still work after the last underlying peer disappears.
             if op == "unshare" and key not in view and groups.get(key, {}).get("share"):
                 view[key] = dict(id=key, profiles=[], revision=fingerprint(groups[key]))
@@ -434,7 +468,7 @@ def request(root, op, key="", arg="", confirm=""):
         if confirm:
             save(path, groups)
         return plan
-    if not confirm:
+    if not confirm and op != "repair-quic":
         return execute()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:

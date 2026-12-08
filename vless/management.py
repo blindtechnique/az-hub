@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("awg_stats.py", "az_clients.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_clients.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):

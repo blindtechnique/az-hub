@@ -57,6 +57,27 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_attach_keeps_shared_scope_and_description(self):
+        self.apply("describe","private")
+        token = self.issue()
+        before = self.page(token)
+        arg = json.dumps(["alex","vanilla"])
+        with self.assertRaises(ValueError):
+            self.call("attach",arg)
+        arg = json.dumps(["alex","vless"])
+        plan = self.call("attach",arg)
+        state = self.root / "etc/antizapret-vless/state.json"
+        data = json.loads(state.read_bytes())
+        data.setdefault("users",{})["alex"] = dict(az="a",vpn="b",expires=0)
+        state.write_text(json.dumps(data))
+        self.call("attach",arg,plan["confirm"])
+        self.assertEqual(self.page(token),before)
+        card, = self.cards()
+        self.assertEqual(card["description"],"private")
+        self.assertEqual(len(card["profiles"]),2)
+        with self.assertRaises(ValueError):
+            self.call("attach",arg,plan["confirm"])
+
     def test_selection_replacement_and_detach(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf",self.raw)
         opts = self.call("options")["options"]
@@ -132,6 +153,21 @@ class Grants(unittest.TestCase):
             token = self.issue()
         item, = self.page(token)["bundles"]
         self.assertEqual(len(item["variants"]),3)
+        # Simulate the old bot venv silently omitting QUIC. Keep every other grant.
+        store = self.root / hub.STORE
+        groups = hub.load(store)
+        del groups[self.id]["share"]["items"][0]["variants"]["testa"]
+        hub.save(store, groups)
+        with patch("client_testa.new_initial",return_value=b"replacement"):
+            self.assertEqual(hub.request(self.root,"repair-quic")["repaired"],1)
+            saved = store.read_bytes()
+            self.assertEqual(hub.request(self.root,"repair-quic")["repaired"],0)
+            self.assertEqual(store.read_bytes(),saved)
+        repaired, = self.page(token)["bundles"]
+        self.assertEqual(repaired["file"],item["file"])
+        for k in ("testb","testc"):
+            self.assertEqual(repaired["variants"][k],item["variants"][k])
+        item = repaired
         self.assertEqual(item["issued"], "default")
         for key, suffix in (("testa","quic"), ("testb","dns"), ("testc","random")):
             value = item["variants"][key]

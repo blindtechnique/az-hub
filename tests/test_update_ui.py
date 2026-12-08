@@ -116,6 +116,14 @@ class UpdateUI(unittest.TestCase):
             self.assertEqual(asyncio.run(b.update_worker()), 1)
             self.assertEqual(b.read_update()["phase"], "unknown")
 
+    def test_legacy_update_source_cannot_install_old_project(self):
+        with patch.object(b, "INSTALL_SH_URL", b.OFFICIAL.replace("az-hub/", "az-awg2/")+"alpha/install.sh"):
+            with self.assertRaises(ValueError):
+                b.run_update()
+        self.cli.write_text("git clone https://github.com/blindtechnique/az-awg2.git")
+        with self.assertRaises(ValueError):
+            b.run_update()
+
     def test_unsupported_mirror_and_download_error(self):
         def download(args, **kw):
             Path(args[args.index("-o") + 1]).write_text("# --safe-update without rollback support\nexit 0")

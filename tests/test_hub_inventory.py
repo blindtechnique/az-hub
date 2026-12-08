@@ -311,6 +311,53 @@ class Inventory(unittest.TestCase):
             for absent in ("awg:menu","vanilla:add","ovpn:menu","temp:menu"):
                 self.assertNotIn(absent,menu)
 
+    def test_named_attach_flow(self):
+        self.pair()
+        self.put("antizapret-vless/state.json",json.dumps(dict(users={})))
+        key = self.call("list")["clients"][0]["id"]
+        async def exercise():
+            data = {}
+            state = AsyncMock()
+            state.clear.side_effect = data.clear
+            state.get_data.side_effect = lambda: dict(data)
+            state.update_data.side_effect = lambda **kw:data.update(kw)
+            async def create(name,svc,preset,duration):
+                self.assertEqual((name,svc,duration),("alex","vless","7"))
+                self.pair()
+            with (patch.object(bot,"installed_profiles",return_value=dict(vless="VLESS",vanilla="WG")),
+                  patch.object(bot,"hub_call",AsyncMock(side_effect=self.call)),
+                  patch.object(bot,"attach_create",AsyncMock(side_effect=create)) as add,
+                  patch.object(bot,"hub_card",AsyncMock(return_value=("alex",None))),
+                  patch.object(bot,"show",AsyncMock()) as show):
+                await bot.hub_menu(None,state,"new:"+key)
+                for label in ("VLESS","7 дней","✅ Добавить"):
+                    buttons = [x for row in show.await_args.args[2].inline_keyboard for x in row]
+                    self.assertFalse(any(x.text=="WG" for x in buttons))
+                    button, = [x for x in buttons if x.text==label]
+                    self.assertLessEqual(len(button.callback_data.encode()),64)
+                    await bot.hub_menu(None,state,button.callback_data[4:])
+                await bot.hub_menu(None,state,button.callback_data[4:])
+                self.assertEqual(add.await_count,1)
+        asyncio.run(exercise())
+        card, = self.call("list")["clients"]
+        self.assertEqual((card["id"],len(card["profiles"])),(key,2))
+
+    def test_matching_name_highlight_and_stock_pair(self):
+        a,b = self.pair()
+        _,markup = bot.hub_list(self.call("list"),parent=a["id"])
+        self.assertEqual(markup.inline_keyboard[0][0].style,"success")
+        self.put("wireguard/antizapret.conf","")
+        key = self.call("list")["clients"][0]["id"]
+        arg = json.dumps(["alex","vanilla"])
+        plan = self.call("attach",key,arg)
+        self.pair()
+        with self.assertRaises(ValueError):
+            self.call("attach",key,arg,plan["confirm"])
+        self.put("wireguard/vpn.conf","# Client = alex\n[Peer]\nPublicKey = key2\n")
+        self.call("attach",key,arg,plan["confirm"])
+        card, = self.call("list")["clients"]
+        self.assertEqual(len(card["profiles"]),3)
+
     def test_bot_pages_and_callback_size(self):
         self.put("antizapret-vless/state.json", json.dumps(dict(users={
             "x"*28 + str(i): dict(az=str(i), vpn="b", expires=0) for i in range(32)})))

@@ -5,6 +5,8 @@ import vm from 'node:vm'
 
 const read=name=>readFileSync(new URL('../vless/'+name,import.meta.url),'utf8')
 const html=read('connect.html')
+assert.match(html, /:root\{color-scheme:light;/)
+assert.match(html, /@media\(prefers-color-scheme:dark\)\{:root\{color-scheme:dark;/)
 const scripts=[...html.matchAll(/<script nonce="@NONCE@">([\s\S]*?)<\/script>/g)]
   .map(m=>m[1]).join('\n;\n').replace('/*@QR@*/',()=>read('lean-qr.js'))
 class Element {

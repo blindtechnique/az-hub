@@ -214,8 +214,13 @@ if [ -f "$DEST/.layer-rev" ]; then
     fi
     [ -n "$branch" ] || branch=alpha
     new="$(git ls-remote "https://github.com/blindtechnique/az-hub.git" "refs/heads/$branch" 2>/dev/null | cut -c1-12)"
-    if [ -n "$new" ] && [ "$new" != "$cur" ]; then add_row "AZ Hub ($branch)" "$cur" "$new" 1
-    else add_row "AZ Hub ($branch)" "$cur" "${new:-?}" 0; fi
+    if ! [[ "$cur" =~ ^[[:xdigit:]]{7,40}$ ]]; then
+        add_row "AZ-Hub ($branch, без сравнения)" "$cur" "${new:-?}" 0
+    elif [ -n "$new" ] && [[ "$cur" != "$new"* && "$new" != "$cur"* ]]; then
+        add_row "AZ-Hub ($branch)" "$cur" "$new" 1
+    else
+        add_row "AZ-Hub ($branch)" "$cur" "${new:-?}" 0
+    fi
 fi
 
 # состояние поддержки 3.0 в ядре — только когда слой 3.0 вообще установлен
@@ -267,7 +272,7 @@ elif [ "$QUIET" = 0 ]; then
     if [ "$UPDATES" = 0 ]; then
         echo "Всё актуально."
     else
-        echo "Обновить код слоя:  bash install.sh --update"
+        echo "Обновить AZ-Hub:  bash install.sh --update"
         echo "(конфиги, порты и клиенты при этом не меняются)"
     fi
     kmod3_report

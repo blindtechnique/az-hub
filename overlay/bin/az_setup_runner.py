@@ -18,6 +18,7 @@ az_setup_runner.py — проверка обновлений кода для Tel
 
 import argparse
 import hashlib
+import re
 import json
 import subprocess
 import sys
@@ -111,21 +112,20 @@ def check_updates():
         loc_sha = up_sha
     res["antizapret"] = {
         "remote": up_sha[:12], "local": loc_sha[:12],
-        "changed": bool(up_sha) and up_sha != loc_sha,
+        "changed": known and bool(up_sha) and up_sha != loc_sha,
         "known": known,
     }
 
-    # Слой: HEAD ветки форка vs зафиксированная ревизия
-    lay_remote = _remote_head(LAYER_REPO, _layer_branch())
-    lay_local = _read(LAYER_REV_FILE)
-    lay_known = bool(lay_local)
-    if not lay_known and lay_remote:
-        _write(LAYER_REV_FILE, lay_remote)
-        lay_local = lay_remote
+    # Локальная сборка не идентифицирует коммит. Не присваиваем ей HEAD.
+    branch = _layer_branch()
+    remote = _remote_head(LAYER_REPO, branch).lower()[:12]
+    local = _read(LAYER_REV_FILE).lower()
+    known = bool(re.fullmatch(r"[0-9a-f]{7,40}", local))
+    comparable = known and bool(re.fullmatch(r"[0-9a-f]{12}", remote))
     res["layer"] = {
-        "remote": lay_remote, "local": lay_local,
-        "changed": bool(lay_remote) and lay_remote != lay_local,
-        "known": lay_known,
+        "branch": branch, "remote": remote, "local": local,
+        "changed": comparable and not (local.startswith(remote) or remote.startswith(local)),
+        "known": known,
     }
     return res
 

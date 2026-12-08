@@ -68,7 +68,8 @@ class TelegramBadRequest(Exception):
 
 
 class InlineKeyboardButton:
-    def __init__(self, text="", callback_data="", copy_text=None):
+    def __init__(self, text="", callback_data="", copy_text=None, style=None):
+        self.style = style
         self.copy_text = copy_text
         self.text, self.callback_data = text, callback_data
 

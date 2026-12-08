@@ -96,6 +96,13 @@ chk("нет ни файла, ни URL — alpha", run("", "", HEADS["alpha"]),
 chk("мусор вместо URL", run("", "AWG_INSTALL_SH_URL=", HEADS["alpha"]),
     ("alpha", False, True, "-"))
 
+chk("локальная сборка не является отставшим коммитом", run("alpha", "", "local-439da74c2c0d"),
+    ("alpha", False, False, "alpha"))
+chk("полный SHA совпадает с коротким", run("alpha", "", HEADS["alpha"] + "f"*28),
+    ("alpha", False, True, "alpha"))
+chk("ошибка сети не означает обновление", run("offline", "", HEADS["alpha"]),
+    ("offline", False, True, "offline"))
+
 print("\n== Первый запуск без .layer-rev ========================================")
 chk("не с чем сравнить — known=False", run("beta", "", ""),
     ("beta", False, False, "beta"))

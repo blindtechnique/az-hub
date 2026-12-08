@@ -343,6 +343,8 @@ class Components(unittest.TestCase):
                 self.assertEqual(call.await_count, 1)
                 cb.from_user = cb.message.chat = owner
                 await bot.component_action(cb, state, action)
+                buttons = [x for row in show.await_args.args[2].inline_keyboard for x in row]
+                self.assertEqual([x.callback_data for x in buttons if "Назад" in x.text], ["component:list"])
                 await bot.component_action(cb, state, action)
                 self.assertEqual([x.args[0] for x in call.await_args_list], ["plan", "start", "status"])
                 for key, home in (
