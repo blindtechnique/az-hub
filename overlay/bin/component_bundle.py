@@ -17,6 +17,8 @@ with tempfile.TemporaryDirectory(prefix="az-components-") as tmp:
         for name in archive.namelist():
             if name.endswith((".py", ".sh")):
                 (root/name).chmod(0o700)
+    if sys.argv[1:2] == ["hub-backup"]:
+        sys.exit(subprocess.call(["/usr/bin/python3", "-B", str(root/"overlay/bin/az_backup.py"), *sys.argv[2:]]))
     sys.exit(subprocess.call(["/usr/bin/python3", "-B", str(root/"vless/components.py"),
                               str(Path(sys.argv[0]).resolve()), *sys.argv[1:]], cwd=root))
 """

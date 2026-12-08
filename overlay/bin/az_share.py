@@ -194,6 +194,8 @@ def formats(row):
 def choices(root, card, pages, issues):
     result = {}
     for row in card["profiles"]:
+        if row.get("device"):
+            continue
         if not allowed(row, issues):
             continue
         formats_here, modes = formats(row)
@@ -388,10 +390,11 @@ def amnezia(content, name, stock):
     return name + ".vpn", uri.encode("ascii")
 
 
-def resolve(root, token, standalone=False):
+def resolve(root, token, standalone=False, *, groups=None):
     """Only an exact random capability can select a grant. Never accept a path."""
     require(re.fullmatch("[0-9a-f]{64}", token))
-    groups = registry.load(root / registry.STORE)
+    if groups is None:
+        groups = registry.load(root / registry.STORE)
     for group in groups.values():
         grant = group.get("share")
         if not grant or bool(grant.get("standalone")) != standalone:

@@ -672,6 +672,41 @@ class Profiles(unittest.TestCase):
         data=build()
         self.assertIn(b"404",get(stable)[0])
 
+
+    def test_device_all_subscription_formats_and_first_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        c = dict(self.c, xhttp_port=24443, tls_port=8443)
+        rule = self.u["device_binding"] = dict(nonce="a"*64)
+        data = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        paths = {k for k in data if k.startswith("/")} | set(data["groups"])
+        self.assertEqual(set(data["_bindings"]), paths)
+        self.assertFalse(data.get("downloads"))
+        for page in data["pages"].values():
+            self.assertFalse(page["files"])
+            self.assertTrue(all(not row[4] for row in page["combined"]))
+            self.assertNotIn(rule["nonce"],json.dumps(page))
+        for path in paths:
+            a,b = socket.socketpair()
+            with a,b:
+                b.sendall(f"GET {path} HTTP/1.0\r\n\r\n".encode())
+                feed.Feed(a,("127.0.0.1",0),data)
+                self.assertIn(b"404",b.recv(512))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(feed,"BINDINGS",Path(tmp)):
+            barrier = threading.Barrier(8)
+            def claim(i):
+                barrier.wait()
+                return feed.bind_once(rule,str(i)*64,True)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(claim,range(8)))
+            self.assertEqual(sum(results),1)
+            digest = str(results.index(True))*64
+            self.assertTrue(feed.bind_once(rule,digest,False))
+            self.assertFalse(feed.bind_once(rule,"b"*64,True))
+            saved = m.binding_snapshot(c,Path(tmp))
+            restored = saved["users"]["alice"]["device_binding"]
+            self.assertEqual(restored["digest"],digest)
+            self.assertFalse(feed.bind_once(restored,"b"*64,True))
+
     def test_private_connection_pages(self):
         c, user = self.c, self.u
         def build():

@@ -1,0 +1,510 @@
+#!/usr/bin/python3
+"""AZ-Hub data backup. Never install code, certificates or stock services from a snapshot."""
+import argparse
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import awg_archive as awg
+from awg_archive import require, atomic, copy, log
+import az_clients as registry
+
+PROJECT = "AZ-Hub"
+FORMAT = "AZ-Hub backup format=1"
+ROOTS = {"hub", "awgstate", "amneziawg"}
+ROOT = Path("/")
+VLESS_CODE = Path("/opt/antizapret-vless/current")
+sys.path.append(str(Path(__file__).resolve().parents[2] / "vless"))
+sys.path.insert(0, str(VLESS_CODE))
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def contents(path):
+    if path.is_dir():
+        return {p.relative_to(path): digest(p) for p in path.rglob("*") if p.is_file()}
+    return digest(path) if path.is_file() else None
+
+
+def db_copy(source, target):
+    require(not source.is_symlink() and not target.is_symlink(), "Ссылка вместо базы")
+    with contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
+        with contextlib.closing(sqlite3.connect(target)) as dst:
+            src.backup(dst)
+            require(dst.execute("PRAGMA quick_check").fetchall() == [("ok",)], "Повреждена база статистики")
+
+
+def empty_db(path, *, after_start=False):
+    if not path.exists():
+        return True
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            if name.startswith("sqlite_") or name == "geoip":
+                continue
+            # Starting Xray registers accounts even before the first byte.
+            if after_start and name == "vless_clients":
+                continue
+            if after_start and name == "vless_cursor":
+                if db.execute("SELECT 1 FROM vless_cursor WHERE up != 0 OR down != 0 LIMIT 1").fetchone():
+                    return False
+                continue
+            require(re.fullmatch(r"\w+", name), "Неизвестная таблица статистики")
+            if db.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone():
+                return False
+    return True
+
+
+def reset_moved_counters(db_path, config):
+    """The new AWG interfaces start at zero. Keep history and unrelated peers."""
+    if not config.is_dir():
+        return
+    peers = set()
+    for iface in layout(config)[1][1]:
+        text = (config / (iface + ".conf")).read_text()
+        for block in re.split(r"(?im)^\s*\[Peer\]", text)[1:]:
+            peers.add(awg.field(block, "PublicKey"))
+    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+        fields = {r[1] for r in db.execute("PRAGMA table_info(totals)")}
+        if {"pubkey", "last_rx", "last_tx"} <= fields:
+            db.executemany("UPDATE totals SET last_rx=0,last_tx=0 WHERE pubkey=?", [(k,) for k in peers])
+
+
+def layout(etc):
+    plan = awg.env(etc / "services.env")
+    slots = awg.layers(etc, plan)
+    names = {"services.env", "server_host"}
+    network = {}
+    for slot in slots:
+        suffix = "" if slot == "2" else slot
+        names.update("obfuscation" + suffix + ext for ext in (".env", ".meta"))
+        for _, iface, port, subnet in awg.interfaces(plan, slot):
+            names.update(iface + ext for ext in (".conf", ".v3", ".env"))
+            network[iface] = (plan[port], plan[subnet], plan.get(port[:-4] + "DNS"))
+    return names, (slots, network, plan.get("KMOD3", "0"))
+
+
+class Hub:
+    def __init__(self, root):
+        self.root = root
+        self.reg = root / registry.STORE
+        self.dest = self.reg.parent
+        self.db = self.dest / "stats.db"
+        self.etc = root / "etc/amnezia/amneziawg"
+        self.v = root / "etc/antizapret-vless/state.json"
+        self.page = root / "etc/az-hub/page.json"
+        self.style = self.page.with_name("appearance.json")
+        self.key = root / "var/lib/az-hub/backup.key"
+        self.store = root / "var/backups/az-hub"
+
+    @property
+    def awg(self):
+        return (self.etc / "services.env").is_file()
+
+    @contextlib.contextmanager
+    def locked(self):
+        with contextlib.ExitStack() as stack:
+            def lock(path):
+                require(not path.is_symlink(), "Ссылка вместо блокировки")
+                handle = stack.enter_context(path.open("a"))
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            lock(self.root / "run/az-hub-backup.lock")
+            if self.page.parent.exists():
+                lock(self.style.with_suffix(".lock"))
+            if self.dest.exists():
+                lock(self.reg.with_suffix(".actions.lock"))
+            lock(self.root / "run/az-vless.lock")
+            require(not (self.v.parent / "pending.json").exists() and
+                    not (self.etc / ".restore-in-progress").exists() and
+                    not (self.root / "var/lib/az-awg2-update/pending.json").exists(),
+                    "Сначала завершите предыдущее обновление или восстановление")
+            self.writers = [lock(self.root / "run/antizapret-awg.lock")]
+            if self.dest.exists():
+                self.writers.append(lock(self.reg.with_suffix(".lock")))
+            yield
+
+    def writer_state(self):
+        names = layout(self.etc)[0] if self.awg else set()
+        return (contents(self.reg), contents(self.dest / "clients"), contents(self.dest / "expiry.tsv"),
+                {name: contents(self.etc / name) for name in names})
+
+    def run_vless(self, operation, *args):
+        # reserve(), systemd net-up and the traffic writer acquire the AWG lock
+        # themselves. Keep VLESS serialized, including during compensation.
+        for handle in reversed(self.writers):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        try:
+            operation(*args)
+        finally:
+            for handle in self.writers:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+
+    def snapshot(self, stage, credentials=False):
+        data = stage / "hub"
+        data.mkdir(parents=True)
+        require(self.awg or self.v.exists() or self.page.exists() or self.reg.exists(),
+                "Не найдены компоненты AZ-Hub")
+        if self.awg:
+            awg.snapshot(stage, self.etc, self.dest, hub_only=True, include=layout(self.etc)[0])
+        registry.load(self.reg)
+        for path in (self.reg, self.v, self.page, self.style, self.page.with_name("no-geo"),
+                     self.dest / ".layer-rev", self.dest / ".layer-branch"):
+            if path.exists():
+                copy(path, data / path.name)
+        if self.v.exists():
+            saved = read(self.v)
+            if any(u.get("device_binding") for u in saved.get("users", {}).values()):
+                import manage
+                manage.p.validate(saved)
+                saved = manage.binding_snapshot(saved, self.root / "var/lib/az-hub-hwid")
+                (data / self.v.name).write_bytes(manage.encode(saved))
+        if credentials:
+            copy(self.dest / "bot.env", data / "bot.env")
+        if self.db.exists():
+            db_copy(self.db, data / self.db.name)
+        (stage / "MANIFEST").write_text(FORMAT + "\n" + str(int(time.time())) + "\n")
+        self.key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(not self.key.is_symlink() and (not self.key.exists() or
+                (self.key.is_file() and not self.key.stat().st_mode & 0o077)), "Проверьте ключ подписи")
+        awg.seal(stage, self.key, PROJECT)
+        files = list(stage.rglob("*"))
+        require(len(files) < 100000 and sum(f.stat().st_size for f in files) <= awg.LIMIT,
+                "Архив превышает лимит распаковки")
+
+    def publish(self, stage, target=None, encrypt=False):
+        if target is None:
+            self.store.mkdir(mode=0o700, parents=True, exist_ok=True)
+            require(not self.store.is_symlink() and not self.store.stat().st_mode & 0o077,
+                    "Каталог копий должен быть закрыт для других пользователей")
+            target = self.store / (time.strftime("hub-%Y%m%d-%H%M%S-") + secrets.token_hex(4) + ".tar.gz")
+        final = Path(str(target) + ".enc") if encrypt else target
+        require(not final.exists() and not final.is_symlink(), "Выберите новое имя архива")
+        result = awg.publish(stage, target, encrypt)
+        print("SHA256", digest(result), flush=True)
+        print(result, flush=True)
+        return result
+
+    def awg_plan(self, stage, args):
+        config = stage / "amneziawg"
+        require(self.awg == config.exists(), "Сначала подготовьте те же компоненты AWG")
+        if not self.awg:
+            return None
+        names, network = layout(self.etc)
+        saved_network = layout(config)[1]
+        for iface, (port, subnet, _) in saved_network[1].items():
+            log(f"Архив AWG · {iface} · UDP {port} · {subnet}.0/24")
+        require(saved_network == network and all(p.name in names for p in config.iterdir()),
+                "Не совпадают интерфейсы, версии, порты или сети AWG")
+        unchanged = all(contents(config / name) == contents(self.etc / name) for name in names)
+        unchanged &= all(contents(stage / awg.STATE / name) == contents(self.dest / name)
+                         for name in ("clients", "expiry.tsv"))
+        for iface in network[1]:
+            current = (self.etc / (iface + ".conf")).read_text()
+            saved = (config / (iface + ".conf")).read_text()
+            if args.migrate:
+                require(not re.search(r"(?im)^\s*\[Peer\]", current), "На цели уже есть клиенты AWG")
+            else:
+                # A stale export on disk is not evidence that the peer is still authorized.
+                def peers(text):
+                    return sorted(part.strip() for part in re.split(r"(?im)^\s*\[Peer\]", text)[1:])
+                require(peers(current) == peers(saved), "Откат изменит действующих клиентов AWG")
+                require(awg.field(current, "PrivateKey") == awg.field(saved, "PrivateKey"),
+                        "Смена серверного ключа AWG при откате запрещена")
+        if args.migrate:
+            require(not any((self.dest / "clients").glob("*/*-am.conf")), "На цели есть файлы клиентов AWG")
+        opts = SimpleNamespace(hub_only=True, file=args.file, plan=True, telegram=False,
+                               accept_clients=args.migrate, preserve_clients=not args.migrate,
+                               restore_bot=False, replace_layers=False, legacy_services=None,
+                               local_endpoints=False, rewrite_endpoints=False)
+        awg.apply(stage, self.etc, self.dest, opts)
+        if unchanged:
+            log("AWG совпадает. Перезапуск не нужен.")
+            return None
+        log("При применении интерфейсы AWG переподключатся.")
+        return opts
+
+    def vless_plan(self, data, args):
+        saved = data / self.v.name
+        require(saved.exists() == self.v.exists(), "Сначала подготовьте тот же компонент VLESS")
+        if not saved.exists():
+            return None
+        import manage
+        require(manage.STATE == self.v, "Проверьте установку VLESS")
+        current, new = manage.read(), read(saved)
+        manage.p.validate(new)
+        for key in ("host", "base", "port", "xhttp_port", "tls_port", "shared_443", "az", "vpn", "fake", "transit"):
+            require(current.get(key) == new.get(key), "Сначала согласуйте настройку VLESS " + key)
+        if args.migrate:
+            require(not current["users"], "На цели уже есть клиенты VLESS")
+            if not args.keep_links:
+                for user in new["users"].values():
+                    user.pop("legacy_links", None)
+                    user["token"] = secrets.token_hex(32)
+        else:
+            # Keep live credentials, revocations, quotas and per-client options together.
+            new["users"] = current["users"]
+            for key in ("subscription_key", "private", "public", "sid", "old_ids", "next_ids", "sni", "old_sni"):
+                require(current.get(key) == new.get(key), "Изменилась защита VLESS. Проверьте отдельный план az-vless restore")
+            require(manage.p.listeners(current) == manage.p.listeners(new), "Изменились входы VLESS")
+            report = manage.restore_report(current, new)
+            require(not any(report.values()) and current["private"] == new["private"],
+                    "Откат изменит доступ VLESS. Проверьте отдельный план az-vless restore")
+        atomic(saved, manage.encode(new))
+        opts = SimpleNamespace(cmd="restore", file=saved, plan=True, accept_clients=args.migrate, active_only=False)
+        manage.main(opts)
+        if new == current:
+            log("VLESS совпадает. Перезапуск не нужен.")
+            return None
+        log("Будет применена конфигурация VLESS. Возможно переподключение.")
+        return opts, current
+
+    def page_plan(self, data, args):
+        saved = data / self.page.name
+        require(saved.exists() == self.page.exists(), "Сначала подготовьте страницу подключения")
+        if not saved.exists():
+            return None
+        import page_style as style
+        policy = read(self.page)
+        for key in ("enabled", "managed", "base"):
+            require(policy.get(key) == read(saved).get(key), "Не совпадает настройка страницы " + key)
+        require(not self.style.is_symlink() and style.CONFIG == self.style, "Проверьте путь оформления")
+        old = style.read()
+        new = style.validate(read(data / self.style.name)) if (data / self.style.name).exists() else dict(style.DEFAULT)
+        require(not new["public"] or new["site"], "Проверьте шаблон главной страницы")
+        if new == old:
+            return None
+        log("Оформление изменится. Публичная главная " + ("включена" if new["public"] else "выключена"))
+        return policy, urlsplit(policy.get("base", "")).hostname or "", old, new
+
+    def cards_plan(self, data, args):
+        current = registry.load(self.reg)
+        saved = registry.load(data / self.reg.name)
+        if not args.migrate and not args.recover_cards:
+            log("Сохраняются текущие карточки и права страниц.")
+            return None
+        require(not current, "Реестр назначения должен быть пустым")
+        if not args.keep_links:
+            for group in saved.values():
+                group.pop("share", None)
+                group["public"] = []
+                group["generation"] = secrets.token_hex(12)
+        log(f"Карточек {len(saved)}, общих ссылок {sum('share' in g for g in saved.values())}, "
+            f"публичных описаний {sum(bool(g['public']) for g in saved.values())}")
+        return saved
+
+    def publish_cards(self, groups):
+        if not groups:
+            return
+        import az_share
+        inventory = registry.inspect(self.root)
+        known = {row["ref"] for row in inventory["records"]}
+        for group in groups.values():
+            missing = set(group["refs"]) - known
+            if missing:
+                require(not group["public"] and not group.get("share"),
+                        "У публичной карточки отсутствуют исходные профили")
+                log(f"Недоступных привязок в закрытой карточке {len(missing)}. По имени не объединяю.")
+            grant = group.get("share")
+            if grant:
+                resolved = az_share.resolve(self.root, grant["token"], bool(grant.get("standalone")), groups=groups)
+                require(resolved and len(json.loads(resolved[1])["bundles"]) == len(grant["items"]),
+                        "Не подтверждены все права старой страницы. Повторите без --keep-links")
+        self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        registry.save(self.reg, groups)
+
+    def restore(self, stage, args):
+        data = stage / "hub"
+        require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
+                "Неподдерживаемый формат AZ-Hub")
+        cards = self.cards_plan(data, args)
+        stats = data / self.db.name
+        require(not args.recover_stats or stats.exists(), "В копии нет статистики")
+        transfer = (args.migrate or args.recover_stats) and stats.exists()
+        privacy = self.page.with_name("no-geo")
+        disable_geo = (data / "no-geo").exists() and not privacy.exists()
+        if disable_geo:
+            log("Поиск сети и города по IP будет отключён, как в архиве.")
+        if transfer:
+            require(empty_db(self.db), "На цели есть история статистики. Перезапись запрещена")
+            with contextlib.closing(sqlite3.connect(stats.as_uri() + "?mode=ro", uri=True)) as db:
+                require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "Повреждена статистика")
+            log("Статистика переносится на пустую цель.")
+        style_plan = self.page_plan(data, args)
+        opts = self.awg_plan(stage, args)
+        vless = self.vless_plan(data, args)
+        if args.migrate:
+            log("Переезд вернёт ключи из архива, включая отозванные позднее.")
+            log("Вернутся ссылки и открытые описания!" if args.keep_links else
+                "Ссылки VLESS будут заменены, общие страницы закрыты, описания приватны.")
+        log("Бот, сертификаты и штатный AntiZapret останутся без изменений.")
+        if not args.apply:
+            log("Только план. При применении права страниц повторно проверяются по восстановленным профилям.")
+            return
+        require(not args.migrate or args.accept_clients, "Для переезда подтвердите --accept-clients")
+        if not any((cards, transfer, style_plan, opts, vless, disable_geo)):
+            log("Изменений нет.")
+            return
+        before = stage.parent / "before"
+        self.snapshot(before)
+        log("Страховочная копия на сервере")
+        rescue = self.publish(before)
+        try:
+            with contextlib.ExitStack() as undo:
+                if disable_geo:
+                    privacy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    atomic(privacy, b"")
+                    undo.callback(privacy.unlink)
+                if style_plan:
+                    import page_style
+                    policy, host, old, new = style_plan
+                    page_style.publish(policy, host, old, new)
+                    undo.callback(page_style.publish, policy, host, new, old)
+                if vless:
+                    import manage
+                    restore, previous = vless
+                    restore.plan = False
+                    expected = self.writer_state()
+                    self.run_vless(manage.main, restore)
+                    undo.callback(self.run_vless, manage.apply, previous)
+                    require(self.writer_state() == expected and not (self.etc / ".restore-in-progress").exists(),
+                            "Во время запуска VLESS изменились AWG или карточки. Повторите проверку плана")
+                    if transfer:
+                        require(empty_db(self.db, after_start=True),
+                                "Во время запуска VLESS появилась статистика. Перезапись запрещена")
+
+                def finish():
+                    # Publish capabilities only after transport validation. Run inside AWG undo.
+                    if transfer:
+                        self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        original = before / "hub" / self.db.name
+                        if original.exists():
+                            undo.callback(db_copy, original, self.db)
+                        else:
+                            undo.callback(self.remove_new_db)
+                        if args.migrate:
+                            reset_moved_counters(stats, stage / "amneziawg")
+                        db_copy(stats, self.db)
+                    if cards:
+                        self.publish_cards(cards)
+
+                if opts:
+                    opts.plan = False
+                    awg.apply(stage, self.etc, self.dest, opts, finish=finish)
+                else:
+                    finish()
+                undo.pop_all()
+        except BaseException:
+            log(f"Восстановление не завершено. Проверьте службы, Доктор и сообщения отката. Копия {rescue}")
+            raise
+        log("Восстановление завершено. Проверьте Доктор и подключения.")
+
+    def remove_new_db(self):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(str(self.db) + suffix).unlink(missing_ok=True)
+
+
+def parser():
+    cli = argparse.ArgumentParser(description="Резервная копия данных AZ-Hub")
+    sub = cli.add_subparsers(dest="action", required=True)
+    save = sub.add_parser("backup")
+    save.add_argument("file", nargs="?", type=Path)
+    save.add_argument("--encrypt", action="store_true", help="Добавить .enc и запросить пароль")
+    save.add_argument("--include-bot", action="store_true", help="Сохранить bot.env только в зашифрованной копии")
+    restore = sub.add_parser("restore", description="Без --apply выполняется только проверка")
+    restore.add_argument("file", type=Path)
+    mode = restore.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    restore.add_argument("--migrate", action="store_true", help="Перенос на подготовленный пустой сервер")
+    restore.add_argument("--sha256", help="Доверенная контрольная сумма с исходного сервера")
+    restore.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат архивных ключей")
+    restore.add_argument("--keep-links", action="store_true", help="При переносе вернуть ссылки и публикации")
+    restore.add_argument("--extract-bot", type=Path, help="Только извлечь bot.env в новый закрытый файл")
+    restore.add_argument("--recover-stats", action="store_true", help="Вернуть статистику в пустую базу")
+    restore.add_argument("--recover-cards", action="store_true", help="Вернуть карточки в пустой реестр без публикации")
+    return cli
+
+
+def execute(hub, args):
+    saving = args.action == "backup"
+    if saving:
+        require(not args.include_bot or args.encrypt, "Для bot.env требуется --encrypt")
+    else:
+        require(not (args.keep_links or args.accept_clients or args.sha256) or args.migrate,
+                "Эти параметры доступны только с --migrate")
+        require(not args.migrate or re.fullmatch("[0-9a-f]{64}", args.sha256 or ""),
+                "При переносе нужен доверенный --sha256 исходного архива")
+    encrypted = args.encrypt if saving else args.file.suffix == ".enc"
+    password = os.environ.pop("BACKUP_PASS", "")
+    if encrypted and not password:
+        require(sys.stdin.isatty(), "Нужен пароль архива")
+        password = getpass.getpass("Пароль архива: ")
+        require(password and (not saving or password == getpass.getpass("Повторите пароль: ")), "Проверьте пароль")
+    with tempfile.TemporaryDirectory(prefix="az-hub-") as tmp:
+        stage = Path(tmp) / "snapshot"
+        if saving:
+            with hub.locked():
+                hub.snapshot(stage, args.include_bot)
+            try:
+                if encrypted:
+                    os.environ["BACKUP_PASS"] = password
+                return hub.publish(stage, args.file, encrypted)
+            finally:
+                os.environ.pop("BACKUP_PASS", None)
+        source = args.file
+        if args.migrate:
+            # Hash and unpack the same private copy even if the input is replaced.
+            source = Path(tmp) / ("input" + args.file.suffix)
+            copy(args.file, source)
+            require(secrets.compare_digest(digest(source), args.sha256), "Не совпадает SHA256 исходного архива")
+        try:
+            if encrypted:
+                os.environ["BACKUP_PASS"] = password
+            if not args.migrate:
+                require(hub.key.is_file() and not hub.key.is_symlink(), "Нет местного ключа подписи AZ-Hub")
+            awg.unpack(source, stage, None if args.migrate else hub.key, project=PROJECT, roots=ROOTS)
+        finally:
+            os.environ.pop("BACKUP_PASS", None)
+        if args.extract_bot:
+            require(not args.apply and not args.plan and encrypted and (stage / "hub/bot.env").is_file(),
+                    "Нужна зашифрованная копия с bot.env. Не указывайте --apply")
+            with args.extract_bot.open("xb") as dst:
+                os.fchmod(dst.fileno(), 0o600)
+                dst.write((stage / "hub/bot.env").read_bytes())
+            log("Настройки бота извлечены. Проверьте владельца и администраторов перед ручным переносом.")
+            return
+        with hub.locked():
+            hub.restore(stage, args)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        args = parser().parse_args()
+        require(os.geteuid() == 0, "Нужен root")
+        execute(Hub(ROOT), args)
+    except BlockingIOError:
+        sys.exit("Идёт другая операция. Повторите позже.")
+    except ValueError as exc:
+        sys.exit(str(exc))
+    except Exception as exc:
+        sys.exit("Проверьте компоненты, архив и права доступа (" + type(exc).__name__ + ")")

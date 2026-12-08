@@ -311,6 +311,95 @@ class Inventory(unittest.TestCase):
             for absent in ("awg:menu","vanilla:add","ovpn:menu","temp:menu"):
                 self.assertNotIn(absent,menu)
 
+
+    def test_device_limit_and_legacy(self):
+        key = self.pair()[0]["id"]
+        self.apply("device-limit",key,"1")
+        stale = self.call("device-add",key,"Other")["confirm"]
+        did = self.apply("device-add",key,"Phone")["device"]
+        with self.assertRaises(ValueError):
+            self.call("device-add",key,"Other",stale)
+        with self.assertRaises(ValueError):
+            self.apply("device-add",key,"Laptop")
+        self.apply("describe",key,"admin note")
+        self.apply("device-rename",key,did+" Personal phone")
+        card = self.call("show",key)
+        self.assertEqual(card["devices"][did]["label"],"Personal phone")
+        self.assertEqual(card["name"],"alex")
+        self.assertEqual(card["device_limit"],1)
+        self.apply("device-limit",key,"0")
+        self.apply("device-add",key,"Laptop")
+        with self.assertRaises(ValueError):
+            self.apply("device-limit",key,"1")
+        self.apply("device-revoke",key,did)
+        self.assertEqual(len(self.call("show",key)["profiles"]),1)
+
+    def test_device_partial_issue_recovery_and_reused_name(self):
+        key = self.pair()[0]["id"]
+        did = self.apply("device-add",key,"Phone")["device"]
+        path = self.root / "etc/antizapret-vless/state.json"
+        def issue(root,cmd,expected):
+            self.assertEqual(cmd,["az-vless","add","azd"+did,"--days","7"])
+            data = json.loads(path.read_bytes())
+            data["users"]["azd"+did] = dict(az="new",vpn="other",expires=0)
+            path.write_text(json.dumps(data))
+            raise ValueError("interrupted")
+        with patch.object(hub,"device_command",side_effect=issue), self.assertRaises(ValueError):
+            self.apply("device-issue",key,did+" vless 7 default")
+        with self.assertRaises(ValueError):
+            self.apply("device-revoke",key,did)
+        self.apply("device-recover",key,did)
+        card = self.call("show",key)
+        self.assertEqual(card["names"],["alex"])
+        self.assertEqual(len(card["profiles"]),2)
+        ref, = card["devices"][did]["refs"]
+        with self.assertRaises(ValueError):
+            self.apply("detach",key,ref)
+        token = self.call("device-revoke",key,did)["confirm"]
+        data = json.loads(path.read_bytes())
+        data["users"]["azd"+did]["az"] = "replacement"
+        path.write_text(json.dumps(data))
+        with patch.object(hub,"device_command") as command:
+            with self.assertRaises(ValueError):
+                self.call("device-revoke",key,did,token)
+            self.apply("device-clean",key,did)
+            self.apply("device-revoke",key,did)
+            command.assert_not_called()
+        self.assertEqual(json.loads(path.read_bytes()),data)
+
+    def test_device_bot_flow(self):
+        key = self.pair()[0]["id"]
+        did = self.apply("device-add",key,"Phone <1>")["device"]
+        def issue(root,cmd,expected):
+            path = self.root / "etc/antizapret-vless/state.json"
+            data = json.loads(path.read_bytes())
+            data["users"][cmd[2]] = dict(az="x",vpn="y",expires=0)
+            path.write_text(json.dumps(data))
+            return hub.fingerprint("vless",["x","y"])
+        async def exercise():
+            data = {}
+            state = AsyncMock()
+            state.clear.side_effect = data.clear
+            state.get_data.side_effect = lambda: dict(data)
+            state.update_data.side_effect = lambda **kw:data.update(kw)
+            with (patch.object(bot,"installed_profiles",return_value=dict(vless="VLESS",vanilla="WG")),
+                  patch.object(bot,"hub_call",AsyncMock(side_effect=self.call)),
+                  patch.object(hub,"device_command",side_effect=issue) as add,
+                  patch.object(bot,"card_presence",AsyncMock(return_value=(False,[dict(ip="192.0.2.1",seen=100)]))),
+                  patch.object(bot,"show",AsyncMock()) as show):
+                await bot.hub_menu(None,state,"devices:"+key)
+                for label in ("Phone <1>","➕ Добавить протокол","VLESS","7 дней","Подтвердить"):
+                    buttons = [x for row in show.await_args.args[2].inline_keyboard for x in row]
+                    self.assertFalse(any(x.text=="WG" for x in buttons))
+                    self.assertTrue(all(len(x.callback_data.encode()) <= 64 for x in buttons))
+                    button, = [x for x in buttons if x.text==label]
+                    await bot.hub_menu(None,state,button.callback_data[4:])
+                self.assertEqual(add.call_count,1)
+                self.assertIn("Phone &lt;1&gt;",show.await_args.args[1])
+                self.assertIn("192.0.2.1",show.await_args.args[1])
+                self.assertIn("Офлайн",show.await_args.args[1])
+        asyncio.run(exercise())
+
     def test_named_attach_flow(self):
         self.pair()
         self.put("antizapret-vless/state.json",json.dumps(dict(users={})))

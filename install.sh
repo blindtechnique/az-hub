@@ -67,6 +67,10 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --hub-backup)
+        shift
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" "$@"
+        ;;
     --page)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/vless/page_setup.py" "$@"

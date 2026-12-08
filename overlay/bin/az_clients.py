@@ -163,6 +163,14 @@ def inspect(root, *, quota_state=None):
                                              if all(type(n) is int and n >= 0 for n in used) else None)
                 add("vless", name, pair, traffic_id=identity, expires=user["expires"],
                     limit_bytes=quota.get("limit", 0))
+                binding = user.get("device_binding")
+                if binding and rows and rows[-1]["ref"] == fingerprint("vless", pair):
+                    nonce = binding["nonce"]
+                    if not re.fullmatch("[0-9a-f]{64}", nonce):
+                        raise ValueError
+                    bound = binding.get("digest") or (root / "var/lib/az-hub-hwid" / nonce).is_file()
+                    rows[-1]["hwid"] = "bound" if bound else "waiting"
+                    rows[-1]["binding_revision"] = fingerprint(nonce)
         except (ValueError, TypeError, KeyError):
             issues.append("invalid:vless")
 
@@ -211,6 +219,7 @@ def load(path):
                 or not isinstance(group["description"], str)
                 or not isinstance(group["public"], list) or not set(group["public"]) <= set(refs)):
             raise ValueError("Повреждена карточка клиента")
+        validate_devices(group)
         seen.update(refs)
     return data["groups"]
 
@@ -261,10 +270,22 @@ def cards(inventory, groups):
         card = result.setdefault(key, dict(id=key, description=meta.get("description", ""),
                                            public=meta.get("public", []), shared=bool(meta.get("share")), profiles=[]))
         card["profiles"].append(dict(row, service=service(row), label=label(row)))
+    # An expired last peer must not hide a device awaiting cleanup.
+    for key, meta in groups.items():
+        if meta.get("devices") and key not in result:
+            result[key] = dict(id=key, description=meta["description"], public=meta["public"],
+                               shared=bool(meta.get("share")), profiles=[])
     for key, card in result.items():
-        names = sorted({r["name"] for r in card["profiles"] if r["name"]}, key=lambda s: (s.casefold(), s))
+        meta = groups.get(key, {})
+        card["devices"] = meta.get("devices", {})
+        card["device_limit"] = meta.get("device_limit", 0)
+        owners_by_key = {ref: did for did,d in card["devices"].items() for ref in d["refs"]}
+        for row in card["profiles"]:
+            if row["ref"] in owners_by_key:
+                row["device"] = owners_by_key[row["ref"]]
+        names = sorted({r["name"] for r in card["profiles"] if r["name"] and "device" not in r}, key=lambda s: (s.casefold(), s))
         card["names"] = names
-        card["name"] = " / ".join(names) or "Без имени"
+        card["name"] = " / ".join(names) or meta.get("owner_name") or "Без имени"
         card["missing"] = len(groups.get(key, {}).get("refs", card["profiles"])) - len(card["profiles"])
         card["revision"] = fingerprint(card, groups.get(key, {}).get("generation"))
     return result
@@ -307,6 +328,15 @@ def change(groups, view, op, key, arg="", confirm=""):
         refs.remove(arg)
     elif op not in ("hide", "forget"):
         raise ValueError("Неизвестное действие")
+    owners = [x for x in (card, target) if x and (x.get("devices") or x.get("device_limit"))]
+    if len(owners) > 1:
+        raise ValueError("У обеих карточек свои устройства или лимиты. Проверьте их перед объединением")
+    metadata = groups.get(owners[0]["id"], {}) if owners else {}
+    if any(not set(d["refs"]) <= set(refs) for d in metadata.get("devices", {}).values()):
+        raise ValueError("Для ключей устройства используйте меню «Устройства»")
+    managed = {ref for d in metadata.get("devices", {}).values() for ref in d["refs"]}
+    if not set(refs) - managed:
+        raise ValueError("Оставьте исходный профиль в карточке, пока в ней есть устройства")
     token = fingerprint(op, key, arg, card["revision"], target and target["revision"])[:24]
     share = groups.get(key, {}).get("share")
     keep = op in ("describe", "publish", "hide")
@@ -322,7 +352,10 @@ def change(groups, view, op, key, arg="", confirm=""):
         groups.pop(arg, None)
     if op == "detach":
         groups[secrets.token_hex(10)] = dict(refs=[arg], description="", public=[])
-    groups[key] = dict(refs=refs, description=note, public=public, generation=secrets.token_hex(12))
+    groups[key] = dict(groups.get(key, {}) if keep else {}, refs=refs, description=note, public=public, generation=secrets.token_hex(12))
+    for field in ("devices", "device_limit", "owner_name"):
+        if field in metadata:
+            groups[key][field] = metadata[field]
     if keep and share:
         groups[key]["share"] = share
     return dict(saved=True, id=key)
@@ -423,10 +456,207 @@ def attach(groups, view, key, arg, confirm):
     return dict(saved=True, id=key)
 
 
+
+DEVICE_OPS = ("device-add", "device-limit", "device-rename", "device-issue", "device-revoke", "device-hwid", "device-clean", "device-recover")
+DEVICE_SERVICES = ("antizapret", "vpn", "antizapret31", "vpn31", "antizapret3", "vpn3", "vless")
+
+
+def validate_devices(group):
+    devices = group.get("devices", {})
+    cap = group.get("device_limit", 0)
+    if type(cap) is not int or not 0 <= cap <= 999 or not isinstance(devices, dict) or (cap and len(devices) > cap):
+        raise ValueError("Повреждён лимит устройств")
+    seen = set()
+    for did, device in devices.items():
+        refs = device["refs"]
+        if (not re.fullmatch("[a-f0-9]{12}", did) or not device["label"]
+                or not isinstance(refs, list) or not set(refs) <= set(group["refs"])
+                or seen.intersection(refs) or len(set(refs)) != len(refs)):
+            raise ValueError("Повреждена привязка устройства")
+        seen.update(refs)
+
+
+def device_command(root, argv, expected=""):
+    import subprocess
+    if Path(root).resolve() != Path("/"):
+        raise ValueError("Выпуск и отзыв доступны только в установленной системе")
+    # Old helpers reject this leading option before any credential mutation.
+    try:
+        proc = subprocess.run(["/usr/local/bin/" + argv[0], "--device-key", expected or "new", *argv[1:]],
+                              stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=100)
+        match = re.search(rb"^AZ_DEVICE_REF=([a-f0-9]{64})$", proc.stdout, re.M)
+        return match[1].decode() if match else None
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Команда протокола не завершилась успешно. Проверьте Доктор и карточку перед повтором.") from None
+
+
+def device_action(root, path, groups, view, op, key, arg, confirm, lock):
+    """The outer action lock serializes registry writers, including backup.
+    Release the inner registry lock before taking any protocol lock.
+    """
+    import fcntl
+    card = view.get(key)
+    if not card:
+        raise ValueError("Откройте карточку заново")
+    group = groups.setdefault(key, dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    devices = group.setdefault("devices", {})
+    cap = group.get("device_limit", 0)
+    did, _, value = arg.partition(" ")
+    device = devices.get(did)
+    rows = [r for r in card["profiles"] if device and r["ref"] in device["refs"]]
+    if op not in ("device-add", "device-limit") and not device:
+        raise ValueError("Устройство не найдено")
+    if device and any(r["name"] != "azd" + did or r["service"] not in DEVICE_SERVICES for r in rows):
+        raise ValueError("Изменились ключи или имена. Проверьте карточку")
+    pending = device.get("pending") if device else None
+    if pending and op not in ("device-recover", "device-limit", "device-add"):
+        raise ValueError("Сначала проверьте незавершённый выпуск в карточке устройства")
+    recovered = None
+    if op == "device-recover":
+        if not pending:
+            raise ValueError("Нет незавершённого выпуска")
+        matches = [(owner,r) for owner,other in view.items() for r in other["profiles"]
+                   if r["name"] == "azd"+did and r["service"] == pending]
+        if len(matches) > 1 or (matches and matches[0][0] in groups):
+            raise ValueError("Профиль уже привязан. Проверьте карточки вручную")
+        if matches:
+            recovered = matches[0][1]["ref"]
+            title = (f"После прерванного выпуска найден {pending} · azd{did} · {recovered[:16]}. "
+                     "Привязать этот ключ? Подтвердите только если это нужный профиль.")
+        else:
+            title = "Ключ не найден. Очистить отметку о выпуске? Это не отзывает доступ. Сначала проверьте службу."
+    elif op == "device-clean":
+        missing = set(device["refs"]) - {r["ref"] for r in rows}
+        if not missing:
+            raise ValueError("Все ключи на месте")
+        title = (f"Отвязать отсутствующие записи ({len(missing)}) от устройства {device['label']}? "
+                 "Это не отзывает доступ. Подтвердите, только если эти ключи уже удалены или истекли.")
+    elif op in ("device-add", "device-rename"):
+        value = (arg if op == "device-add" else value).strip()
+        if not 1 <= len(value) <= 48 or not value.isprintable():
+            raise ValueError("Введите название от 1 до 48 символов")
+        if any(d["label"].casefold() == value.casefold() for i, d in devices.items()
+               if op == "device-add" or i != did):
+            raise ValueError("Такое устройство уже есть")
+        if op == "device-add" and cap and len(devices) >= cap:
+            raise ValueError("Лимит исчерпан. Отзовите устройство или увеличьте лимит")
+        title = ("Добавить устройство " if op == "device-add" else "Новое название устройства · ") + value
+    elif op == "device-limit":
+        if not re.fullmatch("[0-9]{1,3}", arg) or 0 < int(arg) < len(devices):
+            raise ValueError("Введите 0 или число от количества зарегистрированных устройств до 999")
+        title = "Лимит устройств · " + (str(int(arg)) if int(arg) else "без ограничений")
+    elif op == "device-issue":
+        parts = value.split()
+        if len(parts) != 3:
+            raise ValueError("Укажите протокол, срок и вариант")
+        svc, ttl, preset = parts
+        name = "azd" + did
+        if svc not in DEVICE_SERVICES or card["missing"] or any(
+                r["name"] == name and r["service"] == svc for other in view.values() for r in other["profiles"]):
+            raise ValueError("Профиль занят или недоступен")
+        if svc == "vless":
+            if not re.fullmatch("[0-9]{1,4}", ttl) or preset != "default":
+                raise ValueError("Укажите срок VLESS в днях")
+            cmd = ["az-vless", "add", name, "--days", ttl]
+        else:
+            if not re.fullmatch("0|[1-9][0-9]{0,3}[mhd]", ttl) or preset not in ("default","testa","testb","testc"):
+                raise ValueError("Проверьте срок и вариант AWG")
+            cmd = ["awg-client", "add", name, svc]
+            if ttl != "0":
+                cmd.extend(["--ttl", ttl])
+            if preset != "default":
+                cmd.extend(["--client-preset", preset])
+        protocol = "VLESS" if svc == "vless" else "AmneziaWG · " + ("AntiZapret" if svc.startswith("anti") else "Полный VPN")
+        title = (f"Новый ключ · {device['label']} · {protocol} ({svc}) · " +
+                 ("бессрочно" if ttl == "0" else ttl + (" дн." if svc == "vless" else "")) +
+                 "\nСрок и трафик независимы от остальных профилей. Начальный лимит трафика отсутствует.")
+        if svc != "vless":
+            title += "\n" + {"default":"Стандартный", "testa":"Имитация QUIC", "testb":"Имитация DNS",
+                             "testc":"Случайный пакет"}[preset]
+    elif op == "device-hwid":
+        vl = next((r for r in rows if r["service"] == "vless"), None)
+        if not vl or value not in ("bind", "reset", "off"):
+            raise ValueError("Нужен профиль VLESS")
+        title = {"bind":"Привязать подписки VLESS к первому X-HWID", "reset":"Сбросить привязку и принять первый новый X-HWID",
+                 "off":"Разрешить обновление подписок без HWID"}[value]
+        title += "\n" + device["label"] + ". Без заголовка приложение не обновит защищённую подписку. Скачанные ключи продолжат работать."
+    else:
+        if len(rows) != len(device["refs"]):
+            # Missing records may indicate a broken installation. Never claim revocation.
+            raise ValueError("Часть ключей отсутствует. Проверьте службы и восстановите доступ к профилям")
+        title = "Отозвать устройство " + device["label"] + " и удалить его ключи (" + str(len(rows)) + ")? Вернуть их этой кнопкой нельзя."
+    token = fingerprint(op, key, arg, card["revision"], recovered)[:24]
+    if not confirm:
+        return dict(confirm=token, title=title)
+    if confirm != token:
+        raise ValueError("План изменился. Откройте карточку заново")
+
+    def commit():
+        group["generation"] = secrets.token_hex(12)
+        validate_devices(group)
+        save(path, groups)
+
+    def invoke(cmd, expected=""):
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        try:
+            receipt = device_command(root, cmd, expected)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return inspect(root)["records"], receipt
+
+    if op == "device-limit":
+        group["device_limit"] = int(arg)
+        did = ""
+    elif op == "device-add":
+        did = secrets.token_hex(6)
+        if any(did in g.get("devices", {}) for g in groups.values()) or any(
+                r["name"] == "azd" + did for c in view.values() for r in c["profiles"]):
+            raise ValueError("Повторите регистрацию")
+        group["owner_name"] = card["name"]
+        devices[did] = dict(label=value, refs=[])
+    elif op == "device-rename":
+        device["label"] = value
+    elif op == "device-clean":
+        for refs in (device["refs"], group["refs"], group["public"]):
+            refs[:] = [ref for ref in refs if ref not in missing]
+    elif op == "device-recover":
+        if recovered:
+            group["refs"].append(recovered)
+            device["refs"].append(recovered)
+        device.pop("pending")
+    elif op == "device-issue":
+        device["pending"] = svc
+        commit()
+        records, receipt = invoke(cmd)
+        found = [r["ref"] for r in records if r["name"] == name and service(r) == svc]
+        if found != [receipt] or any(found[0] in g["refs"] for g in groups.values()):
+            raise ValueError("Проверьте отдельный профиль " + name + ". Автоматическая привязка невозможна")
+        device.pop("pending")
+        group["refs"].extend(found)
+        device["refs"].extend(found)
+    elif op == "device-hwid":
+        invoke(["az-vless", "device-binding", vl["name"], value], vl["ref"])
+    else:
+        for row in rows:
+            cmd = (["az-vless", "delete", row["name"]] if row["service"] == "vless" else
+                   ["awg-client", "del", row["name"], row["service"]])
+            records, _ = invoke(cmd, row["ref"])
+            if any(r["ref"] == row["ref"] for r in records):
+                raise ValueError("Ключ остался в реестре протокола. Проверьте Доктор")
+            for refs in (device["refs"], group["refs"], group["public"]):
+                if row["ref"] in refs:
+                    refs.remove(row["ref"])
+            commit()
+        del devices[did]
+        did = ""
+    commit()
+    return dict(saved=True, id=key, device=did)
+
 def request(root, op, key="", arg="", confirm=""):
     import fcntl
     path = Path(root) / STORE
-    def execute():
+    def execute(lock=None):
         quotas = {}
         inventory = inspect(root, quota_state=quotas if op == "show" else None)
         groups = load(path)
@@ -441,6 +671,8 @@ def request(root, op, key="", arg="", confirm=""):
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
             return dict(view[key], traffic=traffic(root, view[key]))
+        if op in DEVICE_OPS:
+            return device_action(root, path, groups, view, op, key, arg, confirm, lock)
         if op == "attach":
             result = attach(groups, view, key, arg, confirm)
             if confirm:
@@ -471,16 +703,17 @@ def request(root, op, key="", arg="", confirm=""):
     if not confirm and op != "repair-quic":
         return execute()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a") as lock:
+    with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(actions, fcntl.LOCK_EX)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return execute()
+        return execute(lock)
 
 
 def main():
     import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "request"])
+    parser.add_argument("action", choices=["list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
     parser.add_argument("value", nargs="?", default="")
     parser.add_argument("--confirm", default="")

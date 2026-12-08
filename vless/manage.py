@@ -321,7 +321,7 @@ def connection_pages(c, feed):
                         continue
                     source = mobile_path(c, user, f"app-{app}-{grant}")
                     files = []
-                    for spec in feed["groups"][source]["profiles"]:
+                    for spec in (() if user.get("device_binding") else feed["groups"][source]["profiles"]):
                         kind, mode = spec["kind"], spec["mode"]
                         token = hashlib.sha256(encode(["app-download", path, source, kind, mode])).hexdigest()
                         files.append([kind, mode, token])
@@ -329,6 +329,8 @@ def connection_pages(c, feed):
                                                       filename=f"{mode}-{app}-{kind}-{name}.json")
                     page["combined"].append([app, "all", grant, url, files])
             page["files"] = {}
+            if user.get("device_binding"):
+                continue
             for app, kind, grant, link in allowed:
                 if app == "singbox":
                     link = parse_qs(urlsplit(link).query)["url"][0]
@@ -443,6 +445,59 @@ def profile_options(user):
     return result
 
 
+
+def device_ref(user):
+    return hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]], separators=(",", ":")).encode()).hexdigest()
+
+
+def protect_subscriptions(c, feed):
+    rules = {}
+    for user in c["users"].values():
+        binding = user.get("device_binding")
+        if not binding or not p.active(user):
+            continue
+        paths = ["/" + user["token"]] + [mobile_path(c, user, k) for k in LINK_KEYS]
+        for path in paths:
+            if path in feed or path in feed.get("groups", {}):
+                rules[path] = binding
+    if rules:
+        feed["_bindings"] = rules
+
+
+def binding_snapshot(c, folder=delivery.BINDINGS):
+    import copy
+    saved = copy.deepcopy(c)
+    for user in saved["users"].values():
+        rule = user.get("device_binding")
+        if rule:
+            path = folder / rule["nonce"]
+            if "digest" not in rule and path.exists():
+                digest = path.read_text()
+                p.require(re.fullmatch("[a-f0-9]{64}", digest), "Повреждена привязка устройства")
+                rule["digest"] = digest
+    return saved
+
+
+def forward_hwid():
+    # Existing managed sites include this folder in the subscription location only.
+    if not options.MANAGED.exists():
+        return
+    p.require(b"include /etc/az-subscription/guard/*.conf;" in subscription_port.SITE.read_bytes(),
+              "Обновите HTTPS подписки для передачи X-HWID")
+    guard = Path("/etc/az-subscription/guard/hub-device.conf")
+    content = b"proxy_set_header X-HWID $http_x_hwid;\n"
+    if guard.exists():
+        p.require(guard.read_bytes() == content, "Проверьте настройку передачи X-HWID")
+        return
+    guard.parent.mkdir(mode=0o700, exist_ok=True)
+    write(guard, content)
+    try:
+        net.run("nginx", "-t")
+        system("reload", "nginx")
+    except Exception:
+        guard.unlink(missing_ok=True)
+        raise
+
 def build(c, nets, binary, verify=True):
     p.validate(c)
     server = p.server(c)
@@ -491,6 +546,7 @@ def build(c, nets, binary, verify=True):
                     item["usage"] = usage(q)
             app_groups(c, feed)
             connection_pages(c, feed)
+            protect_subscriptions(c, feed)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
             ETC / "resolv.conf": b"nameserver 1.1.1.1\nnameserver 9.9.9.9\n"}
 
@@ -927,6 +983,10 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False):
     p.validate(c)
     import page_style
     page_style.check_shared(c)
+    if not periodic and any(u.get("device_binding") and
+                            (not old or old["users"].get(name, {}).get("device_binding") != u["device_binding"])
+                            for name, u in c["users"].items()):
+        forward_hwid()
     pending = ETC / "pending.json"
     revoking = bool(old and withdrawn(old, c))
     if old and SERVER.exists() and any(not p.active(u) for u in c["users"].values()):
@@ -1303,6 +1363,7 @@ def settings(c, a):
 
 def parser():
     ap = argparse.ArgumentParser(description="Локальный модуль AntiZapret VLESS")
+    ap.add_argument("--device-key", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for cmd in ("install", "update", "settings"):
         a = sub.add_parser(cmd)
@@ -1315,6 +1376,9 @@ def parser():
             a.add_argument("--restore", type=Path)
             a.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат доступа из архива")
             a.add_argument("--download", action="store_true", help="Скачать проверенный Xray для Linux amd64")
+    a = sub.add_parser("device-binding")
+    a.add_argument("name")
+    a.add_argument("value", choices=("bind","reset","off"))
     for cmd in ("add", "delete", "export", "subscriptions", "rotate", "renew", "quota", "reset-quota", "transport"):
         a = sub.add_parser(cmd)
         a.add_argument("name")
@@ -1379,6 +1443,11 @@ def parser():
 
 def main(a):
     cmd = a.cmd
+    expected = getattr(a, "device_key", None)
+    if expected is not None:
+        p.require((cmd == "add" and expected == "new") or
+                  (cmd in ("delete", "device-binding") and re.fullmatch("[a-f0-9]{64}",expected)),
+                  "Проверьте операцию и отпечаток ключа устройства")
     if cmd == "install":
         p.require(not CURRENT.exists() and (not STATE.exists() or a.restore), "Уже есть состояние VLESS")
         if a.restore:
@@ -1467,7 +1536,7 @@ def main(a):
         remove(c)
     elif cmd == "backup":
         with a.file.open("xb") as f:
-            f.write(encode(c))
+            f.write(encode(binding_snapshot(c)))
     elif cmd == "restore":
         restored = json.loads(a.file.read_bytes())
         p.validate(restored)
@@ -1573,7 +1642,20 @@ def main(a):
                 check(XR, profile)
         print(json.dumps(data))
     else:
-        if cmd == "add":
+        previous = None
+        if cmd in ("delete", "device-binding"):
+            user = c["users"][a.name]
+            ref = device_ref(user)
+            p.require(not expected or expected == ref, "Ключ устройства изменился")
+            previous = user.get("device_binding")
+        if cmd == "device-binding":
+            p.require(expected and re.fullmatch("azd[a-f0-9]{12}", a.name), "Используйте карточку устройства")
+            if a.value == "off":
+                user.pop("device_binding", None)
+            else:
+                p.require(a.value != "bind" or not previous, "Для смены используйте сброс")
+                user["device_binding"] = dict(nonce=secrets.token_hex(32))
+        elif cmd == "add":
             p.require(all(a.name.lower() != n.lower() for n in c["users"]), "Имя уже занято")
             c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c))
             if a.quota:
@@ -1588,6 +1670,11 @@ def main(a):
         else:
             raise ValueError("Неизвестная команда")
         apply(c)
+        if cmd == "add" and expected == "new":
+            user = c["users"][a.name]
+            print("AZ_DEVICE_REF=" + device_ref(user))
+        if previous:
+            (delivery.BINDINGS / previous["nonce"]).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -197,6 +197,11 @@ def validate(c):
         require(re.fullmatch("[a-f0-9]{64}", c["subscription_key"]), "Некорректный ключ подписок")
     ids, tokens, saved_links = set(), set(), set()
     for name, user in c["users"].items():
+        if isinstance(user, dict) and "device_binding" in user:
+            rule = user["device_binding"]
+            require(isinstance(rule, dict) and "nonce" in rule and set(rule) <= {"nonce","digest"}
+                    and all(isinstance(v,str) and re.fullmatch("[a-f0-9]{64}",v) for v in rule.values()),
+                    "Повреждена привязка устройства")
         require(re.fullmatch(NAME, name) and type(user["expires"]) is int
                 and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
         require(user["token"] not in tokens, "Повтор токена")

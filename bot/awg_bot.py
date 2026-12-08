@@ -713,8 +713,9 @@ def main_menu() -> InlineKeyboardMarkup:
     rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
     rows.append([("🧩 Компоненты", "component:list")])
     if not standalone:
-        rows.extend([[("🔄 Обновление", "upd:menu")],
-                     [("💾 Бэкап", "backup:run"), ("♻️ Восстановить", "restore:ask")]])
+        rows.append([("🔄 Обновление", "upd:menu")])
+    if not standalone or component_bundle().is_file():
+        rows.append([("💾 Бэкап", "archive:save"), ("♻️ Восстановить", "archive:restore")])
     return kb(rows)
 
 
@@ -728,6 +729,39 @@ COMPONENTS = {
 
 def component_bundle():
     return Path(STATS_PY).parent / "components.pyz"
+
+
+async def archive_menu(c, action):
+    if not private_admin(c):
+        return
+    owner = c.from_user.id == OWNER
+    available = component_bundle().is_file()
+    rows = []
+    if action == "archive:create":
+        if not owner or not available:
+            return await show(c, "Создание копии AZ-Hub доступно владельцу после обновления инструментов.", kb([back()]))
+        await show(c, "Сохраняю AZ-Hub на сервере…", kb([back()]))
+        rc, out, _ = await asyncio.to_thread(
+            run, ["/usr/bin/python3", "-IB", str(component_bundle()), "hub-backup", "backup"], timeout=300)
+        path = out.splitlines()[-1] if out else ""
+        if rc or not path.startswith("/var/backups/az-hub/") or not Path(path).is_file():
+            return await show(c, "Не удалось подтвердить создание копии. Проверьте каталог копий и повторите через SSH.", kb([back()]))
+        return await show(c, "✅ Копия AZ-Hub на сервере\\n<code>" + html.escape(path) +
+                          "</code>\\nФайл содержит ключи. Для переноса создайте зашифрованную копию через SSH.", kb([back()]))
+    if action == "archive:save":
+        text = ("<b>Резервная копия</b>\\nAZ-Hub сохраняет профили, карточки, статистику и оформление "
+                "на сервере. Токен бота и штатный AntiZapret сохраняйте отдельно.")
+        if owner and available:
+            rows.append([("💾 Сохранить AZ-Hub на сервере", "archive:create")])
+        if not standalone_vless():
+            rows.append([("Получить прежний архив AWG в Telegram", "backup:run")])
+    else:
+        text = ("<b>Восстановление</b>\\nПолную копию AZ-Hub проверяет владелец через SSH. "
+                "Замените FILE на путь к архиву. Команда только покажет план.\\n"
+                "<code>python3 /opt/antizapret-awg/components.pyz hub-backup restore FILE --plan</code>")
+        if not standalone_vless():
+            rows.append([("Прежний архив AWG", "restore:ask")])
+    return await show(c, text, kb(rows + [back()]))
 
 
 def missing_components():
@@ -2508,7 +2542,7 @@ async def hub_call(op, key="", arg="", confirm=""):
         python = "/usr/bin/python3" if op in ("share", "repair-quic") else sys.executable
         proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
                               input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
-                              capture_output=True, text=True, timeout=15, env=env)
+                              capture_output=True, text=True, timeout=900 if op.startswith("device-") else 15, env=env)
         data = json.loads(proc.stdout)
         if proc.returncode:
             raise ValueError(data.get("error", "Реестр недоступен"))
@@ -2675,6 +2709,8 @@ async def hub_card(card):
         if proto.startswith("AWG "):
             proto = "AmneziaWG " + proto[4:]
         prefix = (source["name"] + " · " if len(card["names"]) > 1 and source["name"] else "")
+        if source.get("device"):
+            prefix = card["devices"][source["device"]]["label"] + " · "
         title = prefix + proto
         mode = "Полный VPN" if mode == "VPN" else mode
         button = title + (" · " + mode if mode else "")
@@ -2685,7 +2721,8 @@ async def hub_card(card):
         online, recent = await card_presence(source, traffic.get(ref, {}))
         states.append(online)
         dot = "🟢 " if online else "⚪ " if online is False else ""
-        rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
+        if not source.get("device"):
+            rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
         for item in recent:
             ip = item["ip"]
             old = addresses.get(ip, {})
@@ -2700,7 +2737,9 @@ async def hub_card(card):
         links.append((labels, date, limit))
 
     reasons = [r for r, _, _ in conditions]
-    if not any(reasons):
+    if not conditions:
+        lines.append("Нет доступных профилей")
+    elif not any(reasons):
         lines.append("🟢 Доступ открыт")
     elif "статус неизвестен" in reasons:
         lines.append("❔ Доступ известен не для всех подключений")
@@ -2718,9 +2757,9 @@ async def hub_card(card):
     per_limit = bool(limited) and sum(r["service"] == "vless" for r in profiles) > 1
     if len(limits) == 1 and not per_limit:
         lines.append("📦 " + next(iter(limits)))
-    elif not per_limit:
+    elif limited and not per_limit:
         lines.append("📦 Лимит " + card_bytes(limited[0]["limit_bytes"]) + " · VLESS")
-    else:
+    elif conditions:
         lines.append("📦 Лимиты указаны у подключений")
     if any(states):
         lines.append("🟢 Онлайн")
@@ -2752,6 +2791,7 @@ async def hub_card(card):
             lines.append("Остальные подключения доступны по кнопкам ниже.")
             break
         lines.extend(block)
+    rows.append([("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)])
     rows.extend([[("➕ Добавить протокол", "hub:new:" + key)],
                  [("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")]])
     if page_enabled(False) or card.get("shared"):
@@ -2801,7 +2841,10 @@ async def hub_input(m: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("hub_edit")
     try:
-        if key:
+        if data.get("device_input"):
+            owner, op, did = data["device_input"]
+            text, markup = await device_plan(state, owner, op, (did+" "+m.text.strip()).strip())
+        elif key:
             value = m.text.strip()
             text, markup = await hub_plan(state, "describe", key, "" if value == "-" else value)
         else:
@@ -2920,7 +2963,95 @@ async def attach_create(name, svc, preset, duration):
         raise RuntimeError("Не удалось создать профиль")
 
 
-async def attach_menu(c, state, key, step="", pending=None):
+
+async def device_plan(state, key, op, arg):
+    plan = await hub_call(op, key, arg)
+    nonce = secrets.token_hex(8)
+    await state.clear()
+    await state.update_data(hub_pending=(nonce, time.monotonic()+120, op, key, arg, plan["confirm"]))
+    return html.escape(plan["title"]), kb([[("Подтвердить", "hub:apply:"+nonce)], back("hub:devices:"+key)])
+
+
+async def device_menu(c, state, card, op, arg):
+    key = card["id"]
+    devices = card.get("devices", {})
+    home = "hub:devices:" + key
+    nav = back(home)
+    if op == "devices":
+        limit = card.get("device_limit") or "без ограничений"
+        text = (f"📱 <b>Устройства · {html.escape(card['name'][:80])}</b>\n\n"
+                f"Зарегистрировано {len(devices)} · лимит {limit}\n"
+                "Лимит учитывает только карточки устройств. Старые профили работают отдельно. "
+                "Смена IP не расходует место. Копии скачанного ключа не различаются.")
+        start = max(0, min(int(arg or 0), max(0, (len(devices)-1)//10))) * 10
+        rows = [[(d["label"], "hub:phone:"+key+":"+did)] for did,d in list(devices.items())[start:start+10]]
+        arrows = []
+        if start:
+            arrows.append(("←", home+":"+str(start//10-1)))
+        if start+10 < len(devices):
+            arrows.append(("→", home+":"+str(start//10+1)))
+        if arrows:
+            rows.append(arrows)
+        if not card.get("device_limit") or len(devices) < card["device_limit"]:
+            rows.append([("➕ Добавить устройство", "hub:dadd:"+key)])
+        rows.extend([[("Лимит устройств", "hub:dlimit:"+key)], back("hub:card:"+key)])
+        return await show(c, text, kb(rows))
+    prompts = {"dadd":("device-add", "Введите название устройства, например «Телефон»."),
+               "drename":("device-rename", "Введите новое название устройства."),
+               "dlimit":("device-limit", "Сколько устройств разрешить этому клиенту? 0 снимает ограничение.")}
+    if op in prompts:
+        action, prompt = prompts[op]
+        await state.set_state(Flow.hub_input)
+        await state.update_data(device_input=(key,action,arg if op == "drename" else ""))
+        return await show(c, prompt, kb([nav]))
+    did, _, value = arg.partition(":")
+    if did not in devices:
+        raise ValueError("Откройте список устройств заново")
+    device = devices[did]
+    if op == "dissue":
+        return await attach_menu(c, state, key, device=did)
+    if op in ("drevoke", "dhwid", "dclean", "drecover"):
+        action = "device-" + op[1:]
+        return await show(c, *await device_plan(state, key, action, (did+" "+value).strip()))
+    lines = ["📱 <b>"+html.escape(device["label"])+"</b>"]
+    rows = []
+    profiles = []
+    traffic = card.get("traffic", {})
+    for row in card["profiles"]:
+        if row.get("device") != did:
+            continue
+        profiles.append(dict(row, protocol=html.escape(row["label"])))
+        online, recent = await card_presence(row, traffic.get(row["ref"], {}))
+        status = "🟢 Онлайн" if online else "⚪ Офлайн" if online is False else "Нет данных об активности"
+        lines.extend(["", "<b>"+html.escape(row["label"])+"</b> · "+status])
+        if recent:
+            last = max(recent, key=lambda a: (bool(a.get("live")), a.get("seen") or 0))
+            when = "сейчас" if last.get("live") else card_age(last.get("seen") or 0, int(time.time()))
+            lines.append(html.escape(" · ".join(filter(None,[last["ip"],last.get("location"),when]))))
+        rows.append([(row["label"], f"hub:open:{key}:{row['ref'][:20]}")])
+        if row["service"] == "vless":
+            mode = row.get("hwid")
+            lines.append("HWID · "+{"bound":"привязан","waiting":"ожидается первый запрос"}.get(mode,"выключен"))
+            lines.append("Привязка проверяет обновления подписки. Приложение должно передавать X-HWID. "
+                         "JSON с сайта при привязке недоступен. Для замены ключей отзовите устройство.")
+            prefix = f"hub:dhwid:{key}:{did}:"
+            rows.append([("Сбросить HWID",prefix+"reset"),("Отключить",prefix+"off")] if mode else
+                        [("Включить HWID",prefix+"bind")])
+    if profiles:
+        lines.extend(card_traffic(profiles, traffic))
+    else:
+        lines.append("Добавьте протокол для выпуска отдельного ключа.")
+    if len(device["refs"]) != len(profiles):
+        lines.append("Часть профилей отсутствует. Проверьте диагностику.")
+        rows.append([("Отвязать отсутствующие записи",f"hub:dclean:{key}:{did}")])
+    if device.get("pending"):
+        lines.append("Выпуск был прерван. Проверьте результат перед продолжением.")
+        rows.append([("Проверить выпуск",f"hub:drecover:{key}:{did}")])
+    rows.extend([[("➕ Добавить протокол",f"hub:dissue:{key}:{did}")],
+                 [("Переименовать",f"hub:drename:{key}:{did}"),("Отозвать",f"hub:drevoke:{key}:{did}")], nav])
+    return await show(c, "\n".join(lines), kb(rows))
+
+async def attach_menu(c, state, key, step="", pending=None, device=""):
     """The user selects a protocol in a card. Never infer ownership from a name alone."""
     data = await hub_call("list")
     card = next((i for i in data["clients"] if i["id"] == key), None)
@@ -2928,7 +3059,7 @@ async def attach_menu(c, state, key, step="", pending=None):
         raise ValueError("Проверьте отсутствующие профили в карточке.")
     names = [n for n in card["names"] if NAME_RE.fullmatch(n)]
     nav = back("hub:card:" + key)
-    if not names:
+    if not names and not (device or step):
         return await show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
     choice = {}
     if step:
@@ -2945,9 +3076,18 @@ async def attach_menu(c, state, key, step="", pending=None):
         actions[token] = dict(choice, **values)
         rows.append([(label, "hub:attach:" + key + ":" + token)])
 
+    device = choice.get("device", device)
+    if device:
+        if device not in card.get("devices", {}):
+            raise ValueError("Устройство больше недоступно")
+        choice.update(device=device, name="azd"+device)
+        nav = back(f"hub:phone:{key}:{device}")
     name = choice.get("name", names[0] if len(names) == 1 else "")
+    display = card["devices"][device]["label"] if device else name
     svc = choice.get("service")
     installed = installed_profiles()
+    if device:
+        installed = {k:v for k,v in installed.items() if k == "vless" or k in SVC_TITLE}
     used = {r["service"] for other in data["clients"] for r in other["profiles"]
             if r["name"] == name and r.get("certificate_record", "V") == "V"}
     available = {k:v for k,v in installed.items() if k not in used}
@@ -2956,17 +3096,17 @@ async def attach_menu(c, state, key, step="", pending=None):
         for n in names:
             option(n, name=n)
     elif not svc:
-        text = f"Добавить протокол · <b>{html.escape(name)}</b>\n\n"
+        text = f"Добавить протокол · <b>{html.escape(display)}</b>\n\n"
         text += "Выберите подключение." if available else "Свободных протоколов нет."
         for k, label in available.items():
             option(label, service=k)
-        if used.intersection(installed):
+        if not device and used.intersection(installed):
             text += "\nУже созданные профили с этим именем скрыты."
             rows.append([("Объединить с существующим", "hub:pick:" + key + ":0")])
     elif svc not in available:
         return await show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
     else:
-        text = f"<b>{html.escape(name)}</b> · {installed[svc]}\n\n"
+        text = f"<b>{html.escape(display)}</b> · {installed[svc]}\n\n"
         presets = {"default": "Стандартный", **CLIENT_PRESETS}
         needs_preset = svc in SVC_TITLE and not (svc.endswith("3") and primary_version() == "3.0")
         durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
@@ -2983,6 +3123,9 @@ async def attach_menu(c, state, key, step="", pending=None):
                 option(label, duration=k)
         else:
             preset, duration = choice.get("preset", "default"), choice.get("duration", "")
+            if device:
+                arg = f"{device} {svc} {duration or '0'} {preset}"
+                return await show(c, *await device_plan(state, key, "device-issue", arg))
             arg = json.dumps([name, svc])
             plan = await hub_call("attach", key, arg)
             if "confirm" in choice:
@@ -3003,7 +3146,7 @@ async def attach_menu(c, state, key, step="", pending=None):
             text += "\nСрок и лимиты других профилей не переносятся. Ранее выданные ссылки останутся без изменений."
             option("✅ Добавить", confirm=plan["confirm"])
     if step:
-        rows.append(back("hub:new:" + key))
+        rows.append(nav if device else back("hub:new:" + key))
         rows.append([("К карточке", "hub:card:" + key)])
     else:
         rows.append(nav)
@@ -3032,6 +3175,9 @@ async def hub_menu(c, state, action):
             await vl_link(c.message, "page", "Страница подключения", saved["url"])
             return await c.message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
         op, key = "card", saved["id"]
+        if "device" in saved:
+            arg = saved["device"]
+            op = "phone" if arg else "devices"
     if op in ("sharing","choose","toggle","more","issue","link","unshare"):
         return await hub_share(c, state, data, op, key, arg)
     if op == "pick":
@@ -3044,6 +3190,8 @@ async def hub_menu(c, state, action):
         return await show(c, "Выберите установленный протокол.", clients_menu(installed_only=True))
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
+    if op in ("devices","phone","dissue","dadd","dlimit","drename","drevoke","dhwid","dclean","drecover"):
+        return await device_menu(c, state, card, op, arg)
     if op == "edit":
         await state.set_state(Flow.hub_input)
         await state.update_data(hub_edit=key)
@@ -3095,6 +3243,12 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await c.answer("⛔️", show_alert=True)
     d = c.data or ""
     await c.answer()
+
+    if d == "menu:main" or d.startswith("archive:"):
+        _pending_restore.discard(c.message.chat.id)
+    if d.startswith("archive:"):
+        await state.clear()
+        return await archive_menu(c, d)
 
     if d.startswith("vl:"):
         return await vl_menu(c, state, d[3:])

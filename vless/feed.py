@@ -326,10 +326,14 @@ class Feed(Response):
         if group:
             if group["expires"] and group["expires"] <= time.time():
                 return self.send_error(404)
+            if not authorized(self):
+                return self.send_error(404)
             return self.send_profile(render(self.server, group), group["target"], group["expires"],
                                      self.server["titles"], group.get("usage"), group["scope"])
         download = self.server.get("downloads", {}).get(self.path)
         if download:
+            if download.get("group", download.get("source")) in self.server.get("_bindings", {}):
+                return self.send_error(404)
             return self.send_download(download)
         page = self.server.get("pages", {}).get(self.path)
         if page and (not page["expires"] or page["expires"] > time.time()):
@@ -363,6 +367,8 @@ class Feed(Response):
                 or (item["expires"] and item["expires"] <= time.time())):
             self.send_error(404)
             return
+        if not authorized(self):
+            return self.send_error(404)
         titles = self.server.get("tls_titles" if item.get("tls_host") else "xhttp_titles" if item.get("xhttp_port") else "titles")
         self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles,
                           item.get("usage"), item.get("scope"))
@@ -393,14 +399,69 @@ def preview(path):
             server.handle_request()
 
 
-def share_worker(channel, standalone=False):
-    # The privileged side accepts just one opaque ID. HTTP parsing and responses
+
+BINDINGS = Path("/var/lib/az-hub-hwid")
+
+
+def bind_once(rule, digest, register):
+    """Atomic first writer wins, even across concurrent socket activations."""
+    nonce = rule["nonce"]
+    if not re.fullmatch("[a-f0-9]{64}", nonce) or not re.fullmatch("[a-f0-9]{64}", digest):
+        return False
+    if "digest" in rule:
+        return secrets.compare_digest(rule["digest"], digest)
+    path = BINDINGS / nonce
+    if register and not path.exists():
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=BINDINGS, delete=False) as tmp:
+            try:
+                tmp.write(digest.encode("ascii"))
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                try:
+                    os.link(tmp.name, path)
+                except FileExistsError:
+                    pass
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    return path.is_file() and secrets.compare_digest(path.read_bytes(), digest.encode("ascii"))
+
+
+def authorized(handler):
+    rule = handler.server.get("_bindings", {}).get(handler.path)
+    if not rule:
+        return True
+    headers = handler.headers.get_all("X-HWID", [])
+    if len(headers) != 1 or not re.fullmatch(r"[A-Za-z0-9._:@+/=-]{1,256}", headers[0]):
+        return False
+    nonce = rule["nonce"]
+    digest = hashlib.sha256((nonce + "\0" + headers[0]).encode("ascii")).hexdigest()
+    channel = handler.server.get("_binding_channel")
+    if not channel:
+        return False
+    try:
+        channel.sendall((("!" if handler.command == "GET" else "?") + nonce + digest).encode("ascii"))
+        return channel.recv(1) == b"1"
+    except OSError:
+        return False
+
+def share_worker(channel, standalone=False, bindings=None, shared=True):
+    # The privileged side accepts an opaque ID or a known binding and digest. HTTP parsing and responses
     # stay in the unprivileged child. No request-controlled filename or command.
     with channel:
         channel.settimeout(6)
         try:
             with channel.makefile("rb") as stream:
-                raw = stream.read(64)
+                first = stream.read(1)
+                if first in (b"!", b"?"):
+                    rule = (bindings or {}).get(stream.read(64).decode("ascii"))
+                    digest = stream.read(64).decode("ascii")
+                    if rule and bind_once(rule, digest, first == b"!"):
+                        channel.sendall(b"1")
+                    return
+                if not shared:
+                    return
+                raw = first + stream.read(63)
             if not re.fullmatch(b"[a-f0-9]{64}", raw):
                 return
             if not standalone:
@@ -417,18 +478,22 @@ def share_worker(channel, standalone=False):
 
 def serve(data, shared, standalone=False):
     import pwd
-    if shared:
+    rules = {r["nonce"]: r for r in data.get("_bindings", {}).values()}
+    if shared or rules:
         reader, writer = socket.socketpair()
         child = os.fork()
         if child:
             reader.close()
-            share_worker(writer, standalone)
+            share_worker(writer, standalone, rules, shared)
             _, status = os.waitpid(child, 0)
             return os.waitstatus_to_exitcode(status)
         writer.close()
         reader.settimeout(7)
         data["_standalone"] = standalone
-        data["_share_channel"] = reader
+        if shared:
+            data["_share_channel"] = reader
+        if rules:
+            data["_binding_channel"] = reader
     import page_style
     data["_appearance"] = page_style.for_request()
     nobody = pwd.getpwnam("nobody")
@@ -440,7 +505,7 @@ def serve(data, shared, standalone=False):
             conn.settimeout(5)
             Feed(conn, ("127.0.0.1", 0), data)
     finally:
-        if shared:
+        if shared or rules:
             reader.close()
     return 0
 

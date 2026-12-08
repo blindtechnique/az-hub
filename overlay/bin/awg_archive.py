@@ -158,7 +158,7 @@ def decrypt(file, tmp):
     return plain
 
 
-def index(folder):
+def index(folder, project=PROJECT):
     result = {}
     for path in sorted(folder.rglob("*")):
         rel = path.relative_to(folder).as_posix()
@@ -172,7 +172,7 @@ def index(folder):
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 digest.update(chunk)
         result[rel] = [digest.hexdigest(), bool(path.stat().st_mode & 0o111)]
-    return json.dumps(dict(version=1, project=PROJECT, files=result), sort_keys=True).encode()
+    return json.dumps(dict(version=1, project=project, files=result), sort_keys=True).encode()
 
 
 def signature(key, data):
@@ -181,15 +181,15 @@ def signature(key, data):
     return hmac.digest(secret, data, "sha256").hex()
 
 
-def seal(folder, key):
+def seal(folder, key, project=PROJECT):
     if not key.exists():
         atomic(key, os.urandom(32))
-    data = index(folder)
+    data = index(folder, project)
     (folder / "INDEX.json").write_bytes(data)
     (folder / "SIGNATURE").write_text(signature(key, data))
 
 
-def unpack(file, folder, trusted_key=None):
+def unpack(file, folder, trusted_key=None, *, project=PROJECT, roots=ROOTS):
     folder.mkdir(mode=0o700)
     seen = set()
     total = 0
@@ -210,7 +210,7 @@ def unpack(file, folder, trusted_key=None):
                         and (entry.isdir() or entry.isreg()) and 0 <= entry.size <= LIMIT
                         and total <= LIMIT and len(seen) < 100000 and len(rel.parts) <= 32
                         and not re.search(r"[\x00-\x1f\x7f]", entry.name)
-                        and (rel.parts[0] in ROOTS or str(rel) in ("MANIFEST", "INDEX.json", "SIGNATURE")),
+                        and (rel.parts[0] in roots or str(rel) in ("MANIFEST", "INDEX.json", "SIGNATURE")),
                         "Недопустимый путь, тип или размер в архиве")
                 seen.add(rel)
                 path = folder / rel
@@ -223,14 +223,15 @@ def unpack(file, folder, trusted_key=None):
                     if entry.mode & 0o111:
                         path.chmod(0o700)
     manifest = (folder / "MANIFEST").read_text()
-    require(manifest.startswith(PROJECT + " backup "), "Архив другого проекта")
-    if trusted_key or (folder / "INDEX.json").exists() or "format=1" in manifest:
-        data = index(folder)
+    require(manifest.startswith(project + " backup "), "Архив другого проекта")
+    if project != PROJECT or trusted_key or (folder / "INDEX.json").exists() or "format=1" in manifest:
+        data = index(folder, project)
         require((folder / "INDEX.json").read_bytes() == data, "Нарушена целостность архива")
         if trusted_key:
             require(trusted_key.is_file() and (folder / "SIGNATURE").is_file() and
                     hmac.compare_digest(signature(trusted_key, data), (folder / "SIGNATURE").read_text()),
-                    "Бот принимает только подписанные копии этого сервера. Старые копии импортируйте через SSH.")
+                    "Бот принимает только подписанные копии этого сервера. Старые копии импортируйте через SSH."
+                    if project == PROJECT else "Подпись архива AZ-Hub не соответствует этому серверу.")
     else:
         log("Импорт старого архива без контрольных сумм. Проверьте источник и список клиентов.")
 
@@ -262,16 +263,22 @@ def include_legacy_bot(state, unit):
                       "AWG_BOT_ADMINS": setting(text, "Environment=AWG_BOT_ADMINS")})
 
 
-def snapshot(folder, etc, dest):
+def snapshot(folder, etc, dest, *, hub_only=False, include=None):
     config = folder / "amneziawg"
     state = folder / STATE
     for path in (config, state, folder / CLIENTS):
         path.mkdir(parents=True, exist_ok=True)
     for item in etc.iterdir():
+        if include is not None and item.name not in include:
+            continue
         if item.suffix in (".conf", ".env", ".v3", ".meta") or item.name == "server_host":
             copy(item, config / item.name)
     if (dest / "clients").exists():
         copy(dest / "clients", folder / CLIENTS)
+    if hub_only:
+        if (dest / "expiry.tsv").exists():
+            copy(dest / "expiry.tsv", state / "expiry.tsv")
+        return
     # Keep metadata in the private backup. Restoring an older AWG snapshot
     # must never republish notes that the administrator subsequently hid.
     for name in ("expiry.tsv", "install-state.env", "bot.env", "client-registry.json"):
@@ -491,7 +498,7 @@ def changes(folder, etc, dest, args):
         yield saved, live
     bot = env(saved if args.restore_bot else live)
     settings = state / "install-state.env"
-    if settings.exists() or (dest / settings.name).exists():
+    if not getattr(args, "hub_only", False) and (settings.exists() or (dest / settings.name).exists()):
         if not settings.exists():
             copy(dest / settings.name, settings)
         env(settings)
@@ -514,6 +521,8 @@ def changes(folder, etc, dest, args):
     yield exports, dest / "clients"
     ledger = state / "expiry.tsv"
     yield ledger if ledger.exists() else None, dest / ledger.name
+    if getattr(args, "hub_only", False):
+        return
     if (state / "stats.db").exists():
         for ext in ("-wal", "-shm", "-journal"):
             yield None, dest / ("stats.db" + ext)
@@ -599,7 +608,7 @@ def saved_endpoints(folder, dest, plan, slots, args):
                 "Раздайте файлы заново после восстановления.")
 
 
-def apply(folder, etc, dest, args):
+def apply(folder, etc, dest, args, *, finish=None):
     require(not Path("/var/lib/az-awg2-update/pending.json").exists(),
             "Сначала завершите откат обновления AWG")
     config = folder / "amneziawg"
@@ -678,6 +687,7 @@ def apply(folder, etc, dest, args):
     if lost or gained or changed_terms:
         log(f"Уйдут или изменятся {lost}. Вернутся или изменятся {gained}. "
             "Проверьте, нет ли ранее отозванного доступа.")
+        require(not getattr(args, "preserve_clients", False), "Откат изменит клиентов AWG или их сроки")
         require(args.accept_clients or args.plan, "Подтвердите список через SSH флагом --accept-clients")
     for iface, (unit, port, svc, version) in services.items():
         log(f"{svc} · {iface} · UDP {port} · {unit} · профиль {version}")
@@ -690,7 +700,7 @@ def apply(folder, etc, dest, args):
     etc.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
     # Only after validation and --plan. Save the real pre-restore PKI in the undo vault.
-    previous_pki = current_pki()
+    previous_pki = PKI if getattr(args, "hub_only", False) else current_pki()
     if previous_pki != PKI and (folder / "openvpn/easyrsa3").is_dir():
         previous_pki.rename(PKI)
     marker = etc / ".restore-in-progress"
@@ -723,20 +733,30 @@ def apply(folder, etc, dest, args):
             run("systemctl", "enable", unit)
             run("systemctl", "restart", unit)
             run("systemctl", "is-active", "--quiet", unit)
-        restart_extra(plan)
+        if not getattr(args, "hub_only", False):
+            restart_extra(plan)
         for iface, (_, port, _, _) in services.items():
             verify_live(etc, iface, port)
+        if finish is not None:
+            finish()
     except BaseException:
         log("Ошибка восстановления. Возвращаю файлы. Проверьте службы и повторите восстановление.")
+        recovered = True
         for src, dst in reversed(undo[:applied]):
             try:
                 replace(src, dst)
             except (ValueError, OSError) as exc:
+                recovered = False
                 log(f"Не удалось вернуть {dst} из {vault}: {exc}")
         for unit, enabled, running in reversed(touched):
-            subprocess.run(["systemctl", "enable" if enabled else "disable", unit])
-            subprocess.run(["systemctl", "restart" if running else "stop", unit])
-        if touched:
+            recovered &= subprocess.run(["systemctl", "enable" if enabled else "disable", unit]).returncode == 0
+            recovered &= subprocess.run(["systemctl", "restart" if running else "stop", unit]).returncode == 0
+        if recovered and getattr(args, "hub_only", False):
+            for iface, (unit, port, _, _) in services.items():
+                if status(unit, "is-active"):
+                    verify_live(etc, iface, port)
+            marker.unlink()
+        if touched and not getattr(args, "hub_only", False):
             try:
                 restart_extra(local)
             except (ValueError, OSError, subprocess.CalledProcessError):

@@ -341,6 +341,9 @@ EOF
         die "Не удалось записать peer"
     fi
     activate_saved "$name" "$svc"
+    if [ "${device_expected:-}" = new ]; then
+        echo "AZ_DEVICE_REF=$(device_ref "$svc" "$cpub")"
+    fi
     log "Клиент '$name' ($svc)${note} создан:"
     log "  conf : $conf"
     if [ -f "${outdir}/${svc}-${name}.conf.png" ]; then
@@ -358,6 +361,17 @@ EOF
 }
 
 # ── удалить клиента ──────────────────────────────────────────────────────────
+device_ref() {
+    local svc="$1" cpub="$2" source mode
+    mode="${svc%%[0-9]*}"
+    case "$svc" in
+        *31) source=awg31 ;;
+        *3) source=awg3 ;;
+        *) source=awg2 ;;
+    esac
+    python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.dumps(sys.argv[1:],separators=(",",":")).encode()).hexdigest())' "$source/$mode" "$cpub"
+}
+
 del_client() {
     local name="$1" svc="${2:-antizapret}"
     resolve_service "$svc"
@@ -378,6 +392,11 @@ del_client() {
         || die "не удалось вывести публичный ключ клиента из '$conf'"
     [ -n "$cpub" ] || die "пустой публичный ключ клиента ('$conf') — серверный конфиг не трогаю"
     valid_name "$name" || return 1
+    if [ -n "${device_expected:-}" ]; then
+        local actual
+        actual="$(device_ref "$svc" "$cpub")" || return 1
+        [ "$actual" = "$device_expected" ] || die "Ключ устройства изменился"
+    fi
     python3 "$STATE_TOOL" remove "$SERVER_CONF" "$cpub" || return 1
     if awg set "$IFACE" peer "$cpub" remove 2>/dev/null; then
         local peers
@@ -544,6 +563,17 @@ expire_check() {
     done < "$EXPIRY_FILE"
     return "$rc"
 }
+
+device_expected=""
+if [ "${1:-}" = --device-key ]; then
+    device_expected="${2:-}"
+    shift 2
+    case "${1:-}" in
+        add) [ "$device_expected" = new ] || die "Ожидается новый ключ" ;;
+        del) [[ "$device_expected" =~ ^[a-f0-9]{64}$ ]] || die "Нужен отпечаток ключа" ;;
+        *) die "Недопустимая операция устройства" ;;
+    esac
+fi
 
 # Замок берётся на уровне диспетчера, а не внутри функций: expire_check зовёт
 # del_client, и второй flock на том же файле дал бы самодедлок.
