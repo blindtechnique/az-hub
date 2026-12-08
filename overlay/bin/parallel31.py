@@ -217,7 +217,7 @@ def deploy(stack, dest, bindir):
 
 
 def branch_name():
-    branch = os.environ.get("AWG_REPO_BRANCH") or "alpha"
+    branch = os.environ.get("AWG_REPO_BRANCH") or "main"
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
         raise ValueError("Недопустимое имя ветки")
     return branch

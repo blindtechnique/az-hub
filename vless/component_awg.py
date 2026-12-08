@@ -134,7 +134,7 @@ def deploy_tools(stack, two):
             stack.callback(link.unlink, missing_ok=True)
         require(link.resolve() == (dest / script).resolve(), "Обнаружена другая команда управления AWG")
     if not (dest / ".layer-branch").exists():
-        aw.replace(stack, dest / ".layer-branch", b"alpha\n", 0o644)
+        aw.replace(stack, dest / ".layer-branch", b"main\n", 0o644)
     if not os.path.lexists(aw.BIN / "az-awg2-update"):
         aw.replace(stack, aw.BIN / "az-awg2-update", (ROOT / "update.sh").read_bytes(), 0o755)
     stack.callback(aw.run, "systemctl", "daemon-reload")

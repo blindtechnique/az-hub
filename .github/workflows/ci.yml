@@ -74,7 +74,11 @@ jobs:
           "$RUNNER_TEMP/testa/bin/python" tests/testa_quic.py
 
       - name: Проверить команды стабильного канала
-        run: python3 tests/main_readme.py > "$RUNNER_TEMP/README.main.md"
+        run: |
+          python3 tests/main_readme.py > "$RUNNER_TEMP/README.main.md"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            diff -u README.md "$RUNNER_TEMP/README.main.md"
+          fi
 
       - name: Приёмка
         run: bash tests/run.sh

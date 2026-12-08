@@ -81,30 +81,29 @@ else
 fi
 
 head_ "2. Предикаты установщика отвечают правдой"
-PRED="$(sed -n '/^RESERVED_PORTS=/p;/^port_reserved()/p;/^port_busy()/,/^}$/p' install.sh)"
-if [ -z "$PRED" ]; then
-    bad "не нашли port_reserved/port_busy" "мерить нечего"
-else
-    d="$WORK/sspred"; mk_ss "$d" 0 51820
-    out="$(PATH="$d:$PATH" bash -c "set -euo pipefail; $PRED
-        for p in 53 51820 33333; do
-            if port_reserved \"\$p\"; then echo \"\$p=резерв\"
-            elif port_busy \"\$p\"; then echo \"\$p=занят\"
-            else echo \"\$p=свободен\"; fi
-        done" 2>&1)" || out="ОТКАЗ:$?"
-    case "$out" in
-        *"53=резерв"*) ok "зарезервированный порт распознан" ;;
-        *) bad "резервный порт не распознан" "вышло «$out»" ;;
-    esac
-    case "$out" in
-        *"51820=занят"*) ok "занятый порт распознан" ;;
-        *) bad "занятый порт назван свободным" "вышло «$out»" ;;
-    esac
-    case "$out" in
-        *"33333=свободен"*) ok "свободный порт не оболган" ;;
-        *) bad "свободный порт назван занятым" "вышло «$out»" ;;
-    esac
-fi
+PRED="$(sed -n '/^RESERVED_PORTS=/p;/^check_new_udp_port()/,/^}$/p' install.sh)"
+# ss filters the requested source port itself. A failed query must stop setup.
+check_udp() (
+    set -euo pipefail
+    eval "$PRED"
+    ss() {
+        case "$*" in
+            "-Huan sport = :51820") echo occupied ;;
+            "-Huan sport = :33333") return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    check_new_udp_port "$1"
+)
+for pair in 53:1 51820:1 33333:0 33334:2; do
+    rc=0
+    check_udp "${pair%:*}" 2>/dev/null || rc=$?
+    if [ "$rc" = "${pair#*:}" ]; then
+        ok "UDP $pair"
+    else
+        bad "UDP $pair" "код $rc"
+    fi
+done
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "3. Из полностью занятого диапазона порт не выдаётся"
@@ -272,11 +271,7 @@ if grep -q '576' install.sh && grep -q '1500' install.sh; then
 else
     bad "в установщике нет диапазона MTU" "--mtu 60 снова доедет до генератора"
 fi
-if grep -q 'вне диапазона 576-1500' install.sh; then
-    ok "и говорит, что взял вместо введённого"
-else
-    bad "подмена MTU в диалоге происходит молча"
-fi
+# Повторный запрос после неверного MTU проверяет PTY в test_install_components.py.
 
 # Проверка статическая: убеждаемся, что рубежа с диапазоном там НЕТ.
 for f in "$INTEG" overlay/bin/awg-obfuscation.sh; do

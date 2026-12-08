@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import pty
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -46,7 +47,7 @@ collect_choices() {
 awg_layer() { echo awg >>"$TRACE"; return "${AWG_RC:-0}"; }
 menu_existing() { echo existing >>"$TRACE"; exit 0; }
 update_layer() { echo update >>"$TRACE"; }
-plan_entry() { echo plan >>"$TRACE"; }
+plan_entry() { echo plan >>"$TRACE"; echo "$REPO_BRANCH" > "$TRACE.channel"; }
 main
 """)
 
@@ -60,7 +61,7 @@ main
             run = subprocess.run(
                 ["bash", "install.sh", *args], cwd=self.root, start_new_session=True,
                 stdin=slave if answers is not None else subprocess.DEVNULL,
-                env=dict(os.environ, TRACE=str(trace), AWG_REPO_BRANCH="alpha", **env),
+                env={**os.environ, "TRACE":str(trace), "AWG_REPO_BRANCH":"alpha", **env},
                 capture_output=True, text=True, timeout=6,
             )
         finally:
@@ -68,6 +69,50 @@ main
             os.close(master)
         self.assertEqual(run.returncode, rc, run.stdout + run.stderr)
         return trace.read_text().splitlines()
+
+    def test_install_channel(self):
+        def channel(explicit=""):
+            self.assertEqual(self.launch(None, "--plan", AWG_REPO_BRANCH=explicit), ["plan"])
+            return (self.root / "trace.channel").read_text().strip()
+
+        self.assertEqual(channel(), "main")
+        saved = self.root / "opt/antizapret-awg/.layer-branch"
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text("alpha\n")
+        self.assertEqual(channel(), "alpha")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.root, check=True)
+        self.assertEqual(channel(), "main")
+        self.assertEqual(channel("alpha"), "alpha")
+
+    def test_invalid_args_stop_before_plan_or_install(self):
+        for args in (("--awg", "3.2"), ("--awg", "3.2", "--plan"),
+                     ("--awg-ports", "1234,5555,2345"), ("--awg3-ports", ""),
+                     ("--awg3-ports", "1234,65536", "--plan"),
+                     ("--awg-ports", "1234,2345", "--awg3-ports", "3456,2345"),
+                     ("--update", "--remove-bot")):
+            with self.subTest(args=args):
+                self.assertEqual(self.launch(None, *args, rc=2), [])
+        self.assertEqual(self.launch(None, "--awg", "2.0"), ["choose 2", "awg"])
+
+    def test_new_udp_ports(self):
+        for flag in ("--awg-ports", "--awg3-ports"):
+            self.assertEqual(self.launch(None, flag, "51443,34567", "--plan", rc=2), [])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+                busy.bind(("127.0.0.1", 0))
+                port = busy.getsockname()[1]
+                other = 34568 if port == 34567 else 34567
+                self.assertEqual(self.launch(None, flag, f"{port},{other}", rc=2), [])
+                self.assertEqual(self.launch(None, flag, f"{other},{port}", "--plan", rc=2), [])
+                self.assertEqual(busy.getsockname()[1], port)
+
+    def test_typos_retry_or_cancel(self):
+        self.assertEqual(self.launch("2\nn\n" + "9\n" * 5, REAL_CHOICES="1", rc=2), ["choose 3"])
+        state = self.root / "opt/antizapret-awg/install-state.env"
+        self.assertFalse(state.exists())
+        self.assertEqual(self.launch("2\nn\n1 2\n99\n4\n3\n2\n4\n1501\n1288\n1\nn\n",
+                                     REAL_CHOICES="1"), ["choose 3", "awg"])
+        self.assertIn("AWG_MTU='1288'", state.read_text())
+        self.assertIn("AWG_PRESET3='high'", state.read_text())
 
     def test_all_combinations(self):
         for number, version in enumerate(("2", "3", "both"), 1):

@@ -91,11 +91,12 @@ chk("main-установка остаётся на main",
     run("", MAIN_URL, HEADS["main"]), ("main", False, True, "main"))
 
 print("\n== Восстанавливать нечего: прежнее поведение ===========================")
-chk("нет ни файла, ни URL — alpha", run("", "", HEADS["alpha"]),
-    ("alpha", False, True, "-"))
-chk("мусор вместо URL", run("", "AWG_INSTALL_SH_URL=", HEADS["alpha"]),
-    ("alpha", False, True, "-"))
+chk("нет ни файла, ни URL — main", run("", "", HEADS["main"]),
+    ("main", False, True, "-"))
+chk("мусор вместо URL", run("", "AWG_INSTALL_SH_URL=", HEADS["main"]),
+    ("main", False, True, "-"))
 
+chk("сохранённая alpha остаётся на alpha", run("alpha", MAIN_URL, HEADS["alpha"]), ("alpha", False, True, "alpha"))
 chk("локальная сборка не является отставшим коммитом", run("alpha", "", "local-439da74c2c0d"),
     ("alpha", False, False, "alpha"))
 chk("полный SHA совпадает с коротким", run("alpha", "", HEADS["alpha"] + "f"*28),

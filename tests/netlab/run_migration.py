@@ -37,7 +37,11 @@ def main():
                           "-v", str(args.segno.resolve(strict=True))+":/segno.whl:ro",
                           "-w", "/tmp", args.image, "bash", "-ec", start, capture_output=True, text=True).stdout.strip()
             stack.callback(docker, "rm", "-f", host)
-            docker("exec", host, "systemctl", "is-system-running", "--wait")
+            # Docker can accept exec before PID 1 has opened its private bus.
+            docker("exec", host, "bash", "-ec",
+                   "for i in {1..100}; do test ! -S /run/systemd/private || "
+                   "exec systemctl is-system-running --wait; sleep .2; done; "
+                   "echo 'systemd bus did not start' >&2; exit 1")
             exercise(host, "stock", "awg31", "awg2", "vless", "page")
             return host
 

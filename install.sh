@@ -115,7 +115,7 @@ fi
 if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
     REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
 fi
-REPO_BRANCH="${REPO_BRANCH:-alpha}"
+REPO_BRANCH="${REPO_BRANCH:-main}"
 [[ "$REPO_BRANCH" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || exit 2
 export AWG_REPO_BRANCH="$REPO_BRANCH"
 echo "Канал установки: $REPO_BRANCH" >&2
@@ -184,8 +184,8 @@ while [ $# -gt 0 ]; do
         --uninstall) UNINSTALL=1; shift ;;
         --bot-token) CLI_BOT_TOKEN="$2"; shift 2 ;;
         --bot-admins) CLI_BOT_ADMINS="$2"; shift 2 ;;
-        --awg-ports) CLI_PORTS="$2"; shift 2 ;;
-        --awg3-ports) CLI_PORTS3="$2"; shift 2 ;;
+        --awg-ports) CLI_PORTS="${2:-}"; [[ -n "$CLI_PORTS" ]] || { echo "--awg-ports требует два порта" >&2; exit 2; }; shift 2 ;;
+        --awg3-ports) CLI_PORTS3="${2:-}"; [[ -n "$CLI_PORTS3" ]] || { echo "--awg3-ports требует два порта" >&2; exit 2; }; shift 2 ;;
         --awg31) CLI_TRAILERS=on; CLI_COOKIES=on; shift ;;
         --random-trailers|--disable-cookies)
             case "${2:-}" in on|off|omit) ;; *) echo "$1 ожидает on, off или omit" >&2; exit 2 ;; esac
@@ -195,7 +195,14 @@ while [ $# -gt 0 ]; do
         --template3) CLI_TEMPLATE3="$2"; shift 2 ;;
         --no-bot) NO_BOT=1; shift ;;
         --reconfigure) RECONFIGURE=1; shift ;;
-        --awg) CLI_AWG_VER="$2"; [ "$CLI_AWG_VER" != 3.1 ] || CLI_AWG_VER=3; shift 2 ;;
+        --awg)
+            case "${2:-}" in
+                2|2.0) CLI_AWG_VER=2 ;;
+                3|3.1) CLI_AWG_VER=3 ;;
+                both) CLI_AWG_VER=both ;;
+                *) echo "--awg ожидает 2, 3.1 или both" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
         --preset) CLI_PRESET="$2"; shift 2 ;;
         --template) CLI_TEMPLATE="$2"; shift 2 ;;
         --fp) CLI_FP="$2"; shift 2 ;;
@@ -224,18 +231,20 @@ layer_installed() { [ -f /etc/amnezia/amneziawg/services.env ]; }
 # зарезервировано ванилью: WG 51443/51080, «-am» редирект 52443/52080, резерв WG
 # 540/580, резерв OpenVPN 80/443/504/508, реальный OpenVPN 50080/50443, 1194, 53, 22
 RESERVED_PORTS="22 53 80 443 504 508 540 580 1194 50080 50443 51080 51443 52080 52443"
-# Обе проверки — предикаты, то есть их код возврата и есть ответ. Труба с
-# `grep -q` для этого не годится: под pipefail она отдаёт 141, когда
-# совпадение нашлось в начале длинного вывода, и «порт занят» читается как
-# «свободен». Сравниваем подстановкой по строке.
-port_reserved() { case " $RESERVED_PORTS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-port_busy() {
-    # Поле с конца и `|| true` — по тем же причинам, что в busy_ports
-    # интеграции; до этой правки здесь стояло $5, колонка Peer, и предикат
-    # отвечал «свободен» на любой порт, включая занятый.
-    local busy
-    busy="$(ss -lunH 2>/dev/null | awk '{print $(NF-1)}' | grep -oE '[0-9]+$' | sort -u || true)"
-    case $'\n'"$busy"$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; *) return 1 ;; esac
+check_new_udp_port() {
+    local listeners
+    case " $RESERVED_PORTS " in
+        *" $1 "*) echo "UDP $1 зарезервирован. Выберите другой порт." >&2; return 1 ;;
+    esac
+    if ! listeners="$(ss -Huan "sport = :$1")"; then
+        echo "Не удалось проверить UDP $1 через ss. Установка отменена." >&2
+        exit 2
+    fi
+    if [[ -n "$listeners" ]]; then
+        echo "UDP $1 уже занят. Выберите другой порт." >&2
+        return 1
+    fi
+    return 0
 }
 valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
@@ -335,24 +344,27 @@ ask_yn() {  # ask_yn "<вопрос>" <default: y|n> → 0 если да
 
 # Выбор пункта меню: принимаем только перечисленные варианты.
 ask_pick() {  # ask_pick <имя_переменной> <дефолт> "<допустимые через пробел>"
-    local __var="$1" def="$2" allowed="$3" v src=/dev/stdin tries=0
-    has_tty && src=/dev/tty
+    # main already connects stdin to the terminal for interactive installs.
+    local __var="$1" def="$2" allowed="$3" v tries=0
     while :; do
         v=""
-        read -rp "Выбор [$def]: " v < "$src" || v="$def"
-        v="$(printf '%s' "$v" | tr -d '[:space:]\r')"
+        if ! read -rp "Выбор [$def]: " v; then
+            echo "Ввод прерван. Установка отменена." >&2
+            return 2
+        fi
+        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "$v" ] && v="$def"
         # Без трубы: `printf | grep -q` под pipefail отдаёт 141, когда
         # совпадение нашлось в начале длинного вывода. Здесь список короткий и
         # до беды не доходило, но класс тот же — и держать исключение из
         # правила дороже, чем его убрать.
-        if [ -n "$v" ] && case " $allowed " in *" $v "*) true ;; *) false ;; esac; then
+        if [[ "$v" =~ ^[0-9]+$ ]] && case " $allowed " in *" $v "*) true ;; *) false ;; esac; then
             printf -v "$__var" '%s' "$v"; return 0
         fi
         tries=$((tries + 1))
         if [ "$tries" -ge 5 ]; then
-            log "внятного выбора нет — беру вариант по умолчанию: $def"
-            printf -v "$__var" '%s' "$def"; return 0
+            echo "Пять неверных ответов. Установка отменена." >&2
+            return 2
         fi
         printf '    Допустимые варианты: %s. Enter — %s.\n' "$allowed" "$def" >&2
     done
@@ -365,7 +377,7 @@ ask_valid() {  # ask_valid <имя_переменной> "<подсказка>" 
     while :; do
         v=""
         read -rp "$q" v < "$src" || v="$def"
-        v="$(printf '%s' "$v" | tr -d '[:space:]\r')"
+        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "$v" ] && v="$def"
         if [ -n "$v" ] && [[ "$v" =~ $re ]]; then
             printf -v "$__var" '%s' "$v"; return 0
@@ -378,7 +390,7 @@ ask_valid() {  # ask_valid <имя_переменной> "<подсказка>" 
 
 parse_cli_ports() {  # "1234,5678" → AZ_PORT_CHOICE/VPN_PORT_CHOICE
     AZ_PORT_CHOICE="${CLI_PORTS%%,*}"; VPN_PORT_CHOICE="${CLI_PORTS##*,}"
-    if ! valid_port "$AZ_PORT_CHOICE" || ! valid_port "$VPN_PORT_CHOICE" \
+    if [[ ! "$CLI_PORTS" =~ ^[0-9]+,[0-9]+$ ]] || ! valid_port "$AZ_PORT_CHOICE" || ! valid_port "$VPN_PORT_CHOICE" \
         || [ "$AZ_PORT_CHOICE" = "$VPN_PORT_CHOICE" ]; then
         log "❌ --awg-ports: нужно два разных порта 1-65535 через запятую, напр. 34567,45678"
         exit 2
@@ -387,7 +399,7 @@ parse_cli_ports() {  # "1234,5678" → AZ_PORT_CHOICE/VPN_PORT_CHOICE
 
 parse_cli_ports3() {  # "1234,5678" → AZ3_PORT_CHOICE/VPN3_PORT_CHOICE
     AZ3_PORT_CHOICE="${CLI_PORTS3%%,*}"; VPN3_PORT_CHOICE="${CLI_PORTS3##*,}"
-    if ! valid_port "$AZ3_PORT_CHOICE" || ! valid_port "$VPN3_PORT_CHOICE" \
+    if [[ ! "$CLI_PORTS3" =~ ^[0-9]+,[0-9]+$ ]] || ! valid_port "$AZ3_PORT_CHOICE" || ! valid_port "$VPN3_PORT_CHOICE" \
         || [ "$AZ3_PORT_CHOICE" = "$VPN3_PORT_CHOICE" ]; then
         log "❌ --awg3-ports: нужно два разных порта 1-65535 через запятую, напр. 34567,45678"
         exit 2
@@ -412,10 +424,7 @@ ask_port() {  # ask_port <подпись> <исключить> → PORT_ANSWER (
         case " $excl ${AZ_PORT_CHOICE:-} ${VPN_PORT_CHOICE:-} ${AZ3_PORT_CHOICE:-} ${VPN3_PORT_CHOICE:-} " in
             *" $p "*) echo "    Совпадает с другим портом AWG"; continue ;;
         esac
-        if port_reserved "$p" || port_busy "$p"; then
-            echo "    Порт занят или зарезервирован AntiZapret. Выберите другой."
-            continue
-        fi
+        check_new_udp_port "$p" || continue
         PORT_ANSWER="$p"; return
     done
 }
@@ -497,7 +506,7 @@ collect_choices() {
         ask_pick VER_CHOICE "$_def" "1 2 3"
         case "$VER_CHOICE" in 1) AWG_VER=2 ;; 2) AWG_VER=3 ;; *) AWG_VER=both ;; esac
     fi
-    case "$AWG_VER" in 2|3|both) ;; *) log "неизвестное значение --awg '$AWG_VER', беру both"; AWG_VER=both ;; esac
+    case "$AWG_VER" in 2|3|both) ;; *) log "Неизвестная версия AWG. Установка отменена."; exit 2 ;; esac
 
     if [ -n "$CLI_PRESET" ]; then
         # Не спрашивали — не меняем. Все диалоги — обфускация, мимикрия, браузер,
@@ -527,7 +536,7 @@ collect_choices() {
         if [ "${1:-}" != first-menu ] || [ "$AWG_VER" != 3 ]; then
             echo "  Обфускация AmneziaWG 2.0 — интенсивность"
             echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
-            read -rp "Выбор [3]: " x; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
+            ask_pick x 3 "1 2 3 4 5"; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
         fi
         # У слоя 3.1 свой профиль.
         if [ "$AWG_VER" != 2 ]; then
@@ -536,7 +545,7 @@ collect_choices() {
             echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
             echo "   ⚠️ router и low — БЕЗ header protection, паддинга и таймингов:"
             echo "      Для полного набора функций 3.1 выберите medium или выше."
-            read -rp "Выбор [3]: " x3
+            ask_pick x3 3 "1 2 3 4 5"
             case "${x3:-3}" in 1) PRESET3=router;;2) PRESET3=low;;4) PRESET3=high;;5) PRESET3=paranoid;;*) PRESET3=medium;; esac
             case "$PRESET3" in
                 router|low)
@@ -545,28 +554,26 @@ collect_choices() {
         fi
         echo "  Мимикрия (под что маскировать): 0)авто 1)quic 2)tls 3)web 4)voip 5)dns 6)mixed"
         echo "   не уверен — '3) web'"
-        read -rp "Выбор [0]: " y; case "${y:-0}" in 1) TEMPLATE=quic;;2) TEMPLATE=tls;;3) TEMPLATE=web;;4) TEMPLATE=voip;;5) TEMPLATE=dns;;6) TEMPLATE=mixed;;*) TEMPLATE="";; esac
+        ask_pick y 0 "0 1 2 3 4 5 6"; case "${y:-0}" in 1) TEMPLATE=quic;;2) TEMPLATE=tls;;3) TEMPLATE=web;;4) TEMPLATE=voip;;5) TEMPLATE=dns;;6) TEMPLATE=mixed;;*) TEMPLATE="";; esac
         echo "  Профиль браузера: 1) chrome  2) firefox  3) safari"
-        read -rp "Выбор [1]: " z; case "${z:-1}" in 2) FP=firefox;;3) FP=safari;;*) FP=chrome;; esac
+        ask_pick z 1 "1 2 3"; case "${z:-1}" in 2) FP=firefox;;3) FP=safari;;*) FP=chrome;; esac
         echo
         echo "  MTU (шаблоны): 1) авто/1320 [реком. для AWG 2.0]  2) 1420 (макс.)"
         echo "                 3) 1280 (мобильные/узкие линки)  4) свой"
-        read -rp "  Выбор [1]: " mt; case "${mt:-1}" in
-            2) MTU=1420;; 3) MTU=1280;; 4) read -rp "    Введи MTU: " MTU;; *) MTU=1320;;
+        ask_pick mt 1 "1 2 3 4"; case "${mt:-1}" in
+            2) MTU=1420;; 3) MTU=1280;;
+            4)
+                while :; do
+                    read -rp "    Введите MTU (576–1500): " MTU || return 2
+                    if [[ "$MTU" =~ ^[1-9][0-9]{2,3}$ ]] && (( MTU >= 576 && MTU <= 1500 )); then break; fi
+                    echo "    Введите целое число от 576 до 1500." >&2
+                done ;;
+            *) MTU=1320;;
         esac
-        # Проверяем то, что человек только что набрал в диалоге. Здесь не
-        # отказ, а откат к дефолту — но вслух: молчаливая подмена уводила с
-        # не тем MTU, и узнавалось это по неработающим клиентам. Сохранённое
-        # значение существующего сервера этой веткой не проходит и не
-        # трогается — там менять MTU опаснее, чем оставить как есть.
-        if ! { [[ "$MTU" =~ ^[0-9]+$ ]] && [ "$MTU" -ge 576 ] && [ "$MTU" -le 1500 ]; }; then
-            echo "    MTU «$MTU» вне диапазона 576-1500 — беру 1320"
-            MTU=1320
-        fi
         echo
         echo "  Домен для мимикрии I-пакетов: 1) авто (пул доступных из РФ) [реком.]"
         echo "                                2) свой домен"
-        read -rp "  Выбор [1]: " dm; case "${dm:-1}" in
+        ask_pick dm 1 "1 2"; case "${dm:-1}" in
             2) read -rp "    Домен для мимикрии, не адрес подключения (напр. yandex.ru): " HOST;; *) HOST="";;
         esac
         if [ -f /etc/amnezia/amneziawg/services.env ]; then
@@ -1088,8 +1095,8 @@ plan_entry() {
     if [ -n "$nope" ]; then
         # Молча проигнорировать флаг нельзя: пользователь ждал бы отчёта,
         # а получил бы отчёт про другое.
-        err "--plan не умеет показывать $nope: у этой операции нет отчёта"
-        err "Запусти её без --plan — или убери $nope, чтобы увидеть план слоя"
+        log "--plan не умеет показывать $nope: у этой операции нет отчёта"
+        log "Запусти её без --plan — или убери $nope, чтобы увидеть план слоя"
         return 2
     fi
     if ! base_installed; then
@@ -1097,6 +1104,10 @@ plan_entry() {
         log "План: сначала база (--install-base, затем ручная перезагрузка),"
         log "затем запусти этот же скрипт с выбранными параметрами слоя."
         return 0
+    fi
+    if ! layer_installed && [ ! -f "$STATE" ]; then
+        if [ -n "$CLI_PORTS" ]; then parse_cli_ports; fi
+        if [ -n "$CLI_PORTS3" ]; then parse_cli_ports3; fi
     fi
     awg_layer
 }
@@ -1160,6 +1171,20 @@ install_components() {
 }
 
 main() {
+    # Validate explicit port pairs before plan, service cleanup or state writes.
+    if (( UPDATE + MIGRATE + INSTALL_BASE + UNINSTALL + INSTALL_BOT + REMOVE_BOT > 1 )); then
+        echo "Выберите одно действие установки, обновления или удаления за запуск." >&2
+        exit 2
+    fi
+    (
+        if [ -n "$CLI_PORTS" ]; then parse_cli_ports; fi
+        if [ -n "$CLI_PORTS3" ]; then parse_cli_ports3; fi
+        if ! layer_installed; then
+            for port in "${AZ_PORT_CHOICE:-}" "${VPN_PORT_CHOICE:-}" "${AZ3_PORT_CHOICE:-}" "${VPN3_PORT_CHOICE:-}"; do
+                [ -z "$port" ] || check_new_udp_port "$port" || exit 2
+            done
+        fi
+    )
     if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
         if [ "$UPDATE$MIGRATE$INSTALL_BASE$UNINSTALL$INSTALL_BOT$REMOVE_BOT" != 000000 ] ||
            { [ "$CLI_AWG_VER" != 3 ] && [ "$CLI_AWG_VER" != both ]; } ||

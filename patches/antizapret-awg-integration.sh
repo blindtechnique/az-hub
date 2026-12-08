@@ -606,7 +606,7 @@ deploy_overlay() {
     # ветку запоминаем отдельно: awg-upstream-check сравнивает ревизию именно
     # с ней, иначе установка с beta вечно «отставала» бы от main
     local branch; branch="$(git -C "$OVERLAY/.." rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    [ -n "$branch" ] && [ "$branch" != HEAD ] || branch="${AWG_REPO_BRANCH:-alpha}"
+    [ -n "$branch" ] && [ "$branch" != HEAD ] || branch="${AWG_REPO_BRANCH:-main}"
     echo "$branch" > "$DEST/.layer-branch"
     ( rev="$(git -C "$OVERLAY/.." rev-parse --short=12 HEAD 2>/dev/null)"
       [ -z "$rev" ] && rev="$(git ls-remote https://github.com/blindtechnique/az-hub.git "refs/heads/$branch" 2>/dev/null | cut -c1-12)"

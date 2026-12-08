@@ -212,7 +212,7 @@ if [ -f "$DEST/.layer-rev" ]; then
         # чиним один раз, дальше проверка читает файл напрямую
         [ -n "$branch" ] && echo "$branch" > "$DEST/.layer-branch" 2>/dev/null
     fi
-    [ -n "$branch" ] || branch=alpha
+    [ -n "$branch" ] || branch=main
     new="$(git ls-remote "https://github.com/blindtechnique/az-hub.git" "refs/heads/$branch" 2>/dev/null | cut -c1-12)"
     if ! [[ "$cur" =~ ^[[:xdigit:]]{7,40}$ ]]; then
         add_row "AZ-Hub ($branch, без сравнения)" "$cur" "${new:-?}" 0

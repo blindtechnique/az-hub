@@ -54,7 +54,7 @@ SERVICES_ENV = os.environ.get("AWG_SERVICES_ENV", "/etc/amnezia/amneziawg/servic
 STATUS_FILE = os.environ.get("AWG_UPDATE_STATUS", "/opt/antizapret-awg/az-update-status.json")
 INSTALL_SH_URL = os.environ.get(
     "AWG_INSTALL_SH_URL",
-    "https://raw.githubusercontent.com/blindtechnique/az-hub/alpha/install.sh")
+    "https://raw.githubusercontent.com/blindtechnique/az-hub/main/install.sh")
 LOG_DIR = "/var/log"
 
 if not TOKEN or not ADMINS:
@@ -3555,7 +3555,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
         txt = ("🔎 <b>Проверка обновлений (код, не списки)</b>\n\n"
                + _line("AntiZapret", az, "обнови из терминала (см. ниже)") + "\n"
-               + _line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»") + "\n\n"
+               + _line("AZ-Hub · " + html.escape(lay.get("branch", "main")), lay, "«Безопасное обновление AZ-Hub»") + "\n\n"
                "Полное обновление AntiZapret делается штатной командой в терминале "
                "сервера:\n<code>bash &lt;(wget -qO- --no-hsts --inet4-only "
                "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/main/"

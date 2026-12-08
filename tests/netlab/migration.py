@@ -111,12 +111,13 @@ def awg(kind):
         # No kernel modules on Docker Desktop. awg-quick falls back to the installed Go engine.
         component_awg.DEPS = Path("/dev/null")
     component_awg.install(component_awg.inspect(kind, "93.184.216.1", ports))
+    assert (D / ".layer-branch").read_text().strip() == "main"
     run("python3", ROOT / "overlay/bin/component_bundle.py", D / "components.pyz")
 
 
 def vless():
     os.environ["SSL_CERT_FILE"] = "/tmp/cert"
-    run("python3", ROOT / "vless/manage.py", "install", "--xray", X, "--sha256",
+    run("bash", ROOT / "install.sh", "--vless", "--xray", X, "--sha256",
         hashlib.sha256(X.read_bytes()).hexdigest(), "--host", "127.0.0.1", "--sni", "lab.test",
         "--port", "443", "--xhttp-port", "4443", "--base", "https://hub.test:8443/az")
 

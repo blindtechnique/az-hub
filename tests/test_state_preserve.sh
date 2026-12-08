@@ -83,7 +83,8 @@ run_cc() {  # run_cc <строки прежнего state или ""> <CLI_PRESET
         parse_cli_ports3() { printf 'РАЗОБРАЛИ порты3\n'; }
         # Заглушка выбора версии сообщает, ЧТО ей предложили умолчанием:
         # именно оно и было опасным — «обе сразу» на 2.0-сервере.
-        ask_pick()  { printf 'СПРОСИЛИ версию, умолчание=%s\n' "$2"
+        ask_pick()  { if [ "$1" != VER_CHOICE ]; then read -r "$1"; return; fi
+                      printf 'СПРОСИЛИ версию, умолчание=%s\n' "$2"
                       printf -v "$1" '%s' "${VER_ANSWER:-$2}"; }
         ask_port()  { PORT_ANSWER=0; }
         ask_yn()    { return 1; }
