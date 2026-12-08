@@ -15,15 +15,47 @@ import base_network as base
 
 
 class WarpPorts(unittest.TestCase):
-    def test_only_automatic_stock_interfaces(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(g, "WG", Path(d)):
+    def test_only_verified_stock_interfaces(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(g, "WG", Path(d)), patch.object(g, "AZ_SETUP", Path(d)/"setup"):
             conf = Path(d) / "warp-antizapret.conf"
             conf.write_text("[Interface]\n# ListenPort = 99\n")
             (Path(d)/"warp-vpn.conf").write_text(" ListenPort = 22 # fixed\n")
             with patch.object(g, "run", return_value="warp-antizapret 11\nwarp-vpn 22\nother 33"):
-                self.assertEqual(g.dynamic_warp(), {"warp-antizapret": 11})
+                self.assertEqual(g.warp_state()[0], {"warp-antizapret": 11, "warp-vpn": 22})
             with patch.object(g, "run", return_value="warp-antizapret 11\nother 11"):
-                self.assertEqual(g.dynamic_warp(), {})
+                self.assertEqual(g.warp_state()[0], {})
+
+    def test_upstream_reconfigure_disable_remove_and_unexpected_loss(self):
+        for name, (key, off) in g.WARP_SWITCHES.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d, \
+                    patch.object(g, "WG", Path(d)), patch.object(g, "AZ_SETUP", Path(d)/"setup"), \
+                    patch.object(g, "run") as run, patch.object(g, "listeners") as sockets, \
+                    patch.object(g, "services", return_value=[]), patch.object(g, "dns_answers", return_value=True):
+                conf = Path(d)/(name+".conf")
+                g.AZ_SETUP.write_text(key + ("=y\n" if key=="DNS_WARP" else "=2\n"))
+                def listen(actual, configured):
+                    conf.write_text(f"ListenPort = {configured}\n")
+                    run.return_value = f"{name} {actual}"
+                    sockets.return_value = {f"udp [::]:{actual}": "?", "tcp *:22": "sshd"}
+                listen(101, 101)
+                old = g.snapshot()
+                listen(102, 102)
+                g.verify(old, 1)
+                listen(103, 102)
+                with self.assertRaises(ValueError):
+                    g.verify(old, 1)
+                run.return_value = ""
+                sockets.return_value = {"tcp *:22": "sshd"}
+                with self.assertRaises(ValueError):
+                    g.verify(old, 1)
+                g.AZ_SETUP.write_text(f'{key}="{off}" # disabled\n')
+                g.verify(old, 1)
+                conf.unlink()
+                g.AZ_SETUP.write_text("OTHER_SETTING=1\n")
+                g.verify(old, 1)
+                sockets.return_value = {}
+                with self.assertRaisesRegex(ValueError, "sshd|22"):
+                    g.verify(old, 1)
 
     def test_port_change_requires_matching_device_and_both_families(self):
         def state(port):

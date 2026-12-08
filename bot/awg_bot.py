@@ -1173,19 +1173,87 @@ def render_doctor(out: str, err: str = "") -> str:
     return "🩺 <b>Диагностика</b>\n" + tail + "\n\n" + "\n".join(lines)
 
 
-async def show_doctor(c, body, markup):
-    # Each diagnostic line has balanced HTML. Keep controls on the last page.
-    chunks = [""]
-    for line in body.splitlines(keepends=True):
-        if len(chunks[-1]) + len(line) > 3900 and chunks[-1]:
-            chunks.append("")
-        chunks[-1] += line
-    if len(chunks) == 1:
-        return await show(c, body, markup, stamp=True)
-    await show(c, chunks[0], None)
-    for chunk in chunks[1:-1]:
-        await c.message.answer(chunk, parse_mode="HTML")
-    return await c.message.answer(chunks[-1], parse_mode="HTML", reply_markup=markup)
+# Paging must never repeat a deep probe. Keep only recent reports in memory.
+_doctor_reports = {}
+
+
+def doctor_lines(line):
+    """Split long escaped diagnostic lines without breaking tags or entities."""
+    match = re.fullmatch(r"( *)(?:<(b|i)>(.*)</\2>)", line)
+    prefix, suffix = "", ""
+    if match:
+        indent, tag, line = match.groups()
+        prefix, suffix = indent + "<" + tag + ">", "</" + tag + ">"
+    while len(line) > 960:
+        cut = 960
+        amp = line.rfind("&", 950, cut)
+        if amp >= 0 and ";" not in line[amp:cut]:
+            cut = amp
+        yield prefix + line[:cut] + suffix
+        line = line[cut:]
+    yield prefix + line + suffix
+
+
+def doctor_pages(body):
+    header, _, details = body.partition("\n\n")
+    pages, lines, section = [], [], ""
+    limit = 12
+    for raw in details.splitlines():
+        if not raw:
+            continue
+        heading = raw.startswith("<b>") and raw.endswith("</b>")
+        for line in doctor_lines(raw):
+            if lines and (len(lines) >= limit - int(heading) or
+                          len("\n".join(lines)) + len(line) > 1500):
+                pages.append(header + "\n\n" + "\n".join(lines))
+                lines = [section] if section and not heading else []
+            if heading:
+                section = line
+            lines.append(line)
+    if lines or not pages:
+        pages.append(header + "\n\n" + "\n".join(lines))
+    return pages
+
+
+def doctor_view(token, index):
+    _, _, pages, rows, stamp = _doctor_reports[token]
+    nav = []
+    if index:
+        nav.append(("◀ Предыдущая", f"doctor:page:{token}:{index-1}"))
+    if index + 1 < len(pages):
+        nav.append(("Следующая ▶", f"doctor:page:{token}:{index+1}"))
+    text = pages[index] + f"\n\n<i>Страница {index+1} из {len(pages)} · проверено {stamp}</i>"
+    return text, kb([nav, *rows])
+
+
+def doctor_report(chat, body, rows):
+    pages = doctor_pages(body)
+    stamp = time.strftime("%H:%M:%S")
+    if len(pages) == 1:
+        return pages[0] + f"\n\n<i>проверено {stamp}</i>", kb(rows)
+    now = time.monotonic()
+    for key, report in list(_doctor_reports.items()):
+        if report[1] <= now:
+            del _doctor_reports[key]
+    while len(_doctor_reports) >= 24:
+        del _doctor_reports[next(iter(_doctor_reports))]
+    token = secrets.token_hex(6)
+    _doctor_reports[token] = (chat, now + 900, pages, rows, stamp)
+    return doctor_view(token, 0)
+
+
+async def doctor_turn(c, data):
+    match = re.fullmatch(r"doctor:page:([0-9a-f]{12}):([0-9]{1,6})", data)
+    report = _doctor_reports.get(match[1]) if match else None
+    if (not report or report[0] != c.message.chat.id or report[1] <= time.monotonic()
+            or int(match[2]) >= len(report[2])):
+        return await show(c, "Этот отчёт больше недоступен. Запустите проверку заново.",
+                          kb([[("🩺 Диагностика", "doctor:run")], back()]))
+    return await show(c, *doctor_view(match[1], int(match[2])))
+
+
+async def show_doctor(c, body, rows):
+    return await show(c, *doctor_report(c.message.chat.id, body, rows))
 
 
 def render_selftest(out: str) -> str:
@@ -1205,7 +1273,7 @@ def render_selftest(out: str) -> str:
             body.append("   <i>" + html.escape(s) + "</i>")
     if not body:
         body = ["клиентских конфигов не найдено"]
-    return "📄 <b>Проверка выдаваемых конфигов</b>\n\n" + "\n".join(body)[:3500]
+    return "📄 <b>Проверка выдаваемых конфигов</b>\n\n" + "\n".join(body)
 
 
 def clients_menu(*, installed_only=False) -> InlineKeyboardMarkup:
@@ -1956,7 +2024,9 @@ async def vl_probe_input(m: Message, state: FSMContext):
     await state.clear()
     _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only",
                                                 "--json", "--vless-domain", domain])
-    await m.answer(f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err), parse_mode="HTML", reply_markup=nav)
+    text, nav = doctor_report(m.chat.id, f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err),
+                              [back("vl:doctor")])
+    await m.answer(text, parse_mode="HTML", reply_markup=nav)
 
 
 @dp.message(Flow.vless_setting, F.text)
@@ -2228,7 +2298,7 @@ async def vl_menu(c, state, action, parent=None):
                               kb([back("vl:doctor")]))
         if op == "doctor":
             _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only", "--json"])
-            return await show_doctor(c, render_doctor(out, err), kb([[("Проверить Fake IP", "vl:probe")], back("vl:menu")]))
+            return await show_doctor(c, render_doctor(out, err), [[("Проверить Fake IP", "vl:probe")], back("vl:menu")])
         if op == "confirm":
             await vl_call("confirm", name, str(c.from_user.id))
             return await show(c, "Готово. Изменения сохранены.", nav)
@@ -3244,6 +3314,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     d = c.data or ""
     await c.answer()
 
+    if d.startswith("doctor:page:"):
+        return await doctor_turn(c, d)
+
     if d == "menu:main" or d.startswith("archive:"):
         _pending_restore.discard(c.message.chat.id)
     if d.startswith("archive:"):
@@ -3826,7 +3899,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         if os.path.isfile(VLESS):
             rows.append([("Проверить Fake IP VLESS", "vl:probe")])
         rows.append(back())
-        return await show_doctor(c, body, kb(rows))
+        return await show_doctor(c, body, rows)
 
     if d.startswith("parallel31:"):
         if not has_parallel31():

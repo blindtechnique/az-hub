@@ -226,7 +226,7 @@ def install(args):
     if not args.yes and not confirm("Установить или обновить инструменты?", True):
         return
     start = not existing and (args.bot or (not args.yes and confirm(
-        "Запустить бота с сохранённым bot.env?" if env.exists() else "Добавить Telegram-бота?")))
+        "Запустить бота с сохранённым bot.env?" if env.exists() else "Добавить Telegram-бота?", not env.exists())))
     if start or existing:
         if start and not env.exists():
             files[env] = (credentials(), 0o600)

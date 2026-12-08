@@ -42,8 +42,46 @@ def ask(label, default=""):
     return input(label + (f" [{default}]" if default else "") + " ").strip() or default
 
 
-def yes(label):
-    return az_prompt.confirm(label)
+def yes(label, default=False):
+    return az_prompt.confirm(label, default)
+
+
+def select_option(label, values, default):
+    values = tuple(values)
+    print(label)
+    print("   ".join(f"{i}) {name}" for i, name in enumerate(values, 1)))
+    for _ in range(5):
+        answer = ask("Выбор", str(values.index(default) + 1)).lower()
+        if answer in values:
+            return answer
+        if answer in map(str, range(1, len(values) + 1)):
+            return values[int(answer) - 1]
+        print("Введите номер или название из списка.")
+    raise ValueError("Пять неверных ответов. Установка остановлена.")
+
+
+def flag_input(label, default=""):
+    for _ in range(5):
+        value = ask(label, default)
+        try:
+            p.happ_flag(value)
+            return value
+        except ValueError as exc:
+            print(exc)
+    raise ValueError("Проверьте код страны.")
+
+
+def advanced_mode():
+    print("1) Быстрая настройка VLESS    2) Расширенные настройки")
+    for _ in range(5):
+        answer = ask("Выбор", "1").lower()
+        # Also accept replies to the previous advanced-mode question.
+        if answer in ("1", *az_prompt.NO):
+            return False
+        if answer in ("2", *az_prompt.YES):
+            return True
+        print("Выберите 1 или 2.")
+    raise ValueError("Пять неверных ответов. Установка остановлена.")
 
 
 def transports(current=None):
@@ -60,7 +98,7 @@ def transports(current=None):
     p.require(mode in ("1", "2", "3"), "Выберите 1, 2, 3 или 4")
     primary = "tcp" if mode == "1" else "xhttp"
     if mode == "3":
-        primary = ask("Основной для выдачи (tcp/xhttp)", "xhttp" if current.get("primary") == "xhttp" else "tcp").lower()
+        primary = select_option("Основной для выдачи", ("tcp", "xhttp"), "xhttp" if current.get("primary") == "xhttp" else "tcp").lower()
         p.require(primary in ("tcp", "xhttp"), "Выберите tcp или xhttp")
     ports = {"tcp": 0, "xhttp": 0}
     for key in (primary, "tcp" if primary == "xhttp" else "xhttp"):
@@ -79,13 +117,14 @@ def install():
     port, sni, extra = "443", options.DEFAULT_SNI, []
     xhttp = 0
     own = 0
-    advanced = yes("Расширенные настройки?")
+    advanced = advanced_mode()
+    print("Если установлен Telegram-бот, флаги можно задать позже в разделе «Компоненты → VLESS → Настройки VLESS».")
     shared = "0"
     if advanced:
         extra.extend(["--update-hours", ask("Интервал обновления подписки в часах", "6")])
-        az_flag = ask("Значок AntiZapret в Happ, например CZ или 🇨🇿, Enter без флага")
+        az_flag = flag_input("Флаг AntiZapret в Happ (например CZ). Нажмите Enter, чтобы пропустить →")
         extra.extend(["--happ-az-flag", az_flag, "--happ-vpn-flag",
-                      ask("Значок VPN (full) в Happ, минус без флага", az_flag)])
+                      flag_input("Флаг VPN (full) в Happ. Enter сохраняет выбор выше, минус убирает флаг →", az_flag)])
         extra.extend(["--title", ask("Название подписки до 25 символов, Enter для домена")])
         _, port, _, xp, *selection = transports()
         xhttp = int(xp)
@@ -97,7 +136,7 @@ def install():
         for key, label in (("fingerprint", "uTLS обычных профилей"), ("happ_fingerprint", "uTLS Happ"),
                            ("sniffing", "Анализ трафика")):
             choices = p.SNIFFING if key == "sniffing" else p.FINGERPRINTS
-            extra.extend(["--" + key.replace("_", "-"), ask(label + " (" + ", ".join(choices) + ")", p.DEFAULTS[key])])
+            extra.extend(["--" + key.replace("_", "-"), select_option(label, choices, p.DEFAULTS[key])])
         if not own:
             extra.extend(["--key-days", ask("Смена пары REALITY в днях. Каждый раз потребуется обновить все профили. 0 выключает", "0")])
             extra.extend(["--sid-days", ask("Смена Short ID в днях, 0 выключает. Пополнение запаса перезапускает VLESS", "0")])
@@ -109,7 +148,7 @@ def install():
     except ValueError:
         domain = host
     https = None
-    if own or yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?"):
+    if own or yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?", bool(domain) and not Path("/etc/nginx").exists()):
         from urllib.parse import urlsplit
         existing = urlsplit(options.MANAGED.read_text().strip()) if options.MANAGED.is_file() else None
         name = ask("Домен подписки", existing.hostname if existing else domain).lower()
@@ -133,7 +172,7 @@ def install():
         print("Будут установлены nginx и Certbot. Подтверждение означает согласие с условиями Let's Encrypt.")
     subprocess.run([*cmd, "--plan"], check=True)
     print("Будет загружен Xray 26.11.9 для Linux amd64 с проверкой SHA-256. AWG не перенастраивается.")
-    if not yes("Начать установку?"):
+    if not yes("Начать установку?", True):
         return
     protected = host_guard.snapshot()
     if own and not resume:
@@ -160,14 +199,15 @@ def install():
 
 def configure():
     cmd = ["az-vless", "settings"]
-    subprocess.run(cmd, check=True)
+    current = json.loads(subprocess.check_output(cmd))
+    print(json.dumps(current, ensure_ascii=False, indent=2))
     choices = [("Интервал обновления подписки в часах", "update-hours"),
                ("Значок AntiZapret в Happ, код страны, флаг или минус", "happ-az-flag"),
                ("Значок VPN (full) в Happ, код страны, флаг или минус", "happ-vpn-flag"),
                ("Название подписки, Enter для домена", "title"), ("Адрес выдачи", "host"), ("TCP-порт", "port"), ("SNI", "sni"),
-               ("uTLS обычных профилей " + "/".join(p.FINGERPRINTS), "fingerprint"),
-               ("uTLS Happ " + "/".join(p.FINGERPRINTS), "happ-fingerprint"),
-               ("Sniffing auto/on/route/off", "sniffing"), ("Новый Short ID", "rotate-sid"),
+               ("uTLS обычных профилей", "fingerprint"),
+               ("uTLS Happ", "happ-fingerprint"),
+               ("Sniffing", "sniffing"), ("Новый Short ID", "rotate-sid"),
                ("Смена Short ID в днях, 0 выключает", "sid-days"),
                ("Отключить прежние значения ports/sni/ids", "retire"),
                ("Создать новую пару ключей REALITY", "rotate-keys"),
@@ -188,11 +228,15 @@ def configure():
     p.require(1 <= number <= len(choices), "Нет такого пункта")
     label, flag = choices[number - 1]
     if flag == "transports":
-        cmd.extend(transports(json.loads(subprocess.check_output(cmd))))
+        cmd.extend(transports(current))
     else:
         cmd.append("--" + flag)
     if flag == "certificate":
         cmd.append("status")
+    elif flag in ("fingerprint", "happ-fingerprint", "sniffing"):
+        key = flag.replace("-", "_")
+        values = p.SNIFFING if key == "sniffing" else p.FINGERPRINTS
+        cmd.append(select_option(label, values, current.get(key, p.DEFAULTS[key])))
     elif flag not in ("rotate-sid", "rotate-keys", "transports", "disable-reality"):
         cmd.append(ask(label))
     if flag in ("fingerprint", "happ-fingerprint", "sniffing") and yes("Применить и к существующим клиентам?"):

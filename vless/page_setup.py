@@ -254,7 +254,7 @@ def main():
         print((SRC/"page-nginx.conf").read_text() if external else "Без изменения VPN и клиентов")
         return
     if fresh:
-        if not args.yes and not yes("Настроить HTTPS?",False):
+        if not args.yes and not yes("Настроить HTTPS?"):
             management.replace(POLICY,encode(dict(old,enabled=False)),0o600)
             return
         run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port))
@@ -268,7 +268,7 @@ def main():
     if external:
         print("Подключите /opt/az-hub-page/nginx.conf внутри HTTPS server. См. инструкцию для своего nginx.")
     print("Выдача через карточку клиента или python3 /opt/antizapret-awg/az_clients.py options ID")
-    if not args.first and not args.yes and yes("Настроить также управление клиентами, статистику и Telegram-бота?", False):
+    if not args.first and not args.yes and yes("Настроить также управление клиентами, статистику и Telegram-бота?"):
         run(sys.executable,str(SRC/"management.py"),"--page-tools")
 
 

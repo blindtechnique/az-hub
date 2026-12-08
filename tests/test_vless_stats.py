@@ -22,6 +22,43 @@ import manage
 import profiles
 
 
+class DoctorPages(unittest.TestCase):
+    def test_turn_without_rerunning_probe_and_expiry(self):
+        checks = [dict(status="SECTION", text="DNS & сеть")]
+        checks += [dict(status="OK", text=f"result-{n:03}") for n in range(45)]
+        body = bot.render_doctor(json.dumps(dict(checks=checks)))
+        pages = bot.doctor_pages(body)
+        self.assertGreater(len(pages), 2)
+        self.assertTrue(all("DNS &amp; сеть" in page and "пройдено проверок 45" in page for page in pages))
+        self.assertEqual(sum(page.count("result-") for page in pages), 45)
+        c = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)), answer=AsyncMock())
+        with patch.object(bot, "_doctor_reports", {}), patch.object(bot, "kb", side_effect=lambda r:r), \
+                patch.object(bot, "is_admin", return_value=True), patch.object(bot,"show",AsyncMock()) as show, \
+                patch.object(bot,"run") as run:
+            text, rows = bot.doctor_report(42, body, [bot.back()])
+            self.assertIn("Страница 1", text)
+            c.data = rows[0][0][1]
+            asyncio.run(bot.on_cb(c, AsyncMock()))
+            self.assertIn("Страница 2", show.await_args.args[1])
+            self.assertIn("Предыдущая", str(show.await_args.args[2]))
+            c.message.chat.id = 43
+            asyncio.run(bot.on_cb(c, AsyncMock()))
+            self.assertIn("недоступен", show.await_args.args[1])
+            c.message.chat.id = 42
+            with patch.object(bot.time, "monotonic", return_value=10**14):
+                asyncio.run(bot.doctor_turn(c, c.data))
+            self.assertIn("недоступен", show.await_args.args[1])
+            run.assert_not_called()
+
+    def test_long_selftest_keeps_html_and_last_result(self):
+        import xml.etree.ElementTree as ET
+        pages = bot.doctor_pages(bot.render_selftest("a<&" * 1700 + "\n✓ last"))
+        for page in pages:
+            self.assertLess(len(page), 3900)
+            ET.fromstring("<root>" + page + "</root>")
+        self.assertIn("last", pages[-1])
+
+
 class History(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

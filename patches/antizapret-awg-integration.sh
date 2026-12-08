@@ -1506,7 +1506,7 @@ main() {
         plan_services
         if [ -t 0 ] && [ "${AZ_HUB_WIZARD:-0}" = 1 ]; then
             guard_new_interfaces
-            answer="$(python3 -B "$OVERLAY/bin/az_prompt.py" confirm "Установить указанные компоненты AWG?" n)" || return 2
+            answer="$(python3 -B "$OVERLAY/bin/az_prompt.py" confirm "Установить указанные компоненты AWG?" y)" || return 2
             case "$answer" in да|Да|ДА|д|Д|y|Y|yes|YES) ;; *) log "Отменено без установки AWG"; return 2 ;; esac
         fi
         [ ! -e "$SERVICES" ] || { err "План изменился. Запустите мастер повторно."; return 1; }

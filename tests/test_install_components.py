@@ -148,7 +148,7 @@ main
         self.assertEqual(self.launch("4\n"), ["install"])
 
     def test_defaults_cancel_and_invalid_choice(self):
-        self.assertEqual(self.launch("\n\n"), ["choose both", "awg"])
+        self.assertEqual(self.launch("\n\n"), ["choose both", "awg", "install"])
         self.assertEqual(self.launch("9\n0\n"), [])
 
     def test_only_31_collects_its_own_preset(self):

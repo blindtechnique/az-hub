@@ -340,6 +340,7 @@ has_tty() { (exec </dev/tty) 2>/dev/null; }
 ask_yn() {  # ask_yn "<вопрос>" <default: y|n> → 0 если да
     local q="$1" def="${2:-n}" a src=/dev/stdin tries=0
     has_tty && src=/dev/tty
+    if [ -t 0 ] && [ "${3:-}" = suggest-yes ]; then def=y; fi
     if [ -t 0 ] && [ -t 2 ]; then
         a="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" confirm "$q" "$def" < "$src")" || exit 2
         [ "$a" = y ]
@@ -642,7 +643,7 @@ collect_choices() {
     fi
     if [ "$NO_BOT" = 0 ]; then
         echo
-        if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями?" n; then
+        if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями?" n suggest-yes; then
             # проверяем формат: опечатка оборачивается ботом, который молча
             # не отвечает, и причину приходится искать в журнале
             if ask_valid BOT_TOKEN "  Токен бота (@BotFather): " '^[0-9]+:[A-Za-z0-9_-]+$' \
@@ -968,7 +969,7 @@ update_layer() {
     grep -Eq "^MODE=['\"]?parallel['\"]?$" "$dir/services.env" && parallel=1
     if [ "$parallel" = 1 ] && [ -t 0 ] && ! grep -q '^LAYER31=1' "$dir/services.env" &&
        ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" "$dir/obfuscation3.env" 2>/dev/null; then
-        if ask_yn "Добавить AWG 3.1, сохранив все действующие подключения?" n; then
+        if ask_yn "Добавить AWG 3.1, сохранив все действующие подключения?" n suggest-yes; then
             AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31
             return
         fi
@@ -1252,7 +1253,7 @@ install_components() {
             *) echo "Выберите один из показанных пунктов." ;;
         esac
     done
-    if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG?" n; then
+    if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG?" n suggest-yes; then
         vless=1
         log "Сначала настроим AWG. Затем откроется мастер VLESS с отдельным подтверждением."
     fi
