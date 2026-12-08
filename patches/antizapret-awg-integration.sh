@@ -565,7 +565,7 @@ deploy_overlay() {
         find "$DEST/clients" -type f -exec chmod 600 {} + 2>/dev/null \
             || err "не удалось закрыть файлы в $DEST/clients — приватные ключи клиентов остаются читаемыми"
     fi
-    cp "$OVERLAY/obfuscation/awg_obfuscate.py" "$OVERLAY/bin/awg-obfuscation.sh" \
+    cp "$OVERLAY/obfuscation/awg_obfuscate.py" "$OVERLAY/bin/awg-obfuscation.sh" "$OVERLAY/bin/az_prompt.py" \
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" \
@@ -1506,7 +1506,7 @@ main() {
         plan_services
         if [ -t 0 ] && [ "${AZ_HUB_WIZARD:-0}" = 1 ]; then
             guard_new_interfaces
-            read -rp "Установить указанные компоненты AWG? [да/Нет] " answer || return 2
+            answer="$(python3 -B "$OVERLAY/bin/az_prompt.py" confirm "Установить указанные компоненты AWG?" n)" || return 2
             case "$answer" in да|Да|ДА|д|Д|y|Y|yes|YES) ;; *) log "Отменено без установки AWG"; return 2 ;; esac
         fi
         [ ! -e "$SERVICES" ] || { err "План изменился. Запустите мастер повторно."; return 1; }

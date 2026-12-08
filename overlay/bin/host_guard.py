@@ -68,12 +68,48 @@ def dns_answers(address):
         return False
 
 
+WARP_NAMES = ("warp-antizapret", "warp-vpn")
+
+
+def dynamic_warp():
+    """Only stock WARP with an automatically assigned WireGuard source port."""
+    candidates = set()
+    for name in WARP_NAMES:
+        try:
+            lines = (WG / (name + ".conf")).read_text().splitlines()
+        except (OSError, UnicodeError):
+            continue
+        if not any(re.match(r"(?i)^\s*ListenPort\s*=", line) and
+                   line.split("=", 1)[1].split("#")[0].strip() != "0" for line in lines):
+            candidates.add(name)
+    if not candidates:
+        return {}
+    try:
+        pairs = [line.split() for line in run("wg", "show", "all", "listen-port").splitlines()]
+        ports = {name: int(port) for name, port in pairs}
+    except ValueError:
+        # Without a verified mapping keep the strict socket comparison.
+        return {}
+    return {name: port for name, port in ports.items() if name in candidates
+            and 0 < port <= 65535 and list(ports.values()).count(port) == 1}
+
+
+def checked_ports(state):
+    # Compare each address family separately. Never exempt named listeners,
+    # DNS, unrelated kernel sockets or snapshots from older installers.
+    aliases = {f"udp {addr}:{port}": f"udp {addr} ({name})"
+               for name, port in state.get("dynamic_warp", {}).items() if port != 53
+               for addr in ("0.0.0.0", "[::]")}
+    return {aliases.get(k, k) if owner == "?" else k: owner
+            for k, owner in state["ports"].items()}
+
+
 def snapshot():
     # Ignore transient UDP source sockets. Keep DNS, known VPN listeners and kernel sockets.
     ports = {k: v for k, v in listeners().items() if k.startswith("tcp ") or k.endswith(":53")
              or v == "?" or any(WATCH.match(x) for x in v.split(","))}
     dns = [addr for addr in ("127.1.1.1", "127.2.2.2") if dns_answers(addr)]
-    return dict(units=services(), ports=ports, dns=dns)
+    return dict(units=services(), ports=ports, dns=dns, dynamic_warp=dynamic_warp())
 
 
 def verify(before, attempts=5):
@@ -82,8 +118,9 @@ def verify(before, attempts=5):
             time.sleep(1)
         now = snapshot()
         lost = sorted(set(before["units"]) - set(now["units"]))
-        lost.extend(k for k, v in before["ports"].items()
-                    if k not in now["ports"] or (v != "?" and now["ports"][k] != v))
+        current = checked_ports(now) if before.get("dynamic_warp") else now["ports"]
+        lost.extend(k for k, v in checked_ports(before).items()
+                    if k not in current or (v != "?" and current[k] != v))
         lost.extend("DNS "+addr for addr in before.get("dns", []) if addr not in now.get("dns", []))
         if not lost:
             return

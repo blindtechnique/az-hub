@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "obfuscation"))
 import awg3_obfuscate as gen
 import bot_upgrade
 import host_guard
+import az_prompt
 from awg_state import protect
 import client_endpoints
 import client_mimic
@@ -99,7 +100,8 @@ def occupied_ports(old):
 
 def port_input(label, default, used):
     while True:
-        raw = input(f"{label}, UDP [Enter — {default}] ").strip()
+        raw = (az_prompt.choice(f"{label}, UDP", default) if str(default).isdigit()
+               else input(f"{label}, UDP [Enter — {default}] ").strip())
         if not raw:
             return default
         if re.fullmatch(r"[1-9][0-9]{0,4}", raw) and int(raw) <= 65535:
@@ -254,7 +256,7 @@ def choose(title, choices, default):
     for index, value in enumerate(values, 1):
         print(f"  {index}) {value}")
     while True:
-        answer = input(f"Выбор [{default}] ").strip() or default
+        answer = az_prompt.choice("Выбор", default)
         if answer in values:
             return answer
         if answer.isdecimal() and 1 <= int(answer) <= len(values):
@@ -271,7 +273,7 @@ def options(args):
 
     preset = option(args.preset31, "Обфускация AWG 3.1. Для полного набора функций выберите medium или выше.",
                     gen.PRESETS, "medium")
-    template = option(args.template31, "Мимикрия пакетов 3.1", ["auto", *gen.TEMPLATES], "auto")
+    template = option(args.template31, "Мимикрия пакетов 3.1. Для первого подключения рекомендуем web. MTU по умолчанию 1380.", ["auto", *gen.TEMPLATES], "auto")
     fp = option(args.fp31, "Профиль браузера 3.1", gen.BFP, "chrome")
     cookies = option(args.cookies31, "DisableCookies. Значение on отключает cookie-ответы при нагрузке.",
                      ["on", "off"], "on")

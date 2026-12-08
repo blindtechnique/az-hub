@@ -17,6 +17,7 @@ import subscription_port as https
 SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC.parent / "overlay/bin"))
 import host_guard
+import az_prompt
 APP = Path("/opt/az-hub-page")
 TOOLS = Path("/opt/antizapret-awg")
 POLICY = Path("/etc/az-hub/page.json")
@@ -180,11 +181,7 @@ def deploy(policy):
 
 
 def yes(label, default=True):
-    answer = input(label + (" [Да/нет] " if default else " [да/Нет] ")).strip().lower()
-    if not answer:
-        return default
-    require(answer in ("да","д","yes","y","нет","н","no","n"), "Ответьте да или нет")
-    return answer in ("да","д","yes","y")
+    return az_prompt.confirm(label, default)
 
 
 def main():
@@ -235,7 +232,7 @@ def main():
             management.replace(POLICY,encode(dict(enabled=False)),0o600)
             print("Когда появится домен, выполните bash install.sh --page")
             return
-        port = args.port or (8443 if args.yes or args.plan else int(input("TCP-порт HTTPS [8443] ") or 8443))
+        port = args.port or (8443 if args.yes or args.plan else int(az_prompt.choice("TCP-порт HTTPS", "8443")))
         base = f"https://{host}:{port}/connect"
         print("Для выпуска сертификата Let's Encrypt нужны DNS-запись домена и TCP 80.")
         print("Будут настроены nginx и Certbot. Установка означает согласие с условиями Let's Encrypt.")

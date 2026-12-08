@@ -127,8 +127,8 @@ main
         self.assertEqual(self.launch("2\nn\n" + "9\n" * 5, REAL_CHOICES="1", rc=2), ["choose 3"])
         state = self.root / "opt/antizapret-awg/install-state.env"
         self.assertFalse(state.exists())
-        self.assertEqual(self.launch("2\nn\n1 2\n99\n4\n3\n2\n4\n1501\n1288\n1\nn\n",
-                                     REAL_CHOICES="1"), ["choose 3", "awg"])
+        self.assertEqual(self.launch("3\nn\n3\n1 2\n99\n4\n3\n2\n4\n1501\n1288\n1\nn\n",
+                                     REAL_CHOICES="1"), ["choose both", "awg"])
         self.assertIn("AWG_MTU='1288'", state.read_text())
         self.assertIn("AWG_PRESET3='high'", state.read_text())
 
@@ -152,12 +152,12 @@ main
         self.assertEqual(self.launch("9\n0\n"), [])
 
     def test_only_31_collects_its_own_preset(self):
-        # Select 3.1 + VLESS, high preset, Web, Firefox, MTU 1280, default domain, no bot.
-        self.assertEqual(self.launch("2\ny\n4\n3\n2\n3\n1\nn\n", REAL_CHOICES="1"),
+        # Select 3.1 + VLESS, high preset, Web, Firefox, no 2.0 MTU prompt, default domain, no bot.
+        self.assertEqual(self.launch("2\ny\n4\n3\n2\n1\nn\n", REAL_CHOICES="1"),
                          ["choose 3", "awg", "install"])
         state = (self.root / "opt/antizapret-awg/install-state.env").read_text()
         for field in ("AWG_VER='3'", "AWG_PRESET3='high'", "AWG_TEMPLATE='web'",
-                      "AWG_FP='firefox'", "AWG_MTU='1280'", "AWG_BOT_INSTALL='0'"):
+                      "AWG_FP='firefox'", "AWG_MTU='1320'", "AWG_BOT_INSTALL='0'"):
             self.assertIn(field, state)
         self.assertNotIn("VLESS", state)
 

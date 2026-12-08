@@ -15,6 +15,7 @@ import profiles as p
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "overlay/bin"))
 import host_guard
+import az_prompt
 URL = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
 ARCHIVE = "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 BINARY = "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
@@ -36,11 +37,13 @@ def download(folder):
 
 
 def ask(label, default=""):
+    if str(default).isdigit():
+        return az_prompt.choice(label, default)
     return input(label + (f" [{default}]" if default else "") + " ").strip() or default
 
 
 def yes(label):
-    return ask(label + " [да/Нет]").lower() in ("д", "да", "y", "yes")
+    return az_prompt.confirm(label)
 
 
 def transports(current=None):

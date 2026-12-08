@@ -14,6 +14,38 @@ import host_guard as g
 import base_network as base
 
 
+class WarpPorts(unittest.TestCase):
+    def test_only_automatic_stock_interfaces(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(g, "WG", Path(d)):
+            conf = Path(d) / "warp-antizapret.conf"
+            conf.write_text("[Interface]\n# ListenPort = 99\n")
+            (Path(d)/"warp-vpn.conf").write_text(" ListenPort = 22 # fixed\n")
+            with patch.object(g, "run", return_value="warp-antizapret 11\nwarp-vpn 22\nother 33"):
+                self.assertEqual(g.dynamic_warp(), {"warp-antizapret": 11})
+            with patch.object(g, "run", return_value="warp-antizapret 11\nother 11"):
+                self.assertEqual(g.dynamic_warp(), {})
+
+    def test_port_change_requires_matching_device_and_both_families(self):
+        def state(port):
+            return dict(units=[], dynamic_warp={"warp-vpn": port}, ports={
+                f"udp 0.0.0.0:{port}": "?", f"udp [::]:{port}": "?",
+                "udp 0.0.0.0:51820": "?", "tcp *:443": "nginx"})
+        old = state(12345)
+        with patch.object(g, "snapshot", return_value=state(23456)):
+            g.verify(old, attempts=1)
+            with self.assertRaises(ValueError):
+                g.verify(dict(units=[], ports=old["ports"]), attempts=1)
+        for key in state(23456)["ports"]:
+            now = state(23456)
+            del now["ports"][key]
+            with patch.object(g, "snapshot", return_value=now), self.assertRaises(ValueError):
+                g.verify(old, attempts=1)
+        for now in (dict(state(12345), dynamic_warp={}), state(23456)):
+            now["ports"]["udp [::]:23456"] = "other"
+            with patch.object(g, "snapshot", return_value=now), self.assertRaises(ValueError):
+                g.verify(old, attempts=1)
+
+
 class BaseNetwork(unittest.TestCase):
     v4 = "auto lo\niface lo inet loopback\n\nauto ens3\niface ens3 inet static\n address 192.0.2.2\n netmask 255.255.255.255\n gateway 172.16.0.1\n"
     v6 = ("iface ens3 inet6 static\n address 2001:db8::2\n netmask 64\n"

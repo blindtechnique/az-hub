@@ -69,6 +69,7 @@ if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile �
 
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
+run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
