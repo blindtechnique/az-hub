@@ -5,6 +5,9 @@
 # На чистом VPS начните с bash install.sh --install-base, проверьте SSH
 # и перезагрузите VPS вручную. Если AntiZapret уже работает, пропустите этот шаг.
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
+#   --backup                    оба архива и restore.txt для переноса
+#   --recover                   восстановить чистый VPS из двух архивов в /root
+#   --recover --plan            проверить архивы без установки
 # в любом сочетании. На действующем сервере открывается меню управления.
 #
 # Страница подключения (работает и без VLESS):
@@ -67,6 +70,10 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --backup)
+        shift
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" bundle "$@"
+        ;;
     --hub-backup)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" "$@"
@@ -153,6 +160,17 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+if [[ ${1:-} == --recover ]]; then
+    shift
+    exec python3 -B "$REPO_DIR/overlay/bin/az_recover.py" "$@"
+fi
+if [[ $# == 0 && -t 0 ]] &&
+   { [[ -f /var/lib/az-hub/recovery/state.json ]] ||
+     { [[ ! -e /root/antizapret/client.sh ]] && compgen -G '/root/backup*.tar.gz*' >/dev/null && compgen -G '/root/hub*.tar.gz*' >/dev/null; }; }; then
+    echo "Найден комплект восстановления. Запустите bash install.sh --recover или --recover --plan."
+    echo "При незавершённом переносе используйте bash /var/lib/az-hub/recovery/project/install.sh --recover"
+    exit 0
+fi
 # Mirrors advertise rollback and AWG_UPDATE_RESULT to the Telegram worker.
 # AWG_SAFE_UPDATE_API=1
 if [[ ${1:-} == --safe-update ]]; then
@@ -272,6 +290,19 @@ install_base() {
     fi
     log "Установка базового AntiZapret (GubernievS)…"
     preflight_base
+    local network_plan
+    network_plan="$(python3 -B "$REPO_DIR/overlay/bin/base_network.py" preview)" || return 2
+    if [[ "$network_plan" != unchanged ]]; then
+        [[ "$network_plan" =~ ^[0-9a-f]{64}$ ]] || return 2
+        ask_yn "Если вход по IPv4 проверен, сохранить копию и отключить блок IPv6?" n || {
+            log "Установка отменена. Сетевой файл сохранён без изменений."
+            return 2
+        }
+    fi
+    if [ -t 0 ]; then
+        echo "Базовая установка изменит сеть, DNS и пакеты ОС. Сохраните доступ к консоли хостера."
+        ask_yn "Это чистый VPS. Установить AntiZapret?" n || return 2
+    fi
     apt-get update
     apt-get install -y git
     local tmp ref ssh_unit=""
@@ -289,12 +320,17 @@ install_base() {
     elif systemctl is-active --quiet ssh.service; then ssh_unit=ssh.service
     fi
     local result=0
+    python3 -B "$REPO_DIR/overlay/bin/base_network.py" apply "$network_plan" || return 2
     AZ_BASE_SOURCE="$tmp" bash "$tmp/setup.sh" || result=$?
     if [[ -n "$ssh_unit" ]] && ! systemctl is-active --quiet ssh.socket ssh.service; then
         systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }
     fi
     (( result == 0 )) || return "$result"
-    log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь AntiZapret и запусти bash install.sh для выбора AWG и VLESS Reality."
+    if [[ -f /var/lib/az-hub/recovery/state.json ]]; then
+        log "База установлена. Дождитесь проверки ключей в мастере восстановления."
+    else
+        log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь AntiZapret и запусти bash install.sh для выбора AWG и VLESS Reality."
+    fi
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -620,6 +656,9 @@ EOF
 
 setup_stats() {
     log "Статистика (venv + systemd timer)…"
+    if [ -f "$DEST/az_geo.py" ]; then
+        python3 -IB "$DEST/az_geo.py" setup || log "Геолокация пока недоступна. Продолжаю установку."
+    fi
     apt-get install -y python3-venv >/dev/null 2>&1 || true
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     cp "$REPO_DIR/bot/awg-stats.service" "$REPO_DIR/bot/awg-stats.timer" /etc/systemd/system/

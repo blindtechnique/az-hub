@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
 from az_clients import compare, inspect, summary
 import az_clients as hub
 import awg_stats as stats
+import az_geo
 import aiogram_stub
 aiogram_stub.install()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bot"))
@@ -154,7 +155,7 @@ class Inventory(unittest.TestCase):
             db.execute("INSERT INTO geoip VALUES('9.9.9.9','<City>','','A&B',?)",(now,))
             db.execute("INSERT INTO vless_daily VALUES(?,'az',?,4,5,0)",(uid,day))
             db.execute("INSERT INTO vless_daily VALUES(?,'vpn','2000-01-01',6,7,0)",(uid,))
-        with patch.object(bot,"vl_call",AsyncMock(return_value=dict(online=True,addresses=[
+        with patch.object(az_geo,"local",side_effect=lambda ip: dict(city="<City>",isp="A&B") if ip=="9.9.9.9" else {}), patch.object(bot,"vl_call",AsyncMock(return_value=dict(online=True,addresses=[
                 dict(ip="8.8.8.8",provider="ISP",city="Москва")]))):
             text,menu = asyncio.run(bot.hub_card(self.call("show",a["id"])))
         for value in ("Доступ открыт","Лимит 1,2 КБ · VLESS","Всего    ↓ 32 Б    ↑ 20 Б",
@@ -208,7 +209,9 @@ class Inventory(unittest.TestCase):
             offline = online.client(lambda _: {}, "alex", uid)
             self.assertFalse(offline["online"])
             self.assertEqual(offline["addresses"], [])
-            self.assertEqual(offline["last_seen"]["provider"], "A&B")
+            self.assertEqual(offline["last_seen"]["provider"], "")
+            with patch.object(online,"locations",return_value={"8.8.8.8": dict(isp="A&B",city="<City>")}):
+                offline = online.client(lambda _: {}, "alex", uid)
             with patch.object(bot, "vl_call", AsyncMock(return_value=offline)):
                 text = asyncio.run(bot.vl_addresses("alex"))
                 for value in ("Офлайн", "8.8.8.8", "A&amp;B", "&lt;City&gt;", "UTC"):
@@ -243,13 +246,57 @@ class Inventory(unittest.TestCase):
     def test_geo_shared_cache_and_opt_out(self):
         with patch.object(stats, "DB_PATH", str(self.root / "stats.db")), patch.dict(os.environ, AZ_GEO_LOOKUP="1"):
             stats.init_db()
-            with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"city":"City","isp":"Network"}')) as lookup:
+            with patch.object(az_geo,"CONFIG",self.root), patch.object(az_geo,"DATA",self.root), patch.object(az_geo,"get", return_value=io.BytesIO(b'{"ip":"8.8.8.8","city":"City","org":"AS123 Network"}')) as lookup:
+                self.assertEqual(az_geo.mode(),"local")
+                self.assertEqual(stats.geoip("8.8.8.8")["city"], "")
+                lookup.assert_not_called()
+                az_geo.select("https")
                 self.assertEqual(stats.geoip("8.8.8.8")["isp"], "Network")
                 self.assertEqual(stats.geoip("8.8.8.8")["city"], "City")
                 stats.geoip("172.29.10.1")
                 os.environ["AZ_GEO_LOOKUP"] = "0"
+                self.assertEqual(stats.geoip("8.8.8.8")["city"], "")
                 self.assertEqual(stats.geoip("1.1.1.1")["city"], "")
                 lookup.assert_called_once()
+
+    def test_geo_bad_second_download_preserves_pair(self):
+        import hashlib
+        from unittest.mock import MagicMock
+        assets = [dict(name=n, size=len(n), digest="sha256:"+hashlib.sha256(n.encode()).hexdigest(),
+                       browser_download_url="https://github.com/P3TERX/GeoLite.mmdb/releases/download/example/"+n)
+                  for n in az_geo.FILES]
+        def fetch(url, timeout):
+            if url == az_geo.RELEASE:
+                return io.BytesIO(json.dumps(dict(assets=assets)).encode())
+            return io.BytesIO(url.split("/")[-1].encode())
+        def reader(path):
+            ctx = MagicMock()
+            ctx.__enter__.return_value.metadata.return_value.database_type = Path(path).stem
+            return ctx
+        with patch.dict(os.environ,AZ_GEO_LOOKUP="1"), patch.object(az_geo,"CONFIG",self.root), \
+                patch.object(az_geo,"DATA",self.root/"db"), patch.object(az_geo,"get",side_effect=fetch), \
+                patch.object(az_geo,"reader",return_value=SimpleNamespace(open_database=reader)):
+            az_geo.update()
+            previous = az_geo.generation()
+            assets[1]["digest"] = "sha256:" + "0"*64
+            with self.assertRaisesRegex(ValueError,"SHA256"):
+                az_geo.update()
+            self.assertEqual(az_geo.generation(),previous)
+            for name in az_geo.FILES:
+                self.assertEqual((previous/name).read_text(),name)
+
+    def test_geo_owner_and_confirmation(self):
+        event = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42,type="private")),
+                                from_user=SimpleNamespace(id=42))
+        with patch.object(bot,"OWNER",42), patch.object(bot,"is_admin",return_value=True), patch.object(bot,"show",AsyncMock()), patch.object(bot,"run",return_value=(0,"ok","")) as run:
+            asyncio.run(bot.geo_menu(event,"external"))
+            self.assertIn("ipinfo.io",bot.show.await_args.args[1])
+            run.assert_not_called()
+            asyncio.run(bot.geo_menu(event,"https"))
+            self.assertEqual(run.call_args.args[0][-1],"https")
+            event.message.chat.id = event.from_user.id = 43
+            asyncio.run(bot.geo_menu(event,"off"))
+            run.assert_called_once()
 
     def test_bot_search_and_confirmation(self):
         a, b = self.pair()

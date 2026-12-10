@@ -375,10 +375,18 @@ def traffic(root, card):
             today = time.strftime("%Y-%m-%d", time.gmtime())
             tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
+            import sys
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+
             def address(ip, seen):
-                geo = (db.execute("SELECT isp,city FROM geoip WHERE ip=?", (ip,)).fetchone()
-                       if "geoip" in tables else None)
-                return dict(ip=ip, seen=seen, location=" · ".join(filter(None, geo or ())))
+                location = ""
+                if (Path(here)/"az_geo.py").is_file():
+                    import az_geo
+                    geo = az_geo.lookup(ip, db, cached_only=True, config=Path(root)/"etc/az-hub")
+                    location = " · ".join(filter(None, (geo["isp"], geo["city"])))
+                return dict(ip=ip, seen=seen, location=location)
 
             profiles = {row["ref"]: row for row in card["profiles"]}
             for ref, row in profiles.items():

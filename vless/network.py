@@ -190,6 +190,7 @@ table inet azvl {{
   ct state established,related accept
   meta nfproto ipv6 reject
   oifname "lo" meta skuid 0 accept
+  oifname "lo" ip daddr 127.0.0.1 meta l4proto {{ tcp, udp }} th dport 53 accept
   ip daddr {dns} meta l4proto {{ tcp, udp }} th dport 53 accept
   ip daddr {fake} accept
   ip daddr {{ {PRIVATE} }} reject

@@ -56,6 +56,33 @@ class Profiles(unittest.TestCase):
         self.c = fixture()
         self.u = self.c["users"]["alice"]
 
+    def test_full_dns_stays_private_and_separate_from_fake_ip(self):
+        services = units.units(self.c)
+        dns = services[units.DNS]
+        self.assertIn("NetworkNamespacePath=/run/netns/az-vless", dns)
+        self.assertIn("PartOf=az-vless.service", dns)
+        self.assertIn(units.DNS, services[m.CORE])
+        for flag in ("--conf-file=/dev/null", "--no-resolv", "--no-hosts",
+                     "--bind-interfaces", "--listen-address=127.0.0.1", "--filter-AAAA"):
+            self.assertIn(flag, units.DNS_ARGS)
+        host, inner, fence = n.guards(self.c)
+        rule = 'oifname "lo" ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 accept'
+        self.assertIn(rule, inner)
+        self.assertNotIn(rule, host + fence)
+        self.assertEqual(p.server(self.c)["dns"], p.az_dns(p.addr(self.c, "az", 1)))
+
+    def test_dns_foreign_unit_is_preserved_before_package_changes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "UNIT", Path(tmp)), \
+                patch.object(m.subprocess, "run") as run:
+            path = Path(tmp) / units.DNS
+            path.write_text("foreign")
+            with self.assertRaises(ValueError):
+                m.prepare_dns()
+            self.assertEqual(path.read_text(), "foreign")
+            run.assert_not_called()
+            path.write_text(units.units(self.c)[units.DNS])
+            m.check_dns_unit()
+
     def test_restore_review_compares_actual_access_without_secrets(self):
         c = self.c
         self.assertEqual(m.restore_report(c, copy.deepcopy(c))["grant_or_restore"], [])
@@ -1555,6 +1582,54 @@ class Profiles(unittest.TestCase):
             self.assertLess(text.index("Офлайн"), text.index("Доступ открыт"))
             self.assertFalse(any("online" in (b.callback_data or "")
                                  for row in keyboard.inline_keyboard for b in row))
+
+    def test_access_confirmation_refreshes_profile_and_returns_to_its_owner(self):
+        admin = SimpleNamespace(type="private", id=42)
+        cards = {"clients": [
+            dict(id="other", profiles=[dict(service="awg", name="alice")]),
+            dict(id="merged", profiles=[dict(service="vless", name="alice")]),
+        ]}
+        nonce = "a"*32
+        for op in ("renew", "quota"):
+            msg = SimpleNamespace(chat=admin, from_user=admin, text="7", answer=AsyncMock())
+            cb = SimpleNamespace(message=msg, from_user=admin)
+            state = AsyncMock()
+            old = {"alice": dict(expires=1, expired=True)}
+            new = {"alice": dict(expires=1893456000, limit=7000000000, up=1, down=2)}
+            with (self.subTest(op=op), patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(return_value=cards)),
+                  patch.object(bot, "vl_call", AsyncMock(side_effect=[old, nonce, None, new])) as call,
+                  patch.object(bot, "stats", return_value="traffic"),
+                  patch.object(bot, "vl_addresses", AsyncMock(return_value="offline")),
+                  patch.object(bot, "show", AsyncMock()) as show):
+                asyncio.run(bot.vl_menu(cb, state, op + ":alice"))
+                state.get_data.return_value = state.update_data.await_args.kwargs
+                asyncio.run(bot.vl_access_input(msg, state))
+                msg.reply_markup = msg.answer.await_args.kwargs["reply_markup"]
+                action = msg.reply_markup.inline_keyboard[0][0].callback_data
+                self.assertEqual(action, "vl:confirm:" + nonce)
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), action[3:]))
+                self.assertEqual(call.await_args_list[2].args, ("confirm", nonce, "42"))
+                text, menu = show.await_args.args[1:]
+                self.assertIn("Изменения сохранены", text)
+                self.assertIn("2030-01-01", text)
+                self.assertIn("Расход лимита", text)
+                self.assertEqual(menu.inline_keyboard[-1][0].callback_data, "hub:card:merged")
+                self.assertIn("vl:download:alice", [b.callback_data for r in menu.inline_keyboard for b in r])
+
+    def test_confirm_fallback_does_not_reopen_legacy_list_or_retry_changes(self):
+        admin = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=admin, reply_markup=bot.kb([bot.back("vl:user:alice")]))
+        cb = SimpleNamespace(message=msg, from_user=admin)
+        for result in ({}, OSError("read failed")):
+            with (self.subTest(result=result), patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "vl_call", AsyncMock(side_effect=[None, result])) as call,
+                  patch.object(bot, "show", AsyncMock()) as show):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), "confirm:" + "b"*32))
+                self.assertEqual(call.await_count, 2)
+                text, menu = show.await_args.args[1:]
+                self.assertIn("Изменения сохранены", text)
+                self.assertEqual(menu.inline_keyboard[-1][0].callback_data, "clients:menu")
 
     def test_download_menu_only_lists_formats(self):
         chat = SimpleNamespace(type="private", id=42)

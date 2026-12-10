@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -167,6 +168,7 @@ class Hub:
             awg.snapshot(stage, self.etc, self.dest, hub_only=True, include=layout(self.etc)[0])
         registry.load(self.reg)
         for path in (self.reg, self.v, self.page, self.style, self.page.with_name("no-geo"),
+                     self.page.with_name("geo-mode"),
                      self.dest / ".layer-rev", self.dest / ".layer-branch"):
             if path.exists():
                 copy(path, data / path.name)
@@ -181,6 +183,8 @@ class Hub:
             copy(self.dest / "bot.env", data / "bot.env")
         if self.db.exists():
             db_copy(self.db, data / self.db.name)
+        import recovery_info
+        recovery_info.save(self, stage)
         (stage / "MANIFEST").write_text(FORMAT + "\n" + str(int(time.time())) + "\n")
         self.key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not self.key.is_symlink() and (not self.key.exists() or
@@ -333,6 +337,10 @@ class Hub:
 
     def restore(self, stage, args):
         data = stage / "hub"
+        if getattr(args, "map_host", None):
+            require(args.migrate, "Замена адреса доступна только при переносе")
+            import recovery_info
+            recovery_info.remap(stage, recovery_info.mapping(args.map_host), self.dest, args.keep_links)
         require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
                 "Неподдерживаемый формат AZ-Hub")
         cards = self.cards_plan(data, args)
@@ -341,8 +349,33 @@ class Hub:
         transfer = (args.migrate or args.recover_stats) and stats.exists()
         privacy = self.page.with_name("no-geo")
         disable_geo = (data / "no-geo").exists() and not privacy.exists()
+        mode_file = privacy.with_name("geo-mode")
+        previous_mode = mode_file.read_bytes() if mode_file.exists() else None
+        saved_mode = (data / "geo-mode").read_bytes().strip() if (data / "geo-mode").exists() else b"local"
+        # A migration must never transfer consent to disclose clients' IPs.
+        new_mode = None
+        if saved_mode not in (b"local", b"https") and (previous_mode or b"").strip() != b"off":
+            new_mode = b"off\n"
+        elif args.migrate and (previous_mode or b"").strip() == b"https":
+            new_mode = b"local\n"
+        if new_mode:
+            log("Геолокация после переноса — " + new_mode.decode().strip())
         if disable_geo:
             log("Поиск сети и города по IP будет отключён, как в архиве.")
+        selected = new_mode if new_mode is not None else previous_mode
+        if (not disable_geo and not privacy.exists() and os.environ.get("AZ_GEO_LOOKUP") != "0"
+                and (selected is None or selected.strip() == b"local")):
+            geo = self.root / "var/lib/az-hub/geo"
+            try:
+                folder = (geo / "current").read_text().strip()
+                ready = re.fullmatch(r"db-[a-zA-Z0-9_-]+", folder) and all(
+                    (geo / folder / f"GeoLite2-{kind}.mmdb").stat().st_size for kind in ("City", "ASN"))
+            except (OSError, UnicodeError):
+                ready = False
+            if not ready:
+                log("Локальные геобазы в архив не входят. После восстановления их можно скачать "
+                    "в боте через Информация → Геолокация → Обновить базы или по SSH командой "
+                    "python3 -IB /opt/antizapret-awg/az_geo.py update")
         if transfer:
             require(empty_db(self.db), "На цели есть история статистики. Перезапись запрещена")
             with contextlib.closing(sqlite3.connect(stats.as_uri() + "?mode=ro", uri=True)) as db:
@@ -360,7 +393,7 @@ class Hub:
             log("Только план. При применении права страниц повторно проверяются по восстановленным профилям.")
             return
         require(not args.migrate or args.accept_clients, "Для переезда подтвердите --accept-clients")
-        if not any((cards, transfer, style_plan, opts, vless, disable_geo)):
+        if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode)):
             log("Изменений нет.")
             return
         before = stage.parent / "before"
@@ -369,6 +402,13 @@ class Hub:
         rescue = self.publish(before)
         try:
             with contextlib.ExitStack() as undo:
+                if new_mode:
+                    mode_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    atomic(mode_file, new_mode)
+                    if previous_mode is None:
+                        undo.callback(mode_file.unlink)
+                    else:
+                        undo.callback(atomic, mode_file, previous_mode)
                 if disable_geo:
                     privacy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     atomic(privacy, b"")
@@ -422,9 +462,47 @@ class Hub:
             Path(str(self.db) + suffix).unlink(missing_ok=True)
 
 
+def bundle(hub):
+    import az_stock
+    import restore_guide
+    az_stock.private_directory(hub.store)
+    lock = Path(os.environ.get("AWG_CLIENT_SH_LOCK", str(hub.root / "run/antizapret-client.lock")))
+    stock, stock_hash = az_stock.export(hub.root / "root/antizapret", hub.store, lock)
+    print("Копия AntiZapret", stock, flush=True)
+    # Keep both originals available independently, including after a partial failure.
+    archive = execute(hub, parser().parse_args(["backup"]))
+    records = {"stock": (stock.name, stock_hash, 1), "hub": (archive.name, digest(archive), 1)}
+    versions = []
+    rev = hub.dest / ".layer-rev"
+    if rev.is_file():
+        versions.append("AZ Hub · " + time.strftime("%Y%m%d%H%M", time.gmtime(rev.stat().st_mtime)))
+    xray = hub.root / "opt/antizapret-vless/current/xray"
+    if xray.is_file():
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            output = subprocess.check_output([xray, "version"], text=True, timeout=3)
+            if match := re.match(r"Xray ([\w.-]+)", output):
+                versions.append("Xray · " + match[1])
+    guide = restore_guide.render(records, [], "\n".join(versions))
+    target = hub.store / ("set-" + archive.name[4:-7])
+    with tempfile.TemporaryDirectory(dir=hub.store) as tmp:
+        folder = Path(tmp) / "complete"
+        folder.mkdir(mode=0o700)
+        for src in (stock, archive):
+            os.link(src, folder / src.name)
+        with (folder / "restore.txt").open("x", encoding="utf-8") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(guide)
+        folder.rename(target)
+    print("Сохраните все три файла вне VPS. На новом сервере положите их в /root.")
+    print(target)
+    return target
+
+
 def parser():
     cli = argparse.ArgumentParser(description="Резервная копия данных AZ-Hub")
     sub = cli.add_subparsers(dest="action", required=True)
+    sub.add_parser("bundle", help="AntiZapret, AZ Hub и restore.txt в отдельном каталоге")
+    sub.add_parser("guide", help="Подготовить инструкцию для Telegram")
     save = sub.add_parser("backup")
     save.add_argument("file", nargs="?", type=Path)
     save.add_argument("--encrypt", action="store_true", help="Добавить .enc и запросить пароль")
@@ -435,6 +513,8 @@ def parser():
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--apply", action="store_true")
     restore.add_argument("--migrate", action="store_true", help="Перенос на подготовленный пустой сервер")
+    restore.add_argument("--map-host", action="append", default=[], metavar="OLD=NEW",
+                         help="Заменить домен или IPv4 в выдаче AZ-Hub при переезде. Можно повторять")
     restore.add_argument("--sha256", help="Доверенная контрольная сумма с исходного сервера")
     restore.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат архивных ключей")
     restore.add_argument("--keep-links", action="store_true", help="При переносе вернуть ссылки и публикации")
@@ -445,6 +525,12 @@ def parser():
 
 
 def execute(hub, args):
+    if args.action == "bundle":
+        return bundle(hub)
+    if args.action == "guide":
+        import restore_guide
+        sys.stdout.buffer.write(restore_guide.render(**json.load(sys.stdin.buffer)).encode())
+        return
     saving = args.action == "backup"
     if saving:
         require(not args.include_bot or args.encrypt, "Для bot.env требуется --encrypt")

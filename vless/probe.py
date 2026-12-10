@@ -5,6 +5,7 @@ import secrets
 import socket
 import struct
 import sys
+import time
 
 
 def exact(sock, size):
@@ -17,11 +18,11 @@ def exact(sock, size):
     return bytes(data)
 
 
-def lookup(src, dns, name, tcp):
+def lookup(src, dns, name, tcp, qtype=1):
     ident = secrets.token_bytes(2)
     labels = name.rstrip(".").encode("idna").split(b".")
     query = ident + bytes.fromhex("01000001000000000000")
-    query += b"".join(bytes([len(x)]) + x for x in labels) + bytes.fromhex("0000010001")
+    query += b"".join(bytes([len(x)]) + x for x in labels) + b"\0" + struct.pack("!HH", qtype, 1)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(2)
         sock.bind((src, 0))
@@ -56,7 +57,23 @@ def addresses(data):
         i += size
 
 
+def local_dns():
+    # dnsmasq answers .invalid locally. Never require Internet access at boot.
+    for attempt in range(10):
+        try:
+            for tcp in (False, True):
+                lookup("127.0.0.1", "127.0.0.1", "ready.invalid", tcp)
+            return
+        except (OSError, ValueError):
+            if attempt == 9:
+                raise
+            time.sleep(.1)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--local-dns"]:
+        local_dns()
+        sys.exit(0)
     src, dns, fake, name, port = sys.argv[1:]
     for tcp in (False, True):
         protocol = "TCP" if tcp else "UDP"

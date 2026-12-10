@@ -100,9 +100,28 @@ def read():
     return c
 
 
+def check_dns_unit():
+    path = UNIT / units.DNS
+    p.require(not path.is_symlink() and (not path.exists() or
+              (path.is_file() and path.read_bytes().startswith(units.DNS_OWNER.encode()))),
+              "Чужой файл службы " + units.DNS)
+
+
+def prepare_dns():
+    # Only the binary package. Never install or enable the host dnsmasq service.
+    check_dns_unit()
+    binary = "/usr/sbin/dnsmasq"
+    if not Path(binary).is_file():
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
+        for args in (["update"], ["install", "-y", "--no-remove", "--no-install-recommends", "dnsmasq-base"]):
+            subprocess.run(["apt-get", *args], env=env, check=True, stdout=sys.stderr, timeout=300)
+    net.run(binary, *units.DNS_ARGS, "--test")
+
+
 def stage(binary, digest):
     binary = Path(binary).read_bytes()
     p.require(hashlib.sha256(binary).hexdigest() == digest.lower(), "SHA-256 Xray не совпадает")
+    prepare_dns()
     files = {f: (SRC / f).read_bytes() for f in FILES}
     files["xray"] = binary
     CURRENT.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -548,7 +567,7 @@ def build(c, nets, binary, verify=True):
             connection_pages(c, feed)
             protect_subscriptions(c, feed)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
-            ETC / "resolv.conf": b"nameserver 1.1.1.1\nnameserver 9.9.9.9\n"}
+            ETC / "resolv.conf": b"nameserver 127.0.0.1\n"}
 
 
 def ready():
@@ -788,7 +807,7 @@ def config_generation(data, invocation, release):
 
 
 def serving(c):
-    return (live(CORE) and live(ENTRY) == bool(p.entry_ports(c)) and live(TIMER) and live(SUB) == bool(c["base"])
+    return (live(CORE) and live(units.DNS) and live(ENTRY) == bool(p.entry_ports(c)) and live(TIMER) and live(SUB) == bool(c["base"])
             and (not c.get("xhttp_port") or live(units.XSOCKET)))
 
 
@@ -866,6 +885,9 @@ def activate(c, rebuild=False):
         system("start", NETWORK)
     system("restart", CORE)
     ready()
+    # Rollback to an older release can legitimately restore a unit without DNS.
+    if installed(units.DNS):
+        p.require(live(units.DNS), "Не запустился DNS внутри сети VLESS")
     # After rollback this process still imports the rejected release. Verify
     # with the same installed code that actually built the namespace.
     net.run(CTL, "net-check")
@@ -1020,6 +1042,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     if switching or c.get("tls_port") != (old or {}).get("tls_port") or ((release or recovering) and c.get("tls_port")):
         releasing = p.public_ports(old) if old else ()
         files[site] = subscription_port.transport(c, releasing)[1]
+    check_dns_unit()
     files.update({UNIT / name: content.encode() for name, content in units.units(c).items()})
     owned = optional_units()
     # These two units predate ownership markers. Only retire our own legacy files.
@@ -1171,6 +1194,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
 
 def remove(c):
     import page_style
+    check_dns_unit()
     p.require(not c.get("shared_443"), "Сначала отключите общий HTTPS 443")
     page_style.check_shared({})
     p.require(CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py", "Чужой az-vless")
@@ -1684,7 +1708,9 @@ if __name__ == "__main__":
         p.require(os.geteuid() == 0, "Нужен root")
         # systemd invokes network lifecycle while the administrator holds the lock.
         if args.cmd == "geo-update":
-            print("Справочники больше не требуются. Сведения о сети обновляются при запросе.")
+            print("Геолокацией управляет AZ-Hub. Для обновления локальных баз используйте "
+                  "«Информация → Геолокация → Обновить базы» или "
+                  "python3 -IB /opt/antizapret-awg/az_geo.py update")
         elif args.cmd in ("online", "observe"):
             # External lookups must not hold the configuration lock.
             main(args)

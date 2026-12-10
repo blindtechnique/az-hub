@@ -28,9 +28,13 @@ stop() {
             rm -f "$dir/bridges"
         fi
         rm -f "$dir/pid"
+        if [[ -f $dir/dns-pid ]]; then
+            kill "$(cat "$dir/dns-pid")" 2>/dev/null || true
+            rm -f "$dir/dns-pid" "$dir/az-vless-dns.service"
+        fi
         sleep .15
     fi
-    if [[ $1 == az-vless-net.service ]]; then "$ctl" net-down; fi
+    if [[ $1 == az-vless-net.service ]]; then "$ctl" net-down; rm -f "$dir/az-vless-dns.service"; fi
     rm -f "$dir/$1"
 }
 start() {
@@ -38,6 +42,14 @@ start() {
     if [[ $1 == az-vless-net.service && ! -f $dir/$1 ]]; then "$ctl" net-up; fi
     if [[ $1 == az-vless.service && ! -f $dir/$1 ]]; then
         start az-vless-net.service
+        dns=/etc/systemd/system/az-vless-dns.service
+        if [[ -f $dns ]]; then
+            read -ra cmd <<<"$(sed -n 's/^ExecStart=//p' "$dns")"
+            ip netns exec az-vless "${cmd[@]}" </dev/null >/tmp/vl-dns-log 2>&1 &
+            echo $! >"$dir/dns-pid"
+            ip netns exec az-vless /usr/bin/python3 -I /opt/antizapret-vless/current/probe.py --local-dns
+            touch "$dir/az-vless-dns.service"
+        fi
         cp /etc/antizapret-vless/server.json /tmp/fixture-server.json
         chmod 644 /tmp/fixture-server.json
         ip netns exec az-vless setpriv --reuid=nobody --regid=nogroup --clear-groups \
@@ -119,6 +131,7 @@ def exercise(tmp, ips, sessions, app_dns):
         raise RuntimeError("Only in vless_lab")
     assert not Path("/etc/antizapret-vless").exists()
     root = Path(__file__).resolve().parents[1]
+    subprocess.run(["unshare", "-n", "python3", str(root / "tests/vless_full_dns.py")], check=True)
     src = Path("/etc/wireguard/ips")
     src.parent.mkdir(exist_ok=True)
     src.write_text(ips.read_text())

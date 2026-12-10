@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_clients.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_clients.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):
@@ -241,6 +241,9 @@ def install(args):
         require(original == current and not (env in files and env.exists()),
                 "Настройки бота изменились. Повторите запуск")
         deploy(files, start, existing)
+    if DEST == Path("/opt/antizapret-awg"):
+        if sp.run(["/usr/bin/python3", "-IB", DEST / "az_geo.py", "setup"]).returncode:
+            print("Геолокация пока недоступна. Остальные инструменты установлены.")
     if page_only:
         return
     # ingest-vless takes the same lock. Run it only after releasing ours.

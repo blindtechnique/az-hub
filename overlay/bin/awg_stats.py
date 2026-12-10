@@ -27,7 +27,6 @@ peer-pubkey с именем клиента (по комментарию '# name'
 
 import json
 from html import escape
-from http.client import HTTPException
 import os
 import re
 import sqlite3
@@ -555,39 +554,30 @@ def parse_openvpn_status() -> list:
     return out
 
 
-def geoip(ip: str, timeout=4) -> dict:
-    """Shared optional lookup. Keep successful cache entries across upgrades."""
-    import ipaddress
-    import urllib.request
-    empty = dict(city="", country="", isp="")
-    try:
-        address = ipaddress.ip_address(ip)
-    except ValueError:
-        return empty
-    if not address.is_global or address.is_multicast:
-        return dict(empty, isp="локальный")
-    ip = str(address)
-    try:
-        with db() as c:
-            row = c.execute("SELECT city,country,isp FROM geoip WHERE ip=?", (ip,)).fetchone()
-        if row and any(row):
-            return dict(zip(empty, row))
-        if os.environ.get("AZ_GEO_LOOKUP") == "0" or os.path.exists("/etc/az-hub/no-geo"):
-            return empty
-        url = f"http://ip-api.com/json/{ip}?fields=city,country,isp"
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            data = json.loads(r.read(16384))
-        result = {k: data[k][:160] if isinstance(data.get(k), str) else "" for k in empty}
-        if any(result.values()):
-            with db() as c:
-                c.execute("""INSERT INTO geoip(ip,city,country,isp,ts) VALUES(?,?,?,?,?)
-                             ON CONFLICT(ip) DO UPDATE SET city=excluded.city,country=excluded.country,
-                             isp=excluded.isp,ts=excluded.ts""", (ip, *result.values(), int(time.time())))
-                trim_addresses(c, int(time.time()))
-        return result
-    except (OSError, HTTPException, ValueError, AttributeError, sqlite3.Error):
-        return empty
+def geo_module():
+    # The VLESS CLI invokes this script with python -I. Older standalone
+    # collectors may have no geo helper at all.
+    folder = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(os.path.join(folder, "az_geo.py")):
+        return None
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import az_geo
+    return az_geo
 
+
+def geoip(ip: str, timeout=4) -> dict:
+    geo = geo_module()
+    if geo:
+        try:
+            with db() as c:
+                result = geo.lookup(ip, c, timeout)
+                if c.total_changes:
+                    trim_addresses(c, int(time.time()))
+                return result
+        except sqlite3.Error:
+            pass
+    return dict(city="", country="", isp="")
 
 
 def geo_str(ip: str) -> str:
@@ -980,6 +970,13 @@ def main():
                 fh.close()
         if os.path.isfile(VLESS) and not warning:
             poll_addresses()
+        if os.path.realpath(__file__) == "/opt/antizapret-awg/awg_stats.py":
+            try:
+                geo = geo_module()
+                if geo:
+                    geo.schedule()
+            except (OSError, subprocess.SubprocessError) as exc:
+                print("Геолокация временно недоступна", exc, file=sys.stderr)
     elif cmd == "overview":
         print(overview())
     elif cmd == "server":

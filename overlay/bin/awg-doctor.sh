@@ -93,6 +93,9 @@ except subprocess.TimeoutExpired:
     print("FAIL|Нет ответа за 35 секунд. Повторите az-vless doctor")
 except subprocess.CalledProcessError:
     units = ["az-vless-entry.socket", "az-vless.service", "az-vless-sync.timer"]
+    from pathlib import Path
+    if Path("/etc/systemd/system/az-vless-dns.service").is_file():
+        units.append("az-vless-dns.service")
     try:
         with open("/etc/antizapret-vless/state.json") as state:
             config = json.load(state)

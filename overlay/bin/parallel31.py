@@ -190,7 +190,7 @@ def deploy(stack, dest, bindir):
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py",
+        "awg_stats.py", "az_geo.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
