@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "obfuscation"))
 import awg3_obfuscate as gen
 import bot_upgrade
+import host_guard
+import az_prompt
 from awg_state import protect
 import client_endpoints
 import client_mimic
@@ -98,7 +100,8 @@ def occupied_ports(old):
 
 def port_input(label, default, used):
     while True:
-        raw = input(f"{label}, UDP [Enter — {default}] ").strip()
+        raw = (az_prompt.choice(f"{label}, UDP", default) if str(default).isdigit()
+               else input(f"{label}, UDP [Enter — {default}] ").strip())
         if not raw:
             return default
         if re.fullmatch(r"[1-9][0-9]{0,4}", raw) and int(raw) <= 65535:
@@ -253,7 +256,7 @@ def choose(title, choices, default):
     for index, value in enumerate(values, 1):
         print(f"  {index}) {value}")
     while True:
-        answer = input(f"Выбор [{default}] ").strip() or default
+        answer = az_prompt.choice("Выбор", default)
         if answer in values:
             return answer
         if answer.isdecimal() and 1 <= int(answer) <= len(values):
@@ -270,7 +273,7 @@ def options(args):
 
     preset = option(args.preset31, "Обфускация AWG 3.1. Для полного набора функций выберите medium или выше.",
                     gen.PRESETS, "medium")
-    template = option(args.template31, "Мимикрия пакетов 3.1", ["auto", *gen.TEMPLATES], "auto")
+    template = option(args.template31, "Мимикрия пакетов 3.1. Для первого подключения рекомендуем web. MTU по умолчанию 1380.", ["auto", *gen.TEMPLATES], "auto")
     fp = option(args.fp31, "Профиль браузера 3.1", gen.BFP, "chrome")
     cookies = option(args.cookies31, "DisableCookies. Значение on отключает cookie-ответы при нагрузке.",
                      ["on", "off"], "on")
@@ -571,6 +574,9 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
         raise ValueError("Нет активной службы Knot Resolver")
     layers = PRIMARY if primary else TARGETS
     targets = allocate(old, args.ports31, layers, interactive)
+    planned = [dict(iface=iface, unit="awg3@"+iface, port=port, net=str(net))
+               for _, iface, _, port, net in targets]
+    host_guard.check_targets(planned)
     mtu = int(old.get("MTU3") or 1380)
     state = dict(LAYER3=1, MTU3=mtu) if primary else dict(LAYER31=1, MTU31=mtu)
     profile_name = "obfuscation3" if primary else "obfuscation31"
@@ -605,6 +611,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
     extra = "\n".join(line for line in gen.to_uapi(profile).splitlines()
                       if line.partition("=")[0] not in native_keys)
     meta = f"META_PRESET={preset}\nMETA_TEMPLATE={template}\nMETA_FP={fp}\nMETA_HOST={host}\nMETA_MTU={mtu}\n"
+    protected = host_guard.snapshot()
     with ExitStack() as rollback:
         prepare_runtime(rollback, dest, units, bindir)
         deploy(rollback, dest, bindir)
@@ -664,6 +671,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
             data = merge_state(saved.read_text(), dict(AWG_VER="both", AWG_PRESET3=preset,
                                                        AWG_TEMPLATE3=template))
             replace(rollback, saved, data.encode())
+        host_guard.verify(protected)
         rollback.pop_all()
     print("Сервисы для новых клиентов — " + ", ".join(t[0] for t in targets))
     print("Слой 3.1 добавлен. Откройте указанные UDP-порты в сетевом экране сервера.")

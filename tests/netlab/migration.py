@@ -11,6 +11,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "vless"), str(ROOT / "tests"), str(ROOT / "overlay/bin")]
+import panel_fixtures
 import component_awg
 import profiles
 import manage
@@ -72,6 +73,7 @@ table ip antizapret {
         put(f"/etc/wireguard/{mode}.conf", f"Address = 10.{net}.8.1/24\n")
     put("/etc/wireguard/ips", ", 198.18.0.0/15, 93.184.216.34/32\n")
     put("/etc/wireguard/templates/vpn-client-wg.conf", "DNS = 1.1.1.1, 1.0.0.1\n")
+    put("/root/antizapret/client.sh", "#!/bin/sh\nexit 1\n")
     put("/root/antizapret/setup", "VPN_DNS=2\n")
     put("/etc/knot-resolver/kresd.conf", "stock sentinel\n")
     with open("/etc/hosts", "a") as f:
@@ -105,18 +107,59 @@ def baseline():
     return json.dumps([files, run("nft", "list", "table", "ip", "antizapret")], sort_keys=True)
 
 
+def start_panels():
+    panel_fixtures.start()
+
+
+def verify_panels():
+    panel_fixtures.verify()
+
+
+def conflicts():
+    cmd = ["bash", ROOT / "install.sh", "--awg", "2", "--preset", "medium", "--no-bot",
+           "--awg-ports", "25101,25102"]
+    before = baseline()
+    assert "25101" in run(*cmd, "--plan")
+
+    def refused(expected):
+        for extra in (["--plan"], []):
+            result = sp.run(cmd+extra, stdin=sp.DEVNULL, text=True, capture_output=True, timeout=15)
+            assert result.returncode and expected in result.stdout+result.stderr, result
+            assert not D.exists() and not Path("/etc/amnezia/amneziawg/services.env").exists()
+
+    run("ip", "link", "add", "antizapret-awg", "type", "dummy")
+    refused("antizapret-awg")
+    run("ip", "link", "del", "antizapret-awg")
+    run("ip", "route", "add", "10.29.9.128/25", "dev", "outside")
+    refused("10.29.9.0/24")
+    run("ip", "route", "del", "10.29.9.128/25", "dev", "outside")
+    run("nft", "-f", "-", data="""table ip foreign {
+ chain inbound {
+  type nat hook prerouting priority -90; policy accept;
+  udp dport 25100-25110 redirect to :50101
+ }
+}
+""")
+    refused("NAT")
+    assert "50101" in run("nft", "list", "table", "ip", "foreign")
+    run("nft", "delete", "table", "ip", "foreign")
+    assert before == baseline()
+    print("CLI refused interface, subnet and NAT collisions before installing")
+
+
 def awg(kind):
     ports = "25001,25002" if kind == "awg31" else "25101,25102"
     if kind == "awg2":
         # No kernel modules on Docker Desktop. awg-quick falls back to the installed Go engine.
         component_awg.DEPS = Path("/dev/null")
     component_awg.install(component_awg.inspect(kind, "93.184.216.1", ports))
+    assert (D / ".layer-branch").read_text().strip() == "alpha"
     run("python3", ROOT / "overlay/bin/component_bundle.py", D / "components.pyz")
 
 
 def vless():
     os.environ["SSL_CERT_FILE"] = "/tmp/cert"
-    run("python3", ROOT / "vless/manage.py", "install", "--xray", X, "--sha256",
+    run("bash", ROOT / "install.sh", "--vless", "--xray", X, "--sha256",
         hashlib.sha256(X.read_bytes()).hexdigest(), "--host", "127.0.0.1", "--sni", "lab.test",
         "--port", "443", "--xhttp-port", "4443", "--base", "https://hub.test:8443/az")
 
@@ -415,7 +458,7 @@ if __name__ == "__main__":
             and os.getenv("AZ_MOVE_LAB") == "1"):
         sys.exit("Requires a disposable offline systemd container")
     os.chdir("/tmp")
-    actions = {fn.__name__: fn for fn in (stock, vless, page, clients, issue, pages, traffic, save, restore, first_poll, restart, verify, devices)}
+    actions = {fn.__name__: fn for fn in (stock, start_panels, verify_panels, conflicts, vless, page, clients, issue, pages, traffic, save, restore, first_poll, restart, verify, devices)}
     for action in sys.argv[1:]:
         print(action, flush=True)
         if action in ("awg31", "awg2"):

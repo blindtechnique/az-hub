@@ -1,8 +1,8 @@
-name: Alpha network lab
+name: Network lab
 
 on:
   push:
-    branches: [alpha]
+    branches: [alpha, main]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   network:
-    if: github.ref == 'refs/heads/alpha'
+    if: github.ref == 'refs/heads/alpha' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:

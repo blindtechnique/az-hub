@@ -52,6 +52,8 @@ class Components(unittest.TestCase):
                 VLESS_RESERVATION=r / "reservation",
                 run=self.command,
             ),
+            patch.object(a.host_guard, "check_targets"),
+            patch.object(a.host_guard, "snapshot", return_value={"units": [], "ports": {}}),
             patch.object(a.aw, "stage_engine"),
         ):
             p.start()
@@ -125,6 +127,15 @@ class Components(unittest.TestCase):
             self.assertNotEqual(state["AZ3_SUBNET"], state["AZ_SUBNET"])
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, first, "vpn.example.org")
+
+    def test_lost_listener_undoes_new_component(self):
+        plan = c.plan(self.bundle, "awg2", "vpn.example.org")["awg"]
+        with patch.object(a.sp, "run"), patch.object(a.host_guard, "verify", side_effect=ValueError("ssh.socket")):
+            with self.assertRaisesRegex(ValueError, "ssh.socket"):
+                a.install(plan)
+        self.assertFalse(self.active)
+        self.assertFalse((a.aw.ETC / "services.env").exists())
+        self.assertFalse(list(a.aw.ETC.glob("*.conf")))
 
     def test_rollback_and_placeholders(self):
         path = a.aw.ETC / "services.env"
@@ -317,6 +328,20 @@ class Components(unittest.TestCase):
                     settings=page_style.DEFAULT, revision="old", managed=True, root="/"
                 )
                 cb.message.answer = AsyncMock()
+                with patch.object(bot, "home_installed", return_value=False):
+                    self.assertIn("home", bot.missing_components())
+                with patch.object(bot, "home_installed", return_value=True):
+                    self.assertNotIn("home", bot.missing_components())
+                    self.assertIn(("🏠 Заглушка", "component:home"), bot.component_buttons())
+                for enabled, target in [(False, "style:on"), (True, "style:off")]:
+                    call.return_value["settings"] = dict(page_style.DEFAULT, public=enabled)
+                    with patch.object(bot, "home_installed", return_value=True):
+                        await bot.component_menu(cb, "component:home")
+                    buttons = show.await_args.args[2].inline_keyboard
+                    self.assertEqual(buttons[0][0].callback_data, target)
+                    self.assertEqual(buttons[-1][0].callback_data, "component:list")
+                call.return_value["settings"] = page_style.DEFAULT
+                call.reset_mock()
                 await bot.style_action(cb, state, "on")
                 self.assertFalse(call.await_args.kwargs.get("apply"))
                 key = "save:" + data["style_pending"][0]
@@ -325,11 +350,12 @@ class Components(unittest.TestCase):
                 self.assertEqual(call.await_count, 1)
                 cb.from_user = owner
                 await bot.style_action(cb, state, key)
-                call.assert_awaited_with(
+                call.assert_any_await(
                     "appearance", key="public", value=True, revision="old", apply=True
                 )
+                self.assertEqual(call.await_count, 3)
                 await bot.style_action(cb, state, key)
-                self.assertEqual(call.await_count, 2)
+                self.assertEqual(call.await_count, 3)
                 call.reset_mock()
                 call.side_effect = [
                     dict(kind="page", value="", digest="sha", text="plan"),

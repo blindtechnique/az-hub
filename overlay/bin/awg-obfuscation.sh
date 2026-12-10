@@ -237,8 +237,20 @@ fi
 
 # ── интерактивное меню ────────────────────────────────────────────────────────
 if [ "$INTERACTIVE" = 1 ]; then
+    prompt="$(dirname "$(readlink -f "$0")")/az_prompt.py"
+    pick_number() {
+        local value
+        if [ -t 0 ]; then
+            value="$(python3 -B "$prompt" choice "Выбор" "$1")" || return 2
+        else
+            read -r value || return 2
+        fi
+        value=${value:-$1}
+        [[ "$value" =~ ^[$2]$ ]] || { echo "Недопустимый пункт. Изменения отменены." >&2; return 2; }
+        printf '%s' "$value"
+    }
     echo "═══════════════════════════════════════════════════════════════"
-    echo "  AntiZapret-AWG · настройка обфускации AmneziaWG 2.0"
+    echo "  AZ Hub · настройка обфускации AmneziaWG"
     echo "═══════════════════════════════════════════════════════════════"
     echo "ПРЕСЕТ ИНТЕНСИВНОСТИ — сколько «шума» добавляем. Больше = скрытнее,"
     echo "но выше задержка и оверхед по трафику."
@@ -254,7 +266,7 @@ if [ "$INTERACTIVE" = 1 ]; then
     echo "                 Полный набор + 2 I-пакета + транспортная обфускация."
     echo "  5) paranoid  — жёсткие блокировки (мобильные операторы РФ с активной"
     echo "                 фильтрацией). Максимум, 3 профиля, MTU 1280 для сотовых."
-    read -rp "Выбор [3]: " c; case "${c:-3}" in
+    c="$(pick_number 3 1-5)" || exit 2; case "${c:-3}" in
         1) PRESET=router;; 2) PRESET=low;; 4) PRESET=high;; 5) PRESET=paranoid;; *) PRESET=medium;;
     esac
     echo
@@ -274,20 +286,21 @@ if [ "$INTERACTIVE" = 1 ]; then
     echo
     echo "  Подсказка: не уверен — оставь 'авто' или выбери 'web'. Для мобильных"
     echo "  операторов РФ обычно хорошо заходит 'web' или 'quic'."
-    read -rp "Выбор [0]: " t; case "${t:-0}" in
+    t="$(pick_number 0 0-6)" || exit 2; case "${t:-0}" in
         1) TEMPLATE=quic;; 2) TEMPLATE=tls;; 3) TEMPLATE=web;; 4) TEMPLATE=voip;; 5) TEMPLATE=dns;; 6) TEMPLATE=mixed;; *) TEMPLATE="";;
     esac
     echo
     echo "ПРОФИЛЬ БРАУЗЕРА — под размеры пакетов какого браузера подгонять junk."
     echo "  1) chrome [по умолчанию, самый распространённый]  2) firefox  3) safari"
-    read -rp "Выбор [1]: " f; case "${f:-1}" in 2) FP=firefox;; 3) FP=safari;; *) FP=chrome;; esac
+    f="$(pick_number 1 1-3)" || exit 2; case "${f:-1}" in 2) FP=firefox;; 3) FP=safari;; *) FP=chrome;; esac
     echo
     echo "Кастомный домен для мимикрии (напр. yandex.ru). Enter — из встроенного"
     echo "пула доступных из РФ доменов (Яндекс/VK/Сбер/госуслуги/CDN)."
-    read -rp "Домен: " HOST
+    read -rep "Домен: " HOST
     echo
-    read -rp "Применить к серверу и перезапустить туннели сейчас? [Y/n]: " a
-    case "${a:-Y}" in n|N) APPLY=0;; *) APPLY=1;; esac
+    a="$(python3 -B "$prompt" confirm "Применить к серверу и перезапустить туннели сейчас?" n)" || exit 2
+    [ "$a" = y ] || { echo "Отменено без изменения профиля."; exit 0; }
+    APPLY=1
 fi
 
 # Validate both AWG2 targets before changing either config or profile state.

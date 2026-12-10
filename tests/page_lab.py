@@ -70,7 +70,7 @@ esac
         shutil.copytree(ROOT / folder, source.parent / folder)
     for name in ("install.sh", "update.sh"):
         shutil.copy(ROOT / name, source.parent / name)
-    for name in ("https.sh", "subscription_port.py", "components.py", "page_style.py", "entry.py"):
+    for name in ("https.sh", "page_setup.py", "subscription_port.py", "components.py", "page_style.py", "entry.py"):
         f = source / name
         f.write_text(f.read_text().replace("/etc/nginx", "/etc/nginx-page-lab"))
     cmd = ["python3", "-B", source / "page_setup.py"]
@@ -96,7 +96,8 @@ esac
             time.sleep(0.02)
         shutil.chown(sock, group="www-data")
         sock.chmod(0o660)
-        run(*cmd, "--off")
+        if os.getenv("AZ_HOME_ONLY") != "1":
+            run(*cmd, "--off")
         assert not p.APP.exists() and not p.BASE.exists()
         # Exercise the deployed bundle across separate extractions, including the stale-plan guard.
         bundle = tmp / "components.pyz"
@@ -112,6 +113,37 @@ esac
             data = json.loads(sp.check_output(["python3", "-IB", bundle], input=payload))
             assert "error" not in data, data
             return data
+
+        if os.getenv("AZ_HOME_ONLY") == "1":
+            cli = ["bash", source.parent/"install.sh", "--home"]
+            plan = component("plan", kind="home", value="page.test")
+            assert not p.APP.exists() and not p.BASE.exists()
+            component("start", issued=int(time.time()), **plan)
+            assert component("status")["state"] == "ok", component("status")
+            assert not p.POLICY.exists() and not (p.UNITS/p.SOCKET).exists()
+            assert not (p.APP/"page_server.py").exists() and not Path("/usr/local/bin/az-vless").exists()
+            def get(path="/"):
+                return sp.check_output(["curl","-qsS","--resolve","page.test:443:127.0.0.1",
+                                        "-w","%{http_code}","https://page.test"+path])
+            original = get()
+            assert original.endswith(b"200") and get("/connect/invalid").endswith(b"404")
+            run(*cli,"--off")
+            assert get().endswith(b"404")
+            run(*cli,"--on")
+            assert get() == original
+            run(*cmd,"--yes")
+            assert get() == original and p.POLICY.exists()
+            current = component("appearance")
+            component("appearance",key="public",value=False,apply=True,revision=current["revision"])
+            assert get().endswith(b"404")
+            run(*cmd,"--yes")
+            assert get().endswith(b"404")  # Reinstalling the page preserves the explicit opt-out.
+            p.check("https://page.test:443/connect")
+            run(*cli,"--on")
+            run(*cmd,"--off")
+            assert get() == original
+            print("Standalone home, bot install, CLI toggle, page addition and independent disable OK")
+            return
 
         order = os.getenv("AZ_PANEL_ORDER") if os.getenv("AZ_PANEL_LAB") == "1" else None
         panel = ROOT / "tests/netlab/adminpanel.sh"

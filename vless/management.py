@@ -39,8 +39,9 @@ def state(unit):
 
 
 def confirm(prompt, default=False):
-    answer = input(prompt + (" [Да/нет] " if default else " [да/Нет] ")).strip().lower()
-    return answer in ("да", "д", "y", "yes") if answer else default
+    sys.path.insert(0, str(ROOT / "overlay/bin"))
+    import az_prompt
+    return az_prompt.confirm(prompt, default)
 
 
 def credentials():
@@ -225,7 +226,7 @@ def install(args):
     if not args.yes and not confirm("Установить или обновить инструменты?", True):
         return
     start = not existing and (args.bot or (not args.yes and confirm(
-        "Запустить бота с сохранённым bot.env?" if env.exists() else "Добавить Telegram-бота?")))
+        "Запустить бота с сохранённым bot.env?" if env.exists() else "Добавить Telegram-бота?", not env.exists())))
     if start or existing:
         if start and not env.exists():
             files[env] = (credentials(), 0o600)

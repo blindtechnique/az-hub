@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — установка AZ-AWG2 с AmneziaWG 2.0 и 3.1, Telegram-ботом и VLESS Reality.
+# install.sh — установка AZ-Hub с AmneziaWG 2.0 и 3.1, Telegram-ботом и VLESS Reality.
 #
 # Выполняйте команды от root из полной копии выбранной ветки проекта.
 # На чистом VPS начните с bash install.sh --install-base, проверьте SSH
@@ -10,8 +10,10 @@
 #   --recover --plan            проверить архивы без установки
 # в любом сочетании. На действующем сервере открывается меню управления.
 #
+#   --check                     показать службы и порты без изменения сервера
 # Страница подключения (работает и без VLESS):
 #   --page                      настройка HTTPS и отдельной службы страницы
+#   --home [--on|--off]         установить или переключить заглушку на HTTPS 443
 #   --page --off                прекратить новую выдачу, сохранить прежние ссылки
 #   --page-tools                обновить управление клиентами и бота
 # Отдельный модуль VLESS:
@@ -74,9 +76,17 @@ case "${1:-}" in
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" bundle "$@"
         ;;
+    --check)
+        [[ $# == 1 ]] || { echo "--check запускается отдельно" >&2; exit 2; }
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/host_guard.py" inventory
+        ;;
     --hub-backup)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" "$@"
+        ;;
+    --home)
+        shift
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/vless/page_setup.py" --home "$@"
         ;;
     --page)
         shift
@@ -202,8 +212,8 @@ while [ $# -gt 0 ]; do
         --uninstall) UNINSTALL=1; shift ;;
         --bot-token) CLI_BOT_TOKEN="$2"; shift 2 ;;
         --bot-admins) CLI_BOT_ADMINS="$2"; shift 2 ;;
-        --awg-ports) CLI_PORTS="$2"; shift 2 ;;
-        --awg3-ports) CLI_PORTS3="$2"; shift 2 ;;
+        --awg-ports) CLI_PORTS="${2:-}"; [[ -n "$CLI_PORTS" ]] || { echo "--awg-ports требует два порта" >&2; exit 2; }; shift 2 ;;
+        --awg3-ports) CLI_PORTS3="${2:-}"; [[ -n "$CLI_PORTS3" ]] || { echo "--awg3-ports требует два порта" >&2; exit 2; }; shift 2 ;;
         --awg31) CLI_TRAILERS=on; CLI_COOKIES=on; shift ;;
         --random-trailers|--disable-cookies)
             case "${2:-}" in on|off|omit) ;; *) echo "$1 ожидает on, off или omit" >&2; exit 2 ;; esac
@@ -213,7 +223,14 @@ while [ $# -gt 0 ]; do
         --template3) CLI_TEMPLATE3="$2"; shift 2 ;;
         --no-bot) NO_BOT=1; shift ;;
         --reconfigure) RECONFIGURE=1; shift ;;
-        --awg) CLI_AWG_VER="$2"; [ "$CLI_AWG_VER" != 3.1 ] || CLI_AWG_VER=3; shift 2 ;;
+        --awg)
+            case "${2:-}" in
+                2|2.0) CLI_AWG_VER=2 ;;
+                3|3.1) CLI_AWG_VER=3 ;;
+                both) CLI_AWG_VER=both ;;
+                *) echo "--awg ожидает 2, 3.1 или both" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
         --preset) CLI_PRESET="$2"; shift 2 ;;
         --template) CLI_TEMPLATE="$2"; shift 2 ;;
         --fp) CLI_FP="$2"; shift 2 ;;
@@ -242,18 +259,20 @@ layer_installed() { [ -f /etc/amnezia/amneziawg/services.env ]; }
 # зарезервировано ванилью: WG 51443/51080, «-am» редирект 52443/52080, резерв WG
 # 540/580, резерв OpenVPN 80/443/504/508, реальный OpenVPN 50080/50443, 1194, 53, 22
 RESERVED_PORTS="22 53 80 443 504 508 540 580 1194 50080 50443 51080 51443 52080 52443"
-# Обе проверки — предикаты, то есть их код возврата и есть ответ. Труба с
-# `grep -q` для этого не годится: под pipefail она отдаёт 141, когда
-# совпадение нашлось в начале длинного вывода, и «порт занят» читается как
-# «свободен». Сравниваем подстановкой по строке.
-port_reserved() { case " $RESERVED_PORTS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-port_busy() {
-    # Поле с конца и `|| true` — по тем же причинам, что в busy_ports
-    # интеграции; до этой правки здесь стояло $5, колонка Peer, и предикат
-    # отвечал «свободен» на любой порт, включая занятый.
-    local busy
-    busy="$(ss -lunH 2>/dev/null | awk '{print $(NF-1)}' | grep -oE '[0-9]+$' | sort -u || true)"
-    case $'\n'"$busy"$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; *) return 1 ;; esac
+check_new_udp_port() {
+    local listeners
+    case " $RESERVED_PORTS " in
+        *" $1 "*) echo "UDP $1 зарезервирован. Выберите другой порт." >&2; return 1 ;;
+    esac
+    if ! listeners="$(ss -Huan "sport = :$1")"; then
+        echo "Не удалось проверить UDP $1 через ss. Установка отменена." >&2
+        exit 2
+    fi
+    if [[ -n "$listeners" ]]; then
+        echo "UDP $1 уже занят. Выберите другой порт." >&2
+        return 1
+    fi
+    return 0
 }
 valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
@@ -348,9 +367,16 @@ has_tty() { (exec </dev/tty) 2>/dev/null; }
 ask_yn() {  # ask_yn "<вопрос>" <default: y|n> → 0 если да
     local q="$1" def="${2:-n}" a src=/dev/stdin tries=0
     has_tty && src=/dev/tty
+    if [ -t 0 ] && [ "${3:-}" = suggest-yes ]; then def=y; fi
+    if [ -t 0 ] && [ -t 2 ]; then
+        a="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" confirm "$q" "$def" < "$src")" || exit 2
+        [ "$a" = y ]
+        return
+    fi
+    if [ "$def" = y ]; then q+=" (Да/Нет) [д] "; else q+=" (Да/Нет) [н] "; fi
     while :; do
         a=""
-        read -rp "$q" a < "$src" || a="$def"
+        read -rp "$q" a < "$src" || { [ "$tries" = 0 ] || exit 2; a="$def"; }
         # tr понижает регистр только латиницы — кириллицу доводим sed'ом,
         # иначе «НЕТ» заглавными не распознаётся
         a="$(printf '%s' "$a" | tr -d '[:space:]\r' | tr 'A-Z' 'a-z' \
@@ -362,33 +388,46 @@ ask_yn() {  # ask_yn "<вопрос>" <default: y|n> → 0 если да
         esac
         tries=$((tries + 1))
         if [ "$tries" -ge 5 ]; then
-            log "внятного ответа нет — беру значение по умолчанию: $def"
-            case "$def" in y|yes|д|да) return 0 ;; *) return 1 ;; esac
+            echo "Пять неверных ответов. Установка отменена." >&2
+            exit 2
         fi
-        printf '    Ответьте y (да) или n (нет). Enter — вариант по умолчанию.\n' >&2
+        printf '    Введите Д или Н. Можно также Y или N. Enter — вариант по умолчанию.\n' >&2
     done
+}
+
+read_choice() {
+    local result
+    if [ -t 0 ] && [ -t 2 ]; then
+        result="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" choice "Выбор" "$2")" || return 2
+    else
+        read -rp "Выбор [$2]: " result || return 2
+    fi
+    printf -v "$1" '%s' "$result"
 }
 
 # Выбор пункта меню: принимаем только перечисленные варианты.
 ask_pick() {  # ask_pick <имя_переменной> <дефолт> "<допустимые через пробел>"
-    local __var="$1" def="$2" allowed="$3" v src=/dev/stdin tries=0
-    has_tty && src=/dev/tty
+    # main already connects stdin to the terminal for interactive installs.
+    local __var="$1" def="$2" allowed="$3" v tries=0
     while :; do
         v=""
-        read -rp "Выбор [$def]: " v < "$src" || v="$def"
-        v="$(printf '%s' "$v" | tr -d '[:space:]\r')"
+        if ! read_choice v "$def"; then
+            echo "Ввод прерван. Установка отменена." >&2
+            return 2
+        fi
+        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "$v" ] && v="$def"
         # Без трубы: `printf | grep -q` под pipefail отдаёт 141, когда
         # совпадение нашлось в начале длинного вывода. Здесь список короткий и
         # до беды не доходило, но класс тот же — и держать исключение из
         # правила дороже, чем его убрать.
-        if [ -n "$v" ] && case " $allowed " in *" $v "*) true ;; *) false ;; esac; then
+        if [[ "$v" =~ ^[0-9]+$ ]] && case " $allowed " in *" $v "*) true ;; *) false ;; esac; then
             printf -v "$__var" '%s' "$v"; return 0
         fi
         tries=$((tries + 1))
         if [ "$tries" -ge 5 ]; then
-            log "внятного выбора нет — беру вариант по умолчанию: $def"
-            printf -v "$__var" '%s' "$def"; return 0
+            echo "Пять неверных ответов. Установка отменена." >&2
+            return 2
         fi
         printf '    Допустимые варианты: %s. Enter — %s.\n' "$allowed" "$def" >&2
     done
@@ -400,8 +439,13 @@ ask_valid() {  # ask_valid <имя_переменной> "<подсказка>" 
     has_tty && src=/dev/tty
     while :; do
         v=""
-        read -rp "$q" v < "$src" || v="$def"
-        v="$(printf '%s' "$v" | tr -d '[:space:]\r')"
+        if [ "$__var" = BOT_TOKEN ]; then
+            read -rsp "$q" v < "$src" || return 1
+            echo >&2
+        else
+            read -rep "$q" v < "$src" || v="$def"
+        fi
+        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -z "$v" ] && v="$def"
         if [ -n "$v" ] && [[ "$v" =~ $re ]]; then
             printf -v "$__var" '%s' "$v"; return 0
@@ -414,7 +458,7 @@ ask_valid() {  # ask_valid <имя_переменной> "<подсказка>" 
 
 parse_cli_ports() {  # "1234,5678" → AZ_PORT_CHOICE/VPN_PORT_CHOICE
     AZ_PORT_CHOICE="${CLI_PORTS%%,*}"; VPN_PORT_CHOICE="${CLI_PORTS##*,}"
-    if ! valid_port "$AZ_PORT_CHOICE" || ! valid_port "$VPN_PORT_CHOICE" \
+    if [[ ! "$CLI_PORTS" =~ ^[0-9]+,[0-9]+$ ]] || ! valid_port "$AZ_PORT_CHOICE" || ! valid_port "$VPN_PORT_CHOICE" \
         || [ "$AZ_PORT_CHOICE" = "$VPN_PORT_CHOICE" ]; then
         log "❌ --awg-ports: нужно два разных порта 1-65535 через запятую, напр. 34567,45678"
         exit 2
@@ -423,7 +467,7 @@ parse_cli_ports() {  # "1234,5678" → AZ_PORT_CHOICE/VPN_PORT_CHOICE
 
 parse_cli_ports3() {  # "1234,5678" → AZ3_PORT_CHOICE/VPN3_PORT_CHOICE
     AZ3_PORT_CHOICE="${CLI_PORTS3%%,*}"; VPN3_PORT_CHOICE="${CLI_PORTS3##*,}"
-    if ! valid_port "$AZ3_PORT_CHOICE" || ! valid_port "$VPN3_PORT_CHOICE" \
+    if [[ ! "$CLI_PORTS3" =~ ^[0-9]+,[0-9]+$ ]] || ! valid_port "$AZ3_PORT_CHOICE" || ! valid_port "$VPN3_PORT_CHOICE" \
         || [ "$AZ3_PORT_CHOICE" = "$VPN3_PORT_CHOICE" ]; then
         log "❌ --awg3-ports: нужно два разных порта 1-65535 через запятую, напр. 34567,45678"
         exit 2
@@ -442,16 +486,13 @@ parse_cli_ports3() {  # "1234,5678" → AZ3_PORT_CHOICE/VPN3_PORT_CHOICE
 ask_port() {  # ask_port <подпись> <исключить> → PORT_ANSWER ("" = авто)
     local label="$1" excl="$2" p
     while :; do
-        read -rp "    Порт $label (Enter = авто/рандом): " p
+        read -rep "    Порт $label (Enter = авто/рандом): " p
         [ -z "$p" ] && { PORT_ANSWER=""; return; }
         valid_port "$p" || { echo "    Некорректный порт (1-65535)"; continue; }
         case " $excl ${AZ_PORT_CHOICE:-} ${VPN_PORT_CHOICE:-} ${AZ3_PORT_CHOICE:-} ${VPN3_PORT_CHOICE:-} " in
             *" $p "*) echo "    Совпадает с другим портом AWG"; continue ;;
         esac
-        if port_reserved "$p" || port_busy "$p"; then
-            echo "    Порт занят или зарезервирован AntiZapret. Выберите другой."
-            continue
-        fi
+        check_new_udp_port "$p" || continue
         PORT_ANSWER="$p"; return
     done
 }
@@ -533,7 +574,7 @@ collect_choices() {
         ask_pick VER_CHOICE "$_def" "1 2 3"
         case "$VER_CHOICE" in 1) AWG_VER=2 ;; 2) AWG_VER=3 ;; *) AWG_VER=both ;; esac
     fi
-    case "$AWG_VER" in 2|3|both) ;; *) log "неизвестное значение --awg '$AWG_VER', беру both"; AWG_VER=both ;; esac
+    case "$AWG_VER" in 2|3|both) ;; *) log "Неизвестная версия AWG. Установка отменена."; exit 2 ;; esac
 
     if [ -n "$CLI_PRESET" ]; then
         # Не спрашивали — не меняем. Все диалоги — обфускация, мимикрия, браузер,
@@ -563,47 +604,51 @@ collect_choices() {
         if [ "${1:-}" != first-menu ] || [ "$AWG_VER" != 3 ]; then
             echo "  Обфускация AmneziaWG 2.0 — интенсивность"
             echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
-            read -rp "Выбор [3]: " x; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
+            ask_pick x 3 "1 2 3 4 5"; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
         fi
         # У слоя 3.1 свой профиль.
         if [ "$AWG_VER" != 2 ]; then
             echo
+            echo "  Для AWG 3.1 рекомендуем MTU 1380. Установщик задаёт его автоматически."
             echo "  Обфускация AmneziaWG 3.1 — интенсивность"
             echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
             echo "   ⚠️ router и low — БЕЗ header protection, паддинга и таймингов:"
             echo "      Для полного набора функций 3.1 выберите medium или выше."
-            read -rp "Выбор [3]: " x3
+            ask_pick x3 3 "1 2 3 4 5"
             case "${x3:-3}" in 1) PRESET3=router;;2) PRESET3=low;;4) PRESET3=high;;5) PRESET3=paranoid;;*) PRESET3=medium;; esac
             case "$PRESET3" in
                 router|low)
                     echo "   Выбран $PRESET3: слой 3.1 будет без header protection." ;;
             esac
         fi
+        echo "  Для первого подключения к AWG 2.0 и 3.1 рекомендуем medium и шаблон web (3)."
         echo "  Мимикрия (под что маскировать): 0)авто 1)quic 2)tls 3)web 4)voip 5)dns 6)mixed"
-        echo "   не уверен — '3) web'"
-        read -rp "Выбор [0]: " y; case "${y:-0}" in 1) TEMPLATE=quic;;2) TEMPLATE=tls;;3) TEMPLATE=web;;4) TEMPLATE=voip;;5) TEMPLATE=dns;;6) TEMPLATE=mixed;;*) TEMPLATE="";; esac
+        echo "   Вариант 0 включает автоматический выбор. Для двух версий шаблон общий."
+        ask_pick y 0 "0 1 2 3 4 5 6"; case "${y:-0}" in 1) TEMPLATE=quic;;2) TEMPLATE=tls;;3) TEMPLATE=web;;4) TEMPLATE=voip;;5) TEMPLATE=dns;;6) TEMPLATE=mixed;;*) TEMPLATE="";; esac
         echo "  Профиль браузера: 1) chrome  2) firefox  3) safari"
-        read -rp "Выбор [1]: " z; case "${z:-1}" in 2) FP=firefox;;3) FP=safari;;*) FP=chrome;; esac
+        ask_pick z 1 "1 2 3"; case "${z:-1}" in 2) FP=firefox;;3) FP=safari;;*) FP=chrome;; esac
         echo
-        echo "  MTU (шаблоны): 1) авто/1320 [реком. для AWG 2.0]  2) 1420 (макс.)"
-        echo "                 3) 1280 (мобильные/узкие линки)  4) свой"
-        read -rp "  Выбор [1]: " mt; case "${mt:-1}" in
-            2) MTU=1420;; 3) MTU=1280;; 4) read -rp "    Введи MTU: " MTU;; *) MTU=1320;;
-        esac
-        # Проверяем то, что человек только что набрал в диалоге. Здесь не
-        # отказ, а откат к дефолту — но вслух: молчаливая подмена уводила с
-        # не тем MTU, и узнавалось это по неработающим клиентам. Сохранённое
-        # значение существующего сервера этой веткой не проходит и не
-        # трогается — там менять MTU опаснее, чем оставить как есть.
-        if ! { [[ "$MTU" =~ ^[0-9]+$ ]] && [ "$MTU" -ge 576 ] && [ "$MTU" -le 1500 ]; }; then
-            echo "    MTU «$MTU» вне диапазона 576-1500 — беру 1320"
-            MTU=1320
+        # Keep the input order for legacy scripts piping answers.
+        if [ "$AWG_VER" != 3 ] || [ ! -t 0 ]; then
+            echo "  MTU для AWG 2.0. Рекомендуем 1320 для начала."
+            echo "   1) 1320   2) 1420"
+            echo "   3) 1280 (мобильные сети)  4) свой"
+            ask_pick mt 1 "1 2 3 4"; case "${mt:-1}" in
+                2) MTU=1420;; 3) MTU=1280;;
+                4)
+                    while :; do
+                        read -rep "    Введите MTU (576–1500): " MTU || return 2
+                        if [[ "$MTU" =~ ^[1-9][0-9]{2,3}$ ]] && (( MTU >= 576 && MTU <= 1500 )); then break; fi
+                        echo "    Введите целое число от 576 до 1500." >&2
+                    done ;;
+                *) MTU=1320;;
+            esac
         fi
         echo
         echo "  Домен для мимикрии I-пакетов: 1) авто (пул доступных из РФ) [реком.]"
         echo "                                2) свой домен"
-        read -rp "  Выбор [1]: " dm; case "${dm:-1}" in
-            2) read -rp "    Домен для мимикрии, не адрес подключения (напр. yandex.ru): " HOST;; *) HOST="";;
+        ask_pick dm 1 "1 2"; case "${dm:-1}" in
+            2) read -rep "    Домен для мимикрии, не адрес подключения (напр. yandex.ru): " HOST;; *) HOST="";;
         esac
         if [ -f /etc/amnezia/amneziawg/services.env ]; then
             echo "  Действующие порты сохраняются. Для смены используйте пункт 7 или --ports."
@@ -625,7 +670,7 @@ collect_choices() {
     fi
     if [ "$NO_BOT" = 0 ]; then
         echo
-        if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями? [y/N]: " n; then
+        if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями?" n suggest-yes; then
             # проверяем формат: опечатка оборачивается ботом, который молча
             # не отвечает, и причину приходится искать в журнале
             if ask_valid BOT_TOKEN "  Токен бота (@BotFather): " '^[0-9]+:[A-Za-z0-9_-]+$' \
@@ -638,7 +683,30 @@ collect_choices() {
             fi
         fi
     fi
-    mkdir -p "$(dirname "$STATE")"; umask 077
+    # The state is sourced as shell code. Never allow input to escape its quotes.
+    local value
+    for value in "$PRESET" "$TEMPLATE" "$PRESET3" "$TEMPLATE3" "$FP" "$HOST" "$MTU"; do
+        [[ "$value" =~ ^[a-zA-Z0-9._-]*$ ]] || { log "Недопустимый параметр AWG. Проверьте домен и профиль."; return 2; }
+    done
+    if [[ -n "$HOST" ]] && ! python3 - "$HOST" <<'PY'
+import re, sys
+host = sys.argv[1]
+sys.exit(not (len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                     for label in host.split("."))))
+PY
+    then
+        log "Проверьте домен. Введите имя без схемы, пути и порта."
+        return 2
+    fi
+    umask 077
+    if [ "${DEFER_STATE:-0}" = 1 ]; then
+        FINAL_STATE="$STATE"
+        STATE="$(mktemp /run/az-hub-install.XXXXXXXX)"
+        trap 'rm -f -- "$PENDING_STATE"' EXIT
+        PENDING_STATE="$STATE"
+    else
+        mkdir -p "$(dirname "$STATE")"
+    fi
     cat > "$STATE" <<EOF
 AWG_PRESET='$PRESET'
 AWG_TEMPLATE='$TEMPLATE'
@@ -652,6 +720,15 @@ AWG_MTU='$MTU'
 AWG_HOST='$HOST'
 AWG_VER='$AWG_VER'
 EOF
+}
+
+publish_choices() {
+    [ -n "${PENDING_STATE:-}" ] || return 0
+    mkdir -p "$(dirname "$FINAL_STATE")"
+    install -m 600 "$PENDING_STATE" "$FINAL_STATE"
+    rm -f -- "$PENDING_STATE"
+    trap - EXIT
+    STATE="$FINAL_STATE"
 }
 
 setup_stats() {
@@ -874,8 +951,14 @@ awg_layer() {
     local -a options3=()
     [ -z "${CLI_TRAILERS:-}" ] || options3+=(--random-trailers "$CLI_TRAILERS")
     [ -z "${CLI_COOKIES:-}" ] || options3+=(--disable-cookies "$CLI_COOKIES")
-    AWG_REPO_BRANCH="$REPO_BRANCH" \
-    bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
+    local -a guard_lock=()
+    local expect_fresh=0
+    if [ "$PLAN" = 0 ] && ! layer_installed; then
+        guard_lock=(flock --nonblock --close /run/az-hub-first-awg.lock)
+        expect_fresh=1
+    fi
+    AZ_EXPECT_FRESH="$expect_fresh" AZ_HUB_WIZARD=1 AWG_REPO_BRANCH="$REPO_BRANCH" \
+    "${guard_lock[@]}" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
         --preset "$P" ${T:+--template "$T"} --fp "$F" --mtu "$M" ${H:+--host "$H"} \
         ${AZ_PORT_CHOICE:+--az-port "$AZ_PORT_CHOICE"} \
         ${VPN_PORT_CHOICE:+--vpn-port "$VPN_PORT_CHOICE"} \
@@ -884,6 +967,7 @@ awg_layer() {
         ${VPN3_PORT_CHOICE:+--vpn3-port "$VPN3_PORT_CHOICE"}
     # план на этом кончается: ни статистику, ни бота он не трогает
     [ "$PLAN" = 1 ] && return 0
+    publish_choices
     setup_stats
     setup_bot
     if [ -t 0 ]; then configure_endpoints; fi
@@ -915,7 +999,7 @@ update_layer() {
     grep -Eq "^MODE=['\"]?parallel['\"]?$" "$dir/services.env" && parallel=1
     if [ "$parallel" = 1 ] && [ -t 0 ] && ! grep -q '^LAYER31=1' "$dir/services.env" &&
        ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" "$dir/obfuscation3.env" 2>/dev/null; then
-        if ask_yn "Добавить AWG 3.1, сохранив все действующие подключения? [y/N] " n; then
+        if ask_yn "Добавить AWG 3.1, сохранив все действующие подключения?" n suggest-yes; then
             AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31
             return
         fi
@@ -957,8 +1041,7 @@ migrate_layer() {
     log "   • ключи клиентов сохранятся, но КОНФИГИ ПРИДЁТСЯ РАЗДАТЬ ЗАНОВО"
     [ "$cur" = replace ] && log "     (меняются порт Endpoint и туннельный IP)" \
                          || log "     (меняется порт Endpoint)"
-    read -rp "Продолжить миграцию? [y/N]: " a
-    case "${a:-N}" in y|Y) ;; *) log "Отменено"; exit 0 ;; esac
+    ask_yn "Продолжить миграцию?" n || { log "Отменено"; exit 0; }
     [ -n "$CLI_PORTS" ] && parse_cli_ports
     [ -n "$CLI_PORTS3" ] && parse_cli_ports3
     bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --migrate \
@@ -967,6 +1050,20 @@ migrate_layer() {
 }
 
 # ── полное удаление слоя AmneziaWG (ваниль не трогается) ─────────────────────
+remove_managed_dropins() {
+    # Preserve administrator overrides, including other files in the same directory.
+    local rel src dir
+    for rel in awg-quick@.service.d/override.conf awg-quick@{antizapret,vpn}-awg.service.d/override.conf antizapret.service.d/awg-reintegrate.conf; do
+        dir="/etc/systemd/system/${rel%/*}"
+        src="$REPO_DIR/overlay/systemd/$rel"
+        case "$rel" in awg-quick@*) src="$REPO_DIR/overlay/systemd/awg-quick@.service.d/override.conf" ;; esac
+        if [ ! -L "$dir" ] && [ ! -L "$dir/${rel##*/}" ] && [ -f "$dir/${rel##*/}" ] && cmp -s "$src" "$dir/${rel##*/}"; then
+            rm -f -- "$dir/${rel##*/}"
+            rmdir "$dir" 2>/dev/null || true
+        fi
+    done
+}
+
 remove_layer() {
     layer_installed || { log "Слой AmneziaWG не установлен — удалять нечего."; exit 0; }
     local AZ_IFACE="" VPN_IFACE="" AZ_SUBNET="" VPN_SUBNET=""
@@ -979,10 +1076,10 @@ remove_layer() {
     log "   • ВСЕ клиенты AWG (ключи и конфиги в $DEST/clients);"
     log "   • Telegram-бот, статистика, таймеры, симлинки awg-client/awg-backup;"
     log "   • ванильный AntiZapret (WireGuard/OpenVPN) продолжит работать как раньше."
-    if [ -x "$DEST/awg-backup.sh" ] && ask_yn "Сделать бэкап слоя перед удалением? [Y/n]: " y; then
+    if [ -x "$DEST/awg-backup.sh" ] && ask_yn "Сделать бэкап слоя перед удалением?" y; then
         "$DEST/awg-backup.sh" backup || { log "Бэкап не удался. Удаление остановлено."; return 1; }
     fi
-    ask_yn "Точно удалить слой ПОЛНОСТЬЮ? [y/N]: " n || { log "Отменено"; exit 0; }
+    ask_yn "Точно удалить слой ПОЛНОСТЬЮ?" n || { log "Отменено"; exit 0; }
 
     log "Останавливаю сервисы…"
     systemctl disable --now awg-bot awg-stats.timer awg-expire.timer \
@@ -1001,9 +1098,7 @@ remove_layer() {
           /etc/systemd/system/awg-stats.service /etc/systemd/system/awg-stats.timer \
           /etc/systemd/system/awg-expire.service /etc/systemd/system/awg-expire.timer \
           /etc/systemd/system/awg-reintegrate.service
-    rm -rf /etc/systemd/system/awg-quick@.service.d
-    rm -f /etc/systemd/system/antizapret.service.d/awg-reintegrate.conf
-    rmdir /etc/systemd/system/antizapret.service.d 2>/dev/null || true
+    remove_managed_dropins
     systemctl daemon-reload 2>/dev/null || true
     rm -f /usr/local/bin/az-awg2-update
     rm -f /usr/local/bin/awg-obfuscation /usr/local/bin/awg-client /usr/local/bin/awg-backup
@@ -1052,6 +1147,7 @@ menu_existing() {
     echo "   8) Домен маскировки клиентов 3.1"
     echo "   9) Добавить отдельный профиль 3.1"
     echo "  12) Страница подключения по HTTPS"
+    echo "  13) Заглушка на HTTPS 443"
     if [[ -f "$REPO_DIR/vless/setup_vless.py" ]]; then
         echo "  10) VLESS Reality · установка и настройки"
         if [ -x /usr/local/bin/az-vless ]; then
@@ -1060,12 +1156,12 @@ menu_existing() {
     fi
     echo "   0) Выход"
     local m b
-    read -rp "Выбор [4]: " m
+    read_choice m "4"
     case "${m:-4}" in
         1)
             log "⚠️ Будет сгенерирован НОВЫЙ профиль обфускации: все розданные"
             log "   клиентам конфиги перестанут работать — их придётся раздать заново."
-            ask_yn "Продолжить? [y/N]: " n || { log "Отменено"; exit 0; }
+            ask_yn "Продолжить?" n || { log "Отменено"; exit 0; }
             RECONFIGURE=1
             collect_choices
             awg_layer
@@ -1073,7 +1169,7 @@ menu_existing() {
         2)
             log "⚠️ Новый профиль обфускации с текущими настройками (пресет/шаблон/бот"
             log "   сохраняются). Розданные клиентам конфиги придётся раздать заново."
-            ask_yn "Продолжить? [y/N]: " n || { log "Отменено"; exit 0; }
+            ask_yn "Продолжить?" n || { log "Отменено"; exit 0; }
             collect_choices   # STATE есть → ответы берутся сохранённые, без вопросов
             # Пункт обещает НОВЫЙ профиль и уже взял подтверждение. Без этого
             # флага awg_layer уходит в --reapply и молча ничего не меняет —
@@ -1084,7 +1180,7 @@ menu_existing() {
         3)
             if [ -f /etc/systemd/system/awg-bot.service ]; then
                 echo "   1) Обновить токен/админов   2) Удалить бота   0) Назад"
-                read -rp "Выбор [1]: " b
+                read_choice b "1"
                 case "${b:-1}" in
                     2) remove_bot_only ;;
                     0) log "Выход" ;;
@@ -1100,6 +1196,7 @@ menu_existing() {
         8) python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --mimic31 ;;
         9) exec python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --add31 ;;
         12) exec bash "$REPO_DIR/install.sh" --page ;;
+        13) exec bash "$REPO_DIR/install.sh" --home ;;
         11) exec bash "$REPO_DIR/install.sh" --vless-tools ;;
         10)
             [[ -f "$REPO_DIR/vless/setup_vless.py" ]] || { err "Нет модуля VLESS"; exit 2; }
@@ -1127,8 +1224,8 @@ plan_entry() {
     if [ -n "$nope" ]; then
         # Молча проигнорировать флаг нельзя: пользователь ждал бы отчёта,
         # а получил бы отчёт про другое.
-        err "--plan не умеет показывать $nope: у этой операции нет отчёта"
-        err "Запусти её без --plan — или убери $nope, чтобы увидеть план слоя"
+        log "--plan не умеет показывать $nope: у этой операции нет отчёта"
+        log "Запусти её без --plan — или убери $nope, чтобы увидеть план слоя"
         return 2
     fi
     if ! base_installed; then
@@ -1136,6 +1233,10 @@ plan_entry() {
         log "План: сначала база (--install-base, затем ручная перезагрузка),"
         log "затем запусти этот же скрипт с выбранными параметрами слоя."
         return 0
+    fi
+    if ! layer_installed && [ ! -f "$STATE" ]; then
+        if [ -n "$CLI_PORTS" ]; then parse_cli_ports; fi
+        if [ -n "$CLI_PORTS3" ]; then parse_cli_ports3; fi
     fi
     awg_layer
 }
@@ -1154,6 +1255,7 @@ install_components() {
     echo "  2) AmneziaWG 3.1"
     echo "  3) AmneziaWG 2.0 и 3.1"
     echo "  6) Страница подключения для штатных WireGuard, AWG 1.5 и OpenVPN"
+    echo "  7) Заглушка на HTTPS 443"
     if [ "$installed" = 1 ]; then
         echo "  4) Настройки установленного VLESS Reality"
         echo "  5) Бот, статистика и Доктор для VLESS"
@@ -1164,7 +1266,7 @@ install_components() {
     fi
     echo "  0) Выход"
     while :; do
-        read -rp "Выбор [$default]: " choice || return 1
+        read_choice choice "$default" || return 1
         case "${choice:-$default}" in
             0) return 0 ;;
             1) CLI_AWG_VER=2; break ;;
@@ -1177,6 +1279,7 @@ install_components() {
                 exec bash "$REPO_DIR/install.sh" --vless
                 ;;
             6) exec bash "$REPO_DIR/install.sh" --page ;;
+            7) exec bash "$REPO_DIR/install.sh" --home ;;
             5) if [ "$installed" = 1 ]; then
                    exec bash "$REPO_DIR/install.sh" --vless-tools
                fi
@@ -1184,7 +1287,7 @@ install_components() {
             *) echo "Выберите один из показанных пунктов." ;;
         esac
     done
-    if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG? [y/N]: " n; then
+    if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG?" n suggest-yes; then
         vless=1
         log "Сначала настроим AWG. Затем откроется мастер VLESS с отдельным подтверждением."
     fi
@@ -1199,6 +1302,32 @@ install_components() {
 }
 
 main() {
+    if [ -t 0 ] && [ -t 2 ]; then
+        echo "Enter принимает выделенный ответ. Для замены сразу введите свой. Д = да, Н = нет." >&2
+    fi
+    DEFER_STATE=0; PENDING_STATE=""
+    local item
+    for item in "$CLI_PRESET" "$CLI_PRESET3"; do
+        case "$item" in ""|router|low|medium|high|paranoid) ;; *) log "Неизвестный профиль AWG. Допустимы router, low, medium, high, paranoid."; exit 2 ;; esac
+    done
+    for item in "$CLI_TEMPLATE" "$CLI_TEMPLATE3"; do
+        case "$item" in ""|quic|tls|web|voip|dns|mixed) ;; *) log "Неизвестный шаблон AWG. Допустимы quic, tls, web, voip, dns, mixed."; exit 2 ;; esac
+    done
+    case "$CLI_FP" in ""|chrome|firefox|safari) ;; *) log "Укажите chrome, firefox или safari."; exit 2 ;; esac
+    # Validate explicit port pairs before plan, service cleanup or state writes.
+    if (( UPDATE + MIGRATE + INSTALL_BASE + UNINSTALL + INSTALL_BOT + REMOVE_BOT > 1 )); then
+        echo "Выберите одно действие установки, обновления или удаления за запуск." >&2
+        exit 2
+    fi
+    (
+        if [ -n "$CLI_PORTS" ]; then parse_cli_ports; fi
+        if [ -n "$CLI_PORTS3" ]; then parse_cli_ports3; fi
+        if ! layer_installed; then
+            for port in "${AZ_PORT_CHOICE:-}" "${VPN_PORT_CHOICE:-}" "${AZ3_PORT_CHOICE:-}" "${VPN3_PORT_CHOICE:-}"; do
+                [ -z "$port" ] || check_new_udp_port "$port" || exit 2
+            done
+        fi
+    )
     if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
         if [ "$UPDATE$MIGRATE$INSTALL_BASE$UNINSTALL$INSTALL_BOT$REMOVE_BOT" != 000000 ] ||
            { [ "$CLI_AWG_VER" != 3 ] && [ "$CLI_AWG_VER" != both ]; } ||
@@ -1216,18 +1345,15 @@ main() {
        && [ "$REMOVE_BOT" = 0 ] && [ "$PLAN" = 0 ]; then
         exec < /dev/tty
     fi
-    # План — раньше всего остального: ниже уже чистится устаревший awg-resume,
+    # План — раньше всего остального,
     # а --update и --migrate уходят своей дорогой и сделали бы настоящую
     # работу вместо отчёта о ней.
     if [ "$PLAN" = 1 ]; then
         plan_entry
         exit $?
     fi
-    # чистим устаревший awg-resume от прошлых версий установщика (больше не нужен)
     if [ -f /etc/systemd/system/awg-resume.service ]; then
-        systemctl disable --now awg-resume.service 2>/dev/null || true
-        rm -f /etc/systemd/system/awg-resume.service
-        systemctl daemon-reload 2>/dev/null || true
+        log "Найден устаревший awg-resume.service. Проверьте его вручную перед установкой."
     fi
     if [ "$REMOVE_BOT" = 1 ]; then
         remove_bot_only
@@ -1278,6 +1404,7 @@ main() {
     if layer_installed && [ "$RECONFIGURE" = 0 ] && [ -z "$CLI_PRESET" ]; then
         menu_existing   # выполняет выбранное действие и завершает скрипт
     fi
+    if ! layer_installed && [ ! -f "$STATE" ]; then DEFER_STATE=1; fi
     if [ "$SETUP_MENU" = 1 ] && [ -t 0 ] && ! layer_installed && [ ! -f "$STATE" ]; then
         install_components
         return

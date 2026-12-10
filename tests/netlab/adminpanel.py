@@ -38,7 +38,7 @@ def build(args):
             "--build-arg",
             "NET_IMAGE=" + args.net_image,
             "-t",
-            IMAGE,
+            args.image,
             "-",
         ],
         input=context.getvalue(),
@@ -118,6 +118,7 @@ def main():
     parser.add_argument("--net-image", default="az-local-ng-check:current")
     parser.add_argument("--awg-image", default="az-install-dec06:local")
     parser.add_argument("--reuse-image", action="store_true")
+    parser.add_argument("--image", default=IMAGE)
     tests = {"awg": "component_awg_lab.py", "https": "page_lab.py", "vless": "vless_lab.py"}
     parser.add_argument("--case", choices=tests)
     parser.add_argument("--order", choices=("before", "after"))
@@ -148,7 +149,7 @@ def main():
                     "AZ_PANEL_LAB=1",
                     "-e",
                     "AZ_PANEL_ORDER=" + order,
-                    IMAGE,
+                    args.image,
                     "sh",
                     "-ec",
                     "mkdir /suite; cd /suite; tar xzf -; cp -r stock /stock; "

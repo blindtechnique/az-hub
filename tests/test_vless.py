@@ -949,10 +949,19 @@ class Profiles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 options.change(self.c, args, 1000)
 
+    def test_numbered_settings_and_flags(self):
+        with patch("builtins.input", side_effect=["99", "2", "SAFARI", "", "invalid", "CZ"]):
+            select = setup_vless.select_option
+            self.assertEqual(select("uTLS", setup_vless.p.FINGERPRINTS, "chrome"), "firefox")
+            self.assertEqual(select("Happ", setup_vless.p.FINGERPRINTS, "chrome"), "safari")
+            self.assertEqual(select("Happ", setup_vless.p.FINGERPRINTS, "firefox"), "firefox")
+            self.assertEqual(setup_vless.flag_input("flag"), "CZ")
+
     def test_simple_installer(self):
-        with (patch("builtins.input", side_effect=["vpn.example", "", "", ""]),
+        with (patch("builtins.input", side_effect=["vpn.example", "", "нет", "нет"]),
               patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO())):
-            setup_vless.install()
+            with patch.object(setup_vless.host_guard, "snapshot", return_value={"units": [], "ports": {}}):
+                setup_vless.install()
             run.assert_called_once()
             args = run.call_args.args[0]
             self.assertEqual(args[-1], "--plan")
@@ -965,7 +974,8 @@ class Profiles(unittest.TestCase):
         with (patch("builtins.input", side_effect=answers), patch.object(subprocess, "run") as run,
               patch.object(subprocess, "check_output", return_value=b""), patch.object(Path, "exists", return_value=False),
               patch.dict(os.environ, AZ_VLESS_TOOLS_INSTALLED="1"), contextlib.redirect_stdout(io.StringIO())):
-            setup_vless.install()
+            with patch.object(setup_vless.host_guard, "snapshot", return_value={"units": [], "ports": {}}):
+                setup_vless.install()
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn("--prepare-site", commands[2])
         args = m.parser().parse_args(commands[3][2:])
@@ -975,9 +985,10 @@ class Profiles(unittest.TestCase):
     def test_wizard_offers_tools_once(self):
         for combined in ("0", "1"):
             with (patch.dict(os.environ, AZ_VLESS_TOOLS_INSTALLED=combined),
-                  patch("builtins.input", side_effect=["vpn.example", "", "", "да"]),
+                  patch("builtins.input", side_effect=["vpn.example", "", "нет", "да"]),
                   patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO())):
-                setup_vless.install()
+                with patch.object(setup_vless.host_guard, "snapshot", return_value={"units": [], "ports": {}}):
+                    setup_vless.install()
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(commands[-1], ["az-vless", "doctor"])
                 self.assertEqual(sum(str(setup_vless.ROOT/"management.py") in cmd for cmd in commands),

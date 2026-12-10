@@ -70,6 +70,12 @@ start() {
 op=$1
 shift
 case "$op" in
+    list-units)
+        # Match the active service/socket inventory requested by host_guard.
+        for unit in "$dir"/*.service "$dir"/*.socket; do
+            [[ -f $unit ]] || continue
+            basename "$unit"
+        done;;
     show) cat "$dir/invocation";;
     is-active) test -f "$dir/$2";;
     daemon-reload) ;;

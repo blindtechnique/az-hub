@@ -15,6 +15,7 @@ TOOLS = ROOT / "overlay/bin"
 sys.path[:0] = [str(TOOLS), str(ROOT / "overlay/obfuscation")]
 import awg_obfuscate as gen2
 import parallel31 as aw
+import host_guard
 
 WG = Path("/etc/wireguard")
 BASE = Path("/root/antizapret")
@@ -110,6 +111,7 @@ def inspect(kind, host, ports):
     require(
         not any(os.path.lexists(p) for p in paths), "Остались файлы этой версии. Перезапись запрещена."
     )
+    host_guard.check_targets(services)
     return dict(kind=kind, suffix=suffix, host=host, services=services)
 
 
@@ -204,6 +206,8 @@ def start(stack, item, mtu, native, extra, envfile, two):
 
 
 def install(plan):
+    host_guard.check_targets(plan["services"])
+    protected = host_guard.snapshot()
     two = plan["kind"] == "awg2"
     suffix = plan["suffix"]
     mtu = 1320 if two else 1380
@@ -216,6 +220,7 @@ def install(plan):
         "AWG_ENDPOINT" + (suffix or "2"): plan["host"],
     }
     sp.run(["bash", DEPS, "--component-deps", "2" if two else "31"], check=True)
+    host_guard.check_targets(plan["services"])
     with ExitStack() as undo:
         deploy_tools(undo, two)
         env, native, extra = profile(two, mtu)
@@ -259,6 +264,7 @@ def install(plan):
         if not state_before_timer(timer):
             undo.callback(aw.run, "systemctl", "disable", "--now", timer, check=False)
             aw.run("systemctl", "enable", "--now", timer)
+        host_guard.verify(protected)
         undo.pop_all()
 
 

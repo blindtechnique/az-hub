@@ -96,6 +96,7 @@ chk("нет ни файла, ни URL — alpha", run("", "", HEADS["alpha"]),
 chk("мусор вместо URL", run("", "AWG_INSTALL_SH_URL=", HEADS["alpha"]),
     ("alpha", False, True, "-"))
 
+chk("сохранённая alpha остаётся на alpha", run("alpha", MAIN_URL, HEADS["alpha"]), ("alpha", False, True, "alpha"))
 chk("локальная сборка не является отставшим коммитом", run("alpha", "", "local-439da74c2c0d"),
     ("alpha", False, False, "alpha"))
 chk("полный SHA совпадает с коротким", run("alpha", "", HEADS["alpha"] + "f"*28),

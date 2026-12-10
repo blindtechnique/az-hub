@@ -16,6 +16,7 @@ import tempfile
 
 import awg_archive as archive
 import awg_rollback as rollback
+import host_guard
 
 BIN = Path(__file__).resolve().parent
 ETC = Path("/etc/amnezia/amneziawg")
@@ -142,7 +143,7 @@ def sync_dir(folder):
         os.close(fd)
 
 
-def arm(target, before):
+def arm(target, before, protected):
     # Freeze the *local* recovery code. Never execute scripts supplied by an imported archive.
     for directory in (BIN, BIN.parent / "obfuscation"):
         out = JOURNAL / directory.name
@@ -186,7 +187,7 @@ WantedBy=timers.target
         path.chmod(0o644)  # Public systemd definitions contain no credentials.
     run("systemctl", "daemon-reload")
     (JOURNAL / "manual").unlink(missing_ok=True)
-    data = dict(archive=str(target), digest=digest(target), before=before,
+    data = dict(archive=str(target), digest=digest(target), before=before, protected=protected,
                 lock=os.readlink(f"/proc/self/fd/{public_fd}"),
                 original=sorted(p.name for p in ETC.iterdir()),
                 result=os.environ.get("AWG_UPDATE_RESULT"))
@@ -287,7 +288,7 @@ def resume(automatic):
             entries = rollback.load(stage, DEST)
             os.environ["AWG_LOCK"] = str(target.parent / "operations.lock")
             os.environ["AWG_RECOVERY_OWNER"] = PROJECT_ID
-            recover(stage, target, entries, data["before"], services, RuntimeError("Прерванное обновление"))
+            recover(stage, target, entries, data["before"], services, RuntimeError("Прерванное обновление"), data.get("protected"))
     except UpdateFailure:
         raise
     except Exception as exc:
@@ -295,7 +296,7 @@ def resume(automatic):
         raise UpdateFailure(f"Проверьте архив {target}. {exc}", 3) from exc
 
 
-def recover(stage, target, entries, before, services, cause):
+def recover(stage, target, entries, before, services, cause, protected):
     print(f"Ошибка обновления или проверки — {cause}", file=sys.stderr, flush=True)
     report("recovering", target)
     print(f"Возвращаю предыдущую версию из {target}", flush=True)
@@ -316,6 +317,8 @@ def recover(stage, target, entries, before, services, cause):
         unexpected()
         for path, item, src in entries:
             check(rollback.matches(path, item, src), f"Не восстановлен файл {path}")
+        if protected is not None:
+            host_guard.verify(protected)
         if before[3] is not None:
             check(active("awg-bot") == before[3], "Проверьте состояние Telegram-бота")
     except Exception as exc:
@@ -339,6 +342,7 @@ def update(repo, folder):
     check((ETC / "services.env").is_file() and DEST.is_dir(), "Сначала установите AWG")
     check(not any((ETC / name).exists() for name in (".restore-in-progress", ".migrate-in-progress")),
           "Сначала завершите восстановление или миграцию")
+    host_guard.check_dropins()
     bot_active = active("awg-bot") if UNIT.is_file() else None
     print("1/3 Создаю и проверяю резервную копию", flush=True)
     target = folder / "backup.tar.gz"
@@ -357,7 +361,8 @@ def update(repo, folder):
         print(f"Копия проверена — {target}", flush=True)
         entries = rollback.load(stage, DEST)
         before = rollback.status(services, active, bot_active)
-        arm(target, before)
+        protected = host_guard.snapshot()
+        arm(target, before, protected)
         try:
             checkpoint()
             expire(stage, services, entries, live=True)
@@ -380,9 +385,10 @@ def update(repo, folder):
             # Repair derived files only after comparing the original bytes.
             # The rollback snapshot retains the previous layout and contents.
             archive.exports(DEST / "clients", DEST, "--migrate-tree")
+            host_guard.verify(protected)
             checkpoint()
         except (Exception, KeyboardInterrupt) as exc:
-            recover(stage, target, entries, before, services, exc)
+            recover(stage, target, entries, before, services, exc, protected)
     finish()
     report("ok", target)
     print(f"Обновление и проверка прошли успешно. Резервная копия — {target}")

@@ -692,6 +692,14 @@ def menu_header() -> str:
     return "🔐 <b>AZ-Hub</b>" + address + "\nГлавное меню"
 
 
+def home_installed():
+    try:
+        style = json.loads(Path("/etc/az-hub/appearance.json").read_bytes())
+        return bool(style.get("site") or style.get("public"))
+    except (OSError, ValueError):
+        return False
+
+
 def component_buttons():
     entries = []
     if not standalone_vless():
@@ -707,6 +715,8 @@ def component_buttons():
         entries.append(("🔐 VLESS", "vl:settings" if hub_script().is_file() else "vl:menu"))
     if page_enabled(False) or Path("/etc/az-hub/page.json").exists():
         entries.append(("🌐 Страница подключения", "component:page"))
+    if home_installed():
+        entries.append(("🏠 Заглушка", "component:home"))
     return entries
 
 
@@ -729,6 +739,7 @@ COMPONENTS = {
     "awg31": "AmneziaWG 3.1",
     "vless": "VLESS Reality",
     "page": "Страница подключения",
+    "home": "Заглушка",
 }
 
 
@@ -940,6 +951,7 @@ def missing_components():
         awg31=has_parallel31() or (l3 and primary_version() == "3.1"),
         vless=os.access(VLESS, os.X_OK),
         page=page_enabled(False),
+        home=home_installed(),
     )
     return [k for k in COMPONENTS if not present[k]]
 
@@ -1001,9 +1013,11 @@ async def component_action(c, state, action):
             kind = action.split(":")[-1]
             if kind not in missing_components():
                 raise ValueError("Компонент уже установлен или недоступен.")
-            if kind == "page" and Path("/etc/az-subscription/base").is_file():
+            if kind in ("page", "home") and (Path("/etc/az-subscription/base").is_file() or (kind == "home" and page_enabled(False))):
                 return await component_preview(c.message, state, kind, "")
-            if kind == "page":
+            if kind == "home":
+                prompt = "Введите домен заглушки, например site.example.org. Потребуются HTTPS 443 и TCP 80 для сертификата."
+            elif kind == "page":
                 prompt = (
                     "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
                 )
@@ -1062,13 +1076,18 @@ def style_summary(info):
     def line(key):
         return STYLE_FIELDS[key] + " · " + html.escape(values[key])
 
-    state = "включена" if s["public"] else "выключена"
     lines = [
         "🎨 <b>Страница подключения</b>",
         *(line(k) for k in ("heading", "tab", "accent")),
         "Иконка · " + ("Своя" if s.get("icon") else "Стандартная"),
-        "",
-        "🌐 <b>Публичная главная</b> · " + state,
+    ]
+    return "\n".join(lines)
+
+
+def home_summary(info):
+    status = "🟢 Включена" if info["settings"]["public"] else "⚪ Выключена"
+    lines = [
+        "🏠 <b>Заглушка</b> · " + status,
         html.escape(info["root"]),
         "",
         "При первом включении сервер случайно выберет сайт и сохранит его. Он открывается только на HTTPS 443. С REALITY можно использовать один порт, если домен сайта отличается от SNI. "
@@ -1082,21 +1101,35 @@ def style_summary(info):
     return "\n".join(lines)
 
 
+async def home_menu(c, prefix=""):
+    try:
+        info = await component_call("appearance")
+    except ValueError as exc:
+        return await show(c, html.escape(str(exc)), kb([back("component:list")]))
+    rows = []
+    if private_admin(c) and c.from_user.id == OWNER:
+        rows.append([("Выключить", "style:off") if info["settings"]["public"] else ("Включить", "style:on")])
+    return await show(c, prefix + home_summary(info), kb(rows + [back("component:list")]))
+
+
 async def style_plan(message, state, key, value):
+    target = "component:home" if key == "public" else "style:menu"
     await state.clear()
     try:
         info = await component_call("appearance", key=key, value=value)
     except ValueError as e:
-        return await message.answer(html.escape(str(e)), reply_markup=kb([back("style:menu")]))
+        return await message.answer(html.escape(str(e)), reply_markup=kb([back(target)]))
     nonce = secrets.token_hex(10)
     await state.update_data(style_pending=(nonce, time.time(), key, value, info["revision"]))
     note = (
         "Сбросить оформление страницы подключения? Публичная главная останется без изменений." if key == "reset" else "Применить для всех клиентов?"
     )
+    if key == "public":
+        note = ("Включить" if value else "Выключить") + " заглушку на 443?"
     return await message.answer(
-        style_summary(info) + "\n\n" + note,
+        (home_summary(info) if key == "public" else style_summary(info)) + "\n\n" + note,
         parse_mode="HTML",
-        reply_markup=kb([[("Применить", "style:save:" + nonce)], [("Отмена", "style:menu")]]),
+        reply_markup=kb([[("Применить", "style:save:" + nonce)], [("Отмена", target)]]),
     )
 
 
@@ -1105,7 +1138,8 @@ async def style_action(c, state, action):
         return await show(c, "Оформление доступно владельцу в личном чате.", kb([back()]))
     pending = (await state.get_data()).get("style_pending")
     await state.clear()
-    nav = back("style:menu")
+    home = action in ("on", "off") or (action.startswith("save:") and pending and pending[2] == "public")
+    nav = back("component:home" if home else "style:menu")
     try:
         if action.startswith("save:"):
             if not pending or action != "save:" + pending[0] or not 0 <= time.time() - pending[1] <= 120:
@@ -1113,6 +1147,8 @@ async def style_action(c, state, action):
             info = await component_call(
                 "appearance", key=pending[2], value=pending[3], revision=pending[4], apply=True
             )
+            if pending[2] == "public":
+                return await home_menu(c, "✅ Сохранено.\n\n")
             prefix = "✅ Сохранено. Обновите страницу в браузере.\n\n"
         elif action in ("on", "off", "reset"):
             return await style_plan(
@@ -1145,16 +1181,11 @@ async def style_action(c, state, action):
         else:
             info = await component_call("appearance")
             prefix = ""
-        toggle = (
-            ("Выключить главную", "style:off")
-            if info["settings"]["public"]
-            else ("Включить главную", "style:on")
-        )
         rows = [[("Иконка страницы", "style:icon")]] + [[(STYLE_FIELDS[k], "style:" + k)] for k in STYLE_FIELDS]
         return await show(
             c,
             prefix + style_summary(info),
-            kb(rows + [[toggle], [("Сбросить оформление", "style:reset")], back("component:page")]),
+            kb(rows + [[("Сбросить оформление", "style:reset")], back("component:page")]),
         )
     except ValueError as e:
         return await show(c, html.escape(str(e)), kb([back("component:page")]))
@@ -1190,6 +1221,8 @@ async def component_menu(c, action):
         return await show(c, "\n".join(text), kb(rows + [back()]))
     if action not in {cb for _, cb in entries}:
         return await show(c, "Компонент недоступен.", kb([back()]))
+    if action == "component:home":
+        return await home_menu(c)
     if action == "component:page":
         status = "🟢 Выдача включена" if page_enabled(False) else "⚪ Новая выдача недоступна"
         text = (
@@ -1202,7 +1235,7 @@ async def component_menu(c, action):
         )
         rows = [[("👥 Клиенты", "clients:menu")]]
         if getattr(getattr(c, "from_user", None), "id", None) == OWNER:
-            rows.insert(0, [("🎨 Оформление и главная", "style:menu")])
+            rows.insert(0, [("🎨 Оформление", "style:menu")])
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""
@@ -1342,19 +1375,87 @@ def render_doctor(out: str, err: str = "") -> str:
     return "🩺 <b>Диагностика</b>\n" + tail + "\n\n" + "\n".join(lines)
 
 
-async def show_doctor(c, body, markup):
-    # Each diagnostic line has balanced HTML. Keep controls on the last page.
-    chunks = [""]
-    for line in body.splitlines(keepends=True):
-        if len(chunks[-1]) + len(line) > 3900 and chunks[-1]:
-            chunks.append("")
-        chunks[-1] += line
-    if len(chunks) == 1:
-        return await show(c, body, markup, stamp=True)
-    await show(c, chunks[0], None)
-    for chunk in chunks[1:-1]:
-        await c.message.answer(chunk, parse_mode="HTML")
-    return await c.message.answer(chunks[-1], parse_mode="HTML", reply_markup=markup)
+# Paging must never repeat a deep probe. Keep only recent reports in memory.
+_doctor_reports = {}
+
+
+def doctor_lines(line):
+    """Split long escaped diagnostic lines without breaking tags or entities."""
+    match = re.fullmatch(r"( *)(?:<(b|i)>(.*)</\2>)", line)
+    prefix, suffix = "", ""
+    if match:
+        indent, tag, line = match.groups()
+        prefix, suffix = indent + "<" + tag + ">", "</" + tag + ">"
+    while len(line) > 960:
+        cut = 960
+        amp = line.rfind("&", 950, cut)
+        if amp >= 0 and ";" not in line[amp:cut]:
+            cut = amp
+        yield prefix + line[:cut] + suffix
+        line = line[cut:]
+    yield prefix + line + suffix
+
+
+def doctor_pages(body):
+    header, _, details = body.partition("\n\n")
+    pages, lines, section = [], [], ""
+    limit = 12
+    for raw in details.splitlines():
+        if not raw:
+            continue
+        heading = raw.startswith("<b>") and raw.endswith("</b>")
+        for line in doctor_lines(raw):
+            if lines and (len(lines) >= limit - int(heading) or
+                          len("\n".join(lines)) + len(line) > 1500):
+                pages.append(header + "\n\n" + "\n".join(lines))
+                lines = [section] if section and not heading else []
+            if heading:
+                section = line
+            lines.append(line)
+    if lines or not pages:
+        pages.append(header + "\n\n" + "\n".join(lines))
+    return pages
+
+
+def doctor_view(token, index):
+    _, _, pages, rows, stamp = _doctor_reports[token]
+    nav = []
+    if index:
+        nav.append(("◀ Предыдущая", f"doctor:page:{token}:{index-1}"))
+    if index + 1 < len(pages):
+        nav.append(("Следующая ▶", f"doctor:page:{token}:{index+1}"))
+    text = pages[index] + f"\n\n<i>Страница {index+1} из {len(pages)} · проверено {stamp}</i>"
+    return text, kb([nav, *rows])
+
+
+def doctor_report(chat, body, rows):
+    pages = doctor_pages(body)
+    stamp = time.strftime("%H:%M:%S")
+    if len(pages) == 1:
+        return pages[0] + f"\n\n<i>проверено {stamp}</i>", kb(rows)
+    now = time.monotonic()
+    for key, report in list(_doctor_reports.items()):
+        if report[1] <= now:
+            del _doctor_reports[key]
+    while len(_doctor_reports) >= 24:
+        del _doctor_reports[next(iter(_doctor_reports))]
+    token = secrets.token_hex(6)
+    _doctor_reports[token] = (chat, now + 900, pages, rows, stamp)
+    return doctor_view(token, 0)
+
+
+async def doctor_turn(c, data):
+    match = re.fullmatch(r"doctor:page:([0-9a-f]{12}):([0-9]{1,6})", data)
+    report = _doctor_reports.get(match[1]) if match else None
+    if (not report or report[0] != c.message.chat.id or report[1] <= time.monotonic()
+            or int(match[2]) >= len(report[2])):
+        return await show(c, "Этот отчёт больше недоступен. Запустите проверку заново.",
+                          kb([[("🩺 Диагностика", "doctor:run")], back()]))
+    return await show(c, *doctor_view(match[1], int(match[2])))
+
+
+async def show_doctor(c, body, rows):
+    return await show(c, *doctor_report(c.message.chat.id, body, rows))
 
 
 def render_selftest(out: str) -> str:
@@ -1374,7 +1475,7 @@ def render_selftest(out: str) -> str:
             body.append("   <i>" + html.escape(s) + "</i>")
     if not body:
         body = ["клиентских конфигов не найдено"]
-    return "📄 <b>Проверка выдаваемых конфигов</b>\n\n" + "\n".join(body)[:3500]
+    return "📄 <b>Проверка выдаваемых конфигов</b>\n\n" + "\n".join(body)
 
 
 def clients_menu(*, installed_only=False) -> InlineKeyboardMarkup:
@@ -2126,7 +2227,9 @@ async def vl_probe_input(m: Message, state: FSMContext):
     await state.clear()
     _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only",
                                                 "--json", "--vless-domain", domain])
-    await m.answer(f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err), parse_mode="HTML", reply_markup=nav)
+    text, nav = doctor_report(m.chat.id, f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err),
+                              [back("vl:doctor")])
+    await m.answer(text, parse_mode="HTML", reply_markup=nav)
 
 
 @dp.message(Flow.vless_setting, F.text)
@@ -2424,7 +2527,7 @@ async def vl_menu(c, state, action, parent=None):
                               kb([back("vl:doctor")]))
         if op == "doctor":
             _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only", "--json"])
-            return await show_doctor(c, render_doctor(out, err), kb([[("Проверить Fake IP", "vl:probe")], back("vl:menu")]))
+            return await show_doctor(c, render_doctor(out, err), [[("Проверить Fake IP", "vl:probe")], back("vl:menu")])
         if op == "confirm":
             await vl_call("confirm", name, str(c.from_user.id))
             saved = "✅ Изменения сохранены."
@@ -3454,6 +3557,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         d = "archive:load:awg"
     await c.answer()
 
+    if d.startswith("doctor:page:"):
+        return await doctor_turn(c, d)
+
     if d == "menu:main" or d.startswith("archive:"):
         await state.clear()
     if d.startswith("archive:"):
@@ -4041,7 +4147,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         if os.path.isfile(VLESS):
             rows.append([("Проверить Fake IP VLESS", "vl:probe")])
         rows.append(back())
-        return await show_doctor(c, body, kb(rows))
+        return await show_doctor(c, body, rows)
 
     if d.startswith("parallel31:"):
         if not has_parallel31():
