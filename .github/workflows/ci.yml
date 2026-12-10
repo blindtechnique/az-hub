@@ -66,9 +66,13 @@ jobs:
           unshare -Urm --map-root-user true && echo "unshare доступен" \
             || echo "unshare ВСЁ ЕЩЁ недоступен — наборы скажут об этом аннотацией"
 
+      - name: Подготовить зависимости тестов
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y python3-cryptography python3-venv python3-segno python3-qrcode python3-pil zbar-tools qrencode
+
       - name: Проверить QUIC Initial старого и новых TestA
         run: |
-          sudo apt-get install -y python3-cryptography python3-venv python3-segno python3-qrcode python3-pil zbar-tools qrencode
           python3 -m venv "$RUNNER_TEMP/testa"
           "$RUNNER_TEMP/testa/bin/pip" install 'aioquic==1.9.2'
           "$RUNNER_TEMP/testa/bin/python" tests/testa_quic.py
