@@ -310,6 +310,22 @@ def app_groups(c, data):
         data["groups"] = groups
 
 
+def restrict_feeds(c, data):
+    groups = data.get("groups", {})
+    for user in c["users"].values():
+        apps, _ = p.effective_page_policy(user)
+        if apps == list(p.PAGE_APPS):
+            continue
+        # Classic JSON and the universal full-VPN URI have no application identity.
+        data.pop("/" + user["token"], None)
+        for key in LINK_KEYS:
+            path = mobile_path(c, user, key)
+            item = groups.get(path) or data.get(path)
+            if item and item["target"].removesuffix("-tun") not in apps:
+                data.pop(path, None)
+                groups.pop(path, None)
+
+
 def connection_pages(c, feed):
     # Build the grant on the server. Never send a broader menu and hide it in JS.
     transports = sorted(p.inputs(c), key=lambda key: key != p.primary(c))
@@ -318,6 +334,7 @@ def connection_pages(c, feed):
     for name, user in c["users"].items():
         if not p.active(user):
             continue
+        apps, json_files = p.effective_page_policy(user)
         choices = []
         for kind in transports:
             opts = dict(xhttp=kind != "tcp", tls=kind == "tls")
@@ -343,9 +360,10 @@ def connection_pages(c, feed):
                         choices.append(["v2rayng", kind, scope, link])
         for scope in ("az", "both", "vpn"):
             allowed = [row for row in choices if scope == "both" or row[2] == scope]
-            if not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed)):
+            if apps == list(p.PAGE_APPS) and (
+                    not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed))):
                 continue
-            page = dict(_ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
+            page = dict(_scope=scope, _ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
                                                       separators=(",", ":")).encode()).hexdigest(),
                         title=c.get("title") or urlsplit(c["base"]).hostname,
                         client=name, expires=p.deadline(user), choices=allowed)
@@ -361,7 +379,7 @@ def connection_pages(c, feed):
                         continue
                     source = mobile_path(c, user, f"app-{app}-{grant}")
                     files = []
-                    for spec in (() if user.get("device_binding") else feed["groups"][source]["profiles"]):
+                    for spec in (feed["groups"][source]["profiles"] if json_files else ()):
                         kind, mode = spec["kind"], spec["mode"]
                         token = hashlib.sha256(encode(["app-download", path, source, kind, mode])).hexdigest()
                         files.append([kind, mode, token])
@@ -369,7 +387,7 @@ def connection_pages(c, feed):
                                                       filename=f"{mode}-{app}-{kind}-{name}.json")
                     page["combined"].append([app, "all", grant, url, files])
             page["files"] = {}
-            if user.get("device_binding"):
+            if not json_files:
                 continue
             for app, kind, grant, link in allowed:
                 if app == "singbox":
@@ -585,6 +603,7 @@ def build(c, nets, binary, verify=True):
                 if q:
                     item["usage"] = usage(q)
             app_groups(c, feed)
+            restrict_feeds(c, feed)
             connection_pages(c, feed)
             protect_subscriptions(c, feed)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
@@ -710,7 +729,12 @@ def parse_limit(text):
 
 def change_access(c, name, action, value, now):
     user = c["users"][name]
-    if action == "transport":
+    if action == "page-policy":
+        names, _, download = value.partition(":")
+        p.require(download in ("on", "off"), "Укажите приложения и :on или :off для JSON")
+        apps, files = p.page_policy(dict(page_apps=names.split(","), page_json=download == "on"))
+        user["page_apps"], user["page_json"] = apps, files
+    elif action == "transport":
         key, choice = value.split(":", 1)
         p.require(key in p.transports(user), "Неизвестный формат")
         overrides = dict(user.get("transport", {}))
@@ -962,6 +986,10 @@ def restores_client(current, restored, name, user):
         return True
     if not restored["base"]:
         return False
+    old_apps, old_files = p.effective_page_policy(old)
+    new_apps, new_files = p.effective_page_policy(user)
+    if set(new_apps) - set(old_apps) or (new_files and not old_files):
+        return True
     return current["base"] != restored["base"] or any(
         mobile_path(restored, user, t) != mobile_path(current, old, t)
         for t in LINK_KEYS if restored.get("xhttp_port") or not t.startswith("xhttp-"))
@@ -1289,7 +1317,36 @@ def export(c, name):
     nets = net.discover(c)
     return dict(az=p.client(c, u, "az", nets), vpn=ng_vpn(c, u),
                 link=p.link(c, u, name) if c["port"] else "",
-                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"] else "")
+                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"]
+                and p.effective_page_policy(u)[0] == list(p.PAGE_APPS) else "")
+
+
+def admin_file(c, name, app, kind, mode):
+    """Render one file locally for the administrator without publishing any URL."""
+    user = c["users"][name]
+    p.require(p.active(user), "Проверьте срок и доступ клиента")
+    ports = p.inputs(p.advertised(c))
+    p.require(kind in ports and (app != "singbox" or kind == "tcp")
+              and (mode == "az" or app in ("happ", "v2rayng")), "Этот вариант недоступен")
+    classic = p.client(c, {"az": ""}, "az", net.discover(c))
+    flags = options.flags(c)
+    if mode == "vpn":
+        data = {"ng_vpn": ng_vpn(c, {"vpn": ""}),
+                "happ_vpn": android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), flags["vpn"])}
+    else:
+        target = "v2rayng" if app == "singbox" else app
+        data = {"template": classic, "mobile": {target: android_profile.android(classic, target, flags["az"])}}
+    key = "v2rayng" if app == "v2rayng-tun" else "vpn" if mode == "vpn" and app != "happ" else app
+    pair = user.get("transport", {}).get(key)
+    if app == "singbox":
+        item = dict(target=app, uid=user["az"], **profile_options(user))
+        if pair:
+            item["transport"] = pair
+        return delivery.render(data, item)
+    spec = dict(uid=user[mode], kind=kind, mode=mode, port=ports[kind],
+                transport=pair, happ_fp=user.get("happ_fingerprint", "firefox"),
+                host=urlsplit(c["base"]).hostname if kind == "tls" else "")
+    return delivery.app_profile(data, dict(target=app, **profile_options(user)), spec)
 
 
 def sync():
@@ -1314,7 +1371,7 @@ def sync():
 
 def ticket(c, action, name, admin, value=None):
     p.require(name in c["users"], "Клиент не найден")
-    if action in ("renew", "quota", "reset-quota", "transport"):
+    if action in ("renew", "quota", "reset-quota", "transport", "page-policy"):
         p.require(action == "reset-quota" or value, "Укажите значение")
         change_access({"users": {name: dict(c["users"][name])}}, name, action, value, int(time.time()))
     return dict(action=action, name=name, admin=admin, value=value, revision=revision(c))
@@ -1458,7 +1515,7 @@ def parser():
     a = sub.add_parser("device-binding")
     a.add_argument("name")
     a.add_argument("value", choices=("bind","reset","off"))
-    for cmd in ("add", "delete", "export", "subscriptions", "rotate", "renew", "quota", "reset-quota", "transport"):
+    for cmd in ("add", "delete", "export", "subscriptions", "rotate", "renew", "quota", "reset-quota", "transport", "page-policy"):
         a = sub.add_parser(cmd)
         a.add_argument("name")
         if cmd == "add":
@@ -1468,6 +1525,8 @@ def parser():
             a.add_argument("value", help="Дни" if cmd == "renew" else "Объём в ГБ. 0 снимает лимит")
         if cmd == "transport":
             a.add_argument("value", help="Формат:uTLS:on|off или формат:default. Форматы happ, v2rayng, singbox, vpn")
+        if cmd == "page-policy":
+            a.add_argument("value", nargs="?", help="Например happ,v2rayng:off. on/off разрешает или запрещает клиентское скачивание JSON")
         if cmd in ("subscriptions", "export"):
             transport = a.add_mutually_exclusive_group()
             transport.add_argument("--xhttp", action="store_true", default=None, help="Профили XHTTP Reality")
@@ -1485,8 +1544,12 @@ def parser():
             scope.add_argument("--v2rayng", choices=("az", "both", "vpn"), default="az",
                                help="Подписка v2rayNG для XHTTP. az — AntiZapret, both — оба профиля, vpn — только полный VPN")
         if cmd == "export":
-            a.add_argument("--android", choices=android_profile.TARGETS,
+            formats = a.add_mutually_exclusive_group()
+            formats.add_argument("--android", choices=android_profile.TARGETS,
                            help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
+            formats.add_argument("--file-app", choices=(*p.PAGE_APPS, "v2rayng-tun"),
+                                 help="Файл для администратора, независимо от публичной выдачи")
+            a.add_argument("--mode", choices=p.MODES, help="Режим для --file-app")
     for cmd in ("backup", "restore"):
         a = sub.add_parser(cmd)
         a.add_argument("file", type=Path)
@@ -1495,7 +1558,7 @@ def parser():
             a.add_argument("--active-only", action="store_true")
             a.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат доступа из архива")
     a = sub.add_parser("prepare")
-    a.add_argument("action", choices=("delete", "rotate", "renew", "quota", "reset-quota", "transport"))
+    a.add_argument("action", choices=("delete", "rotate", "renew", "quota", "reset-quota", "transport", "page-policy"))
     a.add_argument("name")
     a.add_argument("admin", type=int)
     a.add_argument("value", nargs="?")
@@ -1673,9 +1736,13 @@ def main(a):
         else:
             p.require(a.name in c["users"], "Неизвестный клиент")
             print(json.dumps(online.client(query, a.name, identity(a.name) if a.last else None)))
+    elif cmd == "page-policy" and a.value is None:
+        apps, files = p.page_policy(c["users"][a.name])
+        print(json.dumps(dict(apps=apps, json=files)))
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
-                                  pages=bool(c["base"]),
+                                  pages=bool(c["base"]), page_policy=p.page_policy(u), hwid=bool(u.get("device_binding")),
+                                  file_transports=list(p.inputs(c)),
                                   primary=p.primary(c), tcp=bool(c["port"]))
                           if a.all else u["expires"] for n, u in c["users"].items()
                           if a.all or p.active(u)}))
@@ -1704,6 +1771,10 @@ def main(a):
         port = p.advertised(c).get("tls_port" if tls else "xhttp_port")
         host = urlsplit(c["base"]).hostname if tls else None
         p.require(a.xhttp or c["port"], "TCP Reality выключен")
+        if a.file_app:
+            print(json.dumps(admin_file(c, a.name, a.file_app, "tls" if tls else "xhttp" if a.xhttp else "tcp", a.mode or "az")))
+            return
+        p.require(not a.mode, "Для --mode укажите --file-app")
         data = export(c, a.name)
         if a.xhttp:
             p.require(port, "XHTTP выключен")
@@ -1741,7 +1812,7 @@ def main(a):
             c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c))
             if a.quota:
                 change_access(c, a.name, "quota", a.quota, int(time.time()))
-        elif cmd in ("renew", "quota", "reset-quota", "transport"):
+        elif cmd in ("renew", "quota", "reset-quota", "transport", "page-policy"):
             change_access(c, a.name, cmd, getattr(a, "value", None), int(time.time()))
         elif cmd == "delete":
             del c["users"][a.name]

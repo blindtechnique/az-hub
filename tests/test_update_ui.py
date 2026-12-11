@@ -97,6 +97,20 @@ class UpdateUI(unittest.TestCase):
             self.assertIn("Xray · 26.11.9", b.versions())
         self.assertEqual(b.run(["sh", "-c", 'test -z "$AWG_BOT_TOKEN$AWG_BOT_ADMINS"'])[0], 0)
 
+    def test_admin_labels_do_not_change_permissions(self):
+        owner = SimpleNamespace(id=11, type="private", username="the_owner")
+        cb = SimpleNamespace(message=SimpleNamespace(chat=owner), from_user=owner)
+        chats = [SimpleNamespace(username="sasha"), SimpleNamespace(first_name="Дима"),
+                 b.TelegramBadRequest("chat not found")]
+        with patch.object(b,"ADMINS",{11,22,33,44}), patch.object(b.bot,"get_chat",AsyncMock(side_effect=chats)), patch.object(b,"show",AsyncMock()) as show:
+            asyncio.run(b.admins_menu(cb, AsyncMock(), "admins:list"))
+            _, text, markup = show.await_args.args
+            self.assertIn("@the_owner",text)
+            buttons = {k.text:k.callback_data for row in markup.inline_keyboard for k in row}
+            self.assertEqual(buttons["Убрать @sasha"],"admins:remove:22")
+            self.assertEqual(buttons["Убрать Дима · без @имени"],"admins:remove:33")
+            self.assertEqual(buttons["Убрать Telegram ID 44"],"admins:remove:44")
+
     def test_admin_confirmation_requires_owner_and_fresh_nonce(self):
         chat = SimpleNamespace(id=11, type="private")
         cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat)

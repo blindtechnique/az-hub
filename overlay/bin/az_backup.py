@@ -339,6 +339,9 @@ class Hub:
                 # reference and page digest are checked again on every request.
                 # Still validate every available file against its original grant.
                 check = dict(group)
+                # Check the original grant's source files, including those hidden
+                # by a newer delivery policy. Restore the original group below.
+                check.pop("wg_delivery", None)
                 if registry.closed(group):
                     check.pop("access", None)
                     check.pop("budget", None)

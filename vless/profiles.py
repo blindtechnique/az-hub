@@ -21,6 +21,25 @@ TLS = "clients-tls"
 XHTTP_TARGETS = ("happ", "happ-az", "v2rayng", "v2rayng-tun")
 APP_KEYS = tuple(f"app-{app}-{scope}" for app in ("happ", "v2rayng") for scope in ("az", "both", "vpn"))
 PAGE_KEYS = ("page-az", "page-both", "page-vpn")
+PAGE_APPS = ("happ", "v2rayng", "singbox")
+
+
+def page_policy(user):
+    apps = user.get("page_apps", list(PAGE_APPS))
+    files = user.get("page_json", True)
+    require(isinstance(apps, list) and apps and all(a in PAGE_APPS for a in apps)
+            and len(set(apps)) == len(apps) and type(files) is bool,
+            "Проверьте разрешённые приложения и настройку JSON")
+    return [a for a in PAGE_APPS if a in apps], files
+
+
+def effective_page_policy(user):
+    apps, files = page_policy(user)
+    if user.get("device_binding"):
+        return [a for a in apps if a == "happ"], False
+    return apps, files
+
+
 XHTTP_LINKS = tuple(prefix + t for prefix in ("xhttp-", "tls-")
                     for t in (*XHTTP_TARGETS, "v2rayng-both", "v2rayng-vpn"))
 MODES = ("az", "vpn")
@@ -206,6 +225,7 @@ def validate(c):
                 and re.fullmatch("[a-f0-9]{64}", user["token"]), "Некорректный клиент")
         require(user["token"] not in tokens, "Повтор токена")
         tokens.add(user["token"])
+        page_policy(user)
         transports(user)
         if "quota" in user:
             q = user["quota"]

@@ -107,11 +107,26 @@ def read():
         return DEFAULT.copy()
 
 
+def support_url():
+    """Optional public contact, independent of stored branding and bot credentials."""
+    try:
+        value = CONFIG.with_name("support-url").read_text(encoding="utf-8").strip()
+        if not value or len(value) > 1024 or any(c.isspace() or not c.isprintable() or c == "\\" for c in value):
+            return ""
+        url = urlsplit(value)
+        if url.scheme == "https" and url.hostname and url.username is None and url.password is None:
+            return value
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 def for_request():
     try:
-        return read()
+        settings = read()
     except (OSError, ValueError, TypeError):
-        return DEFAULT.copy()
+        settings = DEFAULT.copy()
+    return dict(settings, support=support_url())
 
 
 def luminance(rgb):
@@ -153,6 +168,8 @@ def palette(color):
 
 
 def decorate(template, public, settings):
+    if settings.get("support"):
+        public["support"] = settings["support"]
     if settings.get("icon"):
         image = "data:image/png;base64," + settings["icon"]
         template = template.replace("</title>", '</title><link rel="icon" type="image/png" href="' + image + '">', 1)

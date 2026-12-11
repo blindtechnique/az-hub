@@ -141,8 +141,10 @@ class ClientPresets(unittest.TestCase):
                 photos.append(subprocess.check_output(["zbarimg", "--quiet", "--raw", "-Sdisable", "-Sqrcode.enable", str(path)]).rstrip())
             self.assertTrue(Path(path).read_bytes().startswith(b"\x89PNG"))
         async def message(chat, text, **kwargs):
-            if text.startswith("<code>"):
-                uri = text[6:-7]
+            if "<code>" in text:
+                title, _, code = text.partition("<code>")
+                self.assertIn("alice-vpn", title)
+                uri = code.removesuffix("</code>")
                 sent.append(json.loads(decode(uri)["containers"][0]["awg"]["last_config"])["config"].encode())
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot, "EXPORT_PY", str(exporter)), \

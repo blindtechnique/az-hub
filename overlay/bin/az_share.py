@@ -155,8 +155,9 @@ def source(root, row, fmt, mode, pages):
     if origin == "vless":
         require(fmt == "vless")
         found = [(k, p) for k, p in pages.items() if p.get("_ref") == row["ref"]
-                 and p["client"] == name and ((mode == "both" and "both" in {r[2] for r in p["choices"]}) or
-                      {r[2] for r in p["choices"]} == {mode})
+                 and p["client"] == name and (p["_scope"] == mode if "_scope" in p else
+                     ((mode == "both" and any(r[2] == "both" for r in p["choices"])) or
+                      {r[2] for r in p["choices"]} == {mode}))
                  and (not p["expires"] or p["expires"] > time.time())]
         require(len(found) == 1)
         path, page = found[0]
@@ -166,6 +167,8 @@ def source(root, row, fmt, mode, pages):
         raw = stock_file(root, "openvpn", mode, name, ".ovpn")
         text = raw.decode("utf-8-sig")
         check_openvpn(root, text, row)
+        # Certificate validity is checked above. Only the card can set an access term.
+        expiry = 0
         if mode == "az":
             require(not re.search(r"(?im)^\s*redirect-gateway\b", text))
     else:
@@ -214,6 +217,60 @@ def choices(root, card, pages, issues):
 
 
 PRESET_FILES = {"default": "standard", "testa": "quic", "testb": "dns", "testc": "random"}
+AWG_FORMATS = ("am", "awg")
+AWG_APPS = ("both", "awg", "amnezia")
+WG_FORMATS = ("wg", *AWG_FORMATS)
+
+
+def delivery_apps(item, standalone, rule):
+    """Intersect the profile policy with the representations granted by this URL."""
+    fmt = item["fmt"]
+    apps = {"wg"} if fmt == "wg" else {"awg", "amnezia"}
+    grant = item.get("awg_apps", "both")
+    if fmt in AWG_FORMATS and grant != "both":
+        apps.intersection_update({grant})
+    if not standalone:
+        apps.discard("amnezia")
+    for policy in (item.get("issued_policy"), rule):
+        if policy is not None:
+            apps.intersection_update(policy["apps"])
+            if not policy["conf"]:
+                apps.intersection_update({"amnezia"})
+    return apps
+
+
+def wg_policy(root, groups, card, arg, confirm, issues):
+    ref, *change = arg.split(":")
+    row = next((r for r in card["profiles"] if r["ref"] == ref and r.get("wg_delivery")), None)
+    require(row is not None, "Откройте действующий профиль WG или AWG заново")
+    group = groups.get(card["id"], {})
+    old = group.get("wg_delivery", {}).get(ref)
+    items = choices(root, dict(profiles=[row]), {}, issues).values()
+    standalone = bool(preferences(root).get("base"))
+    supported = sorted({app for item in items for app in delivery_apps(item, standalone, None)})
+    available = {(item["fmt"], item["mode"], item["digest"]) for item in items}
+    grant = group.get("share", {})
+    def published(rule):
+        if registry.closed(group):
+            return []
+        return sorted({app for item in grant.get("items", []) if item["ref"] == ref
+                       and (item["fmt"], item["mode"], item["digest"]) in available
+                       for app in delivery_apps(item, grant.get("standalone", False), rule) if app in supported})
+    if not change:
+        return dict(supported=supported, apps=old["apps"] if old is not None else supported,
+                    conf=old["conf"] if old is not None else True, published=published(old))
+    require(len(change) == 2 and change[1] in ("on", "off"), "Проверьте параметры выдачи")
+    apps = sorted(change[0].split(",")) if change[0] else []
+    require(len(set(apps)) == len(apps) and set(apps) <= set(supported), "Доступные приложения изменились")
+    policy = dict(apps=apps, conf=change[1] == "on")
+    token = registry.fingerprint("wg-policy", card["revision"], ref, old, policy, supported)[:24]
+    if not confirm:
+        return dict(confirm=token, before=published(old), after=published(policy))
+    require(token == confirm, "План изменился. Откройте настройки профиля заново")
+    group = groups.setdefault(card["id"], dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    group.setdefault("wg_delivery", {})[ref] = policy
+    group["generation"] = secrets.token_hex(12)
+    return dict(saved=True, id=card["id"], wg_ref=ref)
 
 
 def repair_quic(root, groups, inventory):
@@ -319,8 +376,6 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 return dict(options={}, shared=True, current=[v["label"] for v in old["items"]])
             raise ValueError("Выдача новых страниц отключена")
         standalone = bool(old.get("standalone")) if op == "link" and old else bool(config.get("base"))
-        if op == "options" and old and card["missing"]:
-            return dict(options={}, shared=True, current=[v["label"] for v in old["items"]])
         try:
             base, _, pages = settings(root, standalone)
         except ERRORS:
@@ -329,21 +384,44 @@ def issue(root, groups, card, op, arg, confirm, issues):
             raise
         if op == "link":
             require(old, "Сначала создайте страницу")
-            return dict(url=base + "/" + old["token"])
-        require(not card["missing"], "Проверьте отсутствующие профили")
+            return dict(url=base + "/" + old["token"], name=card["name"])
         available = choices(root, card, pages, issues)
+        policies = group.get("wg_delivery", {})
+        available = {k:v for k,v in available.items() if v["fmt"] not in WG_FORMATS
+                     or delivery_apps(v, standalone, policies.get(v["ref"]))}
         if op == "options":
             return dict(options={k:v["label"] for k,v in available.items()}, shared=bool(old),
+                        awg_options=[k for k,v in available.items() if standalone and v["fmt"] in AWG_FORMATS],
+                        awg_allowed={k:sorted(delivery_apps(v, standalone, policies[v["ref"]]))
+                                     for k,v in available.items() if v["fmt"] in AWG_FORMATS and v["ref"] in policies},
+                        awg_apps=next((v.get("awg_apps", "both") for v in (old or {}).get("items", [])
+                                       if v["fmt"] in AWG_FORMATS), "both"),
                         current=[v["label"] for v in old["items"]] if old else [])
-        ids = list(dict.fromkeys(arg.split(",")))
+        ids, sep, apps = arg.partition(":")
+        apps = apps if sep else "both"
+        ids = list(dict.fromkeys(ids.split(",")))
         require(1 <= len(ids) <= 32 and all(i in available for i in ids),
                 "Выберите доступные профили заново")
         selected = [available[i] for i in ids]
+        for item in selected:
+            if item["fmt"] in WG_FORMATS and item["ref"] in policies:
+                item["issued_policy"] = policies[item["ref"]]
+        require(apps in AWG_APPS, "Выберите AmneziaWG, AmneziaVPN или оба приложения")
+        if apps != "both":
+            require(standalone and any(v["fmt"] in AWG_FORMATS for v in selected),
+                    "Выбор приложений доступен на отдельной странице с профилем AmneziaWG")
+            for item in selected:
+                if item["fmt"] in AWG_FORMATS:
+                    item["awg_apps"] = apps
+                    require(delivery_apps(item, standalone, policies.get(item["ref"])),
+                            "Приложение отключено в настройках выдачи профиля")
         vl = [v["ref"] for v in selected if v["fmt"] == "vless"]
         require(len(vl) == len(set(vl)), "Для двух режимов VLESS выберите один пункт «AntiZapret + полный VPN»")
     token = registry.fingerprint(op, key, card["revision"], base, selected)[:24]
     if not confirm:
         return dict(action=op, confirm=token, replacing=bool(old),
+                    profile_rules=op == "share" and any("issued_policy" in v for v in selected),
+                    awg_apps=apps if op == "share" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
                     labels=[v["label"] for v in selected],
                     description=card["description"] if op == "share" and card["public"] else "")
     require(confirm == token, "План изменился. Проверьте его заново")
@@ -364,19 +442,23 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 require(digest == item["digest"])
                 item["variants"] = alternatives(root, row, raw)
     group["share"] = dict(token=secrets.token_hex(32), items=selected, standalone=standalone)
-    return dict(saved=True, id=key, url=base + "/" + group["share"]["token"])
+    return dict(saved=True, id=key, name=card["name"], url=base + "/" + group["share"]["token"])
 
 
-def downloads(item, standalone):
+def downloads(item, standalone, rule=None):
     """Map opaque URLs to a single preset and representation of the same grant."""
     if "file" not in item:
         return {}
     files = {item["file"]: ("", False)}
     files.update({v["token"]: (k, False) for k,v in item.get("variants", {}).items()})
-    if standalone and item["fmt"] in ("am", "awg"):
-        files.update({registry.fingerprint("amnezia", key): (preset, True)
-                      for key, (preset, _) in files.items()})
-    return files
+    if item["fmt"] not in WG_FORMATS:
+        return files
+    apps = delivery_apps(item, standalone, rule)
+    keys = {registry.fingerprint("amnezia", key): (preset, True) for key,(preset,_) in files.items()
+            if "amnezia" in apps}
+    if apps.intersection({"wg", "awg"}):
+        keys.update(files)
+    return keys
 
 
 def amnezia(content, name, stock):
@@ -390,6 +472,24 @@ def amnezia(content, name, stock):
     return name + ".vpn", uri.encode("ascii")
 
 
+def account_summary(root, group, inventory=None):
+    """Expose only the card's deadline and byte counters. Never include sibling grants."""
+    budget = group.get("budget", {})
+    summary = dict(until=group.get("access", {}).get("until", 0), limit=budget.get("limit", 0))
+    if summary["limit"]:
+        summary["used"] = budget["used"]
+    elif (root / registry.STORE.parent / "stats.db").is_file():
+        if inventory is None:
+            inventory = registry.inspect(root, with_peer_keys=True)
+        try:
+            sums, _ = registry.quota_module().totals(
+                root, {"card": {"refs": group["refs"], "budget": {"vless": {}}}}, inventory)
+            summary["used"] = sum(sums.values())
+        except ValueError:
+            pass  # The statistics database may still be initializing.
+    return summary
+
+
 def resolve(root, token, standalone=False, *, groups=None):
     """Only an exact random capability can select a grant. Never accept a path."""
     require(re.fullmatch("[0-9a-f]{64}", token))
@@ -400,13 +500,14 @@ def resolve(root, token, standalone=False, *, groups=None):
         if not grant or bool(grant.get("standalone")) != standalone:
             continue
         landing = secrets.compare_digest(grant["token"], token)
+        policies = group.get("wg_delivery", {})
         items = grant["items"] if landing else [
-            i for i in grant["items"] if token in downloads(i, standalone)]
+            i for i in grant["items"] if token in downloads(i, standalone, policies.get(i["ref"]))]
         if not items:
             continue
         require(not registry.closed(group))
         _, title, pages = settings(root, standalone)
-        inventory = registry.inspect(root)
+        inventory = registry.inspect(root, with_peer_keys=landing)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
                    if allowed(r, inventory["issues"])}
         bundles = []
@@ -418,11 +519,12 @@ def resolve(root, token, standalone=False, *, groups=None):
                 row = current[ref]
                 digest, content, expiry = source(root, row, fmt, mode, pages)
                 require(digest == item["digest"])
+                rule = policies.get(ref)
                 if not landing:
                     ext = "ovpn" if fmt == "ovpn" else "conf"
                     kind = row["source"].split("/")[0] if fmt == "awg" else fmt
                     filename = f'{mode}-{kind}-{row["name"]}.{ext}'
-                    preset, app = downloads(item, standalone)[token]
+                    preset, app = downloads(item, standalone, rule)[token]
                     if preset:
                         content = variant(content, preset, item["variants"][preset]["params"])
                         filename = filename[:-5]+"-"+PRESET_FILES[preset]+".conf"
@@ -431,6 +533,8 @@ def resolve(root, token, standalone=False, *, groups=None):
                     return filename, content
                 if fmt == "vless":
                     bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined") if k in content}
+                    if row.get("hwid"):
+                        bundle["hwid"] = True
                 else:
                     bundle = dict(expires=expiry, file=item["file"], format=fmt, mode=mode,
                                   variants={k:v["token"] for k,v in item.get("variants",{}).items()})
@@ -438,8 +542,18 @@ def resolve(root, token, standalone=False, *, groups=None):
                         markers = {line.strip() for line in content.decode("utf-8-sig").splitlines()}
                         bundle["issued"] = next((k for k in PRESET_FILES
                             if "# awg-client-preset = " + k in markers), "default")
-                    if standalone and fmt in ("am", "awg"):
-                        bundle["amnezia"] = {preset: key for key,(preset,app) in downloads(item, True).items() if app}
+                    if fmt in WG_FORMATS:
+                        permitted = downloads(item, standalone, rule)
+                        if not permitted:
+                            continue
+                        if not (rule or {}).get("conf", True) or not item.get("issued_policy", {}).get("conf", True):
+                            bundle["qr"] = False
+                        keys = {preset:key for key,(preset,app) in permitted.items() if app}
+                        if keys:
+                            bundle["amnezia"] = keys
+                        if item["file"] not in permitted:
+                            del bundle["file"]
+                            bundle["variants"] = {k:v for k,v in keys.items() if k}
                 bundle["label"] = item["label"].split(" · ", 1)[-1]
                 if any(other["ref"] != ref and other["label"].endswith(" · " + bundle["label"])
                        for other in items):
@@ -452,7 +566,8 @@ def resolve(root, token, standalone=False, *, groups=None):
             except ERRORS:
                 continue
         if landing and bundles:
-            page = dict(title=title, client=" / ".join(dict.fromkeys(names)), bundles=bundles)
+            page = dict(title=title, client=" / ".join(dict.fromkeys(names)), bundles=bundles,
+                        account=account_summary(root, group, inventory))
             if group["public"]:
                 page["description"] = group["description"]
             return "", json.dumps(page).encode()

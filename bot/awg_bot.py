@@ -46,7 +46,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import (
     Message, FSInputFile, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
@@ -662,7 +662,9 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
         text = f"{text}\n\n<i>обновлено {time.strftime('%H:%M:%S')}</i>"
     try:
         await c.message.edit_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-    except TelegramBadRequest:
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
         try:
             await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         except Exception:  # noqa: BLE001
@@ -1005,10 +1007,12 @@ def clients_menu(*, installed_only=False) -> InlineKeyboardMarkup:
     return kb(rows)
 
 
-def client_menu(svc: str, name: str, parent=None) -> InlineKeyboardMarkup:
-    return kb([
+def client_menu(svc: str, name: str, parent=None, delivery=()) -> InlineKeyboardMarkup:
+    rows = [
         [("ℹ️ Информация", f"clinfo:{svc}:{name}")],
-        [("📥 Скачать конфиг", f"cldl:{svc}:{name}")],
+        [("📥 Скачать конфиг", f"cldl:{svc}:{name}")]]
+    rows.extend([button] for button in delivery)
+    return kb(rows + [
         [("🗑 Удалить", f"cldel:{svc}:{name}")],
         back("hub:card:" + parent) if parent else [("⬅️ К списку", "clients:list")],
     ])
@@ -1116,7 +1120,7 @@ def amnezia_qr_parts(uri):
     return parts
 
 
-async def send_qr_series(chat, uri):
+async def send_qr_series(chat, uri, name):
     try:
         import segno
         parts = amnezia_qr_parts(uri)
@@ -1131,7 +1135,7 @@ async def send_qr_series(chat, uri):
             image = Path(tmp) / f"amnezia-{i}.png"
             await asyncio.to_thread(save_part, part, image)
             await bot.send_photo(chat, FSInputFile(image),
-                                 caption=f"AmneziaVPN · QR {i}/{len(parts)}. Сканируй по порядку в одном сеансе.")
+                                 caption=f"{name} · AmneziaVPN · QR {i}/{len(parts)}. Сканируй по порядку в одном сеансе.")
 
 
 async def send_snapshot(chat, svc, name, conf, qr, vpn):
@@ -1153,14 +1157,14 @@ async def send_snapshot(chat, svc, name, conf, qr, vpn):
         original = os.path.isfile(conf) and os.path.getsize(conf) > 2953
         try:
             await bot.send_photo(chat, FSInputFile(qr),
-                                 caption="📱 QR — отсканируй в приложении AmneziaWG")
+                                 caption=f"{name} · 📱 QR — отсканируй в приложении AmneziaWG")
         except TelegramBadRequest:
             original = True
         if original:
             try:
                 await bot.send_document(
                     chat, FSInputFile(qr, filename=f"{name}-QR.png"),
-                    caption="QR без сжатия. Если фото не читается, откройте этот PNG в полном размере. "
+                    caption=f"{name} · QR без сжатия. Если фото не читается, откройте этот PNG в полном размере. "
                             "Он содержит приватный ключ, как и файл .conf.")
             except TelegramBadRequest:
                 await bot.send_message(chat, "Telegram отклонил PNG. Используйте файл .conf или ссылку.")
@@ -1171,15 +1175,13 @@ async def send_snapshot(chat, svc, name, conf, qr, vpn):
     if os.path.exists(vpn):
         with open(vpn, encoding="utf-8") as stream:
             uri = stream.read().strip()
-        if len(uri) > 4096:
+        if len(uri) + len(name) + 13 > 4096:
             await bot.send_document(chat, FSInputFile(vpn, filename=f"{name}-vpn.txt"),
-                                    caption="🔗 Скопируй ссылку vpn:// целиком из файла в AmneziaVPN.")
+                                    caption=f"{name} · 🔗 Скопируй ссылку vpn:// целиком из файла в AmneziaVPN.")
         else:
-            await bot.send_message(chat, "🔗 <b>Ссылка vpn:// для приложения Amnezia</b>:",
-                                   parse_mode="HTML")
-            await bot.send_message(chat, f"<code>{html.escape(uri)}</code>", parse_mode="HTML")
+            await bot.send_message(chat, f"{html.escape(name)} · AmneziaVPN\n<code>{html.escape(uri)}</code>", parse_mode="HTML")
         if not native_qr and os.path.isfile(conf):
-            await send_qr_series(chat, uri)
+            await send_qr_series(chat, uri, name)
 
 
 def ensure_vanilla_client_dirs():
@@ -1209,6 +1211,18 @@ def run_export(conf: str, name: str, outdir: str) -> tuple:
 async def send_vanilla_wg_files(chat: int, name: str):
     async with bot_jobs.activity(bot, chat), bot_jobs.wg_export(vanilla_file_base(name)):
         if is_admin(chat):
+            if hub_script().is_file():
+                try:
+                    files = await hub_call("wg-native-files", "", name)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    files = {}  # Earlier CLI versions only support the existing AWG export below.
+                with tempfile.TemporaryDirectory() as tmp:
+                    for mode, text in files.items():
+                        label = {"az": "AntiZapret", "vpn": "Полный VPN"}[mode]
+                        path = Path(tmp, f"{mode}-{vanilla_file_base(name)}-wg.conf")
+                        path.write_bytes(text.encode())
+                        await bot.send_document(chat, FSInputFile(path),
+                                                caption=f"{name} · WireGuard · {label}", protect_content=False)
             await _deliver_vanilla_wg(chat, name)
 
 
@@ -1238,7 +1252,7 @@ async def _deliver_vanilla_wg(chat: int, name: str):
             continue
         sent += 1
         await bot.send_document(chat, FSInputFile(conf, filename=os.path.basename(conf)),
-                                caption=f"📄 {label} — AmneziaWG 1.5")
+                                caption=f"📄 {name} · {label} · AmneziaWG 1.5")
         # сгенерировать QR (.png) и vpn:// (.vpn + -vpn.png) рядом с конфигом
         base = os.path.splitext(conf)[0]                 # …/svc-name-(host)-am
         qr = base + ".conf.png"
@@ -1253,16 +1267,14 @@ async def _deliver_vanilla_wg(chat: int, name: str):
             continue
         if os.path.exists(qr) and os.path.getsize(qr) > 0:
             await bot.send_photo(chat, FSInputFile(qr),
-                                 caption=f"📱 {label}: QR для AmneziaWG")
+                                 caption=f"📱 {name} · {label} · QR для AmneziaWG")
         else:
             await bot.send_message(
                 chat, f"ℹ️ {label}: QR не сгенерирован — конфиг не влезает в "
                       f"QR-код. Используй файл .conf или ссылку vpn:// ниже.")
         if uri is not None:
-            await bot.send_message(chat, f"🔗 <b>{label} — ссылка vpn://</b> (Amnezia):",
-                                   parse_mode="HTML")
             for chunk in (uri[i:i + 3800] for i in range(0, len(uri), 3800)):
-                await bot.send_message(chat, f"<code>{html.escape(chunk)}</code>",
+                await bot.send_message(chat, f"{html.escape(name)} · {html.escape(label)} · AmneziaVPN\n<code>{html.escape(chunk)}</code>",
                                        parse_mode="HTML")
     if not sent:
         msg = "⚠️ «-am» конфиги стокового клиента не найдены и пересоздать их не удалось."
@@ -1283,7 +1295,7 @@ async def send_ovpn_files(chat: int, name: str):
         conf = find_vanilla_file(OVPN_DIR, sub, name, ".ovpn")
         if conf:
             await bot.send_document(chat, FSInputFile(conf, filename=os.path.basename(conf)),
-                                    caption=f"📄 OpenVPN {label}")
+                                    caption=f"📄 {name} · OpenVPN · {label}")
             sent += 1
     if not sent:
         await bot.send_message(chat, "⚠️ .ovpn не найдены.")
@@ -1951,6 +1963,10 @@ async def vl_menu(c, state, action, parent=None):
         if name not in users:
             return await show(c, saved or "Клиент недоступен.", nav)
         info = users[name]
+        if "page_policy" in info and (op == "policy" or op.startswith(("policy-", "savepolicy-"))):
+            return await vless_downloads().policy(c, op, name, info)
+        if info.get("file_transports") and (op in ("files", "separate") or op.startswith("files.")):
+            return await vless_downloads().admin_files(c, op, name, info)
         if op in ("renew", "quota"):
             await state.set_state(Flow.vless_access)
             await state.update_data(client=name, operation=op)
@@ -1984,6 +2000,8 @@ async def vl_menu(c, state, action, parent=None):
         if not reason and info.get("pages") and page_enabled():
             rows.insert(0, [("🔗 Страница подключения", "vl:connect:" + name)])
         if modern:
+            if "page_policy" in info:
+                rows.append([("Приложения и JSON", "vl:policy:" + name)])
             rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
             rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
             if info.get("limit"):
@@ -2084,13 +2102,25 @@ def save_admins(actor, target, add):
     _azcfg_edit.pop(target, None)
 
 
+async def admin_label(uid, user=None):
+    if user is None:
+        try:
+            user = await asyncio.wait_for(bot.get_chat(uid), timeout=3)
+        except (TelegramAPIError, OSError, asyncio.TimeoutError):
+            return f"Telegram ID {uid}"
+    if getattr(user, "username", None):
+        return "@" + user.username
+    name = " ".join(filter(None, (getattr(user, "first_name", None), getattr(user, "last_name", None))))
+    return f"{name} · без @имени" if name else f"Telegram ID {uid}"
+
+
 async def admin_confirmation(state, target, add):
     nonce = secrets.token_hex(8)
     await state.clear()
     await state.update_data(admin_change=(nonce, target, add, time.monotonic() + 120))
     verb = "Дать права администратора" if add else "Отозвать права администратора"
     warning = "\nАдминистратор сможет выдавать ключи, получать резервные копии и менять настройки сервера." if add else "\nУже выданные VPN-ключи останутся действительными."
-    return (f"{verb} для Telegram ID {target}?{warning}",
+    return (f"{verb} для {html.escape(await admin_label(target))}?{warning}",
             kb([[("Подтвердить в течение 2 минут", "admins:apply:" + nonce)], back("admins:list")]))
 
 
@@ -2130,9 +2160,12 @@ async def admins_menu(c, state, action):
         else:
             note = "Подтверждение устарело.\n"
     await state.clear()
-    rows = [[("Убрать " + str(uid), f"admins:remove:{uid}")] for uid in sorted(ADMINS - {OWNER})]
+    ids = sorted(ADMINS - {OWNER})
+    labels = await asyncio.gather(*(admin_label(uid) for uid in ids))
+    rows = [[("Убрать " + label, f"admins:remove:{uid}")] for uid, label in zip(ids, labels)]
     rows.extend([[("➕ Добавить администратора", "admins:add")], back("info:server")])
-    return await show(c, note + f"<b>Администраторы</b>\nВладелец · <code>{OWNER}</code>\nСменить владельца можно через SSH.", kb(rows))
+    owner = html.escape(await admin_label(OWNER, c.from_user))
+    return await show(c, note + f"<b>Администраторы</b>\nВладелец · {owner}\nСменить владельца можно через SSH.", kb(rows))
 
 
 def hub_script():
@@ -2278,17 +2311,82 @@ async def hub_input(m: Message, state: FSMContext):
     await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
 
 
+AWG_PAGE_APPS = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
+WG_CLIENT_APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
+
+
+async def wg_delivery_menu(c, state, card, arg, draft=None):
+    short, _, action = arg.partition(":")
+    key = card["id"]
+    matches = [r for r in card["profiles"] if r.get("wg_delivery") and r["ref"][:20] == short]
+    if len(matches) != 1:
+        raise ValueError("Профиль изменился. Откройте карточку заново.")
+    row, = matches
+    ref = row["ref"]
+    info = await hub_call("wg-policy", key, ref)
+    origin = [key, ref, card["revision"], info]
+    current = [a for a in WG_CLIENT_APPS if a in info["apps"] and a in info["supported"]]
+    apps, conf = current.copy(), info["conf"]
+    nav = back(f"hub:open:{key}:{short}")
+    callback = f"hub:wgset:{key}:{short}:"
+    def names(values):
+        return ", ".join(WG_CLIENT_APPS[a] for a in values) or "нет"
+    if action:
+        if not draft or draft["origin"] != origin:
+            raise ValueError("Выдача изменилась. Откройте настройки заново.")
+        apps, conf = draft["apps"], draft["conf"]
+        if action == "save":
+            value = ref + ":" + ",".join(apps) + (":on" if conf else ":off")
+            plan = await hub_call("wg-policy", key, value)
+            nonce = secrets.token_hex(8)
+            await state.update_data(hub_pending=(nonce,time.monotonic()+120,"wg-policy",key,value,plan["confirm"]))
+            text = (f"Применить настройки выдачи · {html.escape(row['name'])}?\n"
+                    f"Приложения: {names(apps)}\n.conf и QR: {'разрешены' if conf else 'запрещены'}\n"
+                    f"По действующей странице: {names(plan['before'])} → {names(plan['after'])}.\n"
+                    "Адрес страницы сохраняется. Ранее скачанные ключи продолжают работать.")
+            return await show(c,text,kb([[("Подтвердить", "hub:apply:"+nonce)], back(f"hub:wg:{key}:{short}")]))
+        if action == "conf":
+            conf = not conf
+        elif action in info["supported"]:
+            apps = [a for a in WG_CLIENT_APPS if (a in apps) != (a == action)]
+        else:
+            raise ValueError("Выберите доступное приложение")
+    text = (f"<b>Выбор приложений для клиента · {html.escape(row['name'])}</b>\n{html.escape(row['label'])}\n"
+            f"Сейчас по общей странице: {names(info['published'])}.")
+    rows = [[(("✅ " if a in apps else "▫️ ") + label, callback+a)]
+            for a,label in WG_CLIENT_APPS.items() if a in info["supported"]]
+    if rows:
+        rows.append([(("✅ " if conf else "▫️ ") + "Скачивание .conf и QR", callback+"conf")])
+        if not conf:
+            text += ("\nДоступен только импорт по ключу AmneziaVPN в пределах выданной ссылки."
+                     if "amnezia" in apps else "\nПолучение этого профиля со страницы закрыто.")
+        if (apps,conf) != (current,info["conf"]):
+            rows.append([("Сохранить",callback+"save")])
+        await state.update_data(wg_draft=dict(origin=origin, apps=apps, conf=conf))
+    else:
+        text += "\nУ этого профиля нет готовых файлов для выдачи."
+    return await show(c,text,kb(rows+[nav]))
+
+
+async def deliver_hub_page(message, key, result):
+    # Older CLI versions returned just the URL.
+    name = result.get("name") or (await hub_call("show", key))["name"]
+    await vless_delivery.send_link(message, "page", "Страница подключения · " + name[:180], result["url"])
+    await vless_delivery.finish_delivery(message, vl_home)
+
+
 async def hub_share(c, state, data, op, key, arg):
     nav = back("hub:card:" + key)
     if op == "link":
         result = await hub_call("link", key)
-        await vless_delivery.send_link(c.message, "page", "Страница подключения", result["url"])
-        return await c.message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+        return await deliver_hub_page(c.message, key, result)
     if op == "unshare":
         return await hub_share_plan(c, state, op, key, "")
     options = await hub_call("options", key)
     if op == "sharing" and options["shared"]:
         labels = "\n".join(html.escape(x) for x in options["current"])
+        if options.get("awg_apps") in ("awg", "amnezia"):
+            labels += "\nПриложение AWG · " + AWG_PAGE_APPS[options["awg_apps"]]
         return await show(c, "В общую ссылку включены\n" + labels, kb([
             [("Отправить ссылку и QR", "hub:link:" + key)],
             [("Выбрать заново", "hub:choose:" + key)],
@@ -2298,24 +2396,34 @@ async def hub_share(c, state, data, op, key, arg):
         return await show(c, "Нет доступных файлов. Проверьте срок, ключи и наличие готовых конфигураций.", kb([nav]))
     selected = []
     page = 0
-    if op in ("toggle", "more", "issue"):
+    apps = options.get("awg_apps", "both")
+    if op in ("toggle", "more", "issue", "awgapps"):
         saved = data.get("share_selection")
         if not saved or saved[0] != key:
             raise ValueError("Откройте выбор профилей заново")
-        selected, page = saved[1:]
+        selected, page = saved[1:3]
+        if len(saved) > 3:
+            apps = saved[3]
         if any(k not in items for k in selected):
             raise ValueError("Профили изменились. Проверьте выбор заново.")
         if op == "issue":
-            return await hub_share_plan(c, state, "share", key, ",".join(selected))
+            choice = ",".join(selected)
+            if apps != "both" and set(selected).intersection(options.get("awg_options", [])):
+                choice += ":" + apps
+            return await hub_share_plan(c, state, "share", key, choice)
         if op == "more":
             page = int(arg)
+        elif op == "awgapps":
+            if arg not in AWG_PAGE_APPS:
+                raise ValueError("Выберите приложение заново")
+            apps = arg
         elif arg in selected:
             selected.remove(arg)
         elif arg in items:
             selected.append(arg)
     pages = (len(items)+9)//10
     page = max(0,min(page,pages-1))
-    await state.update_data(share_selection=(key,selected,page))
+    await state.update_data(share_selection=(key,selected,page,apps))
     names = {label.partition(" · ")[0] for label in items.values()}
     def short(label):
         return label.split(" · ", 1)[-1] if len(names) == 1 else label
@@ -2324,10 +2432,25 @@ async def hub_share(c, state, data, op, key, arg):
     if pages > 1:
         rows.append([("⬅️",f"hub:more:{key}:{(page-1)%pages}"),(f"{page+1}/{pages}",f"hub:more:{key}:{page}"),
                      ("➡️",f"hub:more:{key}:{(page+1)%pages}")])
+    has_awg = bool(set(selected).intersection(options.get("awg_options", [])))
     if selected:
+        if has_awg:
+            rules = [options["awg_allowed"][k] for k in selected if k in options.get("awg_allowed", {})]
+            if apps != "both" and any(apps not in allowed for allowed in rules):
+                apps = "both"
+                await state.update_data(share_selection=(key,selected,page,apps))
+            for k, label in AWG_PAGE_APPS.items():
+                if k == "both" and rules:
+                    label = "По настройкам профилей"
+                elif any(k not in allowed for allowed in rules):
+                    continue
+                rows.append([(("✅ " if apps == k else "") + label, f"hub:awgapps:{key}:{k}")])
         rows.append([(f"Проверить выбор · {len(selected)}", "hub:issue:" + key)])
-    return await show(c, "Отметьте подключения для одной личной ссылки. Полный VPN выбирайте только по просьбе клиента."
-                      "\nПоказаны доступные конфигурации. Для двух режимов VLESS отметьте один общий пункт.", kb(rows+[nav]))
+    text = ("Отметьте подключения для одной личной ссылки. Полный VPN выбирайте только по просьбе клиента."
+            "\nДля двух режимов VLESS отметьте один общий пункт.")
+    if has_awg:
+        text += "\nДля отмеченных профилей AWG выберите приложение."
+    return await show(c, text, kb(rows+[nav]))
 
 
 async def hub_share_plan(c, state, op, key, arg):
@@ -2335,6 +2458,11 @@ async def hub_share_plan(c, state, op, key, arg):
     lines = ["<b>Создать общую страницу?</b>" if op == "share" else "<b>Отозвать общую ссылку?</b>"]
     lines.extend(html.escape(label) for label in plan["labels"])
     if op == "share":
+        if plan.get("awg_apps"):
+            label = AWG_PAGE_APPS[plan["awg_apps"]]
+            if plan.get("profile_rules") and plan["awg_apps"] == "both":
+                label = "по настройкам профилей"
+            lines.append("Приложения AWG · " + label)
         lines.append("\nКаждый владелец ссылки получит выбранные подключения.")
         if plan["description"]:
             lines.append("На странице также появится описание\n" + html.escape(plan["description"]))
@@ -2623,13 +2751,14 @@ async def hub_menu(c, state, action):
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
         saved = await hub_call(*pending[2:])
         if saved.get("url"):
-            await vless_delivery.send_link(c.message, "page", "Страница подключения", saved["url"])
-            return await c.message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+            return await deliver_hub_page(c.message, pending[3], saved)
         op, key = "card", saved["id"]
+        if "wg_ref" in saved:
+            op, arg = "open", saved["wg_ref"][:20]
         if "device" in saved:
             arg = saved["device"]
             op = "phone" if arg else "devices"
-    if op in ("sharing","choose","toggle","more","issue","link","unshare"):
+    if op in ("sharing","choose","toggle","more","issue","link","unshare","awgapps"):
         return await hub_share(c, state, data, op, key, arg)
     if op in ("merge", "publish", "hide", "forget"):
         return await show(c, *await hub_plan(state, op, key, arg))
@@ -2650,6 +2779,8 @@ async def hub_menu(c, state, action):
         return await new_client(c, state, pending["actions"][key])
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
+    if op in ("wg", "wgset"):
+        return await wg_delivery_menu(c, state, card, arg, data.get("wg_draft"))
     if op in ("access", "budget"):
         return await show(c, *await client_limits.menu(
             op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
@@ -2684,7 +2815,8 @@ async def hub_menu(c, state, action):
         text = html.escape(hub_profile(row))
         if svc == "vanilla":
             text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
-        return await show(c, text, client_menu(svc, name, parent=key))
+        delivery = [("Выбор приложений для клиента", f"hub:wg:{key}:{row['ref'][:20]}")] if row.get("wg_delivery") else []
+        return await show(c, text, client_menu(svc, name, parent=key, delivery=delivery))
     return await show(c, *await hub_card(card))
 
 
@@ -2833,7 +2965,20 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         tag = {**SVC_TITLE,
                "vanilla": "WireGuard / AWG 1.5 · AntiZapret + Полный VPN",
                "ovpn": "OpenVPN"}.get(svc, svc)
-        return await show(c, f"👤 <b>{html.escape(name)}</b>\n{tag}", client_menu(svc, name))
+        delivery = []
+        if svc != "ovpn" and hub_script().is_file():
+            try:
+                cards = (await hub_call("list"))["clients"]
+            except (ValueError, OSError, subprocess.SubprocessError):
+                cards = []  # Keep the original admin actions available during registry downtime.
+            matches = [(card["id"], r) for card in cards for r in card["profiles"]
+                       if r.get("wg_delivery") and r["service"] == svc and r["name"] == name]
+            for key, row in matches:
+                label = "Выбор приложений для клиента"
+                if len(matches) > 1:
+                    label += " · " + row["label"]
+                delivery.append((label, f"hub:wg:{key}:{row['ref'][:20]}"))
+        return await show(c, f"👤 <b>{html.escape(name)}</b>\n{tag}", client_menu(svc, name, delivery=delivery))
 
     if d.startswith("clinfo:"):
         _, svc, name = d.split(":", 2)
@@ -2858,18 +3003,14 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     if d.startswith("cldl:"):
         _, svc, name = d.split(":", 2)
-        await show(c, f"📥 Отправляю конфиг <b>{html.escape(name)}</b>…",
-                   kb([[("⬅️ Назад", f"cli:{svc}:{name}")]]))
-        if svc == "ovpn":
-            await send_ovpn_files(c.message.chat.id, name)
-        elif svc == "vanilla":
-            await send_vanilla_wg_files(c.message.chat.id, name)
-        else:
-            await send_awg_files(c.message.chat.id, svc, name)
-        # после файлов — заново открыть меню отдельным сообщением
-        await bot.send_message(c.message.chat.id, menu_header(),
-                               parse_mode="HTML", reply_markup=main_menu())
-        return
+        async with bot_jobs.activity(bot, c.message.chat.id):
+            if svc == "ovpn":
+                await send_ovpn_files(c.message.chat.id, name)
+            elif svc == "vanilla":
+                await send_vanilla_wg_files(c.message.chat.id, name)
+            elif await send_awg_files(c.message.chat.id, svc, name) is False:
+                return
+        return await vless_delivery.finish_delivery(c.message, vl_home)
 
     if d.startswith(("cldel:", "clconfirm:")):
         if not private_admin(c):

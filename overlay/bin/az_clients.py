@@ -271,6 +271,14 @@ def load(path):
             raise ValueError("Повреждён срок удаления")
         if "budget" in group:
             quota_module().validate(group["budget"])
+        rules = group.get("wg_delivery", {})
+        if not isinstance(rules, dict) or not set(rules) <= set(refs):
+            raise ValueError("Повреждены правила выдачи WG/AWG")
+        for rule in rules.values():
+            if (not isinstance(rule, dict) or type(rule.get("conf")) is not bool
+                    or not isinstance(rule.get("apps"), list)
+                    or not all(app in ("wg", "awg", "amnezia") for app in rule["apps"])):
+                raise ValueError("Повреждены правила выдачи WG/AWG")
         validate_devices(group)
         seen.update(refs)
     return data["groups"]
@@ -344,6 +352,8 @@ def cards(inventory, groups):
         for row in card["profiles"]:
             if row["ref"] in owners_by_key:
                 row["device"] = owners_by_key[row["ref"]]
+            elif row["source"].partition("/")[0] in ("wg", "awg2", "awg3", "awg31"):
+                row["wg_delivery"] = True
         names = sorted({r["name"] for r in card["profiles"] if r["name"] and "device" not in r}, key=lambda s: (s.casefold(), s))
         card["names"] = names
         card["name"] = " / ".join(names) or meta.get("owner_name") or "Без имени"
@@ -429,13 +439,17 @@ def change(groups, view, op, key, arg="", confirm=""):
         return plan
     if confirm != token:
         raise ValueError("План изменился. Проверьте его заново")
+    delivery = dict(groups.get(key, {}).get("wg_delivery", {}))
     if target:
+        delivery.update(groups.get(arg, {}).get("wg_delivery", {}))
         groups.pop(arg, None)
     policy = {"access": card["access"]} if "access" in card else {}
     if card.get("temporary"):
         policy["temporary"] = True
     if op == "detach":
         separated = dict(refs=[arg], description="", public=[], **policy)
+        if arg in delivery:
+            separated["wg_delivery"] = {arg: delivery.pop(arg)}
         if plan.get("pause_detached"):
             separated["access"] = dict(until=policy.get("access",{}).get("until",0),paused=True)
         groups[secrets.token_hex(10)] = separated
@@ -449,12 +463,41 @@ def change(groups, view, op, key, arg="", confirm=""):
         policy["budget"] = q
     groups[key] = dict(groups.get(key, {}) if keep else {}, refs=refs, description=note, public=public, generation=secrets.token_hex(12))
     groups[key].update(policy)
+    if delivery:
+        groups[key]["wg_delivery"] = {ref: delivery[ref] for ref in refs if ref in delivery}
     for field in ("devices", "device_limit", "owner_name"):
         if field in metadata:
             groups[key][field] = metadata[field]
     if keep and share:
         groups[key]["share"] = share
     return dict(saved=True, id=key)
+
+
+def missing_peer_labels(root, card, group):
+    """Identify a historical peer by its original credential; names only narrow the search."""
+    import contextlib
+    import sqlite3
+    missing = set(group.get("refs", [])) - {r["ref"] for r in card["profiles"]}
+    names = card["names"]
+    if not missing or not names:
+        return []
+    path = (Path(root) / STORE.parent / "stats.db").resolve()
+    versions = {"wg": "", "awg2": "2.0", "awg3": "3.0/3.1", "awg31": "3.1"}
+    labels = []
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            for name in names:
+                for pk, in db.execute("SELECT pubkey FROM peers WHERE name=?", (name,)):
+                    for kind, version in versions.items():
+                        for mode in ("antizapret", "vpn"):
+                            source = f"{kind}/{mode}"
+                            ref = fingerprint(source, pk)
+                            if ref in missing:
+                                labels.append(label(dict(source=source, version=version)))
+                                missing.remove(ref)
+    except sqlite3.Error:
+        pass  # The stats collector is optional.
+    return sorted(labels)
 
 
 def traffic(root, card, peer_keys=None):
@@ -811,6 +854,8 @@ def request(root, op, key="", arg="", confirm=""):
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
             info = access_module().status(path, key) if (path.parent / "access-status.json").exists() or "access" in view[key] or view[key].get("budget",{}).get("limit") else {}
+            if view[key]["missing"]:
+                info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
             return dict(view[key], traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
@@ -837,12 +882,26 @@ def request(root, op, key="", arg="", confirm=""):
             if confirm:
                 save(path, groups)
             return result
-        if op in ("options", "share", "link", "unshare", "repair-quic"):
+        if op in ("options", "share", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
             import sys
             here = str(Path(__file__).resolve().parent)
             if here not in sys.path:
                 sys.path.insert(0, here)
             import az_share
+            if op == "wg-native-files":
+                # Private local export for the admin's existing stock WG download.
+                result = {}
+                for row in inventory["records"]:
+                    if (row["name"] != arg or row["source"] not in ("wg/antizapret", "wg/vpn")
+                            or not az_share.allowed(row, inventory["issues"])):
+                        continue
+                    mode = "az" if row["source"] == "wg/antizapret" else "vpn"
+                    try:
+                        _, raw, _ = az_share.source(root, row, "wg", mode, {})
+                    except az_share.ERRORS:
+                        continue
+                    result[mode] = raw.decode("utf-8")
+                return result
             if op == "repair-quic":
                 count = az_share.repair_quic(Path(root).resolve(), groups, inventory)
                 if count:
@@ -853,7 +912,10 @@ def request(root, op, key="", arg="", confirm=""):
                 view[key] = dict(id=key, profiles=[], revision=fingerprint(groups[key]))
             if key not in view:
                 raise ValueError("Откройте карточку заново")
-            plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
+            if op == "wg-policy":
+                plan = az_share.wg_policy(root, groups, view[key], arg, confirm, inventory["issues"])
+            else:
+                plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
         else:
             baseline = set()
             if op=="merge" and confirm and arg in view and key in view:
@@ -886,7 +948,7 @@ def main():
     import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
     parser.add_argument("value", nargs="?", default="", help="budget: ГБ, +ГБ, reset, 0 (без лимита). access: pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")

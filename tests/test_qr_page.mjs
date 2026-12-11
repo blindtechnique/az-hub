@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto'
 const read=name=>readFileSync(new URL('../vless/'+name,import.meta.url),'utf8')
 const script=[...read('connect.html').matchAll(/<script nonce="@NONCE@">([\s\S]*?)<\/script>/g)]
   .map(m=>m[1]).join('\n;\n').replace('/*@QR@*/',()=>read('lean-qr.js'))
-  .replace(' select(bundles[0])',' globalThis.api={configQR,compactConfig,qrLibrary}')
+  .replace('\n init()','\n globalThis.api={configQR,compactConfig,qrLibrary}')
 const env={document:{getElementById:()=>({})},TextEncoder,TextDecoder}
 vm.runInNewContext(script.replace('/*@PAGE@*/null','{}'),env)
 const {configQR,compactConfig,qrLibrary}=env.api

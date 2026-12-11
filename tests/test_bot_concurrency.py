@@ -247,7 +247,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
 
             async def click(uid, action):
                 user = SimpleNamespace(id=uid, type="private")
-                msg = SimpleNamespace(chat=user, from_user=user, answer=AsyncMock(), answer_photo=AsyncMock())
+                msg = SimpleNamespace(chat=user, from_user=user, answer=AsyncMock(), answer_photo=AsyncMock(), delete=AsyncMock())
                 cb = SimpleNamespace(from_user=user, message=msg, data=action, answer=AsyncMock())
                 state = AsyncMock()
                 state.get_data.return_value = {}

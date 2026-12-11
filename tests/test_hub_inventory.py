@@ -92,22 +92,94 @@ class Inventory(unittest.TestCase):
             state.get_data.side_effect = lambda: dict(data)
             state.clear.side_effect = data.clear
             c = SimpleNamespace(message=AsyncMock())
-            opts = dict(shared=False,options={"a":"alex · WireGuard","b":"alex · VPN"})
+            opts = dict(shared=False,options={"a":"alex · AmneziaWG 3.1","b":"alex · VPN"},awg_options=["a"])
             plan = dict(confirm="digest",labels=["WireGuard"],description="",replacing=False)
-            with patch.object(bot,"hub_call",AsyncMock(side_effect=[opts,opts,opts,plan,{"url":"https://example.org/page"}])) as call, \
+            result = {"url":"https://example.org/page", "name":"alex"}
+            with patch.object(bot,"hub_call",AsyncMock(side_effect=[opts,opts,opts,opts,plan,result,result])) as call, \
                  patch.object(bot,"show",AsyncMock()), patch.object(bot.vless_delivery,"send_link",AsyncMock()) as link, \
                  patch.object(bot,"main_menu",return_value=None), patch.object(bot,"menu_header",return_value="menu"):
                 await bot.hub_menu(c,state,"sharing:id")
                 self.assertEqual(data["share_selection"][1],[])
                 await bot.hub_menu(c,state,"toggle:id:a")
+                await bot.hub_menu(c,state,"awgapps:id:amnezia")
                 await bot.hub_menu(c,state,"issue:id")
-                call.assert_awaited_with("share","id","a")
+                call.assert_awaited_with("share","id","a:amnezia")
                 link.assert_not_called()
                 await bot.hub_menu(c,state,"apply:"+data["hub_pending"][0])
-                call.assert_awaited_with("share","id","a","digest")
-                link.assert_awaited_once()
+                call.assert_awaited_with("share","id","a:amnezia","digest")
+                link.assert_awaited_once_with(c.message,"page","Страница подключения · alex",result["url"])
+                c.message.delete.assert_awaited_once()
                 c.message.answer.assert_awaited_once()
                 self.assertNotIn("hub_pending",data)
+                await bot.hub_menu(c,state,"link:id")
+                link.assert_awaited_with(c.message,"page","Страница подключения · alex",result["url"])
+                self.assertEqual(c.message.delete.await_count,2)
+                self.assertEqual(c.message.answer.await_count,2)
+        asyncio.run(exercise())
+
+    def test_wg_profile_delivery_flow(self):
+        import test_hub_share
+        fixture = test_hub_share.Grants()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        token = fixture.issue()
+        card, = fixture.cards()
+        key, ref = card["id"], card["profiles"][0]["ref"][:20]
+        download = fixture.page(token)["bundles"][0]["file"]
+        async def exercise():
+            state, data = AsyncMock(), {}
+            state.get_data.side_effect = lambda: dict(data)
+            state.clear.side_effect = data.clear
+            state.update_data.side_effect = lambda **kw:data.update(kw)
+            async def call(*args):
+                return hub.request(fixture.root,*args)
+            cb = SimpleNamespace(message=AsyncMock())
+            with patch.object(bot,"hub_call",call),patch.object(bot,"show",AsyncMock()) as show:
+                async def click(action):
+                    await bot.hub_menu(cb,state,action)
+                    return {b.text:b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row}
+                buttons = await click(f"open:{key}:{ref}")
+                admin_button = buttons["📥 Скачать конфиг"]
+                settings = buttons["Выбор приложений для клиента"].removeprefix("hub:")
+                buttons = await click(settings)
+                self.assertIn("✅ WireGuard",buttons)
+                buttons = await click(buttons["✅ Скачивание .conf и QR"].removeprefix("hub:"))
+                buttons = await click(buttons["Сохранить"].removeprefix("hub:"))
+                self.assertTrue(fixture.get(download))
+                buttons = await click(buttons["Подтвердить"].removeprefix("hub:"))
+                self.assertEqual(buttons["📥 Скачать конфиг"],admin_button)
+                self.assertIsNone(fixture.get(download))
+                sent = []
+                async def document(chat, path, **kwargs):
+                    self.assertFalse(kwargs["protect_content"])
+                    sent.append(Path(path).read_bytes())
+                with (patch.object(bot,"is_admin",return_value=True), patch.object(bot,"hub_script",return_value=Path(__file__)),
+                      patch.object(bot.bot,"send_document",document), patch.object(bot,"FSInputFile",Path),
+                      patch.object(bot,"_deliver_vanilla_wg",AsyncMock()) as awg):
+                    await bot.send_vanilla_wg_files(42,"alex")
+                    self.assertEqual(sent,[fixture.wg.read_bytes()])
+                    awg.assert_awaited_once_with(42,"alex")
+                await click(settings)
+                self.assertIn("▫️ Скачивание .conf и QR",
+                              [b.text for row in show.await_args.args[2].inline_keyboard for b in row])
+        asyncio.run(exercise())
+
+    def test_page_menu_cleanup_after_delivery(self):
+        async def exercise():
+            msg = AsyncMock()
+            result = dict(name="alex",url="https://example.org/page")
+            msg.delete.side_effect = bot.TelegramBadRequest(method=None,message="too old")
+            with patch.object(bot.vless_delivery,"send_link",AsyncMock()) as send, patch.object(bot,"vl_home",AsyncMock()) as home:
+                await bot.deliver_hub_page(msg,"id",result)
+                msg.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
+                home.assert_awaited_once_with(msg)
+                msg.reset_mock()
+                home.reset_mock()
+                send.side_effect = RuntimeError("delivery failed")
+                with self.assertRaises(RuntimeError):
+                    await bot.deliver_hub_page(msg,"id",result)
+                msg.delete.assert_not_awaited()
+                home.assert_not_awaited()
         asyncio.run(exercise())
 
     def test_card_traffic_matches_credentials(self):

@@ -41,13 +41,15 @@ def card_access(row, now):
     if row.get("certificate_record", "V") != "V":
         reason = "архивный сертификат"
     elif end and end <= now:
-        reason = "срок истёк"
+        reason = "сертификат истёк" if row["service"] == "ovpn" else "срок истёк"
     elif row.get("exhausted"):
         reason = "лимит исчерпан"
     elif end is None or (row.get("limit_bytes") and row.get("exhausted") is None):
         reason = "статус неизвестен"
     else:
         reason = ""
+    if row["service"] == "ovpn":
+        end = 0  # The certificate affects usability, not the card's access deadline.
     date = ("Срок неизвестен" if end is None else
             time.strftime("До %d.%m.%Y", time.gmtime(end)) if end else "Без ограничения срока")
     limit = row.get("limit_bytes", 0)
@@ -195,7 +197,12 @@ def render_card(card, presence, *, page_available):
         lines.extend(["", notes, "<i>" + ("Видно на странице подключения" if card["public"] else
                                          "Только для администратора") + "</i>"])
     if card["missing"]:
-        lines.append("⚠️ Часть профилей отсутствует. Проверьте установку.")
+        previous = card.get("missing_labels", [])
+        if previous:
+            lines.append("Ранее в карточке · " + ", ".join(map(html.escape, previous)))
+        unknown = card["missing"] - len(previous)
+        if unknown:
+            lines.append(f"Ранее привязанные профили без записи на сервере · {unknown}")
     lines.extend(card_traffic(profiles, traffic))
     lines.extend(["", "🌐 <b>Последние IP</b>"])
     if not addresses:

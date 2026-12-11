@@ -422,6 +422,25 @@ class Cases(unittest.TestCase):
         g.apply("access", "resume")
         self.assertTrue(g.get(token))
 
+    def test_disabled_conf_stays_disabled_after_restore(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        file = g.page(token)["bundles"][0]["file"]
+        ref = g.cards()[0]["profiles"][0]["ref"]
+        g.apply("wg-policy",ref+":wg:off")
+        self.cli(h,"backup",self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply","--accept-clients","--keep-links")
+        self.assertTrue(g.call("link")["url"].endswith(token))
+        self.assertIsNone(g.get(file))
+        self.assertFalse(g.call("wg-policy",ref)["conf"])
+
     def test_grants_and_private_recovery(self):
         g = test_hub_share.Grants()
         g.setUp()
