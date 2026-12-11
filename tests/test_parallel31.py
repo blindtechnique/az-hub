@@ -276,7 +276,7 @@ class Independent(unittest.TestCase):
         (repo / "patches").mkdir()
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
-        for name in ("awg_bot.py", "client_card.py", "backup_restore.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "vless_delivery.py",
+        for name in ("awg_bot.py", "client_card.py", "backup_restore.py", "bot_schedule.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "vless_delivery.py",
                      "awg-expire.service", "awg-expire.timer"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))

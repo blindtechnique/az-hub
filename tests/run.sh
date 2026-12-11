@@ -82,6 +82,9 @@ run "AZ Hub: карточки, объединение и видимость оп
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
 run "AZ Hub: отдельная установка страницы и откат" "$PY" tests/test_page_setup.py
 run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_backup.py
+run "AZ Hub: расписания, отчёты и консоль" "$PY" tests/test_schedules.py
+run "AZ Hub: управление клиентами через SSH и навигация в терминале" "$PY" tests/test_console.py
+run "Xray: сравнение ревизий и уведомления без сетевых запросов" "$PY" tests/test_xray_watch.py
 run "AZ Hub: права общей страницы и выдача файлов" "$PY" tests/test_hub_share.py
 if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
     run "AZ Hub: переключение подключений и QR" node tests/test_connection_page.mjs

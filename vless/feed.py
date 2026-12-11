@@ -507,8 +507,38 @@ def share_worker(channel, standalone=False, bindings=None, shared=True, pages=No
             return
 
 
+class _PeerClosed(Exception):
+    """The HTTP peer disconnected. Internal worker failures must still fail the unit."""
+
+
+class _RequestSocket(socket.socket):
+    def recv_into(self, *args, **kwargs):
+        try:
+            return super().recv_into(*args, **kwargs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _PeerClosed from exc
+
+    def sendall(self, *args, **kwargs):
+        try:
+            return super().sendall(*args, **kwargs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _PeerClosed from exc
+
+
+def _isolate_response():
+    # systemd can duplicate the connected socket onto stdout and stderr. Only
+    # the HTTP handler may write to it, never tracebacks or interpreter flushes.
+    # Leave a separate journal/pipe alone, including during local diagnostics.
+    incoming = os.fstat(sys.stdin.fileno())
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and os.path.samestat(incoming, os.fstat(stream.fileno())):
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), stream.fileno())
+
+
 def serve(data, shared, standalone=False):
     import pwd
+    _isolate_response()
     rules = {r["nonce"]: r for r in data.get("_bindings", {}).values()}
     pages = data.get("pages", {})
     if shared or rules or pages:
@@ -535,9 +565,11 @@ def serve(data, shared, standalone=False):
     os.setgid(nobody.pw_gid)
     os.setuid(nobody.pw_uid)
     try:
-        with socket.socket(fileno=sys.stdin.fileno()) as conn:
+        with _RequestSocket(fileno=sys.stdin.fileno()) as conn:
             conn.settimeout(5)
             Feed(conn, ("127.0.0.1", 0), data)
+    except _PeerClosed:
+        pass
     finally:
         if shared or rules or pages:
             reader.close()

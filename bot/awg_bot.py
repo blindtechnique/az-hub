@@ -32,6 +32,7 @@ from client_card import (access_reason, budget_text, card_access, card_bytes,
                          deletion_date, hub_profile, render_card)
 from bot_keyboard import back, kb, match_button
 from backup_restore import BackupRestore
+import bot_schedule
 import bot_components
 import bot_doctor
 import bot_jobs
@@ -340,11 +341,6 @@ def vanilla_wg_names() -> list:
     return names
 
 
-OVPN_STATUS_DIR = os.environ.get("AWG_OVPN_STATUS_DIR", "/etc/openvpn/server/logs")
-OVPN_STATUS_FILES = ["antizapret-udp-status.log", "antizapret-tcp-status.log",
-                     "vpn-udp-status.log", "vpn-tcp-status.log"]
-
-
 def _human_bytes(n: int) -> str:
     f = float(n)
     for u in ("B", "KB", "MB", "GB", "TB"):
@@ -355,47 +351,16 @@ def _human_bytes(n: int) -> str:
 
 
 def ovpn_sessions(name):
-    """Статистика OpenVPN-клиента из status-логов AntiZapret (status-version 1).
-    Секция CLIENT LIST: Common Name,Real Address,Bytes Received,Bytes Sent,
-    Connected Since. Клиент может быть в нескольких файлах (udp/tcp ×
-    antizapret/vpn) — суммируем и показываем, где подключён. История по
-    OpenVPN не ведётся: статус-файл содержит только активные сессии."""
-    import glob as _glob
-    sessions = []
-    readable = False
-    files = [os.path.join(OVPN_STATUS_DIR, f) for f in OVPN_STATUS_FILES]
-    files += _glob.glob(os.path.join(OVPN_STATUS_DIR, "*-status.log"))
-    seen = set()
-    for path in files:
-        if path in seen or not os.path.exists(path):
-            continue
-        seen.add(path)
-        tunnel = os.path.basename(path).replace("-status.log", "")
-        try:
-            lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
-        except OSError:
-            continue
-        in_clients = False
-        for ln in lines:
-            if ln.startswith("OpenVPN CLIENT LIST"):
-                readable = True
-                in_clients = True
-                continue
-            if ln.startswith("ROUTING TABLE") or ln.startswith("GLOBAL STATS"):
-                in_clients = False
-                continue
-            if not in_clients or ln.startswith(("Updated", "Common Name")) or "," not in ln:
-                continue
-            parts = ln.split(",")
-            if len(parts) < 5 or parts[0] != name:
-                continue
-            try:
-                rx, tx = int(parts[2]), int(parts[3])
-            except ValueError:
-                continue
-            sessions.append((tunnel, parts[1].rsplit(":", 1)[0], parts[4], rx, tx))
-
-    return sessions if readable else None
+    """Use the same socket, status versions and fallback as the collector."""
+    import awg_stats
+    readable, missing = [], []
+    if getattr(awg_stats, "OVPN_READABLE_STATUS", False):
+        rows = awg_stats.parse_openvpn_status(missing, readable=readable)
+    else:
+        # A bot-only update may precede the collector update.
+        rows = awg_stats.parse_openvpn_status(missing)
+    matches = [(r["tunnel"], r["ip"], r["since"], r["tx"], r["rx"]) for r in rows if r["cn"] == name]
+    return matches if matches or (readable and not missing) else None
 
 
 def ovpn_status(name: str) -> str:
@@ -405,13 +370,14 @@ def ovpn_status(name: str) -> str:
         return "OpenVPN · статус недоступен"
     if not sessions:
         return (f"📄 <b>{name}</b> · OpenVPN ⚪️ офлайн\n"
-                "Сейчас не подключён. OpenVPN показывает статистику только по "
-                "активным сессиям — история не сохраняется.")
+                "Активных сессий нет. Накопленный трафик доступен в карточке клиента.")
     total_rx = sum(row[3] for row in sessions)
     total_tx = sum(row[4] for row in sessions)
     out = [f"📄 <b>{name}</b> · OpenVPN 🟢 онлайн",
            f"Трафик сессий: ↓{_human_bytes(total_rx)} ↑{_human_bytes(total_tx)}", ""]
     for tunnel, ip, since, rx, tx in sessions:
+        if since.isdecimal() and len(since) <= 10:
+            since = time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(int(since)))
         out.append(f"🔌 {html.escape(tunnel)} · <code>{html.escape(ip)}</code> · с {html.escape(since)}\n"
                    f"    ↓{_human_bytes(rx)} ↑{_human_bytes(tx)}")
     return "\n".join(out)
@@ -2099,6 +2065,10 @@ def save_admins(actor, target, add):
     ADMINS.update(updated)
     os.environ["AWG_BOT_ADMINS"] = value
     archives.drop_restore(target)
+    try:
+        bot_schedule.tasks.revoke(target)
+    except (OSError, bot_schedule.sqlite3.Error):
+        print("Проверьте хранилище расписаний.", file=sys.stderr)
     _azcfg_edit.pop(target, None)
 
 
@@ -2851,6 +2821,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d.startswith("doctor:page:"):
         return await bot_doctor.doctor_turn(c, d, show=show)
 
+    if d.startswith("schedule:"):
+        await state.clear()
+        return await bot_schedule.menu(c, d, owner=OWNER, private_admin=private_admin, show=show)
+
     if d == "menu:main" or d.startswith("archive:"):
         await state.clear()
     if d.startswith("archive:"):
@@ -2911,6 +2885,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         rows = [[("🔄 Обновить", "info:server")]]
         if c.message.chat.id == OWNER:
             rows.append([("👤 Администраторы", "admins:list")])
+            rows.append([("📊 Отчёты по расписанию", "schedule:report")])
             if Path(STATS_PY).with_name("az_geo.py").is_file():
                 rows.append([("🌍 Геолокация", "geo:status")])
         body = await asyncio.to_thread(stats, "server")
@@ -3487,8 +3462,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, f"{head}<code>{html.escape((out or err)[:3500])}</code>",
                           kb([back("component:3" if v3 else "component:2")]))
     if d == "backup:run":
-        async with bot_jobs.activity(bot, c.message.chat.id):
-            return await archives.legacy_backup(c)
+        return await archives.archive_menu(c, "archive:save")
 
 
 @dp.message(F.document)
@@ -3550,7 +3524,12 @@ async def main():
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}")
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     asyncio.create_task(report_pending())
-    await dp.start_polling(bot)
+    scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
 
 
 if __name__ == "__main__":

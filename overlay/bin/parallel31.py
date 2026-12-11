@@ -193,7 +193,8 @@ def deploy(stack, dest, bindir):
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py", "az_geo.py",
+        "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_console.py", "az_clients.py",
+        "az_access.py", "az_quota.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
@@ -207,6 +208,10 @@ def deploy(stack, dest, bindir):
     ]
     for name in names:
         replace(stack, dest / name, (ROOT / "bin" / name).read_bytes(), 0o755)
+    console = bindir / "az-hub"
+    if not os.path.lexists(console):
+        console.symlink_to(dest / "az_schedule.py")
+        stack.callback(console.unlink, missing_ok=True)
     replace(stack, dest / "awg3_obfuscate.py",
             (ROOT / "obfuscation/awg3_obfuscate.py").read_bytes(), 0o755)
     replace(stack, dest / "awg_obfuscate.py",

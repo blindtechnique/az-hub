@@ -464,6 +464,9 @@ class Inventory(unittest.TestCase):
                       "A&amp;B · &lt;City&gt; · 2 ч назад","✅ VLESS · AntiZapret","✅ VLESS · Полный VPN"):
             self.assertIn(value,text)
         self.assertIn("Общий трафик · без лимита",text)
+        first = [row[0].callback_data for row in menu.inline_keyboard]
+        self.assertEqual(first.index("hub:new:" + a["id"]),
+                         1 + max(i for i, action in enumerate(first) if action.startswith("hub:open:")))
         self.assertIn("hub:budget:"+a["id"],[b.callback_data for row in menu.inline_keyboard for b in row])
         state = AsyncMock()
         plan = dict(limit=1024**3,used=1024**3,exhausted=True,confirm="code")

@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,69 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"vless"))
 import page_setup as p
+
+
+class SocketRequest(unittest.TestCase):
+    """Run the real fork and fd layout without systemd or installed client data."""
+    SCRIPT = """
+import sys, os
+sys.path.insert(0,sys.argv[1])
+import feed, page_style
+os.setgroups = os.setgid = os.setuid = lambda *_: None
+page_style.for_request = lambda: {}
+mode = sys.argv[2]
+if mode == "fail":
+    def fail(self):
+        raise BrokenPipeError("private worker detail")
+    feed.Feed.do_GET = fail
+elif mode == "body":
+    def body(self):
+        self.send_profile({"body": "x"*1000000}, None, 0)
+    feed.Feed.do_GET = body
+sys.exit(feed.serve({}, sys.argv[3]=="shared", standalone=True))
+"""
+
+    def request(self, mode, shared=True, separate=False):
+        client, server = socket.socketpair()
+        with client, server:
+            client.settimeout(6)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            client.sendall(b"GET /unknown HTTP/1.0\r\n\r\n")
+            if mode == "early":
+                client.close()
+            with subprocess.Popen([sys.executable, "-IB", "-c", self.SCRIPT, str(p.SRC),
+                                   mode, "shared" if shared else "direct"],
+                                  stdin=server, stdout=server,
+                                  stderr=subprocess.PIPE if separate else server) as proc:
+                server.close()
+                response = b""
+                if mode == "body":
+                    response = client.recv(4096)
+                    client.close()
+                elif mode != "early":
+                    while chunk := client.recv(4096):
+                        response += chunk
+                _, error = proc.communicate(timeout=8)
+                return proc.returncode, response, error
+
+    def test_disconnect_before_headers_and_during_body(self):
+        for shared in (True, False):
+            self.assertEqual(self.request("early", shared)[0], 0)
+            code, data, _ = self.request("body", shared)
+            self.assertIn(b"200 OK", data)
+            self.assertEqual(code, 0)
+        code, data, _ = self.request("normal")
+        self.assertEqual(code, 0)
+        self.assertIn(b"404 Not Found", data)
+        self.assertIn(b"X-AZ-Page: 1", data)
+
+    def test_internal_error_still_fails_without_exposing_traceback(self):
+        for separate in (True, False):
+            code, response, error = self.request("fail", separate=separate)
+            self.assertEqual(code, 1)
+            self.assertEqual(response, b"")
+            if separate:
+                self.assertIn(b"private worker detail", error)
 
 
 class PageSetup(unittest.TestCase):

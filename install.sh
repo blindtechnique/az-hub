@@ -5,6 +5,8 @@
 # На чистом VPS начните с bash install.sh --install-base, проверьте SSH
 # и перезагрузите VPS вручную. Если AntiZapret уже работает, пропустите этот шаг.
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
+#   --menu                      консоль AZ Hub
+#   --schedule                  расписания и отчёты
 #   --backup                    оба архива и restore.txt для переноса
 #   --recover                   восстановить чистый VPS из двух архивов в /root
 #   --recover --plan            проверить архивы без установки
@@ -73,6 +75,9 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --menu|--schedule)
+        exec python3 -IB "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_schedule.py" "$@"
+        ;;
     --backup)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" bundle "$@"
@@ -737,6 +742,7 @@ publish_choices() {
 }
 
 setup_stats() {
+    python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
     log "Статистика (venv + systemd timer)…"
     if [ -f "$DEST/az_geo.py" ]; then
         python3 -IB "$DEST/az_geo.py" setup || log "Геолокация пока недоступна. Продолжаю установку."
@@ -758,7 +764,8 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     fi
     log "Установка бота…"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py "$DEST/bot/"
+    cp "$REPO_DIR/overlay/bin/"{az_schedule,az_reports,az_console}.py "$DEST/"
+    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
@@ -912,7 +919,7 @@ remove_bot_only() {
     systemctl disable --now awg-bot 2>/dev/null || true
     rm -f /etc/systemd/system/awg-bot.service
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/"{backup_restore,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py
+    rm -f "$DEST/bot/"{backup_restore,bot_schedule,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }
@@ -1106,6 +1113,9 @@ remove_layer() {
     remove_managed_dropins
     systemctl daemon-reload 2>/dev/null || true
     rm -f /usr/local/bin/az-awg2-update
+    if [ "$(readlink /usr/local/bin/az-hub || true)" = "$DEST/az_schedule.py" ]; then
+        rm -f /usr/local/bin/az-hub
+    fi
     rm -f /usr/local/bin/awg-obfuscation /usr/local/bin/awg-client /usr/local/bin/awg-backup
 
     # DNS-view наших подсетей из kresd.conf (строки вида view:addr('X.Y.Z.1/24'…)

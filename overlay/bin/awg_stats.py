@@ -422,7 +422,7 @@ def parse_dump(text: str) -> list:
 
 # ── опрос ────────────────────────────────────────────────────────────────────
 
-def poll(dump_override: dict = None, *, fast=False):
+def poll(dump_override: dict = None, *, fast=False, activity=None):
     """Один цикл сбора. dump_override={iface: dumptext} — для тестов."""
     init_db()
     names = load_names()
@@ -430,13 +430,22 @@ def poll(dump_override: dict = None, *, fast=False):
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     new_ips = set()
     missing = []
-    sessions = parse_openvpn_status(missing)
+    readable = []
+    sessions = parse_openvpn_status(missing, readable=readable) if activity is not None else parse_openvpn_status(missing)
+    if activity is not None and readable and not missing:
+        activity["ovpn"] = len(sessions)
+    recent = set()
     with db() as c:
         for iface, binary, origin in IFACES:
             text = (dump_override[iface] if dump_override and iface in dump_override
                     else dump_iface(iface, binary))
+            if activity is not None and text:
+                activity.setdefault("wg", 0)
             for p in parse_dump(text):
                 pk = p["pubkey"]
+                if activity is not None and 0 <= now - p["handshake"] < ONLINE_WINDOW:
+                    recent.add(pk)
+                    activity["wg"] = len(recent)
                 name, ifc, org = names.get(pk, (pk[:8], iface, origin))
                 c.execute("""INSERT INTO peers(pubkey,name,iface,origin,first_seen,last_seen)
                              VALUES(?,?,?,?,?,?)
@@ -476,6 +485,10 @@ def poll(dump_override: dict = None, *, fast=False):
                         c.execute("""INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start)
                                      VALUES(?,?,?,?,?)""", (pk, now, cur_ip, p["rx"], p["tx"]))
                         new_ips.add(cur_ip)
+        if activity is not None and c.execute("SELECT 1 FROM vless_clients WHERE active=1").fetchone():
+            activity["vless"] = c.execute("""SELECT count(DISTINCT identity) FROM vless_daily
+                JOIN vless_clients USING(identity) WHERE active=1 AND activity BETWEEN ? AND ?""",
+                (now-ONLINE_WINDOW, now)).fetchone()[0]
         for pk,entry,drx,dtx in ovpn_samples(c,sessions,now):
             now_hs = now                       # активная сессия = «онлайн сейчас»
             c.execute("""INSERT INTO peers(pubkey,name,iface,origin,first_seen,last_seen)
@@ -512,6 +525,7 @@ def poll(dump_override: dict = None, *, fast=False):
 
 
 OVPN_STATUS_DIR = os.environ.get("AWG_OVPN_STATUS_DIR", "/etc/openvpn/server/logs")
+OVPN_READABLE_STATUS = True
 OVPN_RUN = "/run/openvpn-server"
 OVPN_PKI = "/etc/openvpn/easyrsa3/pki"
 
@@ -574,7 +588,7 @@ def ovpn_status(path):
         raise OSError("incomplete OpenVPN status")
 
 
-def parse_openvpn_status(missing=None):
+def parse_openvpn_status(missing=None, *, readable=None):
     from pathlib import Path
     files = {path.name.removesuffix("-status.log"):path for path in Path(OVPN_STATUS_DIR).glob("*-status.log")}
     sockets = {p.stem:p for p in Path(OVPN_RUN).glob("*.sock")
@@ -596,6 +610,11 @@ def parse_openvpn_status(missing=None):
                 if missing is not None:
                     missing.append(tunnel)
                 continue
+        if readable is not None:
+            if re.search(r"(?m)^(?:OpenVPN CLIENT LIST|HEADER[,\t]CLIENT_LIST[,\t])", text):
+                readable.append(tunnel)
+            elif missing is not None:
+                missing.append(tunnel)
         out.extend(ovpn_rows(tunnel,text))
     return out
 
@@ -1090,13 +1109,23 @@ def main():
             print("[awg-stats] состояние слоя занято — пропускаю тик", file=sys.stderr)
             return
         try:
-            poll()
+            activity = {}
+            poll(activity=activity)
         finally:
             if fh is not None:
                 fh.close()
         if os.path.isfile(VLESS) and not warning:
             poll_addresses()
         if os.path.realpath(__file__) == "/opt/antizapret-awg/awg_stats.py":
+            try:
+                if "/opt/antizapret-awg" not in sys.path:
+                    sys.path.insert(0, "/opt/antizapret-awg")
+                import az_schedule
+                if warning:
+                    activity.pop("vless", None)
+                az_schedule.tick(activity)
+            except (ImportError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                print("Расписания временно недоступны", type(exc).__name__, file=sys.stderr)
             try:
                 geo = geo_module()
                 if geo:

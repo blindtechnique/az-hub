@@ -136,7 +136,7 @@ def render_card(card, presence, *, page_available):
         reason = hold or reason
         conditions.append((reason, date, limit))
         states.append(online)
-        dot = "🟢 " if online else "⚪ " if online is False else ""
+        dot = "🟢 " if online else "⚪ "
         if not source.get("device"):
             rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
         for item in recent:
@@ -222,10 +222,10 @@ def render_card(card, presence, *, page_available):
             lines.append("Остальные подключения доступны по кнопкам ниже.")
             break
         lines.extend(block)
+    rows.append([("➕ Добавить протокол", "hub:new:" + key)])
     rows.append([("📅 Доступ и срок", "hub:access:" + key), ("📦 Квота", "hub:budget:" + key)])
     rows.append([("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)])
-    rows.extend([[("➕ Добавить протокол", "hub:new:" + key)],
-                 [("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")]])
+    rows.append([("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")])
     if page_available or card.get("shared"):
         rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
     if card["public"] or notes and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
