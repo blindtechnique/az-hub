@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-umask 077
+# Package repositories install public signing keys that must be readable by _apt.
+umask 022
 node=$(hostname)
 [[ $node == paired-source || $node == paired-destination ]]
 cd /root/project
 lab=$PWD/tests/recovery_vm
 export DEBIAN_FRONTEND=noninteractive
-trap 'rc=$?; echo "Guest step $1 failed at guest.sh:$LINENO (exit $rc)" >&2; python3 "$lab/diagnose.py"; exit "$rc"' ERR
+report_failure() {
+    echo "Guest step $1 failed at guest.sh:$2 (exit $3)" >&2
+    python3 "$lab/diagnose.py"
+    exit "$3"
+}
+trap 'report_failure "$1" "$LINENO" "$?"' ERR
 case "$1" in
 prepare)
     # A new CI host key and cloud-init identity are generated for each VM.
@@ -42,6 +48,7 @@ issue)
     awg-client add labawg vpn --ttl 7d >>/root/awg.log 2>&1
     awg-client add labthree vpn3 --ttl 7d >>/root/awg.log 2>&1
     az-vless add labxt --days 10 --quota 2 >/dev/null
+    umask 077
     mkdir /root/{ext,old}
     cp /root/antizapret/client/openvpn/vpn-udp/*labovpn* /root/old/openvpn.ovpn
     cp /root/antizapret/client/wireguard/vpn/*labwg* /root/old/wg.conf
