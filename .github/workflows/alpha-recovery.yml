@@ -31,4 +31,4 @@ jobs:
           sudo udevadm trigger --action=add --sysname-match=kvm
           sudo udevadm settle
       - name: Restore both archives and reconnect old clients after reboot
-        run: sudo -u "$(id -un)" -g kvm -- bash tests/recovery_vm/run.sh
+        run: sudo runuser -u "$(id -un)" -g kvm -- bash tests/recovery_vm/run.sh
