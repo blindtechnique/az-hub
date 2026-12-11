@@ -20,6 +20,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import FSInputFile, Message
 
 from bot_keyboard import back, kb
+import bot_jobs
 
 BACKUP_SH = os.environ.get("AWG_BACKUP_SH", "/usr/local/bin/awg-backup")
 HUB_ARCHIVES = Path("/var/backups/az-hub")
@@ -136,7 +137,12 @@ class BackupRestore:
 
     async def make_archive(self, kind):
         cmd = self.bundle_cmd("stock-backup") if kind == "stock" else self.bundle_cmd("hub-backup", "backup")
-        rc, out, _ = await asyncio.to_thread(self.run, cmd, timeout=300)
+        for delay in (0, 0.25, 0.5, 1, 2):
+            if delay:
+                await asyncio.sleep(delay)
+            rc, out, _ = await bot_jobs.finish_in_thread(self.run, cmd, timeout=300)
+            if rc != os.EX_TEMPFAIL:
+                break
         lines = out.splitlines()
         path = Path(lines[-1]) if lines else Path()
         prefix = "backup" if kind == "stock" else "hub"
@@ -149,24 +155,36 @@ class BackupRestore:
     async def deliver(self, c, kinds):
         await self.show(c, "Готовлю копии. Дождитесь отчёта о доставке.", kb([back()]))
         records, missing, report = {}, [], []
+        # Both backends publish uniquely named archives. Once prepared, they can
+        # be uploaded while the next administrator's job is running.
+        async with bot_jobs.maintenance:
+            for kind in kinds:
+                if not self.private_admin(c):
+                    return
+                try:
+                    path, digest = await self.make_archive(kind)
+                    if digest:
+                        records[kind] = path, digest
+                except RESTORE_ERRORS:
+                    continue
         for kind in kinds:
             if not self.private_admin(c):
                 return
+            if kind not in records:
+                missing.append(kind)
+                report.append(f"⚠️ {LABEL[kind]} · копия не подготовлена.")
+                if kind == "stock":
+                    report.append("Проверьте штатный client.sh и поддержку unshare. Запасной вариант через SSH — "
+                                  "<code>/root/antizapret/client.sh 8</code>.")
+                continue
+            path, digest = records[kind]
             try:
-                path, digest = await self.make_archive(kind)
-                if not digest:
-                    raise ValueError("checksum")
-                records[kind] = path, digest
                 count = await self.send_hub_archive(c, path, digest, LABEL[kind])
                 report.append(f"✅ {LABEL[kind]} · отправлено файлов {count}")
             except RESTORE_ERRORS:
                 missing.append(kind)
                 report.append(f"⚠️ {LABEL[kind]} · доставка не подтверждена. Проверьте копию на VPS.")
-                if kind == "stock" and kind not in records:
-                    report.append("Проверьте штатный client.sh и поддержку unshare. Запасной вариант через SSH — "
-                                  "<code>/root/antizapret/client.sh 8</code>.")
-            if kind in records:
-                report.append("<code>" + html.escape(str(records[kind][0])) + "</code>")
+            report.append("<code>" + html.escape(str(path)) + "</code>")
         if not self.private_admin(c):
             return
         try:
@@ -198,7 +216,10 @@ class BackupRestore:
                 return await self.deliver(c, {"archive:send": ["hub"], "archive:stock": ["stock"],
                                          "archive:both": ["stock", "hub"]}[action])
             try:
-                path, _ = await self.make_archive("hub")
+                async with bot_jobs.maintenance:
+                    if not self.private_admin(c):
+                        return
+                    path, _ = await self.make_archive("hub")
             except RESTORE_ERRORS:
                 return await self.show(c, "Не удалось создать копию. Проверьте сервер.", kb([back()]))
             if self.private_admin(c):
@@ -234,7 +255,10 @@ class BackupRestore:
         if not self.private_admin(c):
             return await self.show(c, "Получить ключи можно только в личном чате.", kb([back()]))
         await self.show(c, "💾 Создаю бэкап…", kb([back()]))
-        rc, out, _ = await asyncio.to_thread(self.run,[BACKUP_SH, "backup", "--telegram"], timeout=300)
+        async with bot_jobs.maintenance:
+            if not self.private_admin(c):
+                return
+            rc, out, _ = await bot_jobs.finish_in_thread(self.run, [BACKUP_SH, "backup", "--telegram"], timeout=300)
         path = Path(out.splitlines()[-1].strip()) if out else Path()
         if rc or not path.is_file() or path.is_symlink():
             return await self.show(c, "Не удалось создать архив AWG.", kb([back()]))
@@ -337,7 +361,10 @@ class BackupRestore:
             raise RecoveryNotice("Запрос отменён.")
         if "stock" in task["plans"]:
             if task["both"]:
-                await self.make_archive("hub")
+                async with bot_jobs.maintenance:
+                    if not self.private_admin(c) or self._pending_restore.get(uid) is not task:
+                        raise RecoveryNotice("Запрос отменён.")
+                    await self.make_archive("hub")
             rc, digest, _ = await asyncio.to_thread(self.run, self.bundle_cmd("stock-backup","stage",root/"stock.tar.gz"))
             if rc or not re.fullmatch("[0-9a-f]{64}", digest):
                 raise RecoveryNotice("Не удалось подготовить штатную копию. Восстановление не запущено.")

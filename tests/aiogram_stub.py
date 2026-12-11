@@ -28,6 +28,8 @@ class Bot:
         self.sent.append((chat, text))
     async def send_document(self, *a, **k):
         pass
+    async def send_chat_action(self, *a, **k):
+        pass
     async def set_my_commands(self, *a, **k):
         pass
 

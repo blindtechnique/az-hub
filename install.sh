@@ -758,7 +758,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     fi
     log "Установка бота…"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_components,bot_doctor,bot_keyboard,client_card,client_devices,client_list,client_limits,awg_bot}.py "$DEST/bot/"
+    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
@@ -912,7 +912,7 @@ remove_bot_only() {
     systemctl disable --now awg-bot 2>/dev/null || true
     rm -f /etc/systemd/system/awg-bot.service
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/"{backup_restore,bot_components,bot_doctor,bot_keyboard,client_card,client_devices,client_list,client_limits,awg_bot}.py
+    rm -f "$DEST/bot/"{backup_restore,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }

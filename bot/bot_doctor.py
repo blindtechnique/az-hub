@@ -1,5 +1,5 @@
 """Telegram reports and navigation for the general Doctor and VLESS Fake IP probe."""
-import asyncio
+import bot_jobs
 import html
 import json
 from pathlib import Path
@@ -154,7 +154,7 @@ async def overview(c, action, *, run, show, standalone, python, vless_path):
     deep = action == "doctor:deep"
     if action == "doctor:selftest":
         await show(c, "🩺 Проверяю выдаваемые конфиги…", kb([back()]))
-        _, out, err = await asyncio.to_thread(run, [python, SELFTEST, "--all"], timeout=120)
+        _, out, err = await bot_jobs.diagnose(run, [python, SELFTEST, "--all"], timeout=120)
         body = render_selftest(out or err)
     else:
         await show(c, "🩺 Проверяю связность…" +
@@ -163,7 +163,7 @@ async def overview(c, action, *, run, show, standalone, python, vless_path):
         command = [DOCTOR, "--json"]
         if deep:
             command.append("--deep")
-        _, out, err = await asyncio.to_thread(run, command, timeout=240)
+        _, out, err = await bot_jobs.diagnose(run, command, timeout=240)
         body = render_doctor(out, err)
     rows = [[("🔄 Ещё раз", action)]]
     if action != "doctor:deep" and not standalone:
@@ -182,7 +182,7 @@ async def vless_menu(c, state, op, *, probe_state, run, show):
         await state.set_state(probe_state)
         return await show(c, "Введите домен из своего списка AntiZapret. Проверим выдачу Fake IP и соединение по TCP 443.",
                           kb([back("vl:doctor")]))
-    _, out, err = await asyncio.to_thread(run, [DOCTOR, "--vless-only", "--json"])
+    _, out, err = await bot_jobs.diagnose(run, [DOCTOR, "--vless-only", "--json"])
     rows = [[("Проверить Fake IP", "vl:probe")], back("vl:menu")]
     return await show(c, *doctor_report(c.message.chat.id, render_doctor(out, err), rows))
 
@@ -194,7 +194,7 @@ async def probe_input(m, state, *, run):
         return await m.answer("Введите только домен, например youtube.com", reply_markup=nav)
     await state.clear()
     command = [DOCTOR, "--vless-only", "--json", "--vless-domain", domain]
-    _, out, err = await asyncio.to_thread(run, command)
+    _, out, err = await bot_jobs.diagnose(run, command)
     text, nav = doctor_report(m.chat.id, f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err),
                               [back("vl:doctor")])
     await m.answer(text, parse_mode="HTML", reply_markup=nav)

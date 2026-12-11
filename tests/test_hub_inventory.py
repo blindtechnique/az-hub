@@ -95,7 +95,7 @@ class Inventory(unittest.TestCase):
             opts = dict(shared=False,options={"a":"alex · WireGuard","b":"alex · VPN"})
             plan = dict(confirm="digest",labels=["WireGuard"],description="",replacing=False)
             with patch.object(bot,"hub_call",AsyncMock(side_effect=[opts,opts,opts,plan,{"url":"https://example.org/page"}])) as call, \
-                 patch.object(bot,"show",AsyncMock()), patch.object(bot,"vl_link",AsyncMock()) as link, \
+                 patch.object(bot,"show",AsyncMock()), patch.object(bot.vless_delivery,"send_link",AsyncMock()) as link, \
                  patch.object(bot,"main_menu",return_value=None), patch.object(bot,"menu_header",return_value="menu"):
                 await bot.hub_menu(c,state,"sharing:id")
                 self.assertEqual(data["share_selection"][1],[])

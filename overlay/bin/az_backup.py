@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import awg_archive as awg
 from awg_archive import require, atomic, copy, log
 import az_clients as registry
+from az_stock import BackupBusy, reserve_backup
 
 PROJECT = "AZ-Hub"
 FORMAT = "AZ-Hub backup format=1"
@@ -126,7 +127,7 @@ class Hub:
             def lock(path):
                 require(not path.is_symlink(), "Ссылка вместо блокировки")
                 handle = stack.enter_context(path.open("a"))
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                reserve_backup(handle)
                 return handle
             lock(self.root / "run/az-hub-backup.lock")
             if self.page.parent.exists():
@@ -609,6 +610,9 @@ if __name__ == "__main__":
         args = parser().parse_args()
         require(os.geteuid() == 0, "Нужен root")
         execute(Hub(ROOT), args)
+    except BackupBusy:
+        print("Идёт другая операция. Повторите позже.", file=sys.stderr)
+        sys.exit(os.EX_TEMPFAIL if args.action == "backup" else 1)
     except BlockingIOError:
         sys.exit("Идёт другая операция. Повторите позже.")
     except ValueError as exc:

@@ -22,7 +22,7 @@ def targets(dest):
     # Include destinations that do not exist yet, so a failed first upgrade
     # also removes newly deployed files. Leave unrelated /opt contents alone.
     names = {"bot/awg_bot.py", "bot/client_card.py", "bot/client_list.py", "bot/client_limits.py",
-             "bot/backup_restore.py", "bot/bot_components.py", "bot/bot_doctor.py", "bot/bot_keyboard.py", "bot/client_devices.py", "bot.env", "install-state.env", "expiry.tsv"}
+             "bot/vless_delivery.py", "bot/backup_restore.py", "bot/bot_components.py", "bot/bot_doctor.py", "bot/bot_jobs.py", "bot/bot_keyboard.py", "bot/client_devices.py", "bot.env", "install-state.env", "expiry.tsv"}
     names.update((".layer-branch", ".layer-rev") if AZ else (".branch", ".rev", ".url", "install.sh"))
     for directory in (BIN, BIN.parent / "obfuscation"):
         names.update(p.name for p in directory.iterdir() if p.suffix in (".py", ".sh"))

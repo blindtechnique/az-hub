@@ -65,7 +65,7 @@ def assign(text, key, value):
 
 
 def bot_files(repo, dest):
-    names = ("backup_restore.py", "bot_components.py", "bot_doctor.py", "bot_keyboard.py", "client_card.py", "client_devices.py", "client_list.py", "client_limits.py", "awg_bot.py")
+    names = ("backup_restore.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_devices.py", "client_list.py", "client_limits.py", "vless_delivery.py", "awg_bot.py")
     return [(dest / "bot" / name, (repo / "bot" / name).read_bytes(),
              0o755 if name == "awg_bot.py" else 0o644) for name in names]
 

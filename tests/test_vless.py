@@ -835,8 +835,8 @@ class Profiles(unittest.TestCase):
             page = "page" in links
             replies = [None, links] if page else [None, RuntimeError() if links else {}, links]
             with patch.object(bot, "vl_call", AsyncMock(side_effect=replies)) as call, \
-                    patch.object(bot, "vl_link", AsyncMock()) as link, \
-                    patch.object(bot, "vl_send", AsyncMock()) as raw, patch.object(bot, "kb"), \
+                    patch.object(bot.vless_delivery, "send_link", AsyncMock()) as link, \
+                    patch.object(bot.vless_delivery.Downloads, "export", AsyncMock()) as raw, patch.object(bot, "kb"), \
                     patch.object(bot, "menu_header", return_value="home"), \
                     patch.object(bot, "main_menu", return_value="keyboard"):
                 events = []
@@ -862,8 +862,8 @@ class Profiles(unittest.TestCase):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
                               text="alice", answer=AsyncMock())
         with (patch.object(bot, "vl_call", AsyncMock()), patch.object(bot, "kb"),
-              patch.object(bot, "vl_page_link", AsyncMock(return_value=False)),
-              patch.object(bot, "vl_default", AsyncMock(side_effect=RuntimeError)),
+              patch.object(bot.vless_delivery.Downloads, "page_link", AsyncMock(return_value=False)),
+              patch.object(bot.vless_delivery.Downloads, "default", AsyncMock(side_effect=RuntimeError)),
               patch.object(bot, "menu_header", return_value="home"),
               patch.object(bot, "main_menu", return_value="keyboard")):
             asyncio.run(bot.vl_name(msg, AsyncMock()))
@@ -957,8 +957,8 @@ class Profiles(unittest.TestCase):
     def test_singbox_bot_one_copyable_link_and_import_qr(self):
         msg = SimpleNamespace(answer=AsyncMock(), answer_photo=AsyncMock())
         value = "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example%2Faz%2Fabc#Test"
-        with patch.object(bot, "FSInputFile", Path), patch.dict(sys.modules, segno=unittest.mock.Mock()):
-            asyncio.run(bot.vl_link(msg, "singbox", "sing-box", value))
+        with patch.object(bot.vless_delivery, "FSInputFile", Path), patch.dict(sys.modules, segno=unittest.mock.Mock()):
+            asyncio.run(bot.vless_delivery.send_link(msg, "singbox", "sing-box", value))
         text = msg.answer.await_args_list[0].args[0]
         self.assertEqual(text, "sing-box\n<code>https://sub.example/az/abc</code>\n\n"
                          "Отсканируйте QR-код или добавьте подписку по ссылке.")
@@ -1481,7 +1481,7 @@ class Profiles(unittest.TestCase):
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
         link = "https://sub.example/az/happ-secret"
         with patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": link}])), \
-                patch.object(bot, "vl_link", AsyncMock()) as send:
+                patch.object(bot.vless_delivery, "send_link", AsyncMock()) as send:
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "happ:alice"))
             self.assertEqual(send.await_args.args[-1], link)
             msg.chat.type = "group"
@@ -1493,7 +1493,7 @@ class Profiles(unittest.TestCase):
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
         for op, scope in (("happ", "az"), ("happfull", "both")):
             with patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": scope}])) as call, \
-                    patch.object(bot, "vl_link", AsyncMock()) as send:
+                    patch.object(bot.vless_delivery, "send_link", AsyncMock()) as send:
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
                 self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--happ", scope))
                 self.assertEqual(send.await_args.args[-1], scope)
@@ -1507,10 +1507,10 @@ class Profiles(unittest.TestCase):
         def cli(*args):
             return {"alice": dict(expires=0)} if args[0] == "list" else info
         with (patch.object(bot, "vl_call", AsyncMock(side_effect=cli)) as call,
-              patch.object(bot, "show", AsyncMock()) as show, patch.object(bot, "kb", lambda rows: rows)):
+              patch.object(bot, "show", AsyncMock()) as show):
             def menu(action):
                 asyncio.run(bot.vl_menu(cb, state, action))
-                return [value for row in show.await_args.args[2] for _, value in row]
+                return [button.callback_data for row in show.await_args.args[2].inline_keyboard for button in row]
             self.assertIn("vl:field:xhttp-port", menu("settings"))
             self.assertIn("XHTTP REALITY · TCP 24443", show.await_args.args[1])
             menu("field:xhttp-port")
@@ -1586,8 +1586,8 @@ class Profiles(unittest.TestCase):
             result = {target: "url"} if scope else ({"az": "private", "vpn": "file"} if target == "vpn" else "file")
             with (self.subTest(op=op), patch.object(bot, "vl_call", AsyncMock(side_effect=[
                     {"alice": {"expires": 0}}, {"xhttp_port": 24443}, result])) as call,
-                  patch.object(bot, "vl_link", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
-                  patch.object(bot, "vl_document", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
+                  patch.object(bot.vless_delivery, "send_link", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
+                  patch.object(bot.vless_delivery, "send_document", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
                   patch.object(bot, "vl_home", AsyncMock(side_effect=lambda *a: events.append("home")))):
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
                 if scope:
@@ -1704,8 +1704,8 @@ class Profiles(unittest.TestCase):
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
             cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
             send = AsyncMock(side_effect=lambda *args, **kw: events.append("sent"))
-            with (self.subTest(op=op), patch.object(bot, "vl_send", send),
-                  patch.object(bot, "vl_link", send),
+            with (self.subTest(op=op), patch.object(bot.vless_delivery.Downloads, "export", send),
+                  patch.object(bot.vless_delivery, "send_link", send),
                   patch.object(bot, "vl_call", AsyncMock(side_effect=[
                       {"alice": 0}, {"happ": "url", op: "url", "vpn": "sub", "link": "uri", "page": "url"}])) as call,
                   patch.object(bot, "menu_header", return_value="home"),
@@ -1770,15 +1770,15 @@ class Profiles(unittest.TestCase):
                 ["zbarimg", "-q", "--raw", path], stderr=subprocess.DEVNULL, text=True).strip()
 
         msg = SimpleNamespace(answer=AsyncMock(), answer_document=document, answer_photo=photo)
-        with patch.object(bot, "vl_call", AsyncMock(return_value=data)), patch.object(bot, "FSInputFile", Path):
-            asyncio.run(bot.vl_send(msg, "alice"))
+        with patch.object(bot, "vl_call", AsyncMock(return_value=data)), patch.object(bot.vless_delivery, "FSInputFile", Path):
+            asyncio.run(bot.vless_downloads().export(msg, "alice"))
             self.assertEqual(seen, {"az-alice.json": data["az"], "subscription.png": data["subscription"]})
-            asyncio.run(bot.vl_send(msg, "alice", "vpn"))
+            asyncio.run(bot.vless_downloads().export(msg, "alice", "vpn"))
             remote = "sing-box://import-remote-profile?url=https%3A%2F%2Fsub.example%2Faz%2Fabc#Test"
-            asyncio.run(bot.vl_link(msg, "singbox", "sing-box", remote))
+            asyncio.run(bot.vless_delivery.send_link(msg, "singbox", "sing-box", remote))
             self.assertEqual(seen.pop("singbox.png"), remote)
             vpn = "https://sub.example/az/" + "a"*64 + "#Prague%20%C2%B7%20VPN"
-            asyncio.run(bot.vl_link(msg, "vpn", "Полный VPN", vpn))
+            asyncio.run(bot.vless_delivery.send_link(msg, "vpn", "Полный VPN", vpn))
             self.assertEqual(seen.pop("vpn.png"), vpn)
         self.assertEqual(seen, {"az-alice.json": data["az"], "vpn-alice.json": data["vpn"],
                                 "link.png": data["link"], "subscription.png": data["subscription"]})
@@ -1786,8 +1786,8 @@ class Profiles(unittest.TestCase):
     def test_forward_and_copy_subscription(self):
         msg = SimpleNamespace(answer=AsyncMock(), answer_photo=AsyncMock())
         for value in ("https://sub.example/az/abc", "vless://example?type=tcp&spx=" + "a" * 300):
-            with patch.object(bot, "FSInputFile", Path):
-                asyncio.run(bot.vl_link(msg, "happ", "Happ", value))
+            with patch.object(bot.vless_delivery, "FSInputFile", Path):
+                asyncio.run(bot.vless_delivery.send_link(msg, "happ", "Happ", value))
             self.assertEqual(msg.answer.await_args.args[0], "Happ\n<code>" + value.replace("&", "&amp;") + "</code>")
             kw = msg.answer.await_args_list[0].kwargs
             self.assertFalse(kw["protect_content"])

@@ -25,12 +25,23 @@ def private_directory(path):
         raise ValueError("Каталог штатных копий должен принадлежать владельцу процесса и быть закрытым")
 
 
+class BackupBusy(BlockingIOError):
+    """Reservation failed before any backup data was prepared."""
+
+
+def reserve_backup(handle):
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise BackupBusy from exc
+
+
 def export(source, store, lock):
     # client.sh 8 removes its scratch directory and overwrites backup-<ip>.
     # Hide both paths in this process only. Never fall back to running in place.
     private_directory(store)
     with lock.open("a") as guard, tempfile.TemporaryDirectory(dir=store) as tmp:
-        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reserve_backup(guard)
         work = Path(tmp)
         (work/"config").mkdir()
         for src in (source/"client.sh", source/"setup", *source.glob("config/*.txt"), *source.glob("custom*.sh")):
@@ -140,6 +151,9 @@ if __name__ == "__main__":
         if len(sys.argv) != 1:
             raise ValueError("Неизвестная операция")
         path, digest = export(home/"antizapret", store, lock)
+    except BackupBusy:
+        print("Идёт другая операция. Повторите позже.", file=sys.stderr)
+        sys.exit(os.EX_TEMPFAIL)
     except (OSError, KeyError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
         raise SystemExit(str(exc) if isinstance(exc, ValueError) else f"Ошибка AntiZapret ({type(exc).__name__})")
     print("SHA256", digest)
