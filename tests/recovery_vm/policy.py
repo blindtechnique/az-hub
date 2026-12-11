@@ -20,10 +20,12 @@ def apply(action, *args):
 
 
 def setup():
-    cards = {c['name']: c['id'] for c in request('list')['clients']}
-    client = cards['labxt']
-    for name in ('labthree', 'labawg', 'labwg', 'labovpn'):
-        apply('merge', client, cards[name])
+    cards = request('list')['clients']
+    client, = [c['id'] for c in cards if c['name'] == 'labxt']
+    # Stock WireGuard creates two independent cards with the same client name.
+    for card in cards:
+        if card['name'] in ('labthree', 'labawg', 'labwg', 'labovpn'):
+            apply('merge', client, card['id'])
     apply('access', client, '7')
     apply('budget', client, '1')
     (PHONE / 'id').write_text(client)
@@ -32,7 +34,8 @@ def setup():
 def snapshot():
     card = request('show', (PHONE / 'id').read_text())
     profiles = sorted(p['ref'] for p in card['profiles'])
-    assert len(profiles) == 6, 'Expected both stock WG modes, OpenVPN, AWG 2.0, AWG 3.1 and VLESS'
+    sources = sorted(p['source'] for p in card['profiles'])
+    assert sources == ['awg2/vpn', 'awg3/vpn', 'openvpn', 'vless', 'wg/antizapret', 'wg/vpn'], sources
     vless = json.loads(Path('/etc/antizapret-vless/state.json').read_bytes())['users']['labxt']
     traffic = {ref: [s.get('up', 0), s.get('down', 0)] for ref, s in card['traffic'].items()}
     # Persist the actual daily rows so a UTC date change between VMs is harmless.
