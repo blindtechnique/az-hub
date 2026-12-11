@@ -68,6 +68,27 @@ class UpdateUI(unittest.TestCase):
                 b.save_admins(11, 44, True)
             self.assertEqual(fallback.read_text(), "AWG_BOT_ADMINS='11,22'\n")
 
+    def test_admin_change_with_empty_installer_fallback(self):
+        config = self.root / "bot.env"
+        fallback = self.root / "install-state.env"
+        for empty in ("''", '""', ""):
+            with self.subTest(empty=empty), patch.object(b, "ADMINS", {11, 22}), patch.dict(os.environ):
+                config.write_text("AWG_BOT_ADMINS=11,22\n")
+                fallback.write_text(f"AWG_BOT_ADMINS={empty}\n")
+                b.save_admins(11, 33, True)
+                self.assertEqual(config.read_text(), "AWG_BOT_ADMINS=11,22,33\n")
+                self.assertIn("11,22,33", fallback.read_text())
+                self.assertTrue(b.is_admin(33))
+
+        with patch.object(b, "ADMINS", {11, 22}):
+            for active, saved in [("", "''"), ("11,22", "'11,44'")]:
+                config.write_text(f"AWG_BOT_ADMINS={active}\n")
+                fallback.write_text(f"AWG_BOT_ADMINS={saved}\n")
+                with self.assertRaises(ValueError):
+                    b.save_admins(11, 33, True)
+                self.assertFalse(b.is_admin(33))
+                self.assertEqual(fallback.read_text(), f"AWG_BOT_ADMINS={saved}\n")
+
     def test_version_markers_and_child_environment(self):
         (self.root / ".layer-rev").write_text("a"*40)
         os.utime(self.root / ".layer-rev", (1704067200, 1704067200))

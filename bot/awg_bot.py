@@ -2034,7 +2034,7 @@ def save_admins(actor, target, add):
     value = ",".join(map(str, [OWNER, *sorted(updated - {OWNER})]))
     config = UPDATE_ROOT / "bot.env"
     state = UPDATE_ROOT / "install-state.env"
-    field = re.compile(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""")
+    field = re.compile(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]*)\1$""")
     changes = []
     for path in (state, config):
         if path.is_symlink():
@@ -2047,9 +2047,12 @@ def save_admins(actor, target, add):
         matches = field.findall(original)
         if len(matches) != 1 or original.count("AWG_BOT_ADMINS=") != 1:
             raise ValueError("Проверьте список администраторов через SSH")
-        ids = [int(x) for x in matches[0][1].split(",") if x.strip()]
-        if not ids or ids[0] != OWNER or set(ids) != ADMINS:
-            raise ValueError("Список изменён вне бота. Проверьте настройки через SSH")
+        raw_ids = matches[0][1]
+        # A component-only installation may leave the installer fallback empty.
+        if path != state or raw_ids:
+            ids = [int(x) for x in raw_ids.split(",") if x.strip()]
+            if not ids or ids[0] != OWNER or set(ids) != ADMINS:
+                raise ValueError("Список изменён вне бота. Проверьте настройки через SSH")
         changes.append((path, original, field.sub(lambda m: "AWG_BOT_ADMINS=" + m[1] + value + m[1], original)))
 
     def write_private(path, content):
