@@ -46,7 +46,7 @@ def build(tmp, case, *, xhttp=False):
         with (context / "Dockerfile").open("a", encoding="utf-8") as dockerfile:
             for directory, names in {
                 "tests": ("vless_lab.py", "vless_xhttp.py", "shared_443.py"),
-                "vless": ("profiles.py", "manage.py", "options.py", "online.py", "entry.py", "feed.py", "network.py", "units.py",
+                "vless": ("profiles.py", "manage.py", "disconnect.py", "options.py", "online.py", "entry.py", "feed.py", "network.py", "units.py",
                           "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "home-nginx.conf", "home.html", "home-stars.html", "home-clouds.html", "home-coffee.html"),
             }.items():
                 for name in names:

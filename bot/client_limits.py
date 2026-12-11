@@ -1,0 +1,121 @@
+"""Access term, suspension and shared traffic quota for a client card."""
+import html
+import re
+import secrets
+import time
+
+from bot_keyboard import back, kb
+from client_card import access_reason, access_text, budget_text, card_access, deletion_date, hub_profile
+
+
+def budget_summary(plan, value):
+    text = ("<b>Изменить квоту всей карточки?</b>\n" + budget_text(plan)
+            + "\n\nУчитываются скачивание и отправка на всех устройствах. "
+              "Сроки, ручная пауза и отдельные лимиты VLESS сохранятся.")
+    if value == "reset":
+        text += "\nОбнулится только расход общей квоты. История трафика сохранится."
+    if plan["exhausted"]:
+        text += "\n⚠️ Лимит исчерпан. Доступ закроется при синхронизации."
+    return text
+
+
+def access_summary(plan):
+    rule = plan["access"]
+    reason = access_reason(rule, time.time())
+    lines = ["<b>Изменить доступ всей карточки?</b>",
+             "Профилей вместе с устройствами — " + str(len(plan["profiles"])),
+             "Срок — " + access_text(rule),
+             "Ручная пауза — " + ("включена" if rule["paused"] else "выключена")]
+    if reason or plan.get("closed"):
+        lines.append("Доступ закрыт по общему правилу.")
+    for row in plan["profiles"][:10]:
+        _, date, _ = card_access(row, time.time())
+        details = " · " + date if row.get("expires") else ""
+        lines.append("• " + html.escape(hub_profile(row) + details))
+    if len(plan["profiles"]) > 10:
+        lines.append("Остальные профили видны в карточке.")
+    lines.extend("⚠️ " + html.escape(w) for w in plan.get("warnings", []))
+    if plan.get("delete_at"):
+        lines.append("🗑 Без продления вся карточка будет удалена " + deletion_date(plan["delete_at"]))
+    if plan.get("missing"):
+        lines.append("⚠️ Часть профилей не найдена. Проверьте применение.")
+    lines.append("Ключи сохранятся. Личные сроки, сертификаты и квоты продолжают действовать. "
+                 "Изменения применяются при синхронизации.")
+    if any(r["source"] == "vless" for r in plan["profiles"]):
+        lines.append("При блокировке Xray закроет и текущие соединения этого клиента."
+                     if plan.get("selective_disconnect") else
+                     "Открытые потоки VLESS могут продолжить работу.")
+    if any(r["source"].startswith("awg") and r.get("expires") for r in plan["profiles"]):
+        lines.append("⚠️ У AWG есть отдельный срок удаления. Общее продление его не меняет.")
+    return "\n".join(lines)
+
+
+async def plan(op, key, value, state, call):
+    result = await call(op, key, value)
+    text = budget_summary(result, value) if op == "budget" else access_summary(result)
+    nonce = secrets.token_hex(8)
+    await state.clear()
+    await state.update_data(hub_pending=(nonce, time.monotonic() + 120, op, key, value, result["confirm"]))
+    return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)],
+                     back(f"hub:{op}:{key}")])
+
+
+async def typed_value(text, data, state, call):
+    value = text.strip()
+    if data.get("budget_input"):
+        owner, prefix = data["budget_input"]
+        return await plan("budget", owner, prefix + value, state, call)
+    if re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}", value):
+        value = "-".join(reversed(value.split(".")))
+    if not re.fullmatch(r"[0-9]{1,5}|[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("Введите число дней или дату ДД.ММ.ГГГГ")
+    return await plan("access", data["access_input"], value, state, call)
+
+
+async def menu(op, key, arg, card, *, state, input_state, call):
+    if op == "budget":
+        quota = card.get("budget", {})
+        prefix = f"hub:budget:{key}:"
+        if arg in ("custom", "add"):
+            await state.set_state(input_state)
+            await state.update_data(budget_input=(key, "+" if arg == "add" else ""))
+            question = "Сколько ГБ добавить?" if arg == "add" else "Какой общий лимит установить в ГБ?"
+            return question + " Например, 12,5.", kb([back(f"hub:budget:{key}")])
+        if arg:
+            return await plan(op, key, arg, state, call)
+        body = ("<b>" + html.escape(card["name"][:120]) + "</b>\n" + budget_text(quota)
+                +"\n\nОдна квота на все устройства и протоколы. Считаются оба направления через сервер. "
+                 "Первый отсчёт начинается при включении. Продление и смена лимита сохраняют расход. "
+                 "При отключённом лимите счётчик квоты стоит. Возможен перерасход между опросами.")
+        rows = [[(n + " ГБ", prefix + n) for n in ("10", "50", "100")],
+                [("Свой объём", prefix + "custom")]]
+        if quota.get("limit"):
+            rows.extend([[("Пополнить", prefix + "add")], [("Без лимита", prefix + "0")]])
+        if quota.get("used") or quota.get("limit"):
+            rows.append([("Обнулить расход квоты", prefix + "reset")])
+        return body, kb(rows + [back("hub:card:" + key)])
+
+    if arg == "custom":
+        await state.set_state(input_state)
+        await state.update_data(access_input=key)
+        return ("Введите число дней для продления или последнюю дату доступа "
+                          "включительно в формате ДД.ММ.ГГГГ (UTC).", kb([back("hub:access:"+key)]))
+    if arg:
+        return await plan(op, key, arg, state, call)
+    rule = card.get("access", {})
+    prefix = "hub:access:" + key + ":"
+    toggle = ("▶️ Снять паузу", prefix+"resume") if rule.get("paused") else ("⏸ Приостановить", prefix+"pause")
+    body = ("<b>" + html.escape(card["name"][:120]) + "</b> · " + access_text(rule)
+            + "\n" + (access_reason(rule, time.time()) or ("Общая квота исчерпана" if card.get("budget",{}).get("exhausted") else "Общей блокировки нет"))
+            + "\n\nДля всех протоколов и устройств. Дни добавляются к оставшемуся сроку "
+              "или отсчитываются с текущего момента. Продление сохраняет ручную паузу. "
+              "Отдельные ограничения профилей остаются в силе.")
+    if card.get("access_warning"):
+        body += "\n⚠️ " + html.escape(card["access_warning"])
+    extra = []
+    if card.get("delete_at"):
+        body += "\n🗑 Удаление всей карточки " + deletion_date(card["delete_at"])
+        extra.append([("Сохранить после истечения",prefix+"retain")])
+    return body, kb(extra + [[("+"+n+" дн.", prefix+n) for n in ("7","30","90")],
+                                   [("Другой срок или дата", prefix+"custom")],
+                                   [("Убрать общий срок", prefix+"unlimited")], [toggle], back("hub:card:"+key)])

@@ -90,7 +90,7 @@ def _layer_branch():
         if len(parts) >= 2 and parts[-1] == "install.sh" and parts[-2]:
             _write(LAYER_BRANCH_FILE, parts[-2])
             return parts[-2]
-    return "main"
+    return "alpha"
 
 
 def check_updates():

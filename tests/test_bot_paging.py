@@ -10,7 +10,8 @@ ROOT = os.environ.get("AWG_REPO_ROOT") or os.path.dirname(
 P = sys.argv[1] if len(sys.argv) > 1 else \
     os.path.join(ROOT, "bot", "awg_bot.py")
 src = io.open(P, encoding="utf-8").read()
-PER = int(re.search(r"^CLIENTS_PER_PAGE = (\d+)", src, re.M).group(1))
+with io.open(os.path.join(os.path.dirname(P), "client_list.py"), encoding="utf-8") as f:
+    PER = int(re.search(r"^CLIENTS_PER_PAGE = (\d+)", f.read(), re.M).group(1))
 fail = 0
 
 

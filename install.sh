@@ -5,6 +5,9 @@
 # На чистом VPS начните с bash install.sh --install-base, проверьте SSH
 # и перезагрузите VPS вручную. Если AntiZapret уже работает, пропустите этот шаг.
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
+#   --backup                    оба архива и restore.txt для переноса
+#   --recover                   восстановить чистый VPS из двух архивов в /root
+#   --recover --plan            проверить архивы без установки
 # в любом сочетании. На действующем сервере открывается меню управления.
 #
 #   --check                     показать службы и порты без изменения сервера
@@ -18,6 +21,7 @@
 #   --vless-tools               статистика, Доктор и бот без обновления AWG
 #   --vless-settings            меню настроек или аргументы az-vless settings
 #   --vless-https               публикация подписок через HTTPS
+#   --vless-update --disconnect [файл Xray]  адресное завершение потоков (предварительная сборка)
 #   --vless-update              обновление модуля с --xray и --sha256
 #   --vless-remove              отключение модуля с сохранением состояния
 # Флаги слоя AmneziaWG:
@@ -69,6 +73,10 @@ set -euo pipefail
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --backup)
+        shift
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" bundle "$@"
+        ;;
     --check)
         [[ $# == 1 ]] || { echo "--check запускается отдельно" >&2; exit 2; }
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/host_guard.py" inventory
@@ -102,6 +110,10 @@ case "${1:-}" in
         shift
         module="$(dirname "${BASH_SOURCE[0]}")/vless/manage.py"
         [[ -f "$module" ]] || { echo "Для VLESS запустите install.sh из полной копии проекта" >&2; exit 2; }
+        if [[ $action == update && ${1:-} == --disconnect ]]; then
+            shift
+            exec python3 -I "$(dirname "$module")/disconnect.py" "$@"
+        fi
         if [[ $# == 0 && -t 0 && ( -z $action || $action == settings ) ]]; then
             exec python3 "$(dirname "$module")/setup_vless.py" "${action:-install}"
         fi
@@ -125,7 +137,7 @@ fi
 if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
     REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
 fi
-REPO_BRANCH="${REPO_BRANCH:-main}"
+REPO_BRANCH="${REPO_BRANCH:-alpha}"
 [[ "$REPO_BRANCH" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || exit 2
 export AWG_REPO_BRANCH="$REPO_BRANCH"
 echo "Канал установки: $REPO_BRANCH" >&2
@@ -163,6 +175,17 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+if [[ ${1:-} == --recover ]]; then
+    shift
+    exec python3 -B "$REPO_DIR/overlay/bin/az_recover.py" "$@"
+fi
+if [[ $# == 0 && -t 0 ]] &&
+   { [[ -f /var/lib/az-hub/recovery/state.json ]] ||
+     { [[ ! -e /root/antizapret/client.sh ]] && compgen -G '/root/backup*.tar.gz*' >/dev/null && compgen -G '/root/hub*.tar.gz*' >/dev/null; }; }; then
+    echo "Найден комплект восстановления. Запустите bash install.sh --recover или --recover --plan."
+    echo "При незавершённом переносе используйте bash /var/lib/az-hub/recovery/project/install.sh --recover"
+    exit 0
+fi
 # Mirrors advertise rollback and AWG_UPDATE_RESULT to the Telegram worker.
 # AWG_SAFE_UPDATE_API=1
 if [[ ${1:-} == --safe-update ]]; then
@@ -327,7 +350,11 @@ install_base() {
         systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }
     fi
     (( result == 0 )) || return "$result"
-    log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь AntiZapret и запусти bash install.sh для выбора AWG и VLESS Reality."
+    if [[ -f /var/lib/az-hub/recovery/state.json ]]; then
+        log "База установлена. Дождитесь проверки ключей в мастере восстановления."
+    else
+        log "Проверь SSH, затем перезагрузи VPS вручную. После загрузки проверь AntiZapret и запусти bash install.sh для выбора AWG и VLESS Reality."
+    fi
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -711,6 +738,9 @@ publish_choices() {
 
 setup_stats() {
     log "Статистика (venv + systemd timer)…"
+    if [ -f "$DEST/az_geo.py" ]; then
+        python3 -IB "$DEST/az_geo.py" setup || log "Геолокация пока недоступна. Продолжаю установку."
+    fi
     apt-get install -y python3-venv >/dev/null 2>&1 || true
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     cp "$REPO_DIR/bot/awg-stats.service" "$REPO_DIR/bot/awg-stats.timer" /etc/systemd/system/
@@ -728,7 +758,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     fi
     log "Установка бота…"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/awg_bot.py" "$DEST/bot/"
+    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
@@ -882,7 +912,7 @@ remove_bot_only() {
     systemctl disable --now awg-bot 2>/dev/null || true
     rm -f /etc/systemd/system/awg-bot.service
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/awg_bot.py"
+    rm -f "$DEST/bot/"{backup_restore,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_devices,client_list,client_limits,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }

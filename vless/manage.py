@@ -18,6 +18,7 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 import android_profile
+import disconnect
 import feed as delivery
 import options
 import network as net
@@ -37,7 +38,7 @@ UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
-         "android_profile.py", "singbox.py", "options.py", "setup_vless.py", "online.py", "entry.py",
+         "android_profile.py", "singbox.py", "options.py", "disconnect.py", "setup_vless.py", "online.py", "entry.py",
          "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py")
 SUBSCRIPTIONS = (*android_profile.TARGETS, "singbox")
 LINK_KEYS = (*SUBSCRIPTIONS, "happ-az", "vpn", *p.XHTTP_LINKS, *p.PAGE_KEYS, *p.APP_KEYS)
@@ -100,16 +101,51 @@ def read():
     return c
 
 
+def check_dns_unit():
+    path = UNIT / units.DNS
+    p.require(not path.is_symlink() and (not path.exists() or
+              (path.is_file() and path.read_bytes().startswith(units.DNS_OWNER.encode()))),
+              "Чужой файл службы " + units.DNS)
+
+
+def prepare_dns():
+    # Only the binary package. Never install or enable the host dnsmasq service.
+    check_dns_unit()
+    binary = "/usr/sbin/dnsmasq"
+    if not Path(binary).is_file():
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
+        for args in (["update"], ["install", "-y", "--no-remove", "--no-install-recommends", "dnsmasq-base"]):
+            subprocess.run(["apt-get", *args], env=env, check=True, stdout=sys.stderr, timeout=300)
+    net.run(binary, *units.DNS_ARGS, "--test")
+
+
 def stage(binary, digest):
     binary = Path(binary).read_bytes()
     p.require(hashlib.sha256(binary).hexdigest() == digest.lower(), "SHA-256 Xray не совпадает")
+    prepare_dns()
     files = {f: (SRC / f).read_bytes() for f in FILES}
     files["xray"] = binary
+    # Capability belongs to this immutable release. Rollback switches it with Xray.
+    if digest.lower() == disconnect.BINARY:
+        # This upstream revision dropped the vnext client JSON used by installed
+        # apps. Validate exported files with the pinned client, never run it as a service.
+        for candidate in (CURRENT/"client-check", XR):
+            if candidate.is_file():
+                validator = candidate.read_bytes()
+                if hashlib.sha256(validator).hexdigest() == disconnect.CLIENT:
+                    break
+        else:
+            import setup_vless
+            with tempfile.TemporaryDirectory() as tmp:
+                validator = setup_vless.download(Path(tmp)).read_bytes()
+            p.require(hashlib.sha256(validator).hexdigest() == disconnect.CLIENT, "Проверьте версию валидатора")
+        files["client-check"] = validator
+        files["disconnect.sha256"] = (disconnect.BINARY + "\n").encode()
     CURRENT.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     CURRENT.parent.chmod(0o755)
     release = Path(tempfile.mkdtemp(prefix="release-", dir=CURRENT.parent))
     for f, data in files.items():
-        write(release / f, data, 0o755 if f in ("manage.py", "xray") else 0o644)
+        write(release / f, data, 0o755 if f in ("manage.py", "xray", "client-check") else 0o644)
     release.chmod(0o755)
     net.run(release / "xray", "version")
     return release
@@ -126,6 +162,10 @@ def initial(args, binary):
 
 
 def check(binary, cfg):
+    if any("vnext" in outbound.get("settings", {}) for outbound in cfg.get("outbounds", [])):
+        sibling = Path(binary).with_name("client-check")
+        if sibling.with_name("disconnect.sha256").is_file():
+            binary = sibling
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "config.json"
         write(path, encode(cfg))
@@ -178,7 +218,7 @@ def subscriptions(c, name, happ="az", *, vpn_only=False, xhttp=None, tls=False, 
     if xhttp:
         p.require(c.get("tls_port" if tls else "xhttp_port") and not vpn_only, "Нужен включённый XHTTP и подписка Happ или v2rayNG")
     user = c["users"][name]
-    p.require(p.active(user), "Срок истёк или исчерпан лимит трафика")
+    p.require(p.active(user), "Проверьте паузу в карточке, срок и лимит трафика")
     if not c["base"]:
         return {}
     published = json.loads(FEED.read_bytes())
@@ -252,7 +292,7 @@ def app_groups(c, data):
             for scope, modes in (("az", ["az"]), ("both", ["az", "vpn"]), ("vpn", ["vpn"])):
                 if "az" in modes and "mobile" not in data:
                     continue
-                group = dict(target=app, scope=scope, expires=user["expires"],
+                group = dict(target=app, scope=scope, expires=p.deadline(user),
                              profiles=[], **profile_options(user))
                 if "quota" in user:
                     group["usage"] = usage(user["quota"])
@@ -308,7 +348,7 @@ def connection_pages(c, feed):
             page = dict(_ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
                                                       separators=(",", ":")).encode()).hexdigest(),
                         title=c.get("title") or urlsplit(c["base"]).hostname,
-                        client=name, expires=user["expires"], choices=allowed)
+                        client=name, expires=p.deadline(user), choices=allowed)
             if "quota" in user:
                 page["usage"] = usage(user["quota"])
             path = mobile_path(c, user, "page-" + scope)
@@ -362,7 +402,7 @@ def page_link(c, name, scope):
     if policy.exists() and not json.loads(policy.read_bytes()).get("enabled"):
         return {}
     user = c["users"][name]
-    p.require(p.active(user), "Срок истёк или исчерпан лимит трафика")
+    p.require(p.active(user), "Проверьте паузу в карточке, срок и лимит трафика")
     if not c["base"]:
         return {}
     path = mobile_path(c, user, "page-" + scope)
@@ -385,7 +425,7 @@ def mobile_feed(c, classic, feed):
         if "/" + user["token"] not in feed:
             continue
         for target in SUBSCRIPTIONS:
-            item = dict(target=target, expires=user["expires"], uid=user["az"])
+            item = dict(target=target, expires=p.deadline(user), uid=user["az"])
             item.update(profile_options(user))
             key = "v2rayng" if target == "v2rayng-tun" else target
             if key in user.get("transport", {}):
@@ -425,7 +465,7 @@ def ng_xhttp_feed(c, feed):
             if "/" + user["token"] not in feed:
                 continue
             vpn = dict(uid=user["vpn"], transport=user.get("transport", {}).get("vpn"), **profile_options(user))
-            item = dict(target="v2rayng", scope="vpn", expires=user["expires"], xhttp_port=port, full=vpn)
+            item = dict(target="v2rayng", scope="vpn", expires=p.deadline(user), xhttp_port=port, full=vpn)
             if prefix == "tls-":
                 item["tls_host"] = urlsplit(c["base"]).hostname
             if "quota" in user:
@@ -516,11 +556,11 @@ def build(c, nets, binary, verify=True):
     if c["base"]:
         for u in c["users"].values():
             if p.active(u):
-                feed["/" + u["token"]] = dict(expires=u["expires"], uid=u["az"], **profile_options(u))
+                feed["/" + u["token"]] = dict(expires=p.deadline(u), uid=u["az"], **profile_options(u))
                 if not c["port"]:
                     continue
                 # Independent of FakeDNS pool availability and all AZ URLs.
-                item = dict(target="vpn", expires=u["expires"], uri=p.link(c, u))
+                item = dict(target="vpn", expires=p.deadline(u), uri=p.link(c, u))
                 if "quota" in u:
                     item["usage"] = usage(u["quota"])
                 feed[mobile_path(c, u, "vpn")] = item
@@ -548,7 +588,7 @@ def build(c, nets, binary, verify=True):
             connection_pages(c, feed)
             protect_subscriptions(c, feed)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
-            ETC / "resolv.conf": b"nameserver 1.1.1.1\nnameserver 9.9.9.9\n"}
+            ETC / "resolv.conf": b"nameserver 127.0.0.1\n"}
 
 
 def ready():
@@ -788,7 +828,7 @@ def config_generation(data, invocation, release):
 
 
 def serving(c):
-    return (live(CORE) and live(ENTRY) == bool(p.entry_ports(c)) and live(TIMER) and live(SUB) == bool(c["base"])
+    return (live(CORE) and live(units.DNS) and live(ENTRY) == bool(p.entry_ports(c)) and live(TIMER) and live(SUB) == bool(c["base"])
             and (not c.get("xhttp_port") or live(units.XSOCKET)))
 
 
@@ -866,6 +906,9 @@ def activate(c, rebuild=False):
         system("start", NETWORK)
     system("restart", CORE)
     ready()
+    # Rollback to an older release can legitimately restore a unit without DNS.
+    if installed(units.DNS):
+        p.require(live(units.DNS), "Не запустился DNS внутри сети VLESS")
     # After rollback this process still imports the rejected release. Verify
     # with the same installed code that actually built the namespace.
     net.run(CTL, "net-check")
@@ -965,8 +1008,42 @@ def review_restore(current, restored, args):
     return report
 
 
+def project_access(c, path=None):
+    """Match both immutable credentials. Keep a prior hold if metadata is unavailable."""
+    if path is None:
+        path = ETC.parent.parent / "opt/antizapret-awg/client-registry.json"
+    try:
+        data = json.loads(path.read_bytes())
+        if data.get("version") != 1:
+            return
+        rules = {}
+        for group in data["groups"].values():
+            rule = group.get("access")
+            budget = group.get("budget", {})
+            if budget.get("limit") and budget["used"] >= budget["limit"]:
+                rule = dict(until=(rule or {}).get("until",0), paused=True)
+            if rule is not None and (type(rule["paused"]) is not bool or type(rule["until"]) is not int
+                                     or not 0 <= rule["until"] <= 253402300799):
+                return
+            for ref in group["refs"]:
+                if ref in rules:
+                    return
+                rules[ref] = rule
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    for user in c["users"].values():
+        raw = json.dumps(["vless", [user["az"], user["vpn"]]], separators=(",", ":"))
+        ref = hashlib.sha256(raw.encode()).hexdigest()
+        if ref in rules:
+            if rules[ref] is None:
+                user.pop("hub_access", None)
+            else:
+                user["hub_access"] = rules[ref]
+
+
 def apply(c, release=None, fresh=False, recovering=False, periodic=False):
     old = None if fresh or recovering else read()
+    project_access(c)
     if not fresh and not recovering:
         # Also checkpoint before a planned Xray restart. A missed sample must
         # not prevent revocation or recovery of other accounts.
@@ -1020,6 +1097,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     if switching or c.get("tls_port") != (old or {}).get("tls_port") or ((release or recovering) and c.get("tls_port")):
         releasing = p.public_ports(old) if old else ()
         files[site] = subscription_port.transport(c, releasing)[1]
+    check_dns_unit()
     files.update({UNIT / name: content.encode() for name, content in units.units(c).items()})
     owned = optional_units()
     # These two units predate ownership markers. Only retire our own legacy files.
@@ -1171,6 +1249,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
 
 def remove(c):
     import page_style
+    check_dns_unit()
     p.require(not c.get("shared_443"), "Сначала отключите общий HTTPS 443")
     page_style.check_shared({})
     p.require(CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py", "Чужой az-vless")
@@ -1206,7 +1285,7 @@ def remove(c):
 
 def export(c, name):
     u = c["users"][name]
-    p.require(p.active(u), "Срок истёк или исчерпан лимит трафика")
+    p.require(p.active(u), "Проверьте паузу в карточке, срок и лимит трафика")
     nets = net.discover(c)
     return dict(az=p.client(c, u, "az", nets), vpn=ng_vpn(c, u),
                 link=p.link(c, u, name) if c["port"] else "",
@@ -1572,7 +1651,9 @@ def main(a):
             original, expected = subscription_port.transport(c)
             p.require(original == expected, "Проверьте конфигурацию XHTTP TLS в nginx")
             subscription_port.verify_switch(c)
-        print(json.dumps(dict(checks, **report, primary=p.primary(c), tls_port=c.get("tls_port", 0), xhttp_port=c.get("xhttp_port", 0),
+        print(json.dumps(dict(checks, **report,
+                              selective_disconnect=hashlib.sha256(XR.read_bytes()).hexdigest() == disconnect.BINARY,
+                              primary=p.primary(c), tls_port=c.get("tls_port", 0), xhttp_port=c.get("xhttp_port", 0),
                               advertised_tls_port=p.advertised(c).get("tls_port", 0),
                               **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd in ("online", "observe"):
@@ -1607,7 +1688,7 @@ def main(a):
         if a.app:
             p.require(a.xhttp is None and not a.xhttp_tls, "Приложение получает все доступные транспорты")
             user = c["users"][a.name]
-            p.require(p.active(user), "Срок истёк или исчерпан лимит трафика")
+            p.require(p.active(user), "Проверьте паузу в карточке, срок и лимит трафика")
             print(json.dumps(app_link(c, user, json.loads(FEED.read_bytes()), a.app, a.access or "az")))
             return
         p.require(not a.access, "Для --access укажите --app")
@@ -1684,7 +1765,9 @@ if __name__ == "__main__":
         p.require(os.geteuid() == 0, "Нужен root")
         # systemd invokes network lifecycle while the administrator holds the lock.
         if args.cmd == "geo-update":
-            print("Справочники больше не требуются. Сведения о сети обновляются при запросе.")
+            print("Геолокацией управляет AZ-Hub. Для обновления локальных баз используйте "
+                  "«Информация → Геолокация → Обновить базы» или "
+                  "python3 -IB /opt/antizapret-awg/az_geo.py update")
         elif args.cmd in ("online", "observe"):
             # External lookups must not hold the configuration lock.
             main(args)

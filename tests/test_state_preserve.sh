@@ -38,6 +38,8 @@ head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 # state_val вырезаем вместе с функцией: collect_choices теперь зовёт её, и без
 # неё стенд мерил бы не то, что работает на сервере.
 CC="$(sed -n '/^state_val()/,/^}$/p;/^collect_choices()/,/^}$/p' install.sh)"
+# Only the fixture determines whether this is an existing installation.
+CC="${CC//\/etc\/amnezia\/amneziawg\/services.env/$WORK/services.env}"
 if [ -z "$CC" ]; then
     echo "  ✘ не нашли collect_choices в install.sh — мерить нечего"
     exit 1
@@ -298,6 +300,10 @@ case "$(cat "$WORK/run.log")" in
     *"РАЗОБРАЛИ порты"*) ok "с --reconfigure флаг применяется" ;;
     *) bad "--reconfigure --awg-ports не работает" "сменить порт стало нечем" ;;
 esac
+touch "$WORK/services.env"
+if run_cc "$PREV" "" 1 "" >/dev/null 2>&1 || ! grep -q 'install.sh --ports' "$WORK/run.log"; then
+    bad "Не защищены порты действующей установки" ""
+fi
 PORTS_CLI=""
 
 # ═══════════════════════════════════════════════════════════════════════════

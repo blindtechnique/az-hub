@@ -153,7 +153,7 @@ def awg(kind):
         # No kernel modules on Docker Desktop. awg-quick falls back to the installed Go engine.
         component_awg.DEPS = Path("/dev/null")
     component_awg.install(component_awg.inspect(kind, "93.184.216.1", ports))
-    assert (D / ".layer-branch").read_text().strip() == "main"
+    assert (D / ".layer-branch").read_text().strip() == "alpha"
     run("python3", ROOT / "overlay/bin/component_bundle.py", D / "components.pyz")
 
 

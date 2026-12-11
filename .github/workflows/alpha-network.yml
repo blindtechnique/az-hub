@@ -2,7 +2,7 @@ name: Network lab
 
 on:
   push:
-    branches: [alpha, main]
+    branches: [alpha, main, 'codex/rc-*']
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   network:
-    if: github.ref == 'refs/heads/alpha' || github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/alpha' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/codex/rc-')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:

@@ -193,7 +193,7 @@ def deploy(stack, dest, bindir):
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py",
+        "awg_stats.py", "az_geo.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
@@ -220,7 +220,7 @@ def deploy(stack, dest, bindir):
 
 
 def branch_name():
-    branch = os.environ.get("AWG_REPO_BRANCH") or "main"
+    branch = os.environ.get("AWG_REPO_BRANCH") or "alpha"
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
         raise ValueError("Недопустимое имя ветки")
     return branch
@@ -414,9 +414,9 @@ def refresh_bot_code(dest, stack):
     deploy_updater(stack, dest, BIN)
     script = dest / "bot/awg_bot.py"
     if (UNITS / "awg-bot.service").is_file() and script.is_file():
-        code = (ROOT.parent / "bot/awg_bot.py").read_bytes()
-        if script.read_bytes() != code:
-            bot_upgrade.apply([(script, code, 0o755)], stack, replace, run)
+        edits = bot_upgrade.bot_files(ROOT.parent, dest)
+        if any(not path.is_file() or path.read_bytes() != content for path, content, _ in edits):
+            bot_upgrade.apply(edits, stack, replace, run)
 
 
 def refresh_client_tools(dest, stack):

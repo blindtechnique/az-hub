@@ -1,0 +1,160 @@
+"""Run the installed AntiZapret exporter with a private working directory."""
+import fcntl
+import hashlib
+import os
+import re
+import sys
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+
+# Without the server certificate or key the pinned client.sh regenerates the PKI.
+REQUIRED = {"wireguard/antizapret.conf", "wireguard/vpn.conf", "wireguard/key",
+            "easyrsa3/pki/ca.crt", "easyrsa3/pki/private/ca.key",
+            "easyrsa3/pki/issued/antizapret-server.crt", "easyrsa3/pki/private/antizapret-server.key"}
+
+
+def private_directory(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.stat()
+    if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("Каталог штатных копий должен принадлежать владельцу процесса и быть закрытым")
+
+
+class BackupBusy(BlockingIOError):
+    """Reservation failed before any backup data was prepared."""
+
+
+def reserve_backup(handle):
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise BackupBusy from exc
+
+
+def export(source, store, lock):
+    # client.sh 8 removes its scratch directory and overwrites backup-<ip>.
+    # Hide both paths in this process only. Never fall back to running in place.
+    private_directory(store)
+    with lock.open("a") as guard, tempfile.TemporaryDirectory(dir=store) as tmp:
+        reserve_backup(guard)
+        work = Path(tmp)
+        (work/"config").mkdir()
+        for src in (source/"client.sh", source/"setup", *source.glob("config/*.txt"), *source.glob("custom*.sh")):
+            shutil.copy2(src, work/src.relative_to(source))
+        subprocess.run(["unshare", "--mount", "--propagation", "private", "--",
+                        "bash", "-ec", 'mount --bind "$1" "$2" && exec bash "$2/client.sh" 8',
+                        "az-stock", str(work), str(source)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, check=True, timeout=220)
+        files = list(work.glob("backup*.tar.gz"))
+        if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+            raise ValueError("Штатная копия не создана")
+        archive = files[0]
+        archive.chmod(0o600)
+        with tarfile.open(archive, "r:gz") as tar:
+            for name in REQUIRED:
+                item = tar.getmember(name)
+                if not item.isfile() or not item.size:
+                    raise ValueError("Неполная штатная копия")
+            for src in (*work.glob("config/*.txt"), *work.glob("custom*.sh")):
+                tar.getmember(("config/" if src.parent.name == "config" else "custom/") + src.name)
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        dest = store / (time.strftime("backup-%Y%m%d-%H%M%S-") + secrets.token_hex(4) + ".tar.gz")
+        os.link(archive, dest)
+        receipts = store / ".stock-issued"
+        private_directory(receipts)
+        (receipts/digest).touch(mode=0o600)
+        return dest, digest
+
+
+def checksum(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_target(home):
+    for name in ("easyrsa3", "wireguard", "config", "knot-resolver", "custom"):
+        if os.path.lexists(home/name):
+            raise ValueError("Остались каталоги предыдущего восстановления в /root")
+    if any(home.glob("backup*.tar.gz")):
+        raise ValueError("В /root уже есть штатный архив")
+
+
+def issued(store, digest):
+    receipts = store/".stock-issued"
+    if not receipts.is_dir():
+        return False
+    private_directory(store)
+    private_directory(receipts)
+    receipt = receipts/digest
+    return receipt.is_file() and not receipt.is_symlink()
+
+
+def stage(home, store, file, *, plan=False):
+    # Native tarballs contain executable hooks. Trust only exact exports recorded
+    # locally, never a checksum supplied in a Telegram message.
+    digest = checksum(file)
+    if not issued(store, digest):
+        raise ValueError("Нет местной отметки выдачи. Перенос выполняется через SSH")
+    check_target(home)
+    if plan:
+        return digest
+    dest = store / ("stock-restore-" + digest + ".tar.gz")
+    with tempfile.TemporaryDirectory(dir=store) as tmp:
+        copy = Path(tmp)/"input"
+        shutil.copyfile(file, copy)
+        copy.chmod(0o600)
+        if checksum(copy) != digest:
+            raise ValueError("Архив изменился")
+        os.replace(copy, dest)
+    return digest
+
+
+def restore(home, store, lock, digest):
+    if not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("Неверная сумма")
+    src = store / ("stock-restore-" + digest + ".tar.gz")
+    if not issued(store, digest) or src.is_symlink() or checksum(src) != digest:
+        raise ValueError("Архив не подтверждён")
+    check_target(home)
+    export(home/"antizapret", store, lock)
+    with lock.open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_target(home)
+        target = home / ("backup-" + digest + ".tar.gz")
+        with target.open("xb") as dst, src.open("rb") as inp:
+            shutil.copyfileobj(inp, dst)
+        if checksum(target) != digest or list(home.glob("backup*.tar.gz")) != [target]:
+            raise ValueError("Проверьте архивы в /root")
+        # Upstream consumes this copy, regenerates clients and requests reboot.
+        subprocess.run(["bash", str(home/"antizapret/client.sh"), "9"], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    home = Path("/root")
+    store = Path("/var/backups/az-hub")
+    lock = Path(os.environ.get("AWG_CLIENT_SH_LOCK", "/run/antizapret-client.lock"))
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] in ("stage", "check"):
+            print(stage(home, store, Path(sys.argv[2]), plan=sys.argv[1] == "check"))
+            sys.exit(0)
+        if len(sys.argv) == 3 and sys.argv[1] == "restore":
+            restore(home, store, lock, sys.argv[2])
+            sys.exit(0)
+        if len(sys.argv) != 1:
+            raise ValueError("Неизвестная операция")
+        path, digest = export(home/"antizapret", store, lock)
+    except BackupBusy:
+        print("Идёт другая операция. Повторите позже.", file=sys.stderr)
+        sys.exit(os.EX_TEMPFAIL)
+    except (OSError, KeyError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc) if isinstance(exc, ValueError) else f"Ошибка AntiZapret ({type(exc).__name__})")
+    print("SHA256", digest)
+    print(path)

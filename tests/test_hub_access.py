@@ -1,0 +1,202 @@
+import datetime
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"overlay/bin"))
+import az_access as access
+import az_clients as hub
+
+
+class Access(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root/hub.STORE
+        self.put("etc/wireguard/vpn.conf", "# Client = one\n[Peer]\nPublicKey = AAA\nAllowedIPs = 10.77.1.5/32\n")
+        self.put("etc/amnezia/amneziawg/services.env","AZ31_IFACE=custom31\n")
+        self.put("etc/amnezia/amneziawg/custom31.conf",
+                 "[Peer]\n# two\nPublicKey = BBB\nAllowedIPs = 10.88.2.6/32, fd00::6/128\n")
+        a,b = hub.request(self.root,"list")["clients"]
+        self.a,self.b = a["id"],b["id"]
+
+    def put(self, rel, text):
+        p = self.root/rel
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def apply(self, value, op="access", key=None):
+        args = (self.root,op,key or self.a,value)
+        return hub.request(*args,hub.request(*args)["confirm"])
+
+    def test_wait_for_xray_is_bounded_and_never_confirms_early(self):
+        import json
+        self.apply("pause")
+        report = self.path.parent/"access-status.json"
+        report.write_text(json.dumps(dict(managed=["vless"], cards={}, errors=[])))
+        with patch.object(access, "check_vless", side_effect=access.AwaitingXray("sync")) as check:
+            with patch("time.time", return_value=1800000000):
+                result = access.sync(self.root, lambda *args, **kw: "")
+                self.assertEqual(result["errors"], [])
+                self.assertIn("waiting_since", result)
+                self.assertIn("access_warning", hub.request(self.root,"show",self.a))
+            with patch("time.time", return_value=1800000045):
+                self.assertTrue(access.sync(self.root, lambda *args, **kw: "")["errors"])
+                check.side_effect = None
+                result = access.sync(self.root, lambda *args, **kw: "")
+                self.assertNotIn("waiting_since", result)
+                self.assertIn("access_checked", hub.request(self.root,"show",self.a))
+
+    def test_disconnect_marker_follows_binary(self):
+        import hashlib
+        base = "opt/antizapret-vless/current/"
+        binary = self.put(base+"xray", "verified")
+        self.assertFalse(access.selective_disconnect(self.root))
+        self.put(base+"disconnect.sha256", hashlib.sha256(binary.read_bytes()).hexdigest())
+        self.assertTrue(access.selective_disconnect(self.root))
+        binary.write_text("older")
+        self.assertFalse(access.selective_disconnect(self.root))
+
+    def test_deadlines_confirmation_and_pause(self):
+        now = 1800000000
+        with patch("time.time",return_value=now):
+            token = hub.request(self.root,"access",self.a,"7")["confirm"]
+            self.assertFalse(self.path.exists())
+        with patch("time.time",return_value=now+50):
+            end = hub.request(self.root,"access",self.a,"7",token)["access"]["until"]
+            self.assertEqual(end,now+7*86400)
+            self.apply("pause")
+            self.assertTrue(hub.closed(hub.load(self.path)[self.a]))
+            rule = self.apply("+3")["access"]
+            self.assertTrue(rule["paused"])
+            self.assertEqual(rule["until"],end+3*86400)
+            self.apply("resume")
+            self.assertFalse(hub.closed(hub.load(self.path)[self.a]))
+            with self.assertRaises(ValueError):
+                hub.request(self.root,"access",self.a,"7",token)
+        with patch("time.time",return_value=end+5*86400):
+            self.assertTrue(hub.closed(hub.load(self.path)[self.a]))
+            self.assertEqual(self.apply("1")["access"]["until"],end+6*86400)
+            rule = self.apply("2030-01-31")["access"]
+            self.assertEqual(datetime.datetime.fromtimestamp(rule["until"],datetime.timezone.utc).day,1)
+            self.apply("unlimited")
+            self.assertNotIn("access",hub.load(self.path)[self.a])
+        for bad in ("-1","0","999999","2029-02-29","pause\n","2020-01-01"):
+            with self.assertRaises(ValueError):
+                self.apply(bad)
+
+    def test_merge_split_and_interfaces(self):
+        self.apply("pause")
+        with self.assertRaises(ValueError):
+            self.apply(self.b,"merge")
+        self.apply("pause",key=self.b)
+        self.apply(self.b,"merge")
+        card = hub.request(self.root,"show",self.a)
+        self.apply(card["profiles"][1]["ref"],"detach")
+        self.assertTrue(all(hub.closed(g) for g in hub.load(self.path).values()))
+        calls = []
+        def nft(*args,data=None):
+            if data:
+                calls.append(data)
+            return ""
+        self.assertFalse(access.sync(self.root,nft)["errors"])
+        self.assertIn('iifname "custom31" ip saddr 10.88.2.6 drop',calls[0])
+        self.assertIn('oifname "custom31" ip6 daddr fd00::6 drop',calls[0])
+        self.assertIn('iifname "vpn" ip saddr 10.77.1.5 drop',calls[0])
+        self.assertNotIn("flush",calls[0])
+        self.assertIn("access_checked",hub.request(self.root,"show",self.a))
+
+    def test_timer_and_isolated_cli(self):
+        with patch.object(access,"run") as run:
+            access.install_timer(self.root)
+            self.assertIn("enable", run.call_args.args)
+            unit = self.root/"az-hub-access.service"
+            self.assertIn("az_clients.py access-sync",unit.read_text())
+            unit.write_text("foreign")
+            with self.assertRaises(ValueError):
+                access.install_timer(self.root)
+            self.assertEqual(unit.read_text(),"foreign")
+        import json
+        args = [sys.executable,"-IB",hub.__file__,"--root",str(self.root),"access",self.a,"pause"]
+        token = json.loads(subprocess.check_output(args))["confirm"]
+        result = json.loads(subprocess.check_output(args+["--confirm",token]))
+        self.assertTrue(result["access"]["paused"])
+
+    def test_temporary_grace_merge_and_renew(self):
+        now = 1800000000
+        with patch("time.time",return_value=now):
+            self.apply("temporary:1h")
+            self.apply(self.b,"merge")
+            card = hub.request(self.root,"show",self.a)
+            self.assertEqual(card["delete_at"],now+3600+259200)
+            self.apply("pause")
+        with patch("time.time",return_value=card["delete_at"]-1):
+            self.assertTrue(hub.closed(hub.load(self.path)[self.a]))
+            self.assertFalse(access.due(hub.load(self.path)[self.a],card["delete_at"]-1))
+            self.apply("7")
+            self.assertTrue(hub.load(self.path)[self.a]["access"]["paused"])
+        with patch("time.time",return_value=card["delete_at"]):
+            self.assertFalse(access.due(hub.load(self.path)[self.a],card["delete_at"]))
+            self.apply("retain")
+            self.assertNotIn("temporary",hub.load(self.path)[self.a])
+
+    def test_prune_checks_identity_and_grace(self):
+        self.apply("temporary:1",key=self.b)
+        self.apply("1")
+        end = hub.load(self.path)[self.b]["access"]["until"]
+        path = self.root/"etc/amnezia/amneziawg/custom31.conf"
+        def remove(root,svc,name,row):
+            self.assertEqual((svc,name),("antizapret31","two"))
+            path.write_text("")
+        with patch("time.time",return_value=end+259199):
+            self.assertEqual(access.prune(self.root,remove)["removed"],0)
+        with patch("time.time",return_value=end+259200):
+            original = path.read_text()
+            path.write_text(original.replace("BBB","CCC"))
+            self.assertTrue(access.prune(self.root,remove)["errors"])
+            self.assertIn("CCC",path.read_text())
+            path.write_text(original)
+            self.assertEqual(access.prune(self.root,remove)["removed"],1)
+            self.assertIn(self.a,hub.load(self.path))
+            self.assertNotIn(self.b,hub.load(self.path))
+
+    def test_conflicts(self):
+        self.apply("pause")
+        def foreign(*args,data=None):
+            self.assertIsNone(data)
+            return "table inet az_hub_access\n"
+        self.assertTrue(access.sync(self.root,foreign)["errors"])
+        self.assertIn("access_warning",hub.request(self.root,"show",self.a))
+        self.put("etc/wireguard/vpn.conf","# Client = one\n[Peer]\nPublicKey = AAA\nAllowedIPs = 0.0.0.0/0\n")
+        self.assertTrue(access.sync(self.root,foreign)["errors"])
+
+    def test_openvpn_ownership(self):
+        directory = self.root/"ccd"
+        directory.mkdir()
+        default = self.put("ccd/DEFAULT", "push route\n")
+        foreign = self.put("ccd/first","disable\n")
+        (directory/"link").symlink_to(foreign)
+        for name in ("first","link"):
+            with self.assertRaises(ValueError):
+                access.ccd(directory,{name:"b"*64})
+        access.ccd(directory,{"mine":"a"*64})
+        mine = directory/"mine"
+        self.assertTrue(access.owned(mine))
+        access.ccd(directory,{})
+        self.assertFalse(mine.exists())
+        self.assertEqual(default.read_text(), "push route\n")
+        access.ccd(directory,{"mine":"a"*64})
+        mine.write_text("changed by operator")
+        access.ccd(directory,{})
+        self.assertEqual(mine.read_text(),"changed by operator")
+        self.assertEqual(foreign.read_text(),"disable\n")
+        self.assertTrue((directory/"link").is_symlink())
+
+
+if __name__ == "__main__":
+    unittest.main()

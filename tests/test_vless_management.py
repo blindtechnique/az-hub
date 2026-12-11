@@ -103,6 +103,9 @@ class Tools(unittest.TestCase):
         self.assertTrue((self.r/"record").exists())
         self.assertTrue((m.BIN/"awg-doctor").is_symlink())
         self.assertIn("vl:menu", (m.DEST/"bot/awg_bot.py").read_text())
+        for module in (m.ROOT / "bot").glob("*.py"):
+            installed = m.DEST / "bot" / module.name
+            self.assertEqual(installed.read_bytes(), module.read_bytes(), module.name)
         for db in [self.db, *m.BACKUPS.glob("*/stats.db")]:
             with closing(sqlite3.connect(db)) as c:
                 self.assertEqual(c.execute("SELECT rx_life,tx_life FROM totals").fetchall(), [(1234, 5678)])
@@ -142,6 +145,7 @@ class Tools(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.apply()
         self.assertEqual((m.DEST/"bot/awg_bot.py").read_text(), "old")
+        self.assertEqual([p.name for p in (m.DEST / "bot").glob("*.py")], ["awg_bot.py"])
         self.assertEqual((m.DEST/"awg_stats.py").read_text(), "old stats")
         self.assertFalse((m.BIN/"awg-doctor").is_symlink())
         self.assertEqual(self.calls.count(("restart", m.BOT)), 2)

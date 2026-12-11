@@ -64,6 +64,12 @@ def assign(text, key, value):
     return text.rstrip("\n") + "\n" + line + "\n"
 
 
+def bot_files(repo, dest):
+    names = ("backup_restore.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_devices.py", "client_list.py", "client_limits.py", "vless_delivery.py", "awg_bot.py")
+    return [(dest / "bot" / name, (repo / "bot" / name).read_bytes(),
+             0o755 if name == "awg_bot.py" else 0o644) for name in names]
+
+
 def prepare(dest, units, interactive, branch):
     """Return proposed edits. Runtime configuration wins over stale installer answers."""
     unit = units / "awg-bot.service"
@@ -72,7 +78,7 @@ def prepare(dest, units, interactive, branch):
     script = dest / "bot/awg_bot.py"
     if not script.is_file():
         raise ValueError("Есть служба awg-bot, но отсутствует " + str(script))
-    edits = [(script, (REPO / "bot/awg_bot.py").read_bytes(), 0o755)]
+    edits = bot_files(REPO, dest)
     builder = REPO / "overlay/bin/component_bundle.py"
     if builder.is_file():
         import runpy

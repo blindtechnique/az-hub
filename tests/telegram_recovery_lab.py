@@ -1,0 +1,101 @@
+"""Exercise real aiogram dispatch and file streaming without Telegram or a VPS."""
+import asyncio
+import hashlib
+import os
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+from unittest.mock import patch
+
+import aiogram
+from aiogram.client.session.base import BaseSession
+from aiogram.types import File, Update
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bot"))
+os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43")
+import awg_bot as b
+import backup_restore
+
+
+class Local(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.files = {}
+        self.calls = []
+
+    async def close(self):
+        pass
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        if method.__api_method__ == "sendDocument":
+            doc = method.document
+            self.files[doc.filename] = b"".join([part async for part in doc.read(bot)])
+        if method.__api_method__ == "getFile":
+            return File(file_id=method.file_id,file_unique_id="fixture",file_path=method.file_id)
+        return True
+
+    async def stream_content(self,url,**kwargs):
+        yield self.files[url.rsplit("/",1)[1]]
+
+
+async def main(root):
+    transport = Local()
+    b.bot.session = transport
+    b.dp.message.filter(b.private_admin)
+    b.dp.callback_query.filter(b.private_admin)
+    backup_restore.HUB_ARCHIVES = root
+    b.archives.component_bundle = lambda: Path(__file__)
+    applied = []
+
+    def run(cmd, timeout=0):
+        if cmd[-1] in ("backup","stock-backup"):
+            stock = cmd[-1]=="stock-backup"
+            path = root/("backup-test.tar.gz" if stock else "hub-test.tar.gz")
+            with tarfile.open(path,"w:gz") as archive:
+                for name in (("wireguard/key","easyrsa3/pki/ca.crt") if stock else ("hub/page.json","MANIFEST")):
+                    archive.addfile(tarfile.TarInfo(name))
+            return 0,"SHA256 "+hashlib.sha256(path.read_bytes()).hexdigest()+"\n"+str(path),""
+        assert "hub-backup" in cmd and "restore" in cmd
+        assert Path(cmd[-2]).read_bytes()==transport.files["hub-test.tar.gz"]
+        if cmd[-1]=="--apply":
+            applied.append(True)
+        return 0,"","checked"
+
+    async def feed(data,uid=43,document=False):
+        user = dict(id=uid,is_bot=False,first_name="Local")
+        msg = dict(message_id=1,date=1,chat=dict(type="private",id=uid),from_user=user)
+        if document:
+            msg["document"] = dict(file_id=data,file_unique_id="file",file_name=data,file_size=len(transport.files[data]))
+            payload = dict(message=msg)
+        else:
+            payload = dict(callback_query=dict(id="id",from_user=user,chat_instance="local",data=data,message=msg))
+        update = Update.model_validate(dict(update_id=len(transport.calls)+1,**payload))
+        await b.dp.feed_update(b.bot,update)
+
+    def buttons():
+        return [btn.callback_data for row in transport.calls[-1].reply_markup.inline_keyboard for btn in row]
+
+    with patch.object(b.archives,"run",run), patch.object(b.archives,"versions",return_value="fixture"):
+        await feed("archive:both",uid=99)
+        assert not transport.calls
+        await feed("archive:save")
+        assert "archive:both" in buttons()
+        await feed("archive:both")
+        assert set(transport.files)=={"backup-test.tar.gz","hub-test.tar.gz","restore.txt"}
+        await feed("archive:restore")
+        assert {"archive:load:both","archive:load:stock","archive:load:hub"} <= set(buttons())
+        await feed("archive:load:hub")
+        await feed("hub-test.tar.gz",document=True)
+        confirm = next(x for x in buttons() if x.startswith("archive:apply:"))
+        assert not applied
+        await feed(confirm)
+        await feed(confirm)
+        assert applied==[True]
+    print("aiogram",aiogram.__version__,"private dispatch, three documents, download, preview and single confirmation OK")
+
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory() as work:
+        asyncio.run(main(Path(work)))

@@ -276,7 +276,8 @@ class Independent(unittest.TestCase):
         (repo / "patches").mkdir()
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
-        for name in ("awg_bot.py","awg-expire.service","awg-expire.timer"):
+        for name in ("awg_bot.py", "client_card.py", "backup_restore.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "vless_delivery.py",
+                     "awg-expire.service", "awg-expire.timer"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(ROOT.parent / "patches/kmod-udp-tunnel-sig.py",repo / "patches")
@@ -365,7 +366,8 @@ esac''',
             if flags:
                 self.assertEqual(self.services.read_bytes(), before_change)
                 self.assertEqual(installed_bot.read_text(), "# previous version")
-        self.assertEqual(installed_bot.read_bytes(), (repo / "bot/awg_bot.py").read_bytes())
+        for module in (repo / "bot").glob("*.py"):
+            self.assertEqual((installed_bot.parent / module.name).read_bytes(), module.read_bytes(), module.name)
         self.assertEqual(self.envfile.read_bytes(), original_env)
         self.assertEqual(p.read_state(self.services)["AWG_ENDPOINT2"], "other.example.org")
         self.assertEqual(p.read_state(self.services)["AWG_ENDPOINT3"], "new.example.org")

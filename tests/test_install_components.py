@@ -92,7 +92,7 @@ main
             self.assertEqual(self.launch(None, "--plan", AWG_REPO_BRANCH=explicit), ["plan"])
             return (self.root / "trace.channel").read_text().strip()
 
-        self.assertEqual(channel(), "main")
+        self.assertEqual(channel(), "alpha")
         saved = self.root / "opt/antizapret-awg/.layer-branch"
         saved.parent.mkdir(parents=True, exist_ok=True)
         saved.write_text("alpha\n")

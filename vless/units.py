@@ -3,6 +3,12 @@ from profiles import addr, entry_ports, backends, INBOUND, XHTTP
 
 XSOCKET = "az-vless-xhttp.socket"
 XPROXY = "az-vless-xhttp.service"
+DNS = "az-vless-dns.service"
+DNS_OWNER = "# Managed by az-vless (DNS)\n"
+DNS_ARGS = ("--keep-in-foreground", "--conf-file=/dev/null", "--pid-file=",
+            "--log-facility=-", "--no-hosts", "--no-resolv", "--bind-interfaces",
+            "--listen-address=127.0.0.1", "--filter-AAAA", "--cache-size=0", "--local=/invalid/",
+            "--server=1.1.1.1", "--server=9.9.9.9")
 OWNED = "# Managed by az-vless (XHTTP)\n"
 
 ROOT = "/opt/antizapret-vless/current"
@@ -38,10 +44,29 @@ RemainAfterExit=yes
 ExecStart={CTL} net-up
 ExecStop={CTL} net-down
 """,
-        "az-vless.service": f"""[Unit]
-Description=Isolated AntiZapret Xray
+        DNS: DNS_OWNER + f"""[Unit]
+Description=IPv4 resolver for Xray in the VLESS namespace
 Requires=az-vless-net.service
 After=az-vless-net.service
+PartOf=az-vless.service
+[Service]
+Type=exec
+DynamicUser=yes
+NetworkNamespacePath=/run/netns/az-vless
+ExecStart=/usr/sbin/dnsmasq {' '.join(DNS_ARGS)}
+ExecStartPost=/usr/bin/python3 -I {ROOT}/probe.py --local-dns
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+""",
+        "az-vless.service": f"""[Unit]
+Description=Isolated AntiZapret Xray
+Requires=az-vless-net.service {DNS}
+After=az-vless-net.service {DNS}
 [Service]
 DynamicUser=yes
 NetworkNamespacePath=/run/netns/az-vless

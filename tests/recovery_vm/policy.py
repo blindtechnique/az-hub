@@ -1,0 +1,85 @@
+"""Compare client-visible state and accounting history across a clean restore."""
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+HUB = Path('/opt/antizapret-awg')
+PHONE = Path('/root/ext')
+sys.path.insert(0, str(HUB))
+import az_clients
+
+
+def request(action, *args):
+    return az_clients.request(Path('/'), action, *args)
+
+
+def apply(action, *args):
+    plan = request(action, *args)
+    request(action, *args, plan['confirm'])
+
+
+def setup():
+    cards = request('list')['clients']
+    client, = [c['id'] for c in cards if c['name'] == 'labxt']
+    # Stock WireGuard creates two independent cards with the same client name.
+    for card in cards:
+        if card['name'] in ('labthree', 'labawg', 'labwg', 'labovpn'):
+            apply('merge', client, card['id'])
+    apply('access', client, '7')
+    apply('budget', client, '1')
+    (PHONE / 'id').write_text(client)
+
+
+def snapshot():
+    card = request('show', (PHONE / 'id').read_text())
+    profiles = sorted(p['ref'] for p in card['profiles'])
+    sources = sorted(p['source'] for p in card['profiles'])
+    assert sources == ['awg2/vpn', 'awg3/vpn', 'openvpn', 'vless', 'wg/antizapret', 'wg/vpn'], sources
+    vless = json.loads(Path('/etc/antizapret-vless/state.json').read_bytes())['users']['labxt']
+    traffic = {ref: [s.get('up', 0), s.get('down', 0)] for ref, s in card['traffic'].items()}
+    # Persist the actual daily rows so a UTC date change between VMs is harmless.
+    with sqlite3.connect(f'file:{HUB}/stats.db?mode=ro', uri=True) as db:
+        assert db.execute('pragma integrity_check').fetchall() == [('ok',)]
+        daily = {t: sorted(list(row) for row in db.execute('SELECT * FROM ' + t))
+                 for t in ('daily', 'vless_daily')}
+    return dict(profiles=profiles, access=card['access'], budget=card['budget'],
+                traffic=traffic, daily=daily, awg_expiry=(HUB/'expiry.tsv').read_text(),
+                vless={k: vless[k] for k in ('az', 'vpn', 'expires')},
+                personal={k: vless['quota'][k] for k in ('up', 'down', 'limit')})
+
+
+def main(stage):
+    if stage == 'setup':
+        setup()
+        return
+    data = snapshot()
+    path = PHONE / 'reference.json'
+    if stage == 'record':
+        assert data['budget']['limit'] == 1024**3 and data['budget']['used'] > 0
+        assert data['personal']['limit'] == 2 * 1024**3
+        assert data['access']['until'] and data['vless']['expires']
+        assert all(name in data['awg_expiry'] for name in ('labthree', 'labawg'))
+        assert sum(sum(row) > 0 for row in data['traffic'].values()) >= 5
+        path.write_text(json.dumps(data))
+    elif stage == 'compare':
+        before = json.loads(path.read_bytes())
+        assert data == before, [key for key in before if before[key] != data[key]]
+    elif stage == 'growth':
+        before = json.loads(path.read_bytes())
+        for key in ('profiles', 'access', 'vless', 'awg_expiry'):
+            assert before[key] == data[key], key
+        for budget in ('budget', 'personal'):
+            assert data[budget]['limit'] == before[budget]['limit']
+        for key in ('up', 'down'):
+            assert data['personal'][key] >= before['personal'][key]
+        deltas = [sum(row) - sum(before['traffic'][ref]) for ref, row in data['traffic'].items()]
+        assert min(deltas) >= 0 and sum(d > 0 for d in deltas) >= 5, 'Traffic did not grow on all exercised protocols'
+        assert sum(deltas) == data['budget']['used'] - before['budget']['used'], 'Quota debit differs from traffic'
+    else:
+        raise ValueError(stage)
+    print(stage, 'traffic', sum(map(sum, data['traffic'].values())), 'quota used', data['budget']['used'])
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

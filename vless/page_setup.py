@@ -93,10 +93,10 @@ def files(policy):
               UNITS / "az-hub-page@.service": (SERVICE, 0o644)}
     for name in ("page_server.py", "feed.py", "home.html", "home-stars.html", "home-clouds.html", "home-coffee.html", "connect.html", "lean-qr.js", "page_style.py"):
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
-    for name in ("az_clients.py", "az_share.py", "client_testa.py", "awg-export.py"):
+    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_share.py", "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()
         result[APP/name] = (data, 0o644)
-        if name in ("az_clients.py", "az_share.py"):
+        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_share.py"):
             result[TOOLS/name] = (data, 0o755)
     result[APP/"nginx.conf"] = ((SRC/"page-nginx.conf").read_bytes(), 0o644)
     home = (SRC/"home-nginx.conf").read_bytes()

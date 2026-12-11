@@ -1,0 +1,34 @@
+name: Archive recovery
+
+on:
+  push:
+    branches: [alpha, 'codex/rc-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-recovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/alpha' || startsWith(github.ref, 'refs/heads/codex/rc-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install local VM tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage ubuntu-keyring
+          # Keep guest launches unprivileged even if the runner recreates /dev/kvm.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' | sudo tee /etc/udev/rules.d/99-recovery-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --action=add --sysname-match=kvm
+          sudo udevadm settle
+      - name: Restore both archives and reconnect old clients after reboot
+        run: sudo runuser -u "$(id -un)" -g kvm -- bash tests/recovery_vm/run.sh

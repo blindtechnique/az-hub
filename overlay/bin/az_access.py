@@ -1,0 +1,587 @@
+"""Reversible card-wide restrictions. No protocol keys or stock units are edited."""
+import datetime as dt
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+
+import az_clients as registry
+
+UTC = dt.timezone.utc
+UNIT = "az-hub-access"
+TABLE = "az_hub_access"
+MARK = "# AZ Hub temporary hold "
+EMPTY = dict(until=0, paused=False)
+
+
+def selective_disconnect(root):
+    # A release marker alone is insufficient if an administrator replaced Xray.
+    current = root / "opt/antizapret-vless/current"
+    try:
+        digest = (current / "disconnect.sha256").read_text(encoding="ascii").strip()
+        with (current / "xray").open("rb") as binary:
+            return hashlib.file_digest(binary, "sha256").hexdigest() == digest
+    except (OSError, UnicodeError):
+        return False
+
+
+def warnings(root, card):
+    notices = []
+    profiles = card["profiles"]
+    if any("/" in row["source"] for row in profiles):
+        interfaces = {}
+        registry.inspect(root, interfaces=interfaces)
+        try:
+            networks(interfaces, {r["ref"] for r in profiles})
+            if root == Path("/"):
+                run("nft", "list", "tables")
+        except (ValueError, OSError):
+            notices.append("Проверьте адреса пиров и nftables. Блокировка WG/AWG может не примениться.")
+    names = {row["name"] for row in profiles if row["source"] == "openvpn" and row["certificate_record"] == "V"}
+    for folder in ("ccd","ccd2"):
+        base = root/"etc/openvpn/server"/folder
+        if names and (not base.is_dir() or base.resolve() != base
+                      or any(not name or (base/name).is_symlink()
+                             or ((base/name).exists() and not owned(base/name)) for name in names)):
+            notices.append("Проверьте OpenVPN в " + folder + ". Существующие файлы могут помешать блокировке.")
+    return notices
+
+
+def change(root, groups, card, action, confirm, now=None):
+    now = int(time.time() if now is None else now)
+    rule = dict(card.get("access", EMPTY))
+    temporary = card.get("temporary", False)
+    original = action
+    if action.startswith("temporary:"):
+        action = action.split(":",1)[1]
+        if action in ("pause","resume","unlimited","retain"):
+            raise ValueError("Укажите срок временной карточки")
+        temporary = True
+    duration = re.fullmatch(r"\+?([0-9]{1,5})([mh]?)", action)
+    stamp = now
+    if action in ("pause", "resume"):
+        rule["paused"] = action == "pause"
+    elif action in ("unlimited","retain"):
+        temporary = False
+        if action == "unlimited":
+            rule["until"] = 0
+    elif duration and 1 <= int(duration[1]) <= 36500:
+        if confirm:
+            raw = confirm.partition(".")[0]
+            if not raw.isdigit() or not 0 <= now - int(raw) <= 120:
+                raise ValueError("Откройте план продления заново")
+            stamp = int(raw)
+        seconds = int(duration[1]) * {"":86400, "h":3600, "m":60}[duration[2]]
+        rule["until"] = max(stamp, rule["until"]) + seconds
+    elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", action):
+        try:
+            end = dt.date.fromisoformat(action) + dt.timedelta(days=1)
+            rule["until"] = int(dt.datetime.combine(end, dt.time(), UTC).timestamp())
+        except (ValueError, OverflowError):
+            raise ValueError("Проверьте дату") from None
+        if rule["until"] <= now:
+            raise ValueError("Укажите сегодняшнюю или будущую дату UTC")
+    else:
+        raise ValueError("Введите от 1 до 36500 дней или дату ГГГГ-ММ-ДД")
+    if rule["until"] > 253402300799:
+        raise ValueError("Слишком большой срок")
+    key = card["id"]
+    token = registry.fingerprint("access", key, card["revision"], original, rule)[:24]
+    if duration:
+        token = str(stamp) + "." + token
+    if not confirm:
+        return dict(confirm=token, access=rule,
+                    selective_disconnect=any(r["source"] == "vless" for r in card["profiles"]) and selective_disconnect(root),
+                    delete_at=rule["until"]+3*86400 if temporary else None, profiles=card["profiles"], missing=card["missing"],
+                    warnings=warnings(root, card), closed=registry.closed(dict(access=rule,budget=card.get("budget",{})), now))
+    if not confirm.isascii() or not secrets.compare_digest(confirm, token):
+        raise ValueError("Карточка изменилась. Повторите действие.")
+    ensure_timer(root)
+    group = groups.setdefault(key, dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    if temporary:
+        group["temporary"] = True
+    else:
+        group.pop("temporary", None)
+    if rule == EMPTY:
+        group.pop("access", None)
+    else:
+        group["access"] = rule
+    group["generation"] = secrets.token_hex(12)
+    return dict(saved=True, id=key, access=rule, pending=True)
+
+
+def run(*args, data=None):
+    try:
+        return subprocess.run(args, input=data, text=True, capture_output=True, timeout=12, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Не выполнена команда " + args[0]) from exc
+
+
+def ensure_timer(root):
+    if root != Path("/"):
+        return
+    install_timer(root / "etc/systemd/system")
+
+
+def install_timer(directory):
+    units = {
+        "service": """[Unit]
+Description=AZ Hub client access
+After=local-fs.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_clients.py access-sync
+UMask=0077
+TimeoutStartSec=90
+""",
+        "timer": """[Unit]
+Description=AZ Hub client access checks
+[Timer]
+OnBootSec=2s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+"""}
+    installed = True
+    for ext, body in units.items():
+        path = directory / (UNIT + "." + ext)
+        if path.is_symlink() or (path.exists() and path.read_text() != body):
+            raise ValueError("Конфликт службы " + path.name)
+        if not path.exists():
+            installed = False
+            with path.open("x") as f:
+                f.write(body)
+    if installed:
+        try:
+            run("systemctl", "is-enabled", UNIT + ".timer")
+            run("systemctl", "is-active", UNIT + ".timer")
+            return
+        except ValueError:
+            pass
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", UNIT + ".timer")
+
+
+def wake():
+    run("systemctl", "start", "--no-block", UNIT + ".service")
+
+
+def networks(interfaces, blocked):
+    targets = set()
+    for source, (iface, text) in interfaces.items():
+        entries = []
+        for section in re.split(r"(?im)^\s*\[peer\]\s*(?:#.*)?$", text)[1:]:
+            pairs = re.findall(r"(?im)^[ \t]*(publickey|allowedips)[ \t]*=[ \t]*([^#\n]+)", section)
+            keys = [v.strip() for k,v in pairs if k.lower() == "publickey"]
+            addresses = [a.strip() for k,v in pairs if k.lower() == "allowedips" for a in v.split(",")]
+            if len(keys) != 1:
+                raise ValueError("Неоднозначный ключ " + iface)
+            ref = registry.fingerprint(source, keys[0])
+            if ref in blocked and not addresses:
+                raise ValueError("Нет адреса " + iface)
+            entries.extend((ref, ipaddress.ip_network(a, strict=False)) for a in addresses)
+        for ref, net in entries:
+            if ref not in blocked:
+                continue
+            if net.num_addresses != 1 or any(other != ref and n.version == net.version and n.overlaps(net)
+                                             for other, n in entries):
+                raise ValueError("Пересечение адресов " + iface)
+            targets.add((iface, net.version, str(net.network_address)))
+    return sorted(targets)
+
+
+def firewall(targets, command=run):
+    tables = command("nft", "list", "tables").splitlines()
+    exists = "table inet " + TABLE in tables
+    tag = "AZ-Hub-access-v1-" + registry.fingerprint(targets)
+    lines = []
+    if exists:
+        current = command("nft", "list", "table", "inet", TABLE)
+        if not re.search(r'^\s*comment "AZ-Hub-access-v1-[0-9a-f]{64}"', current, re.M):
+            raise ValueError("Чужая таблица nft")
+        expected = [f'{direction} "{iface}" {"ip" if version == 4 else "ip6"} {address} {ip} drop'
+                    for iface, version, ip in targets
+                    for direction,address in (("iifname","saddr"),("oifname","daddr"))]
+        if (targets and tag in current and current.count(" drop") == len(expected)
+                and all(line in current for line in expected)
+                and "hook prerouting" in current and "hook postrouting" in current):
+            return
+        lines.append("delete table inet " + TABLE)
+    if targets:
+        lines.append('create table inet ' + TABLE + ' { comment "' + tag + '"; }')
+        for chain, interface, addr, priority in (("prerouting","iifname","saddr",-310),
+                                                  ("postrouting","oifname","daddr",-150)):
+            lines.append(f"add chain inet {TABLE} {chain} {{ type filter hook {chain} priority {priority}; }}")
+            for iface, version, ip in targets:
+                family = "ip" if version == 4 else "ip6"
+                lines.append(f'add rule inet {TABLE} {chain} {interface} "{iface}" {family} {addr} {ip} drop')
+    if lines:
+        command("nft", "-f", "-", data="\n".join(lines)+"\n")
+
+
+def disconnect(path, denied):
+    if not denied or not path.exists():
+        return
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(2)
+        sock.connect(str(path))
+        with sock.makefile("rb") as stream:
+            def lines():
+                deadline = time.monotonic()+4
+                while time.monotonic() < deadline:
+                    line = stream.readline(65536)
+                    if not line:
+                        break
+                    yield line.decode(errors="replace").strip()
+                raise ValueError("Нет ответа OpenVPN")
+            sock.sendall(b"status 3\n")
+            active = set()
+            for line in lines():
+                if line == "END":
+                    break
+                if line.startswith("CLIENT_LIST\t"):
+                    active.add(line.split("\t")[1])
+                if line.startswith("ERROR:"):
+                    raise ValueError("Ошибка статуса OpenVPN")
+            for name in sorted(denied & active):
+                sock.sendall(("kill "+name+"\n").encode())
+                for line in lines():
+                    if line.startswith("SUCCESS:"):
+                        break
+                    if line.startswith("ERROR:"):
+                        raise ValueError("Не отключена сессия OpenVPN")
+
+
+def marker(ref):
+    return (MARK + ref + "\ndisable\n").encode()
+
+
+def owned(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 128:
+        return False
+    return bool(re.fullmatch(re.escape(MARK.encode()) + rb"[0-9a-f]{64}\ndisable\n", path.read_bytes()))
+
+
+def ccd(directory, denied):
+    if directory.resolve() != directory or not directory.is_dir():
+        raise ValueError("Недоступен " + directory.name)
+    # Publish a complete file exclusively. A pre-existing file always wins.
+    conflicts = []
+    for name, ref in denied.items():
+        path = directory / name
+        if owned(path) and path.read_bytes() == marker(ref):
+            continue
+        # OpenVPN falls back to DEFAULT only when there is no per-name file.
+        # A denied client receives no routes. Removing our file restores that fallback.
+        if path.exists() or path.is_symlink():
+            conflicts.append(name)
+            continue
+        with tempfile.NamedTemporaryFile(dir=directory) as tmp:
+            tmp.write(marker(ref))
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.link(tmp.name, path)
+    for path in directory.iterdir():
+        if path.name not in denied and owned(path):
+            path.unlink()
+    if conflicts:
+        raise ValueError("Свои настройки OpenVPN в " + directory.name + ". Запрет применён не полностью")
+
+
+def openvpn(root, rows, blocked):
+    base = root / "etc/openvpn/server"
+    if base.resolve() != base:
+        raise ValueError("Нестандартный путь OpenVPN")
+    valid = [r for r in rows if r["source"] == "openvpn" and r["certificate_record"] == "V"]
+    denied = {}
+    for r in valid:
+        if r["ref"] in blocked:
+            name = r["name"]
+            if (not name or name == "DEFAULT" or not re.fullmatch(r"[a-zA-Z0-9_.@-]+", name)
+                    or sum(x["name"] == name for x in valid) != 1):
+                raise ValueError("Неоднозначное имя OpenVPN")
+            denied[name] = r["ref"]
+    sockets = []
+    errors = []
+    for mode, folder in (("antizapret","ccd"), ("vpn","ccd2")):
+        try:
+            ccd(base / folder, denied)
+        except (ValueError, OSError) as exc:
+            errors.append(str(exc))
+        for proto in ("udp","tcp"):
+            unit = mode+"-"+proto
+            config = base/(unit+".conf")
+            if not config.exists() or not denied:
+                continue
+            lines = [line.split("#")[0].split() for line in config.read_text().splitlines()]
+            address = "/run/openvpn-server/"+unit+".sock"
+            if ([x[1:] for x in lines if x[:1] == ["client-config-dir"]] not in
+                    ([[folder]], [["/etc/openvpn/server/"+folder]])
+                    or ["management", address, "unix"] not in lines):
+                errors.append("Нестандартный OpenVPN " + unit)
+                continue
+            path = root/address[1:]
+            if not path.exists() and root == Path("/") and (root/"run/systemd/system").is_dir():
+                try:
+                    run("systemctl", "is-active", "openvpn-server@"+unit)
+                except ValueError:
+                    continue
+                errors.append("Нет сокета " + unit)
+            sockets.append((path, base / folder))
+    for path, directory in sockets:
+        try:
+            # Never disconnect a name we cannot safely keep suspended.
+            effective = {name for name, ref in denied.items()
+                         if directory.resolve() == directory and owned(directory/name)
+                         and (directory/name).read_bytes() == marker(ref)}
+            disconnect(path, effective)
+        except (OSError, ValueError):
+            errors.append("Проверьте сокет " + path.name)
+    if denied and not sockets:
+        errors.append("Нет штатных конфигураций OpenVPN")
+    if errors:
+        raise ValueError(", ".join(errors))
+
+
+class AwaitingXray(ValueError):
+    """The independent Xray timer has not confirmed the latest ACL yet."""
+
+
+def check_vless(root, policies):
+    directory = root / "etc/antizapret-vless"
+    state = json.loads((directory/"state.json").read_bytes())
+    raw = (directory/"server.json").read_bytes()
+    server = json.loads(raw)
+    if root == Path("/"):
+        run("systemctl", "is-active", "az-vless-sync.timer")
+        run("systemctl", "is-active", "az-vless.service")
+        marker = json.loads((directory/"active.json").read_bytes())
+        if marker.get("config") != hashlib.sha256(raw).hexdigest() or (directory/"pending.json").exists():
+            raise AwaitingXray("Xray ещё не подтвердил применение")
+    live = {client.get("id") for inbound in server["inbounds"]
+            for client in inbound.get("settings", {}).get("clients", [])}
+    for user in state["users"].values():
+        pair = [user["az"], user["vpn"]]
+        rule = policies.get(registry.fingerprint("vless", pair))
+        quota = user.get("quota", {})
+        exhausted = quota.get("limit", 0) and quota.get("up", 0)+quota.get("down", 0) >= quota["limit"]
+        expired = user.get("expires") and user["expires"] <= time.time()
+        allowed = not (registry.closed({"access":rule or {}}) or exhausted or expired)
+        expected = set(pair) if allowed else set()
+        if rule != user.get("hub_access") or live.intersection(pair) != expected:
+            raise AwaitingXray("Ожидается синхронизация VLESS")
+
+
+def status(path, key):
+    try:
+        report = json.loads((path.parent/"access-status.json").read_bytes())
+        group = registry.load(path).get(key, {})
+        rule = registry.effective(group)
+        if not rule and not group.get("budget",{}).get("limit") and key not in report["cards"] and key not in report.get("pending", []):
+            return {}
+        expected = registry.fingerprint(rule, group.get("refs"), registry.closed(group))
+        if report["errors"]:
+            return dict(access_warning=" · ".join(report["errors"])[:350])
+        if report.get("waiting_since") is not None:
+            return dict(access_warning="Ожидается синхронизация VLESS. Обновите карточку через несколько секунд.")
+        if report["cards"].get(key) == expected and time.time()-report["time"] < 65:
+            return dict(access_checked=report["time"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return dict(access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
+
+
+def sync(root, command=run):
+    path = root / registry.STORE
+    report = path.parent/"access-status.json"
+    with path.with_suffix(".access.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        groups = registry.load(path)
+        meter_errors = []
+        if any(g.get("budget",{}).get("limit") for g in groups.values()):
+            meter_errors = registry.quota_module().refresh(root,path)
+            groups = registry.load(path)
+        old = json.loads(report.read_bytes()) if report.exists() else {}
+        if not path.exists() and old.get("managed"):
+            raise ValueError("Реестр недоступен. Сохраняю ранее применённые запреты")
+        now = int(time.time())
+        active = {k:dict(g,access=registry.effective(g)) for k,g in groups.items() if registry.effective(g) or g.get("budget",{}).get("limit")}
+        cards = {k:registry.fingerprint(g["access"], g["refs"], registry.closed(g, now)) for k,g in active.items()}
+        policies = {r:g["access"] for g in active.values() for r in g["refs"]}
+        blocked = {r for g in active.values() if registry.closed(g, now) for r in g["refs"]}
+        previous = set(old.get("managed", []))
+        if root != Path("/") and command is run:
+            raise ValueError("Для применения нужен корень установленной системы")
+        if not active and not previous:
+            if old.get("cards") or old.get("errors") or old.get("pending"):
+                report.unlink()
+            return dict(errors=[])
+        interfaces = {}
+        inventory = registry.inspect(root, interfaces=interfaces)
+        rows = inventory["records"]
+        kinds = {("openvpn" if r["source"] == "openvpn" else "vless" if r["source"] == "vless" else "wg")
+                 for r in rows if r["ref"] in policies}
+        errors = list(meter_errors)
+        in_progress = {r for g in active.values() if g.get("deleting") for r in g["refs"]}
+        if policies.keys() - in_progress - {r["ref"] for r in rows}:
+            errors.append("Не все профили найдены")
+        managed = sorted(previous | kinds)
+        removed = (set(old.get("cards", {})) | set(old.get("pending", []))) - set(cards)
+
+        waiting = None
+
+        def record(tracked, issues):
+            payload = dict(time=now, cards=cards, managed=sorted(tracked), errors=issues,
+                           pending=sorted(removed) if issues or waiting is not None else [])
+            if waiting is not None:
+                payload["waiting_since"] = waiting
+            # Atomic JSON, private to root. Keep the cleanup obligation across crashes.
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                tmp.write(json.dumps(payload).encode())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, report)
+            return payload
+        if set(managed) != previous or old.get("cards") != cards:
+            record(managed, ["Идёт применение"])
+        for kind in managed:
+            try:
+                if kind == "wg":
+                    if inventory["issues"] and any("wg" in i or "interface" in i for i in inventory["issues"]):
+                        raise ValueError("Проверьте конфиги WG/AWG")
+                    firewall(networks(interfaces, blocked), command)
+                elif kind == "openvpn":
+                    if any("openvpn" in i for i in inventory["issues"]):
+                        raise ValueError("Проверьте реестр сертификатов")
+                    openvpn(root, rows, blocked)
+                elif kind == "vless":
+                    check_vless(root, policies)
+            except AwaitingXray as exc:
+                # A normal timer race is pending, never a successful enforcement.
+                # Preserve the first timestamp even if another card changes.
+                waiting = old.get("waiting_since", now)
+                if not 0 <= now - waiting < 45:
+                    errors.append("vless — " + str(exc))
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                errors.append(kind + " — " + (str(exc) if type(exc) is ValueError else "проверьте службу и файлы"))
+        if waiting is not None:
+            return record(managed, errors)
+        if root == Path("/") and not errors and any(due(g, now) for g in active.values()):
+            try:
+                run("systemd-run", "--quiet", "--collect", "--no-block", "--unit=az-hub-prune",
+                    "/usr/bin/python3", "-IB", str(path.parent/"az_clients.py"), "access-prune")
+            except ValueError:
+                errors.append("Проверьте удаление в az-hub-prune.service")
+        tracked = managed if errors else kinds
+        # Refresh the health timestamp without rewriting the report every tick.
+        if (not errors and not old.get("errors") and "waiting_since" not in old and old.get("cards") == cards
+                and previous == set(tracked) and 0 <= now-old.get("time",0) < 30):
+            return old
+        return record(tracked, errors)
+
+
+def due(group, now):
+    return bool(group.get("temporary") and group["access"]["until"]+3*86400 <= now)
+
+
+def removal_jobs(group, inventory):
+    """Only original credentials. Stock WG removes both modes in one call."""
+    rows = inventory["records"]
+    refs = set(group["refs"])
+    if inventory["issues"] or any(d.get("pending") for d in group.get("devices",{}).values()):
+        raise ValueError("Проверьте реестр и незавершённые операции устройств")
+    if not group.get("deleting") and refs - {r["ref"] for r in rows}:
+        raise ValueError("Не все исходные ключи найдены")
+    jobs = {}
+    for row in rows:
+        if row["ref"] not in refs or row.get("certificate_record") in ("R","E"):
+            continue
+        name, svc = row["name"], registry.service(row)
+        if not name or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}",name):
+            raise ValueError("Имя требует ручной проверки")
+        matches = [r for r in rows if r["name"] == name and registry.service(r) == svc
+                   and r.get("certificate_record","V") == "V"]
+        if not all(r["ref"] in refs for r in matches):
+            raise ValueError("Одноимённый ключ принадлежит другой карточке")
+        if svc == "vanilla":
+            if sorted(r["source"] for r in matches) != ["wg/antizapret","wg/vpn"]:
+                raise ValueError("Штатная пара WG неполна")
+        elif len(matches) != 1:
+            raise ValueError("Неоднозначный профиль")
+        jobs[svc,name] = row
+    return jobs
+
+
+def remove_one(root, svc, name, row):
+    if root != Path("/"):
+        raise ValueError("Отзыв доступен только на установленной системе")
+    if svc in ("ovpn","vanilla"):
+        if name.startswith(("vpn-","antizapret-")):
+            raise ValueError("Проверьте префикс имени штатного клиента")
+        if svc == "ovpn":
+            cert = root/"etc/openvpn/easyrsa3/pki/issued"/(name+".crt")
+            serial = run("openssl","x509","-noout","-serial","-in",str(cert)).strip().partition("=")[2]
+            if int(serial,16) != int(row["serial"],16):
+                raise ValueError("Сертификат заменён")
+        subprocess.run(["/root/antizapret/client.sh","2" if svc=="ovpn" else "5",name],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=100, check=True)
+    else:
+        cmd = ["az-vless","delete",name] if svc=="vless" else ["awg-client","del",name,svc]
+        registry.device_command(root,cmd,row["ref"])
+
+
+def prune(root, remove=remove_one):
+    """Serialize with renew/merge. Re-read under lock before irreversible work."""
+    import contextlib
+    path = root / registry.STORE
+    removed = 0
+    errors = []
+    for key, candidate in registry.load(path).items():
+        if not due(candidate,time.time()):
+            continue
+        try:
+            with contextlib.ExitStack() as stack:
+                def lock(file):
+                    stream = stack.enter_context(file.open("a"))
+                    fcntl.flock(stream,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(path.with_suffix(".actions.lock"))
+                lock(path.with_suffix(".lock"))
+                groups = registry.load(path)
+                group = groups.get(key,{})
+                if not due(group,time.time()):
+                    continue
+                jobs = removal_jobs(group,registry.inspect(root))
+                if any(svc in ("vanilla","ovpn") for svc,_ in jobs):
+                    lock(root/"run/antizapret-client.lock")
+                if not group.get("deleting"):
+                    group["deleting"] = True
+                    registry.save(path,groups)
+                for (svc,name), row in jobs.items():
+                    fresh = removal_jobs(group,registry.inspect(root)).get((svc,name))
+                    if not fresh or fresh["ref"] != row["ref"]:
+                        raise ValueError("Ключ изменился")
+                    remove(root,svc,name,row)
+                inventory = registry.inspect(root)
+                if removal_jobs(group,inventory):
+                    raise ValueError("Остались действующие ключи")
+                # EasyRSA retains revoked serials. Hide only these exact records.
+                archived = [r["ref"] for r in inventory["records"] if r["ref"] in group["refs"]
+                            and r.get("certificate_record") in ("R","E")]
+                del groups[key]
+                if archived:
+                    groups[key] = dict(refs=archived,description="",public=[],retired=True)
+                registry.save(path,groups)
+                removed += 1
+        except (ValueError,OSError,subprocess.SubprocessError) as exc:
+            detail = str(exc) if type(exc) is ValueError else "проверьте команды протоколов и блокировки"
+            errors.append("Карточка "+key+" — "+detail)
+    return dict(removed=removed,errors=errors)

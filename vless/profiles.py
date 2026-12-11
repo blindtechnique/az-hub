@@ -233,16 +233,22 @@ def new_user(days=0):
                 expires=int(time.time()) + days * 86400 if days else 0)
 
 
+def deadline(u):
+    return min((x for x in (u["expires"], u.get("hub_access", {}).get("until")) if x), default=0)
+
+
 def status(u):
     q = u.get("quota", {})
     up, down, limit = (q.get(k, 0) for k in ("up", "down", "limit"))
-    return dict(expires=u["expires"], expired=bool(u["expires"] and u["expires"] <= time.time()),
+    end = deadline(u)
+    flags = {"paused": True} if u.get("hub_access", {}).get("paused") else {}
+    return dict(expires=end, expired=bool(end and end <= time.time()), **flags,
                 limit=limit, up=up, down=down, exhausted=bool(limit and up + down >= limit))
 
 
 def active(u):
     info = status(u)
-    return not (info["expired"] or info["exhausted"])
+    return not (info.get("paused") or info["expired"] or info["exhausted"])
 
 
 def routes(text, fake):

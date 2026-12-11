@@ -57,6 +57,21 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_pause_keeps_original_page_and_download(self):
+        token = self.issue()
+        group = hub.load(self.root/hub.STORE)[self.id]
+        download = next(iter(share.downloads(group["share"]["items"][0], False)))
+        before = self.get(download)
+        self.apply("access", "30")
+        self.assertGreater(self.page(token)["bundles"][0]["expires"], 0)
+        self.apply("access", "pause")
+        for value in (token, download):
+            with self.assertRaises(ValueError):
+                self.get(value)
+        self.apply("access", "resume")
+        self.assertEqual(self.get(download), before)
+        self.assertTrue(self.page(token)["bundles"])
+
     def test_attach_keeps_shared_scope_and_description(self):
         self.apply("describe","private")
         token = self.issue()
