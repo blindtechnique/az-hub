@@ -76,7 +76,16 @@ exercise)
     if [[ $node == paired-destination ]]; then timeout 90 bash "$lab/split.sh"; fi
     ;;
 backup|growth)
-    systemctl stop awg-stats.timer az-hub-access.timer
+    # Take the sample and paired backup between periodic writes. Stopping a
+    # timer does not wait for a oneshot that it has already started.
+    writers=(awg-stats az-hub-access az-vless-sync awg-expire)
+    systemctl stop "${writers[@]/%/.timer}"
+    for writer in "${writers[@]}"; do
+        timeout 45 bash -ec 'until [[ $(systemctl show "$1" -p ActiveState --value) == inactive ]]; do
+            systemctl is-failed --quiet "$1" && exit 1
+            sleep 0.2
+        done' bash "$writer.service"
+    done
     python3 /opt/antizapret-awg/awg_stats.py quota-poll >/dev/null
     python3 /opt/antizapret-awg/az_clients.py access-sync >/dev/null
     az-vless sync >/dev/null
