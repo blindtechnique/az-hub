@@ -16,8 +16,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 </div>
 
-> [!IMPORTANT]
-> Это ветка разработки **alpha**. Для рабочего сервера доступна [стабильная версия](https://github.com/blindtechnique/az-hub/tree/main). Перед обновлением сохраните копию вне VPS.
+> Перед обновлением действующего сервера сохраните резервную копию вне VPS.
 
 ## Быстрый старт
 
@@ -29,7 +28,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh
 ```
 
@@ -39,7 +38,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --install-base
 ```
 
@@ -63,7 +62,7 @@ bash install.sh --backup
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --recover
 ```
 
@@ -177,7 +176,7 @@ Xray работает в отдельном сетевом пространст�
 
 ```bash
 apt-get update && apt-get install -y git
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub
 cd /root/az-hub
 ```
 
@@ -423,7 +422,7 @@ az-vless settings                           # Текущие настройки
 **1. Откройте полную копию проекта с модулем VLESS.** Если на VPS уже есть актуальная копия этой ветки, перейдите в её каталог и сразу выполняйте шаг 2. Если раньше вы запускали установщик через `curl` или используете другую ветку, скачайте код в отдельный свободный каталог.
 
 ```bash
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-vless
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-vless
 cd /root/az-hub-vless
 ```
 
