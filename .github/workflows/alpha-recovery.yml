@@ -1,0 +1,30 @@
+name: Archive recovery
+
+on:
+  push:
+    branches: [alpha]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-recovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/alpha'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install local VM tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage acl ubuntu-keyring
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - name: Restore both archives and reconnect old clients after reboot
+        run: bash tests/recovery_vm/run.sh
