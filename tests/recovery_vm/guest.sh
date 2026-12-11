@@ -6,11 +6,13 @@ node=$(hostname)
 cd /root/project
 lab=$PWD/tests/recovery_vm
 export DEBIAN_FRONTEND=noninteractive
+trap 'rc=$?; echo "Guest step $1 failed at guest.sh:$LINENO (exit $rc)" >&2; python3 "$lab/diagnose.py"; exit "$rc"' ERR
 case "$1" in
 prepare)
     # A new CI host key and cloud-init identity are generated for each VM.
     for path in /root/antizapret /opt/antizapret-awg /etc/antizapret-vless; do test ! -e "$path"; done
-    systemctl stop apt-daily.timer apt-daily-upgrade.timer
+    systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+    printf 'Acquire::Retries "3";\nDPkg::Lock::Timeout "180";\n' >/etc/apt/apt.conf.d/80-ci-retry
     printf '%s\n' '10.0.2.15 feed.lab.test' '93.184.216.34 web.lab.test' '127.0.0.1 engage.cloudflareclient.com' >> /etc/hosts
     apt-get -o Acquire::Retries=3 update >/root/apt.log 2>&1
     apt-get -o Acquire::Retries=3 -y dist-upgrade >>/root/apt.log 2>&1
