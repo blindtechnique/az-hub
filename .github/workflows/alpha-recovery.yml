@@ -2,7 +2,7 @@ name: Archive recovery
 
 on:
   push:
-    branches: [alpha]
+    branches: [alpha, 'codex/rc-*']
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   recover:
-    if: github.ref == 'refs/heads/alpha'
+    if: github.ref == 'refs/heads/alpha' || startsWith(github.ref, 'refs/heads/codex/rc-')
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
