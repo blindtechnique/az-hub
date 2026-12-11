@@ -53,7 +53,9 @@ sleep 3
 python3 /opt/antizapret-awg/awg_stats.py quota-poll >/dev/null
 kill "$ovpn_pid"; wait "$ovpn_pid" || true; ovpn_pid=
 for name in link page; do
-  url=$(jq -er '.[]' "$name.json")
+  field=happ
+  if [[ $name == page ]]; then field=page; fi
+  url=$(jq -er --arg field "$field" '.[$field]' "$name.json")
   "${ns[@]}" curl -fsS --noproxy '*' --max-time 10 "$url" -o "/run/lab-$name.body"
 done
 grep -Eiq '<!doctype|<html' /run/lab-page.body

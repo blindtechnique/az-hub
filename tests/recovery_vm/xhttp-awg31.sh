@@ -100,7 +100,9 @@ PY
  echo "$t saved full-VPN profile: 8192 bytes and original subscription OK"
 done
 for what in group page; do
- url=$(jq -er '.[]' "$what.links")
+ field=happ
+ if [[ $what == page ]]; then field=page; fi
+ url=$(jq -er --arg field "$field" '.[$field]' "$what.links")
  "${n[@]}" curl -fsS --noproxy '*' --max-time 10 "$url" -o "$tmp/body"
  if [[ $what == group ]]; then jq -e 'length==6' "$tmp/body" >/dev/null; else grep -Eiq '<!doctype|<html' "$tmp/body"; fi
  echo "$what link OK"
