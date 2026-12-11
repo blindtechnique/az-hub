@@ -76,22 +76,22 @@ exercise)
     if [[ $node == paired-destination ]]; then timeout 90 bash "$lab/split.sh"; fi
     ;;
 backup|growth)
-    # Take the sample and paired backup between periodic writes. Stopping a
-    # timer does not wait for a oneshot that it has already started.
-    writers=(awg-stats az-hub-access az-vless-sync awg-expire)
-    systemctl stop "${writers[@]/%/.timer}"
-    for writer in "${writers[@]}"; do
-        timeout 45 bash -ec 'until [[ $(systemctl show "$1" -p ActiveState --value) == inactive ]]; do
-            systemctl is-failed --quiet "$1" && exit 1
-            sleep 0.2
-        done' bash "$writer.service"
-    done
+    systemctl stop awg-stats.timer az-hub-access.timer
     python3 /opt/antizapret-awg/awg_stats.py quota-poll >/dev/null
     python3 /opt/antizapret-awg/az_clients.py access-sync >/dev/null
     az-vless sync >/dev/null
     if [[ $1 == growth ]]; then python3 "$lab/policy.py" growth; exit; fi
     python3 "$lab/policy.py" record
-    bash install.sh --backup >/root/bundle.log
+    # The VLESS sync timer must stay active while enforcing access. A periodic
+    # writer can briefly hold the shared lock between the sample and backup.
+    for attempt in {1..5}; do
+        if bash install.sh --backup >/root/bundle.log 2>/root/bundle.err; then break; else rc=$?; fi
+        if ((attempt == 5)) || ! grep -Fxq 'Идёт другая операция. Повторите позже.' /root/bundle.err; then
+            cat /root/bundle.err >&2
+            exit "$rc"
+        fi
+        sleep "$attempt"
+    done
     folder=$(tail -1 /root/bundle.log)
     [[ $folder == /var/backups/az-hub/* ]]
     (cd "$folder"; tar cf /root/bundle.tar backup-*.tar.gz hub-*.tar.gz restore.txt)
