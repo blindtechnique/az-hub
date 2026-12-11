@@ -152,6 +152,10 @@ ADDRESS_DAYS = 90
 DEFAULT_DB_MIB = 128
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS ovpn_owner (pubkey TEXT PRIMARY KEY, ref TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ovpn_ref ON ovpn_owner(ref);
+CREATE TABLE IF NOT EXISTS ovpn_started (pubkey TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ovpn_sessions (session TEXT PRIMARY KEY, rx INTEGER, tx INTEGER, cid TEXT, seen INTEGER);
 CREATE TABLE IF NOT EXISTS peers (
     pubkey TEXT PRIMARY KEY, name TEXT, iface TEXT,
     origin TEXT DEFAULT 'awg2',
@@ -418,13 +422,15 @@ def parse_dump(text: str) -> list:
 
 # ── опрос ────────────────────────────────────────────────────────────────────
 
-def poll(dump_override: dict = None):
+def poll(dump_override: dict = None, *, fast=False):
     """Один цикл сбора. dump_override={iface: dumptext} — для тестов."""
     init_db()
     names = load_names()
     now = int(time.time())
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     new_ips = set()
+    missing = []
+    sessions = parse_openvpn_status(missing)
     with db() as c:
         for iface, binary, origin in IFACES:
             text = (dump_override[iface] if dump_override and iface in dump_override
@@ -470,34 +476,20 @@ def poll(dump_override: dict = None):
                         c.execute("""INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start)
                                      VALUES(?,?,?,?,?)""", (pk, now, cur_ip, p["rx"], p["tx"]))
                         new_ips.add(cur_ip)
-        # ── OpenVPN: статус-логи AntiZapret (status-version 1). Пишем в те же
-        # таблицы с origin='openvpn' и синтетическим ключом ovpn:<tunnel>:<cn>,
-        # чтобы клиент получил ту же историю/гео/трафик, что и WireGuard.
-        for entry in parse_openvpn_status():
-            pk = f"ovpn:{entry['tunnel']}:{entry['cn']}"
+        for pk,entry,drx,dtx in ovpn_samples(c,sessions,now):
             now_hs = now                       # активная сессия = «онлайн сейчас»
             c.execute("""INSERT INTO peers(pubkey,name,iface,origin,first_seen,last_seen)
                          VALUES(?,?,?,?,?,?)
                          ON CONFLICT(pubkey) DO UPDATE SET name=?,iface=?,origin=?,last_seen=?""",
                       (pk, entry["cn"], entry["tunnel"], "openvpn", now, now,
                        entry["cn"], entry["tunnel"], "openvpn", now))
-            row = c.execute("SELECT last_rx,last_tx FROM totals WHERE pubkey=?",
-                            (pk,)).fetchone()
-            rx, tx = entry["rx"], entry["tx"]
-            if row is None:
-                c.execute("""INSERT INTO totals(pubkey,rx_life,tx_life,last_rx,last_tx,
-                             last_handshake,endpoint) VALUES(?,?,?,?,?,?,?)""",
-                          (pk, rx, tx, rx, tx, now_hs, entry["ip"]))
-                drx, dtx = rx, tx
-            else:
-                last_rx, last_tx = row
-                # OpenVPN обнуляет счётчики при переподключении → дельта=текущее
-                drx = rx - last_rx if rx >= last_rx else rx
-                dtx = tx - last_tx if tx >= last_tx else tx
-                c.execute("""UPDATE totals SET rx_life=rx_life+?, tx_life=tx_life+?,
-                             last_rx=?, last_tx=?, last_handshake=?, endpoint=?
-                             WHERE pubkey=?""",
-                          (drx, dtx, rx, tx, now_hs, entry["ip"], pk))
+            rx,tx = entry["rx"],entry["tx"]
+            c.execute("""INSERT INTO totals(pubkey,rx_life,tx_life,last_rx,last_tx,last_handshake,endpoint)
+                         VALUES(?,?,?,?,?,?,?) ON CONFLICT(pubkey) DO UPDATE SET
+                         rx_life=rx_life+excluded.rx_life,tx_life=tx_life+excluded.tx_life,
+                         last_rx=excluded.last_rx,last_tx=excluded.last_tx,
+                         last_handshake=excluded.last_handshake,endpoint=excluded.endpoint""",
+                      (pk,drx,dtx,rx,tx,now_hs,entry["ip"]))
             if drx or dtx:
                 c.execute("""INSERT INTO daily(pubkey,day,rx,tx) VALUES(?,?,?,?)
                              ON CONFLICT(pubkey,day) DO UPDATE SET rx=rx+?, tx=tx+?""",
@@ -512,46 +504,166 @@ def poll(dump_override: dict = None):
                     c.execute("""INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start)
                                  VALUES(?,?,?,?,?)""", (pk, now, entry["ip"], rx, tx))
                     new_ips.add(entry["ip"])
+    if fast:
+        return missing
     for ip in new_ips:      # гео-резолв вне транзакции (свои соединения к БД)
         geoip(ip)
     prune(SAMPLE_RETENTION_DAYS, initialized=True)
 
 
 OVPN_STATUS_DIR = os.environ.get("AWG_OVPN_STATUS_DIR", "/etc/openvpn/server/logs")
+OVPN_RUN = "/run/openvpn-server"
+OVPN_PKI = "/etc/openvpn/easyrsa3/pki"
 
 
-def parse_openvpn_status() -> list:
-    """Разобрать все status-логи OpenVPN AntiZapret (status-version 1).
-    Возвращает [{tunnel, cn, ip, rx, tx, since}] по активным сессиям."""
-    import glob as _glob
-    out = []
-    for path in _glob.glob(os.path.join(OVPN_STATUS_DIR, "*-status.log")):
-        tunnel = os.path.basename(path).replace("-status.log", "")
-        try:
-            lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
-        except OSError:
+def ovpn_rows(tunnel, text):
+    import csv
+    header = {}
+    legacy = False
+    for line in text.splitlines():
+        if line.startswith("OpenVPN CLIENT LIST"):
+            legacy = True
+        if line.startswith(("ROUTING TABLE", "GLOBAL STATS", "END")):
+            legacy = False
+        fields = next(csv.reader([line], delimiter="\t" if "\t" in line else ","), [])
+        if fields[:2] == ["HEADER", "CLIENT_LIST"]:
+            header = {name: i+1 for i,name in enumerate(fields[2:])}
             continue
-        in_clients = False
-        for ln in lines:
-            if ln.startswith("OpenVPN CLIENT LIST"):
-                in_clients = True
+        try:
+            if fields[:1] == ["CLIENT_LIST"]:
+                cn, remote, rx, tx, since = (fields[header[k]] for k in
+                    ("Common Name","Real Address","Bytes Received","Bytes Sent","Connected Since"))
+                epoch = fields[header["Connected Since (time_t)"]] if "Connected Since (time_t)" in header else ""
+                cid = fields[header["Client ID"]] if "Client ID" in header else ""
+            elif legacy and len(fields) >= 5:
+                cn, remote, rx, tx, since = fields[:5]
+                epoch = cid = ""
+            else:
                 continue
-            if ln.startswith("ROUTING TABLE") or ln.startswith("GLOBAL STATS"):
-                in_clients = False
+            rx, tx = int(rx), int(tx)
+            if min(rx,tx)<0 or cn in ("", "UNDEF"):
                 continue
-            if not in_clients or ln.startswith(("Updated", "Common Name")) or "," not in ln:
-                continue
-            parts = ln.split(",")
-            if len(parts) < 5:
+            if not epoch:
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%a %b %d %H:%M:%S %Y"):
+                    try:
+                        epoch = str(int(time.mktime(time.strptime(since,fmt))))
+                        break
+                    except ValueError:
+                        continue
+            yield dict(tunnel=tunnel,cn=cn,ip=remote.rsplit(":",1)[0].strip("[]"),remote=remote,
+                       rx=rx,tx=tx,since=epoch or since,cid=cid)
+        except (KeyError,IndexError,ValueError,OverflowError):
+            continue
+
+
+def ovpn_status(path):
+    import socket
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(.45)
+        sock.connect(str(path))
+        sock.sendall(b"status 3\n")
+        data = bytearray()
+        deadline = time.monotonic()+1
+        while len(data)<8388608 and time.monotonic()<deadline:
+            part = sock.recv(65536)
+            if not part:
+                break
+            data.extend(part)
+            if data.endswith((b"\nEND\r\n", b"\nEND\n")):
+                return data.decode("utf-8","replace")
+        raise OSError("incomplete OpenVPN status")
+
+
+def parse_openvpn_status(missing=None):
+    from pathlib import Path
+    files = {path.name.removesuffix("-status.log"):path for path in Path(OVPN_STATUS_DIR).glob("*-status.log")}
+    sockets = {p.stem:p for p in Path(OVPN_RUN).glob("*.sock")
+               if re.fullmatch(r"(antizapret|vpn)-(tcp|udp)",p.stem) and p.is_socket()}
+    out = []
+    for tunnel in sorted(files.keys() | sockets.keys()):
+        try:
+            if tunnel not in sockets:
+                raise OSError
+            text = ovpn_status(sockets[tunnel])
+        except OSError:
+            if tunnel not in files:
+                if missing is not None:
+                    missing.append(tunnel)
                 continue
             try:
-                rx, tx = int(parts[2]), int(parts[3])
-            except ValueError:
+                text = files[tunnel].read_text(errors="replace")
+            except OSError:
+                if missing is not None:
+                    missing.append(tunnel)
                 continue
-            out.append({"tunnel": tunnel, "cn": parts[0],
-                        "ip": parts[1].rsplit(":", 1)[0], "rx": rx, "tx": tx,
-                        "since": parts[4]})
+        out.extend(ovpn_rows(tunnel,text))
     return out
+
+
+def ovpn_owners():
+    # Match the inventory's CA + certificate serial, never bind an old CN to a new key.
+    from pathlib import Path
+    import hashlib
+    try:
+        issuer = (Path(OVPN_PKI)/"ca.crt").read_text()
+        lines = (Path(OVPN_PKI)/"index.txt").read_text().splitlines()
+    except OSError:
+        return {}
+    owners, seen = {}, {}
+    for line in lines:
+        fields = line.split("\t")
+        if len(fields)!=6:
+            continue
+        match = re.search(r"(?:^|/)CN=([^/]+)",fields[5])
+        if not match:
+            continue
+        name = match[1]
+        seen[name] = seen.get(name,0)+1
+        if fields[0]=="V":
+            raw = json.dumps(["openvpn",[issuer,fields[3]]],separators=(",",":"))
+            owners.setdefault(name,[]).append(hashlib.sha256(raw.encode()).hexdigest())
+    return {name:(refs[0],seen[name]==1) for name,refs in owners.items() if len(refs)==1}
+
+
+def ovpn_samples(c, entries, now):
+    owners = ovpn_owners()
+    # Adopt existing lifetime rows only when the certificate history is unambiguous.
+    for pk, name in c.execute("SELECT pubkey,name FROM peers WHERE origin='openvpn' AND pubkey NOT IN (SELECT pubkey FROM ovpn_owner)"):
+        if name in owners and owners[name][1]:
+            c.execute("INSERT OR IGNORE INTO ovpn_owner VALUES(?,?)",(pk,owners[name][0]))
+    seen = set()
+    for entry in entries:
+        name = entry["cn"]
+        pk = f"ovpn:{entry['tunnel']}:{name}"
+        if name in owners:
+            ref, unique = owners[name]
+            old = c.execute("SELECT ref FROM ovpn_owner WHERE pubkey=?",(pk,)).fetchone()
+            if (old and old[0]!=ref) or (not old and not unique):
+                pk += ":"+ref
+            c.execute("INSERT OR IGNORE INTO ovpn_owner VALUES(?,?)",(pk,ref))
+        session = json.dumps([pk,entry.get("remote",entry["ip"]),entry["since"]])
+        cid = entry.get("cid","")
+        if session in seen:
+            continue
+        seen.add(session)
+        rx,tx = entry["rx"],entry["tx"]
+        old = c.execute("SELECT rx,tx,cid FROM ovpn_sessions WHERE session=?",(session,)).fetchone()
+        if old is None:
+            # One-time handover of the last pre-upgrade snapshot. A new session starts at zero.
+            prior = c.execute("SELECT last_rx,last_tx,last_handshake,endpoint FROM totals WHERE pubkey=?",(pk,)).fetchone()
+            if prior and not c.execute("SELECT 1 FROM ovpn_started WHERE pubkey=?",(pk,)).fetchone():
+                since = str(entry["since"])
+                if prior[3]==entry["ip"] and (not since.isdigit() or int(since)<=prior[2]):
+                    old = (*prior[:2],"")
+            c.execute("INSERT OR IGNORE INTO ovpn_started VALUES(?)",(pk,))
+        if old and cid and old[2] and cid!=old[2]:
+            old = None
+        before_rx,before_tx,previous_id = old or (0,0,"")
+        # A stale fallback file can lag the socket. Never count that regression as a restart.
+        c.execute("INSERT OR REPLACE INTO ovpn_sessions VALUES(?,?,?,?,?)",
+                  (session,max(rx,before_rx),max(tx,before_tx),cid or previous_id,now))
+        yield pk,entry,max(0,rx-before_rx),max(0,tx-before_tx)
+    c.execute("DELETE FROM ovpn_sessions WHERE seen < ?",(now-172800,))
 
 
 def geo_module():
@@ -934,6 +1046,20 @@ def main():
     if needs_vless and os.path.isfile(VLESS):
         if not refresh_vless():
             warning = "⚠️ Нет свежего снимка VLESS. Показаны сохранённые данные. Проверьте az-vless stats --record."
+    if cmd == "quota-poll":
+        # Xray records into the same DB through a child command taking state_lock.
+        # Release that lock before requesting its snapshot.
+        fh = state_lock()
+        try:
+            missing = poll(fast=True)
+        finally:
+            if fh is not None:
+                fh.close()
+        if os.path.isfile(VLESS) and not refresh_vless():
+            raise SystemExit("VLESS counters unavailable")
+        if missing:
+            raise SystemExit("OpenVPN counters unavailable")
+        return
     if cmd == "last-vless":
         init_db()
         print(json.dumps(remember(json.load(sys.stdin), int(time.time()))))

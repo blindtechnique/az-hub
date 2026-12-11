@@ -131,14 +131,243 @@ class Inventory(unittest.TestCase):
             self.assertEqual([[label for label, _ in row] for row in menu], [
                 ["👥 Клиенты"], ["ℹ️ Информация","🩺 Диагностика"], ["🧩 Компоненты"], ["🔄 Обновление"],
                 ["💾 Бэкап","♻️ Восстановить"]])
-            with patch.object(bot,"show",AsyncMock()) as show:
+            with patch.object(bot,"show",AsyncMock()) as show, patch.object(bot.bot_components, "kb", lambda rows: rows):
+                owner = SimpleNamespace(id=42, type="private")
+                cb = SimpleNamespace(message=SimpleNamespace(chat=owner), from_user=owner, answer=AsyncMock())
                 for key, expected in (("component:2","reconf:preset:2"), ("component:3","reconf3:preset"),
                                       ("component:page","clients:menu"), ("component:list","component:page")):
-                    asyncio.run(bot.component_menu(None,key))
+                    cb.data = key
+                    asyncio.run(bot.on_cb(cb, AsyncMock()))
                     self.assertIn(expected,str(show.await_args.args[2]))
                     self.assertEqual(show.await_args.args[2][-1], bot.back("menu:main" if key=="component:list" else "component:list"))
             self.put("services.env","LAYER2=0\nLAYER3=1\n")
-            self.assertNotIn("component:2",str(bot.component_buttons()))
+            self.assertNotIn("component:2",str(bot.component_inventory().buttons()))
+
+    def test_first_profile_type_name_protocol_term(self):
+        async def exercise():
+            state, data = AsyncMock(), {}
+            state.update_data.side_effect = lambda **kw:data.update(kw)
+            state.get_data.side_effect = lambda:dict(data)
+            state.clear.side_effect = data.clear
+            message = AsyncMock()
+            message.text = "first"
+            c = SimpleNamespace(message=message)
+            term = []
+            async def call(op,*args):
+                if op=="list":
+                    return dict(clients=([dict(id="abc",name="first",names=["first"],missing=0,
+                        profiles=[dict(name="first",service="vless")])] if create.await_count else []))
+                self.assertEqual(op,"access")
+                term.append(args[1])
+                return dict(confirm="yes")
+            with patch.object(bot,"hub_call",side_effect=call), patch.object(bot,"show",AsyncMock()) as show, \
+                 patch.object(bot,"private_admin",return_value=True), patch.object(bot,"installed_profiles",return_value={"vless":"VLESS"}), \
+                 patch.object(bot,"attach_create",AsyncMock()) as create, patch.object(bot,"deliver_new_vless",AsyncMock()) as deliver:
+                await bot.hub_menu(c,state,"new")
+                self.assertIn("доступ",show.await_args.args[1])
+                await bot.hub_menu(c,state,"begin:temporary")
+                await bot.hub_input(message,state)
+                for field,value in (("service","vless"),("term","1h"),("confirmed",True)):
+                    token = next(k for k,v in data["creation"]["actions"].items() if v.get(field)==value)
+                    await bot.hub_menu(c,state,"create:"+token)
+                create.assert_awaited_once_with("first","vless","default","0")
+                self.assertEqual(term,["temporary:1h"]*2)
+                deliver.assert_awaited_once()
+                await bot.hub_menu(c,state,"begin:permanent")
+                await bot.hub_input(message,state)
+                self.assertIn("уже есть",message.answer.await_args.args[0])
+                create.assert_awaited_once()
+        asyncio.run(exercise())
+
+    def test_slow_awg_read_leaves_menu_responsive(self):
+        import threading
+        async def exercise():
+            started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            def slow(*args, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise AssertionError("slow command blocked the event loop")
+                return 0,"ok",""
+            def cb(owner, action):
+                return SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=owner)),
+                                       data=action, answer=AsyncMock())
+            with patch.object(bot,"run",slow), patch.object(bot,"show",AsyncMock()) as show, \
+                 patch.object(bot.archives,"drop_restore"), patch.object(bot,"is_admin",return_value=True), \
+                 patch.object(bot,"menu_header",return_value="menu"), patch.object(bot,"main_menu"):
+                task = asyncio.create_task(bot.on_cb(cb(42,"obf:show"), AsyncMock()))
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    await bot.on_cb(cb(43,"menu:main"), AsyncMock())
+                    self.assertEqual(show.await_args.args[1],"menu")
+                    self.assertFalse(task.done())
+                finally:
+                    release.set()
+                    await task
+        asyncio.run(exercise())
+
+    def navigation(self, show):
+        data, state = {}, AsyncMock()
+        state.get_data.side_effect = lambda: dict(data)
+        state.update_data.side_effect = lambda **kw: data.update(kw)
+        state.clear.side_effect = data.clear
+        sender = SimpleNamespace(id=42)
+        message = SimpleNamespace(chat=SimpleNamespace(id=42, type="private"), from_user=sender, answer=AsyncMock())
+        callback = SimpleNamespace(message=message, from_user=sender, answer=AsyncMock())
+        buttons = {}
+
+        def screen(text, markup):
+            buttons.clear()
+            buttons.update((b.text, b.callback_data) for row in markup.inline_keyboard for b in row)
+            return text
+
+        async def click(action):
+            callback.data = action
+            show.reset_mock()
+            await bot.on_cb(callback, state)
+            _, text, markup = show.await_args.args
+            return screen(text, markup)
+
+        async def enter(value):
+            message.text = value
+            await bot.hub_input(message, state)
+            reply = message.answer.await_args
+            return screen(reply.args[0], reply.kwargs["reply_markup"])
+        return buttons, data, click, enter
+
+    def test_search_navigation_and_return_after_client_changes(self):
+        names = [f"office{i:02}" for i in range(13)] + ["guest"]
+        self.put("wireguard/antizapret.conf", "".join(
+            f"# Client = {n}\n[Peer]\nPublicKey = key-{n}\n" for n in names))
+        dest = self.root / hub.STORE.parent
+        dest.mkdir(parents=True)
+        with sqlite3.connect(dest / "stats.db") as db:
+            db.executescript(stats.SCHEMA)
+        key = next(x["id"] for x in self.call("list")["clients"] if x["name"] == "office12")
+
+        async def exercise(show):
+            buttons, data, click, enter = self.navigation(show)
+            await click("clients:menu")
+            await click(buttons["🔍 Найти"])
+            self.assertIn("Результаты поиска", await enter(" OfFiCe "))
+            self.assertNotIn("guest", buttons)
+            await click(buttons["➡️"])
+            self.assertEqual(buttons["office12"], "hub:card:" + key)
+            await click(buttons["office12"])
+            for label, custom, value in (("📅 Доступ и срок", "Другой срок или дата", "31.12.2090"),
+                                         ("📦 Квота", "Свой объём", "12,5")):
+                await click(buttons[label])
+                await click(buttons[custom])
+                await click(buttons["⬅️ Назад"])
+                await click(buttons[custom])
+                await enter(value)
+                await click(buttons["⬅️ Назад"])
+                self.assertIn(custom, buttons)
+                field = "access" if label == "📅 Доступ и срок" else "budget"
+                self.assertNotIn(field, self.call("show", key))
+                self.assertIn("office12", await click(buttons["⬅️ Назад"]))
+                self.assertNotIn("hub_pending", data)
+                await click(buttons[label])
+                await click(buttons[custom])
+                await enter(value)
+                self.assertIn("office12", await click(buttons["Подтвердить в течение 2 минут"]))
+                self.assertEqual(buttons[label].split(":")[-1], key)
+                self.assertEqual(buttons["⬅️ К списку"], "clients:menu")
+            card = self.call("show", key)
+            self.assertEqual(card["budget"]["limit"], 25 * 1024**3 // 2)
+            self.assertEqual(time.gmtime(card["access"]["until"]).tm_year, 2091)
+            await click(buttons["📦 Квота"])
+            await click(buttons["100 ГБ"])
+            nonce, _, *args = data["hub_pending"]
+            data["hub_pending"] = (nonce, time.monotonic() - 1, *args)
+            self.assertIn("устарело", await click(buttons["Подтвердить в течение 2 минут"]))
+            self.assertEqual(self.call("show", key)["budget"], card["budget"])
+            await click("hub:card:" + key)
+            await click(buttons["📦 Квота"])
+            await click(buttons["Пополнить"])
+            await enter("1,5")
+            confirm = buttons["Подтвердить в течение 2 минут"]
+            await click(confirm)
+            self.assertIn("устарело", await click(confirm))
+            self.assertEqual(self.call("show", key)["budget"]["limit"], 14 * 1024**3)
+            await click("hub:card:" + key)
+            await click(buttons["⬅️ К списку"])
+            self.assertIn("guest", buttons)
+
+        with patch.object(bot, "hub_script", return_value=Path(__file__)), \
+                patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)), \
+                patch.object(bot, "show", AsyncMock()) as show:
+            asyncio.run(exercise(show))
+
+    def test_common_terms_from_bot(self):
+        a,b = self.pair()
+        key = a["id"]
+        self.apply("merge",key,b["id"])
+        async def exercise():
+            state = AsyncMock()
+            data = {}
+            async def store(**kw):
+                data.update(kw)
+            state.update_data.side_effect = store
+            state.get_data.side_effect = lambda: dict(data)
+            state.clear.side_effect = data.clear
+            c = SimpleNamespace(message=AsyncMock())
+            message = SimpleNamespace(text="31.12.2090",answer=AsyncMock())
+            with patch.object(bot,"hub_call",AsyncMock(side_effect=self.call)), \
+                 patch.object(bot,"show",AsyncMock()), patch.object(bot,"private_admin",return_value=True), \
+                 patch.object(bot,"hub_card",AsyncMock(return_value=("card",None))):
+                await bot.hub_menu(c,state,"access:"+key)
+                await bot.hub_menu(c,state,"access:"+key+":custom")
+                await bot.hub_input(message,state)
+                self.assertNotIn("access",self.call("show",key))
+                await bot.hub_menu(c,state,"apply:"+data["hub_pending"][0])
+                self.assertEqual(time.gmtime(self.call("show",key)["access"]["until"]).tm_year,2091)
+                for action in ("pause","30","resume","unlimited"):
+                    await bot.hub_menu(c,state,"access:"+key+":"+action)
+                    await bot.hub_menu(c,state,"apply:"+data["hub_pending"][0])
+                    self.assertEqual(hub.closed(self.call("show",key)), action in ("pause","30"))
+        asyncio.run(exercise())
+
+    def test_card_reads_presence_concurrently_in_profile_order(self):
+        card = self.pair()[0]
+        rows = [dict(card["profiles"][0], ref=str(i)) for i in range(7)]
+        card = dict(card, profiles=rows)
+        active = peak = 0
+
+        async def presence(row, info):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(.001 * (3 - int(row["ref"]) % 3))
+            active -= 1
+            return row["ref"]
+
+        with patch.object(bot, "card_presence", presence), patch.object(bot, "render_card", return_value=("card", [])) as render:
+            asyncio.run(bot.hub_card(card))
+        self.assertEqual(peak, 3)
+        self.assertEqual(render.call_args.args[1], [row["ref"] for row in rows])
+
+    def test_unresponsive_presence_keeps_history_and_ready_results(self):
+        card = self.pair()[0]
+        rows = [dict(card["profiles"][0], ref=str(i)) for i in range(2)]
+        recent = [{"ip": "192.0.2.1", "seen": 123}]
+        card = dict(card, profiles=rows, traffic={"0": {"recent": recent}})
+        cancelled = []
+
+        async def presence(row, info):
+            if row["ref"] == "1":
+                return True, []
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(row["ref"])
+
+        with patch.object(bot, "CARD_PRESENCE_TIMEOUT", .04), patch.object(bot, "card_presence", presence), \
+                patch.object(bot, "render_card", return_value=("card", [])) as render:
+            asyncio.run(bot.hub_card(card))
+        self.assertEqual(cancelled, ["0"])
+        self.assertEqual(render.call_args.args[1], [(None, recent), (True, [])])
 
     def test_unified_card(self):
         a,b = self.pair()
@@ -162,6 +391,15 @@ class Inventory(unittest.TestCase):
                       "Сегодня    ↓ 8 Б    ↑ 6 Б","VLESS    22 Б","ISP · Москва · сейчас",
                       "A&amp;B · &lt;City&gt; · 2 ч назад","✅ VLESS · AntiZapret","✅ VLESS · Полный VPN"):
             self.assertIn(value,text)
+        self.assertIn("Общий трафик · без лимита",text)
+        self.assertIn("hub:budget:"+a["id"],[b.callback_data for row in menu.inline_keyboard for b in row])
+        state = AsyncMock()
+        plan = dict(limit=1024**3,used=1024**3,exhausted=True,confirm="code")
+        with patch.object(bot,"hub_call",AsyncMock(return_value=plan)) as call:
+            prompt,_ = asyncio.run(bot.client_limits.plan("budget",a["id"],"1",state,bot.hub_call))
+        call.assert_awaited_once_with("budget",a["id"],"1")
+        self.assertIn("Лимит исчерпан",prompt)
+        self.assertEqual(state.update_data.await_args.kwargs["hub_pending"][2:],("budget",a["id"],"1","code"))
         self.assertEqual(text.count("8.8.8.8"),1)
         self.assertEqual(sum(b.callback_data.startswith("hub:open:") for row in menu.inline_keyboard for b in row),2)
         self.assertEqual(card["revision"],self.call("show",a["id"])["revision"])
@@ -358,6 +596,103 @@ class Inventory(unittest.TestCase):
             for absent in ("awg:menu","vanilla:add","ovpn:menu","temp:menu"):
                 self.assertNotIn(absent,menu)
 
+
+    def test_device_buttons_issue_hwid_revoke_and_return(self):
+        # The registry and confirmations run normally. Protocol commands use a disposable state file.
+        original = self.pair()
+        owner = next(c for c in original if c["profiles"][0]["source"].startswith("wg/"))
+        key = owner["id"]
+        path = self.root / "etc/antizapret-vless/state.json"
+        previous = json.loads(path.read_bytes())
+        calls = []
+
+        def protocol(root, cmd, expected):
+            action, name = cmd[1:3]
+            self.assertTrue(name.startswith("azd"))
+            state = json.loads(path.read_bytes())
+            users = state["users"]
+            pair = ["fixture-az", "fixture-vpn"]
+            ref = hub.fingerprint("vless", pair)
+            if action == "add":
+                self.assertEqual(cmd[3:], ["--days", "1"])
+                self.assertNotIn(name, users)
+                users[name] = dict(az=pair[0], vpn=pair[1], expires=0)
+            else:
+                self.assertEqual(expected, ref)
+                if action == "device-binding":
+                    if cmd[3] == "off":
+                        users[name].pop("device_binding")
+                    else:
+                        users[name]["device_binding"] = {"nonce": ("1" if cmd[3] == "bind" else "2") * 64}
+                elif action == "delete":
+                    del users[name]
+                else:
+                    self.fail(cmd)
+            path.write_text(json.dumps(state))
+            calls.append(tuple(cmd))
+            return ref if action == "add" else None
+
+        async def exercise(show):
+            buttons, data, click, enter = self.navigation(show)
+            await click("hub:card:" + key)
+            await click(buttons["📱 Устройства · 0"])
+            await click(buttons["Лимит устройств"])
+            await enter("1")
+            await click(buttons["Подтвердить"])
+            await click(buttons["➕ Добавить устройство"])
+            await enter("Телефон")
+            self.assertFalse(self.call("show", key)["devices"])
+            self.assertIn("Телефон", await click(buttons["Подтвердить"]))
+            await click(buttons["Переименовать"])
+            await enter("Личный")
+            await click(buttons["Подтвердить"])
+            await click(buttons["⬅️ Назад"])
+            self.assertNotIn("➕ Добавить устройство", buttons)
+            await click(buttons["Личный"])
+            await click(buttons["➕ Добавить протокол"])
+            await click(buttons["VLESS"])
+            await click(buttons["1 день"])
+            self.assertFalse(calls)
+            await click(buttons["Подтвердить"])
+            self.assertEqual(calls[-1][1], "add")
+            await click(buttons["Включить HWID"])
+            text = await click(buttons["Подтвердить"])
+            self.assertIn("ожидается первый запрос", text)
+            did, = self.call("show", key)["devices"]
+            marker = self.root / "var/lib/az-hub-hwid" / ("1" * 64)
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            self.assertIn("HWID · привязан", await click("hub:phone:" + key + ":" + did))
+            await click(buttons["Сбросить HWID"])
+            self.assertIn("ожидается первый запрос", await click(buttons["Подтвердить"]))
+            await click(buttons["Отключить"])
+            self.assertIn("HWID · выключен", await click(buttons["Подтвердить"]))
+            await click(buttons["Отозвать"])
+            stale = buttons["Подтвердить"]
+            await click(buttons["⬅️ Назад"])
+            self.assertIn("устарело", await click(stale))
+            self.assertIn(did, self.call("show", key)["devices"])
+            await click("hub:devices:" + key)
+            await click(buttons["Личный"])
+            await click(buttons["Отозвать"])
+            await click(buttons["Подтвердить"])
+            self.assertNotIn("Личный", buttons)
+            self.assertIn("➕ Добавить устройство", buttons)
+            self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+            await click(buttons["⬅️ Назад"])
+            self.assertEqual(buttons["📱 Устройства · 0"], "hub:devices:" + key)
+            self.assertNotIn("hub_pending", data)
+            self.assertEqual([cmd[3] for cmd in calls if cmd[1] == "device-binding"], ["bind", "reset", "off"])
+            self.assertEqual(calls[-1], ("az-vless", "delete", "azd" + did))
+            self.assertEqual(json.loads(path.read_bytes()), previous)
+            self.assertEqual(self.call("show", key)["profiles"], owner["profiles"])
+
+        with patch.object(bot, "hub_script", return_value=Path(__file__)), \
+                patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)), \
+                patch.object(bot, "installed_profiles", return_value={"vless": "VLESS"}), \
+                patch.object(bot, "vl_call", AsyncMock(return_value={"online": False})), \
+                patch.object(hub, "device_command", side_effect=protocol), patch.object(bot, "show", AsyncMock()) as show:
+            asyncio.run(exercise(show))
 
     def test_device_limit_and_legacy(self):
         key = self.pair()[0]["id"]

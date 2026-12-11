@@ -1,0 +1,237 @@
+"""Telegram menus for installed components and optional component installation."""
+import asyncio
+from dataclasses import dataclass
+import html
+import json
+from pathlib import Path
+import secrets
+import subprocess
+import time
+
+from bot_keyboard import back, kb
+
+
+COMPONENTS = {
+    "awg2": "AmneziaWG 2.0",
+    "awg31": "AmneziaWG 3.1",
+    "vless": "VLESS Reality",
+    "page": "Страница подключения",
+    "home": "Заглушка",
+}
+
+
+def home_installed():
+    try:
+        style = json.loads(Path("/etc/az-hub/appearance.json").read_bytes())
+        return bool(style.get("site") or style.get("public"))
+    except (OSError, ValueError):
+        return False
+
+
+@dataclass(frozen=True)
+class Inventory:
+    standalone: bool
+    awg2: bool
+    third_version: str
+    parallel31: bool
+    vless: bool
+    hub: bool
+    page: bool
+    page_configured: bool
+    home: bool
+    wireguard: bool
+    openvpn: bool
+
+    def buttons(self):
+        entries = []
+        if not self.standalone:
+            entries.append(("⚙️ AntiZapret", "azcfg:menu"))
+        if self.awg2:
+            entries.append(("🛡 AmneziaWG 2.0", "component:2"))
+        if self.third_version:
+            entries.append(("🛡 AmneziaWG " + self.third_version, "component:3"))
+        if self.parallel31:
+            entries.append(("🛡 AmneziaWG 3.1", "parallel31:show"))
+        if self.vless:
+            entries.append(("🔐 VLESS", "vl:settings" if self.hub else "vl:menu"))
+        if self.page or self.page_configured:
+            entries.append(("🌐 Страница подключения", "component:page"))
+        if self.home:
+            entries.append(("🏠 Заглушка", "component:home"))
+        return entries
+
+    def missing(self):
+        present = dict(awg2=self.awg2, awg31=self.parallel31 or self.third_version == "3.1",
+                       vless=self.vless, page=self.page, home=self.home)
+        return [kind for kind in COMPONENTS if not present[kind]]
+
+
+async def call_installer(bundle, op, **params):
+    def call():
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-IB", str(bundle)],
+            input=json.dumps(dict(params, op=op)),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=195,
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+        )
+        return json.loads(proc.stdout)
+
+    try:
+        data = await asyncio.to_thread(call)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("Установщик не ответил. Проверьте результат в разделе «Компоненты».") from None
+    if data.get("error"):
+        raise ValueError(data["error"])
+    return data
+
+
+async def preview(message, state, kind, value, *, call):
+    await state.clear()
+    nav = back("component:list")
+    try:
+        plan = await call("plan", kind=kind, value=value)
+    except ValueError as exc:
+        return await message.answer(html.escape(str(exc)), reply_markup=kb([nav]))
+    nonce = secrets.token_hex(12)
+    text = plan.pop("text")
+    await state.update_data(component_pending=(nonce, int(time.time()), plan))
+    return await message.answer(
+        "🧩 <b>План установки</b>\n\n"
+        + html.escape(text)
+        + "\n\nДействующие профили сохранятся. При ошибке установленные пакеты и выпущенный сертификат могут остаться.",
+        parse_mode="HTML",
+        reply_markup=kb(
+            [
+                [("Установить в течение 2 минут", "component:apply:" + nonce)],
+                [("Отмена", "component:list")],
+            ]
+        ),
+    )
+
+
+async def typed_input(message, state, *, call):
+    kind = (await state.get_data()).get("component_kind")
+    if kind in COMPONENTS:
+        return await preview(message, state, kind, message.text.strip(), call=call)
+
+
+def install_action(action):
+    return action.startswith(("component:add:", "component:apply:")) or action == "component:status"
+
+
+async def install(c, state, action, *, owner, inventory, input_state, call, show):
+    if not owner:
+        return await show(c, "Устанавливать компоненты может только владелец бота.", kb([back()]))
+    pending = (await state.get_data()).get("component_pending")
+    await state.clear()
+    nav = back("component:list")
+    try:
+        if action.startswith("component:add:"):
+            kind = action.split(":")[-1]
+            installed = inventory()
+            if kind not in installed.missing():
+                raise ValueError("Компонент уже установлен или недоступен.")
+            if kind in ("page", "home") and (Path("/etc/az-subscription/base").is_file() or (kind == "home" and installed.page)):
+                return await preview(c.message, state, kind, "", call=call)
+            if kind == "home":
+                prompt = "Введите домен заглушки, например site.example.org. Потребуются HTTPS 443 и TCP 80 для сертификата."
+            elif kind == "page":
+                prompt = (
+                    "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
+                )
+            elif kind == "vless":
+                prompt = (
+                    "Введите домен или IPv4 входа. Порт TCP REALITY по умолчанию 443. "
+                    "Действующий HTTPS будет использован автоматически.\n\n"
+                    "Пример без нового сайта · vpn.example.org 443\n"
+                    "Создать также HTTPS-подписки на своём домене · vpn.example.org 443 8443"
+                )
+            else:
+                prompt = (
+                    "Введите домен или IPv4 входа. Два свободных UDP-порта подберутся автоматически. "
+                    "Можно указать свои, сначала AntiZapret, затем полный VPN.\n\nПример · vpn.example.org 25001 25002"
+                )
+            await state.set_state(input_state)
+            await state.update_data(component_kind=kind)
+            return await show(c, "🧩 <b>" + COMPONENTS[kind] + "</b>\n\n" + prompt, kb([nav]))
+        if action.startswith("component:apply:"):
+            if (
+                not pending
+                or action != "component:apply:" + pending[0]
+                or not 0 <= time.time() - pending[1] <= 120
+            ):
+                raise ValueError("Подтверждение устарело. Откройте план заново.")
+            await call("start", issued=pending[1], **pending[2])
+        elif action != "component:status":
+            return
+        result = await call("status")
+        icon = {"running": "⏳", "ok": "✅", "error": "⚠️"}.get(result["state"], "ℹ️")
+        return await show(
+            c,
+            icon + " " + html.escape(result["message"]),
+            kb([[("🔄 Обновить статус", "component:status")], nav]),
+        )
+    except ValueError as exc:
+        return await show(c, html.escape(str(exc)), kb([nav]))
+
+
+async def menu(c, action, installed, *, owner, bundle, show, home_menu):
+    entries = installed.buttons()
+    if action == "component:list":
+        stock = [
+            name
+            for name, present in (
+                ("WireGuard / AmneziaWG 1.5", installed.wireguard),
+                ("OpenVPN", installed.openvpn),
+            )
+            if present
+        ]
+        text = ["🧩 <b>Компоненты</b>"]
+        if stock:
+            text.append("Штатные протоколы · " + ", ".join(stock))
+        rows = [[entry] for entry in entries]
+        if owner:
+            if bundle.is_file():
+                missing = installed.missing()
+                text.append(
+                    "Перед установкой бот покажет план." if missing else "Все компоненты установлены."
+                )
+                rows.extend([("➕ " + COMPONENTS[k], "component:add:" + k)] for k in missing)
+                rows.append([("📋 Результат установки", "component:status")])
+            else:
+                text.append(
+                    "Обновите инструменты из каталога AZ-Hub · <code>bash install.sh --page-tools</code>"
+                )
+        return await show(c, "\n".join(text), kb(rows + [back()]))
+    if action not in {cb for _, cb in entries}:
+        return await show(c, "Компонент недоступен.", kb([back()]))
+    if action == "component:home":
+        return await home_menu(c)
+    if action == "component:page":
+        status = "🟢 Выдача включена" if installed.page else "⚪ Новая выдача недоступна"
+        text = (
+            "🌐 <b>Страница подключения</b>\n"
+            + status
+            + "\n\nОткройте карточку клиента и выберите «Общая страница подключения». "
+            "В ссылку войдут только выбранные подключения."
+            "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
+            "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
+        )
+        rows = [[("👥 Клиенты", "clients:menu")]]
+        if owner:
+            rows.insert(0, [("🎨 Оформление", "style:menu")])
+        return await show(c, text, kb(rows + [back("component:list")]))
+    third = action == "component:3"
+    suffix = ":3" if third else ""
+    version = installed.third_version if third else "2.0"
+    rows = [
+        [("👁 Текущая обфускация", "obf:show" + suffix)],
+        [("🛠 Сменить пресет", "reconf3:preset" if third else "reconf:preset:2")],
+        [("🎲 Новые сигнатуры", "obf:regen" + suffix)],
+    ]
+    if third and version == "3.0" and not installed.parallel31:
+        rows.append([("Перейти на 3.1 с заменой конфигов", "obf:31:on")])
+    return await show(c, "🛡 <b>AmneziaWG " + version + "</b>", kb(rows + [back("component:list")]))

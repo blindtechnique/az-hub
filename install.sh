@@ -21,6 +21,7 @@
 #   --vless-tools               статистика, Доктор и бот без обновления AWG
 #   --vless-settings            меню настроек или аргументы az-vless settings
 #   --vless-https               публикация подписок через HTTPS
+#   --vless-update --disconnect [файл Xray]  адресное завершение потоков (предварительная сборка)
 #   --vless-update              обновление модуля с --xray и --sha256
 #   --vless-remove              отключение модуля с сохранением состояния
 # Флаги слоя AmneziaWG:
@@ -109,6 +110,10 @@ case "${1:-}" in
         shift
         module="$(dirname "${BASH_SOURCE[0]}")/vless/manage.py"
         [[ -f "$module" ]] || { echo "Для VLESS запустите install.sh из полной копии проекта" >&2; exit 2; }
+        if [[ $action == update && ${1:-} == --disconnect ]]; then
+            shift
+            exec python3 -I "$(dirname "$module")/disconnect.py" "$@"
+        fi
         if [[ $# == 0 && -t 0 && ( -z $action || $action == settings ) ]]; then
             exec python3 "$(dirname "$module")/setup_vless.py" "${action:-install}"
         fi
@@ -753,7 +758,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     fi
     log "Установка бота…"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/awg_bot.py" "$DEST/bot/"
+    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_components,bot_doctor,bot_keyboard,client_card,client_devices,client_list,client_limits,awg_bot}.py "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
@@ -907,7 +912,7 @@ remove_bot_only() {
     systemctl disable --now awg-bot 2>/dev/null || true
     rm -f /etc/systemd/system/awg-bot.service
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/awg_bot.py"
+    rm -f "$DEST/bot/"{backup_restore,bot_components,bot_doctor,bot_keyboard,client_card,client_devices,client_list,client_limits,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }

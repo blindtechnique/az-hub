@@ -13,29 +13,38 @@ import io
 from pathlib import Path
 import tempfile
 import glob
-import gzip
-import hashlib
-import tarfile
-import zlib
 import html
 import json
 import os
 import re
 import secrets
 import shlex
-import shutil
 import socket
 import subprocess
 import sys
 import time
 from urllib.parse import parse_qs, urlsplit
 
+# The management installer also validates this entry point with isolated Python.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from client_card import (access_reason, budget_text, card_access, card_bytes,
+                         deletion_date, hub_profile, render_card)
+from bot_keyboard import back, kb, match_button
+from backup_restore import BackupRestore
+import bot_components
+import bot_doctor
+import client_devices
+import client_list
+import client_limits
+from client_list import CLIENTS_PER_PAGE, hub_list
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     Message, FSInputFile, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
@@ -46,7 +55,6 @@ ADMINS = {int(x) for x in os.environ.get("AWG_BOT_ADMINS", "").replace(" ", "").
 OWNER = next((int(x) for x in os.environ.get("AWG_BOT_ADMINS", "").split(",") if x.strip()), None)
 CLIENT_SH = os.environ.get("AWG_CLIENT_SH", "/usr/local/bin/awg-client")
 OBF_SH = os.environ.get("AWG_OBF_SH", "/usr/local/bin/awg-obfuscation")
-BACKUP_SH = os.environ.get("AWG_BACKUP_SH", "/usr/local/bin/awg-backup")
 UPSTREAM_SH = os.environ.get("AWG_UPSTREAM_CLIENT_SH", "/root/antizapret/client.sh")
 CLIENT_DIR = os.environ.get("AWG_CLIENT_DIR", "/opt/antizapret-awg/clients")
 OVPN_DIR = os.environ.get("AWG_OVPN_DIR", "/root/antizapret/client/openvpn")
@@ -75,7 +83,6 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PY = VENV_PY if os.path.exists(VENV_PY) else "python3"
 bot = Bot(TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
-_pending_restore = {}
 
 
 class Flow(StatesGroup):
@@ -633,19 +640,6 @@ async def watch_unit(c: CallbackQuery, unit: str, logfile: str, title: str,
 
 
 
-def match_button(text, action):
-    return InlineKeyboardButton(text="🟢 " + text, callback_data=action, style="success")
-
-
-def kb(rows) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [item if isinstance(item, InlineKeyboardButton) else InlineKeyboardButton(text=item[0], callback_data=item[1]) for item in row] for row in rows])
-
-
-def back(cb="menu:main"):
-    return [("⬅️ Назад", cb)]
-
-
 async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp: bool = False):
     """Редактировать текущее сообщение (жить одним сообщением). Если нельзя
     (текст не изменился / предыдущее — не текстовое после файла) — послать новое."""
@@ -692,32 +686,14 @@ def menu_header() -> str:
     return "🔐 <b>AZ-Hub</b>" + address + "\nГлавное меню"
 
 
-def home_installed():
-    try:
-        style = json.loads(Path("/etc/az-hub/appearance.json").read_bytes())
-        return bool(style.get("site") or style.get("public"))
-    except (OSError, ValueError):
-        return False
-
-
-def component_buttons():
-    entries = []
-    if not standalone_vless():
-        entries.append(("⚙️ AntiZapret", "azcfg:menu"))
-    l2, l3 = layers_available() if has_awg_layer() else (False, False)
-    if l2:
-        entries.append(("🛡 AmneziaWG 2.0", "component:2"))
-    if l3:
-        entries.append(("🛡 AmneziaWG " + primary_version(), "component:3"))
-    if has_parallel31():
-        entries.append(("🛡 AmneziaWG 3.1", "parallel31:show"))
-    if os.access(VLESS, os.X_OK):
-        entries.append(("🔐 VLESS", "vl:settings" if hub_script().is_file() else "vl:menu"))
-    if page_enabled(False) or Path("/etc/az-hub/page.json").exists():
-        entries.append(("🌐 Страница подключения", "component:page"))
-    if home_installed():
-        entries.append(("🏠 Заглушка", "component:home"))
-    return entries
+def component_inventory():
+    awg2, third = layers_available() if has_awg_layer() else (False, False)
+    return bot_components.Inventory(
+        standalone=standalone_vless(), awg2=awg2, third_version=primary_version() if third else "",
+        parallel31=has_parallel31(), vless=os.access(VLESS, os.X_OK), hub=hub_script().is_file(),
+        page=page_enabled(False), page_configured=Path("/etc/az-hub/page.json").exists(),
+        home=bot_components.home_installed(), wireguard=has_wireguard(), openvpn=has_openvpn(),
+    )
 
 
 def main_menu() -> InlineKeyboardMarkup:
@@ -734,191 +710,8 @@ def main_menu() -> InlineKeyboardMarkup:
     return kb(rows)
 
 
-COMPONENTS = {
-    "awg2": "AmneziaWG 2.0",
-    "awg31": "AmneziaWG 3.1",
-    "vless": "VLESS Reality",
-    "page": "Страница подключения",
-    "home": "Заглушка",
-}
-
-
 def component_bundle():
     return Path(STATS_PY).parent / "components.pyz"
-
-
-HUB_ARCHIVES = Path("/var/backups/az-hub")
-ARCHIVE_PART = 18 * 1024 * 1024  # Each part must also fit Telegram getFile.
-
-
-def write_backup_part(source, target, size):
-    with target.open("xb") as dst:
-        while size:
-            block = source.read(min(size, 1024 * 1024))
-            if not block:
-                raise OSError("Incomplete archive")
-            dst.write(block)
-            size -= len(block)
-
-
-async def send_hub_archive(c, path, digest, label="AZ-Hub"):
-    size = path.stat().st_size
-    count = (size + ARCHIVE_PART - 1) // ARCHIVE_PART
-    if not count:
-        raise OSError("Empty archive")
-    # Keep one private part on disk at a time. Never load a full backup into RAM.
-    with path.open("rb") as source, tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-        for i in range(count):
-            part = path
-            if count > 1:
-                part = Path(tmp, f"{path.name}.part{i+1:03}")
-                await asyncio.to_thread(write_backup_part, source, part, min(ARCHIVE_PART, size - source.tell()))
-            if not private_admin(c):
-                raise PermissionError("Administrator access revoked")
-            caption = label + " · " + path.name
-            if count > 1:
-                caption += f" · часть {i+1} из {count}\nСоберите все части по порядку перед восстановлением."
-            caption += "\nВнутри приватные ключи. Храните копию в защищённом месте."
-            caption += "\nSHA256 всего архива\n<code>" + digest + "</code>"
-            await bot.send_document(c.from_user.id, FSInputFile(part, filename=part.name),
-                                    caption=caption, parse_mode="HTML", request_timeout=300)
-            if count > 1:
-                part.unlink()
-                if i + 1 < count:
-                    await asyncio.sleep(1)
-    return count
-
-
-LABEL = {"hub": "AZ-Hub", "stock": "AntiZapret", "awg": "Прежний AWG"}
-RESTORE_ERRORS = (OSError, ValueError, EOFError, zlib.error, tarfile.TarError, TelegramAPIError, asyncio.TimeoutError, subprocess.TimeoutExpired)
-
-
-def bundle_cmd(action, *args):
-    return ["/usr/bin/python3", "-IB", str(component_bundle()), action, *map(str, args)]
-
-
-def recovery_guide(records, missing):
-    data = {k: (path.name, digest, (path.stat().st_size + ARCHIVE_PART - 1) // ARCHIVE_PART)
-            for k, (path, digest) in records.items()}
-    source = Path(__file__).resolve().parents[1] / "overlay/bin/restore_guide.py"
-    cmd = ([sys.executable, "-IB", str(source)] if source.is_file()
-           else bundle_cmd("hub-backup", "guide"))
-    result = subprocess.run(cmd, input=json.dumps(dict(records=data, missing=missing, versions=versions())).encode(),
-                            capture_output=True, timeout=30)
-    if result.returncode:
-        raise ValueError("Не удалось подготовить инструкцию")
-    return result.stdout.decode("utf-8")
-
-
-async def send_guide(c, records, missing):
-    text = await asyncio.to_thread(recovery_guide, records, missing)
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / ("restore.txt" if set(records) == {"stock", "hub"} else "instructions.txt")
-        path.write_text(text, encoding="utf-8")
-        if not private_admin(c):
-            raise PermissionError
-        await bot.send_document(c.from_user.id, FSInputFile(path, filename=path.name),
-                                caption=("Сохраните restore.txt вместе с обоими архивами. Мастер сам проверит их при переносе."
-                                         if path.name == "restore.txt" else "Инструкция для ручного восстановления."))
-
-
-async def make_archive(kind):
-    cmd = bundle_cmd("stock-backup") if kind == "stock" else bundle_cmd("hub-backup", "backup")
-    rc, out, _ = await asyncio.to_thread(run, cmd, timeout=300)
-    lines = out.splitlines()
-    path = Path(lines[-1]) if lines else Path()
-    prefix = "backup" if kind == "stock" else "hub"
-    if (rc or path.parent != HUB_ARCHIVES or not re.fullmatch(prefix + r"-[\w.-]+\.tar\.gz", path.name)
-            or path.is_symlink() or not path.is_file()):
-        raise ValueError("archive")
-    checksum = re.fullmatch(r"SHA256 ([0-9a-f]{64})", lines[-2]) if len(lines) >= 2 else None
-    return path, checksum[1] if checksum else ""
-
-
-async def deliver(c, kinds):
-    await show(c, "Готовлю копии. Дождитесь отчёта о доставке.", kb([back()]))
-    records, missing, report = {}, [], []
-    for kind in kinds:
-        if not private_admin(c):
-            return
-        try:
-            path, digest = await make_archive(kind)
-            if not digest:
-                raise ValueError("checksum")
-            records[kind] = path, digest
-            count = await send_hub_archive(c, path, digest, LABEL[kind])
-            report.append(f"✅ {LABEL[kind]} · отправлено файлов {count}")
-        except RESTORE_ERRORS:
-            missing.append(kind)
-            report.append(f"⚠️ {LABEL[kind]} · доставка не подтверждена. Проверьте копию на VPS.")
-            if kind == "stock" and kind not in records:
-                report.append("Проверьте штатный client.sh и поддержку unshare. Запасной вариант через SSH — "
-                              "<code>/root/antizapret/client.sh 8</code>.")
-        if kind in records:
-            report.append("<code>" + html.escape(str(records[kind][0])) + "</code>")
-    if not private_admin(c):
-        return
-    try:
-        await send_guide(c, records, missing)
-        report.append("Инструкция отправлена отдельным файлом.")
-    except RESTORE_ERRORS:
-        report.append("⚠️ Инструкция не доставлена. Сохраните суммы из подписей к архивам или запросите новый комплект.")
-    await c.message.answer("\n".join(report), parse_mode="HTML", reply_markup=kb([back("archive:save")]))
-    return await show(c, "Отчёт о доставке отправлен ниже.", kb([back()]))
-
-
-async def archive_menu(c, action):
-    if not private_admin(c):
-        return
-    available = component_bundle().is_file()
-    rows = []
-    if action.startswith(("archive:load:", "archive:apply:", "archive:check:")):
-        return await recovery_action(c, action)
-    if action == "archive:guide":
-        try:
-            await send_guide(c, {}, [])
-            text = "Инструкция отправлена в этот чат."
-        except RESTORE_ERRORS:
-            text = "Не удалось отправить инструкцию. Повторите позже."
-        return await show(c, text, kb([back("archive:restore")]))
-    if action in ("archive:create", "archive:send", "archive:stock", "archive:both"):
-        if not available:
-            return await show(c, "Обновите инструменты AZ-Hub.", kb([back()]))
-        if action != "archive:create":
-            return await deliver(c, {"archive:send": ["hub"], "archive:stock": ["stock"],
-                                     "archive:both": ["stock", "hub"]}[action])
-        try:
-            path, _ = await make_archive("hub")
-        except RESTORE_ERRORS:
-            return await show(c, "Не удалось создать копию. Проверьте сервер.", kb([back()]))
-        if private_admin(c):
-            return await show(c, "✅ Копия AZ-Hub на сервере\n<code>" + html.escape(str(path)) + "</code>", kb([back()]))
-        return
-    if action == "archive:save":
-        text = ("<b>Резервная копия</b>\nПолная копия включает два архива и restore.txt для переноса на новый VPS. "
-                "Мастер сам проверит оба архива по restore.txt. Архивы также остаются на сервере.\n\n"
-                "В Telegram попадут приватные ключи без пароля. Штатный архив содержит ключ центра "
-                "сертификации OpenVPN. Токен бота сохраните отдельно.")
-        if available:
-            rows.extend([[("📦 Оба архива и инструкция", "archive:both")],
-                         [("Только AntiZapret", "archive:stock")], [("Только AZ-Hub", "archive:send")],
-                         [("Сохранить AZ-Hub только на VPS", "archive:create")]])
-        if not standalone_vless():
-            rows.append([("Прежний архив AWG", "backup:run")])
-    else:
-        text = ("<b>Восстановление</b>\nВыберите копию этого сервера. Сначала проверю файлы и покажу план. "
-                "Для переезда, старых неподписанных или зашифрованных копий скачайте инструкцию. Пароли в чат не отправляйте.")
-        if available:
-            if resume_file(c.from_user.id).is_file():
-                rows.extend([[("Продолжить AZ-Hub", "archive:load:resume")],
-                             [("Отменить второй шаг", "archive:load:forget")]])
-            rows.extend([[("Оба архива · с перезагрузкой", "archive:load:both")],
-                         [("AntiZapret · с перезагрузкой", "archive:load:stock")],
-                         [("Только AZ-Hub", "archive:load:hub")]])
-        if not standalone_vless():
-            rows.append([("Прежний архив AWG", "archive:load:awg")])
-        rows.append([("📄 Инструкция и переезд", "archive:guide")])
-    return await show(c, text, kb(rows + [back()]))
 
 
 async def geo_menu(c, action):
@@ -944,117 +737,8 @@ async def geo_menu(c, action):
                       kb(rows))
 
 
-def missing_components():
-    l2, l3 = layers_available() if has_awg_layer() else (False, False)
-    present = dict(
-        awg2=l2,
-        awg31=has_parallel31() or (l3 and primary_version() == "3.1"),
-        vless=os.access(VLESS, os.X_OK),
-        page=page_enabled(False),
-        home=home_installed(),
-    )
-    return [k for k in COMPONENTS if not present[k]]
-
-
 async def component_call(op, **params):
-    def call():
-        proc = subprocess.run(
-            ["/usr/bin/python3", "-IB", str(component_bundle())],
-            input=json.dumps(dict(params, op=op)),
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=195,
-            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
-        )
-        return json.loads(proc.stdout)
-
-    try:
-        data = await asyncio.to_thread(call)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        raise ValueError("Установщик не ответил. Проверьте результат в разделе «Компоненты».") from None
-    if data.get("error"):
-        raise ValueError(data["error"])
-    return data
-
-
-async def component_preview(message, state, kind, value):
-    await state.clear()
-    nav = back("component:list")
-    try:
-        plan = await component_call("plan", kind=kind, value=value)
-    except ValueError as exc:
-        return await message.answer(html.escape(str(exc)), reply_markup=kb([nav]))
-    nonce = secrets.token_hex(12)
-    text = plan.pop("text")
-    await state.update_data(component_pending=(nonce, int(time.time()), plan))
-    return await message.answer(
-        "🧩 <b>План установки</b>\n\n"
-        + html.escape(text)
-        + "\n\nДействующие профили сохранятся. При ошибке установленные пакеты и выпущенный сертификат могут остаться.",
-        parse_mode="HTML",
-        reply_markup=kb(
-            [
-                [("Установить в течение 2 минут", "component:apply:" + nonce)],
-                [("Отмена", "component:list")],
-            ]
-        ),
-    )
-
-
-async def component_action(c, state, action):
-    if not private_admin(c) or c.from_user.id != OWNER:
-        return await show(c, "Устанавливать компоненты может только владелец бота.", kb([back()]))
-    pending = (await state.get_data()).get("component_pending")
-    await state.clear()
-    nav = back("component:list")
-    try:
-        if action.startswith("component:add:"):
-            kind = action.split(":")[-1]
-            if kind not in missing_components():
-                raise ValueError("Компонент уже установлен или недоступен.")
-            if kind in ("page", "home") and (Path("/etc/az-subscription/base").is_file() or (kind == "home" and page_enabled(False))):
-                return await component_preview(c.message, state, kind, "")
-            if kind == "home":
-                prompt = "Введите домен заглушки, например site.example.org. Потребуются HTTPS 443 и TCP 80 для сертификата."
-            elif kind == "page":
-                prompt = (
-                    "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
-                )
-            elif kind == "vless":
-                prompt = (
-                    "Введите домен или IPv4 входа. Порт TCP REALITY по умолчанию 443. "
-                    "Действующий HTTPS будет использован автоматически.\n\n"
-                    "Пример без нового сайта · vpn.example.org 443\n"
-                    "Создать также HTTPS-подписки на своём домене · vpn.example.org 443 8443"
-                )
-            else:
-                prompt = (
-                    "Введите домен или IPv4 входа. Два свободных UDP-порта подберутся автоматически. "
-                    "Можно указать свои, сначала AntiZapret, затем полный VPN.\n\nПример · vpn.example.org 25001 25002"
-                )
-            await state.set_state(Flow.component_input)
-            await state.update_data(component_kind=kind)
-            return await show(c, "🧩 <b>" + COMPONENTS[kind] + "</b>\n\n" + prompt, kb([nav]))
-        if action.startswith("component:apply:"):
-            if (
-                not pending
-                or action != "component:apply:" + pending[0]
-                or not 0 <= time.time() - pending[1] <= 120
-            ):
-                raise ValueError("Подтверждение устарело. Откройте план заново.")
-            await component_call("start", issued=pending[1], **pending[2])
-        elif action != "component:status":
-            return
-        result = await component_call("status")
-        icon = {"running": "⏳", "ok": "✅", "error": "⚠️"}.get(result["state"], "ℹ️")
-        return await show(
-            c,
-            icon + " " + html.escape(result["message"]),
-            kb([[("🔄 Обновить статус", "component:status")], nav]),
-        )
-    except ValueError as exc:
-        return await show(c, html.escape(str(exc)), kb([nav]))
+    return await bot_components.call_installer(component_bundle(), op, **params)
 
 
 STYLE_FIELDS = dict(
@@ -1191,65 +875,6 @@ async def style_action(c, state, action):
         return await show(c, html.escape(str(e)), kb([back("component:page")]))
 
 
-async def component_menu(c, action):
-    entries = component_buttons()
-    if action == "component:list":
-        stock = [
-            name
-            for name, present in (
-                ("WireGuard / AmneziaWG 1.5", has_wireguard()),
-                ("OpenVPN", has_openvpn()),
-            )
-            if present
-        ]
-        text = ["🧩 <b>Компоненты</b>"]
-        if stock:
-            text.append("Штатные протоколы · " + ", ".join(stock))
-        rows = [[entry] for entry in entries]
-        if getattr(getattr(c, "from_user", None), "id", None) == OWNER:
-            if component_bundle().is_file():
-                missing = missing_components()
-                text.append(
-                    "Перед установкой бот покажет план." if missing else "Все компоненты установлены."
-                )
-                rows.extend([("➕ " + COMPONENTS[k], "component:add:" + k)] for k in missing)
-                rows.append([("📋 Результат установки", "component:status")])
-            else:
-                text.append(
-                    "Обновите инструменты из каталога AZ-Hub · <code>bash install.sh --page-tools</code>"
-                )
-        return await show(c, "\n".join(text), kb(rows + [back()]))
-    if action not in {cb for _, cb in entries}:
-        return await show(c, "Компонент недоступен.", kb([back()]))
-    if action == "component:home":
-        return await home_menu(c)
-    if action == "component:page":
-        status = "🟢 Выдача включена" if page_enabled(False) else "⚪ Новая выдача недоступна"
-        text = (
-            "🌐 <b>Страница подключения</b>\n"
-            + status
-            + "\n\nОткройте карточку клиента и выберите «Общая страница подключения». "
-            "В ссылку войдут только выбранные подключения."
-            "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
-            "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
-        )
-        rows = [[("👥 Клиенты", "clients:menu")]]
-        if getattr(getattr(c, "from_user", None), "id", None) == OWNER:
-            rows.insert(0, [("🎨 Оформление", "style:menu")])
-        return await show(c, text, kb(rows + [back("component:list")]))
-    third = action == "component:3"
-    suffix = ":3" if third else ""
-    version = primary_version() if third else "2.0"
-    rows = [
-        [("👁 Текущая обфускация", "obf:show" + suffix)],
-        [("🛠 Сменить пресет", "reconf3:preset" if third else "reconf:preset:2")],
-        [("🎲 Новые сигнатуры", "obf:regen" + suffix)],
-    ]
-    if third and version == "3.0" and not has_parallel31():
-        rows.append([("Перейти на 3.1 с заменой конфигов", "obf:31:on")])
-    return await show(c, "🛡 <b>AmneziaWG " + version + "</b>", kb(rows + [back("component:list")]))
-
-
 def upd_menu() -> InlineKeyboardMarkup:
     return kb([
         [("🔎 Проверить обновления", "upd:check")],
@@ -1332,150 +957,6 @@ SVC_TITLE = {
 }
 SVC_TAG = {"antizapret": "🌐", "vpn": "🔒", "antizapret3": "🌐³", "vpn3": "🔒³", "antizapret31": "🌐³·¹", "vpn31": "🔒³·¹"}
 
-# Сколько клиентов на страницу списка. Десять умещаются на экран телефона
-# целиком, вместе с навигацией и «Назад».
-CLIENTS_PER_PAGE = 10
-
-
-def render_doctor(out: str, err: str = "") -> str:
-    """awg-doctor --json → аккуратный экран в стиле остальных.
-
-    Сырой вывод скрипта в чат не годится: там ANSI-раскраска, которая в Telegram
-    превращается в мусор вида «[1;32m», и никакой структуры. Поэтому берём JSON
-    и рисуем сами — разделы жирным, статусы кружками, итог отдельной строкой.
-    """
-    try:
-        data = json.loads(out)
-    except (ValueError, TypeError):
-        # скрипт не смог даже стартовать (слой не установлен и т.п.)
-        msg = (err or out or "").strip() or "не удалось получить результат"
-        return f"🩺 <b>Диагностика</b>\n\n{html.escape(msg[:1500])}"
-
-    icon = {"OK": "🟢", "FAIL": "🔴", "WARN": "🟡", "INFO": "ℹ️"}
-    lines, first = [], True
-    for ch in data.get("checks", []):
-        st, text = ch.get("status", ""), html.escape(ch.get("text", ""))
-        if st == "SECTION":
-            lines.append(("" if first else "\n") + f"<b>{text}</b>")
-            first = False
-        else:
-            lines.append(f"{icon.get(st, '•')} {text}")
-
-    problems = data.get("problems", 0)
-    total = sum(1 for ch in data.get("checks", []) if ch.get("status") in ("OK", "FAIL", "WARN"))
-    warns = sum(1 for ch in data.get("checks", []) if ch.get("status") == "WARN")
-    if problems:
-        tail = f"🔴 <b>Проблем: {problems}</b> из {total} проверок"
-    elif warns:
-        tail = f"🟡 <b>Есть замечания</b> · {warns}"
-    elif not total:
-        tail = "Нет активных проверок."
-    else:
-        tail = f"🟢 <b>Всё в порядке</b> · пройдено проверок {total}"
-    return "🩺 <b>Диагностика</b>\n" + tail + "\n\n" + "\n".join(lines)
-
-
-# Paging must never repeat a deep probe. Keep only recent reports in memory.
-_doctor_reports = {}
-
-
-def doctor_lines(line):
-    """Split long escaped diagnostic lines without breaking tags or entities."""
-    match = re.fullmatch(r"( *)(?:<(b|i)>(.*)</\2>)", line)
-    prefix, suffix = "", ""
-    if match:
-        indent, tag, line = match.groups()
-        prefix, suffix = indent + "<" + tag + ">", "</" + tag + ">"
-    while len(line) > 960:
-        cut = 960
-        amp = line.rfind("&", 950, cut)
-        if amp >= 0 and ";" not in line[amp:cut]:
-            cut = amp
-        yield prefix + line[:cut] + suffix
-        line = line[cut:]
-    yield prefix + line + suffix
-
-
-def doctor_pages(body):
-    header, _, details = body.partition("\n\n")
-    pages, lines, section = [], [], ""
-    limit = 12
-    for raw in details.splitlines():
-        if not raw:
-            continue
-        heading = raw.startswith("<b>") and raw.endswith("</b>")
-        for line in doctor_lines(raw):
-            if lines and (len(lines) >= limit - int(heading) or
-                          len("\n".join(lines)) + len(line) > 1500):
-                pages.append(header + "\n\n" + "\n".join(lines))
-                lines = [section] if section and not heading else []
-            if heading:
-                section = line
-            lines.append(line)
-    if lines or not pages:
-        pages.append(header + "\n\n" + "\n".join(lines))
-    return pages
-
-
-def doctor_view(token, index):
-    _, _, pages, rows, stamp = _doctor_reports[token]
-    nav = []
-    if index:
-        nav.append(("◀ Предыдущая", f"doctor:page:{token}:{index-1}"))
-    if index + 1 < len(pages):
-        nav.append(("Следующая ▶", f"doctor:page:{token}:{index+1}"))
-    text = pages[index] + f"\n\n<i>Страница {index+1} из {len(pages)} · проверено {stamp}</i>"
-    return text, kb([nav, *rows])
-
-
-def doctor_report(chat, body, rows):
-    pages = doctor_pages(body)
-    stamp = time.strftime("%H:%M:%S")
-    if len(pages) == 1:
-        return pages[0] + f"\n\n<i>проверено {stamp}</i>", kb(rows)
-    now = time.monotonic()
-    for key, report in list(_doctor_reports.items()):
-        if report[1] <= now:
-            del _doctor_reports[key]
-    while len(_doctor_reports) >= 24:
-        del _doctor_reports[next(iter(_doctor_reports))]
-    token = secrets.token_hex(6)
-    _doctor_reports[token] = (chat, now + 900, pages, rows, stamp)
-    return doctor_view(token, 0)
-
-
-async def doctor_turn(c, data):
-    match = re.fullmatch(r"doctor:page:([0-9a-f]{12}):([0-9]{1,6})", data)
-    report = _doctor_reports.get(match[1]) if match else None
-    if (not report or report[0] != c.message.chat.id or report[1] <= time.monotonic()
-            or int(match[2]) >= len(report[2])):
-        return await show(c, "Этот отчёт больше недоступен. Запустите проверку заново.",
-                          kb([[("🩺 Диагностика", "doctor:run")], back()]))
-    return await show(c, *doctor_view(match[1], int(match[2])))
-
-
-async def show_doctor(c, body, rows):
-    return await show(c, *doctor_report(c.message.chat.id, body, rows))
-
-
-def render_selftest(out: str) -> str:
-    """awg-selftest → тот же стиль: файл строкой, замечания под ним."""
-    body = []
-    for ln in (out or "").splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        if s.startswith("✓"):
-            body.append("🟢 " + html.escape(s[1:].strip()))
-        elif s.startswith("✗"):
-            body.append("🔴 " + html.escape(s[1:].strip()))
-        elif s.startswith(("конфигов с проблемами", "проверено")):
-            body.append("\n<b>" + html.escape(s) + "</b>")
-        else:
-            body.append("   <i>" + html.escape(s) + "</i>")
-    if not body:
-        body = ["клиентских конфигов не найдено"]
-    return "📄 <b>Проверка выдаваемых конфигов</b>\n\n" + "\n".join(body)
 
 
 def clients_menu(*, installed_only=False) -> InlineKeyboardMarkup:
@@ -1586,7 +1067,7 @@ async def send_awg_files(chat: int, svc: str, name: str):
     with tempfile.TemporaryDirectory() as tmp:
         base = os.path.join(tmp, f"{svc}-{name}")
         conf = base + "-am.conf"
-        rc, _, _ = run([sys.executable, EXPORT_PY, original.as_posix(), "--name", f"{svc}-{name}",
+        rc, _, _ = await asyncio.to_thread(run, [sys.executable, EXPORT_PY, original.as_posix(), "--name", f"{svc}-{name}",
                         "--outdir", tmp, "--snapshot"])
         if rc or not os.path.isfile(conf) or not os.path.isfile(base + ".vpn"):
             await bot.send_message(chat, "Не удалось проверить экспорт. Запустите awg-client repair-exports.")
@@ -1778,7 +1259,7 @@ async def send_ovpn_files(chat: int, name: str):
 async def cmd_start(m: Message, state: FSMContext):
     if not is_admin(m.chat.id):
         return await m.answer("⛔️ Доступ запрещён.")
-    drop_restore(m.chat.id)
+    archives.drop_restore(m.chat.id)
     await state.clear()
     await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
 
@@ -1825,14 +1306,10 @@ async def style_input(m: Message, state: FSMContext):
             await style_plan(m, state, key, m.text.strip())
 
 
-@dp.message(Flow.component_input,F.text)
-async def component_input(m: Message,state: FSMContext):
-    if not private_admin(m) or m.from_user.id != OWNER:
-        return
-    kind=(await state.get_data()).get("component_kind")
-    if kind not in COMPONENTS:
-        return
-    await component_preview(m,state,kind,m.text.strip())
+@dp.message(Flow.component_input, F.text)
+async def component_input(m: Message, state: FSMContext):
+    if private_admin(m) and m.from_user.id == OWNER:
+        return await bot_components.typed_input(m, state, call=component_call)
 
 
 @dp.message(Flow.name, F.text)
@@ -1950,12 +1427,14 @@ VLESS = "/usr/local/bin/az-vless"
 async def vl_call(*args):
     command = [VLESS, *args]
     if args and args[0] == "online":
-        rc, out, err = await asyncio.to_thread(run, command + ["--last"])
+        rc, out, err = await asyncio.to_thread(run, command + ["--last"], timeout=4)
         if not rc:
             return json.loads(out)
         if "--last" not in (err or ""):
             raise RuntimeError("VLESS")
-    rc, out, _ = await asyncio.to_thread(run, command)
+        rc, out, _ = await asyncio.to_thread(run, command, timeout=3)
+    else:
+        rc, out, _ = await asyncio.to_thread(run, command)
     if rc:
         raise RuntimeError("VLESS")
     return json.loads(out) if out else None
@@ -2118,18 +1597,22 @@ async def vl_name(m: Message, state: FSMContext):
         return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu())
     await m.answer("Клиент создан. Полный VPN можно получить отдельно в карточке клиента.",
                    reply_markup=kb([[("Открыть клиента", "vl:user:" + parts[0])], back("vl:menu")]))
+    await deliver_new_vless(m, parts[0])
+
+
+async def deliver_new_vless(m, name):
     try:
         try:
-            sent = await vl_page_link(m, parts[0], "az")
+            sent = await vl_page_link(m, name, "az")
         except RuntimeError:
             sent = False  # Older CLI without --page.
-        if not sent and not await vl_default(m, parts[0]):
+        if not sent and not await vl_default(m, name):
             await m.answer("Подписка Happ недоступна. Отправляю профиль AntiZapret.")
-            await vl_send(m, parts[0])
+            await vl_send(m, name)
     except (RuntimeError, ValueError, OSError):
         await m.answer("Клиент уже создан. Проверьте выдачу в его карточке.")
     finally:
-        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(parts[0], "vless"))
+        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "vless"))
 
 
 VL_FIELDS = {
@@ -2218,18 +1701,8 @@ async def vl_preview(message, *args):
 
 @dp.message(Flow.vless_probe, F.text)
 async def vl_probe_input(m: Message, state: FSMContext):
-    if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
-        return
-    domain = m.text.strip().lower()
-    nav = kb([back("vl:doctor")])
-    if len(domain) > 253 or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}", domain):
-        return await m.answer("Введите только домен, например youtube.com", reply_markup=nav)
-    await state.clear()
-    _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only",
-                                                "--json", "--vless-domain", domain])
-    text, nav = doctor_report(m.chat.id, f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err),
-                              [back("vl:doctor")])
-    await m.answer(text, parse_mode="HTML", reply_markup=nav)
+    if private_admin(m):
+        return await bot_doctor.probe_input(m, state, run=run)
 
 
 @dp.message(Flow.vless_setting, F.text)
@@ -2402,6 +1875,8 @@ async def vl_addresses(name):
 
 def vl_status(info):
     reasons = []
+    if info.get("paused"):
+        reasons.append("пауза в общей карточке")
     if info.get("expired"):
         reasons.append("срок истёк")
     if info.get("exhausted"):
@@ -2521,13 +1996,8 @@ async def vl_menu(c, state, action, parent=None):
         if op == "add":
             await state.set_state(Flow.vless_name)
             return await show(c, "Введите имя. Для временного клиента добавьте срок в днях, например ivan 7.", nav)
-        if op == "probe":
-            await state.set_state(Flow.vless_probe)
-            return await show(c, "Введите домен из своего списка AntiZapret. Проверим выдачу Fake IP и соединение по TCP 443.",
-                              kb([back("vl:doctor")]))
-        if op == "doctor":
-            _, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--vless-only", "--json"])
-            return await show_doctor(c, render_doctor(out, err), [[("Проверить Fake IP", "vl:probe")], back("vl:menu")])
+        if op in ("doctor", "probe"):
+            return await bot_doctor.vless_menu(c, state, op, probe_state=Flow.vless_probe, run=run, show=show)
         if op == "confirm":
             await vl_call("confirm", name, str(c.from_user.id))
             saved = "✅ Изменения сохранены."
@@ -2582,8 +2052,8 @@ async def vl_menu(c, state, action, parent=None):
                       if op == "renew" else
                       "Введите общий лимит в ГБ для обоих режимов, например 10 или 0,5. "
                       "Учитываются оба направления с момента включения лимита. Изменение объёма сохраняет расход. "
-                      "0 снимает лимит. Проверка примерно каждые 15 секунд. При исчерпании блокируются новые "
-                      "подключения. Открытые потоки могут продолжать передачу.")
+                      "0 снимает лимит. Проверка примерно каждые 15 секунд. При исчерпании доступ закрывается. "
+                      "Завершение открытых соединений зависит от сборки Xray.")
             return await show(c, prompt, kb([back("vl:user:" + name)]))
         if op.startswith("tls-") and op[4:] in ("xhttp", *VL_XHTTP_LINKS, *VL_XHTTP_FILES):
             return await vl_xhttp(c, op[4:], name, tls=True)
@@ -2692,7 +2162,7 @@ async def vl_menu(c, state, action, parent=None):
             rows.insert(0, [("🔗 Страница подключения", "vl:connect:" + name)])
         if modern:
             rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
-            rows.append([("📅 Срок и продление", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
+            rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
             if info.get("limit"):
                 used = info["up"] + info["down"]
                 lines.append(f"Расход лимита · {_human_bytes(used)} из {_human_bytes(info['limit'])}")
@@ -2784,7 +2254,7 @@ def save_admins(actor, target, add):
     ADMINS.clear()
     ADMINS.update(updated)
     os.environ["AWG_BOT_ADMINS"] = value
-    drop_restore(target)
+    archives.drop_restore(target)
     _azcfg_edit.pop(target, None)
 
 
@@ -2851,107 +2321,12 @@ async def hub_call(op, key="", arg="", confirm=""):
         python = "/usr/bin/python3" if op in ("share", "repair-quic") else sys.executable
         proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
                               input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
-                              capture_output=True, text=True, timeout=900 if op.startswith("device-") else 15, env=env)
+                              capture_output=True, text=True, timeout=900 if op.startswith("device-") else 75 if op in ("access","budget") else 15, env=env)
         data = json.loads(proc.stdout)
         if proc.returncode:
             raise ValueError(data.get("error", "Реестр недоступен"))
         return data
     return await asyncio.to_thread(call)
-
-
-def hub_list(data, page=0, query="", parent=""):
-    items = data["clients"]
-    current = next((item for item in items if item["id"] == parent), None)
-    if parent and not current:
-        raise ValueError("Карточка изменилась")
-    if current:
-        items = [item for item in items if item["id"] != parent]
-        items.sort(key=lambda item: not bool(set(current["names"]) & set(item["names"])))
-    if query:
-        items = [item for item in items if query.casefold() in
-                 (item["name"] + " " + item["description"]).casefold()]
-    pages = max(1, (len(items)+CLIENTS_PER_PAGE-1)//CLIENTS_PER_PAGE)
-    page = max(0, min(page, pages-1))
-    prefix = "hub:pick:" + parent + ":" if parent else "hub:page:"
-    rows = [] if parent else [[("➕ Создать", "hub:new"), ("🔍 Найти", "hub:search")]]
-    counts = {}
-    numbers = {}
-    for item in data["clients"]:
-        name = item["name"][:64]
-        counts[name] = counts.get(name, 0)+1
-        numbers[item["id"]] = counts[name]
-    for item in items[page*CLIENTS_PER_PAGE:(page+1)*CLIENTS_PER_PAGE]:
-        same = current and set(current["names"]) & set(item["names"])
-        name = item["name"][:64]
-        suffix = f' · {numbers[item["id"]]}' if counts[name] > 1 else ""
-        label = ("Совпадает имя · " if same else "") + name + suffix
-        action = "hub:merge:" + parent + ":" if parent else "hub:card:"
-        rows.append([match_button(label[:90], action + item["id"]) if same else (label[:90], action + item["id"])])
-    if pages > 1:
-        rows.append([("⬅️", prefix + str((page-1) % pages)), (f"{page+1}/{pages}", prefix + str(page)),
-                     ("➡️", prefix + str((page+1) % pages))])
-    if query:
-        rows.append([("Все клиенты", "clients:menu")])
-    rows.append(back("hub:card:" + parent if parent else "menu:main"))
-    text = ("Выберите карточку для объединения с <b>" + html.escape(current["name"][:100]) + "</b>."
-            "\nСовпадения по имени показаны первыми. Дальше можно проверить состав." if parent else
-            f'👥 <b>Клиенты</b> · {len(items)}' + ("\nРезультаты поиска" if query else ""))
-    if not items:
-        text += "\nНет подходящих записей."
-    if data["issues"]:
-        text += "\n⚠️ Часть записей требует проверки. Подробности в CLI."
-    return text, kb(rows)
-
-
-def hub_profile(row):
-    archive = " · архив" if row.get("certificate_record", "V") != "V" else ""
-    return (row["name"] or "Без имени") + " · " + row["label"] + archive
-
-
-def card_bytes(value):
-    n = float(value)
-    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"):
-        if n < 1024 or unit == "ПБ":
-            return f"{n:.1f}".removesuffix(".0").replace(".", ",") + " " + unit
-        n /= 1024
-
-
-def card_age(seen, now):
-    if not seen:
-        return "время неизвестно"
-    delta = max(0, now - int(seen))
-    if delta < 60:
-        return "меньше минуты назад"
-    if delta < 3600:
-        return f"{delta//60} мин назад"
-    if delta < 86400:
-        return f"{delta//3600} ч назад"
-    return time.strftime("%d.%m.%Y", time.gmtime(seen))
-
-
-def card_access(row, now):
-    from datetime import datetime, timezone
-    end = row.get("expires", 0)
-    if row["service"] == "ovpn":
-        try:
-            fmt = "%Y%m%d%H%M%SZ" if len(end) == 15 else "%y%m%d%H%M%SZ"
-            end = datetime.strptime(end, fmt).replace(tzinfo=timezone.utc).timestamp()
-        except (ValueError, TypeError, OverflowError):
-            end = None
-    if row.get("certificate_record", "V") != "V":
-        reason = "архивный сертификат"
-    elif end and end <= now:
-        reason = "срок истёк"
-    elif row.get("exhausted"):
-        reason = "лимит исчерпан"
-    elif end is None or (row.get("limit_bytes") and row.get("exhausted") is None):
-        reason = "статус неизвестен"
-    else:
-        reason = ""
-    date = ("Срок неизвестен" if end is None else
-            time.strftime("До %d.%m.%Y", time.gmtime(end)) if end else "Без ограничения срока")
-    limit = row.get("limit_bytes", 0)
-    return reason, date, ("Лимит " + card_bytes(limit) if limit else "Без лимита трафика")
 
 
 async def card_presence(row, info):
@@ -2967,7 +2342,7 @@ async def card_presence(row, info):
         except (RuntimeError, ValueError, OSError, KeyError, TypeError, asyncio.TimeoutError):
             pass
     elif row["service"] == "ovpn" and row["name"] and row.get("certificate_record") == "V":
-        sessions = ovpn_sessions(row["name"])
+        sessions = await asyncio.to_thread(ovpn_sessions, row["name"])
         if sessions is not None:
             online = bool(sessions)
             addresses.extend(dict(ip=s[1], live=True) for s in sessions)
@@ -2976,144 +2351,36 @@ async def card_presence(row, info):
     return online, addresses
 
 
-def card_traffic(profiles, traffic):
-    lines = ["", "📊 <b>Трафик</b>"]
-    totals = {}
-    counters = []
-    for row in profiles:
-        info = traffic.get(row["ref"], {})
-        if "up" not in info:
-            continue
-        proto = row["protocol"]
-        totals[proto] = totals.get(proto, 0) + info["total"]
-        counters.append(info)
-    if counters:
-        for title, prefix in (("Всего", ""), ("Сегодня", "today_")):
-            if all(prefix + "up" in item for item in counters):
-                down, up = (card_bytes(sum(item[prefix + k] for item in counters)) for k in ("down", "up"))
-                lines.append(f"{title}    ↓ {down}    ↑ {up}")
-            else:
-                lines.append(title + "    Нет данных")
-        lines.append("<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>")
-        lines.append("")
-        lines.extend(f"{proto}    {card_bytes(n)}" for proto, n in totals.items())
-    else:
-        lines.append("Нет накопленной статистики")
-    if any(row["service"] == "ovpn" for row in profiles):
-        lines.append("OpenVPN · текущие сессии в профиле, в итог не входят")
-    if counters and any(row["service"] != "ovpn" and "up" not in traffic.get(row["ref"], {}) for row in profiles):
-        lines.append("Итог только по подключениям с данными")
-    return lines
+CARD_PRESENCE_TIMEOUT = 8
 
 
 async def hub_card(card):
-    key = card["id"]
-    now = int(time.time())
-    notes = html.escape(card["description"])
-    lines = ["👤 <b>" + html.escape(card["name"][:120]) + "</b>", ""]
     traffic = card.get("traffic", {})
-    profiles, rows, links, addresses, states, conditions = [], [], [], {}, [], []
-    for source in card["profiles"]:
-        proto, _, mode = source["label"].partition(" · ")
-        if proto.startswith("AWG "):
-            proto = "AmneziaWG " + proto[4:]
-        prefix = (source["name"] + " · " if len(card["names"]) > 1 and source["name"] else "")
-        if source.get("device"):
-            prefix = card["devices"][source["device"]]["label"] + " · "
-        title = prefix + proto
-        mode = "Полный VPN" if mode == "VPN" else mode
-        button = title + (" · " + mode if mode else "")
-        ref = source["ref"]
-        profiles.append(dict(source, protocol=html.escape(proto)))
-        reason, date, limit = card_access(source, now)
-        conditions.append((reason, date, limit))
-        online, recent = await card_presence(source, traffic.get(ref, {}))
-        states.append(online)
-        dot = "🟢 " if online else "⚪ " if online is False else ""
-        if not source.get("device"):
-            rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
-        for item in recent:
-            ip = item["ip"]
-            old = addresses.get(ip, {})
-            rank = (bool(item.get("live")), int(item.get("seen") or 0))
-            if ip:
-                addresses[ip] = dict(rank=max(rank, old.get("rank", (False, 0))),
-                                     location=item.get("location") or old.get("location", ""))
-        mark = "✅" if not reason else "❔" if reason == "статус неизвестен" else "⏸"
-        extra = " · " + reason if reason else ""
-        modes = ("AntiZapret", "Полный VPN") if source["service"] == "vless" else (mode,)
-        labels = [f"{mark} " + html.escape(title + (" · " + m if m else "")) + extra for m in modes]
-        links.append((labels, date, limit))
+    slots = asyncio.Semaphore(3)
 
-    reasons = [r for r, _, _ in conditions]
-    if not conditions:
-        lines.append("Нет доступных профилей")
-    elif not any(reasons):
-        lines.append("🟢 Доступ открыт")
-    elif "статус неизвестен" in reasons:
-        lines.append("❔ Доступ известен не для всех подключений")
-    elif all(reasons):
-        lines.append("⏸ Доступ приостановлен")
-    else:
-        lines.append("🟡 Доступ открыт частично")
-    dates = {d for _, d, _ in conditions}
-    limits = {v for _, _, v in conditions}
-    if len(dates) == 1:
-        lines.append("📅 " + next(iter(dates)))
-    else:
-        lines.append("📅 Сроки указаны у подключений")
-    limited = [r for r in profiles if r.get("limit_bytes")]
-    per_limit = bool(limited) and sum(r["service"] == "vless" for r in profiles) > 1
-    if len(limits) == 1 and not per_limit:
-        lines.append("📦 " + next(iter(limits)))
-    elif limited and not per_limit:
-        lines.append("📦 Лимит " + card_bytes(limited[0]["limit_bytes"]) + " · VLESS")
-    elif conditions:
-        lines.append("📦 Лимиты указаны у подключений")
-    if any(states):
-        lines.append("🟢 Онлайн")
-    elif None in states:
-        lines.append("⚪ Активность известна не для всех подключений" if len(states) > 1 else "⚪ Активность неизвестна")
-    else:
-        lines.append("⚪ Офлайн")
-    if notes:
-        lines.extend(["", notes, "<i>" + ("Видно на странице подключения" if card["public"] else
-                                         "Только для администратора") + "</i>"])
-    if card["missing"]:
-        lines.append("⚠️ Часть профилей отсутствует. Проверьте установку.")
-    lines.extend(card_traffic(profiles, traffic))
-    lines.extend(["", "🌐 <b>Последние IP</b>"])
-    if not addresses:
-        lines.append("Нет данных")
-    for ip in sorted(addresses, key=lambda k: addresses[k]["rank"], reverse=True)[:5]:
-        live, seen = addresses[ip]["rank"]
-        location = html.escape(addresses[ip]["location"][:100])
-        lines.extend(["<code>" + html.escape(ip) + "</code>",
-                      (location + " · " if location else "") + ("сейчас" if live else card_age(seen, now)), ""])
-    if lines[-1]:
-        lines.append("")
-    lines.append("🔌 <b>Подключения</b>")
-    for labels, date, limit in links:
-        details = ([date] if len(dates) > 1 else []) + ([limit] if per_limit else [])
-        block = labels + ([" · ".join(details)] if details else [])
-        if len(html.unescape("\n".join(lines + block))) > 3850:
-            lines.append("Остальные подключения доступны по кнопкам ниже.")
-            break
-        lines.extend(block)
-    rows.append([("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)])
-    rows.extend([[("➕ Добавить протокол", "hub:new:" + key)],
-                 [("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")]])
-    if page_enabled(False) or card.get("shared"):
-        rows.append([("🔗 Общая страница подключения", "hub:sharing:" + key)])
-    if card["public"] or notes and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
-        rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
-                     ("Показать на странице", "hub:publish:" + key)])
-    if len(card["profiles"]) > 1:
-        rows.append([("Отделить профиль", "hub:split:" + key)])
-    if card["missing"]:
-        rows.append([("Отвязать отсутствующие профили", "hub:forget:" + key)])
-    rows.extend([[("🔄 Обновить", "hub:card:" + key)], [("⬅️ К списку", "clients:menu")]])
-    return "\n".join(lines), kb(rows)
+    async def presence(row):
+        async with slots:
+            return await card_presence(row, traffic.get(row["ref"], {}))
+
+    profiles = card["profiles"]
+    tasks = [asyncio.create_task(presence(row)) for row in profiles]
+    try:
+        if tasks:
+            await asyncio.wait(tasks, timeout=CARD_PRESENCE_TIMEOUT)
+        statuses = []
+        for row, task in zip(profiles, tasks):
+            if task.done():
+                statuses.append(task.result())
+            else:
+                cached = traffic.get(row["ref"], {})
+                statuses.append((cached.get("online"), cached.get("recent", [])))
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    text, rows = render_card(card, statuses, page_available=page_enabled(False))
+    return text, kb(rows)
 
 
 async def hub_plan(state, op, key, arg=""):
@@ -3131,6 +2398,13 @@ async def hub_plan(state, op, key, arg=""):
         if op == "detach":
             lines.append("Отдельная карточка будет без описания.")
     lines.append("\nОписание после сохранения\n" + (html.escape(plan["description"]) or "Нет описания"))
+    if plan.get("delete_at") and op in ("merge","detach"):
+        lines.append("⚠️ Без продления все затронутые профили, включая присоединённые, будут удалены "
+                     + deletion_date(plan["delete_at"]))
+    if plan.get("budget_merge"):
+        lines.append("После объединения расход сложится. " + budget_text(plan["budget_merge"]))
+    if plan.get("pause_detached"):
+        lines.append("Расход останется в исходной карточке. Отделённый профиль встанет на паузу. Задайте ему свой лимит перед возобновлением.")
     if plan.get("revoke_shared"):
         lines.append("Общие страницы этих карточек и ссылки на файлы WG, AWG и OpenVPN будут отключены.")
     lines.append("Текст увидят владельцы общей страницы и отдельных страниц VLESS этой карточки."
@@ -3150,17 +2424,29 @@ async def hub_input(m: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("hub_edit")
     try:
-        if data.get("device_input"):
-            owner, op, did = data["device_input"]
-            text, markup = await device_plan(state, owner, op, (did+" "+m.text.strip()).strip())
+        if data.get("new_client"):
+            draft = data["new_client"]
+            value = m.text.strip()
+            if draft.get("custom"):
+                if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+                    raise ValueError("Введите число дней от 1 до 9999")
+                draft.pop("custom")
+                draft["term"] = value
+            else:
+                if not NAME_RE.fullmatch(value):
+                    raise ValueError("Имя должно содержать от 1 до 32 латинских букв, цифр, дефисов или подчёркиваний.")
+                draft["name"] = value
+            await state.clear()
+            return await new_client(m, state, draft, incoming=True)
+        if data.get("budget_input") or data.get("access_input"):
+            text, markup = await client_limits.typed_value(m.text, data, state, hub_call)
+        elif data.get("device_input"):
+            text, markup = await client_devices.typed_value(m.text, data["device_input"], state, hub_call)
         elif key:
             value = m.text.strip()
             text, markup = await hub_plan(state, "describe", key, "" if value == "-" else value)
         else:
-            query = m.text.strip()[:100]
-            await state.clear()
-            await state.update_data(hub_search=query)
-            text, markup = hub_list(await hub_call("list"), query=query)
+            text, markup = await client_list.search(m.text, state, hub_call)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return await m.answer(str(exc) if type(exc) is ValueError else "Реестр недоступен", reply_markup=kb([back("clients:menu")]))
     await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
@@ -3254,6 +2540,111 @@ def installed_profiles():
     return options
 
 
+NEW_TERMS = {"1h":"1 час", "6h":"6 часов", "1":"1 день", "7":"7 дней", "30":"30 дней", "90":"90 дней"}
+
+
+async def new_client(event, state, draft, incoming=False):
+    """First profile only. Existing names always require opening the owner card."""
+    name = draft["name"]
+    temporary = draft["temporary"]
+    start = "hub:begin:" + ("temporary" if temporary else "permanent")
+    message = event if incoming else event.message
+    async def render(text, rows):
+        if incoming:
+            return await message.answer(text, parse_mode="HTML", reply_markup=kb(rows))
+        return await show(event,text,kb(rows))
+
+    inventory = (await hub_call("list"))["clients"]
+    matches = [card for card in inventory if any((r["name"] or "").casefold()==name.casefold()
+               and r.get("certificate_record","V")=="V" for r in card["profiles"])]
+    if matches:
+        rows = [[("👤 " + c["name"][:65], "hub:card:"+c["id"])] for c in matches[:10]]
+        return await render("Такое имя уже есть. Откройте карточку и выберите «Добавить протокол» "
+                            "или введите другое имя.", rows+[[("Другое имя",start)],back("clients:menu")])
+    installed = installed_profiles()
+    svc = draft.get("service")
+    rows, actions = [], {}
+    def option(label, **values):
+        token = secrets.token_hex(8)
+        actions[token] = dict(draft, **values)
+        rows.append([(label,"hub:create:"+token)])
+    title = ("⏳ Временный" if temporary else "♾ Постоянный")+" · <b>"+html.escape(name)+"</b>\n\n"
+    if not svc:
+        text = "Выберите протокол." if installed else "Нет установленных протоколов."
+        for key,label in installed.items():
+            option(label, service=key)
+    elif svc not in installed:
+        raise ValueError("Протокол недоступен. Откройте список заново.")
+    elif draft.get("custom"):
+        await state.set_state(Flow.hub_input)
+        await state.update_data(new_client=draft)
+        return await render("На сколько дней открыть доступ? Введите число от 1 до 9999.",[back(start)])
+    elif temporary and not draft.get("term"):
+        text = "На какой срок открыть доступ ко всей карточке?"
+        for value,label in NEW_TERMS.items():
+            option(label, term=value)
+        option("Другое число дней", custom=True)
+    elif (svc in SVC_TITLE and not (svc.endswith("3") and primary_version()=="3.0")
+          and "preset" not in draft):
+        text = "Выберите маскировку."
+        for value,label in {"default":"Стандартный", **CLIENT_PRESETS}.items():
+            option(label, preset=value)
+    elif svc=="ovpn" and not temporary and "cert" not in draft:
+        text = "На сколько выпустить сертификат OpenVPN?"
+        for value,label in (("365","1 год"),("1095","3 года"),("3650","10 лет")):
+            option(label,cert=value)
+    elif not draft.get("confirmed"):
+        text = html.escape(installed[svc])
+        if "preset" in draft:
+            text += " · " + CLIENT_PRESETS.get(draft["preset"],"Стандартный")
+        if temporary:
+            term = draft["term"]
+            text += "\nДоступ на " + NEW_TERMS.get(term,term+" дн.")
+            text += ("\n\nПосле окончания срока доступ закроется. Если за следующие 3 дня не продлить "
+                     "его, AZ Hub удалит всю карточку, включая устройства и добавленные позже профили.")
+        if svc=="ovpn":
+            text += "\nСертификат OpenVPN на " + draft.get("cert","3650") + " дней."
+        option("✅ Создать", confirmed=True)
+    else:
+        await state.clear()
+        await render("Создаю подключение…",[back("clients:menu")])
+        try:
+            await attach_create(name,svc,draft.get("preset","default"),
+                                draft.get("cert","3650") if svc=="ovpn" else "0" if svc=="vless" else "")
+            found = [c for c in (await hub_call("list"))["clients"] if any(
+                r["name"]==name and r["service"]==svc and r.get("certificate_record","V")=="V"
+                for r in c["profiles"])]
+            profiles = [r for c in found for r in c["profiles"]]
+            if (not found or any(c.get("access") or c["missing"] or c.get("devices") for c in found)
+                    or any(r["name"]!=name or r["service"]!=svc for r in profiles)
+                    or (sorted(r["source"] for r in profiles)!=["wg/antizapret","wg/vpn"]
+                        if svc=="vanilla" else len(profiles)!=1)):
+                raise ValueError("Проверьте состав карточки")
+            key = found[0]["id"]
+            async def apply(op,arg):
+                plan = await hub_call(op,key,arg)
+                await hub_call(op,key,arg,plan["confirm"])
+            if len(found)==2:
+                await apply("merge",found[1]["id"])
+            if temporary:
+                await apply("access","temporary:"+draft["term"])
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            return await render("Создание не подтверждено. Профиль мог появиться без общего срока. "
+                                "Проверьте карточку до выдачи.",[back("clients:menu")])
+        await render("✅ Клиент создан.",[[("Открыть карточку","hub:card:"+key)]])
+        if svc=="vless":
+            return await deliver_new_vless(message,name)
+        if svc=="ovpn":
+            await send_ovpn_files(message.chat.id,name)
+        elif svc=="vanilla":
+            await send_vanilla_wg_files(message.chat.id,name)
+        else:
+            await send_awg_files(message.chat.id,svc,name)
+        return await message.answer(menu_header(),parse_mode="HTML",reply_markup=main_menu())
+    await state.update_data(creation=dict(until=time.monotonic()+120,actions=actions))
+    return await render(title+text,rows+[back(start)])
+
+
 async def attach_create(name, svc, preset, duration):
     if svc == "vless":
         await vl_call("add", name, "--days", duration)
@@ -3273,99 +2664,14 @@ async def attach_create(name, svc, preset, duration):
 
 
 
-async def device_plan(state, key, op, arg):
-    plan = await hub_call(op, key, arg)
-    nonce = secrets.token_hex(8)
-    await state.clear()
-    await state.update_data(hub_pending=(nonce, time.monotonic()+120, op, key, arg, plan["confirm"]))
-    return html.escape(plan["title"]), kb([[("Подтвердить", "hub:apply:"+nonce)], back("hub:devices:"+key)])
-
-
-async def device_menu(c, state, card, op, arg):
-    key = card["id"]
-    devices = card.get("devices", {})
-    home = "hub:devices:" + key
-    nav = back(home)
-    if op == "devices":
-        limit = card.get("device_limit") or "без ограничений"
-        text = (f"📱 <b>Устройства · {html.escape(card['name'][:80])}</b>\n\n"
-                f"Зарегистрировано {len(devices)} · лимит {limit}\n"
-                "Лимит учитывает только карточки устройств. Старые профили работают отдельно. "
-                "Смена IP не расходует место. Копии скачанного ключа не различаются.")
-        start = max(0, min(int(arg or 0), max(0, (len(devices)-1)//10))) * 10
-        rows = [[(d["label"], "hub:phone:"+key+":"+did)] for did,d in list(devices.items())[start:start+10]]
-        arrows = []
-        if start:
-            arrows.append(("←", home+":"+str(start//10-1)))
-        if start+10 < len(devices):
-            arrows.append(("→", home+":"+str(start//10+1)))
-        if arrows:
-            rows.append(arrows)
-        if not card.get("device_limit") or len(devices) < card["device_limit"]:
-            rows.append([("➕ Добавить устройство", "hub:dadd:"+key)])
-        rows.extend([[("Лимит устройств", "hub:dlimit:"+key)], back("hub:card:"+key)])
-        return await show(c, text, kb(rows))
-    prompts = {"dadd":("device-add", "Введите название устройства, например «Телефон»."),
-               "drename":("device-rename", "Введите новое название устройства."),
-               "dlimit":("device-limit", "Сколько устройств разрешить этому клиенту? 0 снимает ограничение.")}
-    if op in prompts:
-        action, prompt = prompts[op]
-        await state.set_state(Flow.hub_input)
-        await state.update_data(device_input=(key,action,arg if op == "drename" else ""))
-        return await show(c, prompt, kb([nav]))
-    did, _, value = arg.partition(":")
-    if did not in devices:
-        raise ValueError("Откройте список устройств заново")
-    device = devices[did]
-    if op == "dissue":
-        return await attach_menu(c, state, key, device=did)
-    if op in ("drevoke", "dhwid", "dclean", "drecover"):
-        action = "device-" + op[1:]
-        return await show(c, *await device_plan(state, key, action, (did+" "+value).strip()))
-    lines = ["📱 <b>"+html.escape(device["label"])+"</b>"]
-    rows = []
-    profiles = []
-    traffic = card.get("traffic", {})
-    for row in card["profiles"]:
-        if row.get("device") != did:
-            continue
-        profiles.append(dict(row, protocol=html.escape(row["label"])))
-        online, recent = await card_presence(row, traffic.get(row["ref"], {}))
-        status = "🟢 Онлайн" if online else "⚪ Офлайн" if online is False else "Нет данных об активности"
-        lines.extend(["", "<b>"+html.escape(row["label"])+"</b> · "+status])
-        if recent:
-            last = max(recent, key=lambda a: (bool(a.get("live")), a.get("seen") or 0))
-            when = "сейчас" if last.get("live") else card_age(last.get("seen") or 0, int(time.time()))
-            lines.append(html.escape(" · ".join(filter(None,[last["ip"],last.get("location"),when]))))
-        rows.append([(row["label"], f"hub:open:{key}:{row['ref'][:20]}")])
-        if row["service"] == "vless":
-            mode = row.get("hwid")
-            lines.append("HWID · "+{"bound":"привязан","waiting":"ожидается первый запрос"}.get(mode,"выключен"))
-            lines.append("Привязка проверяет обновления подписки. Приложение должно передавать X-HWID. "
-                         "JSON с сайта при привязке недоступен. Для замены ключей отзовите устройство.")
-            prefix = f"hub:dhwid:{key}:{did}:"
-            rows.append([("Сбросить HWID",prefix+"reset"),("Отключить",prefix+"off")] if mode else
-                        [("Включить HWID",prefix+"bind")])
-    if profiles:
-        lines.extend(card_traffic(profiles, traffic))
-    else:
-        lines.append("Добавьте протокол для выпуска отдельного ключа.")
-    if len(device["refs"]) != len(profiles):
-        lines.append("Часть профилей отсутствует. Проверьте диагностику.")
-        rows.append([("Отвязать отсутствующие записи",f"hub:dclean:{key}:{did}")])
-    if device.get("pending"):
-        lines.append("Выпуск был прерван. Проверьте результат перед продолжением.")
-        rows.append([("Проверить выпуск",f"hub:drecover:{key}:{did}")])
-    rows.extend([[("➕ Добавить протокол",f"hub:dissue:{key}:{did}")],
-                 [("Переименовать",f"hub:drename:{key}:{did}"),("Отозвать",f"hub:drevoke:{key}:{did}")], nav])
-    return await show(c, "\n".join(lines), kb(rows))
-
 async def attach_menu(c, state, key, step="", pending=None, device=""):
     """The user selects a protocol in a card. Never infer ownership from a name alone."""
     data = await hub_call("list")
     card = next((i for i in data["clients"] if i["id"] == key), None)
     if not card or card["missing"]:
         raise ValueError("Проверьте отсутствующие профили в карточке.")
+    if access_reason(card.get("access", {}), time.time()) or card.get("budget",{}).get("exhausted"):
+        raise ValueError("Сначала возобновите доступ в карточке.")
     names = [n for n in card["names"] if NAME_RE.fullmatch(n)]
     nav = back("hub:card:" + key)
     if not names and not (device or step):
@@ -3422,19 +2728,31 @@ async def attach_menu(c, state, key, step="", pending=None, device=""):
                      {"0":"Бессрочно", "1":"1 день", "7":"7 дней", "30":"30 дней", "365":"1 год"} if svc == "vless" else
                      {"":"Бессрочно"} if svc == "vanilla" else
                      {"":"Бессрочно", "1h":"1 час", "6h":"6 часов", "1d":"1 день", "7d":"7 дней", "30d":"30 дней"})
+        if card.get("temporary"):
+            # Keep credentials renewable through the full grace period.
+            duration = {"ovpn":"3650", "vless":"0"}.get(svc, "")
+            choice["duration"] = duration
+            if svc != "ovpn":
+                durations[duration] = "По сроку карточки"
         if needs_preset and "preset" not in choice:
             text += "Выберите маскировку."
             for k, label in presets.items():
                 option(label, preset=k)
         elif len(durations) > 1 and "duration" not in choice:
-            text += "Срок нового подключения"
+            if svc == "ovpn":
+                text += "Срок сертификата OpenVPN. Общий доступ можно приостановить и продлить в пределах этого срока."
+            else:
+                durations["0" if svc == "vless" else ""] = "По сроку карточки"
+                text += "Общий срок действует всегда. Можно задать дополнительный срок профиля."
+                if svc != "vless":
+                    text += " По окончании отдельного срока AWG удалит временный ключ."
             for k, label in durations.items():
                 option(label, duration=k)
         else:
             preset, duration = choice.get("preset", "default"), choice.get("duration", "")
             if device:
-                arg = f"{device} {svc} {duration or '0'} {preset}"
-                return await show(c, *await device_plan(state, key, "device-issue", arg))
+                return await show(c, *await client_devices.issue_plan(
+                    state, card, device, svc, duration, preset, hub_call))
             arg = json.dumps([name, svc])
             plan = await hub_call("attach", key, arg)
             if "confirm" in choice:
@@ -3452,7 +2770,9 @@ async def attach_menu(c, state, key, step="", pending=None, device=""):
             if needs_preset:
                 text += presets[preset] + "\n"
             text += durations[duration] + "\n\nДобавить подключение в эту карточку?"
-            text += "\nСрок и лимиты других профилей не переносятся. Ранее выданные ссылки останутся без изменений."
+            text += "\nОбщий срок и пауза действуют на новый профиль. Ранее выданные ссылки сохранятся."
+            if card.get("delete_at"):
+                text += "\n⚠️ Без продления новый профиль также будет удалён " + deletion_date(card["delete_at"])
             option("✅ Добавить", confirm=plan["confirm"])
     if step:
         rows.append(nav if device else back("hub:new:" + key))
@@ -3468,13 +2788,9 @@ async def hub_menu(c, state, action):
     key, _, arg = rest.partition(":")
     data = await state.get_data()
     await state.clear()
-    if op == "page":
-        query = data.get("hub_search", "") if key else ""
-        await state.update_data(hub_search=query)
-        return await show(c, *hub_list(await hub_call("list"), int(key or 0), query))
-    if op == "search":
-        await state.set_state(Flow.hub_input)
-        return await show(c, "Введите часть имени или описания.", kb([back("clients:menu")]))
+    if op in ("page", "search", "pick"):
+        return await show(c, *await client_list.menu(
+            op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=hub_call))
     if op == "apply":
         pending = data.get("hub_pending")
         if not pending or pending[0] != key or pending[1] < time.monotonic():
@@ -3489,18 +2805,35 @@ async def hub_menu(c, state, action):
             op = "phone" if arg else "devices"
     if op in ("sharing","choose","toggle","more","issue","link","unshare"):
         return await hub_share(c, state, data, op, key, arg)
-    if op == "pick":
-        return await show(c, *hub_list(await hub_call("list"), int(arg), parent=key))
     if op in ("merge", "publish", "hide", "forget"):
         return await show(c, *await hub_plan(state, op, key, arg))
     if op == "attach" or (op == "new" and key):
         return await attach_menu(c, state, key, arg, data.get("attach"))
     if op == "new":
-        return await show(c, "Выберите установленный протокол.", clients_menu(installed_only=True))
+        return await show(c, "Какой доступ нужен клиенту?", kb([
+            [("♾ Постоянный", "hub:begin:permanent"), ("⏳ Временный", "hub:begin:temporary")],
+            back("clients:menu")]))
+    if op == "begin" and key in ("permanent", "temporary"):
+        await state.set_state(Flow.hub_input)
+        await state.update_data(new_client=dict(temporary=key == "temporary"))
+        return await show(c, "Введите имя клиента, например ivan.", kb([back("hub:new")]))
+    if op == "create":
+        pending = data.get("creation", {})
+        if time.monotonic() > pending.get("until", 0) or key not in pending.get("actions", {}):
+            raise ValueError("Выбор устарел. Начните создание заново.")
+        return await new_client(c, state, pending["actions"][key])
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
-    if op in ("devices","phone","dissue","dadd","dlimit","drename","drevoke","dhwid","dclean","drecover"):
-        return await device_menu(c, state, card, op, arg)
+    if op in ("access", "budget"):
+        return await show(c, *await client_limits.menu(
+            op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
+    if op == "dissue":
+        if arg not in card.get("devices", {}):
+            raise ValueError("Откройте список устройств заново")
+        return await attach_menu(c, state, key, device=arg)
+    if op in client_devices.MENU_OPS:
+        return await show(c, *await client_devices.menu(
+            op, arg, card, state=state, input_state=Flow.hub_input, call=hub_call, presence=card_presence))
     if op == "edit":
         await state.set_state(Flow.hub_input)
         await state.update_data(hub_edit=key)
@@ -3552,18 +2885,18 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await c.answer("⛔️", show_alert=True)
     d = c.data or ""
     if not d.startswith(("archive:apply:", "archive:check:")):
-        drop_restore(c.message.chat.id)
+        archives.drop_restore(c.message.chat.id)
     if d == "restore:ask":
         d = "archive:load:awg"
     await c.answer()
 
     if d.startswith("doctor:page:"):
-        return await doctor_turn(c, d)
+        return await bot_doctor.doctor_turn(c, d, show=show)
 
     if d == "menu:main" or d.startswith("archive:"):
         await state.clear()
     if d.startswith("archive:"):
-        return await archive_menu(c, d)
+        return await archives.archive_menu(c, d)
 
     if d.startswith("geo:"):
         await state.clear()
@@ -3576,10 +2909,13 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await style_action(c, state, d[6:])
 
     if d.startswith("component:"):
-        if d.startswith(("component:add:", "component:apply:")) or d=="component:status":
-            return await component_action(c,state,d)
+        if bot_components.install_action(d):
+            return await bot_components.install(c, state, d, owner=private_admin(c) and c.from_user.id == OWNER,
+                                                inventory=component_inventory, input_state=Flow.component_input,
+                                                call=component_call, show=show)
         await state.clear()
-        return await component_menu(c, d)
+        return await bot_components.menu(c, d, component_inventory(), owner=c.from_user.id == OWNER,
+                                         bundle=component_bundle(), show=show, home_menu=home_menu)
 
     if d.startswith("admins:"):
         return await admins_menu(c, state, d)
@@ -4067,7 +3403,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             go = f"{p}:go:{preset}:{tpl}"
             btn, home = "✅ Да, сменить профиль", f"{p}:p:{preset}"
         ver, other = ("3.x (antizapret3 и vpn3)", "2.0") if v3 else ("2.0", "3.x")
-        n = layer_client_count(v3)
+        n = await asyncio.to_thread(layer_client_count, v3)
         who = (f"<b>{n}</b>" if n is not None
                else "<b>не удалось определить</b> — проверь <code>awg-client list</code>")
         if mode:
@@ -4126,35 +3462,15 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                           kb([back("component:3" if v3 else "component:2")]), stamp=True)
 
     if d in ("doctor:run", "doctor:deep", "doctor:selftest"):
-        deep = d == "doctor:deep"
-        if d == "doctor:selftest":
-            await show(c, "🩺 Проверяю выдаваемые конфиги…", kb([back()]))
-            rc, out, err = run([PY, "/opt/antizapret-awg/awg-selftest.py", "--all"],
-                               timeout=120)
-            body = render_selftest(out or err)
-        else:
-            await show(c, "🩺 Проверяю связность…" +
-                       ("\n<i>глубокая проверка поднимает клиента в namespace, "
-                        "это до минуты</i>" if deep else ""), kb([back()]))
-            rc, out, err = await asyncio.to_thread(run, ["/usr/local/bin/awg-doctor", "--json"]
-                               + (["--deep"] if deep else []), timeout=240)
-            body = render_doctor(out, err)
-        rows = [[("🔄 Ещё раз", d)]]
-        if d != "doctor:deep" and not standalone_vless():
-            rows.append([("🔬 Глубокая проверка", "doctor:deep")])
-        if d != "doctor:selftest" and not standalone_vless() and Path("/opt/antizapret-awg/awg-selftest.py").is_file():
-            rows.append([("📄 Проверить конфиги клиентов", "doctor:selftest")])
-        if os.path.isfile(VLESS):
-            rows.append([("Проверить Fake IP VLESS", "vl:probe")])
-        rows.append(back())
-        return await show_doctor(c, body, rows)
+        return await bot_doctor.overview(c, d, run=run, show=show, standalone=standalone_vless(),
+                                         python=PY, vless_path=VLESS)
 
     if d.startswith("parallel31:"):
         if not has_parallel31():
             return await show(c, "Отдельный слой 3.1 не установлен", kb([back("component:list")]))
         action = d.split(":", 1)[1]
         if action == "show":
-            _, out, err = run([OBF_SH, "--v31", "--show"])
+            _, out, err = await asyncio.to_thread(run, [OBF_SH, "--v31", "--show"])
             rows = [[(p, "parallel31:ask:" + p)] for p in ("router", "low", "medium", "high", "paranoid")]
             rows.append([("Обновить сигнатуры", "parallel31:ask:keep")])
             rows.append(back("component:list"))
@@ -4202,287 +3518,22 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, "🛡 Обфускация:", kb(rows))
     if d in ("obf:show", "obf:show:3"):
         v3 = d.endswith(":3")
-        rc, out, err = run([OBF_SH] + (["--v3"] if v3 else []) + ["--show"], env=obf_env())
+        rc, out, err = await asyncio.to_thread(run, [OBF_SH] + (["--v3"] if v3 else []) + ["--show"], env=obf_env())
         head = f"🛡 <b>AmneziaWG {primary_version()}</b>\n" if v3 else ""
         return await show(c, f"{head}<code>{html.escape((out or err)[:3500])}</code>",
                           kb([back("component:3" if v3 else "component:2")]))
     if d == "backup:run":
-        if not private_admin(c):
-            return await show(c, "Получить ключи можно только в личном чате.", kb([back()]))
-        await show(c, "💾 Создаю бэкап…", kb([back()]))
-        rc, out, _ = await asyncio.to_thread(run,[BACKUP_SH, "backup", "--telegram"], timeout=300)
-        path = Path(out.splitlines()[-1].strip()) if out else Path()
-        if rc or not path.is_file() or path.is_symlink():
-            return await show(c, "Не удалось создать архив AWG.", kb([back()]))
-        try:
-            with path.open("rb") as stream:
-                digest = (await asyncio.to_thread(hashlib.file_digest,stream,"sha256")).hexdigest()
-            await send_hub_archive(c,path,digest,LABEL["awg"])
-        except RESTORE_ERRORS:
-            return await show(c, "Не удалось отправить архив AWG. Проверьте копию на VPS.", kb([back()]))
-        return await show(c, "✅ Бэкап отправлен.", kb([back()]))
-
-RESTORE_BACK = "archive:restore"
-BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
-
-
-def drop_restore(uid, expected=None):
-    task = _pending_restore.get(uid)
-    if task and (expected is None or task is expected):
-        _pending_restore.pop(uid)
-        task["timer"].cancel()
-        if not task.get("busy"):
-            task["tmp"].cleanup()
-
-
-def expire_restore(uid, task, seconds):
-    if task.get("timer"):
-        task["timer"].cancel()
-    task["until"] = time.monotonic() + seconds
-    task["timer"] = asyncio.get_running_loop().call_later(seconds, drop_restore, uid, task)
-
-
-def archive_type(path):
-    # No extraction here. The selected backend verifies the local signature
-    # or issuance receipt before trusting any content.
-    with gzip.open(path, "rb") as stream:
-        size = 0
-        while chunk := stream.read(1024 * 1024):
-            size += len(chunk)
-            if size > 2 * 1024**3:
-                raise ValueError("size")
-    names = set()
-    with tarfile.open(path, "r|gz") as archive:
-        for member in archive:
-            if len(names) >= 100000:
-                raise ValueError("count")
-            names.add(Path(member.name).parts[0] if Path(member.name).parts else "")
-    if "hub" in names and "MANIFEST" in names:
-        return "hub"
-    if "amneziawg" in names and "MANIFEST" in names:
-        return "awg"
-    if {"wireguard", "easyrsa3"} <= names:
-        return "stock"
-    raise ValueError("format")
-
-
-class RecoveryNotice(ValueError):
-    pass
-
-
-async def recovery_plan(kind, path):
-    actual = await asyncio.to_thread(archive_type, path)
-    if actual != kind:
-        raise RecoveryNotice(f"Получен архив «{LABEL[actual]}». Сейчас нужен «{LABEL[kind]}».")
-    if kind == "stock":
-        cmd = bundle_cmd("stock-backup", "check", path)
-    elif kind == "hub":
-        cmd = bundle_cmd("hub-backup", "restore", path, "--plan")
-    else:
-        cmd = [BACKUP_SH, "restore", str(path), "--telegram", "--plan"]
-    rc, out, err = await asyncio.to_thread(run, cmd, timeout=300)
-    if rc:
-        reason = "Проверьте подпись, совместимость и состав копии. Для переноса используйте инструкцию."
-        if kind == "stock":
-            reason = ("Принимаются только штатные копии, выданные этим сервером через AZ-Hub. "
-                      "Проверьте также, что в /root нет старого backup*.tar.gz и каталогов распаковки.")
-        raise RecoveryNotice(LABEL[kind] + " не прошёл проверку. " + reason)
-    if kind == "stock":
-        return ("AntiZapret заменит штатные ключи и настройки, выполнит скрипты из копии и перезагрузит VPS. "
-                "Позднее отозванные ключи могут снова заработать. Текущая база будет сохранена перед заменой. "
-                "Проверьте доступ к консоли хостера.")
-    plan = (err + "\n" + out).strip()
-    if "Подтвердите список через SSH" in plan or "Уйдут или изменятся" in plan:
-        raise RecoveryNotice("Изменятся клиенты или сроки AWG. Проверьте план и подтвердите замену через SSH.")
-    if len(plan) > 1600:
-        raise RecoveryNotice("План слишком длинный для проверки в чате. Проверьте его целиком через SSH с --plan.")
-    warning = ("Прежний формат может заменить настройки OpenVPN и перезапустить службы.\n"
-               if kind == "awg" else "")
-    return LABEL[kind] + "\n" + warning + plan
-
-
-async def review_upload(uid, task):
-    kind = task["next"]
-    plan = await recovery_plan(kind, task["path"])
-    task["plans"][kind] = plan
-    task["part"] = 0
-    task["prefix"] = ""
-    if task["both"] and kind == "stock":
-        task["next"] = "hub"
-        task["path"] = Path(task["tmp"].name)/"hub.tar.gz"
-        expire_restore(uid, task, 900)
-        return "AntiZapret проверен. Теперь пришлите архив AZ-Hub.", kb([back(RESTORE_BACK)])
-    task["next"] = None
-    task["nonce"] = secrets.token_hex(10)
-    expire_restore(uid, task, 120)
-    native = "stock" in task["plans"]
-    text = "<b>План восстановления</b>\n\n" + html.escape("\n\n".join(task["plans"].values()))
-    if task["both"]:
-        text += "\n\nПосле перезагрузки откройте «Восстановить → Продолжить AZ-Hub». Второй шаг потребует подтверждения."
-    text += "\n\nПодтверждение действует 2 минуты."
-    label = "Восстановить AntiZapret и перезагрузить VPS" if native else "Применить восстановление"
-    return text, kb([[(label, "archive:apply:" + task["nonce"])], back(RESTORE_BACK)])
-
-
-def resume_file(uid):
-    return HUB_ARCHIVES / f".resume-{uid}.tar.gz"
-
-
-def remember_second_step(uid, path):
-    dest = resume_file(uid)
-    if dest.exists():
-        raise RecoveryNotice("Сначала завершите или отмените предыдущий перенос AZ-Hub.")
-    with tempfile.TemporaryDirectory(dir=HUB_ARCHIVES) as tmp:
-        copy = Path(tmp)/"resume"
-        with path.open("rb") as src, copy.open("xb") as dst:
-            os.fchmod(dst.fileno(), 0o600)
-            shutil.copyfileobj(src, dst)
-        dest.with_suffix(".boot").write_text(BOOT_ID.read_text())
-        os.link(copy, dest)
-
-
-async def apply_recovery(c, task):
-    uid = c.from_user.id
-    root = Path(task["tmp"].name)
-    for kind, expected in task["plans"].items():
-        if await recovery_plan(kind, root/(kind+".tar.gz")) != expected:
-            raise RecoveryNotice("План изменился. Откройте восстановление заново.")
-    if not private_admin(c) or _pending_restore.get(uid) is not task:
-        raise RecoveryNotice("Запрос отменён.")
-    if "stock" in task["plans"]:
-        if task["both"]:
-            await make_archive("hub")
-        rc, digest, _ = await asyncio.to_thread(run, bundle_cmd("stock-backup","stage",root/"stock.tar.gz"))
-        if rc or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise RecoveryNotice("Не удалось подготовить штатную копию. Восстановление не запущено.")
-        if task["both"]:
-            await asyncio.to_thread(remember_second_step, uid, root/"hub.tar.gz")
-        if not private_admin(c) or _pending_restore.get(uid) is not task:
-            raise RecoveryNotice("Запрос отменён.")
-        unit = "az-hub-stock-restore"
-        cmd = ["systemd-run","--unit="+unit,"--on-active=15s","--timer-property=RemainAfterElapse=no","--collect",
-               "--setenv=AWG_CLIENT_SH_LOCK="+CLIENT_SH_LOCK,
-               *bundle_cmd("stock-backup","restore",digest)]
-        rc, _, _ = await asyncio.to_thread(run, cmd, timeout=30)
-        if rc:
-            raise RecoveryNotice("Запуск не подтверждён. Перед повтором проверьте systemctl status " + unit + ".timer")
-        text = ("Запланировано штатное восстановление с перезагрузкой. Дождитесь загрузки и проверьте подключения. "
-                "Если сервер не перезагрузился, проверьте журнал командой journalctl -u " + unit + ".service")
-        if task["both"]:
-            text += "\nПосле проверки базы откройте «Восстановить → Продолжить AZ-Hub»."
-        return text
-    kind = next(iter(task["plans"]))
-    path = root/(kind+".tar.gz")
-    cmd = (bundle_cmd("hub-backup","restore",path,"--apply") if kind=="hub" else
-           [BACKUP_SH,"restore",str(path),"--telegram"])
-    rc, _, _ = await asyncio.to_thread(run, cmd, timeout=900)
-    if rc:
-        raise RecoveryNotice("Завершение не подтверждено. Проверьте Доктор, журнал и состояние служб до повтора.")
-    if task.get("resume"):
-        resume_file(uid).unlink(missing_ok=True)
-        resume_file(uid).with_suffix(".boot").unlink(missing_ok=True)
-    return "✅ Восстановление завершено. Проверьте Доктор и прежние подключения."
-
-
-async def recovery_action(c, action):
-    uid = c.from_user.id
-    _, op, value = action.split(":",2)
-    nav = kb([back(RESTORE_BACK)])
-    if op == "load":
-        drop_restore(uid)
-        if value == "forget":
-            resume_file(uid).unlink(missing_ok=True)
-            resume_file(uid).with_suffix(".boot").unlink(missing_ok=True)
-            return await show(c,"Ожидание второго шага отменено. Исходные архивы сохранены.",nav)
-        if value not in (*LABEL,"both","resume"):
-            return
-        kind = {"both":"stock","resume":"hub"}.get(value,value)
-        tmp = tempfile.TemporaryDirectory(prefix="az-upload-")
-        task = dict(tmp=tmp,path=Path(tmp.name)/(kind+".tar.gz"),next=kind,both=value=="both",
-                    resume=value=="resume",plans={},part=0,prefix="",nonce=secrets.token_hex(10))
-        _pending_restore[uid] = task
-        expire_restore(uid,task,900)
-        if value != "resume":
-            return await show(c,f"Пришлите архив «{LABEL[kind]}» этого сервера. Части отправляйте по одной с первой. "
-                              "После последней нажмите «Проверить части». Перед применением покажу план.",nav)
-    else:
-        task = _pending_restore.get(uid)
-        if not task or task["nonce"] != value or time.monotonic() >= task["until"]:
-            return await show(c,"Запрос устарел. Откройте восстановление заново.",nav)
-        if task.get("busy"):
-            return
-    task["busy"] = True
-    try:
-        if op == "load":
-            if resume_file(uid).with_suffix(".boot").read_text() == BOOT_ID.read_text():
-                raise RecoveryNotice("Сначала дождитесь перезагрузки и проверьте восстановление AntiZapret.")
-            await asyncio.to_thread(shutil.copyfile,resume_file(uid),task["path"])
-            text,nav = await review_upload(uid,task)
-        elif op == "check" and task["part"] and task["next"]:
-            text,nav = await review_upload(uid,task)
-        elif op == "apply" and not task["next"]:
-            text = html.escape(await apply_recovery(c,task))
-            drop_restore(uid,task)
-        else:
-            return
-    except RESTORE_ERRORS as exc:
-        text = html.escape(str(exc)) if isinstance(exc,RecoveryNotice) else "Проверка не завершена. Проверьте комплект и повторите."
-        drop_restore(uid,task)
-    finally:
-        task["busy"] = False
-        if _pending_restore.get(uid) is not task:
-            task["tmp"].cleanup()
-    return await show(c,text,nav)
+        return await archives.legacy_backup(c)
 
 
 @dp.message(F.document)
 async def on_document(m: Message):
-    if not private_admin(m):
-        return
-    uid = m.from_user.id
-    task = _pending_restore.get(uid)
-    if not task or not task["next"] or time.monotonic() >= task["until"]:
-        return await m.answer("Для загрузки копии откройте «Восстановить» и выберите тип архива.",
-                              reply_markup=kb([[("Восстановить","archive:restore")]]))
-    if task.get("busy"):
-        return await m.answer("Дождитесь проверки предыдущего файла и повторите отправку.")
-    name = m.document.file_name or ""
-    part = re.fullmatch(r"(.+\.tar\.gz)\.part([0-9]{3})",name,re.I)
-    nav = kb([back(RESTORE_BACK)])
-    if name.lower().endswith(".enc") or (m.document.file_size or 0)>20*1024**2:
-        return await m.answer("Зашифрованные файлы и документы больше 20 МиБ восстановите через SSH. "
-                              "Инструкция доступна в меню восстановления. Пароль в чат не отправляйте.",reply_markup=nav)
-    if part:
-        if int(part[2]) != task["part"]+1 or (task["prefix"] and part[1]!=task["prefix"]):
-            return await m.answer(f"Нужна часть {task['part']+1:03} того же архива.",reply_markup=nav)
-    elif task["part"] or not name.lower().endswith((".tar.gz",".tgz")):
-        return await m.answer("Нужен .tar.gz или очередная часть этого же архива.",reply_markup=nav)
-    task["busy"] = True
-    try:
-        f = await bot.get_file(m.document.file_id)
-        with task["path"].open("ab") as dst:
-            await bot.download_file(f.file_path,dst,seek=False)
-        if task["path"].stat().st_size>2*1024**3:
-            raise RecoveryNotice("Слишком большой архив. Используйте SSH.")
-        if not private_admin(m) or _pending_restore.get(uid) is not task:
-            return
-        if part:
-            task["part"] += 1
-            task["prefix"] = part[1]
-            task["nonce"] = secrets.token_hex(10)
-            expire_restore(uid,task,900)
-            text = f"Получена часть {task['part']:03}. Пришлите следующую или проверьте комплект."
-            nav = kb([[("Проверить части","archive:check:"+task["nonce"])],back(RESTORE_BACK)])
-        else:
-            text,nav = await review_upload(uid,task)
-    except RESTORE_ERRORS as exc:
-        text = html.escape(str(exc)) if isinstance(exc,RecoveryNotice) else "Не удалось проверить архив. Начните заново с полной копией."
-        drop_restore(uid,task)
-    finally:
-        task["busy"] = False
-        if _pending_restore.get(uid) is not task:
-            task["tmp"].cleanup()
-    await m.answer(text,parse_mode="HTML",reply_markup=nav)
+    return await archives.on_document(m)
+
+
+archives = BackupRestore(bot=bot, run=run, show=show, component_bundle=component_bundle,
+                        versions=versions, private_admin=private_admin, standalone_vless=standalone_vless,
+                        client_lock=CLIENT_SH_LOCK)
 
 
 # Compatibility with completion markers left by the previous bot.

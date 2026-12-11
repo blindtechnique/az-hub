@@ -122,6 +122,10 @@ else:
         port = int(data["xhttp_port"])
         print(f"OK|XHTTP REALITY · TCP {port} · локальный вход работает" if port else "INFO|XHTTP REALITY выключен")
     print("OK|Состав клиентов и синхронизация проверены")
+    if data.get("selective_disconnect"):
+        print("OK|При блокировке Xray завершает текущие соединения клиента")
+    else:
+        print("INFO|Завершение текущих соединений VLESS при блокировке не подтверждено")
     az, vpn, fake = (ipaddress.IPv4Network(data[k]) for k in ("az", "vpn", "fake"))
     print("SECTION|DNS и Fake IP")
     print("OK|DNS по UDP и TCP" if data.get("dns") == "udp+tcp" else "FAIL|DNS не подтверждён")

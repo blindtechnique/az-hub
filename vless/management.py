@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_clients.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_clients.py", "az_access.py", "az_quota.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):
@@ -153,7 +153,7 @@ def deploy(files, start_bot, existing):
             touched.append(TIMER)
             ctl("enable", "--now", TIMER)
         ctl("is-active", "--quiet", TIMER)
-        if start_bot or (restart and any(p in (DEST / "bot/awg_bot.py", UNITS / BOT) for p, _ in changed)):
+        if start_bot or (restart and any((p.parent == DEST / "bot" or p == UNITS / BOT) for p, _ in changed)):
             touched.append(BOT)
             if start_bot:
                 ctl("enable", "--now", BOT)
@@ -231,6 +231,8 @@ def install(args):
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
         python = bot_python(existing, files)
+        for name in ("backup_restore.py", "bot_components.py", "bot_doctor.py", "bot_keyboard.py", "client_card.py", "client_devices.py", "client_list.py", "client_limits.py"):
+            files[DEST / "bot" / name] = ((ROOT / "bot" / name).read_bytes(), 0o644)
         files[DEST / "bot/awg_bot.py"] = ((ROOT / "bot/awg_bot.py").read_bytes(), 0o755)
         if start:
             unit = (ROOT / "bot" / BOT).read_text().replace("/opt/antizapret-awg", str(DEST))

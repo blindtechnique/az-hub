@@ -13,11 +13,46 @@ def fingerprint(*parts):
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
-def inspect(root, *, quota_state=None):
+def exhausted(group):
+    q = group.get("budget", {})
+    return bool(q.get("limit") and q["used"] >= q["limit"])
+
+
+def effective(group):
+    rule = group.get("access")
+    if exhausted(group):
+        return dict(until=(rule or {}).get("until",0), paused=True)
+    return rule
+
+
+def quota_module():
+    access_module()
+    import az_quota
+    return az_quota
+
+
+def closed(group, now=None):
+    import time
+    rule = effective(group) or {}
+    end = rule.get("until", 0)
+    return bool(rule.get("paused") or (end and end <= (time.time() if now is None else now)))
+
+
+def access_module():
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import az_access
+    return az_access
+
+
+def inspect(root, *, quota_state=None, interfaces=None, with_peer_keys=False):
     root = Path(root).resolve()
     etc = root / "etc"
     rows, issues, sources = [], [], []
     identities = set()
+    peer_keys = {}
 
     def read(path):
         try:
@@ -41,6 +76,8 @@ def inspect(root, *, quota_state=None):
             return
         identities.add(ref)
         rows.append(dict(source=source, name=name, ref=ref, **extra))
+        if with_peer_keys and "/" in source:
+            peer_keys[ref] = identity
 
     deadlines = {}
     for line in (read(root / "opt/antizapret-awg/expiry.tsv") or "").splitlines():
@@ -60,6 +97,8 @@ def inspect(root, *, quota_state=None):
                 issues.append(f"missing:{source}")
             return
         sources.append(source)
+        if interfaces is not None:
+            interfaces[source] = (path.stem, text)
         name = ""
         inside = False
         for raw in text.splitlines():
@@ -179,6 +218,7 @@ def inspect(root, *, quota_state=None):
         if row["name"]:
             by_name.setdefault(row["name"], []).append(row["ref"])
     return dict(sources=sources, records=rows, issues=issues,
+                **({"peer_keys": peer_keys} if with_peer_keys else {}),
                 same_name={k: v for k, v in by_name.items() if len(v) > 1})
 
 
@@ -219,6 +259,18 @@ def load(path):
                 or not isinstance(group["description"], str)
                 or not isinstance(group["public"], list) or not set(group["public"]) <= set(refs)):
             raise ValueError("Повреждена карточка клиента")
+        if "access" in group:
+            rule = group["access"]
+            if (not isinstance(rule, dict) or set(rule) != {"until", "paused"}
+                    or type(rule["paused"]) is not bool or type(rule["until"]) is not int
+                    or not 0 <= rule["until"] <= 253402300799):
+                raise ValueError("Повреждён срок доступа")
+        if (type(group.get("temporary", False)) is not bool
+                or group.get("temporary") and not group.get("access", {}).get("until")
+                or group.get("deleting") and not group.get("temporary")):
+            raise ValueError("Повреждён срок удаления")
+        if "budget" in group:
+            quota_module().validate(group["budget"])
         validate_devices(group)
         seen.update(refs)
     return data["groups"]
@@ -260,6 +312,8 @@ def cards(inventory, groups):
     for row in inventory["records"]:
         ref = row["ref"]
         key = owners.get(ref, ref[:20])
+        if groups.get(key, {}).get("retired") and row.get("certificate_record") in ("R","E"):
+            continue
         # A detached/missing original member may later return after "forget".
         # Its former ID still belongs to the group, so give it a separate card.
         while ref not in owners and key in groups:
@@ -277,6 +331,13 @@ def cards(inventory, groups):
                                shared=bool(meta.get("share")), profiles=[])
     for key, card in result.items():
         meta = groups.get(key, {})
+        if "access" in meta:
+            card["access"] = meta["access"]
+        if meta.get("temporary"):
+            card["temporary"] = True
+            card["delete_at"] = meta["access"]["until"] + 3*86400
+        if meta.get("deleting"):
+            card["deleting"] = True
         card["devices"] = meta.get("devices", {})
         card["device_limit"] = meta.get("device_limit", 0)
         owners_by_key = {ref: did for did,d in card["devices"].items() for ref in d["refs"]}
@@ -287,7 +348,12 @@ def cards(inventory, groups):
         card["names"] = names
         card["name"] = " / ".join(names) or meta.get("owner_name") or "Без имени"
         card["missing"] = len(groups.get(key, {}).get("refs", card["profiles"])) - len(card["profiles"])
-        card["revision"] = fingerprint(card, groups.get(key, {}).get("generation"))
+        budget = meta.get("budget", {})
+        # Polling changes usage constantly. Only changes of policy or access
+        # invalidate the administrator's pending confirmation.
+        card["revision"] = fingerprint(card, meta.get("generation"),budget.get("limit",0),exhausted(meta))
+        if budget:
+            card["budget"] = dict(limit=budget["limit"],used=budget["used"],exhausted=exhausted(meta))
     return result
 
 
@@ -318,6 +384,12 @@ def change(groups, view, op, key, arg="", confirm=""):
         target = view.get(arg)
         if not target or key == arg or target["missing"]:
             raise ValueError("Выберите другую доступную карточку")
+        if target.get("deleting"):
+            raise ValueError("Удаление уже началось")
+        if target.get("temporary") and not card.get("temporary"):
+            raise ValueError("Откройте временную карточку первой или сначала отключите автоудаление")
+        if card.get("access") != target.get("access") and not (card.get("temporary") and not target.get("access")):
+            raise ValueError("Перед объединением задайте обеим карточкам одинаковую дату и состояние паузы")
         refs += [r["ref"] for r in target["profiles"]]
         note = "\n".join(dict.fromkeys(x for x in (note, target["description"]) if x))
         if len(note) > 400:
@@ -328,6 +400,8 @@ def change(groups, view, op, key, arg="", confirm=""):
         refs.remove(arg)
     elif op not in ("hide", "forget"):
         raise ValueError("Неизвестное действие")
+    if op == "forget" and card.get("access"):
+        raise ValueError("Нельзя отвязать отсутствующие профили с общим ограничением")
     owners = [x for x in (card, target) if x and (x.get("devices") or x.get("device_limit"))]
     if len(owners) > 1:
         raise ValueError("У обеих карточек свои устройства или лимиты. Проверьте их перед объединением")
@@ -342,17 +416,39 @@ def change(groups, view, op, key, arg="", confirm=""):
     keep = op in ("describe", "publish", "hide")
     revoke = not keep and bool(share or target and target["shared"])
     plan = dict(action=op, client=key, description=note, visible=bool(public), confirm=token,
-                revoke_shared=revoke,
+                revoke_shared=revoke, delete_at=card.get("delete_at"),
                 profiles=card["profiles"] + (target["profiles"] if target else []))
+    owner_budget = groups.get(key,{}).get("budget")
+    other_budget = groups.get(arg,{}).get("budget") if target else None
+    if op=="merge" and (owner_budget or other_budget):
+        plan["budget_merge"] = dict(limit=(owner_budget or {}).get("limit") or (other_budget or {}).get("limit",0),
+                                    used=sum(q["used"] for q in (owner_budget,other_budget) if q))
+    if op=="detach" and (owner_budget or {}).get("limit"):
+        plan["pause_detached"] = True
     if not confirm:
         return plan
     if confirm != token:
         raise ValueError("План изменился. Проверьте его заново")
     if target:
         groups.pop(arg, None)
+    policy = {"access": card["access"]} if "access" in card else {}
+    if card.get("temporary"):
+        policy["temporary"] = True
     if op == "detach":
-        groups[secrets.token_hex(10)] = dict(refs=[arg], description="", public=[])
+        separated = dict(refs=[arg], description="", public=[], **policy)
+        if plan.get("pause_detached"):
+            separated["access"] = dict(until=policy.get("access",{}).get("until",0),paused=True)
+        groups[secrets.token_hex(10)] = separated
+    if owner_budget or other_budget:
+        q = dict(owner_budget or other_budget)
+        if target:
+            q.update(plan["budget_merge"])
+        for field in ("marks","vless"):
+            q[field] = {r:v for original in (owner_budget,other_budget) if original
+                        for r,v in original[field].items() if r in refs}
+        policy["budget"] = q
     groups[key] = dict(groups.get(key, {}) if keep else {}, refs=refs, description=note, public=public, generation=secrets.token_hex(12))
+    groups[key].update(policy)
     for field in ("devices", "device_limit", "owner_name"):
         if field in metadata:
             groups[key][field] = metadata[field]
@@ -361,7 +457,7 @@ def change(groups, view, op, key, arg="", confirm=""):
     return dict(saved=True, id=key)
 
 
-def traffic(root, card):
+def traffic(root, card, peer_keys=None):
     """Match counters by credential, even after reissuing the same technical name."""
     import sqlite3
     import time
@@ -407,34 +503,53 @@ def traffic(root, card):
                         info["recent"] = [address(*last)]
                 if info:
                     result[ref] = info
-            sources = {r["source"] for r in profiles.values() if "/" in r["source"]}
-            if not sources or "totals" not in tables:
-                return result
-            for pk, rx, tx, hs, endpoint in db.execute("SELECT pubkey,rx_life,tx_life,last_handshake,endpoint FROM totals"):
-                for source in sources:
-                    ref = fingerprint(source, pk)
-                    if ref not in profiles:
+            if {"ovpn_owner","totals","daily"} <= tables:
+                for ref,row in profiles.items():
+                    if row["source"]!="openvpn":
                         continue
-                    # Show the client's perspective. Server RX is the client's upload.
-                    up, down = rx or 0, tx or 0
-                    info = dict(total=up+down, up=up, down=down, handshake=hs or 0,
-                                online=bool(hs and 0 <= time.time()-hs < 180))
-                    if "daily" in tables:
-                        du, dd = db.execute("SELECT rx,tx FROM daily WHERE pubkey=? AND day=?",
-                                            (pk, today)).fetchone() or (0, 0)
-                        info.update(today_up=du or 0, today_down=dd or 0)
-                    ip = (endpoint or "").rsplit(":", 1)[0].strip("[]")
-                    recent = [address(ip, hs or 0)] if ip and ip != "(none)" else []
+                    up,down,du,dd = db.execute("""
+                        SELECT sum(t.rx_life),sum(t.tx_life),sum(d.rx),sum(d.tx)
+                        FROM ovpn_owner o JOIN totals t ON t.pubkey=o.pubkey
+                        LEFT JOIN daily d ON d.pubkey=t.pubkey AND d.day=? WHERE o.ref=?""",(today,ref)).fetchone()
+                    if up is None:
+                        continue
+                    recent = []
                     if "connections" in tables:
-                        for old, ts in db.execute("SELECT ip,ts FROM connections WHERE pubkey=? "
-                                                  "ORDER BY ts DESC,rowid DESC LIMIT 12", (pk,)):
-                            if old and all(a["ip"] != old for a in recent):
-                                recent.append(address(old, ts))
-                            if len(recent) >= 5:
-                                break
-                    info.update(recent=recent, ip=recent[0]["ip"] if recent else "",
-                                location=recent[0]["location"] if recent else "")
-                    result[ref] = info
+                        for ip,ts in db.execute("""SELECT ip,max(ts) FROM connections JOIN ovpn_owner USING(pubkey)
+                                WHERE ref=? AND ip<>'' GROUP BY ip ORDER BY max(ts) DESC LIMIT 5""",(ref,)):
+                            recent.append(address(ip,ts))
+                    result[ref] = dict(total=up+down,up=up,down=down,today_up=du or 0,today_down=dd or 0,recent=recent)
+            if "totals" not in tables:
+                return result
+            if peer_keys is None:
+                peer_keys = inspect(root, with_peer_keys=True)["peer_keys"]
+            for ref in profiles.keys() & peer_keys.keys():
+                pk = peer_keys[ref]
+                counters = db.execute("SELECT rx_life,tx_life,last_handshake,endpoint FROM totals WHERE pubkey=?",
+                                      (pk,)).fetchone()
+                if counters is None:
+                    continue
+                rx, tx, hs, endpoint = counters
+                # Show the client's perspective. Server RX is the client's upload.
+                up, down = rx or 0, tx or 0
+                info = dict(total=up+down, up=up, down=down, handshake=hs or 0,
+                            online=bool(hs and 0 <= time.time()-hs < 180))
+                if "daily" in tables:
+                    du, dd = db.execute("SELECT rx,tx FROM daily WHERE pubkey=? AND day=?",
+                                        (pk, today)).fetchone() or (0, 0)
+                    info.update(today_up=du or 0, today_down=dd or 0)
+                ip = (endpoint or "").rsplit(":", 1)[0].strip("[]")
+                recent = [address(ip, hs or 0)] if ip and ip != "(none)" else []
+                if "connections" in tables:
+                    for old, ts in db.execute("SELECT ip,ts FROM connections WHERE pubkey=? "
+                                              "ORDER BY ts DESC,rowid DESC LIMIT 12", (pk,)):
+                        if old and all(a["ip"] != old for a in recent):
+                            recent.append(address(old, ts))
+                        if len(recent) >= 5:
+                            break
+                info.update(recent=recent, ip=recent[0]["ip"] if recent else "",
+                            location=recent[0]["location"] if recent else "")
+                result[ref] = info
     except sqlite3.Error:
         pass
     return result
@@ -578,7 +693,7 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
         protocol = "VLESS" if svc == "vless" else "AmneziaWG · " + ("AntiZapret" if svc.startswith("anti") else "Полный VPN")
         title = (f"Новый ключ · {device['label']} · {protocol} ({svc}) · " +
                  ("бессрочно" if ttl == "0" else ttl + (" дн." if svc == "vless" else "")) +
-                 "\nСрок и трафик независимы от остальных профилей. Начальный лимит трафика отсутствует.")
+                 "\nОбщий срок, пауза и лимит трафика действуют и на это устройство.")
         if svc != "vless":
             title += "\n" + {"default":"Стандартный", "testa":"Имитация QUIC", "testb":"Имитация DNS",
                              "testc":"Случайный пакет"}[preset]
@@ -664,10 +779,27 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
 def request(root, op, key="", arg="", confirm=""):
     import fcntl
     path = Path(root) / STORE
+    root = Path(root).resolve()
+    if op == "access-prune":
+        return access_module().prune(Path(root).resolve())
+    if op == "access-sync":
+        return access_module().sync(Path(root).resolve())
     def execute(lock=None):
         quotas = {}
-        inventory = inspect(root, quota_state=quotas if op == "show" else None)
+        inventory = inspect(root, quota_state=quotas if op == "show" else None,
+                            with_peer_keys=(op == "show" or bool(confirm)))
         groups = load(path)
+        if confirm and op in ("budget","merge","detach","forget","device-clean","device-revoke"):
+            affected = {k:g for k,g in groups.items() if k==key or (op=="merge" and k==arg)}
+            try:
+                changed = quota_module().account(root,affected,inventory)
+            except ValueError:
+                # A missing stats database must not prevent release or revocation.
+                if not ((op=="budget" and arg=="0") or op=="device-revoke"):
+                    raise
+            else:
+                if changed:
+                    save(path,groups)
         view = cards(inventory, groups)
         if op == "list":
             return dict(clients=sorted(view.values(), key=lambda c: (c["name"].casefold(), c["id"])),
@@ -678,7 +810,26 @@ def request(root, op, key="", arg="", confirm=""):
             for row in view[key]["profiles"]:
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
-            return dict(view[key], traffic=traffic(root, view[key]))
+            info = access_module().status(path, key) if (path.parent / "access-status.json").exists() or "access" in view[key] or view[key].get("budget",{}).get("limit") else {}
+            return dict(view[key], traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
+        if groups.get(key, {}).get("deleting"):
+            raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
+        if op == "budget":
+            if key not in view:
+                raise ValueError("Откройте карточку заново")
+            result = quota_module().change(root,groups,inventory,view[key],arg,confirm)
+            if confirm:
+                save(path,groups)
+            return result
+        if op == "access":
+            if key not in view:
+                raise ValueError("Откройте карточку заново")
+            result = access_module().change(Path(root).resolve(), groups, view[key], arg, confirm)
+            if confirm:
+                save(path, groups)
+            return result
+        if op in ("attach", "device-issue", "share", "link") and closed(groups.get(key, {})):
+            raise ValueError("Сначала возобновите доступ в карточке")
         if op in DEVICE_OPS:
             return device_action(root, path, groups, view, op, key, arg, confirm, lock)
         if op == "attach":
@@ -704,26 +855,40 @@ def request(root, op, key="", arg="", confirm=""):
                 raise ValueError("Откройте карточку заново")
             plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
         else:
+            baseline = set()
+            if op=="merge" and confirm and arg in view and key in view:
+                for item in (view[key],view[arg]):
+                    if not item.get("budget",{}).get("limit"):
+                        baseline.update(r["ref"] for r in item["profiles"])
             plan = change(groups, view, op, key, arg, confirm)
+            if baseline and groups[key].get("budget",{}).get("limit"):
+                quota_module().account(root,{key:groups[key]},inventory,baseline=baseline)
         if confirm:
             save(path, groups)
         return plan
+    if op=="merge" and confirm and any(g.get("budget",{}).get("limit") for k,g in load(path).items() if k in (key,arg)):
+        quota_module().sample(root)
+    if op=="budget" and confirm and arg!="0":
+        quota_module().sample(root)
     if not confirm and op != "repair-quic":
         return execute()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(actions, fcntl.LOCK_EX)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return execute(lock)
+        result = execute(lock)
+    if op in ("access","budget") and root == Path("/"):
+        access_module().wake()
+    return result
 
 
 def main():
     import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
-    parser.add_argument("value", nargs="?", default="")
+    parser.add_argument("value", nargs="?", default="", help="budget: ГБ, +ГБ, reset, 0 (без лимита). access: pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")
     args = parser.parse_args()
     try:
@@ -731,6 +896,8 @@ def main():
                 dict(op=args.action, key=args.id, arg=args.value, confirm=args.confirm))
         result = request(args.root, **data)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("errors"):
+            return 1
     except (OSError, KeyError, TypeError, ValueError) as exc:
         message = str(exc) if type(exc) is ValueError else "Не удалось прочитать или сохранить реестр"
         print(json.dumps(dict(error=message), ensure_ascii=False))

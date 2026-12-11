@@ -404,6 +404,7 @@ def resolve(root, token, standalone=False, *, groups=None):
             i for i in grant["items"] if token in downloads(i, standalone)]
         if not items:
             continue
+        require(not registry.closed(group))
         _, title, pages = settings(root, standalone)
         inventory = registry.inspect(root)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
@@ -443,6 +444,9 @@ def resolve(root, token, standalone=False, *, groups=None):
                 if any(other["ref"] != ref and other["label"].endswith(" · " + bundle["label"])
                        for other in items):
                     bundle["label"] += " (" + row["name"] + ")"
+                end = group.get("access", {}).get("until")
+                if end:
+                    bundle["expires"] = min(bundle.get("expires") or end, end)
                 bundles.append(bundle)
                 names.append(row["name"])
             except ERRORS:

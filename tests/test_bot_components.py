@@ -313,6 +313,10 @@ class Components(unittest.TestCase):
             cb = SimpleNamespace(
                 message=SimpleNamespace(chat=owner), from_user=owner, answer=AsyncMock()
             )
+            async def click(action):
+                cb.data = action
+                return await bot.on_cb(cb, state)
+
             state = AsyncMock()
             data = {}
             state.clear.side_effect = data.clear
@@ -320,6 +324,8 @@ class Components(unittest.TestCase):
             state.update_data.side_effect = lambda **kw: data.update(kw)
             with (
                 patch.object(bot, "show", AsyncMock()) as show,
+                patch.object(bot, "component_bundle", return_value=self.bundle),
+                patch.object(bot, "VLESS", str(self.root / "missing-vless")),
                 patch.object(bot, "component_call", AsyncMock()) as call,
                 patch.object(bot, "standalone_vless", return_value=False),
                 patch.object(bot, "run", return_value=(0, "ok", "")),
@@ -328,15 +334,15 @@ class Components(unittest.TestCase):
                     settings=page_style.DEFAULT, revision="old", managed=True, root="/"
                 )
                 cb.message.answer = AsyncMock()
-                with patch.object(bot, "home_installed", return_value=False):
-                    self.assertIn("home", bot.missing_components())
-                with patch.object(bot, "home_installed", return_value=True):
-                    self.assertNotIn("home", bot.missing_components())
-                    self.assertIn(("🏠 Заглушка", "component:home"), bot.component_buttons())
+                with patch.object(bot.bot_components, "home_installed", return_value=False):
+                    self.assertIn("home", bot.component_inventory().missing())
+                with patch.object(bot.bot_components, "home_installed", return_value=True):
+                    self.assertNotIn("home", bot.component_inventory().missing())
+                    self.assertIn(("🏠 Заглушка", "component:home"), bot.component_inventory().buttons())
                 for enabled, target in [(False, "style:on"), (True, "style:off")]:
                     call.return_value["settings"] = dict(page_style.DEFAULT, public=enabled)
-                    with patch.object(bot, "home_installed", return_value=True):
-                        await bot.component_menu(cb, "component:home")
+                    with patch.object(bot.bot_components, "home_installed", return_value=True):
+                        await click("component:home")
                     buttons = show.await_args.args[2].inline_keyboard
                     self.assertEqual(buttons[0][0].callback_data, target)
                     self.assertEqual(buttons[-1][0].callback_data, "component:list")
@@ -358,21 +364,39 @@ class Components(unittest.TestCase):
                 self.assertEqual(call.await_count, 3)
                 call.reset_mock()
                 call.side_effect = [
-                    dict(kind="page", value="", digest="sha", text="plan"),
+                    dict(kind="vless", value="example.org", digest="sha", text="plan"),
                     dict(job="id"),
+                    dict(state="running", message="running"),
                     dict(state="ok", message="ok"),
                 ]
-                await bot.component_preview(AsyncMock(), state, "page", "")
+                await click("component:list")
+                buttons = [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+                self.assertIn("component:add:vless", buttons)
+                self.assertIn("component:status", buttons)
+                await click("component:add:vless")
+                state.set_state.assert_awaited_with(bot.Flow.component_input)
+                cb.message.from_user = owner
+                cb.message.text = "example.org"
+                await bot.component_input(cb.message, state)
+                call.assert_awaited_once_with("plan", kind="vless", value="example.org")
                 action = "component:apply:" + data["component_pending"][0]
                 cb.from_user = cb.message.chat = SimpleNamespace(id=43, type="private")
-                await bot.component_action(cb, state, action)
+                await click(action)
                 self.assertEqual(call.await_count, 1)
                 cb.from_user = cb.message.chat = owner
-                await bot.component_action(cb, state, action)
+                await click(action)
                 buttons = [x for row in show.await_args.args[2].inline_keyboard for x in row]
                 self.assertEqual([x.callback_data for x in buttons if "Назад" in x.text], ["component:list"])
-                await bot.component_action(cb, state, action)
-                self.assertEqual([x.args[0] for x in call.await_args_list], ["plan", "start", "status"])
+                self.assertIn("running", show.await_args.args[1])
+                await click(next(x.callback_data for x in buttons if x.callback_data == "component:status"))
+                self.assertIn("✅ ok", show.await_args.args[1])
+                back_row = show.await_args.args[2].inline_keyboard[-1]
+                await click(back_row[0].callback_data)
+                self.assertIn("Компоненты", show.await_args.args[1])
+                self.assertEqual(show.await_args.args[2].inline_keyboard[-1][0].callback_data, "menu:main")
+                await click(action)
+                self.assertIn("устарело", show.await_args.args[1])
+                self.assertEqual([x.args[0] for x in call.await_args_list], ["plan", "start", "status", "status"])
                 for key, home in (
                     ("obf:show", "component:2"),
                     ("obf:show:3", "component:3"),

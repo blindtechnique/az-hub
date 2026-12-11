@@ -87,6 +87,11 @@ printf '#!/bin/sh\nexit 0\n' > "$S/modinfo"
 printf '#!/bin/sh\nexit 0\n' > "$S/systemctl"
 printf '#!/bin/sh\nexit 0\n' > "$S/dkms"
 printf '#!/bin/sh\nexit 0\n' > "$S/amneziawg-go"
+cat > "$S/sysctl" <<'EOS'
+#!/bin/sh
+[ "$*" = "-n net.ipv4.ip_forward" ] || exit 1
+echo "${STUB_IP_FORWARD:-1}"
+EOS
 chmod +x "$S"/*
 export PATH="$S:$PATH"
 
@@ -177,6 +182,9 @@ head_ "1. Исправный сервер: доктор молчит"
 mk_stand
 run_doctor > "$W/out"
 run_doctor --strict >/dev/null || bad "--strict отклонил исправный сервер" ""
+if STUB_IP_FORWARD=0 run_doctor --strict >/dev/null; then
+    bad "Доктор пропустил выключенный IP forwarding" ""
+fi
 nf="$(n_of FAIL)"; nw="$(n_of WARN)"; no="$(n_of OK)"
 if [ "$no" -lt 20 ]; then
     bad "доктор сделал всего $no проверок" "стенд не доехал до настоящего осмотра: $(head -3 "$W/doc.err")"

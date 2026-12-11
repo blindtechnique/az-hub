@@ -18,6 +18,7 @@ import az_backup as backup
 import restore_cases
 import test_hub_share
 from test_vless import fixture, bot, m
+import backup_restore
 import page_style
 
 BUILD = m.build
@@ -317,6 +318,38 @@ class Cases(unittest.TestCase):
         # CLI help is also available to unprivileged CI workers.
         subprocess.run([sys.executable, "-IB", bundle, "hub-backup", "--help"], check=True)
 
+    def test_partially_used_quota_on_clean_target(self):
+        import az_quota
+        import awg_stats
+        self.page(self.a)
+        self.page(self.b)  # Fresh installation, before restoring clients or counters.
+        # The base backup restores the stock peer on the destination.
+        for host in (self.a, self.b):
+            conf = host.root / "etc/wireguard/antizapret.conf"
+            conf.parent.mkdir(parents=True, exist_ok=True)
+            conf.write_text("# Client = guest\n[Peer]\nPublicKey = fixturekey\n")
+        with sqlite3.connect(self.a.db) as db:
+            db.executescript(awg_stats.SCHEMA)
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('fixturekey',100,200)")
+        hub = backup.registry
+        key = hub.request(self.a.root, "list")["clients"][0]["id"]
+        plan = hub.request(self.a.root, "budget", key, "0.000001")
+        hub.request(self.a.root, "budget", key, "0.000001", plan["confirm"])
+        with sqlite3.connect(self.a.db) as db:
+            db.execute("UPDATE totals SET tx_life=800")
+        self.assertEqual(az_quota.refresh(self.a.root, self.a.reg), [])
+        self.cli(self.a, "backup", self.file)
+        self.migrate("--apply", "--accept-clients")
+        for _ in range(2):
+            self.assertEqual(az_quota.refresh(self.b.root, self.b.reg), [])
+            q = hub.request(self.b.root, "show", key)["budget"]
+            self.assertEqual((q["used"], q["limit"], q["exhausted"]), (600, 1073, False))
+        with sqlite3.connect(self.b.db) as db:
+            db.execute("UPDATE totals SET rx_life=600")
+        self.assertEqual(az_quota.refresh(self.b.root, self.b.reg), [])
+        q = hub.request(self.b.root, "show", key)["budget"]
+        self.assertEqual((q["used"], q["exhausted"]), (1100, True))
+
     def test_wal_history_and_style(self):
         self.page(self.a)
         self.a.style.write_text('{"heading":"Source","accent":"#aa2200"}')
@@ -370,6 +403,24 @@ class Cases(unittest.TestCase):
         self.b.v.write_bytes(m.encode(empty))
         self.migrate("--apply", "--accept-clients", "--keep-links")
         self.assertEqual(m.read()["users"], c["users"])
+
+    def test_paused_grant_survives_migration_without_granting_early(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        g.apply("access", "pause")
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        with self.assertRaises(ValueError):
+            g.get(token)
+        g.apply("access", "resume")
+        self.assertTrue(g.get(token))
 
     def test_grants_and_private_recovery(self):
         g = test_hub_share.Grants()
@@ -541,33 +592,34 @@ class Cases(unittest.TestCase):
 
     def test_bot_backup_for_all_admins_in_private_only(self):
         path = "/var/backups/az-hub/hub-example.tar.gz"
-        with patch.multiple(bot, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, path, "")),
-                            component_bundle=lambda: Path(__file__), kb=lambda rows: rows,
-                            ADMINS={42, 99}, OWNER=99, standalone_vless=lambda: False):
+        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, path, "")),
+                            component_bundle=lambda: Path(__file__), standalone_vless=lambda: False), \
+                patch.object(backup_restore, "kb", lambda rows: rows), \
+                patch.multiple(bot, ADMINS={42, 99}, OWNER=99):
             def callback(sender, chat, kind="private"):
                 message = SimpleNamespace(chat=SimpleNamespace(id=chat, type=kind))
                 return SimpleNamespace(message=message, from_user=SimpleNamespace(id=sender))
 
             for uid in (42, 99):
                 event = callback(uid, uid)
-                asyncio.run(bot.archive_menu(event, "archive:save"))
-                self.assertIn("archive:create", str(bot.show.await_args.args[2]))
-                self.assertIn("archive:send", str(bot.show.await_args.args[2]))
+                asyncio.run(bot.archives.archive_menu(event, "archive:save"))
+                self.assertIn("archive:create", str(bot.archives.show.await_args.args[2]))
+                self.assertIn("archive:send", str(bot.archives.show.await_args.args[2]))
                 with patch.object(Path, "is_file", return_value=True):
-                    asyncio.run(bot.archive_menu(event, "archive:create"))
-                self.assertIn(path, bot.show.await_args.args[1])
-                self.assertEqual(bot.run.call_args.args[0][-2:], ["hub-backup", "backup"])
-            self.assertEqual(bot.run.call_count, 2)
-            bot.run.return_value = (1, "", "private")
-            asyncio.run(bot.archive_menu(callback(42, 42), "archive:create"))
-            self.assertNotIn("private", bot.show.await_args.args[1])
-            bot.run.reset_mock()
-            bot.show.reset_mock()
+                    asyncio.run(bot.archives.archive_menu(event, "archive:create"))
+                self.assertIn(path, bot.archives.show.await_args.args[1])
+                self.assertEqual(bot.archives.run.call_args.args[0][-2:], ["hub-backup", "backup"])
+            self.assertEqual(bot.archives.run.call_count, 2)
+            bot.archives.run.return_value = (1, "", "private")
+            asyncio.run(bot.archives.archive_menu(callback(42, 42), "archive:create"))
+            self.assertNotIn("private", bot.archives.show.await_args.args[1])
+            bot.archives.run.reset_mock()
+            bot.archives.show.reset_mock()
             for event in (callback(7, 7), callback(42, 99), callback(42, 42, "group")):
                 for action in ("archive:save", "archive:create", "archive:send"):
-                    asyncio.run(bot.archive_menu(event, action))
-            bot.run.assert_not_called()
-            bot.show.assert_not_awaited()
+                    asyncio.run(bot.archives.archive_menu(event, action))
+            bot.archives.run.assert_not_called()
+            bot.archives.show.assert_not_awaited()
 
     def test_telegram_archive_survives_loss_of_source_server(self):
         import hashlib
@@ -594,16 +646,17 @@ class Cases(unittest.TestCase):
             self.assertIn(digest.split()[1], kw["caption"])
             sent.append((file.name, file.read_bytes()))
 
-        with patch.multiple(bot, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, output.getvalue(), "")),
-                            component_bundle=lambda: Path(__file__), HUB_ARCHIVES=path.parent,
-                            ADMINS={42, 99}, OWNER=99, FSInputFile=lambda p, **kw: p), \
+        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, output.getvalue(), "")),
+                            component_bundle=lambda: Path(__file__)), \
+                patch.multiple(backup_restore, HUB_ARCHIVES=path.parent, FSInputFile=lambda p, **kw: p), \
+                patch.multiple(bot, ADMINS={42, 99}, OWNER=99), \
                 patch.object(bot.bot, "send_document", side_effect=send) as delivery, \
                 patch.object(asyncio, "sleep", AsyncMock()):
-            asyncio.run(bot.archive_menu(event, "archive:send"))
+            asyncio.run(bot.archives.archive_menu(event, "archive:send"))
             self.assertEqual(sent, [(path.name, path.read_bytes())])
             sent.clear()
-            with patch.object(bot, "ARCHIVE_PART", path.stat().st_size // 2):
-                asyncio.run(bot.archive_menu(event, "archive:send"))
+            with patch.object(backup_restore, "ARCHIVE_PART", path.stat().st_size // 2):
+                asyncio.run(bot.archives.archive_menu(event, "archive:send"))
             self.assertEqual([n for n, _ in sent], [f"{path.name}.part{i:03}" for i in range(1,len(sent)+1)])
             self.assertGreater(len(sent), 1)
             self.file.write_bytes(b"".join(chunk for _, chunk in sent))
@@ -615,7 +668,7 @@ class Cases(unittest.TestCase):
             self.assertIn("Source", self.b.style.read_text())
             self.assertEqual(self.b.page.with_name("geo-mode").read_text().strip(), "off")
             delivery.side_effect = OSError("upload failed")
-            asyncio.run(bot.archive_menu(event, "archive:send"))
+            asyncio.run(bot.archives.archive_menu(event, "archive:send"))
             self.assertIn("не подтверждена", event.message.answer.await_args.args[0])
             self.assertTrue(path.is_file())
 
@@ -632,10 +685,11 @@ class Cases(unittest.TestCase):
             return path,hashlib.sha256(path.read_bytes()).hexdigest()
         event = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42,type="private"),answer=AsyncMock()),
                                 from_user=SimpleNamespace(id=42))
-        with patch.multiple(bot,show=AsyncMock(),make_archive=make,component_bundle=lambda:Path(__file__),
-                            HUB_ARCHIVES=store,ADMINS={42,99},OWNER=99,FSInputFile=lambda p,**kw:p), \
+        with patch.multiple(bot.archives,show=AsyncMock(),make_archive=make,component_bundle=lambda:Path(__file__)), \
+                patch.multiple(backup_restore, HUB_ARCHIVES=store, FSInputFile=lambda p, **kw: p), \
+                patch.multiple(bot, ADMINS={42,99}, OWNER=99), \
                 patch.object(bot.bot,"send_document",side_effect=send):
-            asyncio.run(bot.archive_menu(event,"archive:both"))
+            asyncio.run(bot.archives.archive_menu(event,"archive:both"))
             self.assertEqual(len(delivered),3)
             guide = delivered["restore.txt"].decode()
             import az_recover as recovery
@@ -652,8 +706,8 @@ class Cases(unittest.TestCase):
                     raise ValueError
                 return await make(kind)
             delivered.clear()
-            with patch.object(bot,"make_archive",partial):
-                asyncio.run(bot.archive_menu(event,"archive:both"))
+            with patch.object(bot.archives,"make_archive",partial):
+                asyncio.run(bot.archives.archive_menu(event,"archive:both"))
             self.assertIn("не подтверждена",delivered["instructions.txt"].decode())
             self.assertIn("hub-test.tar.gz",delivered)
 
@@ -678,7 +732,7 @@ class Cases(unittest.TestCase):
                 return 0,"",""
             if "stock-backup" in cmd:
                 return 0,"a"*64,""
-            if cmd[0]==bot.BACKUP_SH:
+            if cmd[0]==backup_restore.BACKUP_SH:
                 return 0,"","AWG plan"
             try:
                 self.cli(self.a,*cmd[cmd.index("hub-backup")+1:])
@@ -697,14 +751,14 @@ class Cases(unittest.TestCase):
             msg.document = SimpleNamespace(file_name=name,file_id=SimpleNamespace(file_path=data),file_size=len(data))
             await bot.on_document(msg)
         def token():
-            return bot._pending_restore[42]["nonce"]
+            return bot.archives._pending_restore[42]["nonce"]
         async def scenario():
             await click("load:hub")
             await upload("wrong.tar.gz",stock.read_bytes())
             self.assertIn("AntiZapret",msg.answer.await_args.args[0])
             await click("load:hub")
             await upload("broken.tar.gz",payload[:-10])
-            self.assertNotIn(42,bot._pending_restore)
+            self.assertNotIn(42,bot.archives._pending_restore)
             await click("load:hub")
             await upload("x.tar.gz.part002",payload[25:])
             self.assertIn("001",msg.answer.await_args.args[0])
@@ -722,16 +776,16 @@ class Cases(unittest.TestCase):
             self.assertFalse(any(c[0]=="systemd-run" for c in calls))
             await click("apply:"+token())
             self.assertEqual(sum(c[0]=="systemd-run" for c in calls),1)
-            self.assertEqual(bot.resume_file(42).read_bytes(),payload)
+            self.assertEqual(bot.archives.resume_file(42).read_bytes(),payload)
             await click("load:resume")
-            self.assertNotIn(42,bot._pending_restore)
+            self.assertNotIn(42,bot.archives._pending_restore)
             boot.write_text("second")
             await click("load:resume")
             nonce = token()
             await click("apply:"+nonce)
             await click("apply:"+nonce)
             self.assertIn("Before",self.a.style.read_text())
-            self.assertFalse(bot.resume_file(42).exists())
+            self.assertFalse(bot.archives.resume_file(42).exists())
             self.assertEqual(sum("--apply" in c for c in calls),1)
             legacy = self.root/"legacy.tar.gz"
             with tarfile.open(legacy,"w:gz") as tar:
@@ -743,8 +797,9 @@ class Cases(unittest.TestCase):
             self.assertEqual(calls[-1][-2:],["--telegram","--plan"])
             await click("apply:"+token())
             self.assertEqual(calls[-1][-1],"--telegram")
-        with patch.multiple(bot,show=AsyncMock(),run=run,HUB_ARCHIVES=self.root,BOOT_ID=boot,
-                            ADMINS={42},OWNER=42,make_archive=AsyncMock(),component_bundle=lambda:Path(__file__)), \
+        with patch.multiple(bot.archives,show=AsyncMock(),run=run,make_archive=AsyncMock(),component_bundle=lambda:Path(__file__)), \
+                patch.multiple(backup_restore, HUB_ARCHIVES=self.root, BOOT_ID=boot), \
+                patch.multiple(bot, ADMINS={42}, OWNER=42), \
                 patch.object(bot.bot,"get_file",AsyncMock(side_effect=lambda f:f),create=True), \
                 patch.object(bot.bot,"download_file",download,create=True):
             asyncio.run(scenario())

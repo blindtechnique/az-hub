@@ -414,9 +414,9 @@ def refresh_bot_code(dest, stack):
     deploy_updater(stack, dest, BIN)
     script = dest / "bot/awg_bot.py"
     if (UNITS / "awg-bot.service").is_file() and script.is_file():
-        code = (ROOT.parent / "bot/awg_bot.py").read_bytes()
-        if script.read_bytes() != code:
-            bot_upgrade.apply([(script, code, 0o755)], stack, replace, run)
+        edits = bot_upgrade.bot_files(ROOT.parent, dest)
+        if any(not path.is_file() or path.read_bytes() != content for path, content, _ in edits):
+            bot_upgrade.apply(edits, stack, replace, run)
 
 
 def refresh_client_tools(dest, stack):

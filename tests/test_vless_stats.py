@@ -17,6 +17,7 @@ import aiogram_stub
 aiogram_stub.install()
 os.environ.update(AWG_BOT_TOKEN="123456:AAstub", AWG_BOT_ADMINS="42", AWG_SERVICES_ENV="/nonexistent")
 import awg_bot as bot
+import bot_doctor as doctor
 import awg_stats as stats
 import manage
 import profiles
@@ -26,16 +27,16 @@ class DoctorPages(unittest.TestCase):
     def test_turn_without_rerunning_probe_and_expiry(self):
         checks = [dict(status="SECTION", text="DNS & сеть")]
         checks += [dict(status="OK", text=f"result-{n:03}") for n in range(45)]
-        body = bot.render_doctor(json.dumps(dict(checks=checks)))
-        pages = bot.doctor_pages(body)
+        body = doctor.render_doctor(json.dumps(dict(checks=checks)))
+        pages = doctor.doctor_pages(body)
         self.assertGreater(len(pages), 2)
         self.assertTrue(all("DNS &amp; сеть" in page and "пройдено проверок 45" in page for page in pages))
         self.assertEqual(sum(page.count("result-") for page in pages), 45)
         c = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)), answer=AsyncMock())
-        with patch.object(bot, "_doctor_reports", {}), patch.object(bot, "kb", side_effect=lambda r:r), \
+        with patch.object(doctor, "_doctor_reports", {}), patch.object(doctor, "kb", side_effect=lambda r:r), \
                 patch.object(bot, "is_admin", return_value=True), patch.object(bot,"show",AsyncMock()) as show, \
                 patch.object(bot,"run") as run:
-            text, rows = bot.doctor_report(42, body, [bot.back()])
+            text, rows = doctor.doctor_report(42, body, [bot.back()])
             self.assertIn("Страница 1", text)
             c.data = rows[0][0][1]
             asyncio.run(bot.on_cb(c, AsyncMock()))
@@ -46,13 +47,56 @@ class DoctorPages(unittest.TestCase):
             self.assertIn("недоступен", show.await_args.args[1])
             c.message.chat.id = 42
             with patch.object(bot.time, "monotonic", return_value=10**14):
-                asyncio.run(bot.doctor_turn(c, c.data))
+                asyncio.run(bot.on_cb(c, AsyncMock()))
             self.assertIn("недоступен", show.await_args.args[1])
             run.assert_not_called()
 
+    def test_back_from_report_and_vless_probe(self):
+        chat = SimpleNamespace(id=42, type="private")
+        msg = SimpleNamespace(chat=chat, from_user=chat, answer=AsyncMock(), text="example.org")
+        callback = SimpleNamespace(message=msg, from_user=chat, answer=AsyncMock())
+        state = AsyncMock()
+        result = json.dumps({"checks": [{"status": "OK", "text": str(n)} for n in range(32)]})
+
+        async def click(action):
+            callback.data = action
+            await bot.on_cb(callback, state)
+
+        def button(markup, label):
+            return next(btn.callback_data for row in markup.inline_keyboard for btn in row if btn.text == label)
+
+        async def scenario():
+            await click("doctor:run")
+            await click(button(show.await_args.args[2], "Следующая ▶"))
+            await click(button(show.await_args.args[2], "◀ Предыдущая"))
+            self.assertIn("Страница 1", show.await_args.args[1])
+            run.assert_called_once()
+            await click(button(show.await_args.args[2], "⬅️ Назад"))
+            main_menu.assert_called_once()
+            await click("vl:doctor")
+            self.assertEqual(button(show.await_args.args[2], "⬅️ Назад"), "vl:menu")
+            await click(button(show.await_args.args[2], "Проверить Fake IP"))
+            state.set_state.assert_awaited_once_with(bot.Flow.vless_probe)
+            self.assertEqual(button(show.await_args.args[2], "⬅️ Назад"), "vl:doctor")
+            await bot.vl_probe_input(msg, state)
+            self.assertEqual(run.call_args.args[0][-2:], ["--vless-domain", "example.org"])
+            markup = msg.answer.await_args.kwargs["reply_markup"]
+            await click(button(markup, "Следующая ▶"))
+            self.assertIn("example.org", show.await_args.args[1])
+            self.assertEqual(run.call_count, 3)
+            await click(button(show.await_args.args[2], "⬅️ Назад"))
+            self.assertNotIn("example.org", show.await_args.args[1])
+            self.assertEqual(button(show.await_args.args[2], "⬅️ Назад"), "vl:menu")
+
+        with patch.object(bot, "run", return_value=(0, result, "")) as run, \
+                patch.object(bot, "standalone_vless", return_value=False), \
+                patch.object(bot, "menu_header", return_value="Главное меню"), \
+                patch.object(bot, "main_menu") as main_menu, patch.object(bot, "show", AsyncMock()) as show:
+            asyncio.run(scenario())
+
     def test_long_selftest_keeps_html_and_last_result(self):
         import xml.etree.ElementTree as ET
-        pages = bot.doctor_pages(bot.render_selftest("a<&" * 1700 + "\n✓ last"))
+        pages = doctor.doctor_pages(doctor.render_selftest("a<&" * 1700 + "\n✓ last"))
         for page in pages:
             self.assertLess(len(page), 3900)
             ET.fromstring("<root>" + page + "</root>")
@@ -179,7 +223,7 @@ class Doctor(unittest.TestCase):
             dict(status="SECTION",text="VLESS Reality"),dict(status="OK",text="Xray"),
             dict(status="SECTION",text="DNS и Fake IP"),dict(status="INFO",text="TCP через Fake IP")]))
         with patch.object(bot,"run",return_value=(0,result,"")) as run, patch.object(bot,"show",AsyncMock()) as show, \
-             patch.object(bot,"kb",side_effect=lambda rows:rows):
+             patch.object(doctor,"kb",side_effect=lambda rows:rows):
             asyncio.run(bot.vl_menu(callback,AsyncMock(),"doctor"))
             body = show.await_args.args[1]
             self.assertIn("<b>VLESS Reality</b>",body)
@@ -208,7 +252,7 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(r.returncode,code,r.stderr)
                 self.assertNotIn("PRIVATE",r.stdout)
                 self.assertEqual(bool(json.loads(r.stdout)["problems"]),bool(code))
-                return bot.render_doctor(r.stdout)
+                return doctor.render_doctor(r.stdout)
             self.assertIn("необязателен",check())
             ctl = root/"az-vless"
             ctl.write_text("#!/bin/sh\necho PRIVATE >&2\nexit 1\n")

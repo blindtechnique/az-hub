@@ -15,6 +15,7 @@ from aiogram.types import File, Update
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bot"))
 os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43")
 import awg_bot as b
+import backup_restore
 
 
 class Local(BaseSession):
@@ -44,8 +45,8 @@ async def main(root):
     b.bot.session = transport
     b.dp.message.filter(b.private_admin)
     b.dp.callback_query.filter(b.private_admin)
-    b.HUB_ARCHIVES = root
-    b.component_bundle = lambda: Path(__file__)
+    backup_restore.HUB_ARCHIVES = root
+    b.archives.component_bundle = lambda: Path(__file__)
     applied = []
 
     def run(cmd, timeout=0):
@@ -76,7 +77,7 @@ async def main(root):
     def buttons():
         return [btn.callback_data for row in transport.calls[-1].reply_markup.inline_keyboard for btn in row]
 
-    with patch.object(b,"run",run), patch.object(b,"versions",return_value="fixture"):
+    with patch.object(b.archives,"run",run), patch.object(b.archives,"versions",return_value="fixture"):
         await feed("archive:both",uid=99)
         assert not transport.calls
         await feed("archive:save")

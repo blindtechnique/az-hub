@@ -56,6 +56,45 @@ class Profiles(unittest.TestCase):
         self.c = fixture()
         self.u = self.c["users"]["alice"]
 
+    def test_card_access_projection(self):
+        import hashlib
+        import tempfile
+        import time
+        user = self.u
+        raw = json.dumps(["vless", [user["az"], user["vpn"]]], separators=(",", ":"))
+        ref = hashlib.sha256(raw.encode()).hexdigest()
+        def build():
+            return m.build(self.c, [self.c["fake"]], None, verify=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"registry"
+            group = dict(refs=[ref])
+            def apply():
+                path.write_text(json.dumps(dict(version=1, groups=dict(key=group))))
+                m.project_access(self.c, path)
+                return build()
+            before = apply()
+            end = int(time.time()) + 500
+            group["access"] = dict(paused=False, until=end)
+            self.assertEqual(json.loads(apply()[m.FEED])["/"+user["token"]]["expires"], end)
+            group["access"]["paused"] = True
+            held = apply()
+            self.assertEqual(json.loads(held[m.FEED]), {})
+            self.assertNotIn(user["vpn"].encode(), held[m.SERVER])
+            path.unlink()
+            m.project_access(self.c, path)
+            self.assertFalse(p.active(user))
+            group["access"] = dict(paused=False, until=1)
+            apply()
+            self.assertFalse(p.active(user))
+            del group["access"]
+            after = apply()
+            self.assertEqual(before[m.SERVER], after[m.SERVER])
+            self.assertEqual(before[m.FEED], after[m.FEED])
+            user.update(expires=1, hub_access=dict(paused=False,until=end))
+            self.assertFalse(p.active(user))
+            user.update(expires=0, quota=dict(limit=5,up=5))
+            self.assertFalse(p.active(user))
+
     def test_full_dns_stays_private_and_separate_from_fake_ip(self):
         services = units.units(self.c)
         dns = services[units.DNS]
@@ -1763,7 +1802,7 @@ class Profiles(unittest.TestCase):
                 VLESS=sys.executable, kb=lambda rows: rows):
             (Path(tmp)/".vless-tools").touch()
             menu = str(bot.main_menu())
-            self.assertIn("vl:menu", str(bot.component_buttons()))
+            self.assertIn("vl:menu", str(bot.component_inventory().buttons()))
             for action in ("component:list", "info:server", "doctor:run"):
                 self.assertIn(action, menu)
             self.assertNotIn("clients:menu", menu)
@@ -1773,9 +1812,9 @@ class Profiles(unittest.TestCase):
     def test_bot_hidden_when_disabled(self):
         with patch.object(bot, "kb", side_effect=lambda rows: rows), patch.object(bot, "layers_available", return_value=(True, False)):
             with patch.object(bot, "VLESS", "/no/such/az-vless"):
-                self.assertNotIn("vl:menu", str(bot.component_buttons()))
+                self.assertNotIn("vl:menu", str(bot.component_inventory().buttons()))
             with patch.object(bot, "VLESS", sys.executable):
-                self.assertIn("vl:menu", str(bot.component_buttons()))
+                self.assertIn("vl:menu", str(bot.component_inventory().buttons()))
 
     def test_rollback(self):
         with tempfile.TemporaryDirectory() as td:

@@ -334,11 +334,27 @@ class Hub:
                 log(f"Недоступных привязок в закрытой карточке {len(missing)}. По имени не объединяю.")
             grant = group.get("share")
             if grant:
-                resolved = az_share.resolve(self.root, grant["token"], bool(grant.get("standalone")), groups=groups)
-                require(resolved and len(json.loads(resolved[1])["bundles"]) == len(grant["items"]),
+                # A paused VLESS account has no published feed. Its immutable
+                # reference and page digest are checked again on every request.
+                # Still validate every available file against its original grant.
+                check = dict(group)
+                if registry.closed(group):
+                    check.pop("access", None)
+                    check.pop("budget", None)
+                    items = [i for i in grant["items"] if i["fmt"] != "vless"]
+                    if not items:
+                        continue
+                    check["share"] = dict(grant, items=items)
+                resolved = az_share.resolve(self.root, grant["token"], bool(grant.get("standalone")), groups={"check":check})
+                require(resolved and len(json.loads(resolved[1])["bundles"]) == len(check["share"]["items"]),
                         "Не подтверждены все права старой страницы. Повторите без --keep-links")
         self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        restricted = any(g.get("access") or g.get("budget",{}).get("limit") for g in groups.values())
+        if restricted:
+            registry.access_module().ensure_timer(self.root)
         registry.save(self.reg, groups)
+        if restricted and self.root == Path("/"):
+            registry.access_module().wake()
 
     def restore(self, stage, args):
         data = stage / "hub"
