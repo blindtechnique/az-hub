@@ -126,7 +126,10 @@ def for_request():
         settings = read()
     except (OSError, ValueError, TypeError):
         settings = DEFAULT.copy()
-    return dict(settings, support=support_url())
+    contact = support_url()
+    if contact:
+        settings["support"] = contact
+    return settings
 
 
 def luminance(rgb):

@@ -227,7 +227,7 @@ def render_card(card, presence, *, page_available):
     rows.extend([[("➕ Добавить протокол", "hub:new:" + key)],
                  [("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")]])
     if page_available or card.get("shared"):
-        rows.append([("🔗 Общая страница подключения", "hub:sharing:" + key)])
+        rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
     if card["public"] or notes and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
         rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
                      ("Показать на странице", "hub:publish:" + key)])
