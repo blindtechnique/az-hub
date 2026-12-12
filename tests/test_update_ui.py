@@ -308,7 +308,13 @@ class UpdateUI(unittest.TestCase):
         with patch.object(b, "show", AsyncMock()) as show, patch.object(b, "unit_active", return_value=False):
             asyncio.run(b.on_cb(c, None))
             buttons = [row[0].callback_data for row in show.await_args.args[2].inline_keyboard]
-            self.assertEqual(buttons, ["upd:check", "upd:doall", "upd:awg", "upd:result", "reconf:preset", "menu:main"])
+            self.assertEqual(buttons, ["upd:check", "upd:alerts:off", "upd:doall", "upd:awg",
+                                       "upd:result", "reconf:preset", "menu:main"])
+            c.message.chat.id = 22
+            asyncio.run(b.on_cb(c, None))
+            self.assertEqual([row[0].callback_data for row in show.await_args.args[2].inline_keyboard],
+                             [action for action in buttons if action != "upd:alerts:off"])
+            c.message.chat.id = 11
             updates.save_update({"phase": "updating"})
             c.data = "upd:result"
             asyncio.run(b.on_cb(c, None))

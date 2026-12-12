@@ -23,7 +23,14 @@ dpkg-query() {
         *) return 1 ;;
     esac
 }
+# Validate both the normal package and the warning for a different revision.
+err() { echo "$*" >>"$tmp/warning"; }
+unset AWG_KMOD_EXPECT
+eval "$(grep '^AWG_KMOD_EXPECT=' "$src")"
+SRC="$tmp" record_kmod_version
+[[ ! -e "$tmp/warning" ]]
 SRC="$tmp" AWG_KMOD_EXPECT=4569c4c record_kmod_version
+grep -q '63ed35d.*4569c4c' "$tmp/warning"
 [[ $(cut -f2 "$AWG_KMOD_STAMP") == 63ed35d ]]
 DEST=$tmp AWG_DIR=$tmp
 printf '#!/bin/sh\ntest "$1" = endpoint-default && echo new.example.org\n' >"$DEST/client-awg.sh"

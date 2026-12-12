@@ -315,8 +315,7 @@ def main_menu() -> InlineKeyboardMarkup:
         rows.append([("👥 Клиенты", "clients:menu")])
     rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
     rows.append([("🧩 Компоненты", "component:list")])
-    if not standalone:
-        rows.append([("🔄 Обновление", "upd:menu")])
+    rows.append([("🔄 Обновление", "upd:menu")])
     if not standalone or component_bundle().is_file():
         rows.append([("💾 Бэкап", "archive:save"), ("♻️ Восстановить", "archive:restore")])
     return kb(rows)
@@ -1049,6 +1048,12 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if not is_admin(c.message.chat.id):
         return
 
+    if d in bot_updates.ACTIONS or d.startswith(("upd:plan:", "upd:review:", "upd:apply:")):
+        return await bot_updates.menu(c, d, show=show, run=run, unit_active=unit_active,
+                                      start_bg_unit=start_bg_unit, watch_unit=watch_unit,
+                                      python=PY, runner=RUNNER_PY, doall=DOALL_SH, is_admin=is_admin,
+                                      owner=OWNER, standalone=standalone_vless())
+
     if d.startswith("doctor:page:"):
         return await bot_doctor.doctor_turn(c, d, show=show)
 
@@ -1347,11 +1352,6 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     # ═══ ОБНОВЛЕНИЕ ══════════════════════════════════════════════════════════
 
-    if d in bot_updates.ACTIONS:
-        return await bot_updates.menu(c, d, show=show, run=run, unit_active=unit_active,
-                                      start_bg_unit=start_bg_unit, watch_unit=watch_unit,
-                                      python=PY, runner=RUNNER_PY, doall=DOALL_SH, is_admin=is_admin)
-
     if d.startswith("azcfg:"):
         return await antizapret_settings.menu(
             c, state, d, edits=_azcfg_edit, input_state=Flow.azcfg_input, has_openvpn=has_openvpn,
@@ -1398,12 +1398,14 @@ async def main():
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     reporter = asyncio.create_task(bot_updates.report_pending(bot, ADMINS))
     scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))
+    releases = asyncio.create_task(bot_updates.release_loop(bot, ADMINS, OWNER))
     try:
         await dp.start_polling(bot)
     finally:
         scheduler.cancel()
         reporter.cancel()
-        await asyncio.gather(scheduler, reporter, return_exceptions=True)
+        releases.cancel()
+        await asyncio.gather(scheduler, reporter, releases, return_exceptions=True)
 
 
 if __name__ == "__main__":

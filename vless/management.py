@@ -210,6 +210,14 @@ def install(args):
     files[DEST / "components.pyz"] = (bundle["build"](ROOT), 0o600)
     if not AWG.exists() and not (DEST / ".layer-branch").exists():
         files[DEST / ".vless-tools"] = (b"standalone\n", 0o600)
+        if (ROOT / ".git").exists() and shutil.which("git"):
+            def git(*args):
+                return sp.run(["git", "-C", ROOT, *args], capture_output=True, timeout=10).stdout.strip()
+            channel = git("branch", "--show-current")
+            revision = git("rev-parse", "HEAD")
+            if channel in (b"main", b"alpha") and re.fullmatch(b"[0-9a-f]{40}", revision):
+                files[DEST / ".hub-channel"] = (channel + b"\n", 0o600)
+                files[DEST / ".hub-rev"] = (revision + b"\n", 0o600)
     for name in ("awg-stats.service", TIMER):
         unit = UNITS / name
         if not unit.exists():
@@ -232,7 +240,7 @@ def install(args):
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
         python = bot_python(existing, files)
-        for name in ("backup_restore.py", "bot_schedule.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "vless_delivery.py"):
+        for name in ("backup_restore.py", "bot_schedule.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "vless_delivery.py"):
             files[DEST / "bot" / name] = ((ROOT / "bot" / name).read_bytes(), 0o644)
         files[DEST / "bot/awg_bot.py"] = ((ROOT / "bot/awg_bot.py").read_bytes(), 0o755)
         if start:

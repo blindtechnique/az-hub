@@ -104,6 +104,14 @@ recover)
     ;;
 compare)
     systemctl is-active --quiet nginx && systemctl is-active --quiet az-vless
+    systemctl is-enabled --quiet az-vless-feed.socket
+    systemctl is-active --quiet az-vless-feed.socket
+    python3 - <<'PY'
+from pathlib import Path
+import json
+state = Path("/etc/antizapret-vless")
+assert json.loads((state / "active.json").read_bytes())["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+PY
     tar xf /root/phone.tar -C /root
     cmp /root/ext/three.conf /opt/antizapret-awg/clients/vpn3/vpn3-labthree-am.conf
     cmp /root/ext/three.vpn /opt/antizapret-awg/clients/vpn3/vpn3-labthree.vpn
