@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch, AsyncMock, Mock
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -38,6 +38,7 @@ import network as n
 import profiles as p
 import units
 import upstream
+import vless_singbox
 
 
 def fixture():
@@ -49,6 +50,22 @@ def fixture():
     return dict(version=1, host="vpn.example", sni="tls.example", port=38443, base="https://sub.example/az",
                 fake="198.18.0.0/15", az="172.29.240.0/24", vpn="172.28.240.0/24",
                 transit="192.168.240.0/30", private=key(secret), public=key(public), sid="a"*16, users={"alice": p.new_user()})
+
+
+class SingBoxStartup(unittest.TestCase):
+    def test_only_readiness_probe_is_retried(self):
+        lookup = Mock(side_effect=[TimeoutError(), ConnectionRefusedError(111, "starting"), "198.18.0.2"])
+        with patch.object(vless_singbox.time, "sleep"):
+            self.assertEqual(vless_singbox.wait_dns(lookup), 3)
+        self.assertEqual([x.args for x in lookup.call_args_list], [("ready.test",)] * 3)
+
+    def test_startup_has_a_limit_and_does_not_hide_bad_dns(self):
+        for error, count in ((TimeoutError(), 4), (ValueError(), 1), (AssertionError(), 1), (PermissionError(), 1)):
+            with self.subTest(error=error), patch.object(vless_singbox.time, "sleep"):
+                lookup = Mock(side_effect=error)
+                with self.assertRaises(type(error)):
+                    vless_singbox.wait_dns(lookup)
+                self.assertEqual(lookup.call_count, count)
 
 
 class Profiles(unittest.TestCase):

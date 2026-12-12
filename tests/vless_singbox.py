@@ -1,5 +1,6 @@
 """Run the actual remote JSON, unchanged, inside a separate offline phone namespace."""
 import contextlib
+import errno
 import http.client
 import http.server
 import ipaddress
@@ -64,6 +65,22 @@ def fetch(addr, timeout=12):
     return run("curl", "--noproxy", "*", "-fsS", "--max-time", str(timeout), f"http://{addr}:8080/")
 
 
+def wait_dns(lookup):
+    # TUN can have an address before sing-box starts intercepting DNS. Use
+    # a separate name so the readiness check never warms an outage fixture.
+    for attempt in range(1, 5):
+        try:
+            lookup("ready.test")
+            return attempt
+        except OSError as exc:
+            if not isinstance(exc, TimeoutError) and exc.errno not in (
+                    errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED):
+                raise
+            if attempt == 4:
+                raise TimeoutError("sing-box DNS not ready after 4 probes") from exc
+            time.sleep(.1)
+
+
 def phone(az, phase):
     pool = ipaddress.ip_network(next(s["inet4_range"] for s in
         json.loads(Path("remote.json").read_bytes())["dns"]["servers"] if s["type"] == "fakeip"))
@@ -74,6 +91,9 @@ def phone(az, phase):
         assert addr in pool
         return str(addr)
 
+    if phase == "ready":
+        print(f"sing-box DNS ready after {wait_dns(lookup)} probe(s)")
+        return
     if phase == "prime":
         assert fetch(lookup("warm.test")) == "192.0.2.2"
         return
@@ -179,6 +199,9 @@ def exercise(binary, c, u, nets):
                     else:
                         raise TimeoutError("sing-box TUN")
                     probe_cmd = [*ns, "python3", "-B", str(Path(__file__).resolve()), p.addr(c, "az")]
+                    print(phase, run(*probe_cmd, "ready", timeout=10), flush=True)
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"sing-box exited during DNS startup ({phase})")
                     if phase in ("offline", "silent"):
                         run(*probe_cmd, "prime")
                         run(*where, "iptables", "-I", *outage)
@@ -198,7 +221,7 @@ def exercise(binary, c, u, nets):
             queries = [line for line in log.read_text().splitlines() if "query[" in line]
             assert any("entry.test" in line for line in queries), queries
             assert not any(name in line for line in queries for name in
-                           ("cold.direct.test", "fallback.test", "warm.test", "blocked.test")), queries
+                           ("ready.test", "cold.direct.test", "fallback.test", "warm.test", "blocked.test")), queries
             for name in ("cold.direct.test", "fallback.test"):
                 answer, = probe.addresses(probe.lookup("192.0.2.1", "192.0.2.1", name, False))
                 assert str(answer) == "93.184.216.35"
