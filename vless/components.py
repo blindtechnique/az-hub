@@ -342,6 +342,8 @@ def request(bundle, data):
     STORE.mkdir(parents=True, mode=0o700, exist_ok=True)
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(not Path("/var/lib/az-hub/update/pending.json").exists(),
+              "Дождитесь восстановления AZ Hub. Проверьте результат обновления.")
         return start(bundle, data)
 
 

@@ -765,7 +765,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     log "Установка бота…"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
     cp "$REPO_DIR/overlay/bin/"{az_schedule,az_reports,az_console}.py "$DEST/"
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,vless_delivery,awg_bot}.py "$DEST/bot/"
+    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
@@ -919,7 +919,7 @@ remove_bot_only() {
     systemctl disable --now awg-bot 2>/dev/null || true
     rm -f /etc/systemd/system/awg-bot.service
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/"{backup_restore,bot_schedule,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,vless_delivery,awg_bot}.py
+    rm -f "$DEST/bot/"{backup_restore,bot_schedule,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }

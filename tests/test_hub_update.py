@@ -1,5 +1,6 @@
 """Unified bot updates. Local Git, real page files, no external services."""
 import asyncio
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiogram_stub
 
@@ -20,6 +21,7 @@ aiogram_stub.install()
 import bot_updates as ui
 import hub_update as hub
 import update_install as tx
+import update_recovery as recovery
 import page_setup as page
 import manage
 
@@ -372,6 +374,170 @@ class Unified(unittest.TestCase):
             tx.checkout(self.root/"first", dict(self.plan(), sha=git("rev-parse","HEAD")))
             with self.assertRaises(ValueError):
                 tx.checkout(self.root/"second", self.plan())
+
+
+class InterruptedUpdate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        self.status = root / "status"
+        self.path = root / "page"
+        self.path.write_bytes(b"old")
+        self.path.chmod(0o640)
+        for context in (
+            patch.multiple(recovery, ROOT=root / "journal", LOCK=root / "lock",
+                           CURRENT=root / "current", VLESS_PENDING=root / "vless-pending",
+                           AWG=root / "awg"),
+            patch.object(recovery, "install_watch"), patch.object(recovery, "stop_watch"),
+            patch.object(recovery, "run"), patch.object(ui, "RECOVERY", root / "journal"),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        recovery.AWG.mkdir()
+        self.journal = recovery.Journal.arm(dict(target="alpha", sha="a"*40), self.status, root, True)
+        self.journal.stage_files({self.path: (b"new", 0o644)}, step="web")
+        recovery.atomic(self.path, b"new", 0o644)
+
+    def phase(self):
+        return json.loads(self.status.read_bytes())["phase"]
+
+    def test_wait_for_locks_and_awg_then_restore_once(self):
+        with recovery.LOCK.open("a") as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            recovery.main(True)
+        awg = recovery.AWG / "pending.json"
+        awg.touch()
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertFalse(self.status.exists())
+        awg.unlink()
+        recovery.main(True)
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(recovery.read(self.path), (b"old", 0o640))
+        self.path.write_bytes(b"later edit")
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"later edit")
+
+    def test_manual_edit_stops_replay_before_any_write(self):
+        other = self.root / "created"
+        self.journal.stage_files({other: (b"generated", 0o600)})
+        recovery.atomic(other, b"generated")
+        self.path.write_bytes(b"edited")
+        with self.assertRaises(ValueError):
+            recovery.main(True)
+        self.assertEqual(self.phase(), "recovery_failed")
+        self.assertTrue(other.exists())
+        self.assertEqual(self.path.read_bytes(), b"edited")
+        recovery.atomic(self.path, b"new", 0o644)
+        recovery.main(True)
+        self.assertTrue(recovery.pending())
+        recovery.main(False)
+        self.assertFalse(other.exists())
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_second_interruption_mid_restore(self):
+        other = self.root / "deleted"
+        other.write_bytes(b"old file")
+        self.journal.stage_files({other: None}, managed=True)
+        other.unlink()
+        original = recovery.atomic
+
+        def interrupt(path, *args):
+            original(path, *args)
+            if path == other:
+                raise KeyboardInterrupt
+
+        with patch.object(recovery, "atomic", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            recovery.main(True)
+        self.assertEqual(other.read_bytes(), b"old file")
+        self.assertTrue(recovery.pending())
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"old")
+        recovery.run.assert_any_call("nginx", "-t")
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_commit_marker_prevents_rollback_before_receipt(self):
+        self.journal.save(step="tools")
+        marker = recovery.AWG / "completed.json"
+        marker.write_text(json.dumps(dict(result=self.journal.data["receipt"])))
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertEqual(self.phase(), "ok")
+
+    def test_old_awg_marker_does_not_confirm_current_update(self):
+        self.journal.save(step="tools")
+        (recovery.AWG / "completed.json").write_text('{"result":"old-job"}')
+        recovery.main(True)
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_rebuild_old_vless_code_from_live_state(self):
+        old, new = self.root / "previous", self.root / "new"
+        for path in (old, new):
+            path.mkdir()
+            (path / "xray").write_bytes(b"binary")
+            (path / "manage.py").write_text(path.name)
+        recovery.CURRENT.symlink_to(new)
+        self.journal.save(vless=dict(old=str(old), files=recovery.release(old), new=recovery.release(new)),
+                          has_vless=True)
+        state = self.root / "state.json"
+        state.write_bytes(b'{"usage":777,"revoked":true}')
+        recovery.main(True)
+        recovery.run.assert_any_call("/usr/bin/python3", "-B", old / "manage.py", "update",
+                                     "--xray", old / "xray", "--sha256", recovery.digest(b"binary"))
+        self.assertEqual(state.read_bytes(), b'{"usage":777,"revoked":true}')
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_prevent_new_update_during_recovery(self):
+        with patch.object(ui, "UPDATE_ROOT", self.root):
+            (self.root / "bot.env").touch()
+            msg = ui.start_update(None, lambda _: False)
+            self.assertIn("Результат обновления", msg)
+            active = Mock(return_value=False)
+            self.assertIn("Возвращаю", ui.update_text(dict(phase="web"), active))
+            active.assert_called_once_with(ui.UPDATE_UNIT)
+
+    def test_interrupted_standalone_tools_keep_counters_and_existing_links(self):
+        tools = page.management
+        binary = self.root / "az_schedule.py"
+        binary.write_bytes(b"old tool")
+        link = self.root / "az-hub"
+        doctor = self.root / "awg-doctor"
+        doctor.symlink_to(self.root / "awg-doctor.sh")
+        db = self.root / "stats.db"
+        db.write_bytes(b"initial")
+
+        def install(args):
+            self.assertTrue(args.yes and args.page_tools)
+            tools.deploy({binary: (b"new tool", 0o755)}, False, True)
+
+        def deploy(files, start, existing):
+            recovery.atomic(binary, *files[binary])
+            link.symlink_to(binary)
+            db.write_bytes(b"new counters")
+            raise KeyboardInterrupt
+
+        with patch.object(hub, "AWG", self.root / "no-awg"), patch.multiple(
+                tools, BIN=self.root, DEST=self.root, install=install, deploy=deploy,
+                state=lambda unit: ("enabled", "active")):
+            with self.assertRaises(KeyboardInterrupt):
+                tx.management(ROOT, {}, self.root, self.journal, page)
+            self.assertIs(tools.deploy, deploy)
+        recovery.main(True)
+        self.assertEqual(binary.read_bytes(), b"old tool")
+        self.assertEqual(db.read_bytes(), b"new counters")
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(doctor.is_symlink())
+        recovery.run.assert_any_call("systemctl", "restart", "awg-bot")
+
+    def test_known_bad_awg_recovery_requires_manual_repair(self):
+        (recovery.AWG / "pending.json").touch()
+        (recovery.AWG / "manual").touch()
+        with self.assertRaises(ValueError):
+            recovery.main(True)
+        self.assertEqual(self.phase(), "recovery_failed")
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertTrue(recovery.pending())
 
 
 if __name__ == "__main__":

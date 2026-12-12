@@ -1,0 +1,304 @@
+"""Durable undo journal for the bot installer. Also runs from a private frozen copy."""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path("/var/lib/az-hub/update")
+UNITS = Path("/etc/systemd/system")
+WATCH = "az-hub-update-recover"
+LOCK = Path("/run/az-hub-components.lock")
+AWG = Path("/var/lib/az-awg2-update")
+CURRENT = Path("/opt/antizapret-vless/current")
+VLESS_PENDING = Path("/etc/antizapret-vless/pending.json")
+SOCKET = "az-hub-page.socket"
+
+
+def run(*args, **kwargs):
+    sp.run(args, check=True, stdin=sp.DEVNULL, **kwargs)
+
+
+def sync(folder):
+    fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic(path, content, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            sync(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read(path):
+    check(not path.is_symlink() and (not path.exists() or path.is_file()), f"Проверьте {path}")
+    if path.exists():
+        return path.read_bytes(), path.stat().st_mode & 0o777
+
+
+def signature(item):
+    return None if item is None else [digest(item[0]), item[1]]
+
+
+def release(root):
+    # A rollback may itself have created a fresh release before losing power.
+    return {f.name: digest(f.read_bytes()) for f in sorted(root.iterdir()) if f.is_file()}
+
+
+def install_watch():
+    definitions = {
+        "service": f"""[Unit]
+Description=Recover interrupted AZ Hub update
+After=network-online.target az-awg2-recover.service
+Wants=network-online.target
+ConditionPathExists={ROOT}/pending.json
+ConditionPathExists=!{ROOT}/manual
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=15min
+ExecStart=/usr/bin/python3 -IB {ROOT}/recover.py --automatic
+StandardOutput=append:/var/log/az-awg-update.log
+StandardError=inherit
+""",
+        "timer": """[Unit]
+Description=Check interrupted AZ Hub update
+
+[Timer]
+OnActiveSec=20s
+OnUnitInactiveSec=20s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
+"""}
+    for suffix, text in definitions.items():
+        path = UNITS / f"{WATCH}.{suffix}"
+        check(not path.is_symlink() and (not path.exists() or
+              path.read_text().splitlines()[:2] == text.splitlines()[:2]), f"Чужая служба {path}")
+        atomic(path, text.encode(), 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", WATCH + ".timer")
+    sync(UNITS / "timers.target.wants")
+
+
+def stop_watch():
+    try:
+        run("systemctl", "disable", "--now", WATCH + ".timer")
+    except (OSError, sp.CalledProcessError):
+        print("Проверьте таймер", WATCH, flush=True)
+
+
+def validate_root():
+    st = ROOT.lstat()
+    check(ROOT.is_dir() and ROOT.resolve() == ROOT and st.st_uid == os.getuid()
+          and not st.st_mode & 0o077, f"Проверьте права {ROOT}")
+
+
+def pending():
+    return (ROOT / "pending.json").exists()
+
+
+class Journal:
+    def __init__(self, data):
+        self.data = data
+
+    @classmethod
+    def arm(cls, plan, status, backup, awg):
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        validate_root()
+        check(not pending(), "Сначала завершите восстановление AZ Hub")
+        sync(ROOT.parent)
+        atomic(ROOT / "recover.py", Path(__file__).read_bytes())
+        install_watch()
+        (ROOT / "manual").unlink(missing_ok=True)
+        receipt = ROOT / ("awg-" + secrets.token_hex(12) + ".json")
+        journal = cls(dict(target=plan["target"], sha=plan["sha"], status=str(status),
+                           backup=str(backup), awg=awg, receipt=str(receipt), files={},
+                           step="backup", managed=False))
+        journal.save()
+        return journal
+
+    def save(self, **fields):
+        self.data.update(fields)
+        atomic(ROOT / "pending.json", json.dumps(self.data).encode())
+
+    def stage_files(self, desired, managed=False, **fields):
+        for path, target in desired.items():
+            previous = read(path)
+            if previous == target:
+                continue
+            key = str(path)
+            entry = self.data["files"].setdefault(key, {
+                "old": signature(previous),
+                "content": base64.b64encode(previous[0]).decode() if previous else None,
+                "allowed": [],
+            })
+            check(signature(previous) == entry["old"] or signature(previous) in entry["allowed"],
+                  f"Файл изменился во время обновления {path}")
+            entry["allowed"].append(signature(target))
+        self.save(managed=managed or self.data["managed"], **fields)
+
+    def report(self, phase):
+        record = {k: self.data[k] for k in ("backup", "sha", "target")}
+        record.update(phase=phase, time=int(time.time()),
+                      step=None if phase == "ok" else self.data["step"])
+        atomic(Path(self.data["status"]), json.dumps(record).encode())
+
+    def finish(self):
+        (ROOT / "pending.json").unlink()
+        sync(ROOT)
+        (ROOT / "manual").unlink(missing_ok=True)
+        Path(self.data["receipt"]).unlink(missing_ok=True)
+        stop_watch()
+
+
+def restore_files(data):
+    todo = []
+    for name, entry in reversed(data["files"].items()):
+        path = Path(name)
+        current = signature(read(path))
+        if current == entry["old"]:
+            continue
+        check(current in entry["allowed"], f"Файл изменён вручную {path}")
+        old = entry["old"]
+        raw = base64.b64decode(entry["content"], validate=True) if old else None
+        check(not old or digest(raw) == old[0], f"Повреждена копия {path}")
+        todo.append((path, current, raw, old))
+
+    # Validate the whole set before the first replacement. Re-check each write.
+    if data.get("standalone"):
+        enabled, active = data["timer"]
+        for name, target in data["links"].items():
+            path = Path(name)
+            check(not os.path.lexists(path) or (path.is_symlink() and path.readlink() == Path(target)),
+                  f"Изменена ссылка {path}")
+        if active != "active":
+            sp.run(["systemctl", "stop", "awg-stats.timer"], check=False)
+        if enabled != "enabled":
+            sp.run(["systemctl", "disable", "awg-stats.timer"], check=False)
+        for name, target in data["links"].items():
+            path = Path(name)
+            if path.is_symlink() and path.readlink() == Path(target):
+                path.unlink()
+                sync(path.parent)
+    for path, current, raw, old in todo:
+        check(signature(read(path)) == current, f"Изменён файл {path}")
+        if old is None:
+            path.unlink()
+            sync(path.parent)
+        else:
+            atomic(path, raw, old[1])
+    if data["files"]:
+        run("systemctl", "daemon-reload")
+    if data["managed"]:
+        run("nginx", "-t")
+        run("systemctl", "reload", "nginx")
+    if data.get("standalone"):
+        run("systemctl", "restart", "awg-bot")
+
+
+def restore_vless(item):
+    old = Path(item["old"])
+    current = CURRENT.resolve(strict=True)
+    check(CURRENT.is_symlink() and current.parent == CURRENT.parent and old.parent == CURRENT.parent
+          and not old.is_symlink() and release(old) == item["files"], "Проверьте исходную версию VLESS")
+    live = release(current)
+    if live != item["files"]:
+        check(all(live.get(name) == sha for name, sha in item["new"].items()),
+              "Установлена другая версия VLESS")
+    if live != item["files"] or VLESS_PENDING.exists():
+        # manage.update takes its own lock, honours pending revocations and
+        # renders old code from live state. Never restore an old users database.
+        run("/usr/bin/python3", "-B", old / "manage.py", "update", "--xray",
+            old / "xray", "--sha256", item["files"]["xray"])
+
+
+def committed(data):
+    if data.get("committed"):
+        return True
+    if data["step"] != "tools" or not data["awg"]:
+        return False
+    marker = AWG / "completed.json"
+    if marker.is_file() and json.loads(marker.read_bytes()).get("result") == data["receipt"]:
+        return True
+    receipt = Path(data["receipt"])
+    return receipt.exists() and json.loads(receipt.read_bytes()).get("phase") == "ok"
+
+
+def recover(automatic):
+    if not pending() or (automatic and (ROOT / "manual").exists()):
+        return
+    validate_root()
+    journal = Journal(json.loads((ROOT / "pending.json").read_bytes()))
+    data = journal.data
+    try:
+        # The AWG watchdog must restore its own snapshot first. It may include
+        # some shared tools already replaced by the web stage.
+        if data["awg"] and (AWG / "pending.json").exists():
+            check(not (AWG / "manual").exists(), "Завершите восстановление AWG")
+            if automatic:
+                return
+            raise ValueError("Ожидается восстановление AWG")
+        journal.report("recovering")
+        done = committed(data)
+        if not done:
+            restore_files(data)
+            if data.get("vless"):
+                restore_vless(data["vless"])
+        if data.get("has_vless"):
+            run("/usr/local/bin/az-vless", "doctor", stdout=sp.DEVNULL, timeout=120)
+        if data.get("page"):
+            run("systemctl", "is-active", "--quiet", SOCKET)
+        run("systemctl", "is-active", "--quiet", "awg-bot")
+        journal.report("ok" if done else "rolled_back")
+    except Exception:
+        atomic(ROOT / "manual", b"1")
+        journal.report("recovery_failed")
+        raise
+    journal.finish()
+
+
+def main(automatic):
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if automatic:
+                return
+            raise
+        recover(automatic)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if sys.argv[1:] not in (["--automatic"], ["--recover"]):
+        sys.exit("Укажите --recover")
+    main(sys.argv[1] == "--automatic")

@@ -240,7 +240,7 @@ def install(args):
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
         python = bot_python(existing, files)
-        for name in ("backup_restore.py", "bot_schedule.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "vless_delivery.py"):
+        for name in ("backup_restore.py", "bot_schedule.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py"):
             files[DEST / "bot" / name] = ((ROOT / "bot" / name).read_bytes(), 0o644)
         files[DEST / "bot/awg_bot.py"] = ((ROOT / "bot/awg_bot.py").read_bytes(), 0o755)
         if start:

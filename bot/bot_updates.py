@@ -26,6 +26,7 @@ UPDATE_UNIT = "az-awg-update"
 UPDATE_LOG = "/var/log/az-awg-update.log"
 UPDATE_STATUS = STATUS_FILE + ".safe"
 UPDATE_ROOT = Path("/opt/antizapret-awg")
+RECOVERY = Path("/var/lib/az-hub/update")
 UPDATE_CLI = "/usr/local/bin/az-awg2-update"
 OFFICIAL = "https://raw.githubusercontent.com/blindtechnique/az-hub/"
 UPDATE_LABELS = {
@@ -83,8 +84,11 @@ def update_text(data, unit_active):
     phase = data.get("phase")
     if not isinstance(phase, str):
         phase = "unknown"
-    if phase not in FINAL_CODES and phase != "unknown" and not unit_active(UPDATE_UNIT):
+    pending = (RECOVERY / "pending.json").exists()
+    if (pending or phase not in FINAL_CODES and phase != "unknown") and not unit_active(UPDATE_UNIT):
         phase = "unknown"
+        if pending:
+            phase = "recovery_failed" if (RECOVERY / "manual").exists() else "recovering"
     lines = [UPDATE_LABELS.get(phase, UPDATE_LABELS["unknown"])]
     if data.get("step") and str(data["step"]) in STEPS:
         lines.append(STEPS[str(data["step"])])
@@ -106,6 +110,8 @@ def start_update(run, unit_active, plan=None):
         return "Не найден bot.env. Сначала обновите сервер по SSH."
     if unit_active(UPDATE_UNIT):
         return "Обновление уже выполняется. Откройте результат через несколько минут."
+    if (RECOVERY / "pending.json").exists():
+        return "Предыдущее обновление не завершено. Откройте «Результат обновления»."
     try:
         fd = os.open(UPDATE_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         try:

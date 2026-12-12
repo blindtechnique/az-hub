@@ -10,14 +10,21 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hub_update as hub
+import update_recovery as recovery
 
-LOCK = Path("/run/az-hub-components.lock")
+LOCK = recovery.LOCK
 BACKUPS = Path("/var/backups/az-hub")
 BOT_UNIT = Path("/etc/systemd/system/awg-bot.service")
+lock_fd = None
+
+
+class Undo(list):
+    journal = None
 
 
 def require(ok, message):
@@ -26,6 +33,9 @@ def require(ok, message):
 
 
 def command(*args, capture=False, **kwargs):
+    # A surviving child must finish before the watchdog can take our lock.
+    if lock_fd is not None:
+        kwargs["pass_fds"] = (lock_fd,)
     result = sp.run(args, check=True, stdin=sp.DEVNULL, text=True,
                     stdout=sp.PIPE if capture else None, **kwargs)
     return (result.stdout or "").strip()
@@ -113,6 +123,10 @@ def update_vless(module, undo):
             vless_code(old, old / "xray", sha)
         check_vless()
 
+    if journal := getattr(undo, "journal", None):
+        desired = {name: recovery.digest((module.SRC / name).read_bytes()) for name in module.FILES}
+        desired["xray"] = sha
+        journal.save(vless=dict(old=str(old), files=recovery.release(old), new=desired))
     undo.append(revert)
     vless_code(module.SRC, old / "xray", sha)
     check_vless()
@@ -158,13 +172,24 @@ def update_web(page, undo):
         # A disabled issuer can still serve old links. Never flip enabled.
         for mode in ("is-active", "is-enabled"):
             command("systemctl", mode, "--quiet", page.SOCKET)
-        with changes(page, [*page.files(policy), page.POLICY], undo, policy["managed"]):
+        desired = page.files(policy)
+        desired[page.POLICY] = (page.encode(policy), 0o600)
+        if undo.journal:
+            undo.journal.stage_files(desired, policy["managed"], page=True)
+        with changes(page, desired, undo, policy["managed"]):
             page.deploy(policy)
     settings = page.page_style.read()
     if settings["public"]:
         policy = page.page_style.home_policy()
         site = settings["site"]
         require(site in page.page_style.SITES, "Проверьте шаблон главной")
+        if undo.journal:
+            content = page.page_style.landing(settings)
+            assets = page.managed_guide(policy) if policy.get("managed") else page.guide_assets()
+            assets.update(page.home_site.changes(page.page_style.HOME, content))
+            assets[page.APP / site] = content
+            undo.journal.stage_files({p: None if b is None else (b, 0o644)
+                                      for p, b in assets.items()}, policy.get("managed"))
         paths = {page.APP / site, *page.home_site.changes(page.page_style.HOME, None),
                  *page.guide_assets(), page.LOCATION, page.APP / "nginx.conf",
                  page.https.SITE, page.page_style.FRONT}
@@ -172,13 +197,35 @@ def update_web(page, undo):
             page.refresh_home(policy)
 
 
-def management(repo, plan, work):
+def management(repo, plan, work, journal=None, page=None):
     # Commit last. Both native installers check the restarted bot inside
     # their own rollback scope. Do not perform fallible installs after this.
     if not hub.AWG.exists():
-        command("bash", repo / "install.sh", "--page-tools", "--yes")
+        if not journal:
+            command("bash", repo / "install.sh", "--page-tools", "--yes")
+            return
+        # Use the same installer as --page-tools, including when switching to
+        # an older channel whose management module predates the journal.
+        tools = page.management
+        deploy = tools.deploy
+
+        def guarded(files, start, existing):
+            require(existing and not start, "Изменились настройки бота")
+            # Only links created by deploy may be removed again. The stats
+            # database itself must never be restored from an old snapshot.
+            links = {str(tools.BIN / name): str(tools.DEST / target)
+                     for name, target in (("awg-doctor", "awg-doctor.sh"), ("az-hub", "az_schedule.py"))
+                     if not os.path.lexists(tools.BIN / name)}
+            journal.stage_files(files, standalone=True, links=links, timer=tools.state(tools.TIMER))
+            return deploy(files, start, existing)
+
+        tools.deploy = guarded
+        try:
+            tools.install(SimpleNamespace(page_tools=True, plan=False, yes=True, bot=False))
+        finally:
+            tools.deploy = deploy
         return
-    receipt = work / "awg.json"
+    receipt = Path(journal.data["receipt"]) if journal else work / "awg.json"
     try:
         command("bash", repo / "install.sh", "--safe-update",
                 env=dict(os.environ, AWG_UPDATE_RESULT=str(receipt), AWG_REPO_BRANCH=plan["target"]))
@@ -198,8 +245,8 @@ class RecoveryError(RuntimeError):
     pass
 
 
-def transaction(repo, work, plan, report, module, page):
-    undo = []
+def transaction(repo, work, plan, report, module, page, status=None):
+    undo = Undo()
     folder = None
     step = "backup"
     try:
@@ -207,21 +254,35 @@ def transaction(repo, work, plan, report, module, page):
         report("backup")
         folder = backup(repo)
         verify_plan(plan)
+        if status is not None:
+            undo.journal = recovery.Journal.arm(plan, status, folder, hub.AWG.exists())
         if hub.STATE.exists():
             step = "vless"
+            if undo.journal:
+                undo.journal.save(step=step, has_vless=True)
             report(step, folder)
             update_vless(module, undo)
         step = "web"
+        if undo.journal:
+            undo.journal.save(step=step)
         report(step, folder)
         update_web(page, undo)
         if hub.STATE.exists():
             check_vless()
         verify_admin(plan)
         step = "tools"
+        if undo.journal:
+            undo.journal.save(step=step)
         report(step, folder)
-        management(repo, plan, work)
+        management(repo, plan, work, undo.journal, page)
     except (Exception, SystemExit) as exc:
         print("Update failed", step, type(exc).__name__, flush=True)
+        if undo.journal and step == "tools" and undo.journal.data["awg"]:
+            # A killed native worker may have left an installer child and a
+            # live AWG journal, or committed just before losing its receipt.
+            if (recovery.AWG / "pending.json").exists() or recovery.committed(undo.journal.data):
+                report("recovering", folder, step)
+                return 3
         failed = isinstance(exc, RecoveryError)
         if undo:
             report("recovering", folder, step)
@@ -242,17 +303,26 @@ def transaction(repo, work, plan, report, module, page):
                 failed = True
         if failed:
             report("recovery_failed", folder, step)
+            if undo.journal:
+                recovery.atomic(recovery.ROOT / "manual", b"1")
             return 3
+        if undo.journal:
+            undo.journal.finish()
         if undo or step == "tools":
             report("rolled_back", folder, step)
             return 2
         report("aborted", folder, step)
         return 1
+    if undo.journal:
+        undo.journal.save(committed=True)
     report("ok", folder)
+    if undo.journal:
+        undo.journal.finish()
     return 0
 
 
 def main(plan, status):
+    global lock_fd
     def report(phase, folder=None, step=None):
         data = dict(phase=phase, time=int(time.time()), step=step, target=plan["target"], sha=plan["sha"])
         if folder:
@@ -268,6 +338,10 @@ def main(plan, status):
     try:
         with LOCK.open("a") as lock, tempfile.TemporaryDirectory(prefix="az-hub-update-") as tmp:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fd = lock.fileno()
+            if recovery.pending() or (recovery.AWG / "pending.json").exists():
+                report("recovery_failed")
+                return 3
             if sp.run(["systemctl", "is-active", "--quiet", "az-hub-component"]).returncode == 0:
                 raise BlockingIOError
             work = Path(tmp)
@@ -277,13 +351,18 @@ def main(plan, status):
             sys.path.insert(0, str(repo / "vless"))
             import manage
             import page_setup
-            return transaction(repo, work, plan, report, manage, page_setup)
+            return transaction(repo, work, plan, report, manage, page_setup, status)
     except BlockingIOError:
         report("aborted", step="busy")
         return 1
     except (ValueError, KeyError, OSError, ImportError, sp.SubprocessError):
+        if recovery.pending():
+            report("recovery_failed")
+            return 3
         report("aborted", step="checkout")
         return 1
+    finally:
+        lock_fd = None
 
 
 if __name__ == "__main__":

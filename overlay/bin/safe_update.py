@@ -199,8 +199,13 @@ WantedBy=timers.target
     sync_dir(JOURNAL)
 
 
-def finish():
-    (JOURNAL / "pending.json").unlink()
+def finish(committed=False):
+    if committed and os.environ.get("AWG_UPDATE_RESULT", "").startswith("/var/lib/az-hub/update/awg-"):
+        # One durable commit point shared with the outer coordinator, even
+        # when power fails before the optional bot receipt can be written.
+        os.replace(JOURNAL / "pending.json", JOURNAL / "completed.json")
+    else:
+        (JOURNAL / "pending.json").unlink()
     (JOURNAL / "manual").unlink(missing_ok=True)
     sync_dir(JOURNAL)
     try:
@@ -389,7 +394,7 @@ def update(repo, folder):
             checkpoint()
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc, protected)
-    finish()
+    finish(committed=True)
     report("ok", target)
     print(f"Обновление и проверка прошли успешно. Резервная копия — {target}")
 
