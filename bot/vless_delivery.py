@@ -42,8 +42,8 @@ XHTTP_ACTIONS = {"xhttp", *VL_XHTTP_LINKS, *VL_XHTTP_FILES}
 
 
 def handles(op):
-    return (op in TCP_ACTIONS or op in XHTTP_ACTIONS or op in {"connect", "appfull", "download", "separate"}
-            or op.startswith("app-") or (op.startswith("connect-") and op[8:] in VL_PAGES)
+    return (op in TCP_ACTIONS or op in XHTTP_ACTIONS or op in {"appfull", "download", "separate"}
+            or op.startswith("app-")
             or (op.startswith("tls-") and op[4:] in XHTTP_ACTIONS))
 
 
@@ -94,11 +94,10 @@ async def finish_delivery(message, home):
 
 
 class Downloads:
-    def __init__(self, call, show, home, page_enabled):
+    def __init__(self, call, show, home):
         self.call = call
         self.show = show
         self.home = home
-        self.page_enabled = page_enabled
 
     async def policy(self, c, op, name, info):
         apps, files = info["page_policy"]
@@ -168,15 +167,6 @@ class Downloads:
                             f"{name} · {FILE_APPS[app]} · {TRANSPORTS[kind][0]} · {VL_PAGES[mode]}")
         return await finish_delivery(c.message, self.home)
 
-    async def page_link(self, message, name, scope):
-        if not self.page_enabled():
-            return False
-        links = await self.call("subscriptions", name, "--page", scope)
-        if not links or not links.get("page"):
-            return False
-        await send_link(message, "page", f"Подключение · {name} · {VL_PAGES[scope]}", links["page"])
-        return True
-
     async def export(self, message, name, mode="az", *, flags=()):
         data = await self.call("export", name, *flags)
         await send_document(message, f"{mode}-{name}.json", data[mode], f"{name} · {VL_PAGES[mode]}")
@@ -245,15 +235,6 @@ class Downloads:
         apps, _ = info.get("page_policy", (list(VL_APPS), True))
         if info.get("hwid"):
             apps = [app for app in apps if app == "happ"]
-        if op == "connect":
-            rows = [[(label, f"vl:connect-{scope}:{name}")] for scope, label in VL_PAGES.items()]
-            return await self.show(c, f"Подключение · {name}\nВыберите доступ для получателя ссылки.",
-                              kb(rows + [back("vl:user:" + name)]))
-        if op.startswith("connect-") and op[8:] in VL_PAGES:
-            if not await self.page_link(c.message, name, op[8:]):
-                return await self.show(c, "Этот вариант недоступен. Проверьте HTTPS и включённые входы.",
-                                  kb([back("vl:connect:" + name)]))
-            return await finish_delivery(c.message, self.home)
         if op.startswith("tls-") and op[4:] in XHTTP_ACTIONS:
             return await self.xhttp(c, op[4:], name, tls=True)
         if op in XHTTP_ACTIONS:

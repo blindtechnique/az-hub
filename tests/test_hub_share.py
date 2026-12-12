@@ -166,6 +166,57 @@ class Grants(unittest.TestCase):
             self.assertEqual(digest, hub.fingerprint(scope))
             self.assertEqual(content, pages[scope])
 
+    def test_keep_url_with_explicit_grant_and_revoke_excluded_files(self):
+        self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
+        opts = self.call("options")["options"]
+        wg = next(k for k, label in opts.items() if "WireGuard" in label)
+        both = ",".join(opts)
+        with self.assertRaises(ValueError):
+            self.call("share-keep", both)
+        token = self.issue(wg)
+        original = self.page(token)["bundles"][0]["file"]
+        plan = self.call("share", both)
+        self.assertNotEqual(plan["confirm"], plan["keep_confirm"])
+        for op, arg, digest in (("share-keep", both, plan["confirm"]),
+                                ("share", both, plan["keep_confirm"]),
+                                ("share-keep", wg, plan["keep_confirm"])):
+            with self.assertRaises(ValueError):
+                self.call(op, arg, digest)
+        self.assertEqual(len(self.page(token)["bundles"]), 1)
+        result = self.call("share-keep", both, plan["keep_confirm"])
+        self.assertEqual(result["url"], "https://example.org/az/" + token)
+        files = {item["format"]:item["file"] for item in self.page(token)["bundles"]}
+        self.assertEqual(files["wg"], original)
+        self.assertIsNotNone(self.get(files["am"]))
+        self.apply("share-keep", wg)
+        self.assertIsNone(self.get(files["am"]))
+        self.assertIsNotNone(self.get(original))
+        stale = self.call("share-keep", both)
+        new = self.issue(wg)
+        self.assertIsNone(self.get(token))
+        self.assertIsNone(self.get(original))
+        with self.assertRaises(ValueError):
+            self.call("share-keep", both, stale["confirm"])
+        self.assertEqual(len(self.page(new)["bundles"]), 1)
+
+    def test_keep_standalone_page_cannot_override_pause_or_change_namespace(self):
+        key, = self.call("options")["options"]
+        token = self.issue(key)
+        cfg = self.put("etc/az-hub/page.json", '{"base":"https://example.org/connect","enabled":true}')
+        self.assertIsNone(self.call("share", key)["keep_confirm"])
+        with self.assertRaises(ValueError):
+            self.call("share-keep", key)
+        addr = self.apply("share", key)["url"]
+        self.assertNotIn(token, addr)
+        self.assertEqual(self.apply("share-keep", key)["url"], addr)
+        self.apply("access", "pause")
+        with self.assertRaises(ValueError):
+            self.call("share-keep", key)
+        self.apply("access", "resume")
+        cfg.write_text('{"base":"https://example.org/connect","enabled":false}')
+        with self.assertRaises(ValueError):
+            self.call("share-keep", key)
+
     def test_selection_replacement_and_detach(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf",self.raw)
         opts = self.call("options")["options"]

@@ -1016,9 +1016,8 @@ class Profiles(unittest.TestCase):
     def test_creation_only_sends_az(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
                               text="alice 7", answer=AsyncMock())
-        for links in ({"page": "https://sub.example/az/page"}, {"happ": "https://sub.example/az/limited"}, {}):
-            page = "page" in links
-            replies = [None, links] if page else [None, RuntimeError() if links else {}, links]
+        for links in ({"happ": "https://sub.example/az/limited"}, {}):
+            replies = [None, links]
             with patch.object(bot, "vl_call", AsyncMock(side_effect=replies)) as call, \
                     patch.object(bot.vless_delivery, "send_link", AsyncMock()) as link, \
                     patch.object(bot.vless_delivery.Downloads, "export", AsyncMock()) as raw, patch.object(bot, "kb"), \
@@ -1032,12 +1031,11 @@ class Profiles(unittest.TestCase):
                 state.clear.assert_awaited_once()
                 self.assertEqual(events[-2:], ["sent", "home"])
                 msg.answer.assert_awaited_with("home", parse_mode="HTML", reply_markup="keyboard")
-                expected = [("add", "alice", "--days", "7"), ("subscriptions", "alice", "--page", "az")]
-                if not page:
-                    expected.append(("subscriptions", "alice", "--app", "happ", "--access", "az"))
+                expected = [("add", "alice", "--days", "7"),
+                            ("subscriptions", "alice", "--app", "happ", "--access", "az")]
                 self.assertEqual([x.args for x in call.await_args_list], expected)
                 if links:
-                    self.assertEqual(link.await_args.args[-1], links["page" if page else "happ"])
+                    self.assertEqual(link.await_args.args[-1], links["happ"])
                     raw.assert_not_awaited()
                 else:
                     raw.assert_awaited_once_with(msg, "alice")
@@ -1047,7 +1045,6 @@ class Profiles(unittest.TestCase):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
                               text="alice", answer=AsyncMock())
         with (patch.object(bot, "vl_call", AsyncMock()), patch.object(bot, "kb"),
-              patch.object(bot.vless_delivery.Downloads, "page_link", AsyncMock(return_value=False)),
               patch.object(bot.vless_delivery.Downloads, "default", AsyncMock(side_effect=RuntimeError)),
               patch.object(bot, "menu_header", return_value="home"),
               patch.object(bot, "main_menu", return_value="keyboard")):
@@ -1884,9 +1881,35 @@ class Profiles(unittest.TestCase):
                               "vpnsub", "vpnlink", "sendvpn", "user")])
             self.assertEqual([a.args for a in call.await_args_list], [("list", "--all")] * 2)
 
+    def test_only_shared_card_can_issue_pages(self):
+        admin = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=admin), from_user=admin)
+        cards = {"clients": [
+            dict(id="other", profiles=[dict(service="awg", name="alice")]),
+            dict(id="merged", profiles=[dict(service="vless", name="alice"), dict(service="awg", name="bob")]),
+        ]}
+        users = {"alice": dict(expires=0, pages=True, page_policy=[["happ"], True])}
+        with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+              patch.object(bot, "hub_call", AsyncMock(return_value=cards)) as hub,
+              patch.object(bot, "vl_call", AsyncMock(return_value=users)) as call,
+              patch.object(bot, "vl_addresses", AsyncMock(return_value="")),
+              patch.object(bot, "stats", return_value="traffic"),
+              patch.object(bot.vless_delivery, "send_link", AsyncMock()) as send,
+              patch.object(bot, "show", AsyncMock()) as show):
+            for op in ("user", "connect", "connect-az", "connect-both", "connect-vpn"):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
+                buttons = [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+                self.assertIn("hub:card:merged", buttons)
+                self.assertFalse(any(b.startswith("vl:connect") for b in buttons))
+                if op == "user":
+                    self.assertIn("vl:download:alice", buttons)
+                    self.assertIn("vl:policy:alice", buttons)
+            send.assert_not_awaited()
+            self.assertTrue(all(c.args == ("list", "--all") for c in call.await_args_list))
+            self.assertTrue(all(c.args == ("list",) for c in hub.await_args_list))
+
     def test_client_card_returns_home_after_each_delivery(self):
-        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink",
-                   "connect-az", "connect-both", "connect-vpn"):
+        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink"):
             events = []
             msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), delete=AsyncMock(side_effect=lambda: events.append("removed")),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
@@ -1902,8 +1925,6 @@ class Profiles(unittest.TestCase):
                 asyncio.run(bot.vl_menu(cb, state, op + ":alice"))
                 state.clear.assert_awaited_once()
                 self.assertEqual(events, ["sent", "removed", "home"])
-                if op.startswith("connect-"):
-                    self.assertIn("alice",send.await_args.args[2])
                 if op == "vpnsub":
                     self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--vpn-only"))
                     self.assertEqual(send.await_args.args[-1], "sub")

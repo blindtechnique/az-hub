@@ -159,7 +159,6 @@ class Clients:
     addresses: Callable
     stats: Callable
     read_cards: Callable
-    page_enabled: Callable
 
     async def menu(self, c, state, op, name, *, hub, parent, nav):
         saved = ""
@@ -202,6 +201,15 @@ class Clients:
             if name not in users:
                 return await self.show(c, saved or "Клиент недоступен.", nav)
             info = users[name]
+            if op == "connect" or op.startswith("connect-"):
+                # Old Telegram keyboards may outlive a merge. Never substitute
+                # a broader card URL for the VLESS-only link they requested.
+                key = await vl_parent(name, self.read_cards) if hub else None
+                if key:
+                    return await self.show(c, "Откройте карточку клиента → «Протоколы страницы подключения».",
+                                           kb([[("Открыть карточку", "hub:card:" + key)], back("vl:user:" + name)]))
+                return await self.show(c, "Эта кнопка устарела. Конфиги доступны в профиле VLESS.",
+                                       kb([back("vl:user:" + name)]))
             if "page_policy" in info and (op == "policy" or op.startswith(("policy-", "savepolicy-"))):
                 return await self.downloads.policy(c, op, name, info)
             if info.get("file_transports") and (op in ("files", "separate") or op.startswith("files.")):
@@ -241,8 +249,6 @@ class Clients:
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
                          if info["expires"] else "Без ограничения срока")
             rows = [] if reason else [[("📥 Скачать конфиг", "vl:download:" + name)]]
-            if not reason and info.get("pages") and self.page_enabled():
-                rows.insert(0, [("🔗 Страница подключения", "vl:connect:" + name)])
             if modern:
                 if "page_policy" in info:
                     rows.append([("Приложения и JSON", "vl:policy:" + name)])

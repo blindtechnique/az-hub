@@ -200,20 +200,47 @@ class Sharing:
 
     async def plan(self, c, state, op, key, arg):
         plan = await self.call(op, key, arg)
-        lines = ["<b>Создать общую страницу?</b>" if op == "share" else "<b>Отозвать общую ссылку?</b>"]
+        if op == "share" and plan.get("keep_confirm"):
+            nonce = secrets.token_hex(8)
+            await state.update_data(share_address=(nonce, time.monotonic() + 120, key, arg, plan))
+            return await self.show(c, "<b>Как выдать выбранные подключения?</b>\n\n"
+                "Новая ссылка закроет прежнюю страницу. Отправьте новый адрес клиенту.\n\n"
+                "Если сохранить ссылку, все, у кого она есть, увидят выбранные подключения.",
+                kb([[("🔄 Создать новую ссылку", f"hub:address:{nonce}:new")],
+                    [("🔗 Сохранить прежнюю ссылку", f"hub:address:{nonce}:keep")],
+                    back("hub:sharing:" + key)]))
+        return await self.review(c, state, op, key, arg, plan)
+
+    async def address(self, c, state, draft, nonce, choice):
+        if not draft or draft[0] != nonce or draft[1] < time.monotonic() or choice not in ("new", "keep"):
+            raise ValueError("Выбор устарел. Откройте страницу клиента заново.")
+        _, _, key, arg, plan = draft
+        await state.clear()
+        op = "share-keep" if choice == "keep" else "share"
+        return await self.review(c, state, op, key, arg, plan)
+
+    async def review(self, c, state, op, key, arg, plan):
+        keep = op == "share-keep"
+        title = {"share": "Создать новую ссылку?" if plan["replacing"] else "Создать общую страницу?",
+                 "share-keep": "Сохранить прежнюю ссылку?", "unshare": "Отозвать общую ссылку?"}
+        lines = ["<b>" + title[op] + "</b>"]
         lines.extend(html.escape(label) for label in plan["labels"])
-        if op == "share":
+        if op != "unshare":
             if plan.get("awg_apps"):
                 label = AWG_PAGE_APPS[plan["awg_apps"]]
                 if plan.get("profile_rules") and plan["awg_apps"] == "both":
                     label = "по настройкам профилей"
                 lines.append("Приложения AWG · " + label)
-            lines.append("\nКаждый владелец ссылки получит выбранные подключения.")
+            if keep:
+                lines.append("\n⚠️ Все, у кого есть прежняя ссылка, получат эти подключения. "
+                             "Ссылки на файлы исключённых профилей перестанут работать.")
+            else:
+                lines.append("\nКаждый владелец ссылки получит выбранные подключения.")
             if plan["description"]:
                 lines.append("На странице также появится описание\n" + html.escape(plan["description"]))
-        if plan["replacing"]:
+        if plan["replacing"] and not keep:
             lines.append("Прежняя общая страница и её ссылки на файлы WG, AWG и OpenVPN перестанут открываться.")
-        lines.append("Ранее полученные ключи, файлы и отдельные подписки VLESS останутся действительными.")
-        apply = await confirmation(state, op, key, arg, plan["confirm"])
+        lines.append("Ранее полученные ключи, файлы, отдельные страницы и подписки VLESS останутся действительными.")
+        apply = await confirmation(state, op, key, arg, plan["keep_confirm" if keep else "confirm"])
         return await self.show(c, "\n".join(lines), kb([
             [("Подтвердить в течение 2 минут", apply)], back("hub:card:" + key)]))

@@ -303,7 +303,7 @@ def component_inventory():
     return bot_components.Inventory(
         standalone=standalone_vless(), awg2=awg2, third_version=primary_version() if third else "",
         parallel31=has_parallel31(), vless=os.access(VLESS, os.X_OK), hub=hub_script().is_file(),
-        page=page_enabled(False), page_configured=Path("/etc/az-hub/page.json").exists(),
+        page=page_enabled(), page_configured=Path("/etc/az-hub/page.json").exists(),
         home=bot_components.home_installed(), wireguard=has_wireguard(), openvpn=has_openvpn(),
     )
 
@@ -641,12 +641,10 @@ async def vl_call(*args):
     return json.loads(out) if out else None
 
 
-def page_enabled(legacy=True):
+def page_enabled():
     try:
         config = json.loads(Path("/etc/az-hub/page.json").read_text())
-        return config.get("enabled") and (legacy or bool(config.get("base")))
-    except FileNotFoundError:
-        return legacy
+        return bool(config.get("enabled") and config.get("base"))
     except (OSError, ValueError):
         return False
 
@@ -657,7 +655,7 @@ async def vl_home(message):
 
 
 def vless_downloads():
-    return vless_delivery.Downloads(vl_call, show, vl_home, page_enabled)
+    return vless_delivery.Downloads(vl_call, show, vl_home)
 
 
 @dp.message(Flow.vless_name, F.text)
@@ -682,11 +680,7 @@ async def vl_name(m: Message, state: FSMContext):
 async def deliver_new_vless(m, name):
     delivery = vless_downloads()
     try:
-        try:
-            sent = await delivery.page_link(m, name, "az")
-        except RuntimeError:
-            sent = False  # Older CLI without --page.
-        if not sent and not await delivery.default(m, name):
+        if not await delivery.default(m, name):
             await m.answer("Подписка Happ недоступна. Отправляю профиль AntiZapret.")
             await delivery.export(m, name)
     except (RuntimeError, ValueError, OSError):
@@ -743,7 +737,7 @@ async def vl_menu(c, state, action, parent=None):
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
     clients = vless_clients.Clients(
-        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, page_enabled)
+        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list)
     return await clients.menu(c, state, op, name, hub=hub, parent=parent, nav=nav)
 
 
@@ -793,7 +787,7 @@ async def hub_call(op, key="", arg="", confirm=""):
     def call():
         env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
         # Генератор QUIC использует системный python3-cryptography.
-        python = "/usr/bin/python3" if op in ("share", "repair-quic") else sys.executable
+        python = "/usr/bin/python3" if op in ("share", "share-keep", "repair-quic") else sys.executable
         proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
                               input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
                               capture_output=True, text=True, timeout=900 if op.startswith("device-") else 75 if op in ("access","budget") else 15, env=env)
@@ -823,7 +817,7 @@ CARD_PRESENCE_TIMEOUT = 8
 
 async def hub_card(card):
     statuses = await profile_status.card_statuses(card, card_presence, CARD_PRESENCE_TIMEOUT)
-    text, rows = render_card(card, statuses, page_available=page_enabled(False))
+    text, rows = render_card(card, statuses, page_available=page_enabled())
     return text, kb(rows)
 
 
@@ -951,6 +945,8 @@ async def hub_menu(c, state, action):
     op, _, rest = action.partition(":")
     key, _, arg = rest.partition(":")
     data = await state.get_data()
+    if op == "address":
+        return await sharing_panel().address(c, state, data.get("share_address"), key, arg)
     if op == "apply":
         pending = data.get("hub_pending")
         if not pending or pending[0] != key or pending[1] < time.monotonic():

@@ -873,7 +873,7 @@ def request(root, op, key="", arg="", confirm=""):
             if confirm:
                 save(path, groups)
             return result
-        if op in ("attach", "device-issue", "share", "link") and closed(groups.get(key, {})):
+        if op in ("attach", "device-issue", "share", "share-keep", "link") and closed(groups.get(key, {})):
             raise ValueError("Сначала возобновите доступ в карточке")
         if op in DEVICE_OPS:
             return device_action(root, path, groups, view, op, key, arg, confirm, lock)
@@ -882,7 +882,7 @@ def request(root, op, key="", arg="", confirm=""):
             if confirm:
                 save(path, groups)
             return result
-        if op in ("options", "share", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
+        if op in ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
             import sys
             here = str(Path(__file__).resolve().parent)
             if here not in sys.path:
@@ -948,7 +948,7 @@ def main():
     import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
     parser.add_argument("value", nargs="?", default="", help="budget: ГБ, +ГБ, reset, 0 (без лимита). access: pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")

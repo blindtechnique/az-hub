@@ -365,6 +365,7 @@ def issue(root, groups, card, op, arg, confirm, issues):
     key = card["id"]
     group = groups.get(key, {})
     old = group.get("share")
+    keep = op == "share-keep"
     if op == "unshare":
         require(old, "Общая ссылка уже отключена")
         selected = old["items"]
@@ -417,13 +418,20 @@ def issue(root, groups, card, op, arg, confirm, issues):
                             "Приложение отключено в настройках выдачи профиля")
         vl = [v["ref"] for v in selected if v["fmt"] == "vless"]
         require(len(vl) == len(set(vl)), "Для двух режимов VLESS выберите один пункт «AntiZapret + полный VPN»")
-    token = registry.fingerprint(op, key, card["revision"], base, selected)[:24]
+    can_keep = bool(old and op != "unshare" and bool(old.get("standalone")) == standalone)
+    if keep:
+        require(can_keep, "Нет действующей страницы по этому адресу. Создайте новую ссылку.")
+    # Bind reuse to this exact previous grant. A rotation or a different selection
+    # invalidates the approval, even when both operations target the same card.
+    keep_token = (registry.fingerprint("share-keep", key, card["revision"], base, old["token"], selected)[:24]
+                  if can_keep else None)
+    token = keep_token if keep else registry.fingerprint(op, key, card["revision"], base, selected)[:24]
     if not confirm:
-        return dict(action=op, confirm=token, replacing=bool(old),
-                    profile_rules=op == "share" and any("issued_policy" in v for v in selected),
-                    awg_apps=apps if op == "share" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
+        return dict(action=op, confirm=token, replacing=bool(old), keep_confirm=keep_token,
+                    profile_rules=op != "unshare" and any("issued_policy" in v for v in selected),
+                    awg_apps=apps if op != "unshare" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
                     labels=[v["label"] for v in selected],
-                    description=card["description"] if op == "share" and card["public"] else "")
+                    description=card["description"] if op != "unshare" and card["public"] else "")
     require(confirm == token, "План изменился. Проверьте его заново")
     if not group:
         group = groups[key] = dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[])
@@ -435,13 +443,22 @@ def issue(root, groups, card, op, arg, confirm, issues):
         return dict(saved=True, id=key)
     for item in selected:
         if item["fmt"] != "vless":
+            if keep:
+                # Only unchanged content, mode and delivery permissions may keep
+                # a download URL. Never copy entries omitted from the new selection.
+                prior = next((v for v in old["items"] if v.get("file") and
+                              {k: val for k, val in v.items() if k not in ("file", "variants")} == item), None)
+                if prior:
+                    item.update(prior)
+                    continue
             item["file"] = secrets.token_hex(32)
             row = next(r for r in card["profiles"] if r["ref"] == item["ref"])
             if row.get("version") == "3.1":
                 digest, raw, _ = source(root, row, item["fmt"], item["mode"], pages)
                 require(digest == item["digest"])
                 item["variants"] = alternatives(root, row, raw)
-    group["share"] = dict(token=secrets.token_hex(32), items=selected, standalone=standalone)
+    group["share"] = dict(token=old["token"] if keep else secrets.token_hex(32),
+                          items=selected, standalone=standalone)
     return dict(saved=True, id=key, name=card["name"], url=base + "/" + group["share"]["token"])
 
 

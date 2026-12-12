@@ -82,6 +82,39 @@ class Inventory(unittest.TestCase):
         self.put("wireguard/antizapret.conf", "# Client = alex\n[Peer]\nPublicKey = new\n")
         self.assertFalse(any(c["description"] for c in self.call("list")["clients"]))
 
+    def test_shared_address_choice_requires_separate_confirmation(self):
+        async def exercise():
+            state, data = AsyncMock(), {}
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            state.get_data.side_effect = lambda: dict(data)
+            state.clear.side_effect = data.clear
+            c = SimpleNamespace(message=AsyncMock())
+            opts = dict(shared=True, options={"a":"alex · WireGuard"})
+            plan = dict(confirm="rotate", keep_confirm="keep", replacing=True, labels=["WireGuard"], description="")
+            result = dict(url="https://example.org/connect/test", name="alex")
+            for mode, op, digest in (("new","share","rotate"), ("keep","share-keep","keep")):
+                with patch.object(bot, "hub_call", AsyncMock(side_effect=[opts,opts,opts,plan,result])) as call, \
+                     patch.object(bot, "show", AsyncMock()) as show, \
+                     patch.object(bot.vless_delivery,"send_link",AsyncMock()) as send, \
+                     patch.object(bot,"main_menu",return_value=None), patch.object(bot,"menu_header",return_value="menu"):
+                    for action in ("choose:id", "toggle:id:a", "issue:id"):
+                        await bot.hub_menu(c,state,action)
+                    nonce = data["share_address"][0]
+                    self.assertNotIn("hub_pending",data)
+                    with self.assertRaises(ValueError):
+                        await bot.hub_menu(c,state,"address:stale:keep")
+                    await bot.hub_menu(c,state,f"address:{nonce}:{mode}")
+                    if mode == "keep":
+                        self.assertIn("Все, у кого есть прежняя ссылка",show.await_args.args[1])
+                    self.assertEqual(data["hub_pending"][2:],(op,"id","a",digest))
+                    send.assert_not_awaited()
+                    with self.assertRaises(ValueError):
+                        await bot.hub_menu(c,state,f"address:{nonce}:{mode}")
+                    await bot.hub_menu(c,state,"apply:"+data["hub_pending"][0])
+                    call.assert_awaited_with(op,"id","a",digest)
+                    send.assert_awaited_once()
+        asyncio.run(exercise())
+
     def test_shared_page_selection_and_delivery(self):
         async def exercise():
             state = AsyncMock()
@@ -215,6 +248,8 @@ class Inventory(unittest.TestCase):
                 self.assertFalse(any("Полный VPN" in label for label in buttons))
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
                 buttons = await click(buttons["Проверить выбор · 1"])
+                self.assertIn("🔗 Сохранить прежнюю ссылку", buttons)
+                buttons = await click(buttons["🔄 Создать новую ссылку"])
                 stale = buttons["Подтвердить в течение 2 минут"]
                 self.assertIn("Прежняя общая страница", display.await_args.args[1])
                 profile = f"hub:open:{key}:{ref[:20]}"
@@ -245,6 +280,21 @@ class Inventory(unittest.TestCase):
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
                 self.assertIn("AmneziaVPN", buttons)
                 self.assertNotIn("AmneziaWG", buttons)
+                buttons = await click(buttons["Проверить выбор · 1"])
+                buttons = await click(buttons["🔗 Сохранить прежнюю ссылку"])
+                self.assertIn("Все, у кого есть прежняя ссылка", display.await_args.args[1])
+                with patch.object(bot.vless_delivery, "send_link", AsyncMock()) as send, \
+                     patch.object(bot.vless_delivery, "finish_delivery", AsyncMock()):
+                    await click(buttons["Подтвердить в течение 2 минут"])
+                    self.assertTrue(send.await_args.args[-1].endswith(token))
+                self.assertIsNone(resolve(wg_file))
+                kept, = bundles()
+                self.assertFalse(kept["qr"])
+                self.assertNotIn("file", kept)
+                self.assertIn("", kept["amnezia"])
+                for download in kept["amnezia"].values():
+                    self.assertTrue(resolve(download)[1].startswith(b"vpn://"))
+                self.assertEqual(conf.read_text(), raw)
         asyncio.run(exercise())
 
     def test_page_menu_cleanup_after_delivery(self):

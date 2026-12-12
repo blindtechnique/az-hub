@@ -98,7 +98,7 @@ async def main(root):
 
         async def vless(*args):
             if args == ("list", "--all"):
-                return {"demo": dict(expires=0)}
+                return {"demo": dict(expires=0, pages=True)}
             if args == ("online", "demo"):
                 return dict(online=False, addresses=[])
             if args == ("prepare", "renew", "demo", "42", "7"):
@@ -110,6 +110,12 @@ async def main(root):
                   dict(id="merged", profiles=[dict(service="vless", name="demo")])]))),
               patch.object(b, "vl_call", side_effect=vless) as cli):
             await feed("vl:user:demo")
+            assert not any(action.startswith("vl:connect") for action in buttons().values())
+            for old in ("connect", "connect-az", "connect-vpn", "connect-both"):
+                await feed(f"vl:{old}:demo")
+                assert buttons()["Открыть карточку"] == "hub:card:merged"
+            await feed(buttons()["⬅️ Назад"])
+            assert "vl:download:demo" in buttons().values()
             await feed(buttons()["📅 Срок VLESS"])
             await feed("7", text=True)
             await feed(buttons()["Подтвердить в течение 2 минут"], markup=transport.calls[-1].reply_markup)
