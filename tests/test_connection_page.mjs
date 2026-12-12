@@ -30,16 +30,46 @@ class Element {
   removeAttribute(k){delete this[k]}
 }
 const base='https://example.test/az/'
-function render(page,fetch){
+function render(page,fetch,agent='Android',storage=new Map(),signals={}){
   const nodes=Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m=>[m[1],new Element()]))
-  const document={getElementById:id=>nodes[id],createElement:()=>new Element()}
+  const listeners={}
+  const document={documentElement:{},querySelectorAll:()=>[],getElementById:id=>nodes[id],createElement:()=>new Element(),
+    addEventListener:(name,fn)=>{listeners[name]=fn}}
   class Option {constructor(text,value){this.text=text;this.value=value}}
-  vm.runInNewContext(scripts.replace('/*@PAGE@*/null',()=>JSON.stringify(page)),
-    {document,Option,URL,TextDecoder,TextEncoder,btoa,fetch,location:{href:base+'grant'}})
+  const observed=[]
+  const script=scripts.replace(/qrLibrary\.generate\((scan|link\.href|text)\)/g,
+    '(observed.push($1),qrLibrary.generate($1))')
+  vm.runInNewContext(script.replace('/*@PAGE@*/null',()=>JSON.stringify(page)),
+    {document,Option,URL,TextDecoder,TextEncoder,btoa,fetch,observed,navigator:{userAgent:agent,vibrate:ms=>nodes.pulse=ms,...signals},
+     matchMedia:q=>({matches:agent==='Android'&&q==='(any-pointer: coarse)'}),
+     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},location:{href:base+'grant'}})
+  nodes.observed=observed
+  nodes.listeners=listeners
   return nodes
 }
 const vless={choices:[['happ','tcp','az',base+'sub']],files:{'happ-tcp-az':{az:'json'}}}
 const legacy=render(vless)
+assert.equal(legacy.support.hidden,true)
+assert.match(legacy.install.children[0].href,/\/Happ\.apk$/)
+const branded=render({...vless,title:'Заголовок',support:'https://t.me/example_bot'},null,'iPhone')
+assert.equal(branded.support.href,'https://t.me/example_bot')
+assert.equal(branded.support.hidden,false)
+assert.deepEqual(Array.from(branded.install.children,a=>new URL(a.href).pathname.split('/')[1]),['ru','us'])
+const iosImport=branded.open.href
+branded.language.onclick()
+assert.equal(branded.langCode.textContent,'EN')
+assert.equal(branded.open.textContent,'Open in Happ')
+assert.equal(branded.open.href,iosImport)
+assert.equal(branded.title.textContent,'Заголовок')
+branded.device.value='Windows'
+branded.device.onchange()
+assert.deepEqual(Array.from(branded.install.children,a=>a.href.split('/').pop()),['setup-Happ.x64.exe','setup-Happ.arm64.exe'])
+branded.device.value='macOS'
+branded.device.onchange()
+assert.deepEqual(Array.from(branded.install.children,a=>a.href),['https://www.happ.su/main'])
+assert.equal(legacy.pulse,undefined)
+legacy.listeners.change({target:{matches:q=>q==='select'}})
+assert.equal(legacy.pulse,10)
 assert.equal(legacy.panel.hidden,false)
 assert.equal(legacy.picker.hidden,true)
 assert.equal(legacy.open.href,'happ://add/'+base+'sub')
@@ -59,6 +89,7 @@ assert.equal(nodes.nativeKey.value,'vpn://AbC_1')
 assert.equal(nodes.nativeKey.selected,true)
 await nodes.nativeToggle.onclick()
 assert.equal(nodes.nativeQR.hidden,false,nodes.nativeHelp.textContent)
+assert.equal(nodes.observed.at(-1),'vpn://AbC_1')
 assert.match(nodes.nativeCode.src,/^data:image\//)
 nodes.variant.value='alternative'
 nodes.variant.onchange()
@@ -68,28 +99,61 @@ assert.equal(nodes.nativeOpen.href,'vpn://AbC_2')
 assert.equal(nodes.nativeKey.value,'')
 assert.equal(nodes.nativeKey.hidden,true)
 assert.equal(nodes.nativeFiles.children[0].href,base+'alternative')
+assert.equal(nodes.nativeChoices.hidden,false)
+assert.equal(nodes.nativeSingle.hidden,true)
+nodes.nativeChoices.children.find(b=>b.value==='AmneziaWG').onclick()
+assert.equal(nodes.nativeChoices.children[1]['aria-pressed'],'true')
 const late=nodes.nativeToggle.onclick()
 await new Promise(resolve=>setImmediate(resolve))
 nodes.bundle.value='1'
 nodes.bundle.onchange()
+assert.equal(nodes.nativeSingle.textContent,'OpenVPN Connect')
+assert.equal(nodes.nativeSingle.hidden,false)
+assert.equal(nodes.nativeChoices.hidden,true)
+assert.equal(nodes.nativeChoices.children.length,0)
 assert.equal(nodes.nativeOpen.href,undefined)
 assert.equal(nodes.nativeApp.hidden,true)
 finish('previous')
 await late
 assert.equal(nodes.nativeCode.src,undefined)
-assert.equal(nodes.nativeToggle.hidden,true)
+assert.equal(nodes.nativeToggle.textContent,'QR для скачивания .ovpn')
+await nodes.nativeToggle.onclick()
+assert.equal(nodes.nativeQR.hidden,false)
+assert.equal(nodes.observed.at(-1),base+'ovpn')
 assert.equal(nodes.nativeFiles.children[0].href,base+'ovpn')
 nodes.bundle.value='2'
 nodes.bundle.onchange()
 assert.equal(nodes.native.hidden,true)
 assert.equal(nodes.open.href,legacy.open.href)
 console.log('Connection page, local QR, format switching and stale QR suppression OK')
+const keyOnly=render({bundles:[{format:'awg',mode:'az',amnezia:{'':'k0',testa:'k1'},variants:{testa:'k1'}}]},
+  async url=>({ok:true,text:async()=>'vpn://key'+url.at(-1)}))
+assert.equal(keyOnly.nativeSingle.textContent,'AmneziaVPN')
+assert.equal(keyOnly.nativeChoices.hidden,true)
+assert.equal(keyOnly.nativeFiles.hidden,true)
+assert.equal(keyOnly.nativeFiles.children.length,0)
+keyOnly.variant.value='k1'
+keyOnly.variant.onchange()
+await new Promise(resolve=>setImmediate(resolve))
+assert.equal(keyOnly.nativeOpen.href,'vpn://key1')
+await keyOnly.nativeToggle.onclick()
+assert.equal(keyOnly.observed.at(-1),'vpn://key1')
+const noQR=render({bundles:[{format:'awg',mode:'az',amnezia:{'':'k0'},qr:false}]},
+  async()=>({ok:true,text:async()=>'vpn://example'}))
+await new Promise(resolve=>setImmediate(resolve))
+assert.equal(noQR.nativeOpen.href,'vpn://example')
+assert.equal(noQR.nativeFiles.hidden,true)
+assert.equal(noQR.nativeToggle.hidden,true)
+await noQR.nativeToggle.onclick()
+assert.equal(noQR.observed.length,0)
 
 const group=render({...vless,choices:[...vless.choices,['v2rayng','tcp','az',base+'old']],
  combined:[['happ','all','az',base+'all',[['tls','az','file1'],['tcp','az','file2']]],
            ['v2rayng','all','az',base+'ng#Example',[['tcp','az','file3']]]]})
 assert.equal(group.open.href,'happ://add/'+base+'all')
 assert.equal(group.scope.hidden,true)
+assert.equal(group.transport.hidden,false)
+assert.equal(group.transportLabel.hidden,false)
 assert.equal(group.files.children.length,2)
 assert.equal(group.files.children[0].href,base+'file1')
 group.transport.value='tcp'
@@ -99,3 +163,79 @@ group.apps.children[1].onclick()
 assert.equal(group.url.value,base+'ng#Example')
 assert.equal(group.files.children[0].href,base+'file3')
 assert.ok(group.open.href.startsWith('v2rayng://install-config?'))
+assert.equal(group.transport.hidden,true)
+assert.equal(group.transportLabel.hidden,true)
+assert.doesNotMatch(group.hint.textContent,/Выберите транспорт/)
+group.toggle.onclick()
+assert.equal(group.observed.at(-1),base+'ng#Example')
+const onlyTLS=render({choices:[['happ','tls','both',base+'tls']],
+ combined:[['happ','all','both',base+'combined',[['tls','az','file1'],['tls','vpn','file2']]]]})
+assert.equal(onlyTLS.transport.hidden,true)
+assert.equal(onlyTLS.open.href,'happ://add/'+base+'combined')
+assert.equal(onlyTLS.files.children.length,2)
+
+const sb='sing-box://import-remote-profile?url='+encodeURIComponent(base+'remote')+'#name'
+const account={limit:8*1024**3,used:3*1024**3,until:2e9}
+const nativeBundles=[{label:'WireGuard',format:'wg',mode:'az',file:'wg.conf'},
+                     {label:'OpenVPN',format:'ovpn',mode:'az',file:'az.ovpn'}]
+const unlimitedCard=render({bundles:nativeBundles,account:{limit:0}})
+assert.equal(unlimitedCard.balanceLabel.textContent,'Общий остаток')
+assert.equal(unlimitedCard.balance.textContent,'Без лимита')
+assert.equal(unlimitedCard.spentRow.hidden,true)
+assert.equal(render({bundles:nativeBundles}).balance.textContent,'Нет данных')
+const oldOpenVPN={...nativeBundles[1],expires:2114380800}
+assert.equal(render({bundles:[oldOpenVPN]}).deadline.textContent,'')
+assert.equal(render({bundles:[oldOpenVPN]}).nativeExpiry.textContent,'')
+assert.match(render({bundles:[oldOpenVPN],account:{until:2e9,limit:0}}).deadline.textContent,/До /)
+const grant={account,choices:[['v2rayng','tcp','az',base+'ng'],['singbox','tcp','az',sb]],
+             expires:1.9e9,usage:{limit:1024,up:300,down:100}}
+const storage=new Map()
+const personal=render(grant,null,'Windows',storage)
+assert.equal(personal.device.value,'Windows')
+assert.equal(personal.apps.children.length,1)
+assert.equal(personal.open.href,sb)
+assert.equal(personal.url.value,base+'remote')
+personal.toggle.onclick()
+assert.equal(personal.observed.at(-1),sb)
+assert.equal(personal.balance.textContent,'5 ГБ')
+assert.equal(personal.totalMeter.max,account.limit)
+assert.match(personal.profileRule.textContent,/624 Б/)
+personal.device.value='Android'
+personal.device.onchange()
+assert.equal(personal.code.src,undefined)
+personal.apps.children.find(b=>b.value==='v2rayng').onclick()
+personal.toggle.onclick()
+assert.equal(personal.observed.at(-1),base+'ng')
+assert.equal(personal.balance.textContent,'5 ГБ')
+const reopened=render(grant,null,'Linux',storage)
+assert.equal(reopened.device.value,'Linux')
+assert.equal(reopened.open.href,sb)
+const savedOS=new Map([['az-page-os','Windows']])
+for(const [agent,signals,os] of [
+ ['Mozilla/5.0 (Linux; Android 15)',{},'Android'],
+ ['Mozilla/5.0 (Macintosh; Intel Mac OS X)',{platform:'MacIntel',maxTouchPoints:5},'iOS'],
+ ['Mozilla/5.0 (Macintosh; Intel Mac OS X)',{platform:'MacIntel',maxTouchPoints:0},'macOS'],
+ ['Windows',{userAgentData:{platform:'Android'}},'Android'],
+ ['Mystery',{platform:'Linux x86_64'},'Linux'],
+ ['Mystery',{},'Windows']
+])assert.equal(render(vless,null,agent,savedOS,signals).device.value,os)
+assert.ok([...storage.values()].every(s=>!s.includes(':')))
+const narrow=render({choices:[grant.choices[0]]},null,'Android')
+narrow.device.value='iOS'
+narrow.device.onchange()
+assert.equal(narrow.panel.hidden,true)
+assert.equal(narrow.empty.hidden,false)
+assert.equal(narrow.open.href,undefined)
+assert.equal(narrow.url.value,'')
+const unknown=render(grant,null,'Mystery',new Map([['az-page-os','removed']]))
+assert.equal(unknown.device.value,'Android')
+assert.ok(Array.from(unknown.device.children).every(option=>option.value))
+assert.equal(unknown.panel.hidden,false)
+unknown.language.onclick()
+assert.equal(unknown.device.value,'Android')
+assert.equal(unknown.device.children[0].text,'Android')
+assert.equal(render({...grant,account:{limit:0,used:730,until:0}}).spent.textContent,'730 Б')
+assert.equal(render({...grant,account:{limit:0,until:0}}).totalMeter.hidden,true)
+const bound=render({...vless,hwid:true,choices:[...vless.choices,...grant.choices]})
+assert.deepEqual(Array.from(bound.apps.children,x=>x.value),['happ'])
+console.log('Account balance, device selection, authorized import and QR payloads OK')

@@ -339,6 +339,9 @@ class Hub:
                 # reference and page digest are checked again on every request.
                 # Still validate every available file against its original grant.
                 check = dict(group)
+                # Check the original grant's source files, including those hidden
+                # by a newer delivery policy. Restore the original group below.
+                check.pop("wg_delivery", None)
                 if registry.closed(group):
                     check.pop("access", None)
                     check.pop("budget", None)
@@ -484,6 +487,33 @@ class Hub:
             Path(str(self.db) + suffix).unlink(missing_ok=True)
 
 
+def scheduled_bundle(hub, keep=7):
+    """Only rotate complete sets created in the scheduler's private namespace."""
+    import az_stock
+    import shutil
+    store = hub.store
+    dest = store / "scheduled"
+    receipts = store / ".stock-issued"
+    for path in (store, dest, receipts):
+        az_stock.private_directory(path)
+    with tempfile.TemporaryDirectory(dir=dest) as work:
+        try:
+            hub.store = Path(work)
+            kit = bundle(hub)
+            for receipt in (hub.store / ".stock-issued").iterdir():
+                (receipts / receipt.name).touch(mode=0o600)
+            target = dest / kit.name
+            kit.rename(target)
+        finally:
+            hub.store = store
+    old = [p for p in dest.iterdir() if p != target and re.fullmatch(r"set-\d{8}-\d{6}-[a-f0-9]{8}", p.name)
+           and not p.is_symlink() and (p / "restore.txt").is_file()]
+    for path in sorted(old, key=lambda p: p.stat().st_mtime, reverse=True)[keep - 1:]:
+        shutil.rmtree(path)
+    print(target)
+    return target
+
+
 def bundle(hub):
     import az_stock
     import restore_guide
@@ -523,7 +553,8 @@ def bundle(hub):
 def parser():
     cli = argparse.ArgumentParser(description="Резервная копия данных AZ-Hub")
     sub = cli.add_subparsers(dest="action", required=True)
-    sub.add_parser("bundle", help="AntiZapret, AZ Hub и restore.txt в отдельном каталоге")
+    kit = sub.add_parser("bundle", help="AntiZapret, AZ Hub и restore.txt в отдельном каталоге")
+    kit.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("guide", help="Подготовить инструкцию для Telegram")
     save = sub.add_parser("backup")
     save.add_argument("file", nargs="?", type=Path)
@@ -548,7 +579,7 @@ def parser():
 
 def execute(hub, args):
     if args.action == "bundle":
-        return bundle(hub)
+        return scheduled_bundle(hub) if args.scheduled else bundle(hub)
     if args.action == "guide":
         import restore_guide
         sys.stdout.buffer.write(restore_guide.render(**json.load(sys.stdin.buffer)).encode())
@@ -612,7 +643,7 @@ if __name__ == "__main__":
         execute(Hub(ROOT), args)
     except BackupBusy:
         print("Идёт другая операция. Повторите позже.", file=sys.stderr)
-        sys.exit(os.EX_TEMPFAIL if args.action == "backup" else 1)
+        sys.exit(os.EX_TEMPFAIL if args.action == "backup" or getattr(args, "scheduled", False) else 1)
     except BlockingIOError:
         sys.exit("Идёт другая операция. Повторите позже.")
     except ValueError as exc:

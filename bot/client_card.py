@@ -41,13 +41,15 @@ def card_access(row, now):
     if row.get("certificate_record", "V") != "V":
         reason = "архивный сертификат"
     elif end and end <= now:
-        reason = "срок истёк"
+        reason = "сертификат истёк" if row["service"] == "ovpn" else "срок истёк"
     elif row.get("exhausted"):
         reason = "лимит исчерпан"
     elif end is None or (row.get("limit_bytes") and row.get("exhausted") is None):
         reason = "статус неизвестен"
     else:
         reason = ""
+    if row["service"] == "ovpn":
+        end = 0  # The certificate affects usability, not the card's access deadline.
     date = ("Срок неизвестен" if end is None else
             time.strftime("До %d.%m.%Y", time.gmtime(end)) if end else "Без ограничения срока")
     limit = row.get("limit_bytes", 0)
@@ -134,7 +136,7 @@ def render_card(card, presence, *, page_available):
         reason = hold or reason
         conditions.append((reason, date, limit))
         states.append(online)
-        dot = "🟢 " if online else "⚪ " if online is False else ""
+        dot = "🟢 " if online else "⚪ "
         if not source.get("device"):
             rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
         for item in recent:
@@ -195,7 +197,12 @@ def render_card(card, presence, *, page_available):
         lines.extend(["", notes, "<i>" + ("Видно на странице подключения" if card["public"] else
                                          "Только для администратора") + "</i>"])
     if card["missing"]:
-        lines.append("⚠️ Часть профилей отсутствует. Проверьте установку.")
+        previous = card.get("missing_labels", [])
+        if previous:
+            lines.append("Ранее в карточке · " + ", ".join(map(html.escape, previous)))
+        unknown = card["missing"] - len(previous)
+        if unknown:
+            lines.append(f"Ранее привязанные профили без записи на сервере · {unknown}")
     lines.extend(card_traffic(profiles, traffic))
     lines.extend(["", "🌐 <b>Последние IP</b>"])
     if not addresses:
@@ -215,12 +222,12 @@ def render_card(card, presence, *, page_available):
             lines.append("Остальные подключения доступны по кнопкам ниже.")
             break
         lines.extend(block)
+    rows.append([("➕ Добавить протокол", "hub:new:" + key)])
     rows.append([("📅 Доступ и срок", "hub:access:" + key), ("📦 Квота", "hub:budget:" + key)])
     rows.append([("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)])
-    rows.extend([[("➕ Добавить протокол", "hub:new:" + key)],
-                 [("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")]])
+    rows.append([("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")])
     if page_available or card.get("shared"):
-        rows.append([("🔗 Общая страница подключения", "hub:sharing:" + key)])
+        rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
     if card["public"] or notes and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
         rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
                      ("Показать на странице", "hub:publish:" + key)])

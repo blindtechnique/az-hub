@@ -35,11 +35,14 @@ def validate(q):
         raise ValueError("Повреждена общая квота")
 
 
-def sample(root):
+def sample(root, *, checkpoint=True):
     if root != Path("/"):
         return
     try:
-        subprocess.run([sys.executable,"-IB",str(root/hub.STORE.parent/"awg_stats.py"),"quota-poll"],
+        args = [sys.executable,"-IB",str(root/hub.STORE.parent/"awg_stats.py"),"quota-poll"]
+        if checkpoint:
+            args.append("--checkpoint")
+        subprocess.run(args,
                        timeout=24,check=True,capture_output=True)
     except (OSError,subprocess.SubprocessError):
         raise ValueError("Нет свежего снимка трафика. Проверьте сборщик статистики") from None
@@ -118,7 +121,7 @@ def refresh(root,path):
     """Never race a device transaction while it temporarily releases the registry lock."""
     errors = []
     try:
-        sample(root)
+        sample(root, checkpoint=False)
     except ValueError as exc:
         errors.append(str(exc))
     with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:

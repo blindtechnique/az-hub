@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AZ Hub · Руководство по настройке AntiZapret</title>
+<meta name="description" content="Установка AZ Hub, выдача доступа клиентам, резервные копии и управление подключениями через Telegram и SSH.">
+<style>
+:root{color-scheme:light dark;--bg:#fafbf8;--card:white;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9;--cta:#daf8ae;--night:#0d2525}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main,header,footer{width:min(1160px,91%);margin:auto}
+header,footer,.brand,nav,.bar{display:flex;align-items:center;justify-content:space-between;gap:24px}
+header{height:82px;border-bottom:1px solid var(--line)}
+.brand{gap:10px;font-size:23px;font-weight:780;letter-spacing:-.7px}
+nav,a,button,summary{font:inherit;font-weight:600}
+nav,footer{font-size:14px}
+a{color:inherit;text-decoration:none}
+a:hover,summary:hover{color:var(--accent);text-decoration:underline;text-underline-offset:4px}
+button,summary{cursor:pointer}
+a:focus-visible,summary:focus-visible,button:focus-visible{outline:3px solid #ec8c36;outline-offset:3px}
+h1,h2,h3,p{margin:0}
+h1,h2{line-height:1.04;letter-spacing:-.05em}
+h1{font-size:clamp(44px,5.2vw,72px);font-weight:690}
+h2{font-size:clamp(33px,4vw,47px);margin-bottom:26px}
+.hero{display:grid;grid-template-columns:1.15fr 1fr;gap:5%;align-items:center;padding:46px 0 64px}
+.kicker{letter-spacing:.13em;text-transform:uppercase;font-size:12px;font-weight:760;color:var(--accent);margin-bottom:20px}
+.lead{max-width:510px;font-size:19px;color:var(--soft);margin:24px 0 28px}
+.cta{display:inline-block;background:var(--ink);color:var(--bg);padding:14px 23px;border-radius:12px}
+.cta:hover{color:var(--cta);background:#193e37;text-decoration:none}
+.jump{margin-left:20px;font-size:15px}
+figure{margin:0;min-width:0}
+.stage{height:470px;border-radius:32px;position:relative;overflow:hidden;background:radial-gradient(ellipse at 70% 20%,#ddffbb,transparent 58%),linear-gradient(135deg,#81dcc2,#50b6a8);isolation:isolate;display:grid;place-items:center}
+.stage:before{content:"";position:absolute;inset:-50%;background:repeating-radial-gradient(circle at center,transparent 0 32px,#fff6 33px,transparent 34px 49px);z-index:-1}
+.stage img{display:block;width:100%;border-radius:16px}
+.stage a{width:min(65%,284px);align-self:start;margin-top:30px;border:6px solid #12242d;border-radius:22px;box-shadow:0 16px 38px #123b4059}
+.stage a:last-child{align-self:center;width:94%;margin:0;border:0}
+.stage a:focus-visible{outline-offset:-6px}
+.switch{display:flex;gap:5px;flex-wrap:wrap;justify-content:center;margin-top:14px}
+button{color:inherit;border:0;border-radius:10px;padding:8px 14px;background:none;font-size:14px}
+button[aria-pressed=true],button:hover{background:var(--tint);color:var(--accent)}
+figcaption{font-size:13px;color:var(--soft);text-align:center;margin-top:8px}
+section{padding:54px 0;border-top:1px solid var(--line);scroll-margin-top:12px}
+summary{font-size:19px;padding:20px 24px;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:15px}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font-size:24px;color:var(--accent)}
+details[open] summary:after{content:"−"}
+details,.tile{border:1px solid var(--line);border-radius:18px;background:var(--card)}
+details{margin-top:12px}
+.inside{padding:0 24px 20px}
+.inside p,.intro,.tile p,footer{color:var(--soft)}
+.inside a,.tile a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.shell{margin:16px 0;background:var(--night);color:#e2fff7;border-radius:14px;padding:15px 20px 20px}
+.bar{font-size:13px;color:#99cfbc}
+.bar button{background:#234741;color:#effff5;font-size:13px}
+.bar button:hover{background:#39615a}
+pre{margin:14px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 Consolas,monospace}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.tile{padding:25px;display:grid;align-content:start;gap:10px;overflow-wrap:anywhere}
+.tile h3{line-height:1.25;font-size:21px;letter-spacing:-.025em}
+.tile small{font-weight:750;color:var(--accent);margin-bottom:18px}
+.tile a{font-size:15px}
+footer{padding:24px 0 42px;border-top:1px solid var(--line)}
+[hidden]{display:none!important}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1a1b;--card:#152527;--ink:#eff8f4;--line:#314142;--accent:#97e1c4;--soft:#b0c5bf;--tint:#1d443c;--night:#091515}.stage{background:linear-gradient(140deg,#23574c,#60957d)}}
+@media(max-width:850px){.hero{grid-template-columns:1fr 1fr;gap:24px}.grid{grid-template-columns:1fr 1fr}.stage{height:410px}.stage a{width:78%}.jump{display:block;margin:16px 0 0}nav{gap:14px}button{padding:7px 10px}}
+@media(max-width:720px){.hero,.grid{grid-template-columns:1fr}header{height:66px}nav a:not(:last-child){display:none}.hero{padding:32px 0}.lead{font-size:17px;margin:18px 0}.jump{display:inline-block;margin:12px}section{padding:35px 0}.inside{padding:0 14px 14px}summary{font-size:16px;padding:15px}.shell{padding:12px}pre{font-size:13px}.stage{height:380px}.stage a{width:min(76%,248px)}.tile{padding:20px}.tile small{margin-bottom:2px}h1{font-size:clamp(34px,9vw,46px)}}
+</style>
+</head>
+<body>
+<header>
+<a class="brand" href="#top"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#115749"/><path d="M9 24 18 9 27 24H9Z" fill="none" stroke="#dcffc2" stroke-width="2"/><g fill="#dcffc2"><circle cx="18" cy="9" r="4"/><circle cx="9" cy="24" r="4"/><circle cx="27" cy="24" r="4"/></g></svg>AZ Hub</a>
+<nav aria-label="Руководство"><a href="#start">Установка</a><a href="#client">Клиенты</a><a href="#guides">Руководства</a><a href="https://github.com/blindtechnique/az-hub">GitHub ↗</a></nav>
+</header>
+<main id="top">
+<div class="hero">
+<div>
+<p class="kicker">Telegram · SSH</p>
+<h1>Все подключения<br>в одной карточке</h1>
+<p class="lead">Управляйте клиентами AntiZapret через AZ Hub. Задайте срок и общую квоту, выберите протоколы и отправьте человеку одну ссылку для подключения.</p>
+<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#client">Выдать доступ →</a>
+</div>
+<figure>
+<div class="stage">
+<a href="assets/connect.png"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 64 ГБ" src="assets/connect.png"></a>
+<a hidden href="assets/bot.png"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
+<a hidden href="assets/console.png"><img alt="Открыть меню управления сроком и квотой по SSH" src="assets/console.png"></a>
+</div>
+<div class="switch" hidden role="group" aria-label="Примеры интерфейса">
+<button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
+</div>
+<figcaption aria-live="polite">Пример с вымышленными данными · нажмите для просмотра</figcaption>
+</figure>
+</div>
+<section id="start">
+<p class="kicker">Быстрый старт</p>
+<h2>С чего начинаете?</h2>
+<p class="intro">Войдите на сервер по SSH от root. Команды загружают стабильную ветку main. Если AZ Hub уже установлен, откройте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md"><u>инструкцию обновления</u></a>.</p>
+<details open>
+<summary>AntiZapret уже установлен</summary>
+<div class="inside"><p>Если портами пользуются другие службы, сначала <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/coexistence.md">проверьте совместимость</a>. Сохраните резервную копию вне VPS. Запустите мастер и выберите нужные компоненты.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &amp;&amp;
+cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
+</div>
+</details>
+<details>
+<summary>У меня чистый VPS</summary>
+<div class="inside"><p>Рекомендуем Ubuntu 24.04 amd64. Проверьте доступ по IPv4 и к консоли хостера. Базовый установщик меняет сеть и отключает IPv6. Полного автоматического отката нет.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &amp;&amp;
+cd /root/az-hub &amp;&amp; bash install.sh --install-base</code></pre></div>
+<p>Проверьте вход по SSH во второй сессии, перезагрузите сервер и подключитесь заново. Затем запустите мастер AZ Hub.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
+</div>
+</details>
+<details>
+<summary>Восстанавливаю сервер из копии</summary>
+<div class="inside"><p>На новом VPS поместите в <code>/root</code> оба архива со всеми частями и <code>restore.txt</code>. Держите токен бота отдельно. Проверьте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md">условия переноса</a>.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &amp;&amp;
+cd /root/az-hub &amp;&amp; bash install.sh --recover</code></pre></div>
+<p>После перезагрузки продолжите восстановление.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>bash /var/lib/az-hub/recovery/project/install.sh --recover</code></pre></div>
+</div>
+</details>
+</section>
+<section id="client">
+<p class="kicker">Первое подключение</p>
+<h2>Как выдать доступ</h2>
+<div class="grid">
+<article class="tile"><small>01 / Клиент</small><h3>Создайте карточку</h3><p>В боте или в меню <code>az-hub</code> откройте «Клиенты». Выберите постоянный или временный доступ и задайте имя.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md">Клиенты и устройства →</a></article>
+<article class="tile"><small>02 / Профиль</small><h3>Выберите протокол</h3><p>Для выбранных сайтов используйте AntiZapret. Для всего трафика выберите полный VPN. Укажите срок и общую квоту при необходимости.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/how-it-works.md">Сравнение режимов →</a></article>
+<article class="tile"><small>03 / Ссылка</small><h3>Передайте настройки</h3><p>Если включена страница подключения, проверьте доступные приложения и отправьте личную ссылку. Без страницы передайте конфиг через бота.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/hub/README.md">Права на файлы и QR →</a></article>
+</div>
+</section>
+<section id="guides">
+<p class="kicker">Справочник</p><h2>Работа с сервером</h2>
+<div class="grid">
+<article class="tile"><h3>Настройка</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md">Установка и порты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/awg.md">AmneziaWG</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md">VLESS и домен</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/adminpanel.md">Совместимость с AdminPanelAZ</a></article>
+<article class="tile"><h3>Управление</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/console.md">Консоль az-hub</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/commands.md">Команды CLI</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/operations.md">Статистика и диагностика</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md">Бэкапы по расписанию</a></article>
+<article class="tile"><h3>Обслуживание</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md">Обновление</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md#если-исходный-vps-потерян">Восстановление на новом VPS</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/development.md">Разработка и тесты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/README.md">Все руководства</a></article>
+</div>
+</section>
+</main>
+<footer><span>AZ Hub · GPLv3</span><a href="#top">Наверх ↑</a></footer>
+<script>
+const gallery=document.querySelector('.switch')
+gallery.hidden=false
+gallery.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{
+  gallery.querySelectorAll('button').forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
+  document.querySelectorAll('.stage a').forEach((link,j)=>link.hidden=i!==j)
+  document.querySelector('figcaption').textContent=['Страница клиента','Карточка бота в макете Telegram','Консоль az-hub'][i]+' · вымышленные данные'
+})
+for(const box of document.querySelectorAll('.shell')){
+ const btn=box.querySelector('button'),code=box.querySelector('code')
+ btn.hidden=false
+ btn.onclick=async()=>{
+   try{await navigator.clipboard.writeText(code.textContent);btn.textContent='Скопировано'}
+   catch{const selection=window.getSelection();selection.selectAllChildren(code);btn.textContent='Скопируйте выделенное'}
+   clearTimeout(btn.timer)
+   btn.timer=setTimeout(()=>btn.textContent='Копировать',3000)
+ }
+}
+</script>
+</body>
+</html>

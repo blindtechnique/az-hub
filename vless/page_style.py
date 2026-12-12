@@ -107,11 +107,29 @@ def read():
         return DEFAULT.copy()
 
 
+def support_url():
+    """Optional public contact, independent of stored branding and bot credentials."""
+    try:
+        value = CONFIG.with_name("support-url").read_text(encoding="utf-8").strip()
+        if not value or len(value) > 1024 or any(c.isspace() or not c.isprintable() or c == "\\" for c in value):
+            return ""
+        url = urlsplit(value)
+        if url.scheme == "https" and url.hostname and url.username is None and url.password is None:
+            return value
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 def for_request():
     try:
-        return read()
+        settings = read()
     except (OSError, ValueError, TypeError):
-        return DEFAULT.copy()
+        settings = DEFAULT.copy()
+    contact = support_url()
+    if contact:
+        settings["support"] = contact
+    return settings
 
 
 def luminance(rgb):
@@ -153,6 +171,8 @@ def palette(color):
 
 
 def decorate(template, public, settings):
+    if settings.get("support"):
+        public["support"] = settings["support"]
     if settings.get("icon"):
         image = "data:image/png;base64," + settings["icon"]
         template = template.replace("</title>", '</title><link rel="icon" type="image/png" href="' + image + '">', 1)
@@ -213,7 +233,18 @@ def check_shared(state, host=None):
         raise ValueError("Домен главной совпадает с текущим или прежним SNI REALITY. Выберите другой домен.")
 
 
-def home_location():
+def legacy_home(body):
+    """Exact pre-guide variant of a managed root, for in-place upgrades."""
+    return (body.replace(b"    include /opt/az-hub-page/[r]eading-unix.conf;\n", b"")
+                .replace(b"    include /opt/az-hub-page/[r]eading.conf;\n", b"")
+                .replace(b"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors",
+                         b"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors"))
+
+
+def home_location(*, standalone=True):
+    # The combined listener loads the guide via the optional nginx.conf.
+    # This keeps the original VLESS site's port-management checks valid.
+    extra = "\n    include /opt/az-hub-page/[r]eading-unix.conf;" if standalone else ""
     return """    location = / {
         root /opt/az-hub-page;
         try_files /public.html =404;
@@ -226,8 +257,8 @@ def home_location():
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy no-referrer always;
-        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
-    }"""
+        add_header Content-Security-Policy "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
+    }""" + extra
 
 
 def shared_site(host):
@@ -268,7 +299,7 @@ server {{
 }}
 """.encode()
     existing = FRONT.read_bytes() if FRONT.exists() else None
-    if FRONT.is_symlink() or existing not in (None, body, shared_site(host)):
+    if FRONT.is_symlink() or existing not in (None, body, shared_site(host), legacy_home(shared_site(host))):
         raise ValueError("Файл az-hub-public.conf занят или изменён вручную.")
     if not enabled:
         return existing, None
@@ -294,6 +325,36 @@ server {{
     return existing, body
 
 
+def update_public(content, undo):
+    import home_site
+    import management
+
+    changes = home_site.changes(HOME, content)
+    if any(path.is_symlink() or (path.exists() and not path.is_file()) for path in changes):
+        raise ValueError("Проверьте файлы публичного сайта.")
+    for path, data in changes.items():
+        old = path.read_bytes() if path.exists() else None
+        if path != HOME and old is not None and not old.endswith(home_site.MARK):
+            raise ValueError(f"Файл {path.name} создан вручную. Публикация отменена.")
+        if data == old:
+            continue
+        if data is None:
+            path.unlink()
+        else:
+            management.replace(path, data, 0o644)
+        undo.append((path, old))
+
+
+def restore_public(undo):
+    import management
+
+    for path, data in reversed(undo):
+        if data is None:
+            path.unlink(missing_ok=True)
+        else:
+            management.replace(path, data, 0o644)
+
+
 def publish(policy, host, old, new):
     import management
 
@@ -307,7 +368,7 @@ def publish(policy, host, old, new):
         if managed and (old["public"] or new["public"] or FRONT.exists())
         else (None, None)
     )
-    previous = HOME.read_bytes() if HOME.exists() else None
+    undo = []
 
     def put(path, content):
         if content is None:
@@ -322,7 +383,7 @@ def publish(policy, host, old, new):
 
     try:
         content = landing(new) if new["public"] else None
-        put(HOME, content)
+        update_public(content, undo)
         if before != after:
             reload(after)
         if managed and content:
@@ -347,9 +408,9 @@ def publish(policy, host, old, new):
             else:
                 raise ValueError("Главная не ответила на HTTPS 443. Проверьте сертификат и версию входа REALITY. Изменение отменено.")
         management.replace(CONFIG, encode(new), 0o600)
-    except Exception:
+    except BaseException:
         try:
-            put(HOME, previous)
+            restore_public(undo)
         finally:
             if before != after:
                 reload(before)

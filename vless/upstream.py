@@ -190,6 +190,11 @@ def snat_present(nat, device, source, mark):
     return False
 
 
+# Current AntiZapret uses global masked rules, shared by every source.
+# Table numbers 1 and 2 alone are common on unrelated routers.
+WARP_TABLES = {"1": ("az", 2, "warp-antizapret"), "2": ("vpn", 4, "warp-vpn")}
+
+
 def warp(run, c, items, nat):
     """Report policy evidence, not a claim that a particular flow used WARP."""
     rules = json.loads(run("ip", "-j", "-4", "rule", "show"))
@@ -207,18 +212,24 @@ def warp(run, c, items, nat):
     policies = []
     for r in rules:
         table = str(r.get("table", ""))
-        if table not in ("13335", "13336"):
+        native = WARP_TABLES.get(table)
+        if not native and table not in ("13335", "13336"):
+            continue
+        mark = r.get("fwmark")
+        if native and (int(str(mark or 0), 0) != native[1] or
+                       int(str(r.get("fwmask") or 0), 0) != 0x6):
             continue
         src = r.get("src", "all")
         network = IPv4Network("0.0.0.0/0" if src == "all" else
                               src if "/" in src else (src, r.get("srclen", 32)))
         devices = sorted({route["dev"] for route in routes if str(route.get("table")) == table
                           and route.get("dst", "default") == "default" and "dev" in route})
-        for mode in ("az", "vpn"):
+        if native and devices != [native[2]]:
+            continue
+        for mode in ((native[0],) if native else ("az", "vpn")):
             source = addr(c, mode)
             if IPv4Address(source) not in network:
                 continue
-            mark = r.get("fwmark")
             policies.append(dict(mode=mode, table=table, mark=mark, mask=r.get("fwmask"),
                                  default_devices=devices, snat_devices=[
                                      d for d in devices if snat_present(nat, d, source, mark)]))

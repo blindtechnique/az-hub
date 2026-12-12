@@ -97,6 +97,34 @@ class Cases(unittest.TestCase):
                 r.main(plan, root)
             self.assertFalse((root / "var/lib/az-hub/recovery").exists())
 
+    def test_scheduled_rotation_and_restore_plan(self):
+        import az_recover as recovery
+        import az_stock
+        self.vless(self.a, fixture())
+        root, native, _ = self.recovery_pair()
+        def export(source, store, lock):
+            output = store / "backup-fixture.tar.gz"
+            shutil.copyfile(native, output)
+            receipts = store / ".stock-issued"
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            digest = backup.digest(output)
+            (receipts / digest).touch()
+            return output, digest
+
+        with patch.object(az_stock, "export", export):
+            manual = self.cli(self.a, "bundle")
+            original = set(self.a.store.iterdir())
+            first = backup.scheduled_bundle(self.a, keep=1)
+            with patch.object(backup, "bundle", side_effect=ValueError("broken")), self.assertRaises(ValueError):
+                backup.scheduled_bundle(self.a, keep=1)
+            self.assertTrue(first.exists())
+            last = backup.scheduled_bundle(self.a, keep=1)
+        self.assertFalse(first.exists())
+        self.assertEqual(set(self.a.store.iterdir()), original | {self.a.store / "scheduled"})
+        self.assertTrue((manual / "restore.txt").is_file())
+        self.assertEqual(len(list(last.iterdir())), 3)
+        recovery.main(recovery.options(["--plan", "--guide", str(last / "restore.txt")]), root)
+
     def test_receipt_parts_and_manual_fallback(self):
         import az_recover as r
         import restore_guide
@@ -318,6 +346,46 @@ class Cases(unittest.TestCase):
         # CLI help is also available to unprivileged CI workers.
         subprocess.run([sys.executable, "-IB", bundle, "hub-backup", "--help"], check=True)
 
+    def test_encrypted_migration_keeps_schedules_and_recipients_local(self):
+        from az_schedule import Schedules, STATE, owner_id
+
+        def schedules(host):
+            return Schedules(host.root / STATE.relative_to("/"))
+
+        def rows(tasks):
+            with tasks.connect() as db:
+                return list(map(tuple, db.execute("SELECT * FROM jobs ORDER BY kind,uid,period")))
+
+        self.page(self.a)
+        (self.a.dest / "bot.env").write_text("AWG_BOT_ADMINS=101,202\n")
+        source = schedules(self.a)
+        source.change("personal", 101, "daily")
+        source.change("personal", 202, "monthly")
+        source.change("report", 101, "both")
+        source.change("vps", 0, "weekly")
+        original = rows(source)
+        self.assertEqual(len(original), 5)
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.file = self.cli(self.a, "backup", self.file, "--encrypt", "--include-bot")
+
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                self.b = self.host("scheduled" if configured else "new")
+                self.page(self.b)
+                (self.b.dest / "bot.env").write_text("AWG_BOT_ADMINS=303\n")
+                target = schedules(self.b)
+                if configured:
+                    target.change("personal", 303, "weekly")
+                    target.change("report", 303, "weekly")
+                    target.change("vps", 0, "monthly")
+                expected = rows(target) if configured else []
+                for flags in (("--plan",), ("--apply", "--accept-clients")):
+                    os.environ["BACKUP_PASS"] = "disposable test password"
+                    self.migrate("--keep-links", *flags)
+                    self.assertEqual(owner_id(self.b.dest), 303)
+                    self.assertEqual(rows(target) if target.path.exists() else [], expected)
+        self.assertEqual(rows(source), original)
+
     def test_partially_used_quota_on_clean_target(self):
         import az_quota
         import awg_stats
@@ -386,6 +454,7 @@ class Cases(unittest.TestCase):
 
     def test_vless_rollback_preserves_revocation_and_migration_rotates(self):
         c = fixture()
+        c["users"]["alice"].update(page_apps=["happ"], page_json=False)
         self.vless(self.a, c)
         self.cli(self.a, "backup", self.file)
         empty = dict(c, users={})
@@ -398,6 +467,8 @@ class Cases(unittest.TestCase):
         original = c["users"]["alice"]
         self.assertEqual(got["az"], original["az"])
         self.assertNotEqual(got["token"], original["token"])
+        self.assertEqual(got["page_apps"], ["happ"])
+        self.assertFalse(got["page_json"])
         with self.assertRaises(ValueError):
             self.migrate("--apply", "--accept-clients")
         self.b.v.write_bytes(m.encode(empty))
@@ -421,6 +492,37 @@ class Cases(unittest.TestCase):
             g.get(token)
         g.apply("access", "resume")
         self.assertTrue(g.get(token))
+
+    def test_disabled_conf_stays_disabled_after_restore(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        file = g.page(token)["bundles"][0]["file"]
+        ref = g.cards()[0]["profiles"][0]["ref"]
+        g.apply("wg-policy",ref+":wg:off")
+        g.apply("describe", "shared note")
+        g.apply("publish")
+        self.cli(h,"backup",self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply","--accept-clients","--keep-links")
+        self.assertTrue(g.call("link")["url"].endswith(token))
+        self.assertIsNone(g.get(file))
+        self.assertFalse(g.call("wg-policy",ref)["conf"])
+        self.assertTrue(backup.registry.load(h.reg)[g.id]["public"])
+
+        h.reg.unlink()
+        self.migrate("--apply", "--accept-clients")
+        restored = backup.registry.load(h.reg)[g.id]
+        self.assertNotIn("share", restored)
+        self.assertEqual((restored["public"], restored["description"]), ([], "shared note"))
+        self.assertIsNone(g.get(token))
+        self.assertIsNone(g.get(file))
+        self.assertFalse(g.call("wg-policy", ref)["conf"])
 
     def test_grants_and_private_recovery(self):
         g = test_hub_share.Grants()

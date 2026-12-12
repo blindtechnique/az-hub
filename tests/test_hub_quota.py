@@ -1,7 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -11,6 +15,7 @@ import az_access as access
 import az_clients as hub
 import az_quota as quota
 import awg_stats as stats
+import az_ovpn_events as events
 
 
 class Budget(unittest.TestCase):
@@ -60,6 +65,187 @@ class Budget(unittest.TestCase):
     def session(self,port,rx,tx,start="100",cid="1",tunnel="vpn-udp"):
         return dict(cn="alice",remote="1.2.3.4:"+str(port),ip="1.2.3.4",rx=rx,tx=tx,since=start,cid=cid,tunnel=tunnel)
 
+    def disconnect(self, **fields):
+        event = dict(dev="vpn-udp", common_name="alice", trusted_ip="1.2.3.4", trusted_port="1001",
+                     time_unix=str(int(time.time())-3), time_duration="2", tls_serial_hex_0="01",
+                     bytes_received="120", bytes_sent="80")
+        return dict(event, **fields)
+
+    def test_disconnect_spool_busy_commit_retry_and_duplicate(self):
+        self.apply("budget", "1")
+        folder = self.root / "events/vpn-udp"
+        folder.mkdir(parents=True)
+        path = folder / ".new.abcdefghijkl.done"
+        event = self.disconnect()
+        data = b"".join(event.get(k, "").encode() + b"\0" for k in events.FIELDS)
+        path.write_bytes(data)
+        with patch.object(events, "STATE", folder.parent), patch.object(stats, "OVPN_EVENTS_DB", stats.DB_PATH):
+            with stats.db() as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                with patch.object(stats, "db", lambda: sqlite3.connect(stats.DB_PATH, timeout=0)):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        stats.collect_ovpn_finals()
+                self.assertEqual(path.read_bytes(), data)
+            self.poll()
+            self.assertFalse(path.exists())
+            # A crash after COMMIT but before unlink must not charge twice.
+            path.write_bytes(data)
+            self.poll()
+            self.refresh()
+            self.assertFalse(path.exists())
+            self.assertEqual(self.show()["budget"]["used"], 200)
+
+    def test_disconnect_spool_skips_untrusted_data(self):
+        folder = self.root / "events/vpn-tcp"
+        folder.mkdir(parents=True)
+        path = folder / ".new.abcdefghijkl.done"
+        event = self.disconnect()
+        data = b"".join(event.get(k, "").encode() + b"\0" for k in events.FIELDS)
+        with patch.object(events, "STATE", folder.parent):
+            for record in (b"incomplete", b"0"*9000, data):
+                path.write_bytes(record)
+                self.assertEqual(list(events.pending()), [])
+                self.assertFalse(path.exists())
+            path.symlink_to(self.index)
+            self.assertFalse(list(events.pending()))
+            self.assertTrue(self.index.is_file())
+            partial = folder / ".new.123456789012"
+            partial.write_bytes(data)
+            self.assertFalse(list(events.pending()))
+            self.assertTrue(partial.exists())
+
+    def test_disconnect_backlog_before_quota_reset(self):
+        self.apply("budget", "1")
+        folder = self.root / "events/vpn-udp"
+        folder.mkdir(parents=True)
+        for i in range(300):
+            event = self.disconnect(trusted_port=str(1001+i))
+            (folder / f".new.{i:012d}.done").write_bytes(
+                b"".join(event.get(k, "").encode() + b"\0" for k in events.FIELDS))
+        original = quota.sample
+
+        def checkpoint(root):
+            # Route only the actual production command back to this fixture.
+            with patch.object(quota.subprocess, "run") as run:
+                original(Path("/"))
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[-2:], ["quota-poll", "--checkpoint"])
+            with patch.object(sys, "argv", argv[2:]):
+                stats.main()
+
+        with patch.object(events, "STATE", folder.parent), patch.multiple(
+                stats, OVPN_EVENTS_DB=stats.DB_PATH, VLESS=str(self.root/"missing"),
+                AWG_LOCK=str(self.root/"poll.lock")):
+            self.poll()
+            self.assertEqual(len(list(folder.iterdir())), 172)
+            with patch.object(quota, "sample", checkpoint):
+                self.apply("budget", "reset")
+            self.assertFalse(list(folder.iterdir()))
+            self.poll()
+            self.refresh()
+            self.assertEqual(self.show()["budget"]["used"], 0)
+            self.assertEqual(next(iter(self.show()["traffic"].values()))["total"], 60000)
+            self.poll(self.session(5001, 25, 30))
+            self.refresh()
+            self.assertEqual(self.show()["budget"]["used"], 55)
+
+    def test_disconnect_inventory_outage_and_last_certificate_revoked(self):
+        folder = self.root / "events/vpn-udp"
+        folder.mkdir(parents=True)
+        path = folder / ".new.abcdefghijkl.done"
+        event = self.disconnect()
+        path.write_bytes(b"".join(event.get(k, "").encode() + b"\0" for k in events.FIELDS))
+        with patch.object(events, "STATE", folder.parent):
+            valid = self.index.read_text()
+            self.index.unlink()
+            self.assertEqual(stats.collect_ovpn_finals(), 0)
+            self.assertTrue(path.exists())
+            with self.assertRaises(OSError):
+                stats.collect_ovpn_finals(checkpoint=True)
+            self.assertTrue(path.exists())
+            self.index.write_text(valid.replace("V\t", "R\t"))
+            self.assertEqual(stats.collect_ovpn_finals(checkpoint=True), 1)
+            self.assertFalse(path.exists())
+            with stats.db() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM totals").fetchone()[0], 0)
+
+    def test_disconnect_chain_preserves_panel_arguments_and_status_on_failure(self):
+        original = self.root / "client-disconnect.sh"
+        original.write_text('#!/bin/bash\nprintf "%s" "$1" > marker\nexit 17\n')
+        original.chmod(0o755)
+        with patch.object(events, "OUT", str(self.root / "missing")), patch.object(events, "ALIAS", str(self.root)):
+            result = subprocess.run(["bash", "-c", events.wrapper(), "hook", "panel args"], cwd=self.root,
+                                    capture_output=True)
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual((self.root / "marker").read_text(), "panel args")
+
+    def test_disconnect_configuration_preserves_foreign_files(self):
+        with patch.object(events, "SYSTEM", self.root), patch.object(events, "SERVER", self.root):
+            folder = self.root / "scripts"
+            folder.mkdir()
+            original = folder / "client-disconnect.sh"
+            original.write_text("#!/bin/sh\nexit 0")
+            original.chmod(0o755)
+            cfg = self.root / "vpn-tcp.conf"
+            cfg.write_text(f"cd {self.root}\nuser nobody\ndev vpn-tcp\nclient-disconnect other.sh\n")
+            self.assertFalse(events.supported("vpn-tcp"))
+            cfg.write_text(cfg.read_text().replace("other.sh", "scripts/client-disconnect.sh"))
+            self.assertTrue(events.supported("vpn-tcp"))
+            path = events.dropin("vpn-tcp")
+            path.parent.mkdir()
+            path.write_text("# foreign")
+            for enable in (True, False):
+                with self.assertRaises(ValueError):
+                    events.configure(enable)
+                self.assertEqual(path.read_text(), "# foreign")
+            self.assertEqual(original.read_text(), "#!/bin/sh\nexit 0")
+
+    def test_disconnect_only_and_parallel_device(self):
+        self.apply("budget", "0.0000003")
+        event = self.disconnect()
+        self.poll(self.session(1002, 5, 6, start=event["time_unix"]))
+        self.assertEqual(stats.ingest_ovpn_final(event), 200)
+        self.assertEqual(stats.ingest_ovpn_final(event), 0)
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 211)
+        self.assertFalse(hub.closed(self.show()))
+        self.poll(self.session(1002, 10, 20, start=event["time_unix"]))
+        self.assertEqual(stats.ingest_ovpn_final(dict(event, trusted_port="1002")), 170)
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 400)
+        self.assertTrue(hub.closed(self.show()))
+        info, = self.show()["traffic"].values()
+        self.assertEqual((info["up"], info["down"]), (240,160))
+
+    def test_live_disconnect_legacy_prefix_and_stale_status(self):
+        event = self.disconnect()
+        row = self.session(1001, 50, 20, start=event["time_unix"])
+        self.poll(row)
+        # A previous collector stored the entire OpenVPN 2.7 Real Address.
+        with stats.db() as db:
+            db.execute("UPDATE ovpn_sessions SET session=replace(session,'1.2.3.4:', 'udp4:1.2.3.4:')")
+        self.assertEqual(stats.ingest_ovpn_final(event), 130)
+        self.poll(dict(row, remote="udp4:"+row["remote"]))
+        self.poll(row)
+        self.assertEqual(stats.ingest_ovpn_final(event), 0)
+        self.assertEqual(next(iter(self.show()["traffic"].values()))["total"], 200)
+        with stats.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM ovpn_sessions").fetchone()[0], 1)
+
+    def test_disconnect_validation_and_certificate_reissue(self):
+        event = self.disconnect()
+        for bad in (dict(trusted_ip="bad"), dict(trusted_port=0), dict(dev="unrelated"),
+                    dict(bytes_sent=-1), dict(time_unix=1), dict(tls_serial_hex_0="02"),
+                    dict(time_duration=600), dict(common_name="other")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                stats.ingest_ovpn_final(dict(event, **bad))
+        self.index.write_text(self.index.read_text().replace("V\t","R\t")+"V\t350101000000Z\t\t02\tunknown\t/CN=alice\n")
+        with self.assertRaises(ValueError):
+            stats.ingest_ovpn_final(event)
+        self.assertEqual(stats.ingest_ovpn_final(dict(event, tls_serial_hex_0="00:02")), 200)
+        self.assertFalse(self.show()["traffic"])
+
     def refresh(self):
         self.assertEqual(quota.refresh(self.root,self.path),[])
 
@@ -71,6 +257,84 @@ class Budget(unittest.TestCase):
         for sample in (text,text.replace(",","\t")):
             row,=stats.ovpn_rows("vpn",sample)
             self.assertEqual((row["ip"],row["since"],row["cid"]),("2001:db8::1","123","7"))
+        row, = stats.ovpn_rows("vpn-tcp",text.replace("[2001:", "tcp6-server:[2001:"))
+        self.assertEqual(row["ip"], "2001:db8::1")
+
+    def test_quota_poll_waits_for_writer_and_releases_before_vless(self):
+        path = str(self.root / "writer.lock")
+        contended = threading.Event()
+        original = stats.state_lock
+
+        def watch():
+            try:
+                return original()
+            except stats.BusyError:
+                contended.set()
+                raise
+
+        def record(*args, **kwargs):
+            with original():
+                return True
+
+        with patch.object(stats, "AWG_LOCK", path), patch.object(stats, "VLESS", __file__), \
+                patch.object(stats, "state_lock", watch), patch.object(stats, "refresh_vless", side_effect=record) as refresh, \
+                patch.object(stats, "poll", return_value=[]) as poll, patch.object(sys, "argv", ["stats", "quota-poll"]), \
+                ThreadPoolExecutor(1) as pool:
+            with original():
+                future = pool.submit(stats.main)
+                self.assertTrue(contended.wait(2))
+                poll.assert_not_called()
+            future.result(timeout=5)
+            poll.assert_called_once_with(fast=True)
+            refresh.assert_called_once_with(quota=True)
+
+    def test_snapshot_timeout_and_lock_errors_do_not_start_poll(self):
+        with patch.object(sys, "argv", ["stats", "quota-poll"]), patch.object(stats, "poll") as poll, \
+                patch.object(stats, "state_lock", side_effect=stats.BusyError), \
+                patch.object(stats.time, "monotonic", side_effect=[10, 10.01, 13]), \
+                patch.object(stats.time, "sleep") as sleep:
+            with self.assertRaises(stats.BusyError):
+                stats.main()
+            sleep.assert_called_once()
+            poll.assert_not_called()
+        with patch.object(stats, "state_lock", return_value=None) as lock:
+            with self.assertRaises(OSError):
+                stats.snapshot_lock(3)
+            lock.assert_called_once()
+
+    def test_failed_snapshot_does_not_spend_confirmation(self):
+        self.apply("budget", "1")
+        args = ("budget", self.key, "+2")
+        token = self.call(*args)["confirm"]
+        before = self.path.read_bytes()
+        with patch.object(quota, "sample", side_effect=ValueError("Нет свежего снимка")):
+            with self.assertRaisesRegex(ValueError, "Нет свежего снимка"):
+                self.call(*args, token)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.call(*args, token)
+        self.assertEqual(self.show()["budget"]["limit"], 3*quota.GIB)
+
+    def test_concurrent_top_up_same_confirmation(self):
+        self.apply("budget", "1")
+        self.poll(self.session(1, 120, 80))
+        args = ("budget", self.key, "+1.5")
+        token = self.call(*args)["confirm"]
+        barrier = threading.Barrier(2, timeout=5)
+
+        def submit():
+            barrier.wait()
+            try:
+                return self.call(*args, token)["saved"]
+            except ValueError as exc:
+                self.assertIn("Карточка изменилась", str(exc))
+                return False
+
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(submit) for _ in range(2)]
+            self.assertCountEqual([job.result(timeout=10) for job in jobs], [True, False])
+        with self.assertRaisesRegex(ValueError, "Карточка изменилась"):
+            self.call(*args, token)
+        self.assertEqual(self.show()["budget"], dict(limit=5*quota.GIB//2, used=200, exhausted=False))
 
     def test_sessions_and_reissue(self):
         one,two=self.session(1,100,200),self.session(2,50,5)

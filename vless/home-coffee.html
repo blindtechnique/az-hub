@@ -1,52 +1,90 @@
 <!doctype html>
-<html lang="ru"><meta charset="utf-8">
+<html lang="ru"><head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Кофе на своей кухне · Первая чашка</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
+:root{--paper:#fcf4e5;--ink:#392820;--line:#cebca7;--accent:#953a1d;--muted:#654738}
 *{box-sizing:border-box}
-body{margin:auto;padding:0 6%;max-width:1270px;background:var(--paper);color:var(--ink);font:17px/1.55 system-ui,sans-serif}
-header,footer,summary{display:flex;align-items:center;justify-content:space-between;gap:14px}
-header,footer{padding:23px 0;font-size:14px}
+html{scroll-padding-top:1rem}
+body{max-width:76rem;width:90%;margin:auto;background:var(--paper);color:var(--ink);
+  font:1.0625rem/1.58 system-ui,sans-serif;overflow-wrap:anywhere;hyphens:auto}
+header,footer,summary,header b,a{display:flex;align-items:center;gap:.65rem}
+header,footer,summary{justify-content:space-between}
+header,footer{flex-wrap:wrap;padding:.8rem 0;font-size:.9375rem}
 header{border-bottom:1px solid var(--line)}
-header b{letter-spacing:.14em;font-size:13px;text-transform:uppercase}
-a{color:inherit;text-underline-offset:4px}
-h1{font:normal clamp(41px,7vw,84px)/1.08 Georgia,serif;letter-spacing:-.035em;margin:clamp(36px,6vw,72px) 0 16px}
-main>p{max-width:690px;font-size:19px;margin:0 0 40px}
-section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px}
-svg{display:block;width:100%;height:auto}
-small{display:block;margin-top:18px;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);font-size:12px;font-weight:650}
-h2{font:normal 32px/1.14 Georgia,serif;margin:6px 0 15px}
-summary{border-top:1px solid var(--line);padding:14px 0;cursor:pointer;font-size:15px;font-weight:600;list-style:none}
+header b{font-size:.8125rem;letter-spacing:.105em;text-transform:uppercase;line-height:1.3}
+header svg{width:2rem;height:2rem;flex:none;color:var(--accent)}
+a{min-height:2.75rem;color:inherit;text-underline-offset:.25em;text-decoration-color:var(--accent)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.15rem}
+h1,h2{margin:0;font:normal 2rem/1.12 Georgia,serif;letter-spacing:-.03em;text-wrap:balance;hyphens:none}
+h1{font-size:clamp(2rem,1.35rem + 4.65vw,5.25rem);line-height:1.06;margin:clamp(1.75rem,5vw,4.5rem) 0 1rem}
+main>p{max-width:37em;margin:0 0 clamp(1.75rem,4vw,3rem);color:var(--muted);font-size:clamp(1rem,.95rem + .35vw,1.1875rem)}
+section{display:grid;gap:2rem;grid-template-columns:minmax(0,1fr)}
+article{min-width:0}
+article a{justify-content:space-between;font-size:1rem;font-weight:600;line-height:1.35;color:var(--accent);padding:.5rem 0}
+article svg{display:block;width:100%;height:auto;border-radius:.45rem}
+small{display:block;margin:1.05rem 0 .35rem;letter-spacing:.065em;text-transform:uppercase;
+  color:var(--accent);font-size:.8125rem;font-weight:650}
+h2{font-size:clamp(1.65rem,1.2rem + 1.25vw,2.1rem);margin-bottom:1rem}
+summary{border-top:1px solid var(--line);min-height:3.375rem;padding:.7rem 0;cursor:pointer;font-size:1rem;font-weight:600;list-style:none}
 summary::-webkit-details-marker{display:none}
-summary:after{content:"+";font:24px Georgia}details[open] summary:after{content:"−"}
-details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px}
-:root{--paper:#fcf4e5;--ink:#392820;--line:#cebca7;--accent:#963b20}header b{border:2px solid;padding:5px 11px;border-radius:30px}h1{font-weight:bold}svg{border-radius:5px}summary{color:var(--accent)}
-@media(max-width:760px){section{grid-template-columns:1fr}header b{font-size:11px;letter-spacing:.06em}main>p{font-size:17px}h2{font-size:29px}}
+summary::after{content:"";flex:none;width:1.75rem;height:1.75rem;border-radius:50%;border:1px solid var(--line);
+  background:linear-gradient(currentColor,currentColor) center/12px 2px no-repeat,linear-gradient(currentColor,currentColor) center/2px 12px no-repeat;color:var(--accent)}
+details[open] summary::after{background-size:12px 2px,0 0}
+details[open] summary,summary:hover,a:hover{color:var(--accent)}
+details p{margin:0 0 .8em;max-width:42em}
+footer{border-top:1px solid var(--line);margin-top:clamp(2rem,5vw,4rem);color:var(--muted)}
+@media(max-width:35.99rem){
+  header,footer{padding:.5rem 0;gap:.25rem .6rem;font-size:.875rem}
+  header b{font-size:.75rem;letter-spacing:.06em;gap:.45rem}
+  header svg{width:1.6rem;height:1.6rem}
+  section{width:min(100%,26rem);margin:auto;gap:1.6rem}
+}
+@media(min-width:36rem) and (max-width:61.99rem){
+  article{display:grid;grid-template-columns:38% minmax(0,1fr);column-gap:5%;grid-template-rows:auto auto 1fr}
+  article svg{grid-row:1/4}
+  small{margin-top:.25rem}
+  article+article{border-top:1px solid var(--line);padding-top:2rem}
+}
+@media(min-width:62rem){
+  section{grid-template-columns:repeat(3,minmax(0,1fr));gap:0 clamp(1.25rem,2.5vw,2rem)}
+  @supports(grid-template-rows:subgrid){
+    article{display:grid;grid-row:span 4;grid-template-rows:subgrid}
+  }
+}
+@media(forced-colors:active){summary::after{content:"+";display:grid;place-items:center}details[open] summary::after{content:"−"}}
+h1{font-weight:bold}
+summary{color:var(--accent)}
 </style>
-<header id="top"><b>Первая чашка</b><a href="#guide">Рецепты</a></header>
-<main><h1>Кофе на своей кухне</h1><p>Три способа заварить кофе дома. Для начала возьмите одну из пропорций, а в следующий раз меняйте по одному параметру, чтобы понять, как он влияет на вкус.</p>
+</head><body>
+<header id="top"><b><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11H23V18A8 8 0 0 1 15 26H12A8 8 0 0 1 4 18ZM23 13H26A4 4 0 0 1 26 21H23M2 29H27M10 7C7 5 13 4 10 1M17 7C14 5 20 4 17 1"/></svg>Первая чашка</b><a href="#guide">Рецепты<span aria-hidden="true">↓</span></a></header>
+<main><h1>Кофе на своей кухне</h1><p>Три рецепта для домашней кухни. Начните с указанных пропорций, а в следующий раз попробуйте изменить помол или время заваривания.</p>
 <section id="guide" aria-label="Рецепты">
-<article>
+<article aria-labelledby="item-1">
 <svg viewBox="0 0 320 250" aria-label="Воронка" role="img">
 <rect width="320" height="250" fill="#f2c58d"/><ellipse cx="167" cy="213" rx="95" ry="10" fill="#442617" opacity=".16"/>
 <g stroke="#392820" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><path fill="#fff4db" d="M109 134H205V183Q205 212 180 212H134Q109 212 109 183Z"/><path fill="none" d="M205 146H220C248 146 238 189 206 186"/>
 <path fill="#ce542d" d="M84 53H230L176 132H139Z"/><path d="M105 132H209M114 70L144 115M146 70L156 115M181 70L168 115" fill="none"/>
 <path d="M222 64Q268 49 246 85Q235 101 202 99" fill="none"/></g>
 </svg>
-<small>15 г кофе · 250 мл воды</small><h2>Воронка</h2>
-<details><summary>Заварить по шагам</summary><p>Промойте бумажный фильтр горячей водой и слейте её. Насыпьте кофе среднего помола. Влейте 45 мл воды и подождите 30 секунд. Затем медленно долейте оставшуюся воду круговыми движениями. Дайте ей стечь.</p></details>
+<small>15 г кофе · 250 мл воды</small><h2 id="item-1">Воронка</h2>
+<div><details><summary>Как заварить в воронке</summary><p>Промойте бумажный фильтр горячей водой и слейте её. Насыпьте кофе среднего помола. Влейте 45 мл воды и подождите 30 секунд. Затем медленно долейте оставшуюся воду круговыми движениями. Дайте ей стечь.</p></details>
+<a href="/read/voronka">Воронка на одну чашку <span aria-hidden="true">→</span></a></div>
 </article>
-<article>
+<article aria-labelledby="item-2">
 <svg viewBox="0 0 320 250" aria-label="Френч-пресс" role="img">
 <rect width="320" height="250" fill="#b5cebb"/><ellipse cx="167" cy="213" rx="95" ry="10" fill="#442617" opacity=".16"/>
 <g stroke="#392820" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><path d="M207 78H233Q247 78 247 93V149Q247 166 207 166" fill="none" stroke-width="12"/>
 <path fill="#fbebcc" d="M83 65H207V209H102V86Z"/><path fill="#94513a" d="M102 112H207V209H102Z"/>
 <path d="M109 114V187" stroke="#edb980"/><path fill="#e5a442" d="M99 65Q149 26 211 65Z"/><path d="M155 31V157M111 157H199M98 208H212"/><rect x="138" y="23" width="34" height="13" rx="6" fill="#392820"/></g>
 </svg>
-<small>18 г кофе · 300 мл воды</small><h2>Френч-пресс</h2>
-<details><summary>Заварить по шагам</summary><p>Засыпьте кофе крупного помола и залейте горячей водой. Аккуратно перемешайте. Установите крышку и подождите четыре минуты. Плавно опустите поршень и сразу перелейте напиток в чашки.</p></details>
+<small>18 г кофе · 300 мл воды</small><h2 id="item-2">Френч-пресс</h2>
+<div><details><summary>Как заварить во френч-прессе</summary><p>Засыпьте кофе крупного помола и залейте горячей водой. Аккуратно перемешайте. Установите крышку и подождите четыре минуты. Плавно опустите поршень и сразу перелейте напиток в чашки.</p></details>
+<a href="/read/press">Френч-пресс без лишнего осадка <span aria-hidden="true">→</span></a></div>
 </article>
-<article>
+<article aria-labelledby="item-3">
 <svg viewBox="0 0 320 250" aria-label="Колд-брю" role="img">
 <rect width="320" height="250" fill="#d9c5cf"/><ellipse cx="167" cy="213" rx="95" ry="10" fill="#442617" opacity=".16"/>
 <g stroke="#392820" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"><path fill="#fff4db" d="M116 48H203V71Q222 80 222 96V197Q222 211 210 211H109Q97 211 97 197V96Q97 80 116 71Z"/>
@@ -54,8 +92,10 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <rect x="109" y="34" width="101" height="22" rx="5" fill="#efaa5a"/><path d="M114 95V177" stroke="#ffdfb2"/>
 <rect x="128" y="119" width="63" height="62" fill="#fff4db"/><path fill="#894c37" d="M146 159C139 140 167 125 174 142S153 174 146 159Z"/><path d="M149 162L170 139"/></g>
 </svg>
-<small>15 г кофе · 200 мл воды</small><h2>Колд-брю</h2>
-<details><summary>Заварить по шагам</summary><p>Смешайте кофе крупного помола с холодной питьевой водой в чистой банке. Закройте её и оставьте в холодильнике на 12 часов. Процедите через бумажный фильтр. Попробуйте и добавьте воду или лёд по вкусу.</p></details>
+<small>15 г кофе · 200 мл воды</small><h2 id="item-3">Колд-брю</h2>
+<div><details><summary>Как приготовить колд-брю</summary><p>Смешайте кофе крупного помола с холодной питьевой водой в чистой банке. Закройте её и оставьте в холодильнике на 12 часов. Процедите через бумажный фильтр. Попробуйте и добавьте воду или лёд по вкусу.</p></details>
+<a href="/read/cold-brew">Колд-брю с вечера <span aria-hidden="true">→</span></a></div>
 </article>
 </section></main>
-<footer>Домашняя кофейная тетрадь<a href="#top">Наверх ↑</a></footer></html>
+<footer>Домашняя кофейная тетрадь<a href="#top">Наверх <span aria-hidden="true">↑</span></a></footer>
+</body></html>

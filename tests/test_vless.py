@@ -257,6 +257,33 @@ class Profiles(unittest.TestCase):
         self.assertFalse(upstream.snat_present(nat, "outside", "10.28.240.2", "0x4"))
         self.assertFalse(upstream.snat_present(nat + " -p udp", "warp-vpn", "10.28.240.2", "0x4"))
 
+    def test_warp_global_masked_rules(self):
+        for table, mark, mode, dev in (("1", 2, "az", "warp-antizapret"),
+                                       ("2", 4, "vpn", "warp-vpn")):
+            rule = dict(src="all", table=table, fwmark=hex(mark), fwmask="0x6")
+            route = dict(table=table, dst="default", dev=dev)
+            nat = f"-A POSTROUTING -s {self.c[mode]} -o {dev} -j MASQUERADE"
+
+            def run(*args):
+                if "rule" in args:
+                    return json.dumps([rule])
+                if "get" in args:
+                    self.assertIn(hex(mark), args)
+                    self.assertIn(upstream.addr(self.c, mode), args)
+                return json.dumps([route])
+
+            with self.subTest(mode=mode):
+                report = upstream.warp(run, self.c, [], nat)
+                self.assertEqual([p["mode"] for p in report["policies"]], [mode])
+                upstream.check_routes(run, self.c, n.DEV, report, mode)
+                with self.assertRaises(ValueError):
+                    upstream.check_routes(run, self.c, n.DEV, upstream.warp(run, self.c, [], ""), mode)
+                for other in ({"fwmark": hex(mark ^ 6)}, {"fwmask": "0x7"}, {"src": "10.0.0.0/8"}):
+                    with patch.dict(rule, other):
+                        self.assertFalse(upstream.warp(run, self.c, [], nat)["policies"])
+                with patch.dict(route, dev="eth0"):
+                    self.assertFalse(upstream.warp(run, self.c, [], nat.replace(dev, "eth0"))["policies"])
+
     def test_wrong_warp_route_is_visible(self):
         report = {"policies": [dict(mode="az", table="13335", mark="0x2",
                                    default_devices=["warp-antizapret"], snat_devices=["warp-antizapret"])]}
@@ -429,6 +456,57 @@ class Profiles(unittest.TestCase):
         expired = m.build(c, [c["fake"]], None)
         self.assertEqual(json.loads(expired[m.FEED]), {})
         self.assertNotIn(self.u["az"].encode(), expired[m.SERVER])
+
+    def test_feed_boot_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "active.json"
+            pending = root / "pending.json"
+            for data in ("{}", "invalid", "[]", '{"boot":"earlier"}'):
+                marker.write_text(data)
+                self.assertFalse(feed.wait_ready(root, timeout=0))
+            with patch.object(m, "guarded_feed", return_value=True):
+                marker.write_bytes(m.encode(m.config_generation(b"{}", "run", "release")))
+            pending.touch()
+            self.assertFalse(feed.wait_ready(root, timeout=0))
+            with patch.object(feed.time, "sleep", side_effect=lambda _: pending.unlink()):
+                self.assertTrue(feed.wait_ready(root))
+            self.assertTrue(feed.wait_ready(root, timeout=0))
+            # During a port switch, only the deliberately invalid probe gets
+            # the expected 404. No real subscription can be served here.
+            pending.touch()
+            for token, status in (("0"*64, b"404"), ("1"*64, b"503")):
+                a, b = socket.socketpair()
+                with a, b, patch.object(feed, "ETC", root):
+                    b.sendall(("GET /" + token + " HTTP/1.0\r\n\r\n").encode())
+                    feed.Starting(a, ("127.0.0.1", 0), {"_boot_checked": True})
+                    raw = b.recv(4096)
+                    self.assertIn(status, raw.splitlines()[0])
+                    if status == b"503":
+                        self.assertIn(b"Retry-After: 3", raw)
+                        self.assertIn(b"no-store", raw)
+                        self.assertTrue(raw.endswith(b"\r\n\r\n"))
+
+    def test_feed_rollback_does_not_enable_legacy_worker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "UNIT", Path(tmp)):
+            fn = "az-vless-feed@.service"
+            path = Path(tmp)/fn
+            self.assertFalse(m.guarded_feed())
+            worker = units.units(self.c)[fn]
+            path.write_text(worker)
+            self.assertTrue(m.guarded_feed())
+            with patch.object(m, "system") as system:
+                m.configure_boot(dict(self.c, base="https://feed.test/az"))
+                self.assertEqual(system.call_args_list[0].args, ("enable", "--no-reload", m.SUB))
+                self.assertNotIn(m.SUB, system.call_args.args)
+                system.reset_mock()
+                m.configure_boot(dict(self.c, base=""))
+                system.assert_called_once_with("disable", "--no-reload", m.CORE, m.SUB)
+                system.reset_mock()
+                path.write_text(worker.replace(" --wait-ready", ""))
+                m.configure_boot(dict(self.c, base="https://feed.test/az"))
+                system.assert_called_once_with("disable", "--no-reload", m.CORE, m.SUB)
+                self.assertNotIn("boot", m.config_generation(b"{}", "run", "release"))
 
     def test_feed(self):
         def get(path, until):
@@ -616,16 +694,16 @@ class Profiles(unittest.TestCase):
 
     def test_vless_pages_and_telegram_limits(self):
         users = {f"user{i:02}": dict(expires=0, expired=i == 20) for i in range(21)}
-        text, keyboard = bot.vl_page(users, 0)
+        text, keyboard = bot.vless_clients.vl_page(users, 0)
         self.assertIn("активны 20", text)
         self.assertEqual([b.callback_data for b in keyboard.inline_keyboard[-2]],
                          ["vl:page:2", "vl:page:0", "vl:page:1"])
-        text, keyboard = bot.vl_page(users, 99)
+        text, keyboard = bot.vless_clients.vl_page(users, 99)
         self.assertIn("21–21", text)
         self.assertIn("срок истёк", keyboard.inline_keyboard[-3][0].text)
         self.assertEqual(keyboard.inline_keyboard[-2][-1].callback_data, "vl:page:0")
-        for key in bot.VL_FORMATS:
-            _, keyboard = bot.vl_transport_menu("x"*32, dict(transport=p.transports(self.u), custom=[]), key)
+        for key in bot.vless_clients.VL_FORMATS:
+            _, keyboard = bot.vless_clients.vl_transport_menu("x"*32, dict(transport=p.transports(self.u), custom=[]), key)
             for row in keyboard.inline_keyboard:
                 for button in row:
                     self.assertLessEqual(len(button.callback_data.encode()), 64)
@@ -738,6 +816,96 @@ class Profiles(unittest.TestCase):
         data=build()
         self.assertIn(b"404",get(stable)[0])
 
+
+    def test_page_policy_keeps_scopes_and_admin_files(self):
+        c = dict(self.c, xhttp_port=24443, tls_port=8443)
+        c["users"]["bob"] = p.new_user()
+        def build():
+            return json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        initial = build()
+        u = self.u
+        path = m.mobile_path(c, u, "page-az")
+        bob = m.mobile_path(c, c["users"]["bob"], "page-az")
+        original = initial["pages"][path]
+        def status(data, method, path):
+            a, b = socket.socketpair()
+            with a, b:
+                b.sendall(f"{method} {path} HTTP/1.0\r\n\r\n".encode())
+                feed.Feed(a, ("127.0.0.1", 0), data)
+                return b.recv(100).split()[1]
+        file = "/" + original["files"]["happ-tcp-az"]["az"]
+        combined = "/" + original["combined"][0][4][0][2]
+        m.change_access(c, "alice", "page-policy", "happ,v2rayng,singbox:off", 0)
+        no_files = build()
+        self.assertEqual(no_files["pages"][path]["choices"], original["choices"])
+        self.assertEqual(no_files["pages"][path]["files"], {})
+        self.assertFalse(any(row[4] for row in no_files["pages"][path]["combined"]))
+        for token in (file, combined):
+            for method in ("GET", "HEAD"):
+                self.assertEqual(status(no_files, method, token), b"404")
+        self.assertEqual(no_files["pages"][bob], initial["pages"][bob])
+        m.change_access(c, "alice", "page-policy", "happ:on", 0)
+        limited = build()
+        self.assertEqual({row[0] for row in limited["pages"][path]["choices"]}, {"happ"})
+        for key in ("v2rayng", "v2rayng-tun", "singbox", "vpn", "tls-v2rayng-vpn", "app-v2rayng-both"):
+            self.assertEqual(status(limited, "GET", m.mobile_path(c, u, key)), b"404")
+        self.assertEqual(status(limited, "GET", "/"+u["token"]), b"404")
+        self.assertEqual(status(limited, "HEAD", file), b"200")
+        self.assertEqual(status(limited, "HEAD", m.mobile_path(c, u, "app-happ-vpn")), b"200")
+        self.assertEqual(limited["pages"][bob], initial["pages"][bob])
+        m.change_access(c, "alice", "page-policy", "singbox:off", 0)
+        with patch.object(m.net, "discover", return_value=[c["fake"]]):
+            for kind in ("tcp", "xhttp", "tls"):
+                for app in ("v2rayng", "happ", "v2rayng-tun"):
+                    for mode in (("az",) if app.endswith("-tun") else p.MODES):
+                        profile = m.admin_file(c, "alice", app, kind, mode)
+                        self.assertIn(u[mode], str(profile))
+                        self.assertNotIn(u["vpn" if mode == "az" else "az"], str(profile))
+            self.assertIn(u["az"], str(m.admin_file(c, "alice", "singbox", "tcp", "az")))
+        u["device_binding"] = dict(nonce="a"*64)
+        blocked = build()
+        self.assertFalse(blocked["pages"][path]["choices"])
+        self.assertFalse(blocked["pages"][path]["combined"])
+        self.assertEqual(status(blocked, "HEAD", file), b"404")
+        del u["device_binding"]
+        m.change_access(c, "alice", "page-policy", "happ,v2rayng,singbox:on", 0)
+        self.assertEqual(build(), initial)
+
+    def test_admin_policy_menu_and_private_file_delivery(self):
+        admin = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=admin, answer_document=AsyncMock(), answer=AsyncMock(), delete=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=admin)
+        info = dict(page_policy=[["happ"], False], file_transports=["tcp","tls"])
+        def cli(op, *args):
+            if op == "list":
+                return {"alice": info}
+            if op == "settings":
+                return dict(base="https://example.org", app_subscriptions=True, port=443)
+            if op == "prepare":
+                self.assertEqual(args, ("page-policy", "alice", "42", "happ,singbox:off"))
+                return "a"*32
+            self.assertEqual((op, *args), ("export","alice","--tcp","--file-app","v2rayng","--mode","az"))
+            return {"remarks":"admin file"}
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=cli)),
+              patch.object(bot, "show", AsyncMock()) as show, patch.object(bot, "vl_home", AsyncMock()) as home):
+            def click(action):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), action))
+                return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+            self.assertIn("vl:policy-1-5:alice", click("policy:alice"))
+            self.assertIn("vl:savepolicy-1-5:alice", click("policy-1-5:alice"))
+            self.assertIn("vl:confirm:"+"a"*32, click("savepolicy-1-5:alice"))
+            self.assertEqual(click("download:alice").count("vl:files:alice"), 1)
+            self.assertNotIn("vl:separate:alice", click("download:alice"))
+            self.assertEqual(click("files:alice")[-1], "vl:download:alice")
+            self.assertEqual(click("separate:alice"), click("files:alice"))
+            self.assertIn("vl:files.tcp.v2rayng.az:alice", click("files.tcp:alice"))
+            self.assertNotIn("vl:files.tls.singbox.az:alice", click("files.tls:alice"))
+            click("files.tcp.v2rayng.az:alice")
+            msg.answer_document.assert_awaited_once()
+            self.assertFalse(msg.answer_document.await_args.kwargs["protect_content"])
+            self.assertIn("alice", msg.answer_document.await_args.kwargs["caption"])
+            msg.delete.assert_awaited_once()
+            home.assert_awaited_once_with(msg)
 
     def test_device_all_subscription_formats_and_first_request(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -1137,13 +1305,14 @@ class Profiles(unittest.TestCase):
             self.assertFalse(options.certificate(self.c)["managed"])
 
     def test_settings_bot_preview(self):
-        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock(), delete=AsyncMock())
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
         report = dict(options.summary(self.c), nonce="b"*32)
-        with patch.object(bot, "vl_call", AsyncMock(return_value=report)) as call, patch.object(bot, "kb", lambda x: x):
+        with patch.object(bot, "vl_call", AsyncMock(return_value=report)) as call:
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "future:sniffing:off"))
             call.assert_awaited_once_with("settings", "--sniffing", "off", "--prepare", "42")
-            self.assertIn("vl:save:", str(msg.answer.await_args.kwargs))
+            rows = msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([b.callback_data for row in rows for b in row], ["vl:save:" + "b"*32, "vl:settings"])
             self.assertNotIn(self.c["sid"], str(msg.answer.await_args))
             msg.chat.type = "group"
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "save:" + "b"*32))
@@ -1477,7 +1646,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual(json.loads((Path(td) / "pending.json").read_bytes()), target)
 
     def test_happ_bot_private(self):
-        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock(), delete=AsyncMock())
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
         link = "https://sub.example/az/happ-secret"
         with patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": link}])), \
@@ -1489,7 +1658,7 @@ class Profiles(unittest.TestCase):
             send.assert_awaited_once()
 
     def test_full_requires_distinct_button(self):
-        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock())
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock(), delete=AsyncMock())
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
         for op, scope in (("happ", "az"), ("happfull", "both")):
             with patch.object(bot, "vl_call", AsyncMock(side_effect=[{"alice": 0}, {"happ": scope}])) as call, \
@@ -1500,7 +1669,7 @@ class Profiles(unittest.TestCase):
 
     def test_xhttp_bot_navigation_and_settings(self):
         chat = SimpleNamespace(type="private", id=42)
-        msg = SimpleNamespace(chat=chat, from_user=chat, answer=AsyncMock(), text="24443")
+        msg = SimpleNamespace(chat=chat, from_user=chat, answer=AsyncMock(), delete=AsyncMock(), text="24443")
         cb = SimpleNamespace(message=msg, from_user=chat)
         state = AsyncMock()
         info = options.summary(dict(self.c, xhttp_port=24443))
@@ -1575,7 +1744,7 @@ class Profiles(unittest.TestCase):
 
     def test_xhttp_delivery_scope_and_home(self):
         chat = SimpleNamespace(type="private", id=42)
-        msg = SimpleNamespace(chat=chat)
+        msg = SimpleNamespace(chat=chat, delete=AsyncMock(side_effect=lambda: events.append("removed")))
         cb = SimpleNamespace(message=msg, from_user=chat)
         for op, target, scope in (("xhapp", "happ", "az"), ("xboth", "happ", "both"),
                                   ("xng", "v2rayng", "az"), ("xtun", "v2rayng-tun", "az"),
@@ -1586,18 +1755,20 @@ class Profiles(unittest.TestCase):
             result = {target: "url"} if scope else ({"az": "private", "vpn": "file"} if target == "vpn" else "file")
             with (self.subTest(op=op), patch.object(bot, "vl_call", AsyncMock(side_effect=[
                     {"alice": {"expires": 0}}, {"xhttp_port": 24443}, result])) as call,
-                  patch.object(bot.vless_delivery, "send_link", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
-                  patch.object(bot.vless_delivery, "send_document", AsyncMock(side_effect=lambda *a: events.append(a[-1]))),
+                  patch.object(bot.vless_delivery, "send_link", AsyncMock(side_effect=lambda *a: events.append(a[-1]))) as link,
+                  patch.object(bot.vless_delivery, "send_document", AsyncMock(side_effect=lambda *a: events.append(a[2]))) as doc,
                   patch.object(bot, "vl_home", AsyncMock(side_effect=lambda *a: events.append("home")))):
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
                 if scope:
                     option = "--v2rayng" if op in ("xngboth", "xngvpn") else "--happ"
                     call.assert_awaited_with("subscriptions", "alice", "--xhttp", option, scope)
-                    self.assertEqual(events, ["url", "home"])
+                    self.assertEqual(events, ["url", "removed", "home"])
+                    self.assertIn("alice", link.await_args.args[2])
                 else:
                     args = [] if target == "vpn" else ["--android", target]
                     call.assert_awaited_with("export", "alice", "--xhttp", *args)
-                    self.assertEqual(events, ["file", "home"])
+                    self.assertEqual(events, ["file", "removed", "home"])
+                    self.assertIn("alice", doc.await_args.args[3])
 
     def test_client_addresses(self):
         import online
@@ -1700,7 +1871,7 @@ class Profiles(unittest.TestCase):
         for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink",
                    "connect-az", "connect-both", "connect-vpn"):
             events = []
-            msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
+            msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), delete=AsyncMock(side_effect=lambda: events.append("removed")),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
             cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
             send = AsyncMock(side_effect=lambda *args, **kw: events.append("sent"))
@@ -1713,7 +1884,9 @@ class Profiles(unittest.TestCase):
                 state = AsyncMock()
                 asyncio.run(bot.vl_menu(cb, state, op + ":alice"))
                 state.clear.assert_awaited_once()
-                self.assertEqual(events, ["sent", "home"])
+                self.assertEqual(events, ["sent", "removed", "home"])
+                if op.startswith("connect-"):
+                    self.assertIn("alice",send.await_args.args[2])
                 if op == "vpnsub":
                     self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--vpn-only"))
                     self.assertEqual(send.await_args.args[-1], "sub")

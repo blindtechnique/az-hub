@@ -42,18 +42,13 @@ PRESET3=""; TEMPLATE3=""; CLI_AZ3_PORT=""; CLI_VPN3_PORT=""
 AWG_VER="both"
 # версии апстрима для слоя 3.0 (переопределяются переменными окружения)
 #
-# СЕРИЯ: 3.1. Решение владельца от 05.11.2026. Прежде здесь стояла 3.0 с
-# обоснованием «#215 и amnezia-client #3043 открыты без ответа мейнтейнеров».
-# На 05.11.2026 это обоснование проверку не прошло: оба комментария в #215 —
-# наши, и оба говорят «воспроизвести не удалось» (24.08 и 07.10), тега
-# v3.1.20260906 в issue нет вовсе, а PR #232 влит мейнтейнером ygurov
-# 06.09.2026 — и его merge-коммит 4569c4c есть текущий HEAD master.
-#
+# Сборка DKMS проверяется для обеих ревизий в tests/kernel-build.sh.
+# 4569c4c (v3.1.20260906) → 63ed35d (v3.1.20261113-02).
 # Go 3.1 с исправлением обработки S4 (7a9b2d2). Профиль выбирается отдельно.
 AWG_GO_REF="${AWG_GO_REF:-v3.1.20261116}"
 # Какую ревизию модуля проект ОБЪЯВЛЯЕТ. Сверяется с тем, что отдал PPA; при
 # расхождении install_awg говорит об этом, а не продолжает молча.
-AWG_KMOD_EXPECT="${AWG_KMOD_EXPECT:-4569c4c}"
+AWG_KMOD_EXPECT="${AWG_KMOD_EXPECT:-63ed35d}"
 # AWG_TOOLS_REF здесь больше нет: утилиты awg/awg-quick слой 2.0 берёт из PPA
 # (install_awg), а слой 3.0 общается с датапасом через UAPI-сокет и от версии
 # утилит не зависит. Переменная объявлялась, но не использовалась нигде —
@@ -353,10 +348,8 @@ record_kmod_version() {
         printf '%s\t%s\t%s\n' "$kpkg" "$ksha" "$(uname -r)" \
             > "$AWG_KMOD_STAMP" 2>/dev/null || true
         if [ "$ksha" != "$AWG_KMOD_EXPECT" ]; then
-            err "ВНИМАНИЕ: PPA отдал ревизию $ksha, а проект объявляет $AWG_KMOD_EXPECT."
-            err "Это НЕ отказ — слой 2.0 поднимется, — но поколение модуля сменилось"
-            err "без чьего-либо решения, и ровно так на боевой сервер однажды уехала 3.1."
-            err "Сверь теги апстрима и обнови AWG_KMOD_EXPECT вместе с README."
+            err "Ревизия AWG из PPA ($ksha) отличается от проверенной ($AWG_KMOD_EXPECT)."
+            err "После установки проверьте dkms status и awg-doctor --deep, затем подключитесь со старым профилем."
         fi
     else
         log "amneziawg установлен (версию пакета определить не удалось)"
@@ -569,7 +562,7 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/awg-selftest.py" \
@@ -584,6 +577,9 @@ deploy_overlay() {
     ln -sf "$DEST/awg-backup.sh" /usr/local/bin/awg-backup
     install -m 755 "$OVERLAY/../update.sh" /usr/local/bin/az-awg2-update || return 1
     ln -sf "$DEST/awg-doctor.sh" /usr/local/bin/awg-doctor
+    if [ ! -e /usr/local/bin/az-hub ] && [ ! -L /usr/local/bin/az-hub ]; then
+        ln -sT "$DEST/az_schedule.py" /usr/local/bin/az-hub || return 1
+    fi
     # New installs scope resource limits to our own AWG 2 interfaces.
     # Older installs retain their original drop-ins during updates.
     if [ ! -e "$SERVICES" ] && [ "${LAYER2:-0}" = 1 ]; then

@@ -11,10 +11,39 @@ import secrets
 import socket
 import sys
 import time
+from urllib.parse import urlsplit
 
 
 ETC = Path("/etc/antizapret-vless")
 REGISTRY = Path("/opt/antizapret-awg/client-registry.json")
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def boot_checked(directory, boot):
+    try:
+        active = json.loads((directory / "active.json").read_bytes())
+        return bool(boot) and isinstance(active, dict) and active.get("boot") == boot
+    except (OSError, ValueError):
+        return False
+
+
+def wait_ready(directory, timeout=8):
+    # Only the loopback socket starts early. Never load a previous boot's feed
+    # or a snapshot while a withdrawal is pending. nginx waits up to 10 s.
+    boot = boot_id()
+    end = time.monotonic() + timeout
+    while True:
+        if boot_checked(directory, boot):
+            if not (directory / "pending.json").exists():
+                return True
+            # Keep the HTTPS self-check inside its two-second deadline.
+            end = min(end, time.monotonic() + .5)
+        if time.monotonic() >= end:
+            return False
+        time.sleep(.1)
 
 
 def page_descriptions(data, registry=REGISTRY):
@@ -257,6 +286,19 @@ class Response(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+class Starting(Response):
+    def do_GET(self):
+        # verify_switch probes this invalid token before committing a port
+        # change. Acknowledge only that negative check, without opening feed.json.
+        if self.server.get("_boot_checked") and self.path == "/" + "0" * 64:
+            return self.send_error(404)
+        self.send_response(503)
+        self.send_header("Retry-After", "3")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
 class Feed(Response):
     def end_headers(self):
         if self.server.get("_standalone"):
@@ -267,7 +309,11 @@ class Feed(Response):
         # No external scripts, fonts, analytics, remote QR service or referrers.
         root = Path(__file__).resolve().parent
         nonce = secrets.token_hex(16)
-        public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files", "combined", "bundles") if k in page}
+        public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files", "combined", "bundles", "account") if k in page}
+        bindings = self.server.get("_bindings", {})
+        if bindings and any("/" + urlsplit(row[3]).path.split("/")[-1] in bindings
+                            for rows in ("choices", "combined") for row in page.get(rows, []) if row[0] == "happ"):
+            public["hwid"] = True
         template = root.joinpath("connect.html").read_text(encoding="utf-8")
         if "_appearance" in self.server:
             import page_style
@@ -337,6 +383,18 @@ class Feed(Response):
             return self.send_download(download)
         page = self.server.get("pages", {}).get(self.path)
         if page and (not page["expires"] or page["expires"] > time.time()):
+            channel = self.server.get("_account_channel")
+            if channel and re.fullmatch("/[a-f0-9]{64}", self.path):
+                try:
+                    channel.sendall(b"@" + self.path[1:].encode("ascii"))
+                    with channel.makefile("rb") as stream:
+                        summary = stream.read()
+                except OSError:
+                    return self.send_error(503)
+                if summary == b"closed":
+                    return self.send_error(404)
+                if summary:
+                    page = dict(page, account=json.loads(summary))
             return self.send_page(page)
         channel = self.server.get("_share_channel")
         if channel and re.fullmatch("/[a-f0-9]{64}", self.path) and self.path not in self.server:
@@ -445,7 +503,7 @@ def authorized(handler):
     except OSError:
         return False
 
-def share_worker(channel, standalone=False, bindings=None, shared=True):
+def share_worker(channel, standalone=False, bindings=None, shared=True, pages=None):
     # The privileged side accepts an opaque ID or a known binding and digest. HTTP parsing and responses
     # stay in the unprivileged child. No request-controlled filename or command.
     with channel:
@@ -458,6 +516,20 @@ def share_worker(channel, standalone=False, bindings=None, shared=True):
                     digest = stream.read(64).decode("ascii")
                     if rule and bind_once(rule, digest, first == b"!"):
                         channel.sendall(b"1")
+                    return
+                if first == b"@":
+                    page = (pages or {}).get("/" + stream.read(64).decode("ascii"))
+                    if not page or not page.get("_ref") or (page["expires"] and page["expires"] <= time.time()):
+                        return
+                    sys.path.insert(0, str(REGISTRY.parent))
+                    import az_share
+                    groups = az_share.registry.load(REGISTRY)
+                    ref = page["_ref"]
+                    group = next((g for g in groups.values() if ref in g["refs"]), {"refs": [ref]})
+                    if az_share.registry.closed(group):
+                        channel.sendall(b"closed")
+                    else:
+                        channel.sendall(json.dumps(az_share.account_summary(Path("/"), group)).encode())
                     return
                 if not shared:
                     return
@@ -476,15 +548,46 @@ def share_worker(channel, standalone=False, bindings=None, shared=True):
             return
 
 
-def serve(data, shared, standalone=False):
+class _PeerClosed(Exception):
+    """The HTTP peer disconnected. Internal worker failures must still fail the unit."""
+
+
+class _RequestSocket(socket.socket):
+    def recv_into(self, *args, **kwargs):
+        try:
+            return super().recv_into(*args, **kwargs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _PeerClosed from exc
+
+    def sendall(self, *args, **kwargs):
+        try:
+            return super().sendall(*args, **kwargs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _PeerClosed from exc
+
+
+def _isolate_response():
+    # systemd can duplicate the connected socket onto stdout and stderr. Only
+    # the HTTP handler may write to it, never tracebacks or interpreter flushes.
+    # Leave a separate journal/pipe alone, including during local diagnostics.
+    incoming = os.fstat(sys.stdin.fileno())
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and os.path.samestat(incoming, os.fstat(stream.fileno())):
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), stream.fileno())
+
+
+def serve(data, shared, standalone=False, *, starting=False):
     import pwd
+    _isolate_response()
     rules = {r["nonce"]: r for r in data.get("_bindings", {}).values()}
-    if shared or rules:
+    pages = data.get("pages", {})
+    if shared or rules or pages:
         reader, writer = socket.socketpair()
         child = os.fork()
         if child:
             reader.close()
-            share_worker(writer, standalone, rules, shared)
+            share_worker(writer, standalone, rules, shared, pages)
             _, status = os.waitpid(child, 0)
             return os.waitstatus_to_exitcode(status)
         writer.close()
@@ -494,18 +597,24 @@ def serve(data, shared, standalone=False):
             data["_share_channel"] = reader
         if rules:
             data["_binding_channel"] = reader
-    import page_style
-    data["_appearance"] = page_style.for_request()
+        if pages:
+            data["_account_channel"] = reader
+    if not starting:
+        import page_style
+        data["_appearance"] = page_style.for_request()
     nobody = pwd.getpwnam("nobody")
     os.setgroups([])
     os.setgid(nobody.pw_gid)
     os.setuid(nobody.pw_uid)
     try:
-        with socket.socket(fileno=sys.stdin.fileno()) as conn:
-            conn.settimeout(5)
-            Feed(conn, ("127.0.0.1", 0), data)
+        with _RequestSocket(fileno=sys.stdin.fileno()) as conn:
+            conn.settimeout(1 if starting else 5)
+            handler = Starting if starting else Feed
+            handler(conn, ("127.0.0.1", 0), data)
+    except _PeerClosed:
+        pass
     finally:
-        if shared or rules:
+        if shared or rules or pages:
             reader.close()
     return 0
 
@@ -520,7 +629,11 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             pass
         sys.exit(0)
-    if len(sys.argv) != 1:
+    if sys.argv[1:] == ["--wait-ready"]:
+        if not wait_ready(ETC):
+            # Use the normal privilege drop even when returning a temporary error.
+            sys.exit(serve({"_boot_checked": boot_checked(ETC, boot_id())}, False, starting=True))
+    elif len(sys.argv) != 1:
         raise SystemExit("Usage: feed.py --happ-experiments NAME on|off or --happ-tls NAME on|firefox|off")
     # Isolated mode (-I) omits the root-owned release directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))

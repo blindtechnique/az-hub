@@ -8,6 +8,7 @@ import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 from aiogram.types import FSInputFile
+from aiogram.exceptions import TelegramAPIError
 from bot_keyboard import back, kb
 
 
@@ -15,6 +16,9 @@ VL_PAGES = {"az": "AntiZapret", "both": "AntiZapret + полный VPN", "vpn": 
 
 
 VL_APPS = {"happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box"}
+FILE_APPS = {**VL_APPS, "v2rayng-tun": "v2rayNG · TUN Xray"}
+TRANSPORTS = {"tcp": ("TCP REALITY", "--tcp"), "xhttp": ("XHTTP REALITY", "--xhttp"),
+              "tls": ("XHTTP TLS", "--xhttp-tls")}
 
 
 VL_XHTTP_LINKS = {
@@ -52,12 +56,12 @@ def qr_png(value):
 
 async def send_link(message, field, label, value):
     # Telegram keeps the copyable code span when the admin forwards the link.
-    text = f"{label}\n<code>{html.escape(value)}</code>"
+    text = f"{html.escape(label)}\n<code>{html.escape(value)}</code>"
     if field == "page":
-        text = f"{label}\n{html.escape(value)}"
+        text = f"{html.escape(label)}\n{html.escape(value)}"
     if field == "singbox":
         url = parse_qs(urlsplit(value).query)["url"][0]
-        text = f"{label}\n<code>{html.escape(url)}</code>\n\nОтсканируйте QR-код или добавьте подписку по ссылке."
+        text = f"{html.escape(label)}\n<code>{html.escape(url)}</code>\n\nОтсканируйте QR-код или добавьте подписку по ссылке."
     await message.answer(text, parse_mode="HTML",
                          disable_web_page_preview=True, protect_content=False)
     with tempfile.TemporaryDirectory() as td:
@@ -70,11 +74,23 @@ async def send_link(message, field, label, value):
             await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=False)
 
 
-async def send_document(message, filename, profile):
+async def send_document(message, filename, profile, caption):
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, filename)
         path.write_text(json.dumps(profile, indent=2), encoding="utf-8")
-        await message.answer_document(FSInputFile(str(path)), protect_content=False)
+        await message.answer_document(FSInputFile(str(path)), caption=caption, protect_content=False)
+
+
+async def finish_delivery(message, home):
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        # Telegram may refuse to delete an older menu but still allow keyboard edits.
+        try:
+            await message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            pass
+    await home(message)
 
 
 class Downloads:
@@ -84,27 +100,95 @@ class Downloads:
         self.home = home
         self.page_enabled = page_enabled
 
+    async def policy(self, c, op, name, info):
+        apps, files = info["page_policy"]
+        current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) + (8 if files else 0)
+        mask = current
+        if op != "policy":
+            action, original, draft = op.split("-")
+            mask = int(draft)
+            if int(original) != current or not 0 <= mask < 16:
+                return await self.show(c, "Настройки изменились. Откройте их заново.", kb([back("vl:user:" + name)]))
+            if action == "savepolicy" and mask & 7:
+                selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
+                value = ",".join(selected) + (":on" if mask & 8 else ":off")
+                nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
+                text = (name + " · " + ", ".join(VL_APPS[a] for a in selected)
+                        + "\nСкачивание JSON: " + ("разрешено" if mask & 8 else "запрещено")
+                        + "\nПрежние ссылки на исключённые форматы перестанут работать.")
+                return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
+        rows = []
+        for i, label in enumerate([*VL_APPS.values(), "Скачивание JSON"]):
+            bit = 1 << i
+            rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{current}-{mask ^ bit}:{name}")])
+        text = f"Выдача клиенту · {name}\nВыберите приложения, доступные по ссылке клиента."
+        if info.get("hwid"):
+            text += "\nПривязка HWID допускает только Happ и закрывает скачивание JSON."
+        if not mask & 7:
+            text += "\nВыберите хотя бы одно приложение."
+        elif current != mask:
+            rows.append([("Сохранить", f"vl:savepolicy-{current}-{mask}:{name}")])
+        return await self.show(c, text, kb(rows + [back("vl:user:" + name)]))
+
+    async def admin_files(self, c, op, name, info):
+        parts = op.split(".")
+        flags = info["file_transports"]
+        if len(parts) == 1:
+            rows = [[(TRANSPORTS[k][0], f"vl:files.{k}:{name}")] for k in flags]
+            return await self.show(c, "Все конфиги · " + name, kb(rows + [back("vl:download:" + name)]))
+        kind = parts[1]
+        if kind not in flags:
+            raise ValueError("Транспорт выключен")
+        if len(parts) == 2:
+            rows = [[("JSON · " + label + " · " + VL_PAGES[mode], f"vl:files.{kind}.{app}.{mode}:{name}")]
+                    for app, label in FILE_APPS.items() if app != "singbox" or kind == "tcp"
+                    for mode in (("az", "vpn") if app in ("happ", "v2rayng") else ("az",))]
+            apps, _ = info.get("page_policy", (list(VL_APPS), True))
+            if info.get("hwid"):
+                apps = [app for app in apps if app == "happ"]
+            if info.get("pages"):
+                if kind == "tcp":
+                    links = [("Happ · AntiZapret", "happ", "happ"), ("Happ · AntiZapret + полный VPN", "happfull", "happ"),
+                             ("v2rayNG · AntiZapret", "v2rayng", "v2rayng"), ("v2rayNG · TUN Xray", "v2rayng-tun", "v2rayng"),
+                             ("sing-box · AntiZapret", "singbox", "singbox")]
+                else:
+                    prefix = "tls-" if kind == "tls" else ""
+                    links = [(label, prefix + action, app.removesuffix("-tun"))
+                             for action, (label, app, _) in VL_XHTTP_LINKS.items()]
+                rows.extend([("Подписка · " + label, f"vl:{action}:{name}")] for label, action, app in links if app in apps)
+            if kind == "tcp" and set(apps) == set(VL_APPS):
+                rows.append([("Полный VPN · vless://", "vl:vpnlink:" + name)])
+                if info.get("pages"):
+                    rows.append([("Полный VPN · универсальная подписка", "vl:vpnsub:" + name)])
+                    rows.append([("AntiZapret · JSON и ссылка", "vl:send:" + name)])
+            return await self.show(c, TRANSPORTS[kind][0] + " · " + name, kb(rows + [back("vl:files:" + name)]))
+        _, _, app, mode = parts
+        profile = await self.call("export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
+        await send_document(c.message, f"{mode}-{app}-{kind}-{name}.json", profile,
+                            f"{name} · {FILE_APPS[app]} · {TRANSPORTS[kind][0]} · {VL_PAGES[mode]}")
+        return await finish_delivery(c.message, self.home)
+
     async def page_link(self, message, name, scope):
         if not self.page_enabled():
             return False
         links = await self.call("subscriptions", name, "--page", scope)
         if not links or not links.get("page"):
             return False
-        await send_link(message, "page", "Подключение · " + VL_PAGES[scope], links["page"])
+        await send_link(message, "page", f"Подключение · {name} · {VL_PAGES[scope]}", links["page"])
         return True
 
     async def export(self, message, name, mode="az", *, flags=()):
         data = await self.call("export", name, *flags)
-        await send_document(message, f"{mode}-{name}.json", data[mode])
+        await send_document(message, f"{mode}-{name}.json", data[mode], f"{name} · {VL_PAGES[mode]}")
         field, label = ("link", "Полный VLESS") if mode == "vpn" else ("subscription", "Подписка AZ")
         if data.get(field):
-            await send_link(message, field, label, data[field])
+            await send_link(message, field, f"{name} · {label}", data[field])
 
     async def app_link(self, message, name, app, scope="az"):
         links = await self.call("subscriptions", name, "--app", app, "--access", scope)
         if not links.get(app):
             return False
-        await send_link(message, app, VL_APPS[app] + " · " + VL_PAGES[scope], links[app])
+        await send_link(message, app, f"{name} · {VL_APPS[app]} · {VL_PAGES[scope]}", links[app])
         return True
 
     async def default(self, message, name):
@@ -120,10 +204,10 @@ class Downloads:
         if not links.get("happ"):
             return False
         label = "Happ · AntiZapret и полный VPN" if both else "Happ · только AntiZapret"
-        await send_link(message, "happ", label, links["happ"])
+        await send_link(message, "happ", f"{name} · {label}", links["happ"])
         return True
 
-    async def xhttp(self, c, op, name, info=None, *, tls=False):
+    async def xhttp(self, c, op, name, info=None, *, tls=False, parent=None):
         nav = kb([back("vl:download:" + name)])
         info = info or await self.call("settings")
         flag, prefix, title = ("--xhttp-tls", "tls-", "XHTTP TLS") if tls else ("--xhttp", "", "XHTTP Reality")
@@ -138,25 +222,29 @@ class Downloads:
             text = f"{title} · {name}"
             if not info.get("base"):
                 text += "\nДля подписок настройте HTTPS. Сейчас доступны файлы JSON."
-            parent = "vl:user:" if sum(bool(info.get(k)) for k in ("port", "xhttp_port", "tls_port")) == 1 and info.get("port") == 0 else "vl:download:"
-            return await self.show(c, text, kb(rows + [back(parent + name)]))
+            parent = parent or "vl:download:" + name
+            return await self.show(c, text, kb(rows + [back(parent)]))
         if op in VL_XHTTP_LINKS:
             label, target, scope = VL_XHTTP_LINKS[op]
             option = "--v2rayng" if target == "v2rayng" and scope != "az" else "--happ"
             links = await self.call("subscriptions", name, flag, option, scope)
             if not links.get(target):
                 return await self.show(c, "Подписка XHTTP недоступна. Проверьте HTTPS и пул FakeDNS.", nav)
-            await send_link(c.message, target, label + " · " + title, links[target])
+            await send_link(c.message, target, f"{name} · {label} · {title}", links[target])
         else:
             _, target = VL_XHTTP_FILES[op]
             if target == "vpn":
                 profile = (await self.call("export", name, flag))["vpn"]
             else:
                 profile = await self.call("export", name, flag, "--android", target)
-            await send_document(c.message, f"xhttp-{prefix}{target}-{name}.json", profile)
-        return await self.home(c.message)
+            await send_document(c.message, f"xhttp-{prefix}{target}-{name}.json", profile,
+                                f"{name} · {title} · {VL_XHTTP_FILES[op][0]}")
+        return await finish_delivery(c.message, self.home)
 
     async def menu(self, c, op, name, info, *, modern, nav):
+        apps, _ = info.get("page_policy", (list(VL_APPS), True))
+        if info.get("hwid"):
+            apps = [app for app in apps if app == "happ"]
         if op == "connect":
             rows = [[(label, f"vl:connect-{scope}:{name}")] for scope, label in VL_PAGES.items()]
             return await self.show(c, f"Подключение · {name}\nВыберите доступ для получателя ссылки.",
@@ -165,7 +253,7 @@ class Downloads:
             if not await self.page_link(c.message, name, op[8:]):
                 return await self.show(c, "Этот вариант недоступен. Проверьте HTTPS и включённые входы.",
                                   kb([back("vl:connect:" + name)]))
-            return await self.home(c.message)
+            return await finish_delivery(c.message, self.home)
         if op.startswith("tls-") and op[4:] in XHTTP_ACTIONS:
             return await self.xhttp(c, op[4:], name, tls=True)
         if op in XHTTP_ACTIONS:
@@ -175,7 +263,7 @@ class Downloads:
             return await self.show(c, "TCP Reality выключен. Откройте список доступных конфигов.", nav)
         if op == "appfull":
             rows = [[(f"{VL_APPS[app]} · {VL_PAGES[scope]}", f"vl:app-{app}-{scope}:{name}")]
-                    for scope in ("both", "vpn") for app in ("happ", "v2rayng")]
+                    for scope in ("both", "vpn") for app in ("happ", "v2rayng") if app in apps]
             return await self.show(c, f"Полный VPN · {name}\nВыберите приложение и доступ.",
                               kb(rows + [back("vl:download:" + name)]))
         if op.startswith("app-"):
@@ -184,7 +272,7 @@ class Downloads:
                 return await self.show(c, "Выберите приложение заново.", nav)
             if not await self.app_link(c.message, name, app, scope):
                 return await self.show(c, "Подписка недоступна. Проверьте HTTPS и включённые входы.", nav)
-            return await self.home(c.message)
+            return await finish_delivery(c.message, self.home)
         if op in ("download", "separate", "tcp"):
             parent = ("vl:download:" if op == "separate" else "vl:user:") + name
             xhttp = False
@@ -196,12 +284,17 @@ class Downloads:
                 except RuntimeError:
                     # Keep the original downloads available with older CLI versions.
                     pass
-            if op == "download" and settings.get("app_subscriptions") and settings.get("base"):
+            if op == "download" and (info.get("file_transports") or (settings.get("app_subscriptions") and settings.get("base"))):
                 rows = [[(label + " · AntiZapret", f"vl:app-{app}-az:{name}")]
-                        for app, label in VL_APPS.items() if app != "singbox" or settings.get("port")]
-                rows += [[("С полным VPN", "vl:appfull:" + name)],
-                         [("Отдельный транспорт и файлы", "vl:separate:" + name)], back(parent)]
-                return await self.show(c, f"Подписка · {name}\nВыберите приложение. Транспорт можно переключать внутри подписки.", kb(rows))
+                        for app, label in VL_APPS.items() if settings.get("base") and settings.get("app_subscriptions") and app in apps and (app != "singbox" or settings.get("port"))]
+                if rows and ("happ" in apps or "v2rayng" in apps):
+                    rows.append([("С полным VPN", "vl:appfull:" + name)])
+                if info.get("file_transports"):
+                    rows.append([("Все конфиги", "vl:files:" + name)])
+                elif len(apps) == len(VL_APPS):
+                    rows.append([("Все конфиги", "vl:separate:" + name)])
+                rows.append(back(parent))
+                return await self.show(c, f"Скачать конфиг · {name}", kb(rows))
             if xhttp:
                 choices = [("tcp", "TCP Reality", "tcp", settings.get("port", 1)),
                            ("xhttp", "XHTTP Reality", "xhttp", settings.get("xhttp_port")),
@@ -209,7 +302,7 @@ class Downloads:
                 choices.sort(key=lambda item: item[0] != settings.get("primary"))
                 rows = [[(label, f"vl:{action}:{name}")] for _, label, action, enabled in choices if enabled]
                 if len(rows) == 1:
-                    return await self.xhttp(c, "xhttp", name, settings, tls=bool(settings.get("tls_port")))
+                    return await self.xhttp(c, "xhttp", name, settings, tls=bool(settings.get("tls_port")), parent=parent)
                 return await self.show(c, f"Скачать конфиг · {name}\nВыберите транспорт. Срок и лимит общие.",
                                   kb(rows + [back(parent)]))
             if op == "tcp":
@@ -229,19 +322,19 @@ class Downloads:
             links = await self.call("subscriptions", name, "--vpn-only")
             if not links.get("vpn"):
                 return await self.show(c, "Подписка недоступна. Проверьте HTTPS-адрес подписок.", nav)
-            await send_link(c.message, "vpn", "Подписка · полный VPN", links["vpn"])
-            return await self.home(c.message)
+            await send_link(c.message, "vpn", f"{name} · Подписка · полный VPN", links["vpn"])
+            return await finish_delivery(c.message, self.home)
         if op == "vpnlink":
             data = await self.call("export", name, *tcp_flags)
             await send_link(c.message, "link", "Полный VPN · vless://", data["link"])
-            return await self.home(c.message)
+            return await finish_delivery(c.message, self.home)
         if op in ("send", "sendvpn"):
             await self.export(c.message, name, "vpn" if op == "sendvpn" else "az", flags=tcp_flags)
-            return await self.home(c.message)
+            return await finish_delivery(c.message, self.home)
         if op in ("happ", "happfull"):
             if not await self.happ(c.message, name, both=op == "happfull", flags=tcp_flags):
                 return await self.show(c, "Подписка недоступна. Проверьте HTTPS-адрес --base и пул FakeDNS.", nav)
-            return await self.home(c.message)
+            return await finish_delivery(c.message, self.home)
         if op in ("v2rayng", "v2rayng-tun", "singbox"):
             links = await self.call("subscriptions", name, *tcp_flags)
             if not links.get(op):
@@ -249,5 +342,5 @@ class Downloads:
             label = {"v2rayng": "v2rayNG · AntiZapret",
                      "singbox": "sing-box · AntiZapret",
                      "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
-            await send_link(c.message, op, label, links[op])
-            return await self.home(c.message)
+            await send_link(c.message, op, f"{name} · {label}", links[op])
+            return await finish_delivery(c.message, self.home)

@@ -85,14 +85,14 @@ class ClientPresets(unittest.TestCase):
         asyncio.run(check())
 
     def test_dense_qr_is_a_photo_like_beta(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(bot, "FSInputFile", side_effect=lambda path, **kw: path), \
+        with tempfile.TemporaryDirectory() as root, patch.object(bot.profile_files, "FSInputFile", side_effect=lambda path, **kw: path), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as doc, \
                 patch.object(bot.bot, "send_photo", new_callable=AsyncMock, create=True) as photo:
             conf = Path(root) / "phone-am.conf"
             conf.write_text("[Interface]\nI1 = <b 0x" + "01" * 1200 + ">")
             qr = Path(root) / "phone.conf.png"
             qr.write_bytes(b"png")
-            asyncio.run(bot.send_snapshot(42, "vpn", "phone", str(conf), str(qr), ""))
+            asyncio.run(bot.profile_delivery().send_snapshot(42, "vpn", "phone", str(conf), str(qr), ""))
             doc.assert_awaited_once()
             self.assertEqual(doc.await_args.args, (42, str(conf)))
             photo.assert_awaited_once()
@@ -101,13 +101,13 @@ class ClientPresets(unittest.TestCase):
     def test_resend_uses_saved_marker(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \
-                patch.object(bot.bot, "send_message", new_callable=AsyncMock), patch.object(bot, "FSInputFile"):
+                patch.object(bot.bot, "send_message", new_callable=AsyncMock), patch.object(bot.profile_files, "FSInputFile"):
             path = Path(root) / "vpn/vpn-phone-am.conf"
             path.parent.mkdir()
             for key, label in (("testa", "Имитация QUIC"), ("testb", "Имитация DNS"),
                                ("testc", "Случайный пакет"), ("", "Стандартный")):
                 path.write_text("# awg-client-preset = " + key if key else "[Interface]")
-                asyncio.run(bot.send_snapshot(42, "vpn", "phone", str(path), "", ""))
+                asyncio.run(bot.profile_delivery().send_snapshot(42, "vpn", "phone", str(path), "", ""))
                 caption = send.await_args.kwargs["caption"]
                 self.assertIn(label, caption)
                 self.assertNotRegex(caption, r"(?i)test[abc]")
@@ -141,12 +141,14 @@ class ClientPresets(unittest.TestCase):
                 photos.append(subprocess.check_output(["zbarimg", "--quiet", "--raw", "-Sdisable", "-Sqrcode.enable", str(path)]).rstrip())
             self.assertTrue(Path(path).read_bytes().startswith(b"\x89PNG"))
         async def message(chat, text, **kwargs):
-            if text.startswith("<code>"):
-                uri = text[6:-7]
+            if "<code>" in text:
+                title, _, code = text.partition("<code>")
+                self.assertIn("alice-vpn", title)
+                uri = code.removesuffix("</code>")
                 sent.append(json.loads(decode(uri)["containers"][0]["awg"]["last_config"])["config"].encode())
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot, "EXPORT_PY", str(exporter)), \
-                patch.object(bot, "FSInputFile", side_effect=lambda p, **kw: p), \
+                patch.object(bot.profile_files, "FSInputFile", side_effect=lambda p, **kw: p), \
                 patch.object(bot.bot, "send_document", document), \
                 patch.object(bot.bot, "send_photo", photo, create=True), patch.object(bot.bot, "send_message", message):
             svc = "awg2" if (ROOT / "bin").exists() else "vpn"
@@ -220,7 +222,7 @@ class ClientPresets(unittest.TestCase):
                 async def photo(chat, path, **kwargs):
                     sent.append(scan(path))
                 with patch.object(bot, "CLIENT_DIR", tmp), patch.object(bot, "EXPORT_PY", str(exporter)), \
-                        patch.object(bot, "FSInputFile", side_effect=lambda p, **kw: p), \
+                        patch.object(bot.profile_files, "FSInputFile", side_effect=lambda p, **kw: p), \
                         patch.object(bot.bot, "send_document", document), \
                         patch.object(bot.bot, "send_photo", photo, create=True), \
                         patch.object(bot.bot, "send_message", new_callable=AsyncMock):
@@ -318,11 +320,11 @@ PersistentKeepalive = 15
     def test_large_uri(self):
         with tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root), \
                 patch.object(bot.bot, "send_document", new_callable=AsyncMock) as send, \
-                patch.object(bot, "FSInputFile") as file:
+                patch.object(bot.profile_files, "FSInputFile") as file:
             path = Path(root) / "vpn/vpn-phone.vpn"
             path.parent.mkdir()
             path.write_text("vpn://" + "a" * 4500)
-            asyncio.run(bot.send_snapshot(42, "vpn", "phone", "", "", str(path)))
+            asyncio.run(bot.profile_delivery().send_snapshot(42, "vpn", "phone", "", "", str(path)))
             file.assert_called_once_with(str(path), filename="phone-vpn.txt")
             send.assert_awaited_once()
 
@@ -331,7 +333,7 @@ PersistentKeepalive = 15
         import struct
         packed = bytes(range(256)) * 11
         uri = "vpn://" + base64.urlsafe_b64encode(packed).decode().rstrip("=")
-        parts = bot.amnezia_qr_parts(uri)
+        parts = bot.profile_files.amnezia_qr_parts(uri)
         self.assertEqual(len(parts), 4)
         blocks = []
         for i, part in enumerate(parts):

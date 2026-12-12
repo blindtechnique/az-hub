@@ -16,6 +16,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bot"))
 os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43")
 import awg_bot as b
 import backup_restore
+import bot_schedule
 
 
 class Local(BaseSession):
@@ -47,6 +48,7 @@ async def main(root):
     b.dp.callback_query.filter(b.private_admin)
     backup_restore.HUB_ARCHIVES = root
     b.archives.component_bundle = lambda: Path(__file__)
+    bot_schedule.tasks = bot_schedule.schedule.Schedules(root / "schedules")
     applied = []
 
     def run(cmd, timeout=0):
@@ -93,6 +95,25 @@ async def main(root):
         await feed(confirm)
         await feed(confirm)
         assert applied==[True]
+        await feed("schedule:menu")
+        assert "schedule:personal" in buttons() and "schedule:vps" not in buttons()
+        await feed("schedule:personal:daily")
+        await feed("schedule:menu", uid=42)
+        assert "schedule:vps" in buttons()
+        await feed("schedule:report:both", uid=42)
+        transport.files.clear()
+        import time
+        jobs = bot_schedule.tasks.due(False, time.time() + 8 * 86400)
+        assert len(jobs) == 3
+        first = len(transport.calls)
+        with patch.object(bot_schedule.az_reports, "report", return_value="offline report"):
+            for job in jobs:
+                await bot_schedule.dispatch(job, b.archives, b.ADMINS, b.OWNER)
+        docs = [m.chat_id for m in transport.calls[first:] if m.__api_method__ == "sendDocument"]
+        reports = [m.chat_id for m in transport.calls[first:] if m.__api_method__ == "sendMessage"]
+        assert docs == [43, 43, 43] and reports == [42, 42]
+        assert set(transport.files)=={"backup-test.tar.gz","hub-test.tar.gz","restore.txt"}
+        print("Scheduled personal delivery and owner-only reports OK")
     print("aiogram",aiogram.__version__,"private dispatch, three documents, download, preview and single confirmation OK")
 
 

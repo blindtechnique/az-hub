@@ -272,7 +272,7 @@ if IS_AZ:
     with tempfile.NamedTemporaryFile(mode="w") as saved:
         saved.write("[Peer]\nEndpoint = retained.example.org:52131\n")
         saved.flush()
-        inc("подпись сохранённого файла", B.endpoint_note(saved.name), "retained.example.org:52131")
+        inc("подпись сохранённого файла", B.profile_files.endpoint_note(saved.name), "retained.example.org:52131")
 cb("obf:menu")
 inc("отдельное управление", str(KB[-1]), "parallel31:show")
 cb("awg:menu")

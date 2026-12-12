@@ -1,0 +1,232 @@
+#!/usr/bin/python3 -IB
+"""Opt-in schedules. UTC slots and leases are local to this host, never restored."""
+import argparse
+import contextlib
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+BASE = Path("/opt/antizapret-awg")
+STATE = Path("/var/lib/az-hub-schedules")
+MODES = {"off": "Выключено", "daily": "Ежедневно", "weekly": "По понедельникам",
+         "monthly": "1-го числа месяца", "both": "Ежедневно и по понедельникам"}
+LABELS = {"personal": "Мои копии в Telegram", "vps": "Копии на VPS", "report": "Отчёты владельцу"}
+HOURS = {"personal": 4, "vps": 3, "report": 6}
+
+
+def periods(kind, mode):
+    if mode == "off":
+        return ()
+    if mode in ("daily", "weekly") or (kind != "report" and mode == "monthly"):
+        return (mode,)
+    if kind == "report" and mode == "both":
+        return ("daily", "weekly")
+    raise ValueError("Недопустимый период")
+
+
+def slot(kind, period, now):
+    """Latest eligible instant. Catch up only once even after a long downtime."""
+    date = datetime.fromtimestamp(now, timezone.utc)
+    at = date.replace(hour=HOURS[kind], minute=0, second=0, microsecond=0)
+    if at > date:
+        at -= timedelta(days=1)
+    if period == "weekly":
+        at -= timedelta(days=at.weekday())
+    if period == "monthly":
+        at = at.replace(day=1)
+    return int(at.timestamp())
+
+
+class Schedules:
+    def __init__(self, directory=STATE):
+        self.directory = directory
+        self.path = directory / "tasks.db"
+
+    @contextlib.contextmanager
+    def connect(self):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (self.directory.is_symlink() or self.directory.stat().st_mode & 0o077
+                or self.directory.stat().st_uid != os.geteuid() or self.path.is_symlink()):
+            raise PermissionError("Проверьте каталог расписаний")
+        with contextlib.closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                kind TEXT, uid INTEGER, period TEXT, generation TEXT, stamp INTEGER,
+                status TEXT, PRIMARY KEY(kind,uid,period))""")
+            yield db
+
+    def change(self, kind, uid, mode, now=None):
+        if kind not in HOURS or (uid != 0 if kind == "vps" else uid <= 0):
+            raise ValueError("Проверьте адресата")
+        now = time.time() if now is None else now
+        wanted = periods(kind, mode)
+        with self.connect() as db:
+            for period in ("daily", "weekly", "monthly"):
+                if period in wanted:
+                    # Reopening an existing choice does not discard its history.
+                    db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?,?)",
+                               (kind, uid, period, secrets.token_hex(12), slot(kind, period, now), ""))
+                else:
+                    db.execute("DELETE FROM jobs WHERE kind=? AND uid=? AND period=?", (kind, uid, period))
+
+    def revoke(self, uid):
+        if self.path.exists() and uid > 0:
+            with self.connect() as db:
+                db.execute("DELETE FROM jobs WHERE uid=?", (uid,))
+
+    def reconcile(self, admins, owner):
+        # A CLI update may have changed bot.env while the bot was stopped.
+        if self.path.exists():
+            with self.connect() as db:
+                for row in db.execute("SELECT kind,uid,generation FROM jobs WHERE kind!='vps'").fetchall():
+                    if row["uid"] not in admins or (row["kind"] == "report" and row["uid"] != owner):
+                        db.execute("DELETE FROM jobs WHERE generation=?", (row["generation"],))
+
+    def describe(self, kind, uid):
+        rows = []
+        if self.path.exists():
+            with self.connect() as db:
+                rows = db.execute("SELECT * FROM jobs WHERE kind=? AND uid=? ORDER BY period", (kind, uid)).fetchall()
+        desc = []
+        for row in rows:
+            text = MODES[row["period"]] + f" в {HOURS[kind]:02}:00 UTC"
+            if row["status"]:
+                text += time.strftime(" · %d.%m ", time.gmtime(row["stamp"])) + row["status"]
+            desc.append(text)
+        return "\n".join(desc) or MODES["off"]
+
+    def due(self, vps, now=None):
+        if not self.path.exists():
+            return []
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            return [dict(row, stamp=at) for row in db.execute(
+                "SELECT * FROM jobs WHERE (kind='vps')=? ORDER BY kind DESC,uid,period", (vps,))
+                    if (at := slot(row["kind"], row["period"], now)) > row["stamp"]]
+
+    def claim(self, job):
+        # Commit before the first side effect. Never resend private keys on restart.
+        with self.connect() as db:
+            return db.execute("""UPDATE jobs SET stamp=:stamp,status='запуск без подтверждения'
+                WHERE generation=:generation AND stamp<:stamp""", job).rowcount == 1
+
+    def current(self, job):
+        with self.connect() as db:
+            return bool(db.execute("SELECT 1 FROM jobs WHERE generation=:generation AND stamp=:stamp", job).fetchone())
+
+    def finish(self, job, ok):
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET status=:result WHERE generation=:generation AND stamp=:stamp",
+                       dict(job, result="готово" if ok else "ошибка"))
+
+
+def run_vps(tasks, base=BASE):
+    for job in tasks.due(True):
+        if not tasks.claim(job):
+            continue
+        ok = False
+        try:
+            for delay in (0, 5, 30, 60):
+                if delay:
+                    time.sleep(delay)
+                if not tasks.current(job):
+                    return
+                result = subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz",
+                                         "hub-backup", "bundle", "--scheduled"], timeout=900)
+                if result.returncode != os.EX_TEMPFAIL:
+                    result.check_returncode()
+                    ok = True
+                    break
+            if not ok:
+                raise RuntimeError("Резервное копирование занято")
+        finally:
+            tasks.finish(job, ok)
+
+
+def tick(activity=None):
+    tasks = Schedules()
+    if not tasks.path.exists():
+        return
+    if tasks.due(True):
+        subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block",
+                        "--unit=az-hub-scheduled-backup", "/usr/bin/python3", "-IB",
+                        BASE / "az_schedule.py", "run-vps"], timeout=5, check=True)
+    with tasks.connect() as db:
+        if db.execute("SELECT 1 FROM jobs WHERE kind='report'").fetchone():
+            from az_reports import sample
+            sample(db, activity=activity)
+
+
+def owner_id(base):
+    config = base / "bot.env"
+    if not config.is_file():
+        return None
+    fields = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", config.read_text())
+    if len(fields) == 1 and fields[0][1].split(",")[0].strip().isdigit():
+        return int(fields[0][1].split(",")[0])
+    return None
+
+
+def configure(tasks, base, kind, mode):
+    uid = 0 if kind == "vps" else owner_id(base)
+    if uid is None:
+        raise ValueError("Сначала настройте владельца Telegram-бота.")
+    if mode != "off" and not all((base / name).is_file() for name in
+                                 ("az_schedule.py", "az_reports.py", "components.pyz")):
+        raise ValueError("Сначала обновите инструменты AZ Hub на этом сервере.")
+    tasks.change(kind, uid, mode)
+
+
+def status(tasks, base):
+    owner = owner_id(base)
+    return "\n".join(f"{LABELS[kind]}  ·  " + (tasks.describe(kind, uid) if uid is not None
+                       else "Бот не настроен") for kind, uid in (("vps", 0), ("report", owner)))
+
+
+def main(argv, root=Path("/")):
+    cli = argparse.ArgumentParser(description="AZ Hub · консоль и расписания", allow_abbrev=False)
+    options = cli.add_mutually_exclusive_group(required=True)
+    options.add_argument("--menu", action="store_true", help="Открыть консоль")
+    options.add_argument("--ovpn-events", choices=("status", "enable", "disable"),
+                         help="Итоговые счётчики OpenVPN при отключении")
+    options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
+                         help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
+    args = cli.parse_args(argv)
+    if args.ovpn_events:
+        import az_ovpn_events
+        return az_ovpn_events.main([args.ovpn_events])
+    base = root / BASE.relative_to("/")
+    tasks = Schedules(root / STATE.relative_to("/"))
+    if args.menu:
+        from az_console import console
+        return console(tasks, root)
+    if len(args.schedule) == 2 and args.schedule[0] in ("vps", "report"):
+        configure(tasks, base, *args.schedule)
+    elif args.schedule not in ([], ["status"]):
+        cli.error("Проверьте параметры расписания. Справка доступна с --schedule --help")
+    print(status(tasks, base))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if os.geteuid() and "--help" not in sys.argv:
+        sys.exit("Нужен root")
+    try:
+        if sys.argv[1:] == ["run-vps"]:
+            run_vps(Schedules())
+        else:
+            main(sys.argv[1:] or ["--menu"])
+    except (KeyboardInterrupt, EOFError):
+        print()
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        sys.exit(str(exc))
