@@ -1,5 +1,7 @@
 <div align="center">
 
+<a href="https://blindtechnique.github.io/az-hub/"><img src="docs/assets/az-hub.svg" width="72" height="72" alt="Сайт AZ Hub"></a>
+
 # AZ Hub · управление VPN для AntiZapret
 
 **Одна карточка на человека, одна страница для его подключений. Управляйте клиентами AntiZapret через Telegram или SSH, добавляйте AmneziaWG и VLESS по мере необходимости.**
@@ -74,6 +76,16 @@ bash /var/lib/az-hub/recovery/project/install.sh --recover
 3. Откройте карточку в боте и передайте клиенту его **страницу подключения**. Если страница выключена, выдайте конфиг из карточки. Храните ссылки и QR как пароли.
 
 Бот работает от root. Назначайте администраторами только тех, кому доверяете ключи всех клиентов и резервные копии.
+
+## Страница подключения, Telegram и консоль
+
+<p>
+  <img src="docs/assets/connect.png" width="275" alt="Страница подключения с остатком трафика и кнопками импорта">
+  <img src="docs/assets/bot.png" width="275" alt="Пример карточки с квотой, трафиком и подключениями в боте">
+</p>
+<img src="docs/assets/console.png" width="565" alt="Консоль az-hub с управлением сроком и общей квотой">
+
+Данные вымышлены. Карточка Telegram показана в макете чата.
 
 ## Обновление
 

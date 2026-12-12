@@ -14,7 +14,7 @@ body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans
 main{max-width:660px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
 header,footer{padding:0 5px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
-.mark{flex:none;background:var(--button);color:white;border-radius:17px;padding:11px;display:flex}
+.mark{flex:none;display:flex}
 .page-icon{flex:none;border-radius:30%;object-fit:cover}
 h1{font-size:clamp(21px,5.6vw,28px);line-height:1.2;overflow-wrap:anywhere;margin:3px 0}
 small,footer,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
@@ -52,7 +52,6 @@ footer{margin-top:16px}
 #status{color:var(--green)}
 #description{white-space:pre-wrap}
 #manual input{font-size:16px}
-.mark{background:linear-gradient(145deg,#978bff,var(--button) 65%);box-shadow:inset 0 1px 1px #ffffff57}
 .hero{position:relative;isolation:isolate;overflow:hidden;color:white;border:0;background:#262243;background:linear-gradient(114deg,#191932 2%,#30296b 65%,var(--button));margin-bottom:15px;box-shadow:0 6px 20px #11183b18}
 .hero::before,.hero::after{content:"";position:absolute;z-index:-1;pointer-events:none;width:90%;height:320%;right:-42%;top:-178%;border-radius:42%;transform:rotate(36deg);background:repeating-radial-gradient(ellipse at center,transparent 0 9px,#d2ccff44 10px,transparent 11px 15px);mask-image:linear-gradient(30deg,transparent 17%,black 73%)}
 .hero::after{right:-20%;top:-245%;transform:rotate(-30deg);opacity:.6}
@@ -106,7 +105,7 @@ header h1{min-width:0}
 </style>
 <main>
 <header>
-<div class="mark"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M16 2 28 7v8c0 7-5 12-12 15C9 27 4 22 4 15V7Z"/><path d="m10 16 4 4 8-9"/></svg></div>
+<div class="mark"><svg width="54" height="54" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#115749"/><path d="M9 24 18 9 27 24H9Z" fill="none" stroke="#dcffc2" stroke-width="2"/><g fill="#dcffc2"><circle cx="18" cy="9" r="4"/><circle cx="9" cy="24" r="4"/><circle cx="27" cy="24" r="4"/></g></svg></div>
 <h1 id="title">AntiZapret</h1>
 <div class="head-actions">
 <button id="language" type="button" aria-label="Switch to English" title="Switch to English"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h12M9 2v3M5 8c1 3 4 6 8 8M13 5c-1 5-4 9-9 12m10 4 4-11 4 11m-7-3h6"/></svg><span id="langCode">RU</span></button>
