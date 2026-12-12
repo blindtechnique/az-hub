@@ -20,6 +20,30 @@ class _ChatActivity:
 
 
 _activities = {}
+_reads = {}
+
+
+async def shared_read(reader, *args):
+    """Share only overlapping, read-only work. Never retain completed results."""
+    key = (asyncio.get_running_loop(), reader, args)
+    task = _reads.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(reader(*args))
+        _reads[key] = task
+
+        def finished(done):
+            if _reads.get(key) is done:
+                del _reads[key]
+            if not done.cancelled():
+                done.exception()  # All waiters may have left before an error.
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+def invalidate_reads():
+    """Existing waiters finish normally. Subsequent screens take a new snapshot."""
+    _reads.clear()
 
 
 async def _typing(bot, chat):

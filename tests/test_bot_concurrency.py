@@ -26,6 +26,309 @@ import backup_restore
 
 
 class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def callback(uid, action):
+        return SimpleNamespace(data=action, from_user=SimpleNamespace(id=uid), answer=AsyncMock(),
+                               message=SimpleNamespace(chat=SimpleNamespace(id=uid, type="private")))
+
+    async def test_update_io_does_not_block_clients(self):
+        loop = asyncio.get_running_loop()
+        for action in ("upd:check", "upd:result"):
+            started, release = asyncio.Event(), threading.Event()
+
+            def slow(*args, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                self.assertTrue(release.wait(5))
+                return (0, "{}", "") if action == "upd:check" else True
+
+            with (patch.object(bot, "is_admin", return_value=True),
+                  patch.object(bot, "standalone_vless", return_value=False),
+                  patch.object(bot.bot_updates, "read_update", return_value={"phase": "checking"}),
+                  patch.object(bot, "hub_call", AsyncMock(return_value=dict(clients=[], issues=[]))),
+                  patch.object(bot, "run" if action == "upd:check" else "unit_active", side_effect=slow) as work,
+                  patch.object(bot, "show", AsyncMock()) as display):
+                tasks = [asyncio.create_task(bot.on_cb(self.callback(42, action), AsyncMock()))]
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    if action == "upd:check":
+                        tasks.append(asyncio.create_task(bot.on_cb(self.callback(43, action), AsyncMock())))
+                        await asyncio.sleep(0)
+                    await bot.hub_menu(44, AsyncMock(), "page:")
+                    self.assertEqual(display.await_args.args[0], 44)
+                    self.assertFalse(any(task.done() for task in tasks))
+                finally:
+                    release.set()
+                    await asyncio.gather(*tasks)
+                work.assert_called_once()
+                for event in display.await_args_list[-len(tasks):]:
+                    self.assertEqual(event.args[2].inline_keyboard[-1][0].callback_data, "upd:menu")
+
+    async def test_vless_cards_share_parallel_reads_and_keep_separate_navigation(self):
+        loop = asyncio.get_running_loop()
+        history, online, lookup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+
+        def stats(*args):
+            loop.call_soon_threadsafe(history.set)
+            self.assertTrue(release.wait(5))
+            return "traffic"
+
+        async def cli(*args):
+            if args[0] == "list":
+                return {"alice": dict(expires=0)}
+            self.assertEqual(args, ("online", "alice"))
+            online.set()
+            await history.wait()
+            await lookup.wait()
+            return dict(online=False, addresses=[])
+
+        async def inventory(op):
+            lookup.set()
+            await online.wait()
+            return dict(clients=[dict(id="merged", profiles=[dict(service="vless", name="alice")])])
+
+        with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+              patch.object(bot, "hub_call", side_effect=inventory) as cards,
+              patch.object(bot, "vl_call", side_effect=cli) as call,
+              patch.object(bot, "stats", side_effect=stats) as usage,
+              patch.object(bot, "show", AsyncMock()) as display):
+            tasks = [asyncio.create_task(bot.vl_menu(self.callback(uid, ""), AsyncMock(), "user:alice", parent))
+                     for uid, parent in ((42, None), (43, "other"))]
+            try:
+                await asyncio.wait_for(asyncio.gather(history.wait(), lookup.wait(), online.wait()), 2)
+            finally:
+                release.set()
+                lookup.set()
+                online.set()
+                await asyncio.gather(*tasks)
+            self.assertEqual([x.args for x in call.await_args_list], [("list", "--all"), ("online", "alice")])
+            usage.assert_called_once_with("client", "alice", "vless")
+            cards.assert_awaited_once_with("list")
+            targets = {x.args[0].from_user.id: x.args[2].inline_keyboard[-1][0].callback_data
+                       for x in display.await_args_list}
+            self.assertEqual(targets, {42: "hub:card:merged", 43: "hub:card:other"})
+
+    async def test_vless_prepare_not_shared(self):
+        async def cli(*args):
+            if args[0] == "list":
+                return {"alice": dict(expires=0)}
+            await asyncio.sleep(0)
+            return args[-1] * 16
+
+        with (patch.object(bot, "vl_call", side_effect=cli) as call,
+              patch.object(bot, "show", AsyncMock()) as display):
+            await asyncio.gather(*(bot.vl_menu(self.callback(uid, ""), AsyncMock(), "rotate:alice")
+                                   for uid in (42, 43)))
+            for uid in (42, 43):
+                call.assert_any_await("prepare", "rotate", "alice", str(uid))
+            self.assertEqual(display.await_count, 2)
+            for event in display.await_args_list:
+                expected = "vl:confirm:" + str(event.args[0].from_user.id) * 16
+                self.assertEqual(event.args[2].inline_keyboard[0][0].callback_data, expected)
+
+    async def test_page_choices_share_only_reads_and_preserve_admin_drafts(self):
+        opts = dict(shared=False, options={str(i): f"demo · profile {i}" for i in range(12)},
+                    awg_options=["0", "11"])
+        requests = []
+        screens = {}
+        states = {}
+        drafts = {}
+
+        async def registry(op, key, arg=""):
+            requests.append((op, key, arg))
+            await asyncio.sleep(0)
+            if op == "options":
+                return opts
+            self.assertEqual(op, "share")
+            return dict(confirm="digest-" + arg, labels=[arg], description="", replacing=False)
+
+        async def show(cb, text, markup):
+            screens[cb.from_user.id] = {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
+
+        async def click(uid, action):
+            await bot.hub_menu(self.callback(uid, ""), states[uid], action.removeprefix("hub:"))
+
+        for uid in (42, 43):
+            draft = drafts[uid] = {}
+            state = states[uid] = AsyncMock()
+            state.get_data.side_effect = draft.copy
+            state.clear.side_effect = draft.clear
+            state.update_data.side_effect = lambda draft=draft, **kw: draft.update(kw)
+        with patch.object(bot, "hub_call", registry), patch.object(bot, "show", show):
+            await asyncio.gather(click(42, "choose:id"), click(43, "choose:id"))
+            self.assertEqual(requests, [("options", "id", "")])
+            await click(43, screens[43]["➡️"])
+            await asyncio.gather(click(42, screens[42]["☐ profile 0"]), click(43, screens[43]["☐ profile 11"]))
+            await asyncio.gather(click(42, screens[42]["AmneziaVPN"]), click(43, screens[43]["AmneziaWG"]))
+            self.assertEqual(drafts[42]["share_selection"], ("id", ["0"], 0, "amnezia"))
+            self.assertEqual(drafts[43]["share_selection"], ("id", ["11"], 1, "awg"))
+            await asyncio.gather(*(click(uid, screens[uid]["Проверить выбор · 1"]) for uid in (42, 43)))
+            self.assertNotEqual(drafts[42]["hub_pending"][0], drafts[43]["hub_pending"][0])
+            self.assertEqual(drafts[42]["hub_pending"][-2:], ("0:amnezia", "digest-0:amnezia"))
+            self.assertEqual(drafts[43]["hub_pending"][-2:], ("11:awg", "digest-11:awg"))
+            self.assertEqual(sum(op == "share" for op, _, _ in requests), 2)
+
+    async def test_same_inventory_separate_searches_and_cancelled_waiter(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def inventory(op):
+            self.assertEqual(op, "list")
+            started.set()
+            await release.wait()
+            return dict(issues=[], clients=[
+                dict(id=name, name=name, description="") for name in ("alice", "bob")])
+
+        async def search(query):
+            return await bot.client_list.search(query, AsyncMock(), bot.browse_list)
+
+        with patch.object(bot, "hub_call", side_effect=inventory) as call:
+            first = asyncio.create_task(search("alice"))
+            await asyncio.wait_for(started.wait(), 2)
+            others = [asyncio.create_task(search(q)) for q in ("alice", "bob")]
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            release.set()
+            for name, (_, markup) in zip(("alice", "bob"), await asyncio.gather(*others)):
+                cards = [b.callback_data for row in markup.inline_keyboard for b in row
+                         if b.callback_data.startswith("hub:card:")]
+                self.assertEqual(cards, ["hub:card:" + name])
+            call.assert_awaited_once_with("list")
+            await search("alice")
+            self.assertEqual(call.await_count, 2)
+
+    async def test_card_reads_isolated_by_key_and_retried_after_error(self):
+        async def read(op, key):
+            await asyncio.sleep(0)
+            if key == "bad":
+                raise ValueError("unavailable")
+            return {"id": key}
+
+        async def render(card):
+            return card["id"], None
+
+        with patch.object(bot, "hub_call", side_effect=read) as call, \
+                patch.object(bot, "hub_card", side_effect=render), \
+                patch.object(bot, "show", AsyncMock()) as display:
+            async def visit(user, key):
+                await bot.hub_menu(user, AsyncMock(), "card:" + key)
+
+            await asyncio.gather(visit(42, "a"), visit(43, "a"), visit(44, "b"))
+            self.assertEqual(call.await_count, 2)
+            self.assertCountEqual([c.args for c in display.await_args_list],
+                                  [(42, "a", None), (43, "a", None), (44, "b", None)])
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "unavailable"):
+                    await visit(42, "bad")
+            self.assertEqual(call.await_count, 4)
+            self.assertFalse(bot.bot_jobs._reads)
+
+    async def test_confirmed_change_detaches_pending_read(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def stale():
+            started.set()
+            await release.wait()
+            return "old"
+
+        reader = AsyncMock(side_effect=stale)
+        old = asyncio.create_task(bot.bot_jobs.shared_read(reader))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            with patch.object(bot.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout='{"id":"a"}')):
+                await bot.hub_call("access", "a", "pause", "confirmed")
+            reader.side_effect = None
+            reader.return_value = "new"
+            self.assertEqual(await asyncio.wait_for(bot.bot_jobs.shared_read(reader), 2), "new")
+        finally:
+            release.set()
+            self.assertEqual(await old, "old")
+
+    async def test_same_profile_shares_presence_but_preserves_each_history(self):
+        async def online(*args):
+            await asyncio.sleep(0)
+            return dict(online=True, addresses=[dict(ip="192.0.2.1")])
+
+        with patch.object(bot, "vl_call", side_effect=online) as vless, \
+                patch.object(bot.profile_status, "ovpn_snapshot", return_value=({"demo": [
+                    ("vpn", "192.0.2.2", "0", 0, 0)]}, True)) as ovpn:
+            histories = [dict(recent=[dict(ip=f"192.0.2.{i}")]) for i in (3, 4)]
+            for service, ip in (("vless", "192.0.2.1"), ("ovpn", "192.0.2.2")):
+                row = dict(name="demo", service=service, certificate_record="V")
+                results = await asyncio.gather(*(bot.card_presence(row, h) for h in histories))
+                for history, (live, addresses) in zip(histories, results):
+                    self.assertTrue(live)
+                    self.assertEqual(len(history["recent"]), 1)
+                    self.assertEqual(addresses[0], history["recent"][0])
+                    self.assertEqual(addresses[1]["ip"], ip)
+            vless.assert_awaited_once_with("online", "demo")
+            ovpn.assert_called_once_with()
+
+    async def test_openvpn_different_cards_and_details_share_only_active_read(self):
+        sessions = {"alice": [("vpn-udp", "192.0.2.1", "now", 12, 4)],
+                    "bob": [("vpn-tcp", "192.0.2.2", "now", 34, 6)]}
+        started, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def snapshot():
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(release.wait(5))
+            return sessions, True
+
+        async def card(name):
+            return await bot.card_presence(dict(service="ovpn", name=name, certificate_record="V"), {})
+
+        c = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)),
+                            answer=AsyncMock(), data="clinfo:ovpn:bob")
+        with patch.object(bot.profile_status, "ovpn_snapshot", side_effect=snapshot) as read, \
+                patch.object(bot, "stats", return_value="history"), patch.object(bot, "show", AsyncMock()) as display:
+            tasks = [asyncio.create_task(card(name)) for name in ("alice", "bob", "offline")]
+            tasks.append(asyncio.create_task(bot.on_cb(c, AsyncMock())))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            alice, bob, offline, _ = await asyncio.gather(*tasks)
+            read.assert_called_once_with()
+            self.assertEqual(alice, (True, [dict(ip="192.0.2.1", live=True)]))
+            self.assertEqual(bob, (True, [dict(ip="192.0.2.2", live=True)]))
+            self.assertEqual(offline, (False, []))
+            _, body, markup = display.await_args.args
+            self.assertIn("192.0.2.2", body)
+            self.assertNotIn("192.0.2.1", body)
+            self.assertIn("history", body)
+            self.assertEqual([row[0].callback_data for row in markup.inline_keyboard],
+                             ["clinfo:ovpn:bob", "cli:ovpn:bob"])
+            sessions.clear()
+            self.assertEqual(await card("alice"), (False, []))
+            self.assertEqual(read.call_count, 2)
+
+    async def test_protocol_discovery_does_not_block_second_admin(self):
+        started, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def installed():
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(release.wait(5))
+            return {"ovpn": "OpenVPN"}
+
+        with patch.object(bot, "installed_profiles", installed), \
+                patch.object(bot, "hub_call", AsyncMock(return_value=dict(clients=[], issues=[]))), \
+                patch.object(bot, "show", AsyncMock()) as display:
+            create = asyncio.create_task(bot.creation_flow().new_client(
+                SimpleNamespace(message=None), AsyncMock(), {"name":"demo", "temporary":False}))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await bot.hub_menu(43, AsyncMock(), "page:")
+                self.assertEqual(display.await_args.args[0], 43)
+                self.assertFalse(create.done())
+            finally:
+                release.set()
+                await create
+
     async def test_typing_while_waiting_and_cleanup_on_cancellation(self):
         first_pulse = asyncio.Event()
         second_pulse = asyncio.Event()
@@ -139,13 +442,13 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
         started, release = asyncio.Event(), asyncio.Event()
         delivered = []
 
-        async def deliver(chat, name):
+        async def deliver(_delivery, chat, name):
             delivered.append(name)
             if name == "vpn-first":
                 started.set()
                 await release.wait()
 
-        with patch.object(bot, "_deliver_vanilla_wg", deliver):
+        with patch.object(bot.profile_files.ProfileDelivery, "_deliver_vanilla_wg", deliver):
             first = asyncio.create_task(bot.send_vanilla_wg_files(42, "vpn-first"))
             try:
                 await asyncio.wait_for(started.wait(), 2)
@@ -247,7 +550,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
 
             async def click(uid, action):
                 user = SimpleNamespace(id=uid, type="private")
-                msg = SimpleNamespace(chat=user, from_user=user, answer=AsyncMock(), answer_photo=AsyncMock())
+                msg = SimpleNamespace(chat=user, from_user=user, answer=AsyncMock(), answer_photo=AsyncMock(), delete=AsyncMock())
                 cb = SimpleNamespace(from_user=user, message=msg, data=action, answer=AsyncMock())
                 state = AsyncMock()
                 state.get_data.return_value = {}
@@ -269,7 +572,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
 
             timing("idle", await browse())
             for action in ("doctor:deep", "archive:send", "vl:app-happ-az:client000",
-                           "obf:regen", "obf:show", "clinfo:vpn:client000"):
+                           "obf:regen", "obf:show", "clinfo:vpn:client000",
+                           "style:menu", "azcfg:edit:include-hosts"):
                 with self.subTest(action=action), ExitStack() as active:
                     loop = asyncio.get_running_loop()
                     started, release = asyncio.Event(), threading.Event()
@@ -310,6 +614,18 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                         active.enter_context(patch.object(bot, "vl_call", AsyncMock(side_effect=[
                             {"client000": {"expires": 0}}, {"happ": "https://example.org/fixture"},
                         ])))
+                    elif action == "style:menu":
+                        async def appearance(op):
+                            self.assertEqual(op, "appearance")
+                            await asyncio.to_thread(hold)
+                            return dict(settings=dict(heading="Demo", tab="", accent="", icon=False))
+                        active.enter_context(patch.object(bot, "component_call", appearance))
+                    elif action == "azcfg:edit:include-hosts":
+                        def preview(which):
+                            self.assertEqual(which, "include-hosts")
+                            hold()
+                            return "example.org"
+                        active.enter_context(patch.object(bot.antizapret_settings, "preview", preview))
                     elif action == "obf:regen":
                         def count(v3):
                             hold()

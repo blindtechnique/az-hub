@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess as sp
@@ -347,6 +348,14 @@ server {{
         landing = fetch("https://page.test/")
         assert landing in [path.read_bytes() for path in Path("/opt/az-hub-page").glob("home*.html")]
         assert b"#087354" not in landing
+        articles = [a.decode() for a in re.findall(rb'href="(/read/[a-z-]+)"', landing)]
+        assert len(articles) == 3
+        for path in articles:
+            doc = fetch("https://page.test" + path)
+            assert b"<aside>" in doc and b'role="img"' in doc
+            assert fetch(root + path[1:], True) == b"404"
+        assert fetch("https://page.test/favicon.svg").startswith(b"<svg")
+        assert fetch("https://page.test/read/missing", True) == b"404"
         style("public", False)
         assert not Path("/opt/az-hub-page/public.html").exists()
         if order != "before":

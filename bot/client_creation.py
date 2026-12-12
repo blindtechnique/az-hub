@@ -1,0 +1,284 @@
+"""Create a client or attach an installed protocol to a client or device."""
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+import html
+import json
+import re
+import secrets
+import subprocess
+import time
+
+from bot_keyboard import back, kb
+from client_card import access_reason, deletion_date
+import client_devices
+
+
+NEW_TERMS = {"1h":"1 час", "6h":"6 часов", "1":"1 день", "7":"7 дней", "30":"30 дней", "90":"90 дней"}
+
+
+@dataclass(frozen=True)
+class CreationFlow:
+    """Dependencies only. Drafts and confirmation tokens stay in the caller's FSM."""
+    call: Callable
+    show: Callable
+    card_view: Callable
+    installed: Callable
+    create: Callable
+    deliver: Callable
+    input_state: object
+    name_re: re.Pattern
+    presets: dict
+    services: dict
+    version: Callable
+
+    async def menu(self, c, state, op, key, arg, data):
+        if op == "dissue":
+            if not arg:
+                raise ValueError("Откройте список устройств заново")
+            return await self.attach_menu(c, state, key, device=arg)
+        if op == "attach" or (op == "new" and key):
+            return await self.attach_menu(c, state, key, arg, data.get("attach"))
+        if op == "new":
+            return await self.show(c, "Какой доступ нужен клиенту?", kb([
+                [("♾ Постоянный", "hub:begin:permanent"), ("⏳ Временный", "hub:begin:temporary")],
+                back("clients:menu")]))
+        if op == "begin" and key in ("permanent", "temporary"):
+            await state.set_state(self.input_state)
+            await state.update_data(new_client=dict(temporary=key == "temporary"))
+            return await self.show(c, "Введите имя клиента, например ivan.", kb([back("hub:new")]))
+        if op == "create":
+            pending = data.get("creation", {})
+            if time.monotonic() > pending.get("until", 0) or key not in pending.get("actions", {}):
+                raise ValueError("Выбор устарел. Начните создание заново.")
+            return await self.new_client(c, state, pending["actions"][key])
+        raise ValueError("Подтверждение устарело. Откройте карточку заново.")
+
+
+    async def typed_value(self, m, state, draft):
+        draft = draft.copy()
+        value = m.text.strip()
+        if draft.get("custom"):
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+                raise ValueError("Введите число дней от 1 до 9999")
+            draft.pop("custom")
+            draft["term"] = value
+        else:
+            if not self.name_re.fullmatch(value):
+                raise ValueError("Имя должно содержать от 1 до 32 латинских букв, цифр, дефисов или подчёркиваний.")
+            draft["name"] = value
+        await state.clear()
+        return await self.new_client(m, state, draft, incoming=True)
+
+
+    async def new_client(self, event, state, draft, incoming=False):
+        """First profile only. Existing names always require opening the owner card."""
+        name = draft["name"]
+        temporary = draft["temporary"]
+        start = "hub:begin:" + ("temporary" if temporary else "permanent")
+        message = event if incoming else event.message
+        async def render(text, rows):
+            if incoming:
+                return await message.answer(text, parse_mode="HTML", reply_markup=kb(rows))
+            return await self.show(event,text,kb(rows))
+
+        inventory = (await self.call("list"))["clients"]
+        matches = [card for card in inventory if any((r["name"] or "").casefold()==name.casefold()
+                   and r.get("certificate_record","V")=="V" for r in card["profiles"])]
+        if matches:
+            rows = [[("👤 " + c["name"][:65], "hub:card:"+c["id"])] for c in matches[:10]]
+            return await render("Такое имя уже есть. Откройте карточку и выберите «Добавить протокол» "
+                                "или введите другое имя.", rows+[[("Другое имя",start)],back("clients:menu")])
+        installed = await asyncio.to_thread(self.installed)
+        svc = draft.get("service")
+        rows, actions = [], {}
+        def option(label, **values):
+            token = secrets.token_hex(8)
+            actions[token] = dict(draft, **values)
+            rows.append([(label,"hub:create:"+token)])
+        title = ("⏳ Временный" if temporary else "♾ Постоянный")+" · <b>"+html.escape(name)+"</b>\n\n"
+        if not svc:
+            text = "Выберите протокол." if installed else "Нет установленных протоколов."
+            for key,label in installed.items():
+                option(label, service=key)
+        elif svc not in installed:
+            raise ValueError("Протокол недоступен. Откройте список заново.")
+        elif draft.get("custom"):
+            await state.set_state(self.input_state)
+            await state.update_data(new_client=draft)
+            return await render("На сколько дней открыть доступ? Введите число от 1 до 9999.",[back(start)])
+        elif temporary and not draft.get("term"):
+            text = "На какой срок открыть доступ ко всей карточке?"
+            for value,label in NEW_TERMS.items():
+                option(label, term=value)
+            option("Другое число дней", custom=True)
+        elif (svc in self.services and not (svc.endswith("3") and (await asyncio.to_thread(self.version))=="3.0")
+              and "preset" not in draft):
+            text = "Выберите маскировку."
+            for value,label in {"default":"Стандартный", **self.presets}.items():
+                option(label, preset=value)
+        elif svc=="ovpn" and not temporary and "cert" not in draft:
+            text = "На сколько выпустить сертификат OpenVPN?"
+            for value,label in (("365","1 год"),("1095","3 года"),("3650","10 лет")):
+                option(label,cert=value)
+        elif not draft.get("confirmed"):
+            text = html.escape(installed[svc])
+            if "preset" in draft:
+                text += " · " + self.presets.get(draft["preset"],"Стандартный")
+            if temporary:
+                term = draft["term"]
+                text += "\nДоступ на " + NEW_TERMS.get(term,term+" дн.")
+                text += ("\n\nПосле окончания срока доступ закроется. Если за следующие 3 дня не продлить "
+                         "его, AZ Hub удалит всю карточку, включая устройства и добавленные позже профили.")
+            if svc=="ovpn":
+                text += "\nСертификат OpenVPN на " + draft.get("cert","3650") + " дней."
+            option("✅ Создать", confirmed=True)
+        else:
+            await state.clear()
+            await render("Создаю подключение…",[back("clients:menu")])
+            try:
+                await self.create(name,svc,draft.get("preset","default"),
+                                    draft.get("cert","3650") if svc=="ovpn" else "0" if svc=="vless" else "")
+                found = [c for c in (await self.call("list"))["clients"] if any(
+                    r["name"]==name and r["service"]==svc and r.get("certificate_record","V")=="V"
+                    for r in c["profiles"])]
+                profiles = [r for c in found for r in c["profiles"]]
+                if (not found or any(c.get("access") or c["missing"] or c.get("devices") for c in found)
+                        or any(r["name"]!=name or r["service"]!=svc for r in profiles)
+                        or (sorted(r["source"] for r in profiles)!=["wg/antizapret","wg/vpn"]
+                            if svc=="vanilla" else len(profiles)!=1)):
+                    raise ValueError("Проверьте состав карточки")
+                key = found[0]["id"]
+                async def apply(op,arg):
+                    plan = await self.call(op,key,arg)
+                    await self.call(op,key,arg,plan["confirm"])
+                if len(found)==2:
+                    await apply("merge",found[1]["id"])
+                if temporary:
+                    await apply("access","temporary:"+draft["term"])
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                return await render("Создание не подтверждено. Профиль мог появиться без общего срока. "
+                                    "Проверьте карточку до выдачи.",[back("clients:menu")])
+            await render("✅ Клиент создан.",[[("Открыть карточку","hub:card:"+key)]])
+            return await self.deliver(message, name, svc)
+        await state.update_data(creation=dict(until=time.monotonic()+120,actions=actions))
+        return await render(title+text,rows+[back(start)])
+
+
+    async def attach_menu(self, c, state, key, step="", pending=None, device=""):
+        """The user selects a protocol in a card. Never infer ownership from a name alone."""
+        data = await self.call("list")
+        card = next((i for i in data["clients"] if i["id"] == key), None)
+        if not card or card["missing"]:
+            raise ValueError("Проверьте отсутствующие профили в карточке.")
+        if access_reason(card.get("access", {}), time.time()) or card.get("budget",{}).get("exhausted"):
+            raise ValueError("Сначала возобновите доступ в карточке.")
+        names = [n for n in card["names"] if self.name_re.fullmatch(n)]
+        nav = back("hub:card:" + key)
+        if not names and not (device or step):
+            return await self.show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
+        choice = {}
+        if step:
+            if (not pending or pending["key"] != key or pending["revision"] != card["revision"]
+                    or not 0 <= time.time() - pending["time"] <= 120 or step not in pending["actions"]):
+                return await self.show(c, "Выбор устарел. Откройте карточку заново.", kb([nav]))
+            choice = pending["actions"][step].copy()
+        nonce = secrets.token_hex(5)
+        actions = {}
+        rows = []
+
+        def option(label, **values):
+            token = nonce + str(len(actions))
+            actions[token] = dict(choice, **values)
+            rows.append([(label, "hub:attach:" + key + ":" + token)])
+
+        device = choice.get("device", device)
+        if device:
+            if device not in card.get("devices", {}):
+                raise ValueError("Устройство больше недоступно")
+            choice.update(device=device, name="azd"+device)
+            nav = back(f"hub:phone:{key}:{device}")
+        name = choice.get("name", names[0] if len(names) == 1 else "")
+        display = card["devices"][device]["label"] if device else name
+        svc = choice.get("service")
+        installed = await asyncio.to_thread(self.installed)
+        if device:
+            installed = {k:v for k,v in installed.items() if k == "vless" or k in self.services}
+        used = {r["service"] for other in data["clients"] for r in other["profiles"]
+                if r["name"] == name and r.get("certificate_record", "V") == "V"}
+        available = {k:v for k,v in installed.items() if k not in used}
+        if not name:
+            text = "В карточке несколько имён. Какое использовать для нового профиля?"
+            for n in names:
+                option(n, name=n)
+        elif not svc:
+            text = f"Добавить протокол · <b>{html.escape(display)}</b>\n\n"
+            text += "Выберите подключение." if available else "Свободных протоколов нет."
+            for k, label in available.items():
+                option(label, service=k)
+            if not device and used.intersection(installed):
+                text += "\nУже созданные профили с этим именем скрыты."
+                rows.append([("Объединить с существующим", "hub:pick:" + key + ":0")])
+        elif svc not in available:
+            return await self.show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
+        else:
+            text = f"<b>{html.escape(display)}</b> · {installed[svc]}\n\n"
+            presets = {"default": "Стандартный", **self.presets}
+            needs_preset = svc in self.services and not (svc.endswith("3") and (await asyncio.to_thread(self.version)) == "3.0")
+            durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
+                         {"0":"Бессрочно", "1":"1 день", "7":"7 дней", "30":"30 дней", "365":"1 год"} if svc == "vless" else
+                         {"":"Бессрочно"} if svc == "vanilla" else
+                         {"":"Бессрочно", "1h":"1 час", "6h":"6 часов", "1d":"1 день", "7d":"7 дней", "30d":"30 дней"})
+            if card.get("temporary"):
+                # Keep credentials renewable through the full grace period.
+                duration = {"ovpn":"3650", "vless":"0"}.get(svc, "")
+                choice["duration"] = duration
+                if svc != "ovpn":
+                    durations[duration] = "По сроку карточки"
+            if needs_preset and "preset" not in choice:
+                text += "Выберите маскировку."
+                for k, label in presets.items():
+                    option(label, preset=k)
+            elif len(durations) > 1 and "duration" not in choice:
+                if svc == "ovpn":
+                    text += "Срок сертификата OpenVPN. Общий доступ можно приостановить и продлить в пределах этого срока."
+                else:
+                    durations["0" if svc == "vless" else ""] = "По сроку карточки"
+                    text += "Общий срок действует всегда. Можно задать дополнительный срок профиля."
+                    if svc != "vless":
+                        text += " По окончании отдельного срока AWG удалит временный ключ."
+                for k, label in durations.items():
+                    option(label, duration=k)
+            else:
+                preset, duration = choice.get("preset", "default"), choice.get("duration", "")
+                if device:
+                    return await self.show(c, *await client_devices.issue_plan(
+                        state, card, device, svc, duration, preset, self.call))
+                arg = json.dumps([name, svc])
+                plan = await self.call("attach", key, arg)
+                if "confirm" in choice:
+                    if plan["confirm"] != choice["confirm"]:
+                        raise ValueError("Карточка изменилась. Выберите протокол заново.")
+                    await self.show(c, text + "Добавляю подключение…", kb([nav]))
+                    try:
+                        await self.create(name, svc, preset, duration)
+                        await self.call("attach", key, arg, plan["confirm"])
+                    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                        return await self.show(c, "Не удалось подтвердить добавление. Проверьте список клиентов. "
+                                          "Если профиль создан отдельно, выберите «Объединить».", kb([nav]))
+                    body, markup = await self.card_view(await self.call("show", key))
+                    return await self.show(c, "✅ Подключение добавлено\n\n" + body, markup)
+                if needs_preset:
+                    text += presets[preset] + "\n"
+                text += durations[duration] + "\n\nДобавить подключение в эту карточку?"
+                text += "\nОбщий срок и пауза действуют на новый профиль. Ранее выданные ссылки сохранятся."
+                if card.get("delete_at"):
+                    text += "\n⚠️ Без продления новый профиль также будет удалён " + deletion_date(card["delete_at"])
+                option("✅ Добавить", confirm=plan["confirm"])
+        if step:
+            rows.append(nav if device else back("hub:new:" + key))
+            rows.append([("К карточке", "hub:card:" + key)])
+        else:
+            rows.append(nav)
+        await state.update_data(attach=dict(key=key, revision=card["revision"], time=time.time(), actions=actions))
+        return await self.show(c, text, kb(rows))

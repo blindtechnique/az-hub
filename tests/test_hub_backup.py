@@ -97,6 +97,34 @@ class Cases(unittest.TestCase):
                 r.main(plan, root)
             self.assertFalse((root / "var/lib/az-hub/recovery").exists())
 
+    def test_scheduled_rotation_and_restore_plan(self):
+        import az_recover as recovery
+        import az_stock
+        self.vless(self.a, fixture())
+        root, native, _ = self.recovery_pair()
+        def export(source, store, lock):
+            output = store / "backup-fixture.tar.gz"
+            shutil.copyfile(native, output)
+            receipts = store / ".stock-issued"
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            digest = backup.digest(output)
+            (receipts / digest).touch()
+            return output, digest
+
+        with patch.object(az_stock, "export", export):
+            manual = self.cli(self.a, "bundle")
+            original = set(self.a.store.iterdir())
+            first = backup.scheduled_bundle(self.a, keep=1)
+            with patch.object(backup, "bundle", side_effect=ValueError("broken")), self.assertRaises(ValueError):
+                backup.scheduled_bundle(self.a, keep=1)
+            self.assertTrue(first.exists())
+            last = backup.scheduled_bundle(self.a, keep=1)
+        self.assertFalse(first.exists())
+        self.assertEqual(set(self.a.store.iterdir()), original | {self.a.store / "scheduled"})
+        self.assertTrue((manual / "restore.txt").is_file())
+        self.assertEqual(len(list(last.iterdir())), 3)
+        recovery.main(recovery.options(["--plan", "--guide", str(last / "restore.txt")]), root)
+
     def test_receipt_parts_and_manual_fallback(self):
         import az_recover as r
         import restore_guide
@@ -421,6 +449,25 @@ class Cases(unittest.TestCase):
             g.get(token)
         g.apply("access", "resume")
         self.assertTrue(g.get(token))
+
+    def test_disabled_conf_stays_disabled_after_restore(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        file = g.page(token)["bundles"][0]["file"]
+        ref = g.cards()[0]["profiles"][0]["ref"]
+        g.apply("wg-policy",ref+":wg:off")
+        self.cli(h,"backup",self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply","--accept-clients","--keep-links")
+        self.assertTrue(g.call("link")["url"].endswith(token))
+        self.assertIsNone(g.get(file))
+        self.assertFalse(g.call("wg-policy",ref)["conf"])
 
     def test_grants_and_private_recovery(self):
         g = test_hub_share.Grants()

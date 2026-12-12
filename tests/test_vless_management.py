@@ -102,6 +102,11 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.calls.count(("restart", m.BOT)), 1)
         self.assertTrue((self.r/"record").exists())
         self.assertTrue((m.BIN/"awg-doctor").is_symlink())
+        console = m.BIN / "az-hub"
+        self.assertEqual(console.resolve(), m.DEST / "az_schedule.py")
+        help_text = subprocess.check_output([console, "--help"], cwd=self.r, text=True)
+        self.assertIn("--schedule", help_text)
+        self.assertIn("--menu", help_text)
         self.assertIn("vl:menu", (m.DEST/"bot/awg_bot.py").read_text())
         for module in (m.ROOT / "bot").glob("*.py"):
             installed = m.DEST / "bot" / module.name
@@ -148,6 +153,7 @@ class Tools(unittest.TestCase):
         self.assertEqual([p.name for p in (m.DEST / "bot").glob("*.py")], ["awg_bot.py"])
         self.assertEqual((m.DEST/"awg_stats.py").read_text(), "old stats")
         self.assertFalse((m.BIN/"awg-doctor").is_symlink())
+        self.assertFalse((m.BIN/"az-hub").is_symlink())
         self.assertEqual(self.calls.count(("restart", m.BOT)), 2)
         self.assertEqual(self.conn.execute("SELECT rx_life FROM totals").fetchone(), (1234,))
 
@@ -159,6 +165,16 @@ class Tools(unittest.TestCase):
         self.assertFalse((m.UNITS/m.BOT).exists())
         self.assertEqual(self.states[m.BOT], ("disabled", "inactive"))
         self.assertEqual(self.states[m.TIMER], ("disabled", "inactive"))
+
+    def test_foreign_console(self):
+        console = m.BIN / "az-hub"
+        console.write_text("external")
+        self.apply()
+        self.assertEqual(console.read_text(), "external")
+        console.unlink()
+        console.symlink_to(self.r / "missing")
+        self.apply()
+        self.assertEqual(console.readlink(), self.r / "missing")
 
     def test_foreign_doctor(self):
         (m.BIN/"awg-doctor").write_text("foreign")

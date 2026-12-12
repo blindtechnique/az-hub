@@ -225,9 +225,10 @@ def write_qr(payload: str, path: str, scale: int = 6) -> bool:
             # молча останется битый нулевой .png.
             except (QrOverflow, ValueError):
                 continue
-            # format по той же причине, что kind у segno: расширение «.tmp» для
-            # PIL ничего не значит.
-            qr.make_image(fill_color="black", back_color="white").save(tmp, format="PNG")
+            # Обе фабрики qrcode по умолчанию пишут PNG. PyPNG
+            # принимает поток, но не поддерживает аргумент format у Pillow.
+            with open(tmp, "wb") as stream:
+                qr.make_image(fill_color="black", back_color="white").save(stream)
             os.replace(tmp, path)
             return True
     return _overflow()

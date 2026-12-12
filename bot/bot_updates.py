@@ -1,0 +1,324 @@
+"""AZ Hub safe updates, detached worker and delivery of restart reports."""
+import asyncio
+import html
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from bot_keyboard import back, kb
+import bot_jobs
+
+
+STATUS_FILE = os.environ.get("AWG_UPDATE_STATUS", "/opt/antizapret-awg/az-update-status.json")
+INSTALL_SH_URL = os.environ.get(
+    "AWG_INSTALL_SH_URL",
+    "https://raw.githubusercontent.com/blindtechnique/az-hub/alpha/install.sh")
+UPDATE_UNIT = "az-awg-update"
+UPDATE_LOG = "/var/log/az-awg-update.log"
+UPDATE_STATUS = STATUS_FILE + ".safe"
+UPDATE_ROOT = Path("/opt/antizapret-awg")
+UPDATE_CLI = "/usr/local/bin/az-awg2-update"
+OFFICIAL = "https://raw.githubusercontent.com/blindtechnique/az-hub/"
+UPDATE_LABELS = {
+    "starting": "⏳ Загружаю обновление и готовлю резервную копию.",
+    "updating": "⏳ Копия проверена. Обновляю сервер.",
+    "checking": "🔎 Проверяю настройки, службы и туннели.",
+    "recovering": "↩️ Проверка или установка не прошла. Возвращаю предыдущую версию.",
+    "ok": "✅ Обновление установлено. Проверка пройдена.",
+    "rolled_back": "↩️ Обновление отменено. Предыдущая версия восстановлена и проверена.",
+    "recovery_failed": "🚨 Откат или повторная проверка не завершились успешно. Проверьте сервер по SSH.",
+    "unknown": "⚠️ Нет подтверждения успешного обновления. Проверьте журнал на сервере.",
+}
+FINAL_CODES = {"ok": 0, "rolled_back": 2, "recovery_failed": 3}
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile("w", dir=Path(path).parent, delete=False) as f:
+        json.dump(data, f)
+    try:
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+
+
+def save_update(data):
+    write_json(UPDATE_STATUS, dict(data, time=int(time.time())))
+
+
+def read_json(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_update():
+    return read_json(UPDATE_STATUS)
+
+
+def update_text(data, unit_active):
+    if not data:
+        return "Пока нет сведений об обновлении через бота."
+    phase = data.get("phase")
+    if not isinstance(phase, str):
+        phase = "unknown"
+    if phase not in FINAL_CODES and phase != "unknown" and not unit_active(UPDATE_UNIT):
+        phase = "unknown"
+    lines = [UPDATE_LABELS.get(phase, UPDATE_LABELS["unknown"])]
+    stamp = data.get("time")
+    if type(stamp) is int and 0 < stamp < 253402300800:
+        lines.append(time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(stamp)))
+    if data.get("backup"):
+        lines.append("Архив на VPS\n<code>" + html.escape(str(data["backup"])) + "</code>")
+    lines.append("Журнал на VPS\n<code>" + UPDATE_LOG + "</code>")
+    return "\n\n".join(lines)
+
+
+def start_update(run, unit_active):
+    # A separate service keeps the running Python process alive when the bot
+    # is replaced or rolled back. systemd also rejects concurrent starts.
+    if not (UPDATE_ROOT / "bot.env").is_file():
+        return "Не найден bot.env. Сначала обновите сервер по SSH."
+    if unit_active(UPDATE_UNIT):
+        return "Обновление уже выполняется. Откройте результат через несколько минут."
+    try:
+        fd = os.open(UPDATE_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except OSError:
+        return "Не удалось открыть журнал обновления на VPS."
+    rc, _, _ = run(["systemd-run", "--collect", "--unit=" + UPDATE_UNIT,
+                    "-p", "Type=exec", "-p", f"EnvironmentFile={UPDATE_ROOT}/bot.env",
+                    "-p", "StandardOutput=append:" + UPDATE_LOG,
+                    "-p", "StandardError=append:" + UPDATE_LOG,
+                    "--", sys.executable, str(Path(__file__).resolve().with_name("awg_bot.py")), "--update-worker"], timeout=30)
+    if rc:
+        return "Не удалось подтвердить запуск. Проверьте на VPS командой systemctl status az-awg-update."
+    return "⏳ Обновление запущено. Бот может перезапуститься. Итог придёт отдельным сообщением."
+
+
+def legacy_update_source():
+    old = "https://raw.githubusercontent.com/blindtechnique/az-awg2/"
+    if INSTALL_SH_URL.startswith(old):
+        return True
+    if INSTALL_SH_URL.startswith(OFFICIAL):
+        try:
+            return b"github.com/blindtechnique/az-awg2.git" in Path(UPDATE_CLI).read_bytes()
+        except OSError:
+            pass
+    return False
+
+
+def run_update():
+    # Credentials are read by systemd, never passed on the command line or to git.
+    env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
+    env["AWG_UPDATE_RESULT"] = UPDATE_STATUS
+
+    def execute(args):
+        return subprocess.run(args, stdin=subprocess.DEVNULL, env=env).returncode
+
+    if legacy_update_source():
+        raise ValueError("Обновление указывает на старый проект az-awg2. Обновите AZ-Hub через SSH.")
+    if INSTALL_SH_URL.startswith(OFFICIAL) and INSTALL_SH_URL.endswith("/install.sh"):
+        # Prefer the channel recorded by the last installation over an old bot URL.
+        branch_file = UPDATE_ROOT / ".layer-branch"
+        branch = (branch_file.read_text().strip() if branch_file.is_file()
+                  else INSTALL_SH_URL[len(OFFICIAL):-len("/install.sh")])
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+            raise ValueError("Недопустимая ветка")
+        return execute([UPDATE_CLI, branch])
+    # Keep explicitly configured mirrors. Never fall back to plain --update.
+    with tempfile.TemporaryDirectory() as work:
+        script = Path(work) / "install.sh"
+        if execute(["curl", "-fsSL", "-o", str(script), "--", INSTALL_SH_URL]):
+            return 1
+        if "# AWG_SAFE_UPDATE_API=1" not in script.read_text().splitlines() or execute(["bash", "-n", str(script)]):
+            print("Установщик не подтвердил поддержку отката и отчёта для бота.", flush=True)
+            return 1
+        return execute(["bash", str(script), "--safe-update"])
+
+
+def configured_admins():
+    # The detached process cannot observe the polling process's in-memory set.
+    try:
+        text = (UPDATE_ROOT / "bot.env").read_text()
+    except (OSError, UnicodeError):
+        return None
+    ids = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
+    if len(ids) != 1:
+        return None
+    return {int(uid) for uid in ids[0][1].split(",") if uid.strip().isdigit()}
+
+
+async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
+    """Retry failed recipients only. A removed administrator loses pending delivery."""
+    pending = set(admins if pending is None else pending)
+    for attempt in range(30):
+        for admin in sorted(pending):
+            allowed = await asyncio.to_thread(configured_admins)
+            if allowed is None:
+                break
+            if admin in admins and admin in allowed:
+                try:
+                    await bot.send_message(admin, text, parse_mode="HTML")
+                except Exception:
+                    continue
+            pending.discard(admin)
+            if checkpoint:
+                await asyncio.to_thread(checkpoint, sorted(pending))
+        if not pending:
+            return
+        if attempt < 29:
+            await asyncio.sleep(10)
+    print("Не всем администраторам удалось отправить результат. Он доступен в меню.", flush=True)
+
+
+async def report_pending(bot, admins):
+    """Finish reports written by older versions without duplicating successful sends."""
+    record = await asyncio.to_thread(read_json, STATUS_FILE)
+    messages = {
+        "ok": "✅ <b>AZ-Hub обновлён</b>, бот перезапущен. Клиенты и обфускация не менялись.",
+        "fail": "❌ <b>Обновление AZ-Hub не удалось.</b> Лог: /var/log/az-awg-update.log",
+    }
+    text = messages.get(str(record.get("awg_upd")))
+    if not text or record.get("awg_reported"):
+        return
+    pending = record.get("awg_pending")
+    if not isinstance(pending, list) or not all(type(uid) is int for uid in pending):
+        pending = None
+
+    def checkpoint(remaining):
+        current = read_json(STATUS_FILE)
+        if current != record:
+            return  # Do not overwrite another job's status.
+        if remaining:
+            record["awg_pending"] = remaining
+        else:
+            record.pop("awg_pending", None)
+            record.update(awg_reported=True, awg_upd=None)
+        write_json(STATUS_FILE, record)
+
+    await notify_update(bot, admins, text, pending=pending, checkpoint=checkpoint)
+
+
+async def update_worker(bot, admins, unit_active):
+    save_update({"phase": "starting"})
+    try:
+        rc = await asyncio.to_thread(run_update)
+    except (OSError, ValueError) as exc:
+        print("Ошибка запуска обновления — " + type(exc).__name__, flush=True)
+        rc = 1
+    data = read_update()
+    # A failed download or invalid argument can also exit with 2 or 3.
+    # Require both the installer's explicit outcome and the corresponding exit code.
+    if FINAL_CODES.get(str(data.get("phase"))) != rc:
+        data["phase"] = "unknown"
+        rc = 1
+    save_update(data)
+    await notify_update(bot, admins, update_text(data, unit_active))
+    return rc
+
+
+async def worker_main(bot, admins, unit_active):
+    try:
+        return await update_worker(bot, admins, unit_active)
+    finally:
+        await bot.session.close()
+
+
+def upd_menu():
+    return kb([
+        [("🔎 Проверить обновления", "upd:check")],
+        [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
+        [("🛡 Безопасное обновление AZ-Hub", "upd:awg")],
+        [("📋 Результат обновления", "upd:result")],
+        [("🛠 Перенастроить обфускацию", "reconf:preset")],
+        back(),
+    ])
+
+
+ACTIONS = {"upd:menu", "upd:check", "upd:doall", "upd:result", "upd:awg", "updawg:go", "updawg:safe"}
+
+
+def check_versions(run, python, runner):
+    return run([python, runner, "check-updates"], timeout=90)
+
+
+def result_text(unit_active):
+    return update_text(read_update(), unit_active)
+
+
+async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, python, runner, doall, is_admin):
+    if d == "upd:menu":
+        return await show(c, "🔄 <b>Обновление</b>", upd_menu())
+
+    if d == "upd:check":
+        await show(c, "🔎 Проверяю изменения кода на GitHub…", kb([back("upd:menu")]))
+        rc, out, err = await bot_jobs.shared_read(
+            asyncio.to_thread, check_versions, run, python, runner)
+        try:
+            ch = json.loads(out)
+        except Exception:  # noqa: BLE001
+            return await show(c, f"❌ Не удалось проверить: {html.escape((err or out)[:300])}",
+                              kb([back("upd:menu")]))
+        az, lay = ch.get("antizapret", {}), ch.get("layer", {})
+
+        def _line(name, info, action):
+            if not info.get("remote"):
+                return f"• {name} — не удалось получить версию с GitHub"
+            if not info.get("known"):
+                reason = "локальная сборка" if info.get("local", "").startswith("local-") else "исходная версия неизвестна"
+                return f"• {name} — {reason}, сравнение недоступно"
+            if info.get("changed"):
+                return f"• {name}: 🟢 версия отличается → {action}"
+            return f"• {name}: ✅ актуально, обновлять не обязательно"
+
+        txt = ("🔎 <b>Проверка обновлений (код, не списки)</b>\n\n"
+               + _line("AntiZapret", az, "обнови из терминала (см. ниже)") + "\n"
+               + _line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»") + "\n\n"
+               "Полное обновление AntiZapret делается штатной командой в терминале "
+               "сервера:\n<code>bash &lt;(wget -qO- --no-hsts --inet4-only "
+               "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/main/"
+               "setup.sh)</code>\n\n"
+               "Списки блокировок — отдельной кнопкой «Обновить списки».")
+        return await show(c, txt, kb([back("upd:menu")]))
+
+    # ── списки АнтиЗапрета (doall.sh) — быстро и безопасно
+    if d == "upd:doall":
+        logf = "/var/log/az-doall.log"
+        rc, _, err = await asyncio.to_thread(start_bg_unit, "az-doall", ["bash", doall], logf)
+        if rc != 0:
+            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("upd:menu")]))
+        return await watch_unit(c, "az-doall", logf, "📋 <b>Обновление списков…</b>",
+                                "✅ Списки обновлены (custom-хук обновил и правила слоя AmneziaWG).")
+
+    if d == "upd:result":
+        return await show(c, await asyncio.to_thread(result_text, unit_active),
+                          kb([[("🔄 Обновить статус", "upd:result")], back("upd:menu")]))
+    if d in ("upd:awg", "updawg:go", "updawg:safe") and await asyncio.to_thread(legacy_update_source):
+        return await show(c, "Обновление пока указывает на старый проект az-awg2. "
+                          "Установите обновление AZ-Hub через SSH по инструкции в README.", kb([back("upd:menu")]))
+    if (d in ("upd:awg", "updawg:go", "updawg:safe") and INSTALL_SH_URL.startswith(OFFICIAL)
+            and not os.access(UPDATE_CLI, os.X_OK)):
+        return await show(c, "В установленной версии AZ-Hub нет команды безопасного обновления. "
+                          "Для обновления AZ-Hub воспользуйтесь инструкцией в README через SSH.",
+                          kb([back("upd:menu")]))
+    if d in ("upd:awg", "updawg:go"):
+        return await show(c, "🛡 <b>Безопасное обновление AZ-Hub</b>\n\n"
+                          "Сначала сохраню и проверю бэкап. После установки проверю настройки, "
+                          "клиентов и туннели. При ошибке верну предыдущую версию и повторю проверку.\n\n"
+                          "Возможен короткий разрыв связи. Итог получат администраторы.",
+                          kb([[("✅ Обновить с откатом при ошибке", "updawg:safe")], back("upd:menu")]))
+    if d == "updawg:safe":
+        if not is_admin(c.message.chat.id):
+            return
+        message = await asyncio.to_thread(start_update, run, unit_active)
+        return await show(c, message, kb([[("📋 Результат обновления", "upd:result")], back("upd:menu")]))

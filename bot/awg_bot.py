@@ -8,17 +8,12 @@ awg_bot.py — Telegram-бот управления AntiZapret-AWG (слои 2.0
 """
 
 import asyncio
-import base64
-import io
 from pathlib import Path
-import tempfile
-import glob
 import html
 import json
 import os
 import re
 import secrets
-import shlex
 import socket
 import subprocess
 import sys
@@ -28,16 +23,30 @@ import time
 # The management installer also validates this entry point with isolated Python.
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client_card import (access_reason, budget_text, card_access, card_bytes,
+from client_card import (budget_text, card_access, card_bytes,
                          deletion_date, hub_profile, render_card)
 from bot_keyboard import back, kb, match_button
 from backup_restore import BackupRestore
+import bot_schedule
+import bot_updates
+from bot_updates import UPDATE_ROOT
+import antizapret_settings
+import awg_settings
+import bot_admins
 import bot_components
 import bot_doctor
 import bot_jobs
+import vless_clients
 import vless_delivery
+import vless_settings
+import profile_files
+import page_appearance
+import profile_status
+from profile_files import CLIENT_PRESETS, preset_note
+import client_creation
 import client_devices
 import client_list
+import client_sharing
 import client_limits
 from client_list import CLIENTS_PER_PAGE, hub_list
 
@@ -48,7 +57,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
-    Message, FSInputFile, CallbackQuery,
+    Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
 
@@ -66,10 +75,6 @@ VENV_PY = os.environ.get("AWG_VENV_PY", "/opt/antizapret-awg/venv/bin/python")
 RUNNER_PY = os.environ.get("AWG_RUNNER_PY", "/opt/antizapret-awg/az_setup_runner.py")
 DOALL_SH = os.environ.get("AWG_DOALL_SH", "/root/antizapret/doall.sh")
 SERVICES_ENV = os.environ.get("AWG_SERVICES_ENV", "/etc/amnezia/amneziawg/services.env")
-STATUS_FILE = os.environ.get("AWG_UPDATE_STATUS", "/opt/antizapret-awg/az-update-status.json")
-INSTALL_SH_URL = os.environ.get(
-    "AWG_INSTALL_SH_URL",
-    "https://raw.githubusercontent.com/blindtechnique/az-hub/alpha/install.sh")
 LOG_DIR = "/var/log"
 
 if not TOKEN or not ADMINS:
@@ -105,177 +110,12 @@ class Flow(StatesGroup):
 _azcfg_edit = {}
 
 
-UPDATE_UNIT = "az-awg-update"
-UPDATE_LOG = f"{LOG_DIR}/az-awg-update.log"
-UPDATE_STATUS = STATUS_FILE + ".safe"
-UPDATE_ROOT = Path("/opt/antizapret-awg")
-UPDATE_CLI = "/usr/local/bin/az-awg2-update"
-OFFICIAL = "https://raw.githubusercontent.com/blindtechnique/az-hub/"
-UPDATE_LABELS = {
-    "starting": "⏳ Загружаю обновление и готовлю резервную копию.",
-    "updating": "⏳ Копия проверена. Обновляю сервер.",
-    "checking": "🔎 Проверяю настройки, службы и туннели.",
-    "recovering": "↩️ Проверка или установка не прошла. Возвращаю предыдущую версию.",
-    "ok": "✅ Обновление установлено. Проверка пройдена.",
-    "rolled_back": "↩️ Обновление отменено. Предыдущая версия восстановлена и проверена.",
-    "recovery_failed": "🚨 Откат или повторная проверка не завершились успешно. Проверьте сервер по SSH.",
-    "unknown": "⚠️ Нет подтверждения успешного обновления. Проверьте журнал на сервере.",
-}
-FINAL_CODES = {"ok": 0, "rolled_back": 2, "recovery_failed": 3}
-
-
-def save_update(data):
-    data = dict(data, time=int(time.time()))
-    with tempfile.NamedTemporaryFile("w", dir=Path(UPDATE_STATUS).parent, delete=False) as f:
-        json.dump(data, f)
-    try:
-        os.replace(f.name, UPDATE_STATUS)
-    finally:
-        Path(f.name).unlink(missing_ok=True)
-
-
-def read_update():
-    try:
-        data = json.loads(Path(UPDATE_STATUS).read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def update_text(data):
-    if not data:
-        return "Пока нет сведений об обновлении через бота."
-    phase = data.get("phase")
-    if phase not in FINAL_CODES and phase != "unknown" and not unit_active(UPDATE_UNIT):
-        phase = "unknown"
-    lines = [UPDATE_LABELS.get(phase, UPDATE_LABELS["unknown"])]
-    if data.get("time"):
-        lines.append(time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(data["time"])))
-    if data.get("backup"):
-        lines.append("Архив на VPS\n<code>" + html.escape(str(data["backup"])) + "</code>")
-    lines.append("Журнал на VPS\n<code>" + UPDATE_LOG + "</code>")
-    return "\n\n".join(lines)
-
-
-def start_update():
-    # A separate service keeps the running Python process alive when the bot
-    # is replaced or rolled back. systemd also rejects concurrent starts.
-    if not (UPDATE_ROOT / "bot.env").is_file():
-        return "Не найден bot.env. Сначала обновите сервер по SSH."
-    if unit_active(UPDATE_UNIT):
-        return "Обновление уже выполняется. Откройте результат через несколько минут."
-    try:
-        fd = os.open(UPDATE_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-    except OSError:
-        return "Не удалось открыть журнал обновления на VPS."
-    rc, _, _ = run(["systemd-run", "--collect", "--unit=" + UPDATE_UNIT,
-                    "-p", "Type=exec", "-p", f"EnvironmentFile={UPDATE_ROOT}/bot.env",
-                    "-p", "StandardOutput=append:" + UPDATE_LOG,
-                    "-p", "StandardError=append:" + UPDATE_LOG,
-                    "--", sys.executable, os.path.abspath(__file__), "--update-worker"], timeout=30)
-    if rc:
-        return "Не удалось подтвердить запуск. Проверьте на VPS командой systemctl status az-awg-update."
-    return "⏳ Обновление запущено. Бот может перезапуститься. Итог придёт отдельным сообщением."
-
-
-def legacy_update_source():
-    old = "https://raw.githubusercontent.com/blindtechnique/az-awg2/"
-    if INSTALL_SH_URL.startswith(old):
-        return True
-    if INSTALL_SH_URL.startswith(OFFICIAL):
-        try:
-            return b"github.com/blindtechnique/az-awg2.git" in Path(UPDATE_CLI).read_bytes()
-        except OSError:
-            pass
-    return False
-
-
-def run_update():
-    # Credentials are read by systemd, never passed on the command line or to git.
-    env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
-    env["AWG_UPDATE_RESULT"] = UPDATE_STATUS
-
-    def execute(args):
-        return subprocess.run(args, stdin=subprocess.DEVNULL, env=env).returncode
-
-    if legacy_update_source():
-        raise ValueError("Обновление указывает на старый проект az-awg2. Обновите AZ-Hub через SSH.")
-    if INSTALL_SH_URL.startswith(OFFICIAL) and INSTALL_SH_URL.endswith("/install.sh"):
-        # Prefer the channel recorded by the last installation over an old bot URL.
-        branch_file = UPDATE_ROOT / ".layer-branch"
-        branch = (branch_file.read_text().strip() if branch_file.is_file()
-                  else INSTALL_SH_URL[len(OFFICIAL):-len("/install.sh")])
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
-            raise ValueError("Недопустимая ветка")
-        return execute([UPDATE_CLI, branch])
-    # Keep explicitly configured mirrors. Never fall back to plain --update.
-    with tempfile.TemporaryDirectory() as work:
-        script = Path(work) / "install.sh"
-        if execute(["curl", "-fsSL", "-o", str(script), "--", INSTALL_SH_URL]):
-            return 1
-        if "# AWG_SAFE_UPDATE_API=1" not in script.read_text().splitlines() or execute(["bash", "-n", str(script)]):
-            print("Установщик не подтвердил поддержку отката и отчёта для бота.", flush=True)
-            return 1
-        return execute(["bash", str(script), "--safe-update"])
-
-
-async def notify_update(text):
-    pending = set(ADMINS)
-    for attempt in range(30):
-        for admin in list(pending):
-            if admin not in ADMINS:
-                pending.discard(admin)
-                continue
-            try:
-                await bot.send_message(admin, text, parse_mode="HTML")
-            except Exception:
-                continue
-            pending.remove(admin)
-        if not pending:
-            return
-        if attempt < 29:
-            await asyncio.sleep(10)
-    print("Не всем администраторам удалось отправить результат. Он доступен в меню.", flush=True)
-
-
-async def update_worker():
-    save_update({"phase": "starting"})
-    try:
-        rc = await asyncio.to_thread(run_update)
-    except (OSError, ValueError) as exc:
-        print("Ошибка запуска обновления — " + type(exc).__name__, flush=True)
-        rc = 1
-    data = read_update()
-    # A failed download or invalid argument can also exit with 2 or 3.
-    # Require both the installer's explicit outcome and the corresponding exit code.
-    if FINAL_CODES.get(data.get("phase")) != rc:
-        data["phase"] = "unknown"
-        rc = 1
-    save_update(data)
-    await notify_update(update_text(data))
-    return rc
-
-
-async def worker_main():
-    try:
-        return await update_worker()
-    finally:
-        await bot.session.close()
-
-
 def is_admin(cid: int) -> bool:
-    return cid in ADMINS
+    return cid in ADMINS and bot_admins.current(cid)
 
 
 def private_admin(event):
-    message = getattr(event, "message", None) or event
-    chat = getattr(message, "chat", None)
-    sender = getattr(event, "from_user", None)
-    return bool(chat and sender and chat.type == "private" and sender.id == chat.id and is_admin(sender.id))
+    return bot_admins.private_admin(event, is_admin)
 
 
 def run(cmd: list, timeout: int = 180, env: dict = None) -> tuple:
@@ -290,29 +130,6 @@ def run(cmd: list, timeout: int = 180, env: dict = None) -> tuple:
         return 1, "", "timeout"
     except Exception as e:  # noqa: BLE001
         return 1, "", str(e)
-
-
-def vanilla_file_base(name: str) -> str:
-    """Реплика логики FILE_NAME из ванильного client.sh (строки 49-51):
-    из ИМЕНИ клиента срезаются префиксы antizapret-/vpn- (последовательно),
-    а к имени ФАЙЛА ваниль приклеивает '-(SERVER_HOST)'. Поэтому клиент
-    'antizapret-client' лежит в файле 'antizapret-client-(домен)-am.conf'."""
-    if name.startswith("antizapret-"):
-        name = name[len("antizapret-"):]
-    if name.startswith("vpn-"):
-        name = name[len("vpn-"):]
-    return name
-
-
-def find_vanilla_file(directory: str, svc: str, name: str, suffix: str):
-    """Найти файл стокового клиента: сперва точное имя с '-(хост)', затем без
-    суффикса (старые версии ванили). Возвращает путь или None."""
-    base = vanilla_file_base(name)
-    for pat in (f"{svc}-{base}-(*){suffix}", f"{svc}-{base}{suffix}"):
-        found = sorted(glob.glob(os.path.join(directory, svc, pat)))
-        if found:
-            return found[0]
-    return None
 
 
 def run_client_sh(args: list, timeout: int = 300) -> tuple:
@@ -340,83 +157,6 @@ def vanilla_wg_names() -> list:
     return names
 
 
-OVPN_STATUS_DIR = os.environ.get("AWG_OVPN_STATUS_DIR", "/etc/openvpn/server/logs")
-OVPN_STATUS_FILES = ["antizapret-udp-status.log", "antizapret-tcp-status.log",
-                     "vpn-udp-status.log", "vpn-tcp-status.log"]
-
-
-def _human_bytes(n: int) -> str:
-    f = float(n)
-    for u in ("B", "KB", "MB", "GB", "TB"):
-        if f < 1024 or u == "TB":
-            return f"{int(f)}B" if u == "B" else f"{f:.1f}{u}"
-        f /= 1024
-    return f"{f:.1f}TB"
-
-
-def ovpn_sessions(name):
-    """Статистика OpenVPN-клиента из status-логов AntiZapret (status-version 1).
-    Секция CLIENT LIST: Common Name,Real Address,Bytes Received,Bytes Sent,
-    Connected Since. Клиент может быть в нескольких файлах (udp/tcp ×
-    antizapret/vpn) — суммируем и показываем, где подключён. История по
-    OpenVPN не ведётся: статус-файл содержит только активные сессии."""
-    import glob as _glob
-    sessions = []
-    readable = False
-    files = [os.path.join(OVPN_STATUS_DIR, f) for f in OVPN_STATUS_FILES]
-    files += _glob.glob(os.path.join(OVPN_STATUS_DIR, "*-status.log"))
-    seen = set()
-    for path in files:
-        if path in seen or not os.path.exists(path):
-            continue
-        seen.add(path)
-        tunnel = os.path.basename(path).replace("-status.log", "")
-        try:
-            lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
-        except OSError:
-            continue
-        in_clients = False
-        for ln in lines:
-            if ln.startswith("OpenVPN CLIENT LIST"):
-                readable = True
-                in_clients = True
-                continue
-            if ln.startswith("ROUTING TABLE") or ln.startswith("GLOBAL STATS"):
-                in_clients = False
-                continue
-            if not in_clients or ln.startswith(("Updated", "Common Name")) or "," not in ln:
-                continue
-            parts = ln.split(",")
-            if len(parts) < 5 or parts[0] != name:
-                continue
-            try:
-                rx, tx = int(parts[2]), int(parts[3])
-            except ValueError:
-                continue
-            sessions.append((tunnel, parts[1].rsplit(":", 1)[0], parts[4], rx, tx))
-
-    return sessions if readable else None
-
-
-def ovpn_status(name: str) -> str:
-    sessions = ovpn_sessions(name)
-    name = html.escape(name)
-    if sessions is None:
-        return "OpenVPN · статус недоступен"
-    if not sessions:
-        return (f"📄 <b>{name}</b> · OpenVPN ⚪️ офлайн\n"
-                "Сейчас не подключён. OpenVPN показывает статистику только по "
-                "активным сессиям — история не сохраняется.")
-    total_rx = sum(row[3] for row in sessions)
-    total_tx = sum(row[4] for row in sessions)
-    out = [f"📄 <b>{name}</b> · OpenVPN 🟢 онлайн",
-           f"Трафик сессий: ↓{_human_bytes(total_rx)} ↑{_human_bytes(total_tx)}", ""]
-    for tunnel, ip, since, rx, tx in sessions:
-        out.append(f"🔌 {html.escape(tunnel)} · <code>{html.escape(ip)}</code> · с {html.escape(since)}\n"
-                   f"    ↓{_human_bytes(rx)} ↑{_human_bytes(tx)}")
-    return "\n".join(out)
-
-
 def stats(*a) -> str:
     rc, out, err = run([PY, STATS_PY, *a])
     return out or err or "нет данных"
@@ -440,151 +180,20 @@ def server_host() -> str:
 
 # ── фоновые долгие операции (systemd-run: переживают рестарт бота) ──────────
 
-def obf_env() -> dict:
-    """awg-obfuscation.sh по умолчанию смотрит на antizapret.conf/vpn.conf,
-    а в parallel-режиме серверные конфиги зовутся antizapret-awg/vpn-awg —
-    передаём точные пути из services.env."""
-    env = dict(os.environ)
-    az, vpn = "antizapret", "vpn"
-    az3, vpn3 = "antizapret-awg3", "vpn-awg3"
-    try:
-        for line in Path(SERVICES_ENV).read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("AZ_IFACE="):
-                az = line.split("=", 1)[1].strip("'\"")
-            elif line.startswith("VPN_IFACE="):
-                vpn = line.split("=", 1)[1].strip("'\"")
-            elif line.startswith("AZ3_IFACE="):
-                az3 = line.split("=", 1)[1].strip("'\"")
-            elif line.startswith("VPN3_IFACE="):
-                vpn3 = line.split("=", 1)[1].strip("'\"")
-    except OSError:
-        pass
-    env["AWG_AZ_CONF"] = f"/etc/amnezia/amneziawg/{az}.conf"
-    env["AWG_VPN_CONF"] = f"/etc/amnezia/amneziawg/{vpn}.conf"
-    # слой 3.0 — свои интерфейсы и свой профиль (файлы obfuscation3.*)
-    env["AWG3_AZ_CONF"] = f"/etc/amnezia/amneziawg/{az3}.conf"
-    env["AWG3_VPN_CONF"] = f"/etc/amnezia/amneziawg/{vpn3}.conf"
-    return env
-
-
-# пресеты те же, что предлагает установщик; router и low объявлены без
-# header protection, паддинга и таймингов — на слое 3.0 это означает, что
-# он обфусцирует ровно как 2.0
-OBF_PRESETS = ("router", "low", "medium", "high", "paranoid")
-# исход операции пишется сюда: /run очищается при перезагрузке, и старый
-# результат не притворится свежим
 OBF_RESULT_FILE = "/run/awg-obf-reconf.result"
-OBF_WEAK_FOR_V3 = ("router", "low")
 
 
-def layer_client_count(v3: bool):
-    """Сколько ЛЮДЕЙ потеряют доступ при смене профиля этого слоя.
-
-    None — определить не удалось. Это не то же самое, что «клиентов нет».
-
-    Считаем имена, а не конфиги: у одного человека их обычно два (split и
-    полный туннель), и «сломается 2 конфига» звучит совсем не так, как
-    «сломается доступ у одного человека»."""
-    names = set()
-    for svc in (("antizapret3", "vpn3") if v3 else ("antizapret", "vpn")):
-        # rc проверяем: awg_names его отбрасывает, и любая ошибка давала
-        # успокоительный ноль ровно тогда, когда со слоем что-то не так
-        rc, out, _ = run([CLIENT_SH, "list", svc])
-        if rc != 0:
-            return None
-        names.update(s.strip() for s in out.splitlines() if NAME_RE.match(s.strip()))
-    return len(names)
+def layer_client_count(v3):
+    return awg_settings.layer_client_count(v3, run, CLIENT_SH, NAME_RE)
 
 
-def obf_apply_cmd(v3: bool, preset: str = "", tpl: str = "", mode: str = "", parallel=False) -> list:
-    """Команда для transient-юнита: сменить профиль слоя и перевыпустить конфиги.
-
-    systemd-run НЕ наследует окружение бота, поэтому пути к серверным конфигам
-    передаём в самой командной строке. Без них awg-obfuscation.sh пойдёт в
-    antizapret.conf/vpn.conf ванильного AntiZapret и перепишет чужой слой.
-
-    regen-all не выполняется, если профиль не лёг на сервер вовсе: иначе
-    клиентам раздались бы конфиги от профиля, которого там нет. А вот при коде 3
-    («в файлы легло, до туннеля не доехало») он нужен: конфиг сервера уже
-    изменился, и клиенты обязаны за ним последовать.
-
-    Исход пишется в файл, а не в лог: юнит запущен с --collect и до опроса не
-    доживает, а хвост лога забивает regen-all — по строке на каждый конфиг.
-    """
-    env = obf_env()
-    keys = ("AWG3_AZ_CONF", "AWG3_VPN_CONF") if v3 else ("AWG_AZ_CONF", "AWG_VPN_CONF")
-    parts = ["%s=%s" % (k, shlex.quote(env[k])) for k in keys]
-    parts.append(shlex.quote(OBF_SH))
-    if v3:
-        parts.append("--v3")
-    # --regenerate обязателен даже при смене пресета. Без него host, MTU и fp
-    # берутся из дефолтов скрипта, и первая же смена профиля из бота стирает
-    # Endpoint и MTU, записанные установщиком. Явный --preset при этом сильнее
-    # сохранённого — ради этого и делался приоритет флагов.
-    if parallel:
-        # Ignore legacy interface overrides. --v31 resolves only its own targets.
-        parts = [shlex.quote(OBF_SH), "--v31"]
-    parts.append("--regenerate")
-    if preset:
-        parts += ["--preset", shlex.quote(preset)]
-        if tpl and tpl != "auto":
-            parts += ["--template", shlex.quote(tpl)]
-    if mode:
-        if not v3 or mode not in ("on", "omit"):
-            raise ValueError("Неизвестный режим awg3")
-        parts += ["--random-trailers", mode, "--disable-cookies", mode]
-    parts.append("--apply")
-    r = shlex.quote(OBF_RESULT_FILE)
-    # Код 3 от обфускатора = «в файлы легло, до туннеля не доехало». Клиентам
-    # всё равно надо раздать то, что теперь в конфиге сервера, поэтому regen-all
-    # выполняется и здесь — но исход помечается отдельно.
-    return ["bash", "-c", "\n".join([
-        ": > " + r,
-        " ".join(parts),
-        "rc=$?",
-        'if [ "$rc" = 0 ]; then ph=applied',
-        'elif [ "$rc" = 3 ]; then ph=unconfirmed',
-        "else echo result=apply_failed > " + r + "; exit 1",
-        "fi",
-        "if " + shlex.quote(CLIENT_SH) + " regen-all " + ("awg31" if parallel else "awg3" if v3 else "awg2") + "; then echo result=$ph > " + r,
-        "else echo result=regen_failed > " + r + "; exit 1",
-        "fi",
-    ])]
+def obf_apply_cmd(v3, preset="", tpl="", mode="", parallel=False):
+    return awg_settings.apply_cmd(v3, preset, tpl, mode, parallel, services_env=SERVICES_ENV,
+                                  obf_sh=OBF_SH, client_sh=CLIENT_SH, result_file=OBF_RESULT_FILE)
 
 
-def obf_result() -> str:
-    """Исход операции — из файла, а не из хвоста лога.
-
-    regen-all печатает по строке на каждый клиентский конфиг: на сотне людей
-    это сотни строк ПОСЛЕ предупреждений обфускатора, и предупреждения
-    гарантированно выпадают из окна лога. Кода возврата тоже не остаётся —
-    юнит запущен с --collect и до опроса не доживает."""
-    try:
-        for line in open(OBF_RESULT_FILE, encoding="utf-8"):
-            if line.startswith("result="):
-                return line.split("=", 1)[1].strip()
-    except OSError:
-        pass
-    return ""
-
-
-def obf_result_note(res: str, ver: str, logf: str) -> str:
-    if res == "applied":
-        return (f"✅ Профиль слоя {ver} применён, конфиги клиентов пересозданы.\n"
-                f"⚠️ Каждому клиенту слоя {ver} нужно заново скачать и импортировать "
-                f"конфиг.\nПорты и ключи не менялись.")
-    if res == "unconfirmed":
-        return (f"⚠️ Профиль записан и конфиги пересозданы, но демон не подтвердил "
-                f"параметры 3.0 — туннель может работать как 2.0.\nЛог: {logf}")
-    if res == "regen_failed":
-        return (f"❌ Сервер уже на новом профиле, а конфиги клиентов пересоздать не "
-                f"удалось: клиенты слоя {ver} сейчас без связи.\n"
-                f"Повтори вручную: <code>awg-client regen-all</code>\nЛог: {logf}")
-    if res == "apply_failed":
-        return (f"❌ Профиль не применён. Конфиги клиентов НЕ трогались.\nЛог: {logf}")
-    return (f"❓ Операция завершилась, но исход неизвестен (юнит убит?).\n"
-            f"Проверь состояние: 🩺 Диагностика.\nЛог: {logf}")
+def obf_result():
+    return awg_settings.obf_result(OBF_RESULT_FILE)
 
 
 def unit_active(unit: str) -> bool:
@@ -620,22 +229,6 @@ def log_tail(logfile: str, lines: int = 14, width: int = 3200) -> str:
     return tail[-width:] if tail else "(лог пуст)"
 
 
-def read_status() -> dict:
-    try:
-        return json.load(open(STATUS_FILE, encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-def write_status_flag(**kw):
-    try:
-        cur = read_status()
-        cur.update(kw)
-        json.dump(cur, open(STATUS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 async def watch_unit(c: CallbackQuery, unit: str, logfile: str, title: str,
                      done_note: str, back_cb: str = "upd:menu",
                      poll: float = 4.0, max_minutes: int = 95):
@@ -646,11 +239,13 @@ async def watch_unit(c: CallbackQuery, unit: str, logfile: str, title: str,
             await show(c, f"{title}\n⚠️ Превышен лимит {max_minutes} мин — "
                           "смотри лог на сервере.", kb([back(back_cb)]))
             return
-        await show(c, f"{title}\n<pre>{html.escape(log_tail(logfile))}</pre>",
+        tail = await asyncio.to_thread(log_tail, logfile)
+        await show(c, f"{title}\n<pre>{html.escape(tail)}</pre>",
                    kb([back(back_cb)]), stamp=True)
         await asyncio.sleep(poll)
     # юнит завершился (--collect убрал его; результат — по логу/статусу)
-    await show(c, f"{title}\n<pre>{html.escape(log_tail(logfile))}</pre>\n\n{done_note}",
+    tail = await asyncio.to_thread(log_tail, logfile)
+    await show(c, f"{title}\n<pre>{html.escape(tail)}</pre>\n\n{done_note}",
                kb([back(back_cb)]), stamp=True)
 
 
@@ -662,7 +257,9 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
         text = f"{text}\n\n<i>обновлено {time.strftime('%H:%M:%S')}</i>"
     try:
         await c.message.edit_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-    except TelegramBadRequest:
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
         try:
             await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         except Exception:  # noqa: BLE001
@@ -756,149 +353,8 @@ async def component_call(op, **params):
     return await bot_components.call_installer(component_bundle(), op, **params)
 
 
-STYLE_FIELDS = dict(
-    heading="Заголовок страницы",
-    tab="Название вкладки",
-    accent="Акцентный цвет",
-)
-
-
-def style_summary(info):
-    s = info["settings"]
-    values = dict(
-        s,
-        heading=s["heading"] or "Из подписки",
-        tab=s["tab"] or "Подключение VPN",
-        accent=s["accent"] or "Стандартный",
-    )
-
-    def line(key):
-        return STYLE_FIELDS[key] + " · " + html.escape(values[key])
-
-    lines = [
-        "🎨 <b>Страница подключения</b>",
-        *(line(k) for k in ("heading", "tab", "accent")),
-        "Иконка · " + ("Своя" if s.get("icon") else "Стандартная"),
-    ]
-    return "\n".join(lines)
-
-
-def home_summary(info):
-    status = "🟢 Включена" if info["settings"]["public"] else "⚪ Выключена"
-    lines = [
-        "🏠 <b>Заглушка</b> · " + status,
-        html.escape(info["root"]),
-        "",
-        "При первом включении сервер случайно выберет сайт и сохранит его. Он открывается только на HTTPS 443. С REALITY можно использовать один порт, если домен сайта отличается от SNI. "
-        "Имена клиентов и ссылки на подключение туда не попадут.",
-    ]
-    if not info["managed"]:
-        lines.append(
-            "Для своего nginx подключите /opt/az-hub-page/home-nginx.conf в HTTPS server на 443, "
-            "только если корень сайта свободен."
-        )
-    return "\n".join(lines)
-
-
-async def home_menu(c, prefix=""):
-    try:
-        info = await component_call("appearance")
-    except ValueError as exc:
-        return await show(c, html.escape(str(exc)), kb([back("component:list")]))
-    rows = []
-    if private_admin(c) and c.from_user.id == OWNER:
-        rows.append([("Выключить", "style:off") if info["settings"]["public"] else ("Включить", "style:on")])
-    return await show(c, prefix + home_summary(info), kb(rows + [back("component:list")]))
-
-
-async def style_plan(message, state, key, value):
-    target = "component:home" if key == "public" else "style:menu"
-    await state.clear()
-    try:
-        info = await component_call("appearance", key=key, value=value)
-    except ValueError as e:
-        return await message.answer(html.escape(str(e)), reply_markup=kb([back(target)]))
-    nonce = secrets.token_hex(10)
-    await state.update_data(style_pending=(nonce, time.time(), key, value, info["revision"]))
-    note = (
-        "Сбросить оформление страницы подключения? Публичная главная останется без изменений." if key == "reset" else "Применить для всех клиентов?"
-    )
-    if key == "public":
-        note = ("Включить" if value else "Выключить") + " заглушку на 443?"
-    return await message.answer(
-        (home_summary(info) if key == "public" else style_summary(info)) + "\n\n" + note,
-        parse_mode="HTML",
-        reply_markup=kb([[("Применить", "style:save:" + nonce)], [("Отмена", target)]]),
-    )
-
-
-async def style_action(c, state, action):
-    if not private_admin(c) or c.from_user.id != OWNER:
-        return await show(c, "Оформление доступно владельцу в личном чате.", kb([back()]))
-    pending = (await state.get_data()).get("style_pending")
-    await state.clear()
-    home = action in ("on", "off") or (action.startswith("save:") and pending and pending[2] == "public")
-    nav = back("component:home" if home else "style:menu")
-    try:
-        if action.startswith("save:"):
-            if not pending or action != "save:" + pending[0] or not 0 <= time.time() - pending[1] <= 120:
-                raise ValueError("Подтверждение устарело. Откройте настройки заново.")
-            info = await component_call(
-                "appearance", key=pending[2], value=pending[3], revision=pending[4], apply=True
-            )
-            if pending[2] == "public":
-                return await home_menu(c, "✅ Сохранено.\n\n")
-            prefix = "✅ Сохранено. Обновите страницу в браузере.\n\n"
-        elif action in ("on", "off", "reset"):
-            return await style_plan(
-                c.message, state, "reset" if action == "reset" else "public", action == "on"
-            )
-        elif action == "remove-icon":
-            return await style_plan(c.message, state, "icon", "-")
-        elif action.startswith("color:"):
-            return await style_plan(c.message, state, "accent", action.split(":", 1)[1])
-        elif action == "icon":
-            await state.set_state(Flow.style_input)
-            await state.update_data(style_field="icon")
-            return await show(c, "Пришлите фото или файл PNG, JPEG или WebP до 5 МБ и 16 мегапикселей. "
-                              "Бот обрежет изображение по центру и скруглит углы. "
-                              "Для прозрачного фона отправьте PNG файлом. Перед сохранением появится превью.",
-                              kb([[("Вернуть стандартную иконку", "style:remove-icon")], nav]))
-        elif action in STYLE_FIELDS:
-            await state.set_state(Flow.style_input)
-            await state.update_data(style_field=action)
-            rows = []
-            if action == "accent":
-                prompt = "Выберите цвет или отправьте свой код, например <code>#2563EB</code>."
-                rows = [
-                    [("🟢 Зелёный", "style:color:#078562"), ("🔵 Синий", "style:color:#2563EB")],
-                    [("🟣 Фиолетовый", "style:color:#7946CC"), ("🟠 Оранжевый", "style:color:#EA751D")],
-                ]
-            else:
-                prompt = f"{STYLE_FIELDS[action]} · отправьте одну строку до 80 символов."
-            return await show(c, prompt + "\nМинус восстанавливает исходное значение.", kb(rows + [nav]))
-        else:
-            info = await component_call("appearance")
-            prefix = ""
-        rows = [[("Иконка страницы", "style:icon")]] + [[(STYLE_FIELDS[k], "style:" + k)] for k in STYLE_FIELDS]
-        return await show(
-            c,
-            prefix + style_summary(info),
-            kb(rows + [[("Сбросить оформление", "style:reset")], back("component:page")]),
-        )
-    except ValueError as e:
-        return await show(c, html.escape(str(e)), kb([back("component:page")]))
-
-
-def upd_menu() -> InlineKeyboardMarkup:
-    return kb([
-        [("🔎 Проверить обновления", "upd:check")],
-        [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
-        [("🛡 Безопасное обновление AZ-Hub", "upd:awg")],
-        [("📋 Результат обновления", "upd:result")],
-        [("🛠 Перенастроить обфускацию", "reconf:preset")],
-        back(),
-    ])
+def appearance_panel():
+    return page_appearance.Appearance(bot, OWNER, private_admin, component_call, show, Flow.style_input)
 
 
 def has_openvpn() -> bool:
@@ -1005,10 +461,12 @@ def clients_menu(*, installed_only=False) -> InlineKeyboardMarkup:
     return kb(rows)
 
 
-def client_menu(svc: str, name: str, parent=None) -> InlineKeyboardMarkup:
-    return kb([
+def client_menu(svc: str, name: str, parent=None, delivery=()) -> InlineKeyboardMarkup:
+    rows = [
         [("ℹ️ Информация", f"clinfo:{svc}:{name}")],
-        [("📥 Скачать конфиг", f"cldl:{svc}:{name}")],
+        [("📥 Скачать конфиг", f"cldl:{svc}:{name}")]]
+    rows.extend([button] for button in delivery)
+    return kb(rows + [
         [("🗑 Удалить", f"cldel:{svc}:{name}")],
         back("hub:card:" + parent) if parent else [("⬅️ К списку", "clients:list")],
     ])
@@ -1037,256 +495,24 @@ def legacy_client_list():
 
 # ── отправка артефактов (отдельными сообщениями) ─────────────────────────────
 
-def profile_note(path: str) -> str:
-    with open(path, encoding="utf-8") as conf:
-        fields = {k.strip(): v.strip() for line in conf
-                  for k, sep, v in [line.partition("=")] if sep}
-    flags = [f"{k}={fields[k]}" for k in ("RandomTrailers", "DisableCookies")
-             if fields.get(k) in ("on", "off")]
-    if flags:
-        return ("\n\nAmneziaWG 3.1 · " + ", ".join(flags) +
-                ". Нужен совместимый клиент, например AmneziaVPN 5.0.1.5+.")
-    if any(fields.get(k) for k in ("HeaderProtectionKey", "ContentPaddingAddition",
-                                    "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime",
-                                    "KeepaliveTimeout", "MaxHandshakeAttempts")):
-        return ("\n\nAmneziaVPN 5.0.1.5+ может показать «version 3.1». "
-                "В этом профиле RandomTrailers и DisableCookies отсутствуют.")
-    return ""
-
-
-def svc_is_v3(svc: str) -> bool:
-    """Слой 3.0: у него отдельные сервисы и отдельный профиль обфускации."""
-    return svc in ("antizapret3", "vpn3", "antizapret31", "vpn31")
-
-
-CLIENT_PRESETS = {
-    "testa": "Имитация QUIC",
-    "testb": "Имитация DNS",
-    "testc": "Случайный пакет",
-}
-
-
-def preset_note(preset):
-    return " · " + CLIENT_PRESETS[preset] if preset in CLIENT_PRESETS else ""
-
-
-def endpoint_note(path: str) -> str:
-    # The user may have kept older files. Show exactly what this attachment uses.
-    with open(path, encoding="utf-8") as conf:
-        for line in conf:
-            match = re.fullmatch(r"(?i)\s*Endpoint\s*=\s*([a-z0-9._:\[\]-]+:\d+)\s*(?:#.*)?", line.strip())
-            if match:
-                return "\nEndpoint = " + match[1]
-    return ""
+def profile_delivery():
+    return profile_files.ProfileDelivery(
+        bot=bot, run=run, client_sh=run_client_sh, hub_call=hub_call,
+        hub_script=hub_script, is_admin=is_admin, python=PY, exporter=EXPORT_PY,
+        client_dir=CLIENT_DIR, vanilla_dir=VANILLA_AM_DIR, ovpn_dir=OVPN_DIR,
+    )
 
 
 async def send_awg_files(chat: int, svc: str, name: str):
-    # Use one private snapshot throughout asynchronous delivery. Historical
-    # QR paths can be ambiguous even when the original .conf is correct.
-    original = Path(CLIENT_DIR) / svc / f"{svc}-{name}-am.conf"
-    if not original.is_file() or original.is_symlink():
-        await bot.send_message(chat, "Конфиг клиента не найден. Обновите список.")
-        return False
-    with tempfile.TemporaryDirectory() as tmp:
-        base = os.path.join(tmp, f"{svc}-{name}")
-        conf = base + "-am.conf"
-        rc, _, _ = await asyncio.to_thread(run, [sys.executable, EXPORT_PY, original.as_posix(), "--name", f"{svc}-{name}",
-                        "--outdir", tmp, "--snapshot"])
-        if rc or not os.path.isfile(conf) or not os.path.isfile(base + ".vpn"):
-            await bot.send_message(chat, "Не удалось проверить экспорт. Запустите awg-client repair-exports.")
-            return False
-        await send_snapshot(chat, svc, name, conf, base + ".conf.png", base + ".vpn")
-
-
-def amnezia_qr_parts(uri):
-    """AmneziaVPN qrCodeUtils framing, big-endian QDataStream QByteArray."""
-    import base64
-    import struct
-    if not uri.startswith("vpn://"):
-        return []
-    data = base64.urlsafe_b64decode(uri[6:] + "=" * (-len(uri[6:]) % 4))
-    count = (len(data) + 849) // 850
-    if not 1 <= count <= 10:
-        return []  # Keep the file and URI for very large configurations.
-    parts = []
-    for index in range(count):
-        block = data[index * 850:(index + 1) * 850]
-        header = struct.pack(">hBBI", 1984, count, index, len(block))
-        parts.append(base64.urlsafe_b64encode(header + block).rstrip(b"=").decode())
-    return parts
-
-
-async def send_qr_series(chat, uri):
-    try:
-        import segno
-        parts = amnezia_qr_parts(uri)
-    except (ImportError, ValueError):
-        return
-
-    def save_part(payload, path):
-        segno.make(payload, error="m", micro=False).save(str(path), scale=7, border=4)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        for i, part in enumerate(parts, 1):
-            image = Path(tmp) / f"amnezia-{i}.png"
-            await asyncio.to_thread(save_part, part, image)
-            await bot.send_photo(chat, FSInputFile(image),
-                                 caption=f"AmneziaVPN · QR {i}/{len(parts)}. Сканируй по порядку в одном сеансе.")
-
-
-async def send_snapshot(chat, svc, name, conf, qr, vpn):
-    if os.path.exists(conf):
-        with open(conf, encoding="utf-8") as stream:
-            markers = {line.strip() for line in stream if line.lstrip().startswith("# awg-client-preset")}
-            preset = next((preset_note(key) for key in CLIENT_PRESETS
-                           if "# awg-client-preset = " + key in markers), " · Стандартный")
-        await bot.send_document(
-            chat, FSInputFile(conf, filename=f"{name}.conf"),
-            caption=f"📄 {svc}/{name} — AmneziaWG" + preset + endpoint_note(conf)
-                    + (profile_note(conf) if svc_is_v3(svc) else ""))
-    # getsize > 0 — страховка от битого нулевого PNG: send_photo на пустом файле
-    # роняет хендлер целиком, и пользователь остаётся с «⏳ Создаю…» навсегда.
-    native_qr = os.path.exists(qr) and os.path.getsize(qr) > 0
-    if native_qr:
-        # Telegram may rescale a photo. Keep the original module grid available
-        # for dense profiles and fall back to a document if the photo is refused.
-        original = os.path.isfile(conf) and os.path.getsize(conf) > 2953
-        try:
-            await bot.send_photo(chat, FSInputFile(qr),
-                                 caption="📱 QR — отсканируй в приложении AmneziaWG")
-        except TelegramBadRequest:
-            original = True
-        if original:
-            try:
-                await bot.send_document(
-                    chat, FSInputFile(qr, filename=f"{name}-QR.png"),
-                    caption="QR без сжатия. Если фото не читается, откройте этот PNG в полном размере. "
-                            "Он содержит приватный ключ, как и файл .conf.")
-            except TelegramBadRequest:
-                await bot.send_message(chat, "Telegram отклонил PNG. Используйте файл .conf или ссылку.")
-    else:
-        # Молча пропасть QR не должен: экспортёр теперь не падает на слишком
-        # длинном конфиге, а просто не делает картинку — объясняем, что дальше.
-        await bot.send_message(chat, "Для AmneziaWG импортируй файл .conf. Одиночный QR создать не удалось.")
-    if os.path.exists(vpn):
-        with open(vpn, encoding="utf-8") as stream:
-            uri = stream.read().strip()
-        if len(uri) > 4096:
-            await bot.send_document(chat, FSInputFile(vpn, filename=f"{name}-vpn.txt"),
-                                    caption="🔗 Скопируй ссылку vpn:// целиком из файла в AmneziaVPN.")
-        else:
-            await bot.send_message(chat, "🔗 <b>Ссылка vpn:// для приложения Amnezia</b>:",
-                                   parse_mode="HTML")
-            await bot.send_message(chat, f"<code>{html.escape(uri)}</code>", parse_mode="HTML")
-        if not native_qr and os.path.isfile(conf):
-            await send_qr_series(chat, uri)
-
-
-def ensure_vanilla_client_dirs():
-    """Ваниль НЕ делает mkdir для /root/antizapret/client/* — каталоги приходят
-    из setup. Если их нет (старая установка, ручная чистка), рендер в client.sh
-    падает на редиректе '>' с ERR-trap. Создаём заранее — это безопасно."""
-    base = os.path.dirname(VANILLA_AM_DIR.rstrip("/"))
-    for tree in ("amneziawg", "wireguard"):
-        for svc in ("antizapret", "vpn"):
-            os.makedirs(os.path.join(base, tree, svc), exist_ok=True)
-
-
-def run_export(conf: str, name: str, outdir: str) -> tuple:
-    """awg-export.py: сперва venv-python бота, при неудаче — системный python3
-    (segno/qrcode могут стоять только в одном из них). Возвращает код, лог и ссылку."""
-    cmd_tail = [EXPORT_PY, conf, "--name", name, "--outdir", outdir, "--all"]
-    rc, out, err = run([PY] + cmd_tail, timeout=60)
-    if rc != 0 and PY != "python3":
-        rc, out, err = run(["python3"] + cmd_tail, timeout=60)
-    try:
-        uri = (Path(outdir) / (name + ".vpn")).read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        uri = None
-    return rc, (err or out or "").strip(), uri
+    return await profile_delivery().send_awg_files(chat, svc, name)
 
 
 async def send_vanilla_wg_files(chat: int, name: str):
-    async with bot_jobs.activity(bot, chat), bot_jobs.wg_export(vanilla_file_base(name)):
-        if is_admin(chat):
-            await _deliver_vanilla_wg(chat, name)
-
-
-async def _deliver_vanilla_wg(chat: int, name: str):
-    """Стоковый WG-клиент: для обоих туннелей (antizapret split + vpn full)
-    отдаём обфусцированный «-am» .conf, QR и ссылку vpn:// для приложения Amnezia.
-    URI/QR генерим на лету через awg-export.py из готового -am конфига ванили.
-    Если файлов нет — самолечение: mkdir каталогов + повторный client.sh 4
-    (он идемпотентен: для существующего клиента ключи сохраняются, файлы
-    профилей пересоздаются заново)."""
-    def _find_all() -> dict:
-        return {svc: find_vanilla_file(VANILLA_AM_DIR, svc, name, "-am.conf")
-                for svc in ("antizapret", "vpn")}
-
-    confs = _find_all()
-    regen_tail = ""
-    if not all(confs.values()):
-        ensure_vanilla_client_dirs()
-        rc, out, err = await bot_jobs.finish_in_thread(run_client_sh, ["4", name])
-        regen_tail = (err or out or "").strip()[-700:]
-        confs = _find_all()
-
-    sent = 0
-    for svc, label in (("antizapret", "AntiZapret (split)"), ("vpn", "Полный VPN")):
-        conf = confs.get(svc)
-        if not conf:
-            continue
-        sent += 1
-        await bot.send_document(chat, FSInputFile(conf, filename=os.path.basename(conf)),
-                                caption=f"📄 {label} — AmneziaWG 1.5")
-        # сгенерировать QR (.png) и vpn:// (.vpn + -vpn.png) рядом с конфигом
-        base = os.path.splitext(conf)[0]                 # …/svc-name-(host)-am
-        qr = base + ".conf.png"
-        rc, elog, uri = await bot_jobs.finish_in_thread(run_export, conf, os.path.basename(base), os.path.dirname(conf))
-        if rc != 0 and not os.path.exists(qr) and uri is None:
-            hint = ("нет модуля QR — выполните: "
-                    "<code>/opt/antizapret-awg/venv/bin/pip install segno</code>"
-                    if "ModuleNotFoundError" in elog or "ImportError" in elog else "")
-            await bot.send_message(
-                chat, f"⚠️ {label}: QR/URI не сгенерированы. {hint}\n"
-                      f"<code>{html.escape(elog[-500:])}</code>", parse_mode="HTML")
-            continue
-        if os.path.exists(qr) and os.path.getsize(qr) > 0:
-            await bot.send_photo(chat, FSInputFile(qr),
-                                 caption=f"📱 {label}: QR для AmneziaWG")
-        else:
-            await bot.send_message(
-                chat, f"ℹ️ {label}: QR не сгенерирован — конфиг не влезает в "
-                      f"QR-код. Используй файл .conf или ссылку vpn:// ниже.")
-        if uri is not None:
-            await bot.send_message(chat, f"🔗 <b>{label} — ссылка vpn://</b> (Amnezia):",
-                                   parse_mode="HTML")
-            for chunk in (uri[i:i + 3800] for i in range(0, len(uri), 3800)):
-                await bot.send_message(chat, f"<code>{html.escape(chunk)}</code>",
-                                       parse_mode="HTML")
-    if not sent:
-        msg = "⚠️ «-am» конфиги стокового клиента не найдены и пересоздать их не удалось."
-        if not os.path.exists("/etc/wireguard/templates/antizapret-client-am.conf"):
-            msg += ("\n\nПричина: на сервере нет шаблонов "
-                    "<code>/etc/wireguard/templates/*-am.conf</code> — установленный "
-                    "AntiZapret старой версии, без AmneziaWG-профилей. "
-                    "Обновите AntiZapret из терминала (🔎 Проверка обновлений подскажет команду), "
-                    "затем нажмите «Скачать» ещё раз.")
-        elif regen_tail:
-            msg += f"\n\nВывод client.sh:\n<code>{html.escape(regen_tail)}</code>"
-        await bot.send_message(chat, msg, parse_mode="HTML")
+    return await profile_delivery().send_vanilla_wg_files(chat, name)
 
 
 async def send_ovpn_files(chat: int, name: str):
-    sent = 0
-    for sub, label in (("antizapret", "split-routing"), ("vpn", "полный туннель")):
-        conf = find_vanilla_file(OVPN_DIR, sub, name, ".ovpn")
-        if conf:
-            await bot.send_document(chat, FSInputFile(conf, filename=os.path.basename(conf)),
-                                    caption=f"📄 OpenVPN {label}")
-            sent += 1
-    if not sent:
-        await bot.send_message(chat, "⚠️ .ovpn не найдены.")
+    return await profile_delivery().send_ovpn_files(chat, name)
 
 
 # ── /start ───────────────────────────────────────────────────────────────────
@@ -1305,41 +531,12 @@ async def cmd_start(m: Message, state: FSMContext):
 @dp.message(Flow.style_input, F.photo)
 @dp.message(Flow.style_input, F.document)
 async def style_icon(m: Message, state: FSMContext):
-    if not private_admin(m) or m.from_user.id != OWNER:
-        return
-    if (await state.get_data()).get("style_field") != "icon":
-        return
-    media = m.photo[-1] if m.photo else m.document
-    nav = kb([back("style:menu")])
-    if not media.file_size or media.file_size > 5 * 1024**2:
-        return await m.answer("Выберите изображение до 5 МБ.", reply_markup=nav)
-    try:
-        buf = io.BytesIO()
-        await bot.download(media.file_id, destination=buf, timeout=30)
-        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-        icon = (await component_call("icon", value=encoded))["icon"]
-        from aiogram.types import BufferedInputFile
-        await m.answer_photo(BufferedInputFile(base64.b64decode(icon), filename="icon.png"),
-                             caption="Иконка страницы подключения")
-    except ValueError as e:
-        return await m.answer(html.escape(str(e)), reply_markup=nav)
-    except Exception:
-        # Telegram errors may include a private download URL.
-        return await m.answer("Не удалось получить изображение или показать превью. Повторите отправку.",
-                              reply_markup=nav)
-    await style_plan(m, state, "icon", icon)
+    return await appearance_panel().icon(m, state)
 
 
 @dp.message(Flow.style_input, F.text)
 async def style_input(m: Message, state: FSMContext):
-    if private_admin(m) and m.from_user.id == OWNER:
-        key = (await state.get_data()).get("style_field")
-        if key == "icon":
-            if m.text.strip() == "-":
-                return await style_plan(m, state, key, "-")
-            return await m.answer("Пришлите изображение или минус для сброса.", reply_markup=kb([back("style:menu")]))
-        if key in STYLE_FIELDS:
-            await style_plan(m, state, key, m.text.strip())
+    return await appearance_panel().text(m, state)
 
 
 @dp.message(Flow.component_input, F.text)
@@ -1422,39 +619,8 @@ async def ask_name(c: CallbackQuery, state: FSMContext, **data):
 async def on_azcfg_input(m: Message, state: FSMContext):
     if not is_admin(m.chat.id):
         return
-    which = _azcfg_edit.get(m.chat.id)
-    await state.clear()
-    if not which:
-        return await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
-    path = f"/root/antizapret/config/{which}.txt"
-    try:
-        existing = ([l.rstrip("\n") for l in open(path, encoding="utf-8")]
-                    if os.path.exists(path) else [])
-    except OSError:
-        existing = []
-    added, removed = 0, 0
-    for raw in m.text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("-"):
-            tgt = line[1:].strip()
-            if tgt in existing:
-                existing = [x for x in existing if x != tgt]
-                removed += 1
-        elif line not in existing:
-            existing.append(line)
-            added += 1
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(existing) + ("\n" if existing else ""))
-    except OSError as e:
-        return await m.answer(f"❌ Не удалось записать: {e}")
-    await m.answer(f"✅ <b>{which}.txt</b>: добавлено {added}, удалено {removed}.\n"
-                   "Чтобы применить — «📋 Обновить списки».",
-                   parse_mode="HTML",
-                   reply_markup=kb([[("📋 Обновить списки", "upd:doall")],
-                                    [("⚙️ К настройкам", "azcfg:menu")]]))
+    return await antizapret_settings.input_lines(
+        m, state, edits=_azcfg_edit, header=menu_header, main_menu=main_menu)
 
 
 VLESS = "/usr/local/bin/az-vless"
@@ -1508,6 +674,7 @@ async def vl_name(m: Message, state: FSMContext):
         await vl_call("add", parts[0], "--days", parts[1] if len(parts) == 2 else "0")
     except RuntimeError:
         return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu())
+    bot_jobs.invalidate_reads()
     await m.answer("Клиент создан. Полный VPN можно получить отдельно в карточке клиента.",
                    reply_markup=kb([[("Открыть клиента", "vl:user:" + parts[0])], back("vl:menu")]))
     await deliver_new_vless(m, parts[0])
@@ -1529,88 +696,8 @@ async def deliver_new_vless(m, name):
         await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "vless"))
 
 
-VL_FIELDS = {
-    "xhttp-tls-port": "XHTTP TLS использует домен и сертификат штатной HTTPS-подписки. Укажите её порт или отдельный свободный порт. Для отключения отправьте 0",
-    "only-tls": "Порт XHTTP TLS. Можно указать порт штатной подписки. Оба входа REALITY отключатся, прежние профили REALITY перестанут работать",
-    "subscription-port": "HTTPS-порт штатной подписки. Прежние порты и ссылки сохранятся",
-    "only-tcp": "Порт TCP Reality. После подтверждения XHTTP Reality отключится",
-    "only-xhttp": "Порт XHTTP Reality, например 443. После подтверждения все входы TCP Reality отключатся",
-    "both-tcp": "Два порта через пробел, сначала TCP Reality, затем XHTTP. Например 443 24443",
-    "both-xhttp": "Два порта через пробел, сначала XHTTP, затем TCP Reality. Например 24443 443",
-    "xhttp-port": "Укажите отдельный TCP-порт для XHTTP, например 24443. Для отключения отправьте 0. "
-                  "После подтверждения VLESS переподключится",
-    "happ-az-flag": "Значок AntiZapret в Happ. Отправьте код страны (EE), флаг (🇪🇪) или минус для отключения",
-    "happ-vpn-flag": "Значок полного VPN в Happ, подписке и ссылке vless://. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
-    "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
-    "update-hours": "Интервал обновления подписок в целых часах от 1 до 8760",
-    "title": "Название подписки до 25 символов. Для возврата к домену отправьте один знак минус",
-    "host": "Публичный адрес выдачи", "port": "TCP-порт REALITY", "sni": "Домен SNI",
-    "sid-days": "Интервал смены Short ID в днях от 1 до 3650, либо 0 для отключения",
-}
-VL_CLIENT = {"fingerprint": "uTLS обычных профилей", "happ-fingerprint": "uTLS Happ", "sniffing": "Sniffing"}
-VL_BACK = "vl:settings"
-
-
-def vl_overview(info):
-    def names(values):
-        return ", ".join(map(str, values)) or "нет"
-
-    reality = bool(info["port"] or info.get("xhttp_port"))
-    lines = [f"REALITY · {info['host']} · SNI {info['sni']}" if reality else "REALITY выключен",
-             f"TCP Reality · {info['port'] or 'выключен'}",
-             f"Прежние порты · {names(info['old_ports'])}",
-             f"Прежние SNI · {names(info['old_sni'])}",
-             "Подписка · " + info["titles"]["az"] + (" (авто)" if info["automatic_title"] else ""),
-             "Значок AntiZapret · " + (info.get("happ_flags", {}).get("az") or "нет"),
-             "Значок VPN (full) · " + (info.get("happ_flags", {}).get("vpn") or "нет"),
-             "С полным VPN · " + info["titles"]["both"],
-             f"Обновление подписок · каждые {info['update_hours']} ч",
-             f"Клиентов · {info['clients']}",
-             "", "Публичный ключ REALITY", info["public_key"],
-             (f"Смена ключей каждые {info['key_days']} дн. · {info['next_keys']}" if info["key_days"]
-              else "Автосмена ключей выключена"),
-             "", "Для новых клиентов",
-             f"uTLS · {info['fingerprint']} · Happ {info['happ_fingerprint']}",
-             f"Sniffing · {info['sniffing']}", "",
-             f"Метка Short ID · {info['sid_label']} · прежних {info['old_ids']} · запас {info['reserve']}",
-             (f"Смена каждые {info['sid_days']} дн. · {info['next_rotation']}" if info["sid_days"]
-              else "Автосмена Short ID выключена")]
-    cert = info.get("certificate")
-    if "primary" in info:
-        label = {"tcp": "TCP Reality", "xhttp": "XHTTP Reality", "tls": "XHTTP TLS"}
-        lines.insert(1, "Основной транспорт · " + label[info["primary"]])
-        lines.append("HTTPS подписки · " + (info.get("advertised_base") or info.get("base") or "не настроен"))
-    if info.get("shared_443") in ("on", "only", "keep"):
-        labels = {"on": "выдача на 443, прежние порты работают",
-                  "only": "HTTPS только на 443", "keep": "раздельная выдача, 443 сохранён"}
-        lines.append("Общий порт · " + labels[info["shared_443"]])
-    if info.get("tls_port"):
-        lines.insert(1, f"XHTTP TLS · TCP {info.get('advertised_tls_port', info['tls_port'])} · домен подписки")
-    if "xhttp_port" in info:
-        port = info["xhttp_port"]
-        lines.insert(1, f"XHTTP REALITY · TCP {port}" if port else "XHTTP REALITY · выключен")
-    if cert:
-        lines.extend(["", "HTTPS подписки · " + (cert["domain"] or "не настроен")])
-        if cert["managed"]:
-            lines.extend(["Срок · " + (cert["expires"] or "не определён"),
-                          "Автопродление · " + ("включено" if cert["automatic"] else "проверьте Certbot")])
-        else:
-            lines.append("Нет сертификата под управлением установщика.")
-    lines.extend(info.get("notes", []))
-    if info.get("result"):
-        lines.append(info["result"])
-    return html.escape("\n".join(lines))
-
-
-async def vl_preview(message, *args):
-    report = await vl_call("settings", *args, "--prepare", str(message.chat.id))
-    rows = []
-    if report.get("nonce"):
-        rows.append([("Применить в течение 2 минут", "vl:save:" + report["nonce"])])
-    else:
-        report["result"] = "Изменений нет."
-    await message.answer("<b>План VLESS</b>\n" + vl_overview(report), parse_mode="HTML",
-                         reply_markup=kb(rows + [back(VL_BACK)]))
+def settings_panel(hub):
+    return vless_settings.Settings(vl_call, show, Flow.vless_setting, hub)
 
 
 @dp.message(Flow.vless_probe, F.text)
@@ -1624,277 +711,18 @@ async def vl_probe_input(m: Message, state: FSMContext):
 async def vl_setting_input(m: Message, state: FSMContext):
     if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
         return
-    key = (await state.get_data()).get("field")
-    await state.clear()
-    if key not in VL_FIELDS:
-        return
-    try:
-        value = m.text.strip()
-        if key == "only-tls":
-            if not 1 <= int(value) <= 65535:
-                raise ValueError("Проверьте порт")
-            return await vl_preview(m, "--port", "0", "--xhttp-port", "0", "--xhttp-tls-port", str(int(value)), "--primary", "tls")
-        if key.startswith(("only-", "both-")):
-            primary = key.split("-")[1]
-            ports = list(map(int, value.split()))
-            if len(ports) != (2 if key.startswith("both-") else 1) or not all(1 <= n <= 65535 for n in ports):
-                raise ValueError("Проверьте порты")
-            tcp, xp = (ports + [0])[:2]
-            if primary == "xhttp":
-                tcp, xp = xp, tcp
-            return await vl_preview(m, "--port", str(tcp), "--xhttp-port", str(xp), "--primary", primary)
-        await vl_preview(m, "--" + key + "=" + ("" if key == "title" and value == "-" else value))
-    except (ValueError, RuntimeError, OSError):
-        await m.answer("Введите код страны, флаг или минус." if key in ("happ-az-flag", "happ-vpn-flag") else
-                       "План не готов. Проверьте значение, доступность SNI и занятость порта.",
-                       reply_markup=kb([back(VL_BACK)]))
-
-
-async def vl_settings(c, state, op, value):
-    nav = kb([back(VL_BACK)])
-    if op == "settings":
-        info = await vl_call("settings")
-        xhttp = []
-        if "xhttp_port" in info:
-            status = f"порт {info['xhttp_port']}" if info["xhttp_port"] else "выключен"
-            xhttp = [[("XHTTP · " + status, "vl:field:xhttp-port")]]
-        if "primary" in info:
-            xhttp.insert(0, [("Входы и основной транспорт", "vl:inputs")])
-            if info.get("base"):
-                if "shared_443" in info:
-                    xhttp.append([("Общий порт 443", "vl:shared")])
-                xhttp.append([("Порт HTTPS-подписки", "vl:field:subscription-port")])
-                if "tls_port" in info:
-                    xhttp.append([("XHTTP TLS · свой домен", "vl:field:xhttp-tls-port")])
-        return await show(c, "<b>Настройки VLESS</b>\n" + vl_overview(info), kb([
-            [("Адрес", "vl:field:host"), ("Порт TCP Reality", "vl:field:port"), ("SNI", "vl:field:sni")],
-            *xhttp,
-            [("uTLS", "vl:choice:fingerprint"), ("uTLS Happ", "vl:choice:happ-fingerprint")],
-            [("Sniffing", "vl:choice:sniffing")],
-            [("Новый Short ID", "vl:newid"), ("Автосмена", "vl:field:sid-days")],
-            [("Ключи REALITY", "vl:keys")],
-            [("Значок AntiZapret", "vl:field:happ-az-flag"), ("Значок VPN", "vl:field:happ-vpn-flag")],
-            [("Название подписки", "vl:field:title"), ("Интервал", "vl:field:update-hours")],
-            [("Статус HTTPS подписки", "vl:cert:status")],
-            [("Отключить прежние значения", "vl:history")],
-            [("🩺 Диагностика", "vl:doctor")], back("component:list") if hub_script().is_file() else back("vl:menu")]))
-    if op == "inputs":
-        if value == "disable-reality":
-            return await vl_preview(c.message, "--disable-reality")
-        info = await vl_call("settings")
-        rows = []
-        for key, field, title in (("tcp", "port", "TCP Reality"), ("xhttp", "xhttp_port", "XHTTP Reality"),
-                                  ("tls", "tls_port", "XHTTP TLS")):
-            if info.get(field) and info["primary"] != key:
-                rows.append([("Сделать основным " + title + " без смены портов", "vl:primary:" + key)])
-        if info.get("can_disable_reality") and info.get("tls_port") and (info["port"] or info.get("xhttp_port")):
-            rows.append([("Отключить REALITY · оставить XHTTP TLS", "vl:inputs:disable-reality")])
-        elif "tls_port" in info and info.get("base") and (info["port"] or info.get("xhttp_port")):
-            rows.append([("Перейти на XHTTP TLS без REALITY", "vl:field:only-tls")])
-        return await show(c, "Основной транспорт используется при создании клиента. "
-                          "Перед отключением REALITY проверьте XHTTP TLS на своём домене.\n"
-                          f"TCP Reality · {info['port'] or 'выключен'}\nXHTTP Reality · {info['xhttp_port'] or 'выключен'}"
-                          f"\nXHTTP TLS · {info.get('tls_port') or 'выключен'}\nНастройки REALITY ниже сохраняют вход TLS.",
-                          kb(rows + [[("REALITY · только TCP", "vl:field:only-tcp")],
-                                     [("REALITY · только XHTTP", "vl:field:only-xhttp")],
-                                     [("Оба · основной TCP Reality", "vl:field:both-tcp")],
-                                     [("Оба · основной XHTTP", "vl:field:both-xhttp")], back(VL_BACK)]))
-    if op == "shared":
-        if value in ("on", "only", "keep", "off"):
-            return await vl_preview(c.message, "--shared-443", value)
-        return await show(c, "Для совместной работы с REALITY нужен TCP REALITY на 443 и штатная HTTPS-подписка. Если XHTTP TLS выключен, первый вариант включит его и на порту подписки. "
-                          "Домен подписки должен отличаться от всех SNI REALITY. "
-                          "Для перехода выберите первый вариант. Закрывайте прежние порты только после обновления клиентов.",
-                          kb([[("Выдавать 443 и сохранить старые порты", "vl:shared:on")],
-                              [("Разнести порты и сохранить ссылки на 443", "vl:shared:keep")],
-                              [("Закрыть прежние HTTPS-порты", "vl:shared:only")],
-                              [("Убрать HTTPS-выдачу с 443", "vl:shared:off")], back(VL_BACK)]))
-    if op == "primary" and value in ("tcp", "xhttp", "tls"):
-        return await vl_preview(c.message, "--primary", value)
-    if op == "save" and re.fullmatch("[a-f0-9]{32}", value):
-        report = await vl_call("settings", "--confirm", value, "--admin", str(c.from_user.id))
-        return await show(c, vl_overview(report), nav)
-    if op == "field" and value in VL_FIELDS:
-        await state.set_state(Flow.vless_setting)
-        await state.update_data(field=value)
-        return await show(c, VL_FIELDS[value] + ". Введите новое значение.", nav)
-    if op == "newid":
-        return await vl_preview(c.message, "--rotate-sid")
-    if op == "history":
-        return await show(c, "Сначала обновите подписки и файлы. Какую группу прежних значений отключить?",
-                          kb([[("Порты", "vl:retire:ports"), ("SNI", "vl:retire:sni"),
-                               ("Short ID", "vl:retire:ids")], back(VL_BACK)]))
-    if op == "retire" and value in ("ports", "sni", "ids"):
-        return await vl_preview(c.message, "--retire", value)
-    if op == "cert" and value == "status":
-        info = await vl_call("settings", "--certificate", "status")
-        return await show(c, vl_overview(info), nav)
-    if op == "keys":
-        info = await vl_call("settings")
-        text = ("<b>Ключи REALITY · X25519</b>\nПубличный ключ\n<code>" + html.escape(info["public_key"])
-                + "</code>\n\nПриватный ключ остаётся на сервере. После смены обновите подписки "
-                  "и заново выдайте отдельные файлы. Старые профили перестанут подключаться.")
-        return await show(c, text, kb([[("Создать новую пару", "vl:newkeys")],
-                                       [("Автосмена ключей", "vl:field:key-days")], back(VL_BACK)]))
-    if op == "newkeys":
-        return await vl_preview(c.message, "--rotate-keys")
-    field, _, option = value.partition(":")
-    if field in VL_CLIENT:
-        choices = (("auto", "on", "route", "off") if field == "sniffing"
-                   else ("chrome", "firefox", "safari", "ios", "android", "edge"))
-        if op == "choice":
-            labels = {"auto": "Штатный режим", "on": "Включить", "route": "Только маршрутизация",
-                      "off": "Выключить анализ"}
-            buttons = [(labels.get(x, x), "vl:scope:" + field + ":" + x) for x in choices]
-            note = " · Android сохраняет восстановление FakeDNS" if field == "sniffing" else ""
-            return await show(c, VL_CLIENT[field] + note,
-                              kb([buttons[i:i+2] for i in range(0, len(buttons), 2)] + [back(VL_BACK)]))
-        if option in choices:
-            if op == "scope":
-                return await show(c, VL_CLIENT[field] + " · " + option, kb([
-                    [("Только новые клиенты", "vl:future:" + value)],
-                    [("Новые и существующие", "vl:everyone:" + value)], back(VL_BACK)]))
-            if op in ("future", "everyone"):
-                return await vl_preview(c.message, "--" + field, option, *(["--existing"] if op == "everyone" else []))
-    return await show(c, "Откройте настройки заново.", nav)
+    return await settings_panel(hub_script().is_file()).input(m, state)
 
 
 async def vl_addresses(name):
-    heading = "🌐 <b>IP подключений</b>"
-    try:
-        data = await asyncio.wait_for(vl_call("online", name), timeout=8)
-        rows = data["addresses"]
-        if not data["online"]:
-            text = "\n⚪ Офлайн · Xray не видит активных подключений"
-            last = data.get("last_seen")
-            if last:
-                stamp = time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(last["seen"]))
-                text += f"\nПоследний замеченный IP · {stamp}\n<code>{html.escape(last['ip'])}</code>"
-                text += "\n" + html.escape(last["provider"][:60] or "Провайдер неизвестен")
-                text += " · " + html.escape(last["city"][:45] or "Город неизвестен")
-            return text
-        lines = ["\n🟢 Онлайн · есть подключения в Xray", heading]
-        if not rows:
-            lines.append("Публичный IP недоступен")
-        for row in rows:
-            modes = " + ".join("AntiZapret" if mode == "az" else "VPN" for mode in row["modes"])
-            provider = html.escape(row["provider"][:60] or "Провайдер неизвестен")
-            city = html.escape(row["city"][:45] or "Город неизвестен")
-            lines.extend([f"<code>{html.escape(row['ip'])}</code> · {modes}", f"{provider} · {city}"])
-        if data["total"] > len(rows):
-            lines.append(f"Показано {len(rows)} из {data['total']}")
-        return "\n".join(lines)
-    except (RuntimeError, ValueError, OSError, KeyError, TypeError, asyncio.TimeoutError):
-        return "\n⚪ Статус и IP временно недоступны"
-
-
-def vl_status(info):
-    reasons = []
-    if info.get("paused"):
-        reasons.append("пауза в общей карточке")
-    if info.get("expired"):
-        reasons.append("срок истёк")
-    if info.get("exhausted"):
-        reasons.append("лимит исчерпан")
-    return ", ".join(reasons)
-
-
-VL_FORMATS = {"happ": "Happ · JSON", "v2rayng": "v2rayNG · оба режима", "singbox": "sing-box",
-              "vpn": "Полный VPN · vless:// и подписка"}
-
-
-def vl_transport_menu(name, info, key):
-    if not key:
-        rows = [[(label, f"vl:tls:{name}:{k}")] for k, label in VL_FORMATS.items()]
-        return (f"Подключение · {name}\nВыберите формат. Изменения коснутся только этого клиента. "
-                "После изменения обновите подписку или получите новую разовую ссылку.",
-                kb(rows + [back("vl:user:" + name)]))
-    fp, split = info["transport"][key]
-    mode = "личные настройки" if key in info["custom"] else "по умолчанию"
-    text = f"{VL_FORMATS[key]} · {name}\nuTLS · {fp} · {mode}"
-    prefix = f"vl:settls:{name}:{key}:"
-    choices = [("✓ " + f if f == fp else f, prefix + f + (":on" if split else ":off"))
-               for f in ("chrome", "firefox", "safari", "ios", "android", "edge")]
-    rows = [choices[i:i+2] for i in range(0, len(choices), 2)]
-    if key == "vpn":
-        text += "\nСсылка vless:// не передаёт разбиение TLS."
-    else:
-        text += "\n" + ("Разбиение записи TLS" if key == "singbox" else "Фрагментация ClientHello в Xray")
-        text += " · " + ("вкл." if split else "выкл.")
-        rows.append([("Выключить разбиение" if split else "Включить разбиение",
-                      prefix + fp + (":off" if split else ":on"))])
-    rows.extend([[("Вернуть настройки по умолчанию", prefix + "default")], back("vl:tls:" + name)])
-    return text, kb(rows)
-
-
-def vl_page(users, page):
-    names = sorted(users, key=str.casefold)
-    pages = max(1, (len(names) + CLIENTS_PER_PAGE - 1) // CLIENTS_PER_PAGE)
-    page = min(max(0, page), pages - 1)
-    start = page * CLIENTS_PER_PAGE
-    chunk = names[start:start + CLIENTS_PER_PAGE]
-    rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")],
-            [("⚙️ Настройки VLESS", VL_BACK)]]
-    for name in chunk:
-        info = users[name]
-        reason = vl_status(info)
-        suffix = " · " + reason if reason else (" ⏳" if info["expires"] else "")
-        rows.append([(name + suffix, "vl:user:" + name)])
-    active = sum(not vl_status(info) for info in users.values())
-    text = f"VLESS Reality\nКлиентов {len(names)}, активны {active}."
-    if pages > 1:
-        rows.append([("⬅️", f"vl:page:{(page-1) % pages}"),
-                     (f"стр. {page+1}/{pages}", f"vl:page:{page}"),
-                     ("➡️", f"vl:page:{(page+1) % pages}")])
-        text += f" Показаны {start+1}–{start+len(chunk)}."
-    return text, kb(rows + [back("component:list")])
+    return await vless_clients.addresses(name, vl_call)
 
 
 @dp.message(Flow.vless_access, F.text)
 async def vl_access_input(m: Message, state: FSMContext):
     if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
         return
-    data = await state.get_data()
-    name, op = data["client"], data["operation"]
-    value = m.text.strip()
-    nav = back("vl:user:" + name)
-    if op == "renew" and re.fullmatch(r"[0-9]{1,5}", value) and int(value) <= 36500:
-        label = f"Продлить на {int(value)} дн." if int(value) else "Снять ограничение срока"
-    elif op == "quota" and re.fullmatch(r"[0-9]{1,10}([.,][0-9]{1,3})?", value):
-        label = f"Установить общий лимит {value} ГБ" if float(value.replace(",", ".")) else "Снять лимит трафика"
-    else:
-        return await m.answer("Проверьте число и повторите ввод.", reply_markup=kb([nav]))
-    try:
-        nonce = await vl_call("prepare", op, name, str(m.from_user.id), value)
-    except (RuntimeError, ValueError, OSError):
-        return await m.answer("Проверьте значение и доступность клиента.", reply_markup=kb([nav]))
-    await state.clear()
-    await m.answer(f"{label} для {name}?", reply_markup=kb([
-        [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], nav]))
-
-
-def vl_return_name(message):
-    # Each confirmation already carries its own Back target, even after an FSM
-    # reset or another prompt. Use it only for display after CLI verification.
-    markup = getattr(message, "reply_markup", None)
-    for row in getattr(markup, "inline_keyboard", ()):
-        for button in row:
-            target = button.callback_data or ""
-            if target.startswith(("vl:user:", "vl:tls:")):
-                name = target.split(":", 3)[2]
-                if NAME_RE.fullmatch(name):
-                    return name
-    return None
-
-
-async def vl_parent(name):
-    # Resolve the current owner even if the profile was merged or detached.
-    try:
-        cards = (await hub_call("list"))["clients"]
-        return next((card["id"] for card in cards if any(
-            r["service"] == "vless" and r["name"] == name for r in card["profiles"])), None)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return None
+    return await vless_clients.access_input(m, state, vl_call)
 
 
 async def vl_menu(c, state, action, parent=None):
@@ -1903,106 +731,21 @@ async def vl_menu(c, state, action, parent=None):
     await state.clear()
     hub = hub_script().is_file()
     nav = kb([back("clients:menu" if hub else "vl:menu")])
-    saved = ""
     try:
         op, _, name = action.partition(":")
-        if op in ("settings", "inputs", "primary", "shared", "save", "field", "keys", "newkeys", "newid", "history", "retire", "cert", "choice", "scope", "future", "everyone"):
-            return await vl_settings(c, state, op, name)
+        if op in vless_settings.ACTIONS:
+            return await settings_panel(hub).menu(c, state, op, name)
         if op == "add":
             await state.set_state(Flow.vless_name)
             return await show(c, "Введите имя. Для временного клиента добавьте срок в днях, например ivan 7.", nav)
         if op in ("doctor", "probe"):
             async with bot_jobs.activity(bot, c.message.chat.id):
                 return await bot_doctor.vless_menu(c, state, op, probe_state=Flow.vless_probe, run=run, show=show)
-        if op == "confirm":
-            await vl_call("confirm", name, str(c.from_user.id))
-            saved = "✅ Изменения сохранены."
-            op, name = "user", vl_return_name(c.message)
-            if not name:
-                return await show(c, saved, nav)
-        try:
-            users = await vl_call("list", "--all")
-        except RuntimeError:
-            # A tools-only upgrade can leave the previous VLESS CLI installed.
-            users = await vl_call("list")
-        modern = all(isinstance(v, dict) for v in users.values())
-        if not modern:
-            users = {n: dict(expires=v) for n, v in users.items()}
-        if op in ("menu", "page"):
-            return await show(c, *vl_page(users, int(name) if name.isdigit() else 0))
-        if op in ("tls", "settls"):
-            name, _, value = name.partition(":")
-            if name not in users or not modern:
-                return await show(c, "Клиент недоступен.", nav)
-            if op == "tls":
-                return await show(c, *vl_transport_menu(name, users[name], value))
-            key, _, choice = value.partition(":")
-            nonce = await vl_call("prepare", "transport", name, str(c.from_user.id), value)
-            desc = "вернуть настройки по умолчанию"
-            if choice != "default":
-                fp, split = choice.split(":")
-                desc = "uTLS " + fp
-                if key != "vpn":
-                    desc += ", разбиение " + ("включено" if split == "on" else "выключено")
-            return await show(c, f"{name} · {VL_FORMATS[key]}\n{desc}\nПосле применения обновите подписку "
-                              "или получите новую ссылку.", kb([
-                                  [("Применить в течение 2 минут", "vl:confirm:" + nonce)],
-                                  back(f"vl:tls:{name}:{key}")]))
-        if name not in users:
-            return await show(c, saved or "Клиент недоступен.", nav)
-        info = users[name]
-        if op in ("renew", "quota"):
-            await state.set_state(Flow.vless_access)
-            await state.update_data(client=name, operation=op)
-            prompt = ("Введите число дней. Срок продлевается от даты окончания, а для истёкшего или бессрочного "
-                      "клиента отсчитывается от сегодняшнего дня. 0 снимает ограничение. Расход сохраняется."
-                      if op == "renew" else
-                      "Введите общий лимит в ГБ для обоих режимов, например 10 или 0,5. "
-                      "Учитываются оба направления с момента включения лимита. Изменение объёма сохраняет расход. "
-                      "0 снимает лимит. Проверка примерно каждые 15 секунд. При исчерпании доступ закрывается. "
-                      "Завершение открытых соединений зависит от сборки Xray.")
-            return await show(c, prompt, kb([back("vl:user:" + name)]))
-        if vless_delivery.handles(op):
-            return await vless_downloads().menu(c, op, name, info, modern=modern, nav=nav)
-        if op in ("delete", "rotate", "reset-quota"):
-            nonce = await vl_call("prepare", op, name, str(c.from_user.id))
-            label = {"delete": "Удалить оба профиля", "rotate": "Заменить все ссылки подписок",
-                     "reset-quota": "Обнулить расход лимита, сохранив общую статистику"}[op]
-            return await show(c, f"{label} для {name}?", kb([
-                [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
-        if hub and not parent:
-            parent = await vl_parent(name)
-        lines = [saved] if saved else []
-        lines.append(await asyncio.to_thread(stats, "client", name, "vless"))
-        reason = vl_status(info)
-        if modern and not reason:
-            lines.append(await vl_addresses(name))
-        lines.append("\n⏸ Доступ приостановлен · " + reason if reason else "\n🟢 Доступ открыт")
-        lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
-                     if info["expires"] else "Без ограничения срока")
-        rows = [] if reason else [[("📥 Скачать конфиг", "vl:download:" + name)]]
-        if not reason and info.get("pages") and page_enabled():
-            rows.insert(0, [("🔗 Страница подключения", "vl:connect:" + name)])
-        if modern:
-            rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
-            rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
-            if info.get("limit"):
-                used = info["up"] + info["down"]
-                lines.append(f"Расход лимита · {_human_bytes(used)} из {_human_bytes(info['limit'])}")
-                rows.append([("Обнулить расход лимита", "vl:reset-quota:" + name)])
-            else:
-                lines.append("Без лимита трафика")
-        page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
-        target = f"vl:page:{page}" if page else "vl:menu"
-        if hub or parent:
-            target = "hub:card:" + parent if parent else "clients:menu"
-        rows.extend([[("Заменить все ссылки подписок", "vl:rotate:" + name)],
-                     [("Удалить", "vl:delete:" + name)], back(target)])
-        return await show(c, "\n".join(lines), kb(rows))
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-        if saved:
-            return await show(c, saved + " Откройте карточку заново, чтобы увидеть изменения.", nav)
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
+    clients = vless_clients.Clients(
+        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, page_enabled)
+    return await clients.menu(c, state, op, name, hub=hub, parent=parent, nav=nav)
 
 
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
@@ -2024,115 +767,22 @@ def versions():
     return "\n".join(lines)
 
 
-def save_admins(actor, target, add):
-    """The first configured ID is the owner. Keep the installer's fallback in sync."""
-    if actor != OWNER or actor not in ADMINS or target == OWNER or not 0 < target < 2**52:
-        raise ValueError("Недопустимый администратор")
-    if (target in ADMINS) == add:
-        raise ValueError("Список уже изменился")
-    updated = ADMINS | {target} if add else ADMINS - {target}
-    value = ",".join(map(str, [OWNER, *sorted(updated - {OWNER})]))
-    config = UPDATE_ROOT / "bot.env"
-    state = UPDATE_ROOT / "install-state.env"
-    field = re.compile(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]*)\1$""")
-    changes = []
-    for path in (state, config):
-        if path.is_symlink():
-            raise ValueError("Проверьте файлы установки через SSH")
-        if path == state and not path.exists():
-            continue
-        original = path.read_text()
-        if path == state and "AWG_BOT_ADMINS=" not in original:
-            continue
-        matches = field.findall(original)
-        if len(matches) != 1 or original.count("AWG_BOT_ADMINS=") != 1:
-            raise ValueError("Проверьте список администраторов через SSH")
-        raw_ids = matches[0][1]
-        # A component-only installation may leave the installer fallback empty.
-        if path != state or raw_ids:
-            ids = [int(x) for x in raw_ids.split(",") if x.strip()]
-            if not ids or ids[0] != OWNER or set(ids) != ADMINS:
-                raise ValueError("Список изменён вне бота. Проверьте настройки через SSH")
-        changes.append((path, original, field.sub(lambda m: "AWG_BOT_ADMINS=" + m[1] + value + m[1], original)))
-
-    def write_private(path, content):
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-            tmp = Path(f.name)
-            try:
-                f.write(content.encode())
-                f.flush()
-                os.fsync(f.fileno())
-                os.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
-
-    done = []
-    try:
-        for path, original, new in changes:
-            if path.read_text() != original:
-                raise ValueError("Файл настроек изменился. Откройте список заново")
-            write_private(path, new)
-            done.append((path, original))
-    except Exception:
-        for path, original in reversed(done):
-            write_private(path, original)
-        raise
-    ADMINS.clear()
-    ADMINS.update(updated)
-    os.environ["AWG_BOT_ADMINS"] = value
-    archives.drop_restore(target)
-    _azcfg_edit.pop(target, None)
+async def save_admins(actor, target, add):
+    await bot_admins.change(UPDATE_ROOT, OWNER, ADMINS, actor, target, add,
+                            dp=dp, bot=bot, archives=archives, edits=_azcfg_edit)
 
 
-async def admin_confirmation(state, target, add):
-    nonce = secrets.token_hex(8)
-    await state.clear()
-    await state.update_data(admin_change=(nonce, target, add, time.monotonic() + 120))
-    verb = "Дать права администратора" if add else "Отозвать права администратора"
-    warning = "\nАдминистратор сможет выдавать ключи, получать резервные копии и менять настройки сервера." if add else "\nУже выданные VPN-ключи останутся действительными."
-    return (f"{verb} для Telegram ID {target}?{warning}",
-            kb([[("Подтвердить в течение 2 минут", "admins:apply:" + nonce)], back("admins:list")]))
+def admin_panel():
+    return bot_admins.AdminMenu(bot, ADMINS, OWNER, Flow.admin_id, private_admin, show, save_admins)
 
 
 @dp.message(Flow.admin_id, F.text)
 async def admin_input(m: Message, state: FSMContext):
-    if not private_admin(m) or m.from_user.id != OWNER:
-        return
-    value = m.text.strip()
-    if not re.fullmatch(r"[1-9][0-9]{0,15}", value) or int(value) >= 2**52 or int(value) in ADMINS:
-        return await m.answer("Нужен числовой Telegram ID нового администратора.", reply_markup=kb([back("admins:list")]))
-    text, markup = await admin_confirmation(state, int(value), True)
-    await m.answer(text, reply_markup=markup)
+    return await admin_panel().typed_value(m, state)
 
 
 async def admins_menu(c, state, action):
-    if not private_admin(c) or c.from_user.id != OWNER:
-        return
-    note = ""
-    if action == "admins:add":
-        await state.clear()
-        await state.set_state(Flow.admin_id)
-        return await show(c, "Введите числовой Telegram ID нового администратора.", kb([back("admins:list")]))
-    if action.startswith("admins:remove:"):
-        value = action.split(":")[-1]
-        if value.isdecimal() and int(value) in ADMINS - {OWNER}:
-            return await show(c, *await admin_confirmation(state, int(value), False))
-    if action.startswith("admins:apply:"):
-        change = (await state.get_data()).get("admin_change")
-        if change and action == "admins:apply:" + change[0] and time.monotonic() <= change[3]:
-            try:
-                save_admins(c.from_user.id, change[1], change[2])
-                note = "Список обновлён.\n"
-            except ValueError as exc:
-                note = html.escape(str(exc)) + "\n"
-            except OSError:
-                note = "Не удалось записать настройки. Проверьте bot.env через SSH.\n"
-        else:
-            note = "Подтверждение устарело.\n"
-    await state.clear()
-    rows = [[("Убрать " + str(uid), f"admins:remove:{uid}")] for uid in sorted(ADMINS - {OWNER})]
-    rows.extend([[("➕ Добавить администратора", "admins:add")], back("info:server")])
-    return await show(c, note + f"<b>Администраторы</b>\nВладелец · <code>{OWNER}</code>\nСменить владельца можно через SSH.", kb(rows))
+    return await admin_panel().menu(c, state, action)
 
 
 def hub_script():
@@ -2152,59 +802,28 @@ async def hub_call(op, key="", arg="", confirm=""):
         if proc.returncode:
             raise ValueError(data.get("error", "Реестр недоступен"))
         return data
-    return await asyncio.to_thread(call)
+    try:
+        return await asyncio.to_thread(call)
+    finally:
+        if confirm:
+            bot_jobs.invalidate_reads()
+
+
+async def browse_list(op):
+    if op != "list":
+        raise ValueError("Ожидался список клиентов")
+    return await bot_jobs.shared_read(hub_call, "list")
 
 
 async def card_presence(row, info):
-    addresses = list(info.get("recent", []))
-    online = info.get("online")
-    if row["service"] == "vless" and row["name"]:
-        try:
-            data = await asyncio.wait_for(vl_call("online", row["name"]), timeout=8)
-            online = data["online"]
-            for item in data.get("addresses", []) + ([data["last_seen"]] if data.get("last_seen") else []):
-                location = " · ".join(filter(None, (item.get("provider"), item.get("city"))))
-                addresses.append(dict(ip=item["ip"], location=location, seen=item.get("seen", 0), live=online))
-        except (RuntimeError, ValueError, OSError, KeyError, TypeError, asyncio.TimeoutError):
-            pass
-    elif row["service"] == "ovpn" and row["name"] and row.get("certificate_record") == "V":
-        sessions = await asyncio.to_thread(ovpn_sessions, row["name"])
-        if sessions is not None:
-            online = bool(sessions)
-            addresses.extend(dict(ip=s[1], live=True) for s in sessions)
-    elif online and addresses:
-        addresses[0] = dict(addresses[0], live=True)
-    return online, addresses
+    return await profile_status.presence(row, info, vl_call)
 
 
 CARD_PRESENCE_TIMEOUT = 8
 
 
 async def hub_card(card):
-    traffic = card.get("traffic", {})
-    slots = asyncio.Semaphore(3)
-
-    async def presence(row):
-        async with slots:
-            return await card_presence(row, traffic.get(row["ref"], {}))
-
-    profiles = card["profiles"]
-    tasks = [asyncio.create_task(presence(row)) for row in profiles]
-    try:
-        if tasks:
-            await asyncio.wait(tasks, timeout=CARD_PRESENCE_TIMEOUT)
-        statuses = []
-        for row, task in zip(profiles, tasks):
-            if task.done():
-                statuses.append(task.result())
-            else:
-                cached = traffic.get(row["ref"], {})
-                statuses.append((cached.get("online"), cached.get("recent", [])))
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    statuses = await profile_status.card_statuses(card, card_presence, CARD_PRESENCE_TIMEOUT)
     text, rows = render_card(card, statuses, page_available=page_enabled(False))
     return text, kb(rows)
 
@@ -2251,19 +870,7 @@ async def hub_input(m: Message, state: FSMContext):
     key = data.get("hub_edit")
     try:
         if data.get("new_client"):
-            draft = data["new_client"]
-            value = m.text.strip()
-            if draft.get("custom"):
-                if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
-                    raise ValueError("Введите число дней от 1 до 9999")
-                draft.pop("custom")
-                draft["term"] = value
-            else:
-                if not NAME_RE.fullmatch(value):
-                    raise ValueError("Имя должно содержать от 1 до 32 латинских букв, цифр, дефисов или подчёркиваний.")
-                draft["name"] = value
-            await state.clear()
-            return await new_client(m, state, draft, incoming=True)
+            return await creation_flow().typed_value(m, state, data["new_client"])
         if data.get("budget_input") or data.get("access_input"):
             text, markup = await client_limits.typed_value(m.text, data, state, hub_call)
         elif data.get("device_input"):
@@ -2272,79 +879,14 @@ async def hub_input(m: Message, state: FSMContext):
             value = m.text.strip()
             text, markup = await hub_plan(state, "describe", key, "" if value == "-" else value)
         else:
-            text, markup = await client_list.search(m.text, state, hub_call)
+            text, markup = await client_list.search(m.text, state, browse_list)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return await m.answer(str(exc) if type(exc) is ValueError else "Реестр недоступен", reply_markup=kb([back("clients:menu")]))
     await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
 
 
-async def hub_share(c, state, data, op, key, arg):
-    nav = back("hub:card:" + key)
-    if op == "link":
-        result = await hub_call("link", key)
-        await vless_delivery.send_link(c.message, "page", "Страница подключения", result["url"])
-        return await c.message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
-    if op == "unshare":
-        return await hub_share_plan(c, state, op, key, "")
-    options = await hub_call("options", key)
-    if op == "sharing" and options["shared"]:
-        labels = "\n".join(html.escape(x) for x in options["current"])
-        return await show(c, "В общую ссылку включены\n" + labels, kb([
-            [("Отправить ссылку и QR", "hub:link:" + key)],
-            [("Выбрать заново", "hub:choose:" + key)],
-            [("Отозвать общую ссылку", "hub:unshare:" + key)], nav]))
-    items = options["options"]
-    if not items:
-        return await show(c, "Нет доступных файлов. Проверьте срок, ключи и наличие готовых конфигураций.", kb([nav]))
-    selected = []
-    page = 0
-    if op in ("toggle", "more", "issue"):
-        saved = data.get("share_selection")
-        if not saved or saved[0] != key:
-            raise ValueError("Откройте выбор профилей заново")
-        selected, page = saved[1:]
-        if any(k not in items for k in selected):
-            raise ValueError("Профили изменились. Проверьте выбор заново.")
-        if op == "issue":
-            return await hub_share_plan(c, state, "share", key, ",".join(selected))
-        if op == "more":
-            page = int(arg)
-        elif arg in selected:
-            selected.remove(arg)
-        elif arg in items:
-            selected.append(arg)
-    pages = (len(items)+9)//10
-    page = max(0,min(page,pages-1))
-    await state.update_data(share_selection=(key,selected,page))
-    names = {label.partition(" · ")[0] for label in items.values()}
-    def short(label):
-        return label.split(" · ", 1)[-1] if len(names) == 1 else label
-    rows = [[(("☑ " if k in selected else "☐ ") + short(label), f"hub:toggle:{key}:{k}")]
-            for k,label in list(items.items())[page*10:page*10+10]]
-    if pages > 1:
-        rows.append([("⬅️",f"hub:more:{key}:{(page-1)%pages}"),(f"{page+1}/{pages}",f"hub:more:{key}:{page}"),
-                     ("➡️",f"hub:more:{key}:{(page+1)%pages}")])
-    if selected:
-        rows.append([(f"Проверить выбор · {len(selected)}", "hub:issue:" + key)])
-    return await show(c, "Отметьте подключения для одной личной ссылки. Полный VPN выбирайте только по просьбе клиента."
-                      "\nПоказаны доступные конфигурации. Для двух режимов VLESS отметьте один общий пункт.", kb(rows+[nav]))
-
-
-async def hub_share_plan(c, state, op, key, arg):
-    plan = await hub_call(op, key, arg)
-    lines = ["<b>Создать общую страницу?</b>" if op == "share" else "<b>Отозвать общую ссылку?</b>"]
-    lines.extend(html.escape(label) for label in plan["labels"])
-    if op == "share":
-        lines.append("\nКаждый владелец ссылки получит выбранные подключения.")
-        if plan["description"]:
-            lines.append("На странице также появится описание\n" + html.escape(plan["description"]))
-    if plan["replacing"]:
-        lines.append("Прежняя общая страница и её ссылки на файлы WG, AWG и OpenVPN перестанут открываться.")
-    lines.append("Ранее полученные ключи, файлы и отдельные подписки VLESS останутся действительными.")
-    nonce = secrets.token_hex(8)
-    await state.update_data(hub_pending=(nonce, time.monotonic()+120, op, key, arg, plan["confirm"]))
-    return await show(c, "\n".join(lines), kb([[("Подтвердить в течение 2 минут", "hub:apply:"+nonce)],
-                                            back("hub:card:"+key)]))
+def sharing_panel():
+    return client_sharing.Sharing(hub_call, show, vl_home)
 
 
 def installed_profiles():
@@ -2366,114 +908,22 @@ def installed_profiles():
     return options
 
 
-NEW_TERMS = {"1h":"1 час", "6h":"6 часов", "1":"1 день", "7":"7 дней", "30":"30 дней", "90":"90 дней"}
-
-
-async def new_client(event, state, draft, incoming=False):
-    """First profile only. Existing names always require opening the owner card."""
-    name = draft["name"]
-    temporary = draft["temporary"]
-    start = "hub:begin:" + ("temporary" if temporary else "permanent")
-    message = event if incoming else event.message
-    async def render(text, rows):
-        if incoming:
-            return await message.answer(text, parse_mode="HTML", reply_markup=kb(rows))
-        return await show(event,text,kb(rows))
-
-    inventory = (await hub_call("list"))["clients"]
-    matches = [card for card in inventory if any((r["name"] or "").casefold()==name.casefold()
-               and r.get("certificate_record","V")=="V" for r in card["profiles"])]
-    if matches:
-        rows = [[("👤 " + c["name"][:65], "hub:card:"+c["id"])] for c in matches[:10]]
-        return await render("Такое имя уже есть. Откройте карточку и выберите «Добавить протокол» "
-                            "или введите другое имя.", rows+[[("Другое имя",start)],back("clients:menu")])
-    installed = installed_profiles()
-    svc = draft.get("service")
-    rows, actions = [], {}
-    def option(label, **values):
-        token = secrets.token_hex(8)
-        actions[token] = dict(draft, **values)
-        rows.append([(label,"hub:create:"+token)])
-    title = ("⏳ Временный" if temporary else "♾ Постоянный")+" · <b>"+html.escape(name)+"</b>\n\n"
-    if not svc:
-        text = "Выберите протокол." if installed else "Нет установленных протоколов."
-        for key,label in installed.items():
-            option(label, service=key)
-    elif svc not in installed:
-        raise ValueError("Протокол недоступен. Откройте список заново.")
-    elif draft.get("custom"):
-        await state.set_state(Flow.hub_input)
-        await state.update_data(new_client=draft)
-        return await render("На сколько дней открыть доступ? Введите число от 1 до 9999.",[back(start)])
-    elif temporary and not draft.get("term"):
-        text = "На какой срок открыть доступ ко всей карточке?"
-        for value,label in NEW_TERMS.items():
-            option(label, term=value)
-        option("Другое число дней", custom=True)
-    elif (svc in SVC_TITLE and not (svc.endswith("3") and primary_version()=="3.0")
-          and "preset" not in draft):
-        text = "Выберите маскировку."
-        for value,label in {"default":"Стандартный", **CLIENT_PRESETS}.items():
-            option(label, preset=value)
-    elif svc=="ovpn" and not temporary and "cert" not in draft:
-        text = "На сколько выпустить сертификат OpenVPN?"
-        for value,label in (("365","1 год"),("1095","3 года"),("3650","10 лет")):
-            option(label,cert=value)
-    elif not draft.get("confirmed"):
-        text = html.escape(installed[svc])
-        if "preset" in draft:
-            text += " · " + CLIENT_PRESETS.get(draft["preset"],"Стандартный")
-        if temporary:
-            term = draft["term"]
-            text += "\nДоступ на " + NEW_TERMS.get(term,term+" дн.")
-            text += ("\n\nПосле окончания срока доступ закроется. Если за следующие 3 дня не продлить "
-                     "его, AZ Hub удалит всю карточку, включая устройства и добавленные позже профили.")
-        if svc=="ovpn":
-            text += "\nСертификат OpenVPN на " + draft.get("cert","3650") + " дней."
-        option("✅ Создать", confirmed=True)
+async def send_created(message, name, svc):
+    if svc == "vless":
+        return await deliver_new_vless(message, name)
+    if svc == "ovpn":
+        await send_ovpn_files(message.chat.id, name)
+    elif svc == "vanilla":
+        await send_vanilla_wg_files(message.chat.id, name)
     else:
-        await state.clear()
-        await render("Создаю подключение…",[back("clients:menu")])
-        try:
-            await attach_create(name,svc,draft.get("preset","default"),
-                                draft.get("cert","3650") if svc=="ovpn" else "0" if svc=="vless" else "")
-            found = [c for c in (await hub_call("list"))["clients"] if any(
-                r["name"]==name and r["service"]==svc and r.get("certificate_record","V")=="V"
-                for r in c["profiles"])]
-            profiles = [r for c in found for r in c["profiles"]]
-            if (not found or any(c.get("access") or c["missing"] or c.get("devices") for c in found)
-                    or any(r["name"]!=name or r["service"]!=svc for r in profiles)
-                    or (sorted(r["source"] for r in profiles)!=["wg/antizapret","wg/vpn"]
-                        if svc=="vanilla" else len(profiles)!=1)):
-                raise ValueError("Проверьте состав карточки")
-            key = found[0]["id"]
-            async def apply(op,arg):
-                plan = await hub_call(op,key,arg)
-                await hub_call(op,key,arg,plan["confirm"])
-            if len(found)==2:
-                await apply("merge",found[1]["id"])
-            if temporary:
-                await apply("access","temporary:"+draft["term"])
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-            return await render("Создание не подтверждено. Профиль мог появиться без общего срока. "
-                                "Проверьте карточку до выдачи.",[back("clients:menu")])
-        await render("✅ Клиент создан.",[[("Открыть карточку","hub:card:"+key)]])
-        if svc=="vless":
-            return await deliver_new_vless(message,name)
-        if svc=="ovpn":
-            await send_ovpn_files(message.chat.id,name)
-        elif svc=="vanilla":
-            await send_vanilla_wg_files(message.chat.id,name)
-        else:
-            await send_awg_files(message.chat.id,svc,name)
-        return await message.answer(menu_header(),parse_mode="HTML",reply_markup=main_menu())
-    await state.update_data(creation=dict(until=time.monotonic()+120,actions=actions))
-    return await render(title+text,rows+[back(start)])
+        await send_awg_files(message.chat.id, svc, name)
+    return await message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
 
 
 async def attach_create(name, svc, preset, duration):
     if svc == "vless":
         await vl_call("add", name, "--days", duration)
+        bot_jobs.invalidate_reads()
         return
     if svc in ("vanilla", "ovpn"):
         args = ["4", name] if svc == "vanilla" else ["1", name, duration]
@@ -2485,178 +935,58 @@ async def attach_create(name, svc, preset, duration):
         if duration:
             args.extend(["--ttl", duration])
         result = await asyncio.to_thread(run, args)
+    bot_jobs.invalidate_reads()
     if result[0]:
         raise RuntimeError("Не удалось создать профиль")
 
 
-
-async def attach_menu(c, state, key, step="", pending=None, device=""):
-    """The user selects a protocol in a card. Never infer ownership from a name alone."""
-    data = await hub_call("list")
-    card = next((i for i in data["clients"] if i["id"] == key), None)
-    if not card or card["missing"]:
-        raise ValueError("Проверьте отсутствующие профили в карточке.")
-    if access_reason(card.get("access", {}), time.time()) or card.get("budget",{}).get("exhausted"):
-        raise ValueError("Сначала возобновите доступ в карточке.")
-    names = [n for n in card["names"] if NAME_RE.fullmatch(n)]
-    nav = back("hub:card:" + key)
-    if not names and not (device or step):
-        return await show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
-    choice = {}
-    if step:
-        if (not pending or pending["key"] != key or pending["revision"] != card["revision"]
-                or not 0 <= time.time() - pending["time"] <= 120 or step not in pending["actions"]):
-            return await show(c, "Выбор устарел. Откройте карточку заново.", kb([nav]))
-        choice = pending["actions"][step]
-    nonce = secrets.token_hex(5)
-    actions = {}
-    rows = []
-
-    def option(label, **values):
-        token = nonce + str(len(actions))
-        actions[token] = dict(choice, **values)
-        rows.append([(label, "hub:attach:" + key + ":" + token)])
-
-    device = choice.get("device", device)
-    if device:
-        if device not in card.get("devices", {}):
-            raise ValueError("Устройство больше недоступно")
-        choice.update(device=device, name="azd"+device)
-        nav = back(f"hub:phone:{key}:{device}")
-    name = choice.get("name", names[0] if len(names) == 1 else "")
-    display = card["devices"][device]["label"] if device else name
-    svc = choice.get("service")
-    installed = installed_profiles()
-    if device:
-        installed = {k:v for k,v in installed.items() if k == "vless" or k in SVC_TITLE}
-    used = {r["service"] for other in data["clients"] for r in other["profiles"]
-            if r["name"] == name and r.get("certificate_record", "V") == "V"}
-    available = {k:v for k,v in installed.items() if k not in used}
-    if not name:
-        text = "В карточке несколько имён. Какое использовать для нового профиля?"
-        for n in names:
-            option(n, name=n)
-    elif not svc:
-        text = f"Добавить протокол · <b>{html.escape(display)}</b>\n\n"
-        text += "Выберите подключение." if available else "Свободных протоколов нет."
-        for k, label in available.items():
-            option(label, service=k)
-        if not device and used.intersection(installed):
-            text += "\nУже созданные профили с этим именем скрыты."
-            rows.append([("Объединить с существующим", "hub:pick:" + key + ":0")])
-    elif svc not in available:
-        return await show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
-    else:
-        text = f"<b>{html.escape(display)}</b> · {installed[svc]}\n\n"
-        presets = {"default": "Стандартный", **CLIENT_PRESETS}
-        needs_preset = svc in SVC_TITLE and not (svc.endswith("3") and primary_version() == "3.0")
-        durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
-                     {"0":"Бессрочно", "1":"1 день", "7":"7 дней", "30":"30 дней", "365":"1 год"} if svc == "vless" else
-                     {"":"Бессрочно"} if svc == "vanilla" else
-                     {"":"Бессрочно", "1h":"1 час", "6h":"6 часов", "1d":"1 день", "7d":"7 дней", "30d":"30 дней"})
-        if card.get("temporary"):
-            # Keep credentials renewable through the full grace period.
-            duration = {"ovpn":"3650", "vless":"0"}.get(svc, "")
-            choice["duration"] = duration
-            if svc != "ovpn":
-                durations[duration] = "По сроку карточки"
-        if needs_preset and "preset" not in choice:
-            text += "Выберите маскировку."
-            for k, label in presets.items():
-                option(label, preset=k)
-        elif len(durations) > 1 and "duration" not in choice:
-            if svc == "ovpn":
-                text += "Срок сертификата OpenVPN. Общий доступ можно приостановить и продлить в пределах этого срока."
-            else:
-                durations["0" if svc == "vless" else ""] = "По сроку карточки"
-                text += "Общий срок действует всегда. Можно задать дополнительный срок профиля."
-                if svc != "vless":
-                    text += " По окончании отдельного срока AWG удалит временный ключ."
-            for k, label in durations.items():
-                option(label, duration=k)
-        else:
-            preset, duration = choice.get("preset", "default"), choice.get("duration", "")
-            if device:
-                return await show(c, *await client_devices.issue_plan(
-                    state, card, device, svc, duration, preset, hub_call))
-            arg = json.dumps([name, svc])
-            plan = await hub_call("attach", key, arg)
-            if "confirm" in choice:
-                if plan["confirm"] != choice["confirm"]:
-                    raise ValueError("Карточка изменилась. Выберите протокол заново.")
-                await show(c, text + "Добавляю подключение…", kb([nav]))
-                try:
-                    await attach_create(name, svc, preset, duration)
-                    await hub_call("attach", key, arg, plan["confirm"])
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-                    return await show(c, "Не удалось подтвердить добавление. Проверьте список клиентов. "
-                                      "Если профиль создан отдельно, выберите «Объединить».", kb([nav]))
-                body, markup = await hub_card(await hub_call("show", key))
-                return await show(c, "✅ Подключение добавлено\n\n" + body, markup)
-            if needs_preset:
-                text += presets[preset] + "\n"
-            text += durations[duration] + "\n\nДобавить подключение в эту карточку?"
-            text += "\nОбщий срок и пауза действуют на новый профиль. Ранее выданные ссылки сохранятся."
-            if card.get("delete_at"):
-                text += "\n⚠️ Без продления новый профиль также будет удалён " + deletion_date(card["delete_at"])
-            option("✅ Добавить", confirm=plan["confirm"])
-    if step:
-        rows.append(nav if device else back("hub:new:" + key))
-        rows.append([("К карточке", "hub:card:" + key)])
-    else:
-        rows.append(nav)
-    await state.update_data(attach=dict(key=key, revision=card["revision"], time=time.time(), actions=actions))
-    return await show(c, text, kb(rows))
+def creation_flow():
+    return client_creation.CreationFlow(
+        call=hub_call, show=show, card_view=hub_card, installed=installed_profiles,
+        create=attach_create, deliver=send_created, input_state=Flow.hub_input,
+        name_re=NAME_RE, presets=CLIENT_PRESETS, services=SVC_TITLE, version=primary_version,
+    )
 
 
 async def hub_menu(c, state, action):
     op, _, rest = action.partition(":")
     key, _, arg = rest.partition(":")
     data = await state.get_data()
-    await state.clear()
-    if op in ("page", "search", "pick"):
-        return await show(c, *await client_list.menu(
-            op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=hub_call))
     if op == "apply":
         pending = data.get("hub_pending")
         if not pending or pending[0] != key or pending[1] < time.monotonic():
+            # An old button must not discard the current draft or confirmation.
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
+    await state.clear()
+    if op in ("page", "search", "pick"):
+        return await show(c, *await client_list.menu(
+            op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=browse_list))
+    if op == "card":
+        card = await bot_jobs.shared_read(hub_call, "show", key)
+        return await show(c, *await hub_card(card))
+    if op == "apply":
         saved = await hub_call(*pending[2:])
         if saved.get("url"):
-            await vless_delivery.send_link(c.message, "page", "Страница подключения", saved["url"])
-            return await c.message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+            return await sharing_panel().deliver(c.message, pending[3], saved)
         op, key = "card", saved["id"]
+        if "wg_ref" in saved:
+            op, arg = "open", saved["wg_ref"][:20]
         if "device" in saved:
             arg = saved["device"]
             op = "phone" if arg else "devices"
-    if op in ("sharing","choose","toggle","more","issue","link","unshare"):
-        return await hub_share(c, state, data, op, key, arg)
+    if op in client_sharing.PAGE_ACTIONS:
+        return await sharing_panel().menu(c, state, data, op, key, arg)
+    if op in client_sharing.WG_ACTIONS:
+        return await sharing_panel().wg_menu(c, state, key, arg, data.get("wg_draft"))
     if op in ("merge", "publish", "hide", "forget"):
         return await show(c, *await hub_plan(state, op, key, arg))
-    if op == "attach" or (op == "new" and key):
-        return await attach_menu(c, state, key, arg, data.get("attach"))
-    if op == "new":
-        return await show(c, "Какой доступ нужен клиенту?", kb([
-            [("♾ Постоянный", "hub:begin:permanent"), ("⏳ Временный", "hub:begin:temporary")],
-            back("clients:menu")]))
-    if op == "begin" and key in ("permanent", "temporary"):
-        await state.set_state(Flow.hub_input)
-        await state.update_data(new_client=dict(temporary=key == "temporary"))
-        return await show(c, "Введите имя клиента, например ivan.", kb([back("hub:new")]))
-    if op == "create":
-        pending = data.get("creation", {})
-        if time.monotonic() > pending.get("until", 0) or key not in pending.get("actions", {}):
-            raise ValueError("Выбор устарел. Начните создание заново.")
-        return await new_client(c, state, pending["actions"][key])
+    if op in ("new", "attach", "begin", "create", "dissue"):
+        return await creation_flow().menu(c, state, op, key, arg, data)
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
     if op in ("access", "budget"):
         return await show(c, *await client_limits.menu(
             op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
-    if op == "dissue":
-        if arg not in card.get("devices", {}):
-            raise ValueError("Откройте список устройств заново")
-        return await attach_menu(c, state, key, device=arg)
     if op in client_devices.MENU_OPS:
         return await show(c, *await client_devices.menu(
             op, arg, card, state=state, input_state=Flow.hub_input, call=hub_call, presence=card_presence))
@@ -2684,7 +1014,8 @@ async def hub_menu(c, state, action):
         text = html.escape(hub_profile(row))
         if svc == "vanilla":
             text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
-        return await show(c, text, client_menu(svc, name, parent=key))
+        delivery = client_sharing.profile_buttons([(key, row)])
+        return await show(c, text, client_menu(svc, name, parent=key, delivery=delivery))
     return await show(c, *await hub_card(card))
 
 
@@ -2715,9 +1046,15 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d == "restore:ask":
         d = "archive:load:awg"
     await c.answer()
+    if not is_admin(c.message.chat.id):
+        return
 
     if d.startswith("doctor:page:"):
         return await bot_doctor.doctor_turn(c, d, show=show)
+
+    if d.startswith("schedule:"):
+        await state.clear()
+        return await bot_schedule.menu(c, d, owner=OWNER, private_admin=private_admin, show=show)
 
     if d == "menu:main" or d.startswith("archive:"):
         await state.clear()
@@ -2735,7 +1072,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await vl_menu(c, state, d[3:])
 
     if d.startswith("style:"):
-        return await style_action(c, state, d[6:])
+        return await appearance_panel().action(c, state, d[6:])
 
     if d.startswith("component:"):
         if bot_components.install_action(d):
@@ -2744,7 +1081,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                                                 call=component_call, show=show)
         await state.clear()
         return await bot_components.menu(c, d, component_inventory(), owner=c.from_user.id == OWNER,
-                                         bundle=component_bundle(), show=show, home_menu=home_menu)
+                                         bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu)
 
     if d.startswith("admins:"):
         return await admins_menu(c, state, d)
@@ -2779,6 +1116,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         rows = [[("🔄 Обновить", "info:server")]]
         if c.message.chat.id == OWNER:
             rows.append([("👤 Администраторы", "admins:list")])
+            rows.append([("📊 Отчёты по расписанию", "schedule:report")])
             if Path(STATS_PY).with_name("az_geo.py").is_file():
                 rows.append([("🌍 Геолокация", "geo:status")])
         body = await asyncio.to_thread(stats, "server")
@@ -2833,14 +1171,19 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         tag = {**SVC_TITLE,
                "vanilla": "WireGuard / AWG 1.5 · AntiZapret + Полный VPN",
                "ovpn": "OpenVPN"}.get(svc, svc)
-        return await show(c, f"👤 <b>{html.escape(name)}</b>\n{tag}", client_menu(svc, name))
+        delivery = []
+        if svc != "ovpn" and hub_script().is_file():
+            delivery = await client_sharing.legacy_buttons(svc, name, browse_list)
+        return await show(c, f"👤 <b>{html.escape(name)}</b>\n{tag}", client_menu(svc, name, delivery=delivery))
 
     if d.startswith("clinfo:"):
         _, svc, name = d.split(":", 2)
         if svc == "ovpn":
             # живые сессии (гео/IP/трафик сейчас) + накопленная история из БД
-            live = await asyncio.to_thread(ovpn_status, name)
-            hist = await asyncio.to_thread(stats, "client", name, "openvpn")
+            live, hist = await asyncio.gather(
+                profile_status.ovpn_status(name),
+                bot_jobs.shared_read(asyncio.to_thread, stats, "client", name, "openvpn"),
+            )
             body = live
             if hist and "не найден" not in hist:
                 body = live + "\n\n— — —\n" + hist
@@ -2858,18 +1201,14 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     if d.startswith("cldl:"):
         _, svc, name = d.split(":", 2)
-        await show(c, f"📥 Отправляю конфиг <b>{html.escape(name)}</b>…",
-                   kb([[("⬅️ Назад", f"cli:{svc}:{name}")]]))
-        if svc == "ovpn":
-            await send_ovpn_files(c.message.chat.id, name)
-        elif svc == "vanilla":
-            await send_vanilla_wg_files(c.message.chat.id, name)
-        else:
-            await send_awg_files(c.message.chat.id, svc, name)
-        # после файлов — заново открыть меню отдельным сообщением
-        await bot.send_message(c.message.chat.id, menu_header(),
-                               parse_mode="HTML", reply_markup=main_menu())
-        return
+        async with bot_jobs.activity(bot, c.message.chat.id):
+            if svc == "ovpn":
+                await send_ovpn_files(c.message.chat.id, name)
+            elif svc == "vanilla":
+                await send_vanilla_wg_files(c.message.chat.id, name)
+            elif await send_awg_files(c.message.chat.id, svc, name) is False:
+                return
+        return await vless_delivery.finish_delivery(c.message, vl_home)
 
     if d.startswith(("cldel:", "clconfirm:")):
         if not private_admin(c):
@@ -3008,346 +1347,30 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     # ═══ ОБНОВЛЕНИЕ ══════════════════════════════════════════════════════════
 
-    if d == "upd:menu":
-        return await show(c, "🔄 <b>Обновление</b>", upd_menu())
+    if d in bot_updates.ACTIONS:
+        return await bot_updates.menu(c, d, show=show, run=run, unit_active=unit_active,
+                                      start_bg_unit=start_bg_unit, watch_unit=watch_unit,
+                                      python=PY, runner=RUNNER_PY, doall=DOALL_SH, is_admin=is_admin)
 
-    if d == "upd:check":
-        await show(c, "🔎 Проверяю изменения кода на GitHub…", kb([back("upd:menu")]))
-        rc, out, err = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: run([PY, RUNNER_PY, "check-updates"], timeout=90))
-        try:
-            ch = json.loads(out)
-        except Exception:  # noqa: BLE001
-            return await show(c, f"❌ Не удалось проверить: {html.escape((err or out)[:300])}",
-                              kb([back("upd:menu")]))
-        az, lay = ch.get("antizapret", {}), ch.get("layer", {})
+    if d.startswith("azcfg:"):
+        return await antizapret_settings.menu(
+            c, state, d, edits=_azcfg_edit, input_state=Flow.azcfg_input, has_openvpn=has_openvpn,
+            show=show, start_bg_unit=start_bg_unit, watch_unit=watch_unit, log_dir=LOG_DIR)
 
-        def _line(name, info, action):
-            if not info.get("remote"):
-                return f"• {name} — не удалось получить версию с GitHub"
-            if not info.get("known"):
-                reason = "локальная сборка" if info.get("local", "").startswith("local-") else "исходная версия неизвестна"
-                return f"• {name} — {reason}, сравнение недоступно"
-            if info.get("changed"):
-                return f"• {name}: 🟢 версия отличается → {action}"
-            return f"• {name}: ✅ актуально, обновлять не обязательно"
-
-        txt = ("🔎 <b>Проверка обновлений (код, не списки)</b>\n\n"
-               + _line("AntiZapret", az, "обнови из терминала (см. ниже)") + "\n"
-               + _line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»") + "\n\n"
-               "Полное обновление AntiZapret делается штатной командой в терминале "
-               "сервера:\n<code>bash &lt;(wget -qO- --no-hsts --inet4-only "
-               "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/main/"
-               "setup.sh)</code>\n\n"
-               "Списки блокировок — отдельной кнопкой «Обновить списки».")
-        return await show(c, txt, kb([back("upd:menu")]))
-
-    # ═══ НАСТРОЙКИ ANTIZAPRET (штатные функции GubernievS) ═══════════════════
-
-    if d == "azcfg:menu":
-        rows = []
-        if has_openvpn():
-            rows.append([("🩹 Патч OpenVPN (анти-цензура)", "azcfg:patch")])
-            rows.append([("⚡ OpenVPN DCO вкл/выкл", "azcfg:dco")])
-        rows.append([("📝 include-hosts (в туннель)", "azcfg:edit:include-hosts")])
-        rows.append([("📝 exclude-hosts (мимо туннеля)", "azcfg:edit:exclude-hosts")])
-        rows.append([("📝 include-ips (IP в туннель)", "azcfg:edit:include-ips")])
-        rows.append(back("component:list"))
-        note = ("⚙️ <b>Настройки AntiZapret</b>\n"
-                "Штатные функции. Правки списков хостов/IP применяются после "
-                "«🔄 Обновление → 📋 Обновить списки».")
-        if not has_openvpn():
-            note += "\n\n(OpenVPN не установлен — патч и DCO скрыты.)"
-        return await show(c, note, kb(rows))
-
-    if d == "azcfg:patch":
-        return await show(c, "🩹 <b>Анти-цензурный патч OpenVPN</b> (только UDP)\n"
-                          "0) Нет — снять патч\n"
-                          "1) Strong — рекомендуется\n"
-                          "2) Error-free — если Strong рвёт связь (роутеры MikroTik)",
-                          kb([[("0", "azcfg:patchset:0"), ("1", "azcfg:patchset:1"),
-                               ("2", "azcfg:patchset:2")], back("azcfg:menu")]))
-    if d.startswith("azcfg:patchset:"):
-        val = d.split(":")[2]
-        logf = f"{LOG_DIR}/az-patch-openvpn.log"
-        rc, _, err = await asyncio.to_thread(start_bg_unit, "az-patch-openvpn",
-                                   ["bash", "/root/antizapret/patch-openvpn.sh", val], logf)
-        if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:menu")]))
-        return await watch_unit(c, "az-patch-openvpn", logf,
-                                f"🩹 <b>Патч OpenVPN → {val}…</b>",
-                                "✅ Готово (клиентам может понадобиться переподключение).",
-                                back_cb="azcfg:menu")
-
-    if d == "azcfg:dco":
-        return await show(c, "⚡ <b>OpenVPN DCO</b> (Data Channel Offload, ускорение)\n"
-                          "Требуется OpenVPN 2.7.",
-                          kb([[("Включить", "azcfg:dcoset:y"),
-                               ("Выключить", "azcfg:dcoset:n")], back("azcfg:menu")]))
-    if d.startswith("azcfg:dcoset:"):
-        val = d.split(":")[2]
-        logf = f"{LOG_DIR}/az-dco.log"
-        rc, _, err = await asyncio.to_thread(start_bg_unit, "az-dco",
-                                   ["bash", "/root/antizapret/openvpn-dco.sh", val], logf)
-        if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:menu")]))
-        return await watch_unit(c, "az-dco", logf,
-                                f"⚡ <b>DCO → {'вкл' if val=='y' else 'выкл'}…</b>",
-                                "✅ Готово.", back_cb="azcfg:menu")
-
-    if d.startswith("azcfg:edit:"):
-        which = d.split(":", 2)[2]
-        path = f"/root/antizapret/config/{which}.txt"
-        cur = ""
-        try:
-            cur = open(path, encoding="utf-8").read().strip()
-        except OSError:
-            pass
-        shown = cur if cur else "(пусто)"
-        if len(shown) > 1500:
-            shown = shown[:1500] + "\n…(первые 1500 символов)"
-        titles = {"include-hosts": "домены В туннель",
-                  "exclude-hosts": "домены МИМО туннеля",
-                  "include-ips": "IP/подсети В туннель"}
-        return await show(c, f"📝 <b>{which}.txt</b> — {titles.get(which, '')}\n\n"
-                          f"<pre>{html.escape(shown)}</pre>\n\n"
-                          "После правок нужно «📋 Обновить списки».",
-                          kb([[("➕ Добавить строки", f"azcfg:add:{which}")],
-                              [("🗑 Очистить файл", f"azcfg:clear:{which}")],
-                              back("azcfg:menu")]))
-
-    if d.startswith("azcfg:add:"):
-        which = d.split(":", 2)[2]
-        _azcfg_edit[c.from_user.id] = which
-        await state.set_state(Flow.azcfg_input)
-        return await show(c, f"✏️ Пришли строки для добавления в <b>{which}.txt</b> "
-                          "(каждая с новой строки). Строка вида «-значение» — удалить её.",
-                          kb([back("azcfg:menu")]))
-
-    if d.startswith("azcfg:clear:"):
-        which = d.split(":", 2)[2]
-        path = f"/root/antizapret/config/{which}.txt"
-        try:
-            open(path, "w", encoding="utf-8").close()
-        except OSError as e:
-            return await show(c, f"❌ {e}", kb([back("azcfg:menu")]))
-        return await show(c, f"🗑 <b>{which}.txt</b> очищен.\n"
-                          "Применится после «📋 Обновить списки».",
-                          kb([[("📋 Обновить списки сейчас", "upd:doall")],
-                              back("azcfg:menu")]))
-
-    # ── списки АнтиЗапрета (doall.sh) — быстро и безопасно
-    if d == "upd:doall":
-        logf = f"{LOG_DIR}/az-doall.log"
-        rc, _, err = await asyncio.to_thread(start_bg_unit, "az-doall", ["bash", DOALL_SH], logf)
-        if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("upd:menu")]))
-        return await watch_unit(c, "az-doall", logf, "📋 <b>Обновление списков…</b>",
-                                "✅ Списки обновлены (custom-хук обновил и правила слоя AmneziaWG).")
-
-    if d == "upd:result":
-        return await show(c, update_text(await asyncio.to_thread(read_update)),
-                          kb([[("🔄 Обновить статус", "upd:result")], back("upd:menu")]))
-    if d in ("upd:awg", "updawg:go", "updawg:safe") and legacy_update_source():
-        return await show(c, "Обновление пока указывает на старый проект az-awg2. "
-                          "Установите обновление AZ-Hub через SSH по инструкции в README.", kb([back("upd:menu")]))
-    if (d in ("upd:awg", "updawg:go", "updawg:safe") and INSTALL_SH_URL.startswith(OFFICIAL)
-            and not os.access(UPDATE_CLI, os.X_OK)):
-        return await show(c, "В установленной версии AZ-Hub нет команды безопасного обновления. "
-                          "Для обновления AZ-Hub воспользуйтесь инструкцией в README через SSH.",
-                          kb([back("upd:menu")]))
-    if d in ("upd:awg", "updawg:go"):
-        return await show(c, "🛡 <b>Безопасное обновление AZ-Hub</b>\n\n"
-                          "Сначала сохраню и проверю бэкап. После установки проверю настройки, "
-                          "клиентов и туннели. При ошибке верну предыдущую версию и повторю проверку.\n\n"
-                          "Возможен короткий разрыв связи. Итог получат администраторы.",
-                          kb([[("✅ Обновить с откатом при ошибке", "updawg:safe")], back("upd:menu")]))
-    if d == "updawg:safe":
-        message = await asyncio.to_thread(start_update)
-        return await show(c, message, kb([[("📋 Результат обновления", "upd:result")], back("upd:menu")]))
-
-    # ── перенастройка обфускации кнопками (порты и клиентские ключи не меняются)
-    #    reconf:*  — слой 2.0, reconf3:* — слой 3.0. Шаги и вид меню одинаковые.
-    if d == "reconf:preset":
-        _l2, _l3 = layers_available()
-        if _l3 and _l2:
-            # оба слоя: сперва спрашиваем, какому менять профиль
-            return await show(c, "🛠 <b>Перенастройка обфускации</b>\nКакой слой:",
-                              kb([[("AmneziaWG 2.0", "reconf:preset:2")],
-                                  [("AmneziaWG " + primary_version(), "reconf3:preset")],
-                                  back("upd:menu")]))
-        if _l3 and not _l2:
-            d = "reconf3:preset"
-    if d in ("reconf:preset", "reconf:preset:2", "reconf3:preset"):
-        p = "reconf3" if d.startswith("reconf3") else "reconf"
-        ttl = " " + primary_version() if p == "reconf3" else ""
-        # Для слоя 3.0 «поменьше шума» значит не то, что для 2.0: router и low
-        # объявлены с header_protection=False, content_padding=None и
-        # timings=False. Выбрав их, владелец получает слой 3.0 без единого
-        # признака 3.0 — и потом ищет поломку там, где её нет.
-        hint = ("\n\n⚠️ <b>router</b> и <b>low</b> — без header protection, "
-                "паддинга и таймингов: без опций 3.1 слой работает как 2.0.\n"
-                "Полный набор функций начинается с <b>medium</b>." if p == "reconf3" else "")
-        return await show(c, f"🛠 <b>Перенастройка обфускации{ttl}</b>\n"
-                          f"Интенсивность:{hint}",
-                          kb([[("router", f"{p}:p:router"), ("low", f"{p}:p:low")],
-                              [("medium", f"{p}:p:medium"), ("high", f"{p}:p:high")],
-                              [("paranoid", f"{p}:p:paranoid")], back("component:3" if p == "reconf3" else "component:2")]))
-    if d.startswith("reconf:p:") or d.startswith("reconf3:p:"):
-        p, _, preset = d.split(":", 2)
-        return await show(c, f"Пресет <b>{preset}</b>. Мимикрия:",
-                          kb([[("авто", f"{p}:t:{preset}:auto"),
-                               ("quic", f"{p}:t:{preset}:quic"),
-                               ("tls", f"{p}:t:{preset}:tls")],
-                              [("web", f"{p}:t:{preset}:web"),
-                               ("voip", f"{p}:t:{preset}:voip"),
-                               ("dns", f"{p}:t:{preset}:dns")],
-                              [("mixed", f"{p}:t:{preset}:mixed")],
-                              back("reconf3:preset" if p == "reconf3" else "reconf:preset:2")]))
-    if d.startswith("reconf:t:") or d.startswith("reconf3:t:") \
-            or d in ("obf:regen", "obf:regen:3", "obf:31:on", "obf:31:omit"):
-        # Шаг подтверждения. Раньше выбор шаблона применял профиль СРАЗУ, и одно
-        # случайное нажатие отключало всех клиентов слоя без единого вопроса.
-        # Кнопка «новые сигнатуры» делала то же самое и вовсе без экрана: она
-        # зовёт --regenerate, а тот сам ставит APPLY=1 и перезапускает интерфейсы.
-        mode = d.split(":")[-1] if d.startswith("obf:31:") else ""
-        if mode:
-            v3, preset, tpl = True, "", ""
-            go = "obf:31:go:" + mode
-            btn, home = "Да, сменить antizapret3 и vpn3", "component:3"
-        elif d.startswith("obf:regen"):
-            v3 = d.endswith(":3"); preset = ""; tpl = ""
-            go = "obf:regen:go:3" if v3 else "obf:regen:go"
-            btn, home = "🎲 Да, перевыпустить сигнатуры", "component:3" if v3 else "component:2"
-        else:
-            p, _, preset, tpl = d.split(":", 3)
-            v3 = p == "reconf3"
-            go = f"{p}:go:{preset}:{tpl}"
-            btn, home = "✅ Да, сменить профиль", f"{p}:p:{preset}"
-        ver, other = ("3.x (antizapret3 и vpn3)", "2.0") if v3 else ("2.0", "3.x")
-        n = await asyncio.to_thread(layer_client_count, v3)
-        who = (f"<b>{n}</b>" if n is not None
-               else "<b>не удалось определить</b> — проверь <code>awg-client list</code>")
-        if mode:
-            what = ("Включить RandomTrailers и DisableCookies. Нужны клиенты 3.1. "
-                    "Сервер перестанет отправлять cookie-ответы при нагрузке."
-                    if mode == "on" else "Убрать оба поля 3.1. Это создаст новый профиль.")
-            weak = ""
-        elif preset:
-            what = f"Новый профиль: <b>{preset}</b> / {tpl}"
-            weak = ("\n⚠️ Пресет <b>{}</b> объявлен без header protection. Слой awg3 "
-                    "сохранит выбранные опции 3.1.".format(preset)
-                    if v3 and preset in OBF_WEAK_FOR_V3 else "")
-        else:
-            what = ("Пресет остаётся прежним. Параметры генерируются заново "
-                    "(I-пакеты и H-диапазоны).")
-            weak = ""
-        return await show(
-            c,
-            f"⚠️ <b>Смена профиля обфускации — слой {ver}</b>\n"
-            f"{what}{weak}\n\n"
-            f"Параметры обфускации обязаны совпадать на сервере и у клиента, "
-            f"поэтому <b>все выданные конфиги слоя {ver} перестанут работать</b>.\n"
-            f"• затронуто людей: {who}\n"
-            f"• конфиги пересоздадутся сами, но каждому придётся заново скачать "
-            f"свой (Клиенты → имя → Скачать конфиг)\n"
-            f"• туннели слоя {ver} на время операции разорвутся\n"
-            f"• слой {other} продолжит работать: его профиль не меняется",
-            kb([[(btn, go)], back(home)]))
-
-    if d.startswith("reconf:go:") or d.startswith("reconf3:go:") \
-            or d.startswith("obf:regen:go") or d in ("obf:31:go:on", "obf:31:go:omit"):
-        mode = d.split(":")[-1] if d.startswith("obf:31:go:") else ""
-        if mode:
-            v3, preset, tpl = True, "", ""
-        elif d.startswith("obf:regen:go"):
-            v3 = d.endswith(":3"); preset = ""; tpl = ""
-        else:
-            p, _, preset, tpl = d.split(":", 3)
-            v3 = p == "reconf3"
-        ver = "awg3" if v3 else "2.0"
-        # Операция долгая: смена профиля перезапускает интерфейсы, а regen-all
-        # на сотне клиентов идёт минутами. В обработчике callback её держать
-        # нельзя — Telegram оборвёт запрос, а бот всё это время глухой.
-        # Юнит заодно служит замком: второй админ получит отказ, а не гонку.
-        unit = "awg-obf-reconf"
-        logf = f"{LOG_DIR}/awg-obf-reconf.log"
-        rc, _, err = await asyncio.to_thread(start_bg_unit, unit, obf_apply_cmd(v3, preset, tpl, mode), logf)
-        if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("component:3" if v3 else "component:2")]))
-        title = (f"🛠 <b>Меняю профиль {ver} на {preset}/{tpl}…</b>" if preset
-                 else f"🎲 <b>Перевыпускаю сигнатуры слоя {ver}…</b>")
-        await watch_unit(c, unit, logf, title, "", back_cb="component:3" if v3 else "component:2")
-        return await show(c, f"🛠 <b>Слой {ver}</b>\n"
-                          f"<pre>{html.escape(log_tail(logf))}</pre>\n\n"
-                          f"{obf_result_note(obf_result(), ver, logf)}",
-                          kb([back("component:3" if v3 else "component:2")]), stamp=True)
+    if d.startswith(("obf:", "reconf:", "reconf3:", "parallel31:")):
+        return await awg_settings.menu(
+            c, d, show=show, run=run, layers_available=layers_available, primary_version=primary_version,
+            has_parallel31=has_parallel31, layer_client_count=layer_client_count,
+            obf_apply_cmd=obf_apply_cmd, obf_result=obf_result, start_bg_unit=start_bg_unit,
+            watch_unit=watch_unit, log_tail=log_tail, log_dir=LOG_DIR, obf_sh=OBF_SH, services_env=SERVICES_ENV)
 
     if d in ("doctor:run", "doctor:deep", "doctor:selftest"):
         async with bot_jobs.activity(bot, c.message.chat.id):
             return await bot_doctor.overview(c, d, run=run, show=show, standalone=standalone_vless(),
                                              python=PY, vless_path=VLESS)
 
-    if d.startswith("parallel31:"):
-        if not has_parallel31():
-            return await show(c, "Отдельный слой 3.1 не установлен", kb([back("component:list")]))
-        action = d.split(":", 1)[1]
-        if action == "show":
-            _, out, err = await asyncio.to_thread(run, [OBF_SH, "--v31", "--show"])
-            rows = [[(p, "parallel31:ask:" + p)] for p in ("router", "low", "medium", "high", "paranoid")]
-            rows.append([("Обновить сигнатуры", "parallel31:ask:keep")])
-            rows.append(back("component:list"))
-            return await show(c, "<b>Отдельный слой 3.1</b>\n<code>" +
-                              html.escape((out or err)[:3300]) + "</code>\nВыберите новый пресет", kb(rows))
-        step, _, preset = action.partition(":")
-        if preset not in ("router", "low", "medium", "high", "paranoid", "keep"):
-            return
-        if step == "ask":
-            return await show(c, "Изменится только отдельный профиль 3.1. "
-                              "Всем его клиентам нужно будет заново импортировать конфиги.",
-                              kb([[("Да, сменить профиль 3.1", "parallel31:go:" + preset)],
-                                  back("parallel31:show")]))
-        if step != "go":
-            return
-        cmd = obf_apply_cmd(True, "" if preset == "keep" else preset, parallel=True)
-        logf = f"{LOG_DIR}/awg-obf-reconf.log"
-        rc, _, err = await asyncio.to_thread(start_bg_unit, "awg-obf-reconf", cmd, logf)
-        if rc:
-            return await show(c, html.escape(err)[:400], kb([back("parallel31:show")]))
-        await watch_unit(c, "awg-obf-reconf", logf, "Обновляю отдельный профиль 3.1", "", back_cb="parallel31:show")
-        return await show(c, obf_result_note(obf_result(), "3.1", logf), kb([back("parallel31:show")]))
-
-    if d == "obf:menu":
-        # у слоёв 2.0 и 3.0 отдельные профили (obfuscation.env / obfuscation3.env):
-        # разные интерфейсы, разные датапасы. Если стоят оба — показываем оба ряда.
-        _l2, _l3 = layers_available()
-        # «Сменить» раньше вело на obf:regen, который пресет НЕ меняет — он
-        # лишь перевыпускает сигнатуры внутри прежнего пресета. Смена пресета
-        # жила в меню обновлений, где её никто не искал.
-        rows = []
-        if _l2:
-            rows.append([("👁 Показать 2.0", "obf:show"), ("🎲 Новые сигнатуры 2.0", "obf:regen")]
-                        if _l3 else [("👁 Показать", "obf:show"),
-                                     ("🎲 Новые сигнатуры", "obf:regen")])
-        if has_parallel31():
-            rows.append([("Отдельный профиль 3.1", "parallel31:show")])
-        if _l3:
-            if primary_version() == "3.0" and not has_parallel31():
-                rows.append([("Перевести действующий 3.0 на 3.1 с заменой конфигов", "obf:31:on")])
-            rows.append([("👁 Показать awg3", "obf:show:3"),
-                         ("🎲 Новые сигнатуры awg3", "obf:regen:3")])
-        rows.append([("🛠 Сменить пресет", "reconf:preset")])
-        rows.append(back())
-        return await show(c, "🛡 Обфускация:", kb(rows))
-    if d in ("obf:show", "obf:show:3"):
-        v3 = d.endswith(":3")
-        rc, out, err = await asyncio.to_thread(run, [OBF_SH] + (["--v3"] if v3 else []) + ["--show"], env=obf_env())
-        head = f"🛡 <b>AmneziaWG {primary_version()}</b>\n" if v3 else ""
-        return await show(c, f"{head}<code>{html.escape((out or err)[:3500])}</code>",
-                          kb([back("component:3" if v3 else "component:2")]))
     if d == "backup:run":
-        async with bot_jobs.activity(bot, c.message.chat.id):
-            return await archives.legacy_backup(c)
+        return await archives.archive_menu(c, "archive:save")
 
 
 @dp.message(F.document)
@@ -3360,46 +1383,11 @@ archives = BackupRestore(bot=bot, run=run, show=show, component_bundle=component
                         client_lock=CLIENT_SH_LOCK)
 
 
-# Compatibility with completion markers left by the previous bot.
-async def report_pending():
-    """После рестарта бота (перезагрузка сервера / обновление слоя) — отчитаться
-    о завершившихся фоновых операциях. Флаг reported ставится ТОЛЬКО после
-    успешной отправки: сразу после ребута сеть может быть не готова, поэтому
-    ждём и повторяем — иначе отчёт потеряется навсегда."""
-    st = read_status()
-    # (сообщение, каким флагом пометить после успешной отправки)
-    jobs = []
-    if st.get("awg_upd") == "ok" and not st.get("awg_reported"):
-        jobs.append(("✅ <b>AZ-Hub обновлён</b>, бот перезапущен. "
-                     "Клиенты и обфускация не менялись.",
-                     dict(awg_reported=True, awg_upd=None)))
-    elif st.get("awg_upd") == "fail" and not st.get("awg_reported"):
-        jobs.append(("❌ <b>Обновление AZ-Hub не удалось.</b> "
-                     "Лог: /var/log/az-awg-update.log",
-                     dict(awg_reported=True, awg_upd=None)))
-    if not jobs:
-        return
-    for text, flag in jobs:
-        sent = False
-        for attempt in range(30):                 # до ~5 минут ожидания сети
-            for admin in list(ADMINS):
-                if admin not in ADMINS:
-                    continue
-                try:
-                    await bot.send_message(admin, text, parse_mode="HTML")
-                    sent = True
-                except Exception:  # noqa: BLE001
-                    pass
-            if sent:
-                write_status_flag(**flag)          # помечаем ТОЛЬКО после отправки
-                break
-            await asyncio.sleep(10)
-
-
 async def main():
     from aiogram.types import BotCommand
     dp.message.filter(private_admin)
     dp.callback_query.filter(private_admin)
+    bot_admins.install_guards(dp, bot, is_admin)
     if hub_script().is_file():
         try:
             await hub_call("repair-quic")
@@ -3408,11 +1396,17 @@ async def main():
     await bot.set_my_commands([BotCommand(command="start", description="Меню")])
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}")
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
-    asyncio.create_task(report_pending())
-    await dp.start_polling(bot)
+    reporter = asyncio.create_task(bot_updates.report_pending(bot, ADMINS))
+    scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.cancel()
+        reporter.cancel()
+        await asyncio.gather(scheduler, reporter, return_exceptions=True)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--update-worker"]:
-        sys.exit(asyncio.run(worker_main()))
+        sys.exit(asyncio.run(bot_updates.worker_main(bot, ADMINS, unit_active)))
     asyncio.run(main())

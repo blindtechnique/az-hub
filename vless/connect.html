@@ -7,11 +7,11 @@
 <title>Подключение VPN</title>
 <style nonce="@NONCE@">
 *{box-sizing:border-box}
-:root{color-scheme:light;--bg:#f1f5f9;--paper:#fff;--fg:#16253a;--dim:#50637a;--line:#d5dfe9;--brand:#135cbb;--soft:#e8f2ff;--button:#145dc1;--green:#08754b}
-@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101621;--paper:#192331;--fg:#f1f5fc;--dim:#adbed2;--line:#43546a;--brand:#90c4ff;--soft:#203c5c;--green:#77dbaf}}
+:root{color-scheme:light;--bg:#f3f5fa;--paper:#fff;--fg:#172038;--dim:#57617a;--line:#dce1ed;--brand:#5642c4;--soft:#eeebfd;--button:#614add;--green:#08754b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10121b;--paper:#1b1e2b;--fg:#f4f4ff;--dim:#b1b8cf;--line:#373c4e;--brand:#c0b5ff;--soft:#312a4c;--green:#77dbaf}}
 html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
-main{max-width:530px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
+main{max-width:660px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
 header,footer{padding:0 5px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
 .mark{flex:none;background:var(--button);color:white;border-radius:17px;padding:11px;display:flex}
@@ -52,60 +52,130 @@ footer{margin-top:16px}
 #status{color:var(--green)}
 #description{white-space:pre-wrap}
 #manual input{font-size:16px}
+.mark{background:linear-gradient(145deg,#978bff,var(--button) 65%);box-shadow:inset 0 1px 1px #ffffff57}
+.hero{position:relative;isolation:isolate;overflow:hidden;color:white;border:0;background:#262243;background:linear-gradient(114deg,#191932 2%,#30296b 65%,var(--button));margin-bottom:15px;box-shadow:0 6px 20px #11183b18}
+.hero::before,.hero::after{content:"";position:absolute;z-index:-1;pointer-events:none;width:90%;height:320%;right:-42%;top:-178%;border-radius:42%;transform:rotate(36deg);background:repeating-radial-gradient(ellipse at center,transparent 0 9px,#d2ccff44 10px,transparent 11px 15px);mask-image:linear-gradient(30deg,transparent 17%,black 73%)}
+.hero::after{right:-20%;top:-245%;transform:rotate(-30deg);opacity:.6}
+.hero p,.hero dt{color:#e4e3fa}
+.hero progress{appearance:none;display:block;margin-top:12px;border:0;border-radius:8px;overflow:hidden;height:6px;background:#ffffff36;color:#c6bbff}
+.hero progress::-webkit-progress-bar{background:transparent}
+.hero progress::-webkit-progress-value{background:#c6bbff;border-radius:8px}
+.hero progress::-moz-progress-bar{background:#c6bbff;border-radius:8px}
+.hero h2{margin:8px 0 2px;font-size:clamp(23px,5vw,34px);overflow-wrap:anywhere}
+.live{color:#b1ffda;font-size:14px;font-weight:650}
+.live::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#65efae;box-shadow:0 0 0 4px #65efae18;margin-right:9px}
+.hero dl{margin:15px 0 0;padding:12px 0 0;border:0;border-top:1px solid #ffffff3d}
+.hero dd{font-weight:650}
+.setup{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.setup label{font-size:20px;font-weight:700;margin:0}.setup select{width:auto;max-width:60%;min-width:0}
+.connection section{background:none;border:0;border-radius:0;padding:0}
+.connection .setup{padding-bottom:14px;border-bottom:1px solid var(--line)}
+.guide{margin:20px 0 0;padding:0;counter-reset:guide;list-style:none}
+.guide>li{position:relative;counter-increment:guide;padding:0 0 23px 42px}
+.guide>li:last-child{padding-bottom:0}
+.guide>li::before{content:counter(guide);position:absolute;left:0;top:0;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--soft);color:var(--brand);font-weight:700}
+.guide>li:not(:last-child)::after{content:"";position:absolute;left:14px;top:35px;bottom:5px;width:1px;background:var(--line)}
+.step{font-size:16px;line-height:30px;margin:0 0 5px}
+.install{display:inline-flex;align-items:center;min-height:44px;color:var(--brand);font-weight:600;text-underline-offset:3px}
+#apps button,#nativeChoices button{display:inline-flex;justify-content:center;align-items:center;gap:8px;min-height:54px}
+#apps button[aria-pressed=true],#nativeChoices button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--brand)}
+#apps button::before,.native-choice::before{content:"";display:inline-block;flex:none;width:30px;height:30px;border-radius:8px;background:var(--app-icon) center/cover no-repeat}
+.native-choice{display:flex;align-items:center;gap:10px}
+.native-choice{font-weight:600}
+#nativeSingle{margin:8px 0 12px}
+#nativeFiles .open{margin-top:12px}
+#nativeExpiry:empty,#nativeStatus:empty{display:none}
+/* App icons are embedded so opening a private page makes no third-party image request. */
+#apps button[value="happ"]{--app-icon:url("data:image/jpeg;base64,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")}
+#apps button[value="v2rayng"]{--app-icon:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAADVUlEQVR42u2ZTUgbQRTHzUdr0kgv6aWxLTaS0MRWPIkiGLD14CE3PSgIgjcFDx68BwQP4sWDFHMJoh6KFltNblEwEAVDQAQPigcPQsh3FBMSja/vLQkscbPZCmYnkoE/s5B9mf9vdmZ23k5DQ70wXABAhVLLLNVTjCtJDHWkdD/8G/Faj/qE+iiTqG29kDdR81i/QS09PDyE8vl8TE4VPCyRp4oQxR/v7+9/YiBgIDNKJpNOtKYoC1CcLNfX1+8QIExBWGexzmMtiwptZ6kz0Vdkf3//Pd9rKYCa6tPTU9Pd3V2iAJCXu+fJQwEgubW1ZeV7FQTw+XxmBIizCLC+vt4mFYDJJ7CysvK1DvBiAHK5nKAwpqIp/H/J8c8CkMlkYHp6GkZGRh4pGAyKmr+5uYHZ2VnB2ImJCQiFQs8PQCZMJhNQGF8KhQLcbndZ8/F4nDNK95XGNjU1gcfjqc4TSKfTMDw8DL29vdDa2ioJgHrWbreDUql8ZF6j0cDGxgY3tKo2B+gppFIpmJ+frwhweXkJfX19gua1Wi04nU5B81VZhRYXF0UBzs/PoaurS3DYkPmFhQVu8sq2jJYDoLF8cnICHR0dj4wXh43D4eAWBFnfA0IAZP7w8BAsFoug+cbGRpiZmYHb21v5X2SlANvb27C7uwtGo1HQvFqthsnJSTLExpu4FGBqagqam5sFzdMkHhsbg0Qiwc5Wgg8gJoIbHByEWCzG1l5IKsDAwMB/m2cGwGazQTgcZnM3Wgmgs7MTrq6u2N1OiwG0t7fDxcUF2/lAOQCr1QrHx8fsJzRCAGazGfx+f21kZKUALS0t4PV6ayel5AMYDAbY2dmprZy4CKDX67k9fc0l9QSg0+lgbW1NUj7MHMDy8jK4XK6yCQnzAJSVZbPZ+nehOsCL+biLb9AvrD6B1dXVb2IA3KHB5ubmh1wuF6UgVg440Bt9FIvNzc0ZyePe3p5a7IhJc3Z29os+dVAhELlKsW1a5QKBwG/0ppVyRqbq6elpOzo6+hOJROKYv6aQPkl1NVVsMxqNxg8ODv52d3fT8FFJPanUoj739/d/Hx8ft4+OjsoiavsHFvJSsfdLIYaGhl7jpQ71VmbpyMuTDt5psuDYeyWnyk7YemGk/AMQNSRAFiyYbQAAAABJRU5ErkJggg==")}
+#apps button[value="singbox"]{--app-icon:url("data:image/png;base64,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")}
+.native-choice[data-app="AmneziaVPN"]{--app-icon:url("data:image/png;base64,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")}
+.native-choice[data-app="AmneziaWG"]{--app-icon:url("data:image/png;base64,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")}
+.native-choice[data-app="WireGuard"]{--app-icon:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAA3NCSVQICAjb4U/gAAAIoklEQVRoge1ae1BU5xX/3Xt3l2UfsDyXheIjkFBBNEjEdmKgKnVKQXCU+EhqRrFTtTPJ9J9G4nR8ZXxWk+okmVobNbETiWl0UMcQMRoaNRQYStSEKAgoi5dd2GWBZR93797bPzbBywJG7r2GOOP5C873u9/5nf2+75zzPYgdRhMeZSHHm4BUeezAeMtjB8ZbHnkHFA+jU97l5vudHFgf4Ac4gAIUgEobRui08tqS3wHe5TbMyQkJDzOmp6fMnRuflKTW6ew0fau+/sLCha6BvtAQLWEIk8sc8TASmc9C/+LAgafnzwdFdbWboxPiYydODDTdrKkpX7qMaWulZLIrqwMs67J1+QAAHOAGUhcU/uHEx6RiyDhzfv82hYIFKIAHlCBJo1G0TfmmEMvytq4/mc2RCQngeYe1y9ljj5s8OYi9raODIMlSj+fqhQs9dGfMhMQv9ux1fFqhEPs7yjkCvHOAHehbVFWVlp09GsYzMEAQRIhGI1Tuz811fn6JjI4UYVTORUzotAql8mBOzl/dbqVaPSJGrdUC6Lhxs9vcTgAgSE2YPrmwsP6zz8RFdFmjEMt6HTY14OxxRJji7gNMSHkq4clkjuNcfX3boqK0gOgpJOcaYGxdxVVVU0eZP9erqq6ePt3f1sYMuAiKJEgypbCwuaJCD5ASprFsDjC2roKzZyekpfXbbPqoqOEAR6flq717w78zygPcl6dPUyClsIe8i5ix0D6AA/qAlWfOZObnBwEqD/zjwto1YRFRhEoll1G5ExnPs9bOgk8qkrNmsixriI0Nam+7evXQ9OkhwE8ykQWE573WTh/gBQreP5qz4ndB7T63+8jq33cc+0Ath2kqV6eX3sugcBbaN+DkAQJQATdOnmw3m6fn5xPkvSBJKZWZixczcaamD8tUkq3Ltoh9FtoFJL344pSihZHx8cpQtdfptLa01G3cvEGh+LPZHJWQIMTPX7tGHx199vli7bgvYt7r7XPYn92zZ87q1VqDYTjA2tZWtmLFr7ZsmTZ3blDTqV27vypdr5TAQaoDnK2HYT1rmppMycn3R14+fpwkyF8+XyxU8hy3iaJCo2IIhci5IGkN8B4v4+5/1eGIjI//QfCEtLSuO3ds9N3B0hoAQRBcYuLtD8sosTQkbSl7e+3rWls14eEPiJ+R95vGc+cGHA6hMnnWLJ8EDuId8Fno7H37jJMmDW/q6ezsbm8Hzw9vKtyw4XJZmVBjiI3lRJOQEoVcQM6KFUHK1oaGDzIyXAAB+IH8Y2Wzly0VAkI0mt7bd4QakqJEc4BoBzgLPaFooTYiQqhsbWh4OyMjShumD+zc/VzF8mX9Xda8l18WwijlEKOMx0OIIwFA9BTyAylFhUHKYxkZURr9vXMHitQZTRdfeaXXah3E8BxHDd3N2GlaykIU+S0HRAxNTH3d3U6A0OuCkBqgpaFh8N//VVbOKCoSAtqvXZOSTUU6wANBkdvHMCP2RQB+33dhhmPZm5XnE6dMEQJqS9YotOJPWUQ6QAJOwcQAEBEbywDDIw8DDOa446WlS3fvErbebWrqh0/KaZdIByigrbp6SEcKRf7Ro/3WTnD3oqLfQk9a/kJCSorDav1ow4bi7duFVR2AT3fuChXH4HsRW0rwfK+1c5vPF3RqUn3iRPnixSpAHRHl77GpDFGLzn3S/GV1THJy5m/zgvporqs7MnOmbryKOa+Fzj9z5plh2y4At+rr38/MnLhy1ZQFBYlpaT9LSRmOcfX17QgP10RGE0qlOAIBER8AVJEx5QUF04edoNy+dr3lvzWv9ji0hlFLDI/TuS88PBSkRPaQUkoQSoUaOLxylVD5+XvvsT7m1+vW3od9x82b5956S501i4eUGuJ7GhLLacZCJ7z0UsmhQwRFXTx8eNr8+UEbF6E47fa6U6eTsmYmpqb6fb4306YyTU2k8X4nSD8okhzgvQzjsLkBApj9xptTc+dNTE8fEdnZ2nrp0OFJs7KeKSgYVLr6+raFh+ujYyGhHJJUjXodtrzy8tes1tfdbp71jci+qbb27by8C/v2F7++VcgegCYsbHFFhafbOvyrBxeRI+C20KnrS5ds3xaI6xePHJm1aJEmbEhCbaqtPZaVxQJqgAO8QPH589PnzQvqagtBqCScFIkZAa+FnrFz59KdOwazUte33wax//o/XxzMylKGGTRGE2k0KYwmTWRMWW7uleMfBfX27MGDbI9NHHuIcICzWA3PZRetXz+ocfX2Tp49W4jx+3z/ysmOjI4lQu/lWUKpCDeaTi5d4rTbheAnMjPZsfMelDE74IF/0YG/B/7ubm9vvHLl3DvvxD/5lBDTVFenAkZcmjrgm0uXhJqIuDj/WEkIZMyJjAR4v798567a10oD37uBnFVDsoHdbB7thyGBXsuQVatSq0fYej6wjNkBtdH0bnq6EtBFG0GRAPwWmmUYISZEpx+NEwdohuY4P8v+2DuyUKNJYTQF2Ae6cAwtrZMynnaP8q0XeGLGDKGmv6dnHHZkQlEAbfX1Qo0hLm727t1uCx2E9Fron6/7oykpSag0NzZK2dXLcrTI+By2jcO2Mie2bq3dtEkDEAAPeICkVSUl7/4TxJAps++57IHL1WRstDjr8hyvuy30kpEuJ+nm5quVlT3mjrDYmNQ5cyZNmxYEaG9sPJCaKmVLII8DvNfLOOx/YRhqjOXx3rSp3hvN4i5YAyLPaxUiJIQCDq9ePaav/r1x08A3X0thDxkvOEid3nHlcktHR8aCBUGzfET5ePPm61u3hkgef5mvmFgLTQEvXLs+cWraaJjOlpZjy5b319aofoJXTKROD56o3v+3xpqaEJNJrdGoNRoQBHi+326/VV9/auOmipIS8q5FIeGBh1AeynMbAJyFZgAW4IBAfA28eVLKdz8ZkIfyYgsAaTSN/FhCdkM/ipWHKI8dGG957MB4yyPvwP8B0fkqn6/STuIAAAAASUVORK5CYII=")}
+.native-choice[data-app="OpenVPN Connect"],.native-choice[data-app="OpenVPN"]{--app-icon:url("data:image/png;base64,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")}
+@media(max-width:480px){#apps button,#nativeChoices button{flex-direction:column;gap:4px}.guide>li{padding-left:36px}.row button{min-width:0}.hero{padding:18px}}
+@media(prefers-reduced-motion:no-preference){button:active,.open:active{transform:translateY(1px)}}
 [hidden]{display:none!important}
+.head-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:none}
+.head-actions :is(a,button){width:auto;min-width:44px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:5px;border:1px solid var(--line);border-radius:11px;background:var(--paper);color:var(--fg);text-decoration:none;padding:7px 10px;font:600 14px/1 system-ui}
+.head-actions svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.shops a{border:1px solid var(--line);border-radius:10px;padding:7px 12px;text-decoration:none}.shops a:hover{background:var(--soft)}
+header h1{min-width:0}
+@media(max-width:480px){header{gap:9px}.support-text{display:none}}
+@media(max-width:360px){.setup{flex-wrap:wrap}.setup select{max-width:100%}}
 </style>
 <main>
 <header>
 <div class="mark"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M16 2 28 7v8c0 7-5 12-12 15C9 27 4 22 4 15V7Z"/><path d="m10 16 4 4 8-9"/></svg></div>
-<div><small>Подключение VPN</small><h1 id="title">AntiZapret</h1><small id="client" hidden></small><p id="description" hidden></p></div>
+<h1 id="title">AntiZapret</h1>
+<div class="head-actions">
+<button id="language" type="button" aria-label="Switch to English" title="Switch to English"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h12M9 2v3M5 8c1 3 4 6 8 8M13 5c-1 5-4 9-9 12m10 4 4-11 4 11m-7-3h6"/></svg><span id="langCode">RU</span></button>
+<a id="support" hidden target="_blank" rel="noopener noreferrer" aria-label="Поддержка" title="Поддержка"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.5 10 10 0 0 1-4-.8L3 21l1.5-4.9A8 8 0 0 1 3 11.5a9 9 0 0 1 18 0Z"/><path d="M8 11h.01M12 11h.01M16 11h.01"/></svg><span class="support-text" data-en="Support">Поддержка</span></a>
+</div>
 </header>
 <noscript>Включите JavaScript или запросите отдельную подписку у администратора.</noscript>
+<section class="hero">
+<span class="live" data-en="Access active">Доступ открыт</span><h2 id="client" hidden></h2><p id="description" hidden></p>
+<p id="deadline"></p>
+<dl><div><dt id="balanceLabel" data-en="Data remaining">Остаток квоты</dt><dd id="balance"></dd></div>
+<div id="spentRow" hidden><dt data-en="Data used">Использовано</dt><dd id="spent"></dd></div></dl>
+<progress id="totalMeter" aria-label="Расход квоты" hidden></progress>
+</section>
+<section class="connection"><div class="setup"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
 <section id="picker" hidden>
-<label for="bundle">Выберите подключение</label><select id="bundle"></select>
+<label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle"></select>
 </section>
 <section id="native" hidden>
 <h2 id="nativeTitle"></h2>
 <p id="nativeMode"></p>
 <p id="nativeExpiry"></p>
+<div class="label" id="nativeLabel" data-en="Application">Приложение</div>
+<div class="row" id="nativeChoices" role="group" aria-labelledby="nativeLabel"></div>
+<ol class="guide"><li><h3 class="step" data-en="Install the app">Установите приложение</h3>
+<div id="nativeSingle" class="native-choice" hidden></div>
+<div id="nativeInstall" class="row shops"></div>
+</li><li><h3 class="step" data-en="Add the profile">Добавьте профиль</h3>
 <div id="variants" hidden>
-<label for="variant">Маскировка AmneziaWG 3.1</label><select id="variant"></select>
-<p>Начните с выданного варианта. Если связь нестабильна, попробуйте другой. Все варианты используют один ключ, поэтому подключайте только один одновременно.</p>
+<label for="variant" data-en="AmneziaWG 3.1 obfuscation">Маскировка AmneziaWG 3.1</label><select id="variant"></select>
+<p data-en="Start with the issued variant. If the connection is unstable, try another. All variants share one key, so use only one at a time.">Начните с выданного варианта. Если связь нестабильна, попробуйте другой. Все варианты используют один ключ, поэтому подключайте только один одновременно.</p>
 </div>
 <div id="nativeApp" hidden>
-<a class="open" id="nativeOpen" rel="noreferrer">Открыть в AmneziaVPN</a>
-<button id="nativeCopy">Скопировать ключ</button>
+<a class="open" id="nativeOpen" rel="noreferrer" data-en="Open in AmneziaVPN">Открыть в AmneziaVPN</a>
+<button id="nativeCopy" data-en="Copy key">Скопировать ключ</button>
 <input id="nativeKey" aria-label="Ключ AmneziaVPN" readonly hidden autocomplete="off" spellcheck="false">
 <p id="nativeStatus" role="status"></p>
 </div>
 <div id="nativeFiles"></div>
-<button id="nativeToggle" aria-controls="nativeQR" aria-expanded="false" hidden>Показать QR</button>
+<button id="nativeToggle" aria-controls="nativeQR" aria-expanded="false" hidden data-en="Show QR">Показать QR</button>
 <div id="nativeQR" hidden><img id="nativeCode" alt="QR-код конфигурации"></div>
 <p id="nativeHelp" role="status"></p>
+</li><li><h3 class="step" data-en="Connect">Подключитесь</h3><p id="nativeConnectHint"></p></li></ol>
 </section>
 <section id="panel" hidden>
-<dl>
-<div><dt>Доступ</dt><dd id="expires"></dd></div>
-<div><dt id="usageLabel">Трафик</dt><dd id="usage">Без лимита</dd></div>
-<progress id="meter" aria-label="Расход лимита" hidden></progress>
-</dl>
-<div class="label" id="appLabel">Приложение</div>
+<p id="profileRule" hidden></p>
+<div class="label" id="appLabel" data-en="Application">Приложение</div>
 <div class="row" id="apps" role="group" aria-labelledby="appLabel"></div>
-<label id="scopeLabel" for="scope">Профили</label><select id="scope"></select>
-<label id="transportLabel" for="transport">Транспорт</label><select id="transport"></select>
+<ol class="guide"><li><h3 class="step" data-en="Install the app">Установите приложение</h3>
+<div id="install" class="row shops"></div>
+</li><li><h3 class="step" data-en="Add the subscription">Добавьте подписку</h3>
+<label id="scopeLabel" for="scope" data-en="Profiles">Профили</label><select id="scope"></select>
+<label id="transportLabel" for="transport" data-en="Transport">Транспорт</label><select id="transport"></select>
 <p id="hint"></p>
-<a class="open" id="open">Добавить подписку</a>
-<div class="row"><button id="copy">Скопировать ссылку</button><button id="toggle" aria-controls="qr" aria-expanded="false">Показать QR</button></div>
+<a class="open" id="open" data-en="Add subscription">Добавить подписку</a>
+<div class="row"><button id="copy" data-en="Copy link">Скопировать ссылку</button><button id="toggle" aria-controls="qr" aria-expanded="false" data-en="Show QR">Показать QR</button></div>
 <div id="status" role="status"></div>
-<div id="manual" hidden><label for="url">Ссылка для ручного импорта</label><input id="url" readonly></div>
+<div id="manual" hidden><label for="url" data-en="Manual import link">Ссылка для ручного импорта</label><input id="url" readonly></div>
 <div id="qr" hidden><img id="code" alt="QR-код выбранной подписки"><p id="scan"></p></div>
-<p id="help"></p>
+<p id="help"></p></li><li><h3 class="step" data-en="Connect">Подключитесь</h3><p id="connectHint"></p></li></ol>
 <div id="download" hidden>
-<details><summary>Скачать JSON</summary>
+<details><summary data-en="Download JSON">Скачать JSON</summary>
 <div class="row" id="files"></div>
-<p>Файл для выбранного приложения. После изменения настроек его нужно скачать заново.</p></details>
+<p data-en="File for the selected app. Download it again after changing settings.">Файл для выбранного приложения. После изменения настроек его нужно скачать заново.</p></details>
 </div>
 </section>
-<footer>Это личная ссылка. Каждый, у кого она есть, может пользоваться вашим доступом.</footer>
+<section id="empty" role="status" hidden></section>
+</section>
+<footer data-en="Keep this link private. Anyone who has it can use your access.">Это личная ссылка. Каждый, у кого она есть, может пользоваться вашим доступом.</footer>
 </main>
 <script nonce="@NONCE@">
 const qrLibrary=(()=>{
@@ -119,9 +189,9 @@ const qrLibrary=(()=>{
  const page=/*@PAGE@*/null
  const el=id=>document.getElementById(id)
  const appNames={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box'}
- const entries={all:'Все доступные · выбор в приложении',tcp:'TCP REALITY',xhttp:'XHTTP REALITY',tls:'XHTTP TLS'}
- const modes={az:'AntiZapret',both:'AntiZapret + полный VPN',vpn:'Только полный VPN'}
- const hints={az:'Через VPN идут только выбранные сайты.',both:'В приложении можно переключаться между AntiZapret и полным VPN.',vpn:'Весь трафик внутри VPN идёт через сервер.'}
+ const entries=()=>({all:tr('Все доступные · выбор в приложении','All available · choose in the app'),tcp:'TCP REALITY',xhttp:'XHTTP REALITY',tls:'XHTTP TLS'})
+ const modes=()=>({az:'AntiZapret',both:tr('AntiZapret + полный VPN','AntiZapret + full VPN'),vpn:tr('Только полный VPN','Full VPN only')})
+ const hints=()=>({az:tr('Через VPN идут только выбранные сайты.','Only selected sites use the VPN.'),both:tr('В приложении можно переключаться между AntiZapret и полным VPN.','Switch between AntiZapret and full VPN in the app.'),vpn:tr('Весь трафик внутри VPN идёт через сервер.','All VPN traffic goes through the server.')})
  const unique=xs=>[...new Set(xs)]
  let revision=0,keyRevision=0
  const entry=el('transport'),mode=el('scope')
@@ -131,11 +201,136 @@ const qrLibrary=(()=>{
   el('description').hidden=false
  }
  if(page.client){
-  el('client').textContent='Профиль · '+page.client
+  el('client').textContent=page.client
   el('client').hidden=false
  }
  const bundles=page.bundles||[page]
+ const accountInfo=page.account
+ const displayedUntil=accountInfo?.until??(bundles.length===1&&bundles[0].format!=='ovpn'?bundles[0].expires:null)
  const picker=el('bundle')
+ const device=el('device')
+ const systems=['Android','iOS','Windows','macOS','Linux']
+ const preference=key=>{try{return localStorage.getItem('az-page-'+key)}catch{return null}}
+ const savedLanguage=preference('language')
+ let lang=['ru','en'].includes(savedLanguage)?savedLanguage:(/^en\b/i.test(globalThis.navigator?.language||'')?'en':'ru')
+ const tr=(ru,en)=>lang==='en'?en:ru
+ let lastApp=preference('app')
+ function remember(key,value){try{localStorage.setItem('az-page-'+key,value)}catch{}}
+ function tap(){
+  if(!globalThis.matchMedia?.('(any-pointer: coarse)').matches||
+     globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches)return
+  try{navigator.vibrate?.(10)}catch{}
+ }
+ function detectOS(){
+  const nav=globalThis.navigator||{},ua=nav.userAgent||'',hint=nav.userAgentData?.platform||'',platform=nav.platform||''
+  if(/iPhone|iPad|iPod/i.test(ua+' '+platform)||(/^Mac/i.test(platform)||/Macintosh/i.test(ua))&&nav.maxTouchPoints>1)return 'iOS'
+  for(const signal of [hint,ua,platform]){
+   if(/Android/i.test(signal))return 'Android'
+   if(/iOS/i.test(signal))return 'iOS'
+   if(/Win32|Win64|Windows/i.test(signal))return 'Windows'
+   if(/MacIntel|Macintosh|Mac OS|macOS/i.test(signal))return 'macOS'
+   if(/Linux/i.test(signal))return 'Linux'
+  }
+  return ''
+ }
+ function size(n){
+  let i=0
+  while(n>=1024&&i<4){n/=1024;i++}
+  return n.toLocaleString((lang==='en'?'en-US':'ru-RU'),{maximumFractionDigits:1})+' '+[tr('Б','B'),tr('КБ','KB'),tr('МБ','MB'),tr('ГБ','GB'),tr('ТБ','TB')][i]
+ }
+ const deadline=n=>n?tr('До ','Until ')+new Date(n*1000).toLocaleString((lang==='en'?'en-US':'ru-RU'),{dateStyle:'medium',timeStyle:'short'}):tr('Бессрочно','No expiry')
+ function showAccount(){
+  const individual=!page.account&&bundles.length===1
+  const profile=bundles[0],q=profile.usage
+  const account=page.account||(individual?{until:displayedUntil,limit:q?.limit,used:q?q.up+q.down:null}:{})
+  const {until,limit,used}=account
+  el('deadline').textContent=until==null?'':deadline(until)
+  el('balanceLabel').textContent=individual?tr('Квота подключения','Connection quota'):tr('Общий остаток','Data remaining')
+  el('balance').textContent=limit==null?(individual?tr('Без лимита','Unlimited'):tr('Нет данных','Unavailable')):limit?size(Math.max(0,limit-used)):tr('Без лимита','Unlimited')
+  if(used!=null){
+   el('spent').textContent=size(used)+(limit?tr(' из ',' of ')+size(limit):'')
+   el('spentRow').hidden=false
+   if(limit){
+    el('totalMeter').max=limit;el('totalMeter').value=Math.min(used,limit);el('totalMeter').hidden=false
+   }
+  }
+ }
+ const installers={
+  happ:{Android:'https://play.google.com/store/apps/details?id=com.happproxy',iOS:'https://www.happ.su/main',macOS:'https://www.happ.su/main',Windows:'https://github.com/Happ-proxy/happ-desktop/releases/latest',Linux:'https://github.com/Happ-proxy/happ-desktop/releases/latest'},
+  v2rayng:{Android:'https://github.com/2dust/v2rayNG/releases/latest'},
+  singbox:{Android:'https://sing-box.sagernet.org/clients/android/',iOS:'https://sing-box.sagernet.org/clients/apple/',macOS:'https://sing-box.sagernet.org/clients/apple/',Windows:'https://sing-box.sagernet.org/clients/desktop/',Linux:'https://sing-box.sagernet.org/clients/desktop/'}
+ }
+ const awgDownloads={Android:'amneziawg-android',iOS:'amneziawg-apple',macOS:'amneziawg-apple',Windows:'amneziawg-windows',Linux:'amneziawg-tools'}
+ const happAssets='https://github.com/Happ-proxy/happ-desktop/releases/latest/download/'
+ const sbAssets='https://github.com/SagerNet/sing-box/releases/download/v1.14.9/'
+ const amAssets='https://github.com/amnezia-vpn/amnezia-client/releases/download/5.1.1.10/AmneziaVPN_5.1.1.10_'
+ const play=id=>'https://play.google.com/store/apps/details?id='+id
+ const packages={
+  happ:{
+   iOS:[['App Store · RU (NetTrace Pro)','https://apps.apple.com/ru/app/nettrace-pro/id6836293671'],['App Store · Global','https://apps.apple.com/us/app/happ-proxy-utility/id6504287215']],
+   Android:[['APK','https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk']],
+   Windows:[['EXE · x64',happAssets+'setup-Happ.x64.exe'],['EXE · ARM64',happAssets+'setup-Happ.arm64.exe']],
+   Linux:[['DEB · x64',happAssets+'Happ.linux.x64.deb'],['RPM · x64',happAssets+'Happ.linux.x64.rpm'],['DEB · ARM64',happAssets+'Happ.linux.arm64.deb'],['RPM · ARM64',happAssets+'Happ.linux.arm64.rpm']]},
+  v2rayng:{Android:[['APK · Universal','https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_universal.apk'],['GitHub Releases',installers.v2rayng.Android]]},
+  singbox:{Android:[['Google Play',play('io.nekohasekai.sfa')],['APK · Universal',sbAssets+'SFA-1.14.9-universal.apk']],
+   iOS:[['App Store','https://apps.apple.com/app/sing-box-mt/id6785326793']],
+   Windows:[['EXE · x64',sbAssets+'SFW-1.14.9-x64.exe'],['EXE · ARM64',sbAssets+'SFW-1.14.9-arm64.exe']]},
+  AmneziaVPN:{Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],Windows:[['EXE · x64',amAssets+'windows_x64.exe']]},
+  AmneziaWG:{Android:[['Google Play',play('org.amnezia.awg')],['APK','https://github.com/amnezia-vpn/amneziawg-android/releases/download/v3.1.20260814/AmneziaWG-3.1.202060814.apk']],iOS:[['App Store','https://apps.apple.com/app/id6478942365']]},
+  WireGuard:{Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],Windows:[['EXE','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
+  'OpenVPN Connect':{Android:[['Google Play',play('net.openvpn.openvpn')]],Windows:[['MSI','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
+ }
+ function showInstall(id,app,fallback){
+  const links=packages[app]?.[device.value]||[[tr('Скачать ','Download ')+(appNames[app]||app)+tr(' для ',' for ')+device.value,fallback]]
+  el(id).replaceChildren(...links.map(([label,href])=>{
+   const a=document.createElement('a')
+   a.className='install';a.textContent=label;a.href=href;a.target='_blank';a.rel='noopener noreferrer'
+   return a
+  }))
+ }
+ const staticLabels=new Map()
+ function translate(){
+  document.documentElement.lang=lang
+  for(const [node,ru] of staticLabels)node.textContent=tr(ru,node.dataset.en)
+  el('langCode').textContent=lang.toUpperCase()
+  el('language').title=tr('Switch to English','Переключить на русский')
+  el('language').setAttribute('aria-label',el('language').title)
+  el('support').title=tr('Поддержка','Support')
+  el('support').setAttribute('aria-label',el('support').title)
+  for(const [id,ru,en] of [['totalMeter','Расход квоты','Quota usage'],['nativeKey','Ключ AmneziaVPN','AmneziaVPN key']])el(id).setAttribute('aria-label',tr(ru,en))
+  el('code').alt=tr('QR-код выбранной подписки','QR code for the selected subscription')
+  el('nativeCode').alt=tr('QR-код конфигурации','Configuration QR code')
+ }
+ function init(){
+  for(const node of document.querySelectorAll('[data-en]'))staticLabels.set(node,node.textContent)
+  translate()
+  if(page.support){
+   try{
+    const url=new URL(page.support)
+    if(url.protocol==='https:'&&!url.username&&!url.password){el('support').href=url.href;el('support').hidden=false}
+   }catch{}
+  }
+  document.addEventListener('change',event=>{if(event.target.matches('select'))tap()})
+  document.addEventListener('click',event=>{
+   if(event.target.closest('#apps button,#nativeChoices button,#toggle,#nativeToggle,#open,#nativeOpen'))tap()
+  })
+  device.replaceChildren(...systems.map(s=>new Option(s,s)))
+  const saved=preference('os')
+  device.value=detectOS()||(systems.includes(saved)?saved:systems[0])
+  el('language').onclick=()=>{
+   const selected={scope:mode.value,transport:entry.value,variant:el('variant').value}
+   lang=lang==='ru'?'en':'ru'
+   remember('language',lang);tap();translate()
+   showAccount()
+   select(bundles[Number(picker.value)||0],selected)
+  }
+  device.onchange=()=>{
+   remember('os',device.value)
+   select(bundles[Number(picker.value)||0])
+  }
+  showAccount()
+  select(bundles[0])
+ }
  if(bundles.length>1){
   picker.replaceChildren(...bundles.map((b,i)=>new Option(b.label,String(i))))
   el('picker').hidden=false
@@ -192,7 +387,7 @@ const qrLibrary=(()=>{
   el('nativeKey').value=''
   el('nativeStatus').textContent=''
  }
- async function loadKey(token){
+ async function loadKey(token,hasFile){
   clearKey()
   if(!token)return
   const current=keyRevision
@@ -202,26 +397,26 @@ const qrLibrary=(()=>{
    const key=await response.text()
    if(current!==keyRevision||!/^vpn:\/\/[A-Za-z0-9_-]+$/.test(key))return
    el('nativeOpen').href=key
-   el('nativeStatus').textContent='Если приложение не открылось, скопируйте ключ и вставьте его в AmneziaVPN.'
+   el('nativeStatus').textContent=tr('Если приложение не открылось, скопируйте ключ и вставьте его в AmneziaVPN.','If the app did not open, copy the key and paste it into AmneziaVPN.')
    el('nativeCopy').onclick=async()=>{
     try{
      await navigator.clipboard.writeText(key)
-     if(current===keyRevision)el('nativeStatus').textContent='Ключ скопирован. Вставьте его в AmneziaVPN.'
+     if(current===keyRevision){el('nativeStatus').textContent=tr('Ключ скопирован. Вставьте его в AmneziaVPN.','Key copied. Paste it into AmneziaVPN.');tap()}
     }catch{
      if(current!==keyRevision)return
      const field=el('nativeKey')
      field.value=key
      field.hidden=false
      field.select()
-     el('nativeStatus').textContent='Скопируйте выделенный ключ и вставьте его в AmneziaVPN.'
+     el('nativeStatus').textContent=tr('Скопируйте выделенный ключ и вставьте его в AmneziaVPN.','Copy the selected key and paste it into AmneziaVPN.')
     }
    }
    el('nativeApp').hidden=false
   }catch{
-   if(current===keyRevision)el('nativeHelp').textContent='Ключ AmneziaVPN недоступен. Скачайте файл .conf.'
+   if(current===keyRevision)el('nativeHelp').textContent=hasFile?tr('Ключ AmneziaVPN недоступен. Скачайте файл .conf.','AmneziaVPN key unavailable. Download the .conf file.'):tr('Не удалось загрузить ключ AmneziaVPN. Обновите страницу.','Could not load the AmneziaVPN key. Refresh the page.')
   }
  }
- function select(page){
+ function select(page,selected={}){
   clearKey()
   revision++
   el('panel').hidden=true
@@ -232,67 +427,114 @@ const qrLibrary=(()=>{
   el('code').removeAttribute('src')
   el('qr').hidden=true
   el('url').value=''
-  if(page.file){
+  el('open').removeAttribute('href')
+  el('files').replaceChildren()
+  el('apps').replaceChildren()
+  el('empty').hidden=true
+  if(page.file||page.amnezia?.['']){
    el('native').hidden=false
    el('nativeTitle').hidden=bundles.length>1
    el('nativeTitle').textContent=page.label
-   el('nativeMode').textContent=hints[page.mode]
-   el('nativeExpiry').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU'):''
+   el('nativeMode').textContent=hints()[page.mode]
    const openvpn=page.format==='ovpn'
-   const help=openvpn?'Импортируйте файл .ovpn в приложение OpenVPN.':'Импортируйте файл .conf в '+(page.format==='wg'?'WireGuard.':'AmneziaWG.')
+   el('nativeExpiry').textContent=!openvpn&&page.expires&&(!displayedUntil||page.expires<displayedUntil)?tr('Срок подключения · ','Connection expiry · ')+deadline(page.expires):''
+   const help=openvpn?tr('Импортируйте файл .ovpn в приложение OpenVPN.','Import the .ovpn file into OpenVPN.'):tr('Импортируйте файл .conf в ','Import the .conf file into ')+(page.format==='wg'?'WireGuard.':'AmneziaWG.')
    el('nativeHelp').textContent=help
    const link=document.createElement('a')
    link.className='open'
-   link.href=new URL(page.file,location.href).href
    link.download=''
-   link.textContent=openvpn?'Скачать .ovpn':'Скачать .conf'
-   el('nativeFiles').replaceChildren(link)
+   link.textContent=openvpn?tr('Скачать .ovpn','Download .ovpn'):tr('Скачать .conf','Download .conf')
+   el('nativeFiles').hidden=!page.file
+   el('nativeFiles').replaceChildren(...(page.file?[link]:[]))
    const toggle=el('nativeToggle')
+   const qrLabel=openvpn?tr('QR для скачивания .ovpn','QR to download .ovpn'):tr('Показать QR','Show QR')
    const variants=Object.entries(page.variants||{})
    el('variants').hidden=!variants.length
    const variant=el('variant')
-   const names={default:'Стандартный',testa:'Имитация QUIC',testb:'Имитация DNS',testc:'Случайный пакет'}
-   const issued=names[page.issued]?names[page.issued]+' · выданный вариант':'Выданный вариант'
-   variant.replaceChildren(new Option(issued,page.file),...variants.map(([k,v])=>new Option(names[k]||'Другой вариант',v)))
-   loadKey(page.amnezia?.[''])
-   variant.onchange=()=>{
+   const names={default:tr('Стандартный','Standard'),testa:tr('Имитация QUIC','QUIC imitation'),testb:tr('Имитация DNS','DNS imitation'),testc:tr('Случайный пакет','Random packet')}
+   const issued=names[page.issued]?names[page.issued]+tr(' · выданный вариант',' · issued variant'):tr('Выданный вариант','Issued variant')
+   variant.replaceChildren(new Option(issued,page.file||page.amnezia['']),...variants.map(([k,v])=>new Option(names[k]||tr('Другой вариант','Other variant'),v)))
+   if(selected.variant&&[...variant.children].some(o=>o.value===selected.variant))variant.value=selected.variant
+   const fileApp=openvpn?(device.value==='Linux'?'OpenVPN':'OpenVPN Connect'):page.format==='wg'?'WireGuard':'AmneziaWG'
+   const nativeApps=[]
+   if(page.amnezia?.[''])nativeApps.push('AmneziaVPN')
+   if(page.file)nativeApps.push(fileApp)
+   const savedNative=preference('native')
+   let nativeApp=nativeApps.includes(savedNative)?savedNative:nativeApps[0]
+   const single=nativeApps.length===1
+   const choices=el('nativeChoices')
+   el('nativeLabel').hidden=choices.hidden=single
+   el('nativeSingle').hidden=!single
+   el('nativeSingle').textContent=nativeApp
+   el('nativeSingle').setAttribute('data-app',nativeApp)
+   choices.replaceChildren(...(single?[]:nativeApps.map(name=>{
+    const button=document.createElement('button')
+    button.type='button';button.className='native-choice';button.value=name;button.textContent=name
+    button.setAttribute('data-app',name)
+    button.onclick=()=>{nativeApp=name;remember('native',name);updateNative()}
+    return button
+   })))
+   function updateNative(){
     revision++
-    link.href=new URL(variant.value,location.href).href
+    if(page.file)link.href=new URL(variant.value,location.href).href
     const preset=variants.find(([,token])=>token===variant.value)?.[0]||''
-    loadKey(page.amnezia?.[preset])
+    const amnezia=nativeApp==='AmneziaVPN'
+    for(const button of choices.children)button.setAttribute('aria-pressed',String(button.value===nativeApp))
+    loadKey(amnezia?page.amnezia?.[preset]:null,Boolean(page.file))
+    const nativeInstallers={
+     AmneziaVPN:'https://amnezia.org/downloads',WireGuard:'https://www.wireguard.com/install/',
+     'OpenVPN Connect':'https://openvpn.net/client/',OpenVPN:'https://openvpn.net/community/',
+     AmneziaWG:'https://github.com/amnezia-vpn/'+awgDownloads[device.value]
+    }
+    showInstall('nativeInstall',nativeApp,nativeInstallers[nativeApp])
+    el('nativeConnectHint').textContent=tr('В ','In ')+nativeApp+tr(' выберите добавленный профиль и включите подключение.',', select the new profile and connect.')
     el('nativeToggle').setAttribute('aria-expanded','false')
     el('nativeQR').hidden=true
     el('nativeCode').removeAttribute('src')
-    toggle.textContent='Показать QR'
-    el('nativeHelp').textContent=help
+    toggle.textContent=qrLabel
+    el('nativeHelp').textContent=amnezia?tr('Откройте ключ в AmneziaVPN.','Open the key in AmneziaVPN.'):help
    }
-   toggle.hidden=openvpn
-   toggle.textContent='Показать QR'
+   variant.onchange=updateNative
+   updateNative()
+   toggle.hidden=page.qr===false
    toggle.onclick=async()=>{
+    if(page.qr===false)return
     if(!el('nativeQR').hidden){
      el('nativeToggle').setAttribute('aria-expanded','false')
      el('nativeQR').hidden=true
-     toggle.textContent='Показать QR'
+     toggle.textContent=qrLabel
      return
     }
     const current=++revision
-    let failure="Не удалось загрузить конфиг. Обновите страницу и повторите попытку."
-    try{
-     const response=await fetch(link.href,{cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'})
-     if(!response.ok)throw Error()
-     const text=await response.text()
-     if(current!==revision)return
-     failure='Не удалось построить QR. '+help
-     const matrix=configQR(text)
-     if(!matrix){
-      el('nativeHelp').textContent='Конфиг слишком большой для одного QR. Скачайте .conf или откройте его в приложении.'
-      return
-     }
-     el('nativeHelp').textContent=help
+    const show=(matrix,instruction)=>{
+     el('nativeHelp').textContent=instruction
      el('nativeCode').src=matrix.toDataURL({scale:8,off:[255,255,255,255]})
      toggle.setAttribute('aria-expanded','true')
      el('nativeQR').hidden=false
-     toggle.textContent='Скрыть QR'
+     toggle.textContent=tr('Скрыть QR','Hide QR')
+    }
+    let failure=tr('Не удалось загрузить конфиг. Обновите страницу и повторите попытку.','Could not load the configuration. Refresh the page and try again.')
+    try{
+     if(openvpn){
+      show(qrLibrary.generate(link.href),tr('Отсканируйте камерой телефона, скачайте .ovpn и откройте файл в OpenVPN.','Scan with your phone camera, download the .ovpn file and open it in OpenVPN.'))
+      return
+     }
+     const appKey=nativeApp==='AmneziaVPN'
+     const preset=variants.find(([,token])=>token===variant.value)?.[0]||''
+     const resource=appKey?page.amnezia?.[preset]:variant.value
+     if(!resource)throw Error()
+     const response=await fetch(new URL(resource,location.href).href,{cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'})
+     if(!response.ok)throw Error()
+     const text=await response.text()
+     if(current!==revision)return
+     failure=appKey?tr('Ключ слишком большой для QR или недоступен. Используйте кнопку открытия или скопируйте ключ.','The key is too large for a QR code or is unavailable. Open the app directly or copy the key.'):tr('Не удалось построить QR. ','Could not generate the QR code. ')+help
+     if(appKey&&!/^vpn:\/\/[A-Za-z0-9_-]+$/.test(text))throw Error()
+     const matrix=appKey?qrLibrary.generate(text):configQR(text)
+     if(!matrix){
+      el('nativeHelp').textContent=tr('Конфиг слишком большой для одного QR. Скачайте .conf или откройте его в приложении.','The configuration is too large for one QR code. Download the .conf file or open it in the app.')
+      return
+     }
+     show(matrix,tr('Отсканируйте код в ','Scan the code in ')+nativeApp+'.')
     }catch{
      if(current===revision)el('nativeHelp').textContent=failure
     }
@@ -300,28 +542,22 @@ const qrLibrary=(()=>{
    return
   }
   const choices=[...(page.combined||[]),...page.choices]
-  const apps=Object.keys(appNames).filter(a=>choices.some(row=>row[0]===a))
-  let app=apps[0],scan=''
+  const apps=Object.keys(appNames).filter(a=>installers[a][device.value]&&(!page.hwid||a==='happ')&&choices.some(row=>row[0]===a))
+  if(!apps.length){
+   el('empty').textContent=tr('Для этой платформы в выданной ссылке нет подходящих приложений. Выберите другую платформу.','This link has no compatible apps for the selected platform. Choose another platform.')
+   el('empty').hidden=false
+   return
+  }
+  let app=apps.includes(lastApp)?lastApp:apps[0],scan=''
   el('apps').replaceChildren()
-  el('usageLabel').textContent='Трафик'
-  el('usage').textContent='Без лимита'
-  el('meter').hidden=true
   mode.replaceChildren()
   entry.replaceChildren()
-  el('expires').textContent=page.expires?'До '+new Date(page.expires*1000).toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'short'}):'Бессрочно'
-  function size(n){
-   let i=0
-   while(n>=1024&&i<4){n/=1024;i++}
-   return n.toLocaleString('ru-RU',{maximumFractionDigits:1})+' '+['Б','КБ','МБ','ГБ','ТБ'][i]
-  }
-  if(page.usage){
-   const {up,down,limit}=page.usage
-   el('usageLabel').textContent='Использовано'
-   el('usage').textContent=size(up+down)+' из '+size(limit)
-   el('meter').max=limit
-   el('meter').value=up+down
-   el('meter').hidden=false
-  }
+  const rules=[]
+  if(page.hwid)rules.push(tr('включена привязка устройства (HWID)','device binding (HWID) enabled'))
+  if(page.expires&&(!displayedUntil||page.expires<displayedUntil))rules.push(deadline(page.expires))
+  if(page.usage?.limit&&(bundles.length>1||accountInfo))rules.push(tr('остаток ','remaining data: ')+size(Math.max(0,page.usage.limit-page.usage.up-page.usage.down)))
+  el('profileRule').textContent=tr('Для этого подключения · ','For this connection · ')+rules.join(' · ')
+  el('profileRule').hidden=!rules.length
   function options(select,values,names,preferred){
    select.replaceChildren(...values.map(v=>new Option(names[v],v)))
    select.value=values.includes(preferred)?preferred:values[0]
@@ -329,8 +565,9 @@ const qrLibrary=(()=>{
   }
   function hideQR(){
    el('qr').hidden=true
+   el('code').removeAttribute('src')
    el('toggle').setAttribute('aria-expanded','false')
-   el('toggle').textContent='Показать QR'
+   el('toggle').textContent=tr('Показать QR','Show QR')
   }
   function update(){
    revision++
@@ -344,7 +581,7 @@ const qrLibrary=(()=>{
     const a=document.createElement('a')
     a.href=new URL(token,location.href).href
     a.download=''
-    a.textContent=(scope==='az'?'AntiZapret':'VPN (full)')+(kind?' · '+entries[kind]:'')+'.json'
+    a.textContent=(scope==='az'?'AntiZapret':'VPN (full)')+(kind?' · '+entries()[kind]:'')+'.json'
     return a
    }))
    el('download').hidden=!el('files').children.length
@@ -362,57 +599,64 @@ const qrLibrary=(()=>{
    scan=app==='singbox'?deep:raw
    el('url').value=raw
    el('open').href=deep
-   el('open').textContent='Открыть в '+appNames[app]
-   el('hint').textContent=hints[mode.value]+(entry.value==='all'?' Выберите транспорт в приложении после импорта.':'')
-   el('scan').textContent='Отсканируйте код в '+appNames[app]+'.'
-   el('help').textContent=app==='singbox'?'Если приложение не открылось, создайте удалённый профиль по ссылке или отсканируйте QR.':'Если приложение не открылось, добавьте подписку по ссылке. После импорта обновите её в приложении.'
+   el('open').textContent=tr('Открыть в ','Open in ')+appNames[app]
+   showInstall('install',app,installers[app][device.value])
+   el('connectHint').textContent=tr('В ','In ')+appNames[app]+tr(' выберите добавленный профиль и включите подключение.',', select the new profile and connect.')
+   el('hint').textContent=hints()[mode.value]+(entry.value==='all'&&!entry.hidden?tr(' Выберите транспорт в приложении после импорта.',' Choose a transport in the app after importing.'):'')
+   el('scan').textContent=tr('Отсканируйте код в ','Scan the code in ')+appNames[app]+'.'
+   el('help').textContent=app==='singbox'?tr('Если приложение не открылось, создайте удалённый профиль по ссылке или отсканируйте QR.','If the app did not open, add a remote profile using the link or scan the QR code.'):tr('Если приложение не открылось, добавьте подписку по ссылке. После импорта обновите её в приложении.','If the app did not open, add the subscription using the link, then refresh it in the app.')
   }
-  function chooseTransport(){
-   const kinds=choices.filter(([a,t,s])=>a===app&&s===mode.value).map(r=>r[1])
-   options(entry,kinds,entries,entry.value)
-   entry.hidden=kinds.length===1
+  function chooseTransport(preferred){
+   const rows=choices.filter(([a,t,s])=>a===app&&s===mode.value)
+   const kinds=unique(rows.map(r=>r[1]))
+   const group=rows.find(r=>r[1]==='all')
+   const transports=new Set(kinds.filter(kind=>kind!=='all'))
+   for(const [kind] of group?.[4]||[])transports.add(kind)
+   entry.hidden=kinds.length===1||transports.size<2
+   options(entry,kinds,entries(),entry.hidden&&group?'all':preferred||entry.value)
    el('transportLabel').hidden=entry.hidden
    update()
   }
-  function chooseApp(a){
+  function chooseApp(a,selection={}){
    app=a
+   lastApp=a
    entry.value=""
    for(const b of el('apps').children)b.setAttribute('aria-pressed',String(b.value===a))
    const scopes=unique(choices.filter(r=>r[0]===app).map(r=>r[2]))
-   options(mode,Object.keys(modes).filter(s=>scopes.includes(s)),modes,mode.value||'both')
+   options(mode,Object.keys(modes()).filter(s=>scopes.includes(s)),modes(),selection.scope||mode.value||'both')
    mode.hidden=scopes.length===1
    el('scopeLabel').hidden=mode.hidden
-   chooseTransport()
+   chooseTransport(selection.transport)
   }
   for(const a of apps){
    const b=document.createElement('button')
-   b.textContent=appNames[a];b.value=a;b.onclick=()=>chooseApp(a)
+   b.textContent=appNames[a];b.value=a;b.onclick=()=>{remember('app',a);chooseApp(a)}
    el('apps').append(b)
   }
   entry.onchange=update
-  mode.onchange=chooseTransport
+  mode.onchange=()=>chooseTransport()
   el('copy').onclick=async()=>{
    const current=revision
    try{
     await navigator.clipboard.writeText(el('url').value)
-    if(current===revision)el('status').textContent='Ссылка скопирована'
+    if(current===revision){el('status').textContent=tr('Ссылка скопирована','Link copied');tap()}
    }catch{
     if(current!==revision)return
     el('manual').hidden=false;el('url').select()
-    el('status').textContent='Скопируйте выделенную ссылку'
+    el('status').textContent=tr('Скопируйте выделенную ссылку','Copy the selected link')
    }
   }
   el('toggle').onclick=()=>{
    if(!el('qr').hidden){hideQR();return}
    try{el('code').src=qrLibrary.generate(scan).toDataURL({scale:8,off:[255,255,255,255]})}
-   catch{el('status').textContent='QR недоступен. Скопируйте ссылку.';return}
+   catch{el('status').textContent=tr('QR недоступен. Скопируйте ссылку.','QR unavailable. Copy the link.');return}
    el('qr').hidden=false
    el('toggle').setAttribute('aria-expanded','true')
-   el('toggle').textContent='Скрыть QR'
+   el('toggle').textContent=tr('Скрыть QR','Hide QR')
   }
-  chooseApp(app)
+  chooseApp(app,selected)
   el('panel').hidden=false
  }
- select(bundles[0])
+ init()
 })()
 </script>

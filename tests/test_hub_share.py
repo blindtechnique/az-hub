@@ -72,6 +72,68 @@ class Grants(unittest.TestCase):
         self.assertEqual(self.get(download), before)
         self.assertTrue(self.page(token)["bundles"])
 
+    def test_existing_grant_uses_card_balance_without_expanding_access(self):
+        import sqlite3
+        token = self.issue()
+        original = self.page(token)["bundles"]
+        path = self.root / hub.STORE
+        groups = hub.load(path)
+        group = groups[self.id]
+        # A second device belongs to the card, but this older grant contains
+        # only the original WG file. Its traffic counts; its key stays private.
+        other_key = base64.b64encode(bytes(range(32))).decode()
+        self.put("etc/wireguard/vpn.conf", "# Client = tablet\n[Peer]\nPublicKey = "+other_key+"\n")
+        group["refs"].append(hub.fingerprint("wg/vpn",other_key))
+        hub.save(path, groups)
+        with sqlite3.connect(path.parent / "stats.db") as db:
+            db.execute("CREATE TABLE totals(pubkey TEXT,rx_life INTEGER,tx_life INTEGER)")
+            db.executemany("INSERT INTO totals VALUES(?,?,?)",
+                           [(self.pub, 200, 320), (other_key, 100, 300), ("unrelated", 9000, 1000)])
+        self.assertEqual(self.page(token)["account"], dict(until=0,limit=0,used=920))
+        self.assertEqual(self.page(token)["bundles"],original)
+        group["access"] = dict(until=2_000_000_000,paused=False)
+        group["budget"] = dict(limit=10240,used=612,marks={},vless={})
+        hub.save(path, groups)
+        page = self.page(token)
+        self.assertEqual(page["account"], dict(until=2_000_000_000,limit=10240,used=612))
+        self.assertEqual(page["bundles"], [dict(b,expires=2_000_000_000) for b in original])
+        group["budget"]["used"] = 10240
+        hub.save(path, groups)
+        for value in (token, original[0]["file"]):
+            with self.assertRaises(ValueError):
+                self.get(value)
+
+    def test_legacy_page_account_requires_its_original_token(self):
+        import socket
+        import threading
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vless"))
+        self.addCleanup(sys.path.pop, 0)
+        import feed
+        self.issue()
+        path = self.root / hub.STORE
+        groups = hub.load(path)
+        group = groups[self.id]
+        group["budget"] = dict(limit=10240,used=824,marks={},vless={})
+        hub.save(path, groups)
+        token = "e" * 64
+        pages = {"/"+token: dict(_ref=group["refs"][0], expires=0)}
+        def lookup(key):
+            reader, writer = socket.socketpair()
+            with reader, patch.object(feed, "REGISTRY", path), patch.object(sys, "path", list(sys.path)):
+                worker = threading.Thread(target=feed.share_worker, args=(writer,False,None,False,pages))
+                worker.start()
+                reader.sendall(b"@" + key.encode())
+                reply = reader.makefile("rb")
+                with reply:
+                    body = reply.read()
+                worker.join()
+                return body
+        self.assertEqual(json.loads(lookup(token)),dict(limit=10240, used=824, until=0))
+        self.assertEqual(lookup("a"*64), b"")
+        group["access"] = dict(until=0,paused=True)
+        hub.save(path, groups)
+        self.assertEqual(lookup(token), b"closed")
+
     def test_attach_keeps_shared_scope_and_description(self):
         self.apply("describe","private")
         token = self.issue()
@@ -92,6 +154,17 @@ class Grants(unittest.TestCase):
         self.assertEqual(len(card["profiles"]),2)
         with self.assertRaises(ValueError):
             self.call("attach",arg,plan["confirm"])
+
+    def test_vless_bundle_uses_issued_scope_after_app_restriction(self):
+        row = dict(name="alex", source="vless", ref="ref")
+        # With only sing-box allowed, two different grants can both show only AZ.
+        pages = {"/"+scope: dict(_ref="ref", _scope=scope, client="alex", expires=0,
+                                 choices=[] if scope=="vpn" else [["singbox","tcp","az","scoped"]])
+                 for scope in ("az","both","vpn")}
+        for scope in pages:
+            digest, content, _ = share.source(self.root, row, "vless", scope[1:], pages)
+            self.assertEqual(digest, hub.fingerprint(scope))
+            self.assertEqual(content, pages[scope])
 
     def test_selection_replacement_and_detach(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf",self.raw)
@@ -126,6 +199,30 @@ class Grants(unittest.TestCase):
         self.apply("detach",self.cards()[0]["profiles"][-1]["ref"])
         self.assertIsNone(self.get(combined))
 
+    def test_reselect_only_present_profiles_of_partial_card(self):
+        vpn = self.put("etc/wireguard/vpn.conf",self.server.read_text())
+        self.put("root/antizapret/client/wireguard/vpn/vpn-alex.conf",self.raw.replace("10.29.0.0/16","0.0.0.0/0"))
+        self.apply("merge",next(c["id"] for c in self.cards() if c["id"] != self.id))
+        token = self.issue()
+        options = self.call("options")["options"]
+        missing = next(k for k,label in options.items() if "Полный VPN" in label)
+        store = self.root / hub.STORE
+        before = store.read_bytes()
+        vpn.unlink()
+        self.assertEqual(self.cards()[0]["missing"],1)
+        available = self.call("options")["options"]
+        self.assertEqual(set(available),set(options)-{missing})
+        with self.assertRaises(ValueError):
+            self.call("share",missing)
+        kept, = available
+        self.call("share",kept)
+        self.assertEqual(store.read_bytes(),before)
+        self.assertTrue(self.call("link")["url"].endswith(token))
+        replacement = self.issue(kept)
+        self.assertIsNone(self.get(token))
+        vpn.write_text(self.server.read_text())
+        self.assertEqual([b["mode"] for b in self.page(replacement)["bundles"]],["az"])
+
     def test_changed_file_identity_and_revoke(self):
         original = self.wg.read_bytes()
         token = self.issue()
@@ -149,6 +246,106 @@ class Grants(unittest.TestCase):
         self.assertIsNone(self.get(token))
         with self.assertRaises(ValueError):
             self.get("../etc/shadow")
+
+    def test_delivery_on_merged_card_with_missing_peer(self):
+        extra = self.put("etc/wireguard/vpn.conf",self.server.read_text())
+        self.put("root/antizapret/client/wireguard/vpn/vpn-alex.conf",self.raw.replace("10.29.0.0/16","0.0.0.0/0"))
+        self.apply("merge",next(c["id"] for c in self.cards() if c["id"] != self.id))
+        token = self.issue()
+        files = {bundle["mode"]:bundle["file"] for bundle in self.page(token)["bundles"]}
+        server = extra.read_bytes()
+        extra.unlink()
+        card, = self.cards()
+        self.assertEqual(card["missing"], 1)
+        ref = card["profiles"][0]["ref"]
+        rule = ref + ":wg:off"
+        self.assertEqual(self.call("wg-policy",ref)["supported"],["wg"])
+        plan = self.call("wg-policy",rule)
+        self.assertEqual((plan["before"],plan["after"]),(["wg"],[]))
+        self.assertTrue(self.get(files["az"]))
+        self.call("wg-policy",rule,plan["confirm"])
+        self.assertTrue(self.call("link")["url"].endswith(token))
+        self.assertIsNone(self.get(files["az"]))
+        self.assertIsNone(self.get(token))
+        for method in ("GET","HEAD"):
+            self.assertEqual(self.http_status(files["az"], method),404)
+        self.assertEqual(self.wg.read_text(),self.raw)
+        with self.assertRaises(ValueError):
+            self.call("wg-policy",rule,plan["confirm"])
+        extra.write_bytes(server)
+        self.assertEqual([b["mode"] for b in self.page(token)["bundles"]],["vpn"])
+        self.assertTrue(self.get(files["vpn"]))
+        self.assertEqual(self.http_status(files["vpn"],"GET"),200)
+        self.assertIsNone(self.get(files["az"]))
+        self.apply("detach",ref)
+        separated = next(card for card in self.cards() if card["profiles"][0]["ref"] == ref)
+        self.assertFalse(hub.request(self.root,"wg-policy",separated["id"],ref)["conf"])
+        self.apply("merge",separated["id"])
+        self.assertFalse(self.call("wg-policy",ref)["conf"])
+
+    def test_one_missing_of_three_preserves_other_download(self):
+        extra = self.put("etc/wireguard/vpn.conf",self.server.read_text())
+        self.put("root/antizapret/client/wireguard/vpn/vpn-alex.conf",self.raw)
+        third = ssl("genpkey","-algorithm","X25519","-outform","DER")
+        pub = ssl("pkey","-inform","DER","-pubout","-outform","DER",data=third)
+        with self.server.open("a") as out:
+            out.write("# Client = tablet\n[Peer]\nPublicKey = "+base64.b64encode(pub[-32:]).decode()+"\n")
+        raw = self.raw.splitlines()
+        raw[1] = "PrivateKey = "+base64.b64encode(third[-32:]).decode()
+        self.put("root/antizapret/client/wireguard/antizapret/antizapret-tablet.conf","\n".join(raw)+"\n")
+        peers = [card["id"] for card in self.cards() if card["id"] != self.id]
+        self.assertEqual(len(peers),2)
+        for peer in peers:
+            self.apply("merge",peer)
+        token = self.issue()
+        before = {b["file"] for b in self.page(token)["bundles"]}
+        self.assertEqual(len(before),3)
+        extra.unlink()
+        options = self.call("options")["options"]
+        self.assertEqual(len(options),2)
+        row = next(r for r in self.cards()[0]["profiles"] if r["name"] == "alex")
+        self.apply("wg-policy",row["ref"]+":wg:off")
+        remaining, = self.page(token)["bundles"]
+        self.assertIn(remaining["file"],before)
+        self.assertIn(b"PrivateKey = "+base64.b64encode(third[-32:]),self.get(remaining["file"])[1])
+        for blocked in before - {remaining["file"]}:
+            self.assertEqual(self.http_status(blocked,"GET"),404)
+
+    def test_missing_peer_identified_by_credential(self):
+        import sqlite3
+        token = self.issue()
+        group = hub.load(self.root/hub.STORE)[self.id]
+        old = hub.fingerprint("awg2/antizapret",self.pub)
+        group["refs"].append(old)
+        hub.save(self.root/hub.STORE,{self.id:group})
+        with sqlite3.connect(self.root/hub.STORE.parent/"stats.db") as db:
+            db.execute("CREATE TABLE peers(name TEXT,pubkey TEXT)")
+            db.execute("INSERT INTO peers VALUES('alex','another-credential')")
+        self.assertEqual(self.call("show")["missing_labels"],[])
+        with sqlite3.connect(self.root/hub.STORE.parent/"stats.db") as db:
+            db.execute("INSERT INTO peers VALUES('alex',?)",(self.pub,))
+        self.assertEqual(self.call("show")["missing_labels"],["AWG 2.0 · AntiZapret"])
+        self.assertTrue(self.call("link")["url"].endswith(token))
+
+    def http_status(self, token, method):
+        import socket
+        import threading
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"vless"))
+        try:
+            import feed
+        finally:
+            sys.path.pop(0)
+        client, server = socket.socketpair()
+        reader, writer = socket.socketpair()
+        resolve = share.resolve
+        with client, server, reader, patch.object(sys,"path",list(sys.path)), patch.object(share,"resolve",side_effect=lambda _,*a,**kw:resolve(self.root,*a,**kw)):
+            worker = threading.Thread(target=feed.share_worker,args=(writer,))
+            worker.start()
+            client.sendall(f"{method} /{token} HTTP/1.0\r\n\r\n".encode())
+            feed.Feed(server,("127.0.0.1",0),{"_share_channel":reader})
+            worker.join(timeout=8)
+            self.assertFalse(worker.is_alive())
+            return int(client.recv(256).split()[1])
 
     def test_revoke_missing_peer_before_restore(self):
         token = self.issue()
@@ -219,6 +416,41 @@ class Grants(unittest.TestCase):
             raw = get(bundle["variants"][preset] if preset else bundle["file"])[1]
             awg = export.decode_vpn_uri(uri)["containers"][0]["awg"]
             self.assertEqual(json.loads(awg["last_config"])["config"].encode(),raw)
+        ref = self.call("show")["profiles"][0]["ref"]
+        files = [bundle["file"], *bundle["variants"].values()]
+        self.apply("wg-policy",ref+":amnezia:off")
+        restricted, = json.loads(get(token)[1])["bundles"]
+        self.assertIs(restricted["qr"],False)
+        self.assertFalse("file" in restricted)
+        self.assertEqual(restricted["amnezia"],bundle["amnezia"])
+        self.assertTrue(all(get(k) is None for k in files))
+        self.assertTrue(all(get(k)[1].startswith(b"vpn://") for k in restricted["amnezia"].values()))
+        with patch("client_testa.new_initial",return_value=b"packet"):
+            token = self.issue()
+        self.apply("wg-policy",ref+":awg,amnezia:on")
+        capped, = json.loads(get(token)[1])["bundles"]
+        self.assertNotIn("file",capped)
+        self.assertFalse(capped["qr"])
+        item, = hub.load(self.root / hub.STORE)[self.id]["share"]["items"]
+        self.assertIsNone(get(item["file"]))
+        original_page = token
+        ids = self.call("options")["awg_options"]
+        for app in ("amnezia","awg"):
+            option = ",".join(ids) + ":" + app
+            with patch("client_testa.new_initial",return_value=b"packet"):
+                token = self.apply("share",option)["url"].rsplit("/",1)[1]
+            self.assertIsNone(get(original_page))
+            bundle, = json.loads(get(token)[1])["bundles"]
+            item, = hub.load(self.root / hub.STORE)[self.id]["share"]["items"]
+            for raw_token in (item["file"], *(v["token"] for v in item["variants"].values())):
+                key_token = hub.fingerprint("amnezia",raw_token)
+                allowed, denied = (key_token,raw_token) if app=="amnezia" else (raw_token,key_token)
+                self.assertIsNone(get(denied))
+                self.assertNotIn(denied,json.dumps(bundle))
+                self.assertTrue(get(allowed)[1])
+            self.assertEqual("file" in bundle,app=="awg")
+            self.assertEqual("amnezia" in bundle,app=="amnezia")
+            original_page = token
         self.apply("unshare")
         self.assertIsNone(get(link))
 
@@ -235,6 +467,12 @@ class Grants(unittest.TestCase):
         self.id = next(c["id"] for c in self.cards() if c["id"]!=self.id)
         token = self.issue()
         file = self.page(token)["bundles"][0]["file"]
+        self.assertEqual(self.page(token)["account"]["until"],0)
+        self.assertEqual(self.page(token)["bundles"][0]["expires"],0)
+        self.apply("access", "30")
+        page = self.page(token)
+        self.assertGreater(page["account"]["until"],0)
+        self.assertEqual(page["bundles"][0]["expires"],page["account"]["until"])
         self.assertEqual(self.get(file),("az-ovpn-alex.ovpn",path.read_bytes()))
         index.write_text(index.read_text().replace("V\t","R\t"))
         self.assertIsNone(self.get(token))

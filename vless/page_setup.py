@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 import management
+import home_site
 import page_style
 import subscription_port as https
 
@@ -24,6 +25,7 @@ TOOLS = Path("/opt/antizapret-awg")
 POLICY = Path("/etc/az-hub/page.json")
 BASE = Path("/etc/az-subscription/base")
 LOCATION = BASE.parent / "pages/az-hub.conf"
+GUIDE_INCLUDE = b"    include /opt/az-hub-page/[r]eading-unix.conf;\n"
 UNITS = Path("/etc/systemd/system")
 TEMPLATE = Path("/opt/antizapret-vless/current/subscription-tls.conf.in")
 SOCKET = "az-hub-page.socket"
@@ -83,15 +85,26 @@ def managed_site(base, body):
     expected = https.render(host, ports, int(tls[1]) if tls else 0, backend[1].decode() if backend else "")
     expected = https.shared_config(expected, host, backend[1].decode() if backend else "", mode)
     for version in (expected, expected.replace(b"        grpc_set_header X-Forwarded-For $remote_addr;\n", b"")):
-        if body in (version, https.without_page_includes(version)):
-            return version
+        for variant in (version, page_style.legacy_home(version)):
+            if body in (variant, https.without_page_includes(variant)):
+                return variant
     raise ValueError("Сайт nginx изменён вручную. Для своего nginx используйте --external-base")
+
+
+def guide_assets():
+    return {APP/"reading.conf": home_site.routes(),
+            APP/"reading-unix.conf": home_site.routes(private=True),
+            APP/"home_site.py": (SRC/"home_site.py").read_bytes(),
+            APP/"home-nginx.conf": (SRC/"home-nginx.conf").read_bytes()}
 
 
 def files(policy):
     result = {UNITS / SOCKET: (SOCKET_UNIT, 0o644),
               UNITS / "az-hub-page@.service": (SERVICE, 0o644)}
-    for name in ("page_server.py", "feed.py", "home.html", "home-stars.html", "home-clouds.html", "home-coffee.html", "connect.html", "lean-qr.js", "page_style.py"):
+    for name in ("page_server.py", "feed.py", *page_style.SITES, "connect.html", "lean-qr.js", "page_style.py"):
+        # Retain the baseline for --home --on to detect a hand-edited public.html.
+        if name in page_style.SITES and (APP/name).exists() and page_style.HOME.is_file() and page_style.read()["site"] == name:
+            continue
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
     for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_share.py", "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()
@@ -99,10 +112,11 @@ def files(policy):
         if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_share.py"):
             result[TOOLS/name] = (data, 0o755)
     result[APP/"nginx.conf"] = ((SRC/"page-nginx.conf").read_bytes(), 0o644)
-    home = (SRC/"home-nginx.conf").read_bytes()
-    result[APP/"home-nginx.conf"] = (home, 0o644)
+    result.update({k: (v, 0o644) for k, v in guide_assets().items()})
+    home = result[APP/"home-nginx.conf"][0]
     if policy["managed"]:
         result[LOCATION] = (result[APP/"nginx.conf"][0] + b"\n" + home, 0o644)
+        result[APP/"nginx.conf"] = (result[APP/"nginx.conf"][0] + b"\n" + GUIDE_INCLUDE, 0o644)
         result[https.SITE] = (managed_site(policy["base"], https.SITE.read_bytes()), 0o644)
         if TEMPLATE.exists():
             new = (SRC/"subscription-tls.conf.in").read_bytes()
@@ -221,26 +235,47 @@ def home_install(host="", *, plan=False):
             return
         run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port))
         policy = page_style.home_policy()
+    assets = managed_guide(policy)
+    assets.update({APP/name:(SRC/name).read_bytes() for name in page_style.SITES})
+    install_guide(assets, lambda: set_home(True), plan=plan)
+
+
+def managed_guide(policy):
     require(https.SITE.is_file(), "Проверьте управляемый HTTPS.")
     # A connection page already supplies the exact root location, even when
     # new links are disabled. Keep its include and its running socket intact.
     snippet = (SRC/"home-nginx.conf").read_bytes()
     combined = (SRC/"page-nginx.conf").read_bytes() + b"\n" + snippet
     require(not LOCATION.is_symlink() and (not LOCATION.exists() or
-            LOCATION.read_bytes() in (snippet, combined)), "Проверьте файл nginx для страниц AZ Hub.")
+            LOCATION.read_bytes() in (snippet, combined, page_style.legacy_home(snippet),
+                                      page_style.legacy_home(combined))), "Проверьте файл nginx для страниц AZ Hub.")
     site = https.SITE.read_bytes()
     updated = managed_site(policy["base"], site)
-    page_style.front_plan(urlsplit(policy["base"]).hostname, True, installing=True)
-    assets = {APP/name:(SRC/name).read_bytes() for name in
-              ("home-nginx.conf", *page_style.SITES)}
-    if not LOCATION.exists():
-        assets[LOCATION] = snippet
+    host = urlsplit(policy["base"]).hostname
+    before, after = page_style.front_plan(host, True, installing=True)
+    assets = guide_assets()
+    # On a shared port, even old VLESS versions already include this file.
+    # Home-only installations must not implicitly enable /connect/.
+    extra = APP/"nginx.conf"
+    page = (SRC/"page-nginx.conf").read_bytes()
+    current = extra.read_bytes() if extra.is_file() and not extra.is_symlink() else b""
+    require(current in (b"", GUIDE_INCLUDE, page, page + b"\n" + GUIDE_INCLUDE),
+            "Проверьте конфигурацию страницы подключения.")
+    assets[extra] = (page + b"\n" if current.startswith(page) else b"") + GUIDE_INCLUDE
+    if before and before != after and after and before == page_style.legacy_home(after):
+        assets[page_style.FRONT] = after
+    assets[LOCATION] = combined if LOCATION.exists() and LOCATION.read_bytes() in (
+        combined, page_style.legacy_home(combined)) else snippet
     if updated != site:
         assets[https.SITE] = updated
+    return assets
+
+
+def install_guide(assets, finish, *, plan=False):
     require(all(not path.is_symlink() and (not path.exists() or path.is_file()) for path in assets),
             "Проверьте файлы заглушки.")
     require(not APP.is_symlink() and (not APP.exists() or APP.is_dir()), "Проверьте каталог заглушки.")
-    if not (APP/"page_style.py").exists():
+    if not (APP/"page_style.py").exists() and not (APP/"home-nginx.conf").exists():
         require(all(not path.exists() or path.read_bytes() == data for path, data in assets.items()
                     if path.parent == APP), "Шаблоны заглушки изменены вручную.")
     if plan:
@@ -255,17 +290,17 @@ def home_install(host="", *, plan=False):
             if previous[path] is None or previous[path][0] != data:
                 management.replace(path,data,0o644)
                 changed.append(path)
-        if LOCATION in changed or https.SITE in changed:
+        if any(path.suffix == ".conf" for path in changed) and LOCATION in assets:
             run("nginx","-t")
             run("systemctl","reload","nginx")
-        set_home(True)
+        finish()
     except BaseException:
         for path in reversed(changed):
             if previous[path] is None:
                 path.unlink(missing_ok=True)
             else:
                 management.replace(path,*previous[path])
-        if LOCATION in changed or https.SITE in changed:
+        if any(path.suffix == ".conf" for path in changed) and LOCATION in assets:
             run("nginx","-t")
             run("systemctl","reload","nginx")
         raise
@@ -277,6 +312,43 @@ def set_home(enabled, current=None):
         request = dict(key="public", value=enabled)
         page_style.action(request)
         page_style.action(dict(request, apply=True, revision=current["revision"]))
+
+
+def refresh_home(policy):
+    """Refresh only an enabled, unmodified copy of the selected template."""
+    import fcntl
+    with page_style.CONFIG.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        settings = page_style.read()
+        require(settings["public"] and settings["site"] in page_style.SITES,
+                "Состояние заглушки изменилось. Повторите команду.")
+        template = APP / settings["site"]
+        public = page_style.HOME
+        require(not APP.is_symlink() and all(p.is_file() and not p.is_symlink() for p in (template, public)),
+                "Проверьте файлы заглушки.")
+        previous = template.read_bytes()
+        content = page_style.landing(settings)
+        if public.read_bytes() != previous:
+            print("Файл public.html отличается от шаблона. Оставлен без изменений.")
+            return
+
+        def finish():
+            undo = []
+            try:
+                page_style.update_public(content, undo)
+                if content != previous:
+                    management.replace(template, content, 0o644)
+            except BaseException:
+                page_style.restore_public(undo)
+                raise
+
+        if policy.get("managed"):
+            with open("/run/az-vless.lock", "a") as vless_lock:
+                fcntl.flock(vless_lock, fcntl.LOCK_EX)
+                install_guide(managed_guide(policy), finish)
+        else:
+            install_guide(guide_assets(), finish)
+            print("Для своего nginx проверьте настройки и перечитайте конфигурацию.")
 
 
 def home_main(argv):
@@ -313,7 +385,15 @@ def home_main(argv):
         if not active:
             page_style.action(dict(key="public",value=True))
         if not args.plan:
-            set_home(True)
+            if active and args.on:
+                refresh_home(policy)
+            elif not active and policy.get("managed"):
+                home_install(host)
+            elif not active:
+                install_guide(guide_assets(), lambda: set_home(True))
+                print("Для своего nginx проверьте настройки и перечитайте конфигурацию.")
+            else:
+                set_home(True)
             print("Заглушка включена ·", page_style.action({})["root"])
         return
     if args.plan or (not args.on and (not policy.get("base") or (policy.get("managed") and not https.SITE.exists()))):

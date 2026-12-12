@@ -400,6 +400,25 @@ def status(path, key):
     return dict(access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
 
 
+def scheduled_sync(root):
+    """Enforce immediately, then allow one normal timer interval during boot."""
+    result = sync(root)
+    if not result.get("errors") or root != Path("/") or not os.getenv("INVOCATION_ID"):
+        return result
+    try:
+        # is-system-running exits nonzero while the boot jobs are in progress.
+        state = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
+                               text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return result
+    if state not in ("initializing", "starting"):
+        return result
+    # sync() already wrote the error status and released its locks. Re-read all
+    # policies and cumulative counters, never replay a user's quota operation.
+    time.sleep(10)
+    return sync(root)
+
+
 def sync(root, command=run):
     path = root / registry.STORE
     report = path.parent/"access-status.json"

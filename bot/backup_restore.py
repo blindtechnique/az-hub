@@ -1,7 +1,6 @@
 """Telegram backup delivery and confirmed, two-stage recovery."""
 import asyncio
 import gzip
-import hashlib
 import html
 import json
 import os
@@ -82,7 +81,7 @@ class BackupRestore:
         self.client_lock = client_lock
         self._pending_restore = {}
 
-    async def send_hub_archive(self, c, path, digest, label="AZ-Hub"):
+    async def send_hub_archive(self, c, path, digest, label="AZ-Hub", *, permitted=None):
         size = path.stat().st_size
         count = (size + ARCHIVE_PART - 1) // ARCHIVE_PART
         if not count:
@@ -94,14 +93,14 @@ class BackupRestore:
                 if count > 1:
                     part = Path(tmp, f"{path.name}.part{i+1:03}")
                     await asyncio.to_thread(write_backup_part, source, part, min(ARCHIVE_PART, size - source.tell()))
-                if not self.private_admin(c):
+                if not (await permitted() if permitted else self.private_admin(c)):
                     raise PermissionError("Administrator access revoked")
                 caption = label + " · " + path.name
                 if count > 1:
                     caption += f" · часть {i+1} из {count}\nСоберите все части по порядку перед восстановлением."
                 caption += "\nВнутри приватные ключи. Храните копию в защищённом месте."
                 caption += "\nSHA256 всего архива\n<code>" + digest + "</code>"
-                await self.bot.send_document(c.from_user.id, FSInputFile(part, filename=part.name),
+                await self.bot.send_document(c if permitted else c.from_user.id, FSInputFile(part, filename=part.name),
                                         caption=caption, parse_mode="HTML", request_timeout=300)
                 if count > 1:
                     part.unlink()
@@ -124,14 +123,14 @@ class BackupRestore:
             raise ValueError("Не удалось подготовить инструкцию")
         return result.stdout.decode("utf-8")
 
-    async def send_guide(self, c, records, missing):
+    async def send_guide(self, c, records, missing, *, permitted=None):
         text = await asyncio.to_thread(self.recovery_guide, records, missing)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ("restore.txt" if set(records) == {"stock", "hub"} else "instructions.txt")
             path.write_text(text, encoding="utf-8")
-            if not self.private_admin(c):
+            if not (await permitted() if permitted else self.private_admin(c)):
                 raise PermissionError
-            await self.bot.send_document(c.from_user.id, FSInputFile(path, filename=path.name),
+            await self.bot.send_document(c if permitted else c.from_user.id, FSInputFile(path, filename=path.name),
                                     caption=("Сохраните restore.txt вместе с обоими архивами. Мастер сам проверит их при переносе."
                                              if path.name == "restore.txt" else "Инструкция для ручного восстановления."))
 
@@ -151,6 +150,23 @@ class BackupRestore:
             raise ValueError("archive")
         checksum = re.fullmatch(r"SHA256 ([0-9a-f]{64})", lines[-2]) if len(lines) >= 2 else None
         return path, checksum[1] if checksum else ""
+
+    async def scheduled(self, uid, permitted):
+        records = {}
+        try:
+            async with bot_jobs.maintenance:
+                for kind in ("stock", "hub"):
+                    if not await permitted():
+                        raise PermissionError
+                    records[kind] = await self.make_archive(kind)
+                    if not records[kind][1]:
+                        raise ValueError("Нет контрольной суммы")
+            for kind, (path, digest) in records.items():
+                await self.send_hub_archive(uid, path, digest, LABEL[kind], permitted=permitted)
+            await self.send_guide(uid, records, [], permitted=permitted)
+        finally:
+            for path, _ in records.values():
+                path.unlink(missing_ok=True)
 
     async def deliver(self, c, kinds):
         await self.show(c, "Готовлю копии. Дождитесь отчёта о доставке.", kb([back()]))
@@ -232,10 +248,9 @@ class BackupRestore:
                     "сертификации OpenVPN. Токен бота сохраните отдельно.")
             if available:
                 rows.extend([[("📦 Оба архива и инструкция", "archive:both")],
-                             [("Только AntiZapret", "archive:stock")], [("Только AZ-Hub", "archive:send")],
-                             [("Сохранить AZ-Hub только на VPS", "archive:create")]])
-            if not self.standalone_vless():
-                rows.append([("Прежний архив AWG", "backup:run")])
+                             [("Только AntiZapret", "archive:stock"), ("Только AZ-Hub", "archive:send")],
+                             [("Сохранить AZ-Hub только на VPS", "archive:create")],
+                             [("🕒 Расписание копий", "schedule:menu")]])
         else:
             text = ("<b>Восстановление</b>\nВыберите копию этого сервера. Сначала проверю файлы и покажу план. "
                     "Для переезда, старых неподписанных или зашифрованных копий скачайте инструкцию. Пароли в чат не отправляйте.")
@@ -250,25 +265,6 @@ class BackupRestore:
                 rows.append([("Прежний архив AWG", "archive:load:awg")])
             rows.append([("📄 Инструкция и переезд", "archive:guide")])
         return await self.show(c, text, kb(rows + [back()]))
-
-    async def legacy_backup(self, c):
-        if not self.private_admin(c):
-            return await self.show(c, "Получить ключи можно только в личном чате.", kb([back()]))
-        await self.show(c, "💾 Создаю бэкап…", kb([back()]))
-        async with bot_jobs.maintenance:
-            if not self.private_admin(c):
-                return
-            rc, out, _ = await bot_jobs.finish_in_thread(self.run, [BACKUP_SH, "backup", "--telegram"], timeout=300)
-        path = Path(out.splitlines()[-1].strip()) if out else Path()
-        if rc or not path.is_file() or path.is_symlink():
-            return await self.show(c, "Не удалось создать архив AWG.", kb([back()]))
-        try:
-            with path.open("rb") as stream:
-                digest = (await asyncio.to_thread(hashlib.file_digest,stream,"sha256")).hexdigest()
-            await self.send_hub_archive(c,path,digest,LABEL["awg"])
-        except RESTORE_ERRORS:
-            return await self.show(c, "Не удалось отправить архив AWG. Проверьте копию на VPS.", kb([back()]))
-        return await self.show(c, "✅ Бэкап отправлен.", kb([back()]))
 
     def drop_restore(self, uid, expected=None):
         task = self._pending_restore.get(uid)

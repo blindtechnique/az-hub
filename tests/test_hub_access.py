@@ -111,6 +111,29 @@ class Access(unittest.TestCase):
         self.assertNotIn("flush",calls[0])
         self.assertIn("access_checked",hub.request(self.root,"show",self.a))
 
+    def test_boot_sync_is_immediate_and_retries_only_once(self):
+        failure = {"errors": ["not ready"]}
+        success = {"errors": []}
+        for state, first, last, attempts in (
+                ("starting", failure, success, 2), ("starting", failure, failure, 2),
+                ("starting", success, failure, 1), ("running", failure, success, 1),
+                ("stopping", failure, success, 1)):
+            with self.subTest(state=state, first=first, last=last), \
+                    patch.dict(access.os.environ, INVOCATION_ID="lab"), \
+                    patch.object(access, "sync", side_effect=[first, last]) as sync, \
+                    patch.object(access.subprocess, "run") as run, patch.object(access.time, "sleep") as sleep:
+                run.return_value.stdout = state + "\n"
+                result = hub.request(Path("/"), "access-sync")
+                self.assertEqual(sync.call_count, attempts)
+                self.assertEqual(result, last if attempts == 2 else first)
+                self.assertEqual(sleep.call_count, attempts - 1)
+                if attempts == 2:
+                    sleep.assert_called_once_with(10)
+        with patch.dict(access.os.environ, INVOCATION_ID=""), patch.object(access, "sync", return_value=failure), \
+                patch.object(access.subprocess, "run") as run:
+            self.assertEqual(hub.request(Path("/"), "access-sync"), failure)
+            run.assert_not_called()
+
     def test_timer_and_isolated_cli(self):
         with patch.object(access,"run") as run:
             access.install_timer(self.root)
