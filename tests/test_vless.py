@@ -257,6 +257,33 @@ class Profiles(unittest.TestCase):
         self.assertFalse(upstream.snat_present(nat, "outside", "10.28.240.2", "0x4"))
         self.assertFalse(upstream.snat_present(nat + " -p udp", "warp-vpn", "10.28.240.2", "0x4"))
 
+    def test_warp_global_masked_rules(self):
+        for table, mark, mode, dev in (("1", 2, "az", "warp-antizapret"),
+                                       ("2", 4, "vpn", "warp-vpn")):
+            rule = dict(src="all", table=table, fwmark=hex(mark), fwmask="0x6")
+            route = dict(table=table, dst="default", dev=dev)
+            nat = f"-A POSTROUTING -s {self.c[mode]} -o {dev} -j MASQUERADE"
+
+            def run(*args):
+                if "rule" in args:
+                    return json.dumps([rule])
+                if "get" in args:
+                    self.assertIn(hex(mark), args)
+                    self.assertIn(upstream.addr(self.c, mode), args)
+                return json.dumps([route])
+
+            with self.subTest(mode=mode):
+                report = upstream.warp(run, self.c, [], nat)
+                self.assertEqual([p["mode"] for p in report["policies"]], [mode])
+                upstream.check_routes(run, self.c, n.DEV, report, mode)
+                with self.assertRaises(ValueError):
+                    upstream.check_routes(run, self.c, n.DEV, upstream.warp(run, self.c, [], ""), mode)
+                for other in ({"fwmark": hex(mark ^ 6)}, {"fwmask": "0x7"}, {"src": "10.0.0.0/8"}):
+                    with patch.dict(rule, other):
+                        self.assertFalse(upstream.warp(run, self.c, [], nat)["policies"])
+                with patch.dict(route, dev="eth0"):
+                    self.assertFalse(upstream.warp(run, self.c, [], nat.replace(dev, "eth0"))["policies"])
+
     def test_wrong_warp_route_is_visible(self):
         report = {"policies": [dict(mode="az", table="13335", mark="0x2",
                                    default_devices=["warp-antizapret"], snat_devices=["warp-antizapret"])]}
@@ -616,16 +643,16 @@ class Profiles(unittest.TestCase):
 
     def test_vless_pages_and_telegram_limits(self):
         users = {f"user{i:02}": dict(expires=0, expired=i == 20) for i in range(21)}
-        text, keyboard = bot.vl_page(users, 0)
+        text, keyboard = bot.vless_clients.vl_page(users, 0)
         self.assertIn("активны 20", text)
         self.assertEqual([b.callback_data for b in keyboard.inline_keyboard[-2]],
                          ["vl:page:2", "vl:page:0", "vl:page:1"])
-        text, keyboard = bot.vl_page(users, 99)
+        text, keyboard = bot.vless_clients.vl_page(users, 99)
         self.assertIn("21–21", text)
         self.assertIn("срок истёк", keyboard.inline_keyboard[-3][0].text)
         self.assertEqual(keyboard.inline_keyboard[-2][-1].callback_data, "vl:page:0")
-        for key in bot.VL_FORMATS:
-            _, keyboard = bot.vl_transport_menu("x"*32, dict(transport=p.transports(self.u), custom=[]), key)
+        for key in bot.vless_clients.VL_FORMATS:
+            _, keyboard = bot.vless_clients.vl_transport_menu("x"*32, dict(transport=p.transports(self.u), custom=[]), key)
             for row in keyboard.inline_keyboard:
                 for button in row:
                     self.assertLessEqual(len(button.callback_data.encode()), 64)
@@ -1230,10 +1257,11 @@ class Profiles(unittest.TestCase):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), answer=AsyncMock(), delete=AsyncMock())
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=42))
         report = dict(options.summary(self.c), nonce="b"*32)
-        with patch.object(bot, "vl_call", AsyncMock(return_value=report)) as call, patch.object(bot, "kb", lambda x: x):
+        with patch.object(bot, "vl_call", AsyncMock(return_value=report)) as call:
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "future:sniffing:off"))
             call.assert_awaited_once_with("settings", "--sniffing", "off", "--prepare", "42")
-            self.assertIn("vl:save:", str(msg.answer.await_args.kwargs))
+            rows = msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([b.callback_data for row in rows for b in row], ["vl:save:" + "b"*32, "vl:settings"])
             self.assertNotIn(self.c["sid"], str(msg.answer.await_args))
             msg.chat.type = "group"
             asyncio.run(bot.vl_menu(cb, AsyncMock(), "save:" + "b"*32))

@@ -71,7 +71,7 @@ def shared_config(original, host, backend, mode):
                       "    set_real_ip_from unix:;\n    real_ip_header proxy_protocol;")
     web = web.replace("        if ($server_port != 443) { return 404; }\n", "")
     web = web.replace("    include /etc/az-subscription/pages/*.conf;",
-                      "    include /opt/az-hub-page/[n]ginx.conf;\n" + page_style.home_location())
+                      "    include /opt/az-hub-page/[n]ginx.conf;\n" + page_style.home_location(standalone=False))
     p.require(web.count("    listen ") == 1 and "listen unix:" in web and
               "real_ip_header proxy_protocol;" in web and "location ^~ /az-stream/" in web
               and "location = / {" in web and "$server_port" not in web,
@@ -122,6 +122,7 @@ def current(c):
     # Sites installed before independent connection pages have no optional includes.
     accepted = [expected, legacy]
     accepted += [without_page_includes(body) for body in (expected, legacy)]
+    accepted += [page_style.legacy_home(body) for body in accepted]
     p.require(url.port in ports and original in accepted,
               "Конфигурация nginx изменена вручную. Автоматическая смена отключена")
     return host, original, ports, tls

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess as sp
 import sys
 import tempfile
@@ -258,9 +259,31 @@ class Components(unittest.TestCase):
                     apply("public", True)
                     content = home.read_bytes()
                     seen.add(content)
-                    self.assertIn(b"<details>", content)
-                    self.assertNotIn(b"<script", content)
-                    self.assertNotIn(b"/connect/", content)
+                    self.assertEqual(content.count(b"<details>"), 3)
+                    self.assertIn(b'width=device-width', content)
+                    self.assertIn(b":focus-visible", content)
+                    # Local SVG paint servers (url(#sky1)) are part of the document.
+                    self.assertNotRegex(content.lower(), rb"<(?:script|iframe|form|object|embed)\b|\bsrc\s*=|@import")
+                    self.assertNotRegex(content.lower(), rb"/(?:connect|az)/|vless://|vpn://|tg://")
+                    links = re.findall(rb"""\bhref\s*=\s*["']([^"']*)["']""", content, re.I)
+                    self.assertIn(b"/favicon.svg", links)
+                    icon = self.root / "public-icon.svg"
+                    self.assertTrue(icon.read_bytes().startswith(b"<svg "))
+                    articles = {link for link in links if link.startswith(b"/read/")}
+                    self.assertEqual(len(articles), 3)
+                    pages = list(self.root.glob("public-*.html"))
+                    self.assertEqual(len(pages), 4)
+                    for link in articles | {b"/read/404"}:
+                        doc = (self.root / ("public-" + link.decode().split("/")[-1] + ".html")).read_bytes()
+                        self.assertIn(b'<a href="/">', doc)
+                        self.assertIn(b'role="img"', doc)
+                        self.assertNotRegex(doc.lower(), rb"<(?:script|iframe|form|object|embed)\b|\bsrc\s*=|@import")
+                        refs = set(re.findall(rb'href="([^"]+)"', doc))
+                        self.assertEqual(refs, (articles - {link}) | {b"/", b"#top", b"/favicon.svg"})
+                    anchors = [l for l in links if l not in articles and l != b"/favicon.svg"]
+                    for anchor in anchors + re.findall(rb'url\s*\(([^)]*)\)', content, re.I):
+                        self.assertTrue(anchor.startswith(b"#"))
+                        self.assertIn(b'id="' + anchor[1:] + b'"', content)
                     apply("accent", "#abc123")
                     apply("heading", "Private")
                     apply("reset", False)
@@ -271,6 +294,7 @@ class Components(unittest.TestCase):
                     self.assertEqual(home.read_bytes(), content)
                     apply("public", False)
                     self.assertFalse(home.exists())
+                    self.assertFalse(any(page.exists() for page in [icon, *pages]))
                     apply("public", True)
                     self.assertEqual(home.read_bytes(), content)
                     choose.assert_called_once_with(page_style.SITES)
@@ -291,7 +315,7 @@ class Components(unittest.TestCase):
                 destination.write(b"image")
             with patch.object(bot.bot, "download", create=True, new=AsyncMock(side_effect=download)) as fetch, \
                  patch.object(bot, "component_call", AsyncMock(return_value=dict(icon="cG5n"))) as call, \
-                 patch.object(bot, "style_plan", AsyncMock()) as plan:
+                 patch.object(bot.page_appearance.Appearance, "plan", AsyncMock()) as plan:
                 msg.from_user = SimpleNamespace(id=43)
                 await bot.style_icon(msg, state)
                 fetch.assert_not_called()
@@ -305,6 +329,94 @@ class Components(unittest.TestCase):
                     call.assert_awaited_with("icon", value="aW1hZ2U=")
                     plan.assert_awaited_with(msg, state, "icon", "cG5n")
                 self.assertEqual(msg.answer_photo.await_count, 2)
+        asyncio.run(exercise())
+
+    def test_back_during_icon_processing_preserves_next_prompt(self):
+        async def exercise():
+            owner = SimpleNamespace(id=42, type="private")
+            msg = SimpleNamespace(chat=owner, from_user=owner, photo=None,
+                                  document=SimpleNamespace(file_id="file", file_size=5),
+                                  answer=AsyncMock(), answer_photo=AsyncMock())
+            cb = SimpleNamespace(message=msg, from_user=owner, answer=AsyncMock())
+            state = AsyncMock()
+            data = {}
+            state.clear.side_effect = data.clear
+            state.get_data.side_effect = data.copy
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def component(op, **params):
+                if op == "icon":
+                    started.set()
+                    await release.wait()
+                    return dict(icon="cG5n")
+                self.assertEqual((op, params), ("appearance", {}))
+                return dict(settings=page_style.DEFAULT)
+
+            with (patch.object(bot, "component_call", side_effect=component),
+                  patch.object(bot.bot, "download", create=True, new=AsyncMock()),
+                  patch.object(bot, "show", AsyncMock()) as display):
+                cb.data = "style:icon"
+                await bot.on_cb(cb, state)
+                first = data["upload"]
+                upload = asyncio.create_task(bot.style_icon(msg, state))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    cb.data = display.await_args.args[2].inline_keyboard[-1][0].callback_data
+                    self.assertEqual(cb.data, "style:menu")
+                    await bot.on_cb(cb, state)
+                    cb.data = "style:icon"
+                    await bot.on_cb(cb, state)
+                    self.assertNotEqual(data["upload"], first)
+                finally:
+                    release.set()
+                    await upload
+                msg.answer_photo.assert_not_awaited()
+                msg.answer.assert_not_awaited()
+                self.assertEqual(data["style_field"], "icon")
+                self.assertNotIn("style_pending", data)
+        asyncio.run(exercise())
+
+    def test_stock_lists_edits_are_serialized_and_read_errors_keep_file(self):
+        async def exercise():
+            az = bot.antizapret_settings
+            path = self.root / "include-hosts.txt"
+            path.write_text("first\nold\n")
+            with (patch.object(az, "CONFIG", self.root),
+                  patch.object(bot, "show", AsyncMock()) as show,
+                  patch.object(bot, "standalone_vless", return_value=False),
+                  patch.object(bot, "_azcfg_edit", {}),
+                  patch.object(bot, "start_bg_unit") as start):
+                async def click(uid, action):
+                    user = SimpleNamespace(id=uid, type="private")
+                    msg = SimpleNamespace(chat=user, from_user=user, answer=AsyncMock())
+                    cb = SimpleNamespace(message=msg, from_user=user, data=action, answer=AsyncMock())
+                    await bot.on_cb(cb, AsyncMock())
+                    return msg
+
+                async def add(uid, text):
+                    msg = await click(uid, "azcfg:add:include-hosts")
+                    msg.text = text
+                    await bot.on_azcfg_input(msg, AsyncMock())
+                    return msg.answer.await_args.args[0]
+
+                await asyncio.gather(add(42, "alpha\n-old"), add(43, "beta\nfirst"))
+                self.assertCountEqual(path.read_text().splitlines(), ["first", "alpha", "beta"])
+                before = path.read_bytes()
+                with patch.object(Path, "read_text", side_effect=PermissionError("read failed")):
+                    self.assertIn("Не удалось записать", await add(42, "new"))
+                self.assertEqual(path.read_bytes(), before)
+                await click(42, "azcfg:add:include-hosts")
+                await click(42, "azcfg:menu")
+                self.assertNotIn(42, bot._azcfg_edit)
+                self.assertEqual(show.await_args.args[2].inline_keyboard[-1][0].callback_data, "component:list")
+                await click(42, "azcfg:clear:unknown")
+                self.assertFalse((self.root / "unknown.txt").exists())
+                await click(42, "azcfg:edit:include-hosts")
+                self.assertIn("alpha", show.await_args.args[1])
+                await click(42, "azcfg:clear:include-hosts")
+                self.assertEqual(path.read_bytes(), b"")
+                start.assert_not_called()
         asyncio.run(exercise())
 
     def test_owner_confirm_once_and_navigation(self):
@@ -348,20 +460,20 @@ class Components(unittest.TestCase):
                     self.assertEqual(buttons[-1][0].callback_data, "component:list")
                 call.return_value["settings"] = page_style.DEFAULT
                 call.reset_mock()
-                await bot.style_action(cb, state, "on")
+                await bot.appearance_panel().action(cb, state, "on")
                 self.assertFalse(call.await_args.kwargs.get("apply"))
                 key = "save:" + data["style_pending"][0]
                 cb.from_user = SimpleNamespace(id=43)
-                await bot.style_action(cb, state, key)
+                await bot.appearance_panel().action(cb, state, key)
                 self.assertEqual(call.await_count, 1)
                 cb.from_user = owner
-                await bot.style_action(cb, state, key)
+                await bot.appearance_panel().action(cb, state, key)
                 call.assert_any_await(
                     "appearance", key="public", value=True, revision="old", apply=True
                 )
-                self.assertEqual(call.await_count, 3)
-                await bot.style_action(cb, state, key)
-                self.assertEqual(call.await_count, 3)
+                self.assertEqual(call.await_count, 2)
+                await bot.appearance_panel().action(cb, state, key)
+                self.assertEqual(call.await_count, 2)
                 call.reset_mock()
                 call.side_effect = [
                     dict(kind="vless", value="example.org", digest="sha", text="plan"),

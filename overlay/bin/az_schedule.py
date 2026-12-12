@@ -197,9 +197,14 @@ def main(argv, root=Path("/")):
     cli = argparse.ArgumentParser(description="AZ Hub · консоль и расписания", allow_abbrev=False)
     options = cli.add_mutually_exclusive_group(required=True)
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
+    options.add_argument("--ovpn-events", choices=("status", "enable", "disable"),
+                         help="Итоговые счётчики OpenVPN при отключении")
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.ovpn_events:
+        import az_ovpn_events
+        return az_ovpn_events.main([args.ovpn_events])
     base = root / BASE.relative_to("/")
     tasks = Schedules(root / STATE.relative_to("/"))
     if args.menu:

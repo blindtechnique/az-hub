@@ -1,32 +1,68 @@
 <!doctype html>
-<html lang="ru"><meta charset="utf-8">
+<html lang="ru"><head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Как читать облака · Линия горизонта</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
+:root{--paper:#eff6f6;--ink:#153740;--line:#a5bfc4;--accent:#246478;--muted:#385862}
 *{box-sizing:border-box}
-body{margin:auto;padding:0 6%;max-width:1270px;background:var(--paper);color:var(--ink);font:17px/1.55 system-ui,sans-serif}
-header,footer,summary{display:flex;align-items:center;justify-content:space-between;gap:14px}
-header,footer{padding:23px 0;font-size:14px}
+html{scroll-padding-top:1rem}
+body{max-width:76rem;width:90%;margin:auto;background:var(--paper);color:var(--ink);
+  font:1.0625rem/1.58 system-ui,sans-serif;overflow-wrap:anywhere;hyphens:auto}
+header,footer,summary,header b,a{display:flex;align-items:center;gap:.65rem}
+header,footer,summary{justify-content:space-between}
+header,footer{flex-wrap:wrap;padding:.8rem 0;font-size:.9375rem}
 header{border-bottom:1px solid var(--line)}
-header b{letter-spacing:.14em;font-size:13px;text-transform:uppercase}
-a{color:inherit;text-underline-offset:4px}
-h1{font:normal clamp(41px,7vw,84px)/1.08 Georgia,serif;letter-spacing:-.035em;margin:clamp(36px,6vw,72px) 0 16px}
-main>p{max-width:690px;font-size:19px;margin:0 0 40px}
-section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px}
-svg{display:block;width:100%;height:auto}
-small{display:block;margin-top:18px;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);font-size:12px;font-weight:650}
-h2{font:normal 32px/1.14 Georgia,serif;margin:6px 0 15px}
-summary{border-top:1px solid var(--line);padding:14px 0;cursor:pointer;font-size:15px;font-weight:600;list-style:none}
+header b{font-size:.8125rem;letter-spacing:.105em;text-transform:uppercase;line-height:1.3}
+header svg{width:2rem;height:2rem;flex:none;color:var(--accent)}
+a{min-height:2.75rem;color:inherit;text-underline-offset:.25em;text-decoration-color:var(--accent)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.15rem}
+h1,h2{margin:0;font:normal 2rem/1.12 Georgia,serif;letter-spacing:-.03em;text-wrap:balance;hyphens:none}
+h1{font-size:clamp(2rem,1.35rem + 4.65vw,5.25rem);line-height:1.06;margin:clamp(1.75rem,5vw,4.5rem) 0 1rem}
+main>p{max-width:37em;margin:0 0 clamp(1.75rem,4vw,3rem);color:var(--muted);font-size:clamp(1rem,.95rem + .35vw,1.1875rem)}
+section{display:grid;gap:2rem;grid-template-columns:minmax(0,1fr)}
+article{min-width:0}
+article a{justify-content:space-between;font-size:1rem;font-weight:600;line-height:1.35;color:var(--accent);padding:.5rem 0}
+article svg{display:block;width:100%;height:auto;border-radius:.45rem}
+small{display:block;margin:1.05rem 0 .35rem;letter-spacing:.065em;text-transform:uppercase;
+  color:var(--accent);font-size:.8125rem;font-weight:650}
+h2{font-size:clamp(1.65rem,1.2rem + 1.25vw,2.1rem);margin-bottom:1rem}
+summary{border-top:1px solid var(--line);min-height:3.375rem;padding:.7rem 0;cursor:pointer;font-size:1rem;font-weight:600;list-style:none}
 summary::-webkit-details-marker{display:none}
-summary:after{content:"+";font:24px Georgia}details[open] summary:after{content:"−"}
-details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px}
-:root{--paper:#eff6f6;--ink:#153740;--line:#acc4c9;--accent:#246478}svg{border-radius:48% 48% 5px 5px}header b:before{content:"◒ ";color:#277f96}h1{font-style:italic}
-@media(max-width:760px){section{grid-template-columns:1fr}header b{font-size:11px;letter-spacing:.06em}main>p{font-size:17px}h2{font-size:29px}}
+summary::after{content:"";flex:none;width:1.75rem;height:1.75rem;border-radius:50%;border:1px solid var(--line);
+  background:linear-gradient(currentColor,currentColor) center/12px 2px no-repeat,linear-gradient(currentColor,currentColor) center/2px 12px no-repeat;color:var(--accent)}
+details[open] summary::after{background-size:12px 2px,0 0}
+details[open] summary,summary:hover,a:hover{color:var(--accent)}
+details p{margin:0 0 .8em;max-width:42em}
+footer{border-top:1px solid var(--line);margin-top:clamp(2rem,5vw,4rem);color:var(--muted)}
+@media(max-width:35.99rem){
+  header,footer{padding:.5rem 0;gap:.25rem .6rem;font-size:.875rem}
+  header b{font-size:.75rem;letter-spacing:.06em;gap:.45rem}
+  header svg{width:1.6rem;height:1.6rem}
+  section{width:min(100%,26rem);margin:auto;gap:1.6rem}
+}
+@media(min-width:36rem) and (max-width:61.99rem){
+  article{display:grid;grid-template-columns:38% minmax(0,1fr);column-gap:5%;grid-template-rows:auto auto 1fr}
+  article svg{grid-row:1/4}
+  small{margin-top:.25rem}
+  article+article{border-top:1px solid var(--line);padding-top:2rem}
+}
+@media(min-width:62rem){
+  section{grid-template-columns:repeat(3,minmax(0,1fr));gap:0 clamp(1.25rem,2.5vw,2rem)}
+  @supports(grid-template-rows:subgrid){
+    article{display:grid;grid-row:span 4;grid-template-rows:subgrid}
+  }
+}
+@media(forced-colors:active){summary::after{content:"+";display:grid;place-items:center}details[open] summary::after{content:"−"}}
+article svg{border-radius:48% 48% .4rem .4rem}
+h1{font-style:italic}
 </style>
-<header id="top"><b>Линия горизонта</b><a href="#guide">Определитель</a></header>
-<main><h1>Как читать облака</h1><p>Карманный определитель для прогулок. Посмотрите, виден ли сквозь облако солнечный свет, есть ли у него чёткий край и какую часть неба оно занимает.</p>
+</head><body>
+<header id="top"><b><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 19H30M6 24H26M12 29H20M6 19a10 10 0 0 1 20 0M16 2V5M4 7L6 9M28 7L26 9"/></svg>Линия горизонта</b><a href="#guide">Определитель<span aria-hidden="true">↓</span></a></header>
+<main><h1>Как читать облака</h1><p>Виден ли сквозь облако солнечный свет? Рассмотрите его края и сравните с рисунками.</p>
 <section id="guide" aria-label="Определитель">
-<article>
+<article aria-labelledby="item-1">
 <svg viewBox="0 0 320 250" aria-label="Перистые" role="img">
 <defs><linearGradient id="air1" x2="0" y2="1"><stop stop-color="#3979ad"/><stop offset="1" stop-color="#fee7c0"/></linearGradient></defs>
 <rect width="320" height="250" fill="url(#air1)"/>
@@ -35,10 +71,11 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <path fill="#345962" d="M0 193Q75 191 179 225Q242 184 320 189V250H0Z"/>
 <path fill="#193943" d="M0 238Q75 208 149 230T320 211V250H0Z"/>
 </svg>
-<small>Верхний ярус · Cirrus</small><h2>Перистые</h2>
-<details><summary>Тонкие нити</summary><p>Белые волокна напоминают след кисти или птичье перо. Они состоят из ледяных кристаллов. На закате перистые облака ещё долго остаются освещёнными, когда земля уже в тени.</p></details>
+<small>Верхний ярус · Cirrus</small><h2 id="item-1">Перистые</h2>
+<div><details><summary>Тонкие нити</summary><p>Белые волокна напоминают след кисти или птичье перо. Они состоят из ледяных кристаллов. На закате перистые облака ещё долго остаются освещёнными, когда земля уже в тени.</p></details>
+<a href="/read/cirrus">Перистые облака на закате <span aria-hidden="true">→</span></a></div>
 </article>
-<article>
+<article aria-labelledby="item-2">
 <svg viewBox="0 0 320 250" aria-label="Кучевые" role="img">
 <defs><linearGradient id="air2" x2="0" y2="1"><stop stop-color="#3185bb"/><stop offset="1" stop-color="#cce8eb"/></linearGradient></defs>
 <rect width="320" height="250" fill="url(#air2)"/>
@@ -48,10 +85,11 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <path fill="#345962" d="M0 193Q75 191 179 225Q242 184 320 189V250H0Z"/>
 <path fill="#193943" d="M0 238Q75 208 149 230T320 211V250H0Z"/>
 </svg>
-<small>Нижний ярус · Cumulus</small><h2>Кучевые</h2>
-<details><summary>Башни с плоским основанием</summary><p>Сверху у такого облака отдельные выпуклости с яркими краями. Нижняя граница выглядит почти прямой. У небольших кучевых облаков в один день основания часто находятся примерно на одной высоте.</p></details>
+<small>Нижний ярус · Cumulus</small><h2 id="item-2">Кучевые</h2>
+<div><details><summary>Башни с плоским основанием</summary><p>Сверху у такого облака отдельные выпуклости с яркими краями. Нижняя граница выглядит почти прямой. У небольших кучевых облаков в один день основания часто находятся примерно на одной высоте.</p></details>
+<a href="/read/cumulus">Как растёт кучевое облако <span aria-hidden="true">→</span></a></div>
 </article>
-<article>
+<article aria-labelledby="item-3">
 <svg viewBox="0 0 320 250" aria-label="Слоистые" role="img">
 <defs><linearGradient id="air3" x2="0" y2="1"><stop stop-color="#8595a6"/><stop offset="1" stop-color="#f5debd"/></linearGradient></defs>
 <rect width="320" height="250" fill="url(#air3)"/>
@@ -60,8 +98,10 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <path fill="#345962" d="M0 193Q75 191 179 225Q242 184 320 189V250H0Z"/>
 <path fill="#193943" d="M0 238Q75 208 149 230T320 211V250H0Z"/>
 </svg>
-<small>Нижний ярус · Stratus</small><h2>Слоистые</h2>
-<details><summary>Сплошная пелена</summary><p>Серый слой закрывает небо от края до края. Отдельные клубы различить трудно. На холмах нижняя кромка иногда касается склонов. Под таким слоем бывает мелкая морось.</p></details>
+<small>Нижний ярус · Stratus</small><h2 id="item-3">Слоистые</h2>
+<div><details><summary>Сплошная пелена</summary><p>Серый слой закрывает небо от края до края. Отдельные клубы различить трудно. На холмах нижняя кромка иногда касается склонов. Под таким слоем бывает мелкая морось.</p></details>
+<a href="/read/stratus">Где заканчивается туман <span aria-hidden="true">→</span></a></div>
 </article>
 </section></main>
-<footer>Дневник погоды<a href="#top">Наверх ↑</a></footer></html>
+<footer>Дневник погоды<a href="#top">Наверх <span aria-hidden="true">↑</span></a></footer>
+</body></html>

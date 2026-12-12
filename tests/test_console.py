@@ -139,21 +139,21 @@ class Console(unittest.TestCase):
     def test_ovpn_status_v1_v2_v3_and_unavailable(self):
         log = self.root / "vpn-udp-status.log"
         with patch.multiple(awg_stats, OVPN_RUN=str(self.root), OVPN_STATUS_DIR=str(self.root)):
-            self.assertIsNone(bot.ovpn_sessions("sam"))
+            self.assertIsNone(asyncio.run(bot.profile_status.ovpn_sessions("sam")))
             log.write_text("OpenVPN CLIENT LIST\nROUTING TABLE\n")
-            self.assertEqual(bot.ovpn_sessions("sam"), [])
+            self.assertEqual(asyncio.run(bot.profile_status.ovpn_sessions("sam")), [])
             with patch.object(awg_stats, "OVPN_READABLE_STATUS", False):
-                self.assertIsNone(bot.ovpn_sessions("sam"))
+                self.assertIsNone(asyncio.run(bot.profile_status.ovpn_sessions("sam")))
             log.write_text("OpenVPN CLIENT LIST\nsam,1.2.3.4:5678,111,222,now\nROUTING TABLE\n")
-            self.assertEqual(bot.ovpn_sessions("sam")[0][3:], (222,111))
+            self.assertEqual(asyncio.run(bot.profile_status.ovpn_sessions("sam"))[0][3:], (222,111))
             for sep in (",","\t"):
                 log.write_text(("HEADER,CLIENT_LIST,Common Name,Real Address,Bytes Received,Bytes Sent,Connected Since\n"
                                 "CLIENT_LIST,sam,1.2.3.4:5678,111,222,now\nEND\n").replace(",",sep))
-                self.assertEqual(bot.ovpn_sessions("sam")[0][3:], (222,111))
+                self.assertEqual(asyncio.run(bot.profile_status.ovpn_sessions("sam"))[0][3:], (222,111))
             for value, dot in ((None,"⚪"), ([], "⚪"), ([("udp","1.2.3.4","now",222,111)],"🟢")):
                 c = self.card()
                 c["profiles"][0].update(service="ovpn", source="openvpn", name="sam", label="OpenVPN", certificate_record="V")
-                with patch.object(bot, "ovpn_sessions", return_value=value):
+                with patch.object(bot.profile_status, "ovpn_sessions", return_value=value):
                     body, markup = asyncio.run(bot.hub_card(c))
                 self.assertTrue(markup.inline_keyboard[0][0].text.startswith(dot + " OpenVPN"))
                 if value is None:

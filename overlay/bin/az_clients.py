@@ -826,7 +826,7 @@ def request(root, op, key="", arg="", confirm=""):
     if op == "access-prune":
         return access_module().prune(Path(root).resolve())
     if op == "access-sync":
-        return access_module().sync(Path(root).resolve())
+        return access_module().scheduled_sync(root)
     def execute(lock=None):
         quotas = {}
         inventory = inspect(root, quota_state=quotas if op == "show" else None,

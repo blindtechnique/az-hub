@@ -17,6 +17,7 @@ peer-pubkey с именем клиента (по комментарию '# name'
 Использование:
   awg_stats.py init
   awg_stats.py poll            # один опрос (запускать по таймеру/из бота)
+  awg_stats.py ingest-ovpn     # итог одной сессии из доверенного локального JSON на stdin
   awg_stats.py overview        # сводка по всем клиентам
   awg_stats.py client <name>   # детально по клиенту
   awg_stats.py client <name> vless  # оба режима одного клиента VLESS
@@ -37,6 +38,7 @@ from collections import namedtuple
 from datetime import datetime, timezone
 
 DB_PATH = os.environ.get("AWG_STATS_DB", "/opt/antizapret-awg/stats.db")
+OVPN_EVENTS_DB = "/opt/antizapret-awg/stats.db"
 AWG_DIR = os.environ.get("AWG_DIR", "/etc/amnezia/amneziawg")
 VLESS = "/usr/local/bin/az-vless"
 
@@ -537,6 +539,8 @@ def poll(dump_override: dict = None, *, fast=False, activity=None):
                     c.execute("""INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start)
                                  VALUES(?,?,?,?,?)""", (pk, now, entry["ip"], rx, tx))
                     new_ips.add(entry["ip"])
+    if DB_PATH == OVPN_EVENTS_DB:
+        collect_ovpn_finals()
     if fast:
         return missing
     for ip in new_ips:      # гео-резолв вне транзакции (свои соединения к БД)
@@ -548,6 +552,12 @@ OVPN_STATUS_DIR = os.environ.get("AWG_OVPN_STATUS_DIR", "/etc/openvpn/server/log
 OVPN_READABLE_STATUS = True
 OVPN_RUN = "/run/openvpn-server"
 OVPN_PKI = "/etc/openvpn/easyrsa3/pki"
+
+
+def ovpn_remote(value):
+    # OpenVPN 2.7 includes the transport in Real Address, unlike earlier
+    # status files and the trusted_ip / trusted_port disconnect fields.
+    return re.sub(r"^(?:tcp[46]?(?:-server)?|udp[46]?):", "", value, flags=re.I)
 
 
 def ovpn_rows(tunnel, text):
@@ -584,7 +594,7 @@ def ovpn_rows(tunnel, text):
                         break
                     except ValueError:
                         continue
-            yield dict(tunnel=tunnel,cn=cn,ip=remote.rsplit(":",1)[0].strip("[]"),remote=remote,
+            yield dict(tunnel=tunnel,cn=cn,ip=ovpn_remote(remote).rsplit(":",1)[0].strip("[]"),remote=remote,
                        rx=rx,tx=tx,since=epoch or since,cid=cid)
         except (KeyError,IndexError,ValueError,OverflowError):
             continue
@@ -639,7 +649,7 @@ def parse_openvpn_status(missing=None, *, readable=None):
     return out
 
 
-def ovpn_owners():
+def ovpn_owners(*, require_inventory=False):
     # Match the inventory's CA + certificate serial, never bind an old CN to a new key.
     from pathlib import Path
     import hashlib
@@ -647,6 +657,8 @@ def ovpn_owners():
         issuer = (Path(OVPN_PKI)/"ca.crt").read_text()
         lines = (Path(OVPN_PKI)/"index.txt").read_text().splitlines()
     except OSError:
+        if require_inventory:
+            raise
         return {}
     owners, seen = {}, {}
     for line in lines:
@@ -660,27 +672,35 @@ def ovpn_owners():
         seen[name] = seen.get(name,0)+1
         if fields[0]=="V":
             raw = json.dumps(["openvpn",[issuer,fields[3]]],separators=(",",":"))
-            owners.setdefault(name,[]).append(hashlib.sha256(raw.encode()).hexdigest())
-    return {name:(refs[0],seen[name]==1) for name,refs in owners.items() if len(refs)==1}
+            owners.setdefault(name,[]).append((hashlib.sha256(raw.encode()).hexdigest(), fields[3]))
+    return {name:(refs[0][0],seen[name]==1,refs[0][1]) for name,refs in owners.items() if len(refs)==1}
 
 
-def ovpn_samples(c, entries, now):
-    owners = ovpn_owners()
+def adopt_ovpn_owners(c, owners):
     # Adopt existing lifetime rows only when the certificate history is unambiguous.
     for pk, name in c.execute("SELECT pubkey,name FROM peers WHERE origin='openvpn' AND pubkey NOT IN (SELECT pubkey FROM ovpn_owner)"):
         if name in owners and owners[name][1]:
             c.execute("INSERT OR IGNORE INTO ovpn_owner VALUES(?,?)",(pk,owners[name][0]))
+
+
+def ovpn_samples(c, entries, now, *, owners=None):
+    live_poll = owners is None
+    if live_poll:
+        owners = ovpn_owners()
+        adopt_ovpn_owners(c, owners)
     seen = set()
     for entry in entries:
         name = entry["cn"]
         pk = f"ovpn:{entry['tunnel']}:{name}"
         if name in owners:
-            ref, unique = owners[name]
+            ref, unique, _ = owners[name]
             old = c.execute("SELECT ref FROM ovpn_owner WHERE pubkey=?",(pk,)).fetchone()
             if (old and old[0]!=ref) or (not old and not unique):
                 pk += ":"+ref
             c.execute("INSERT OR IGNORE INTO ovpn_owner VALUES(?,?)",(pk,ref))
-        session = json.dumps([pk,entry.get("remote",entry["ip"]),entry["since"]])
+        raw_remote = entry.get("remote", entry["ip"])
+        remote = ovpn_remote(raw_remote)
+        session = json.dumps([pk, remote, entry["since"]])
         cid = entry.get("cid","")
         if session in seen:
             continue
@@ -688,11 +708,20 @@ def ovpn_samples(c, entries, now):
         rx,tx = entry["rx"],entry["tx"]
         old = c.execute("SELECT rx,tx,cid FROM ovpn_sessions WHERE session=?",(session,)).fetchone()
         if old is None:
+            # First read after upgrading a live 2.7 session. A disconnect
+            # record can arrive before the first new management snapshot.
+            family = "6" if ":" in entry["ip"] else "4"
+            prefix = "tcp"+family+"-server:" if entry["tunnel"].endswith("-tcp") else "udp"+family+":"
+            legacy = json.dumps([pk, raw_remote if raw_remote != remote else prefix+remote, entry["since"]])
+            old = c.execute("SELECT rx,tx,cid FROM ovpn_sessions WHERE session=?", (legacy,)).fetchone()
+            if old:
+                c.execute("DELETE FROM ovpn_sessions WHERE session=?", (legacy,))
+        if old is None:
             # One-time handover of the last pre-upgrade snapshot. A new session starts at zero.
             prior = c.execute("SELECT last_rx,last_tx,last_handshake,endpoint FROM totals WHERE pubkey=?",(pk,)).fetchone()
             if prior and not c.execute("SELECT 1 FROM ovpn_started WHERE pubkey=?",(pk,)).fetchone():
                 since = str(entry["since"])
-                if prior[3]==entry["ip"] and (not since.isdigit() or int(since)<=prior[2]):
+                if ovpn_remote(prior[3] or "")==entry["ip"] and (not since.isdigit() or int(since)<=prior[2]):
                     old = (*prior[:2],"")
             c.execute("INSERT OR IGNORE INTO ovpn_started VALUES(?)",(pk,))
         if old and cid and old[2] and cid!=old[2]:
@@ -702,7 +731,102 @@ def ovpn_samples(c, entries, now):
         c.execute("INSERT OR REPLACE INTO ovpn_sessions VALUES(?,?,?,?,?)",
                   (session,max(rx,before_rx),max(tx,before_tx),cid or previous_id,now))
         yield pk,entry,max(0,rx-before_rx),max(0,tx-before_tx)
-    c.execute("DELETE FROM ovpn_sessions WHERE seen < ?",(now-172800,))
+    if live_poll:
+        c.execute("DELETE FROM ovpn_sessions WHERE seen < ?",(now-172800,))
+
+
+def apply_ovpn_final(c, event, owners):
+    """Reconcile a trusted disconnect with the last poll, never mark it online."""
+    import ipaddress
+
+    def number(field, maximum=2**63-1):
+        value = str(event.get(field, ""))
+        if not re.fullmatch("[0-9]{1,19}", value) or int(value) > maximum:
+            raise ValueError("Invalid OpenVPN counter")
+        return int(value)
+
+    if not isinstance(event, dict):
+        raise ValueError("Invalid OpenVPN record")
+    name, tunnel = event.get("common_name"), event.get("dev")
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", name)
+            or not isinstance(tunnel, str) or not re.fullmatch(r"(antizapret|vpn)-(tcp|udp)", tunnel)):
+        raise ValueError("Invalid OpenVPN profile")
+    serial = event.get("tls_serial_hex_0")
+    if (name not in owners or not isinstance(serial, str)
+            or not re.fullmatch(r"[a-fA-F0-9]{1,64}", serial.replace(":", ""))
+            or int(serial.replace(":", ""), 16) != int(owners[name][2], 16)):
+        raise ValueError("OpenVPN certificate mismatch")
+    ip = ipaddress.ip_address(str(event.get("trusted_ip") or event.get("trusted_ip6")))
+    port = number("trusted_port", 65535)
+    start = number("time_unix")
+    end = start + number("time_duration")
+    now = int(time.time())
+    # Never replay an event after the two-day session checkpoint retention.
+    if not port or not start or not now-86400 <= end <= now+5:
+        raise ValueError("Invalid OpenVPN disconnect time or port")
+    remote = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+    entry = dict(tunnel=tunnel, cn=name, ip=str(ip), remote=remote, since=str(start),
+                 rx=number("bytes_received"), tx=number("bytes_sent"))
+    day = datetime.fromtimestamp(end, timezone.utc).strftime("%Y-%m-%d")
+    (pk, _, rx, tx), = ovpn_samples(c, [entry], now, owners=owners)
+    if not (rx or tx):
+        return 0
+    c.execute("""INSERT INTO peers(pubkey,name,iface,origin,first_seen,last_seen)
+                 VALUES(?,?,?,'openvpn',?,?) ON CONFLICT(pubkey) DO UPDATE SET
+                 last_seen=max(last_seen,excluded.last_seen)""", (pk,name,tunnel,start,end))
+    c.execute("""INSERT INTO totals(pubkey,rx_life,tx_life) VALUES(?,?,?)
+                 ON CONFLICT(pubkey) DO UPDATE SET rx_life=rx_life+excluded.rx_life,
+                 tx_life=tx_life+excluded.tx_life""", (pk,rx,tx))
+    c.execute("""INSERT INTO daily(pubkey,day,rx,tx) VALUES(?,?,?,?)
+                 ON CONFLICT(pubkey,day) DO UPDATE SET rx=rx+excluded.rx,tx=tx+excluded.tx""",
+              (pk,day,rx,tx))
+    if not c.execute("SELECT 1 FROM connections WHERE pubkey=? AND ip=? AND ts>=? LIMIT 1",
+                     (pk,str(ip),start)).fetchone():
+        c.execute("INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start) VALUES(?,?,?,?,?)",
+                  (pk,start,str(ip),0,0))
+    return rx + tx
+
+
+def ingest_ovpn_final(event):
+    init_db()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        owners = ovpn_owners()
+        adopt_ovpn_owners(c, owners)
+        result = apply_ovpn_final(c, event, owners)
+        c.execute("DELETE FROM ovpn_sessions WHERE seen < ?", (int(time.time())-172800,))
+        return result
+
+
+def collect_ovpn_finals(*, checkpoint=False):
+    """Called under the usual poll lock. Acknowledge only after SQLite commits."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(os.path.join(folder, "az_ovpn_events.py")):
+        return 0
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import az_ovpn_events
+    batch = list(az_ovpn_events.pending())
+    if not batch:
+        return 0
+    try:
+        owners = ovpn_owners(require_inventory=True)
+    except OSError:
+        if checkpoint:
+            raise
+        print("AZ Hub: OpenVPN certificate inventory unavailable, retrying later", file=sys.stderr)
+        return 0
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        adopt_ovpn_owners(c, owners)
+        for path, event in batch:
+            try:
+                apply_ovpn_final(c, event, owners)
+            except ValueError:
+                print("AZ Hub: invalid, expired or unowned OpenVPN disconnect", file=sys.stderr)
+    for path, _ in batch:
+        path.unlink(missing_ok=True)
+    return len(batch)
 
 
 def geo_module():
@@ -1090,6 +1214,13 @@ def main():
         # Release that lock before requesting its snapshot.
         with snapshot_lock(3):
             missing = poll(fast=True)
+            # Timer ticks stay bounded. A new baseline must not move old
+            # disconnects into the next billing period after a timer outage.
+            if DB_PATH == OVPN_EVENTS_DB and "--checkpoint" in sys.argv[2:]:
+                deadline = time.monotonic() + 5
+                while collect_ovpn_finals(checkpoint=True):
+                    if time.monotonic() >= deadline:
+                        raise SystemExit("OpenVPN disconnect backlog")
         if os.path.isfile(VLESS) and not refresh_vless(quota=True):
             raise SystemExit("VLESS counters unavailable")
         if missing:
@@ -1104,6 +1235,18 @@ def main():
         addresses = list(dict.fromkeys(json.load(sys.stdin)))[:5]
         with ThreadPoolExecutor(max_workers=5) as pool:
             print(json.dumps(dict(zip(addresses, pool.map(lambda ip: geoip(ip, 1.5), addresses)))))
+        return
+    if cmd == "ingest-ovpn":
+        try:
+            raw = sys.stdin.read(8193)
+            if len(raw) > 8192:
+                raise ValueError("OpenVPN disconnect too large")
+            event = json.loads(raw)
+            with snapshot_lock(3):
+                added = ingest_ovpn_final(event)
+        except (ValueError, BusyError, OSError, sqlite3.Error):
+            raise SystemExit("OpenVPN disconnect not recorded") from None
+        print("saved", added)
         return
     if cmd == "ingest-vless":
         snapshot = json.load(sys.stdin)

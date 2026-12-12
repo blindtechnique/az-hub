@@ -36,7 +36,11 @@ def exercise(tmp, state, source, fetch, sessions):
             time.sleep(.4)
             curl = ["curl", "-qsS", "--max-time", "5", "--noproxy", "*",
                     "--resolve", "public.test:443:127.0.0.1", "--cacert", cert/"fullchain.pem"]
-            assert sp.check_output([*curl, "https://public.test/"]) == body
+            for site in style.SITES:
+                body = style.landing(dict(style.DEFAULT, site=site))
+                style.HOME.write_bytes(body)
+                assert sp.check_output([*curl, "https://public.test/"]) == body
+                exchange(sock, source)
             for path in ("az/token", "connect/token", "public.html", "az-stream/"):
                 assert sp.check_output([*curl, "-o", "/dev/null", "-w", "%{http_code}",
                                         "https://public.test/"+path]) == b"404"

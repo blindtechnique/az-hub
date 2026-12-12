@@ -1,32 +1,68 @@
 <!doctype html>
-<html lang="ru"><meta charset="utf-8">
+<html lang="ru"><head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Первые созвездия · ✦ Ночной атлас</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
+:root{--paper:#0c1426;--ink:#f2f4ff;--line:#415170;--accent:#f5cd87;--muted:#c0cbe0}
 *{box-sizing:border-box}
-body{margin:auto;padding:0 6%;max-width:1270px;background:var(--paper);color:var(--ink);font:17px/1.55 system-ui,sans-serif}
-header,footer,summary{display:flex;align-items:center;justify-content:space-between;gap:14px}
-header,footer{padding:23px 0;font-size:14px}
+html{scroll-padding-top:1rem}
+body{max-width:76rem;width:90%;margin:auto;background:var(--paper);color:var(--ink);
+  font:1.0625rem/1.58 system-ui,sans-serif;overflow-wrap:anywhere;hyphens:auto}
+header,footer,summary,header b,a{display:flex;align-items:center;gap:.65rem}
+header,footer,summary{justify-content:space-between}
+header,footer{flex-wrap:wrap;padding:.8rem 0;font-size:.9375rem}
 header{border-bottom:1px solid var(--line)}
-header b{letter-spacing:.14em;font-size:13px;text-transform:uppercase}
-a{color:inherit;text-underline-offset:4px}
-h1{font:normal clamp(41px,7vw,84px)/1.08 Georgia,serif;letter-spacing:-.035em;margin:clamp(36px,6vw,72px) 0 16px}
-main>p{max-width:690px;font-size:19px;margin:0 0 40px}
-section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px}
-svg{display:block;width:100%;height:auto}
-small{display:block;margin-top:18px;letter-spacing:.09em;text-transform:uppercase;color:var(--accent);font-size:12px;font-weight:650}
-h2{font:normal 32px/1.14 Georgia,serif;margin:6px 0 15px}
-summary{border-top:1px solid var(--line);padding:14px 0;cursor:pointer;font-size:15px;font-weight:600;list-style:none}
+header b{font-size:.8125rem;letter-spacing:.105em;text-transform:uppercase;line-height:1.3}
+header svg{width:2rem;height:2rem;flex:none;color:var(--accent)}
+a{min-height:2.75rem;color:inherit;text-underline-offset:.25em;text-decoration-color:var(--accent)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.15rem}
+h1,h2{margin:0;font:normal 2rem/1.12 Georgia,serif;letter-spacing:-.03em;text-wrap:balance;hyphens:none}
+h1{font-size:clamp(2rem,1.35rem + 4.65vw,5.25rem);line-height:1.06;margin:clamp(1.75rem,5vw,4.5rem) 0 1rem}
+main>p{max-width:37em;margin:0 0 clamp(1.75rem,4vw,3rem);color:var(--muted);font-size:clamp(1rem,.95rem + .35vw,1.1875rem)}
+section{display:grid;gap:2rem;grid-template-columns:minmax(0,1fr)}
+article{min-width:0}
+article a{justify-content:space-between;font-size:1rem;font-weight:600;line-height:1.35;color:var(--accent);padding:.5rem 0}
+article svg{display:block;width:100%;height:auto;border-radius:.45rem}
+small{display:block;margin:1.05rem 0 .35rem;letter-spacing:.065em;text-transform:uppercase;
+  color:var(--accent);font-size:.8125rem;font-weight:650}
+h2{font-size:clamp(1.65rem,1.2rem + 1.25vw,2.1rem);margin-bottom:1rem}
+summary{border-top:1px solid var(--line);min-height:3.375rem;padding:.7rem 0;cursor:pointer;font-size:1rem;font-weight:600;list-style:none}
 summary::-webkit-details-marker{display:none}
-summary:after{content:"+";font:24px Georgia}details[open] summary:after{content:"−"}
-details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px}
-:root{--paper:#0c1426;--ink:#f2f4ff;--line:#34415d;--accent:#f5cd87}header b{color:var(--accent)}svg{border-radius:12px;border:1px solid var(--line)}main>p{color:#c0cbe0}
-@media(max-width:760px){section{grid-template-columns:1fr}header b{font-size:11px;letter-spacing:.06em}main>p{font-size:17px}h2{font-size:29px}}
+summary::after{content:"";flex:none;width:1.75rem;height:1.75rem;border-radius:50%;border:1px solid var(--line);
+  background:linear-gradient(currentColor,currentColor) center/12px 2px no-repeat,linear-gradient(currentColor,currentColor) center/2px 12px no-repeat;color:var(--accent)}
+details[open] summary::after{background-size:12px 2px,0 0}
+details[open] summary,summary:hover,a:hover{color:var(--accent)}
+details p{margin:0 0 .8em;max-width:42em}
+footer{border-top:1px solid var(--line);margin-top:clamp(2rem,5vw,4rem);color:var(--muted)}
+@media(max-width:35.99rem){
+  header,footer{padding:.5rem 0;gap:.25rem .6rem;font-size:.875rem}
+  header b{font-size:.75rem;letter-spacing:.06em;gap:.45rem}
+  header svg{width:1.6rem;height:1.6rem}
+  section{width:min(100%,26rem);margin:auto;gap:1.6rem}
+}
+@media(min-width:36rem) and (max-width:61.99rem){
+  article{display:grid;grid-template-columns:38% minmax(0,1fr);column-gap:5%;grid-template-rows:auto auto 1fr}
+  article svg{grid-row:1/4}
+  small{margin-top:.25rem}
+  article+article{border-top:1px solid var(--line);padding-top:2rem}
+}
+@media(min-width:62rem){
+  section{grid-template-columns:repeat(3,minmax(0,1fr));gap:0 clamp(1.25rem,2.5vw,2rem)}
+  @supports(grid-template-rows:subgrid){
+    article{display:grid;grid-row:span 4;grid-template-rows:subgrid}
+  }
+}
+@media(forced-colors:active){summary::after{content:"+";display:grid;place-items:center}details[open] summary::after{content:"−"}}
+header b{color:var(--accent)}
+article svg{border-radius:.85rem;border:1px solid var(--line)}
 </style>
-<header id="top"><b>✦ Ночной атлас</b><a href="#guide">Карты неба</a></header>
-<main><h1>Первые созвездия</h1><p>Три знакомых рисунка северного неба. Начните с самых ярких звёзд и мысленно соедините их линиями. Наклон рисунка меняется в течение ночи.</p>
+</head><body>
+<header id="top"><b><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 2C17 12 20 15 30 16C20 17 17 20 16 30C15 20 12 17 2 16C12 15 15 12 16 2Z" fill="currentColor"/><circle cx="26" cy="5" r="1.2"/><circle cx="5" cy="25" r="1"/></svg>Ночной атлас</b><a href="#guide">Карты неба<span aria-hidden="true">↓</span></a></header>
+<main><h1>Первые созвездия</h1><p>Найдите самые яркие звёзды и мысленно соедините их линиями. За ночь рисунок созвездия повернётся, но форма останется прежней.</p>
 <section id="guide" aria-label="Карты неба">
-<article>
+<article aria-labelledby="item-1">
 <svg viewBox="0 0 320 250" aria-label="Большая Медведица" role="img">
 <defs><radialGradient id="sky1"><stop stop-color="#284469"/><stop offset="1" stop-color="#111d38"/></radialGradient></defs>
 <rect width="320" height="250" fill="url(#sky1)"/>
@@ -40,10 +76,11 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <circle cx="242" cy="177" r="9.6" fill="#ffe3ae" opacity=".12"/><circle cx="242" cy="177" r="4" fill="#ffe7b9"/>
 <circle cx="274" cy="116" r="12" fill="#ffe3ae" opacity=".12"/><circle cx="274" cy="116" r="5" fill="#ffe7b9"/>
 </svg>
-<small>Север · круглый год</small><h2>Большая Медведица</h2>
-<details><summary>Как найти Полярную</summary><p>Большой Ковш составляет часть созвездия. Проведите линию от нижней звезды внешней стенки ковша через верхнюю. Отложите в этом направлении примерно пять расстояний между ними. Ближайшая яркая звезда будет Полярной.</p></details>
+<small>Север · круглый год</small><h2 id="item-1">Большая Медведица</h2>
+<div><details><summary>Как найти Полярную</summary><p>Большой Ковш составляет часть созвездия. Проведите линию от нижней звезды внешней стенки ковша через верхнюю. Отложите в этом направлении примерно пять расстояний между ними. Ближайшая яркая звезда будет Полярной.</p></details>
+<a href="/read/kovsh">От Большого Ковша к Полярной <span aria-hidden="true">→</span></a></div>
 </article>
-<article>
+<article aria-labelledby="item-2">
 <svg viewBox="0 0 320 250" aria-label="Кассиопея" role="img">
 <defs><radialGradient id="sky2"><stop stop-color="#284469"/><stop offset="1" stop-color="#111d38"/></radialGradient></defs>
 <rect width="320" height="250" fill="url(#sky2)"/>
@@ -55,10 +92,11 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <circle cx="212" cy="148" r="9.6" fill="#ffe3ae" opacity=".12"/><circle cx="212" cy="148" r="4" fill="#ffe7b9"/>
 <circle cx="265" cy="55" r="7.199999999999999" fill="#ffe3ae" opacity=".12"/><circle cx="265" cy="55" r="3" fill="#ffe7b9"/>
 </svg>
-<small>Север · круглый год</small><h2>Кассиопея</h2>
-<details><summary>Где искать букву W</summary><p>Посмотрите по другую сторону от Полярной звезды относительно Большого Ковша. Пять звёзд образуют неровный зигзаг. В зависимости от часа он напоминает W или М, а иногда стоит на боку.</p></details>
+<small>Север · круглый год</small><h2 id="item-2">Кассиопея</h2>
+<div><details><summary>Где искать букву W</summary><p>Посмотрите по другую сторону от Полярной звезды относительно Большого Ковша. Пять звёзд образуют неровный зигзаг. В зависимости от часа он напоминает W или М, а иногда стоит на боку.</p></details>
+<a href="/read/kassiopeya">Пять звёзд Кассиопеи <span aria-hidden="true">→</span></a></div>
 </article>
-<article>
+<article aria-labelledby="item-3">
 <svg viewBox="0 0 320 250" aria-label="Орион" role="img">
 <defs><radialGradient id="sky3"><stop stop-color="#284469"/><stop offset="1" stop-color="#111d38"/></radialGradient></defs>
 <rect width="320" height="250" fill="url(#sky3)"/>
@@ -72,8 +110,10 @@ details p{margin:0 0 1em}footer{border-top:1px solid var(--line);margin-top:46px
 <circle cx="107" cy="201" r="9.6" fill="#ffe3ae" opacity=".12"/><circle cx="107" cy="201" r="4" fill="#ffe7b9"/>
 <circle cx="216" cy="195" r="14.399999999999999" fill="#ffe3ae" opacity=".12"/><circle cx="216" cy="195" r="6" fill="#ffe7b9"/>
 </svg>
-<small>Юг · зимние вечера</small><h2>Орион</h2>
-<details><summary>Как увидеть пояс</summary><p>Ищите три звезды почти в ряд с равными промежутками. Это пояс Ориона. Выше и левее него на зимнем небе средних северных широт видна оранжевая Бетельгейзе, а ниже и правее сияет бело-голубой Ригель.</p></details>
+<small>Юг · зимние вечера</small><h2 id="item-3">Орион</h2>
+<div><details><summary>Как увидеть пояс</summary><p>Ищите три звезды почти в ряд с равными промежутками. Это пояс Ориона. Выше и левее него на зимнем небе средних северных широт видна оранжевая Бетельгейзе, а ниже и правее сияет бело-голубой Ригель.</p></details>
+<a href="/read/orion">Пояс и меч Ориона <span aria-hidden="true">→</span></a></div>
 </article>
 </section></main>
-<footer>Наблюдения без телескопа<a href="#top">Наверх ↑</a></footer></html>
+<footer>Наблюдения без телескопа<a href="#top">Наверх <span aria-hidden="true">↑</span></a></footer>
+</body></html>

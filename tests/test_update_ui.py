@@ -18,6 +18,7 @@ aiogram_stub.install()
 sys.path.insert(0, str(ROOT / "bot"))
 os.environ.update(AWG_BOT_TOKEN="test-secret", AWG_BOT_ADMINS="11,22")
 import awg_bot as b
+import bot_updates as updates
 
 
 class UpdateUI(unittest.TestCase):
@@ -28,11 +29,17 @@ class UpdateUI(unittest.TestCase):
         self.cli = self.root / "update"
         self.log = self.root / "job.log"
         self.status = self.root / "status"
-        (self.root / "bot.env").touch()
+        (self.root / "bot.env").write_text("AWG_BOT_ADMINS=11,22\n")
         self.sent = AsyncMock()
-        for mock in (patch.multiple(b, UPDATE_ROOT=self.root, UPDATE_CLI=str(self.cli),
+        self.target_state = AsyncMock()
+        self.fsm = SimpleNamespace(get_context=lambda **kwargs: self.target_state)
+        for mock in (patch.object(b, "UPDATE_ROOT", self.root),
+                     patch.multiple(updates, UPDATE_ROOT=self.root, UPDATE_CLI=str(self.cli),
+                                    STATUS_FILE=str(self.root / "legacy.json"),
                                     UPDATE_LOG=str(self.log), UPDATE_STATUS=str(self.status),
-                                    INSTALL_SH_URL=b.OFFICIAL + "main/install.sh"),
+                                    INSTALL_SH_URL=updates.OFFICIAL + "main/install.sh"),
+                     patch.object(b.dp, "fsm", self.fsm, create=True),
+                     patch.object(b.bot_schedule, "tasks", b.bot_schedule.schedule.Schedules(self.root / "schedules")),
                      patch.object(b.bot, "send_message", self.sent)):
             mock.start()
             self.addCleanup(mock.stop)
@@ -48,9 +55,9 @@ class UpdateUI(unittest.TestCase):
         with patch.object(b, "ADMINS", {11, 22}), patch.dict(os.environ):
             for args in [(22, 33, True), (11, 11, False), (11, -1, True)]:
                 with self.assertRaises(ValueError):
-                    b.save_admins(*args)
+                    asyncio.run(b.save_admins(*args))
             self.assertFalse(b.private_admin(event))
-            b.save_admins(11, 33, True)
+            asyncio.run(b.save_admins(11, 33, True))
             self.assertTrue(b.private_admin(event))
             chat.type = "group"
             self.assertFalse(b.private_admin(event))
@@ -60,12 +67,12 @@ class UpdateUI(unittest.TestCase):
             event.from_user.id = 33
             self.assertEqual(env.stat().st_mode & 0o777, 0o600)
             self.assertEqual(fallback.read_text(), "AWG_BOT_ADMINS='11,22,33'\n")
-            b.save_admins(11, 33, False)
+            asyncio.run(b.save_admins(11, 33, False))
             self.assertFalse(b.private_admin(event))
             self.assertEqual(env.read_text(), "AWG_BOT_TOKEN=keep\nAWG_BOT_ADMINS=11,22\n")
             env.write_text("AWG_BOT_ADMINS=11\n")
             with self.assertRaises(ValueError):
-                b.save_admins(11, 44, True)
+                asyncio.run(b.save_admins(11, 44, True))
             self.assertEqual(fallback.read_text(), "AWG_BOT_ADMINS='11,22'\n")
 
     def test_admin_change_with_empty_installer_fallback(self):
@@ -75,7 +82,7 @@ class UpdateUI(unittest.TestCase):
             with self.subTest(empty=empty), patch.object(b, "ADMINS", {11, 22}), patch.dict(os.environ):
                 config.write_text("AWG_BOT_ADMINS=11,22\n")
                 fallback.write_text(f"AWG_BOT_ADMINS={empty}\n")
-                b.save_admins(11, 33, True)
+                asyncio.run(b.save_admins(11, 33, True))
                 self.assertEqual(config.read_text(), "AWG_BOT_ADMINS=11,22,33\n")
                 self.assertIn("11,22,33", fallback.read_text())
                 self.assertTrue(b.is_admin(33))
@@ -85,7 +92,7 @@ class UpdateUI(unittest.TestCase):
                 config.write_text(f"AWG_BOT_ADMINS={active}\n")
                 fallback.write_text(f"AWG_BOT_ADMINS={saved}\n")
                 with self.assertRaises(ValueError):
-                    b.save_admins(11, 33, True)
+                    asyncio.run(b.save_admins(11, 33, True))
                 self.assertFalse(b.is_admin(33))
                 self.assertEqual(fallback.read_text(), f"AWG_BOT_ADMINS={saved}\n")
 
@@ -126,59 +133,139 @@ class UpdateUI(unittest.TestCase):
             save.assert_not_called()
             chat.id = 11
             asyncio.run(b.admins_menu(cb, state, "admins:apply:nonce"))
-            save.assert_called_once_with(11, 33, True)
+            save.assert_awaited_once_with(11, 33, True)
+
+    def test_revocation_during_backup_and_pending_restore(self):
+        async def exercise():
+            user = SimpleNamespace(id=22, type="private")
+            c = SimpleNamespace(from_user=user, message=SimpleNamespace(chat=user, answer=AsyncMock()))
+            env = self.root / "bot.env"
+            env.write_text("AWG_BOT_ADMINS=11,22\n")
+            tasks = b.bot_schedule.tasks
+            tasks.change("personal", 22, "daily")
+            tasks.change("report", 11, "both")
+            tasks.change("vps", 0, "weekly")
+            b._azcfg_edit[22] = "fixture"
+            tmp = tempfile.TemporaryDirectory(dir=self.root)
+            self.addCleanup(tmp.cleanup)
+            b.archives._pending_restore[22] = dict(tmp=tmp, timer=asyncio.get_running_loop().call_later(90, lambda: None))
+
+            async def make(kind):
+                path = self.root / (kind + ".tar.gz")
+                path.write_bytes(b"fixture")
+                return path, "a" * 64
+
+            async def send(uid, file, **kwargs):
+                self.assertEqual(uid, 22)
+                await b.save_admins(11, uid, False)
+
+            with patch.multiple(b.archives, make_archive=make, show=AsyncMock(), send_guide=AsyncMock()), \
+                    patch.object(b.bot, "send_document", side_effect=send) as sent:
+                await b.archives.deliver(c, ["stock", "hub"])
+                self.assertEqual(sent.await_count, 1)
+                b.archives.send_guide.assert_not_awaited()
+                c.message.answer.assert_not_awaited()
+            self.assertFalse(b.private_admin(c))
+            self.assertNotIn(22, b._azcfg_edit)
+            self.assertNotIn(22, b.archives._pending_restore)
+            self.assertFalse(Path(tmp.name).exists())
+            self.target_state.clear.assert_awaited_once()
+            self.assertEqual(tasks.describe("personal", 22), "Выключено")
+            self.assertNotEqual(tasks.describe("report", 11), "Выключено")
+            self.assertNotEqual(tasks.describe("vps", 0), "Выключено")
+
+        with patch.object(b, "ADMINS", {11, 22}), patch.dict(os.environ):
+            asyncio.run(exercise())
+
+    def test_owner_double_click_and_rollback_on_write_error(self):
+        env, fallback = self.root / "bot.env", self.root / "install-state.env"
+        original = "AWG_BOT_ADMINS=11,22\n"
+        env.write_text(original)
+        fallback.write_text(original)
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if dst == env:
+                raise OSError("fixture")
+            replace(src, dst)
+
+        async def exercise():
+            with patch.object(os, "replace", side_effect=fail_second), self.assertRaises(OSError):
+                await b.save_admins(11, 22, False)
+            self.assertEqual(b.ADMINS, {11, 22})
+            self.assertEqual(env.read_text(), original)
+            self.assertEqual(fallback.read_text(), original)
+            self.target_state.clear.assert_not_awaited()
+            results = await asyncio.gather(b.save_admins(11, 22, False), b.save_admins(11, 22, False),
+                                           return_exceptions=True)
+            self.assertEqual(results.count(None), 1)
+            self.assertEqual(sum(isinstance(r, ValueError) for r in results), 1)
+            self.assertEqual(b.ADMINS, {11})
+            self.assertEqual(env.read_text(), "AWG_BOT_ADMINS=11\n")
+            self.assertEqual(fallback.read_text(), env.read_text())
+            self.target_state.clear.assert_awaited_once()
+
+        with patch.object(b, "ADMINS", {11, 22}), patch.dict(os.environ):
+            asyncio.run(exercise())
 
     def script(self, text):
         self.cli.write_text("#!/bin/bash\n" + text)
         self.cli.chmod(0o700)
 
     def test_outcomes_survive_restart(self):
-        for phase, rc in b.FINAL_CODES.items():
+        for phase, rc in updates.FINAL_CODES.items():
             self.sent.reset_mock()
             self.script('[[ $1 == beta && -z $AWG_BOT_TOKEN ]] || exit 88\n'
                         'echo \'{"phase":"' + phase + '","backup":"/root/a&b.enc"}\' > "$AWG_UPDATE_RESULT"\n'
                         f'exit {rc}\n')
-            self.assertEqual(asyncio.run(b.update_worker()), rc)
-            self.assertEqual(b.read_update()["phase"], phase)
+            self.assertEqual(asyncio.run(updates.update_worker(b.bot, b.ADMINS, b.unit_active)), rc)
+            self.assertEqual(updates.read_update()["phase"], phase)
             self.assertEqual(self.status.stat().st_mode & 0o777, 0o600)
             self.assertEqual({c.args[0] for c in self.sent.await_args_list}, {11, 22})
             self.assertIn("/root/a&amp;b.enc", self.sent.await_args.args[1])
 
     def test_no_false_success_or_rollback(self):
         for rc in (0, 2, 3):
-            b.save_update({"phase": "ok"})
+            updates.save_update({"phase": "ok"})
             self.script(f"exit {rc}\n")
-            self.assertEqual(asyncio.run(b.update_worker()), 1)
-            self.assertEqual(b.read_update()["phase"], "unknown")
+            self.assertEqual(asyncio.run(updates.update_worker(b.bot, b.ADMINS, b.unit_active)), 1)
+            self.assertEqual(updates.read_update()["phase"], "unknown")
 
     def test_legacy_update_source_cannot_install_old_project(self):
-        with patch.object(b, "INSTALL_SH_URL", b.OFFICIAL.replace("az-hub/", "az-awg2/")+"alpha/install.sh"):
+        with patch.object(updates, "INSTALL_SH_URL", updates.OFFICIAL.replace("az-hub/", "az-awg2/")+"alpha/install.sh"):
             with self.assertRaises(ValueError):
-                b.run_update()
+                updates.run_update()
         self.cli.write_text("git clone https://github.com/blindtechnique/az-awg2.git")
         with self.assertRaises(ValueError):
-            b.run_update()
+            updates.run_update()
 
     def test_unsupported_mirror_and_download_error(self):
         def download(args, **kw):
             Path(args[args.index("-o") + 1]).write_text("# --safe-update without rollback support\nexit 0")
             return SimpleNamespace(returncode=0)
-        with patch.object(b, "INSTALL_SH_URL", "https://example.invalid/custom"):
+        with patch.object(updates, "INSTALL_SH_URL", "https://example.invalid/custom"):
             with patch.object(b.subprocess, "run", side_effect=download) as cmd:
-                self.assertEqual(b.run_update(), 1)
+                self.assertEqual(updates.run_update(), 1)
                 self.assertEqual(cmd.call_count, 1)
             with patch.object(b.subprocess, "run", return_value=SimpleNamespace(returncode=22)):
-                self.assertEqual(b.run_update(), 1)
+                self.assertEqual(updates.run_update(), 1)
 
     def test_compatible_mirror_uses_safe_mode(self):
         def download(args, **kw):
             if args[0] == "curl":
                 Path(args[args.index("-o") + 1]).write_text("# AWG_SAFE_UPDATE_API=1\n")
             return SimpleNamespace(returncode=0)
-        with patch.object(b, "INSTALL_SH_URL", "https://example.invalid/custom"):
+        with patch.object(updates, "INSTALL_SH_URL", "https://example.invalid/custom"):
             with patch.object(b.subprocess, "run", side_effect=download) as cmd:
-                self.assertEqual(b.run_update(), 0)
+                self.assertEqual(updates.run_update(), 0)
                 self.assertEqual(cmd.call_args.args[0][-1], "--safe-update")
+
+    def test_invalid_status_does_not_confirm_update(self):
+        text = updates.update_text(dict(phase=[], time="bad"), b.unit_active)
+        self.assertIn(updates.UPDATE_LABELS["unknown"], text)
+        updates.write_json(updates.STATUS_FILE, {"awg_upd": []})
+        asyncio.run(updates.report_pending(b.bot, b.ADMINS))
+        self.sent.assert_not_awaited()
 
     def test_retry_only_missing_admin(self):
         seen = []
@@ -188,27 +275,66 @@ class UpdateUI(unittest.TestCase):
                 raise OSError("offline")
         self.sent.side_effect = deliver
         with patch.object(b.asyncio, "sleep", AsyncMock()):
-            asyncio.run(b.notify_update("done"))
+            asyncio.run(updates.notify_update(b.bot, b.ADMINS, "done"))
         self.assertEqual(sorted(seen), [11, 22, 22])
+
+    def test_partial_legacy_report_survives_another_restart(self):
+        updates.write_json(updates.STATUS_FILE, dict(awg_upd="ok", other=True))
+        self.sent.side_effect = [None, OSError("offline")]
+        with patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(updates.report_pending(b.bot, b.ADMINS))
+        self.assertEqual(updates.read_json(updates.STATUS_FILE)["awg_pending"], [22])
+        self.sent.reset_mock(side_effect=True)
+        for _ in range(2):
+            asyncio.run(updates.report_pending(b.bot, b.ADMINS))
+        self.sent.assert_awaited_once()
+        self.assertEqual(self.sent.await_args.args[0], 22)
+        self.assertEqual(updates.read_json(updates.STATUS_FILE),
+                         dict(awg_upd=None, awg_reported=True, other=True))
+
+    def test_detached_worker_rechecks_revoked_recipient_before_retry(self):
+        async def send(uid, *args, **kw):
+            if uid == 22:
+                (self.root / "bot.env").write_text("AWG_BOT_ADMINS='11'\n")
+                raise OSError("offline")
+        self.sent.side_effect = send
+        with patch.object(asyncio, "sleep", AsyncMock()):
+            asyncio.run(updates.notify_update(b.bot, {11, 22}, "done"))
+        self.assertEqual([call.args[0] for call in self.sent.await_args_list], [11, 22])
+
+    def test_update_menu_result_and_old_buttons(self):
+        c = SimpleNamespace(data="upd:menu", answer=AsyncMock(), message=SimpleNamespace(chat=SimpleNamespace(id=11)))
+        with patch.object(b, "show", AsyncMock()) as show, patch.object(b, "unit_active", return_value=False):
+            asyncio.run(b.on_cb(c, None))
+            buttons = [row[0].callback_data for row in show.await_args.args[2].inline_keyboard]
+            self.assertEqual(buttons, ["upd:check", "upd:doall", "upd:awg", "upd:result", "reconf:preset", "menu:main"])
+            updates.save_update({"phase": "updating"})
+            c.data = "upd:result"
+            asyncio.run(b.on_cb(c, None))
+            self.assertIn(updates.UPDATE_LABELS["unknown"], show.await_args.args[1])
+            self.assertEqual([row[0].callback_data for row in show.await_args.args[2].inline_keyboard],
+                             ["upd:result", "upd:menu"])
 
     def test_detached_job_and_duplicate(self):
         with patch.object(b, "unit_active", return_value=False), patch.object(b, "run", return_value=(0, "", "")) as run:
-            b.start_update()
+            updates.start_update(b.run, b.unit_active)
             args = run.call_args.args[0]
             self.assertEqual(args[0], "systemd-run")
             self.assertIn(f"EnvironmentFile={self.root}/bot.env", args)
             self.assertEqual(args[-1], "--update-worker")
+            self.assertEqual(Path(args[-2]).resolve(), Path(b.__file__).resolve())
             self.assertNotIn("test-secret", str(args))
             self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
         with patch.object(b, "unit_active", return_value=True), patch.object(b, "run") as run:
-            self.assertIn("уже", b.start_update())
+            self.assertIn("уже", updates.start_update(b.run, b.unit_active))
             run.assert_not_called()
 
     def test_admin_and_confirmation(self):
         self.script("exit 0")
         c = SimpleNamespace(data="updawg:safe", answer=AsyncMock(),
                             message=SimpleNamespace(chat=SimpleNamespace(id=999)))
-        with patch.object(b, "show", AsyncMock()) as show, patch.object(b, "start_update", return_value="started") as start:
+        with patch.object(b, "show", AsyncMock()) as show, patch.object(updates, "start_update", return_value="started") as start:
             asyncio.run(b.on_cb(c, None))
             start.assert_not_called()
             c.message.chat.id = 11
@@ -223,7 +349,7 @@ class UpdateUI(unittest.TestCase):
     def test_legacy_layer_without_safe_updater(self):
         c = SimpleNamespace(data="updawg:safe", answer=AsyncMock(),
                             message=SimpleNamespace(chat=SimpleNamespace(id=11)))
-        with patch.object(b, "show", AsyncMock()) as show, patch.object(b, "start_update") as start:
+        with patch.object(b, "show", AsyncMock()) as show, patch.object(updates, "start_update") as start:
             asyncio.run(b.on_cb(c, None))
             start.assert_not_called()
             self.assertIn("нет команды безопасного обновления", show.await_args.args[1])

@@ -1,41 +1,87 @@
 <!doctype html>
-<html lang="ru"><meta charset="utf-8">
+<html lang="ru"><head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Деревья нашего города</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
-*{box-sizing:border-box}body{margin:0;background:#faf9f2;color:#20352f;font:17px/1.6 system-ui,sans-serif}
-main,header,footer{width:min(1100px,90%);margin:auto}
-header,footer,summary{display:flex;align-items:center;justify-content:space-between;gap:1rem}
-header,footer{padding:22px 0;font-size:14px}header{border-bottom:1px solid #bbc7b9;font-weight:600}
-a{color:inherit;text-underline-offset:4px}header b{border-left:6px solid #307465;padding-left:12px;letter-spacing:.14em;font-size:12px}
-h1,h2{font:normal clamp(40px,7vw,84px)/1.06 Georgia,serif;letter-spacing:-.04em;margin:0;overflow-wrap:anywhere}
-.intro{padding:clamp(36px,7vw,80px) 0 42px}.intro p{max-width:680px;color:#48564d;font-size:19px;overflow-wrap:anywhere}
-section{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}article{min-width:0}
-svg{display:block;width:100%;height:auto;border-radius:4px}h2{font-size:34px;margin:18px 0 6px}
-i{color:#54635a;font-family:Georgia,serif}summary{border-top:1px solid #bbc7b9;margin-top:20px;padding:13px 0;cursor:pointer;font-size:15px;font-weight:600;list-style:none}
-summary::-webkit-details-marker{display:none}summary:after{content:"+";font:24px Georgia}details[open] summary:after{content:"−"}
-details p{margin:0 0 1em}footer{border-top:1px solid #bbc7b9;margin-top:44px}
-@media(max-width:740px){section{grid-template-columns:1fr}svg{max-height:290px}header b{letter-spacing:.06em}}
+:root{--paper:#faf9f2;--ink:#20352f;--line:#b8c5b7;--accent:#276353;--muted:#48564d}
+*{box-sizing:border-box}
+html{scroll-padding-top:1rem}
+body{max-width:76rem;width:90%;margin:auto;background:var(--paper);color:var(--ink);
+  font:1.0625rem/1.58 system-ui,sans-serif;overflow-wrap:anywhere;hyphens:auto}
+header,footer,summary,header b,a{display:flex;align-items:center;gap:.65rem}
+header,footer,summary{justify-content:space-between}
+header,footer{flex-wrap:wrap;padding:.8rem 0;font-size:.9375rem}
+header{border-bottom:1px solid var(--line)}
+header b{font-size:.8125rem;letter-spacing:.105em;text-transform:uppercase;line-height:1.3}
+header svg{width:2rem;height:2rem;flex:none;color:var(--accent)}
+a{min-height:2.75rem;color:inherit;text-underline-offset:.25em;text-decoration-color:var(--accent)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.15rem}
+h1,h2{margin:0;font:normal 2rem/1.12 Georgia,serif;letter-spacing:-.03em;text-wrap:balance;hyphens:none}
+h1{font-size:clamp(2rem,1.35rem + 4.65vw,5.25rem);line-height:1.06;margin:clamp(1.75rem,5vw,4.5rem) 0 1rem}
+main>p{max-width:37em;margin:0 0 clamp(1.75rem,4vw,3rem);color:var(--muted);font-size:clamp(1rem,.95rem + .35vw,1.1875rem)}
+section{display:grid;gap:2rem;grid-template-columns:minmax(0,1fr)}
+article{min-width:0}
+article a{justify-content:space-between;font-size:1rem;font-weight:600;line-height:1.35;color:var(--accent);padding:.5rem 0}
+article svg{display:block;width:100%;height:auto;border-radius:.45rem}
+small{display:block;margin:1.05rem 0 .35rem;letter-spacing:.065em;text-transform:uppercase;
+  color:var(--accent);font-size:.8125rem;font-weight:650}
+h2{font-size:clamp(1.65rem,1.2rem + 1.25vw,2.1rem);margin-bottom:1rem}
+summary{border-top:1px solid var(--line);min-height:3.375rem;padding:.7rem 0;cursor:pointer;font-size:1rem;font-weight:600;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"";flex:none;width:1.75rem;height:1.75rem;border-radius:50%;border:1px solid var(--line);
+  background:linear-gradient(currentColor,currentColor) center/12px 2px no-repeat,linear-gradient(currentColor,currentColor) center/2px 12px no-repeat;color:var(--accent)}
+details[open] summary::after{background-size:12px 2px,0 0}
+details[open] summary,summary:hover,a:hover{color:var(--accent)}
+details p{margin:0 0 .8em;max-width:42em}
+footer{border-top:1px solid var(--line);margin-top:clamp(2rem,5vw,4rem);color:var(--muted)}
+@media(max-width:35.99rem){
+  header,footer{padding:.5rem 0;gap:.25rem .6rem;font-size:.875rem}
+  header b{font-size:.75rem;letter-spacing:.06em;gap:.45rem}
+  header svg{width:1.6rem;height:1.6rem}
+  section{width:min(100%,26rem);margin:auto;gap:1.6rem}
+}
+@media(min-width:36rem) and (max-width:61.99rem){
+  article{display:grid;grid-template-columns:38% minmax(0,1fr);column-gap:5%;grid-template-rows:auto auto 1fr}
+  article svg{grid-row:1/4}
+  small{margin-top:.25rem}
+  article+article{border-top:1px solid var(--line);padding-top:2rem}
+}
+@media(min-width:62rem){
+  section{grid-template-columns:repeat(3,minmax(0,1fr));gap:0 clamp(1.25rem,2.5vw,2rem)}
+  @supports(grid-template-rows:subgrid){
+    article{display:grid;grid-row:span 4;grid-template-rows:subgrid}
+  }
+}
+@media(forced-colors:active){summary::after{content:"+";display:grid;place-items:center}details[open] summary::after{content:"−"}}
+small{font:italic 1rem Georgia,serif;text-transform:none;letter-spacing:0}
+article svg{border-radius:1rem .25rem}
 </style>
-<header id="top"><b>ПОЛЕВОЙ АТЛАС</b><a href="#trees">Определитель</a></header>
-<main><div class="intro"><h1>Деревья нашего города</h1><p>Как отличить липу, клён и дуб на прогулке. Выберите лист и откройте заметку о дереве.</p></div>
+</head><body>
+<header id="top"><b><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 25C1 12 13 5 28 4C29 20 21 29 7 25ZM4 29L22 11M12 21L11 14M17 16L23 16"/></svg>Полевой атлас</b><a href="#trees">Определитель<span aria-hidden="true">↓</span></a></header>
+<main><h1>Деревья нашего города</h1><p>Как отличить липу, клён и дуб на прогулке? Сравните форму листьев и откройте заметку о дереве.</p>
 <section id="trees" aria-label="Деревья">
-<article>
+<article aria-labelledby="item-1">
 <svg viewBox="0 0 320 250" aria-label="Лист липы" role="img" style="background:#dbe6cc">
 <g transform="rotate(24 160 125)"><path fill="#457054" d="M160 198C39 223 52 116 113 76Q145 55 160 22Q168 56 213 82C292 144 243 233 160 198Z"/>
 <path d="M156 244L160 42M158 193L84 152M158 193L224 156M159 159L96 115M159 159L219 110M160 114L132 84M160 114L188 79" fill="none" stroke="#c4d69d" stroke-width="3"/></g></svg>
-<h2>Липа</h2><i>Tilia cordata</i>
-<details><summary>Как узнать липу</summary><p>Лист похож на сердце с вытянутым кончиком. У основания одна половинка обычно чуть крупнее другой. На нижней стороне в углах жилок видны пучки рыжих волосков.</p><p>Летом поищите рядом с цветками узкий светлый листочек. Осенью он помогает плодам кружиться на ветру.</p></details></article>
-<article>
+<small lang="la">Tilia cordata</small><h2 id="item-1">Липа</h2>
+<div><details><summary>Как узнать липу</summary><p>Лист похож на сердце с вытянутым кончиком. У основания одна половинка обычно чуть крупнее другой. На нижней стороне в углах жилок видны пучки рыжих волосков.</p><p>Летом поищите рядом с цветками узкий светлый листочек. Осенью он помогает плодам кружиться на ветру.</p></details>
+<a href="/read/lipa">Как узнать липу без цветов <span aria-hidden="true">→</span></a></div></article>
+<article aria-labelledby="item-2">
 <svg viewBox="0 0 320 250" aria-label="Лист клёна" role="img" style="background:#f2dfbd">
 <g transform="rotate(-16 160 125)"><path fill="#bb542f" d="M160 199L70 210L93 181L31 133L73 136L63 107L116 142L89 58L126 75L128 46L147 62L160 9L176 63L196 43L194 77L230 55L206 141L261 102L247 138L292 128L227 182L251 213Z"/>
 <path d="M161 247L160 43M160 196L109 85M160 196L211 88M160 196L59 144M160 196L263 143" fill="none" stroke="#f7bc77" stroke-width="3"/></g></svg>
-<h2>Клён</h2><i>Acer platanoides</i>
-<details><summary>Как узнать клён</summary><p>У остролистного клёна крупный лист с острыми выступами. Листья и почки расположены парами друг напротив друга.</p><p>Весной жёлто-зелёные цветки появляются до того, как развернутся листья. К осени созревают парные крылатки с широко разведёнными крылышками.</p></details></article>
-<article>
+<small lang="la">Acer platanoides</small><h2 id="item-2">Клён</h2>
+<div><details><summary>Как узнать клён</summary><p>У остролистного клёна крупный лист с острыми выступами. Листья и почки расположены парами друг напротив друга.</p><p>Весной жёлто-зелёные цветки появляются до того, как развернутся листья. К осени созревают парные крылатки с широко разведёнными крылышками.</p></details>
+<a href="/read/klen">Почему у клёна листья растут парами <span aria-hidden="true">→</span></a></div></article>
+<article aria-labelledby="item-3">
 <svg viewBox="0 0 320 250" aria-label="Лист дуба" role="img" style="background:#d4e1e1">
 <g transform="rotate(30 160 125)"><path fill="#315e61" d="M160 216C127 240 140 202 118 196C60 180 131 160 106 149C52 126 77 104 113 108C134 100 73 47 126 65C155 76 121 17 160 14C198 14 168 75 194 63C243 37 198 108 211 105C266 84 255 133 213 149C191 165 260 178 200 197C176 205 191 238 160 216Z"/>
 <path d="M160 246V32M160 111L115 72M160 111L207 72M160 157L91 119M160 157L229 117M160 201L111 178M160 201L213 176" fill="none" stroke="#afcbb8" stroke-width="3"/></g></svg>
-<h2>Дуб</h2><i>Quercus robur</i>
-<details><summary>Как узнать дуб</summary><p>У дуба черешчатого листья с округлыми лопастями и очень коротким черешком. У основания листа заметны два маленьких «ушка».</p><p>Посмотрите на ветку осенью. Жёлуди сидят на длинной плодоножке по одному или небольшими группами. Зимой дуб можно узнать по скоплениям почек на концах побегов.</p></details></article>
-</section></main><footer>Деревья средней полосы<a href="#top">Наверх ↑</a></footer></html>
+<small lang="la">Quercus robur</small><h2 id="item-3">Дуб</h2>
+<div><details><summary>Как узнать дуб</summary><p>У дуба черешчатого листья с округлыми лопастями и очень коротким черешком. У основания листа заметны два маленьких «ушка».</p><p>Посмотрите на ветку осенью. Жёлуди сидят на длинной плодоножке по одному или небольшими группами. Зимой дуб можно узнать по скоплениям почек на концах побегов.</p></details>
+<a href="/read/dub">Что расскажет дубовая ветка <span aria-hidden="true">→</span></a></div></article>
+</section></main><footer>Деревья средней полосы<a href="#top">Наверх <span aria-hidden="true">↑</span></a></footer>
+</body></html>

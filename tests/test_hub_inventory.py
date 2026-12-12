@@ -154,8 +154,8 @@ class Inventory(unittest.TestCase):
                     self.assertFalse(kwargs["protect_content"])
                     sent.append(Path(path).read_bytes())
                 with (patch.object(bot,"is_admin",return_value=True), patch.object(bot,"hub_script",return_value=Path(__file__)),
-                      patch.object(bot.bot,"send_document",document), patch.object(bot,"FSInputFile",Path),
-                      patch.object(bot,"_deliver_vanilla_wg",AsyncMock()) as awg):
+                      patch.object(bot.bot,"send_document",document), patch.object(bot.profile_files,"FSInputFile",Path),
+                      patch.object(bot.profile_files.ProfileDelivery,"_deliver_vanilla_wg",AsyncMock()) as awg):
                     await bot.send_vanilla_wg_files(42,"alex")
                     self.assertEqual(sent,[fixture.wg.read_bytes()])
                     awg.assert_awaited_once_with(42,"alex")
@@ -164,20 +164,103 @@ class Inventory(unittest.TestCase):
                               [b.text for row in show.await_args.args[2].inline_keyboard for b in row])
         asyncio.run(exercise())
 
+    def test_page_menu_merged_card_missing_peer_and_capped_awg_link(self):
+        import test_hub_share
+        fixture = test_hub_share.Grants()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        vpn = fixture.put("etc/wireguard/vpn.conf", fixture.server.read_text())
+        fixture.put("root/antizapret/client/wireguard/vpn/vpn-alex.conf", fixture.raw)
+        fixture.put("etc/amnezia/amneziawg/obfuscation3.env", "AWG_RandomTrailers=on\n")
+        fixture.put("etc/amnezia/amneziawg/antizapret-awg3.conf", "[Peer]\n# alex\nPublicKey = " + fixture.pub + "\n")
+        raw = fixture.raw.replace("[Peer]", "S3 = 15\nS4 = 20\nRandomTrailers = true\n[Peer]\n"
+                                  "Endpoint = vpn.example:444\nPublicKey = " + fixture.pub)
+        conf = fixture.put("opt/antizapret-awg/clients/antizapret3/antizapret3-alex-am.conf", raw)
+        for card in fixture.cards():
+            if card["id"] != fixture.id:
+                fixture.apply("merge", card["id"])
+        key = fixture.id
+        token = fixture.issue()
+        vpn.unlink()
+        card, = fixture.cards()
+        self.assertEqual((card["missing"], len(card["profiles"])), (1, 2))
+        ref = next(r["ref"] for r in card["profiles"] if r["service"] == "antizapret3")
+
+        def resolve(value):
+            return test_hub_share.share.resolve(fixture.root, value, standalone=True)
+
+        def bundles():
+            return json.loads(resolve(token)[1])["bundles"]
+
+        original = next(row for row in bundles() if row.get("amnezia"))
+        wg_file = next(row["file"] for row in bundles() if not row.get("amnezia"))
+
+        async def exercise():
+            cb = SimpleNamespace(message=AsyncMock())
+            state, data = AsyncMock(), {}
+            state.get_data.side_effect = data.copy
+            state.clear.side_effect = data.clear
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            with (patch.object(bot, "hub_call", AsyncMock(side_effect=lambda *a: hub.request(fixture.root, *a))),
+                  patch.object(bot, "show", AsyncMock()) as display):
+                async def click(action):
+                    await bot.hub_menu(cb, state, action.removeprefix("hub:"))
+                    rows = display.await_args.args[2].inline_keyboard
+                    return {b.text: b.callback_data for row in rows for b in row}
+
+                buttons = await click("sharing:" + key)
+                buttons = await click(buttons["Выбрать заново"])
+                self.assertEqual(sum(v.startswith("hub:toggle:") for v in buttons.values()), 2)
+                self.assertFalse(any("Полный VPN" in label for label in buttons))
+                buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
+                buttons = await click(buttons["Проверить выбор · 1"])
+                stale = buttons["Подтвердить в течение 2 минут"]
+                self.assertIn("Прежняя общая страница", display.await_args.args[1])
+                profile = f"hub:open:{key}:{ref[:20]}"
+                buttons = await click(profile)
+                admin_button = buttons["📥 Скачать конфиг"]
+                buttons = await click(buttons["Выбор приложений для клиента"])
+                self.assertEqual(buttons["⬅️ Назад"], profile)
+                buttons = await click(buttons["✅ AmneziaWG"])
+                buttons = await click(buttons["✅ Скачивание .conf и QR"])
+                buttons = await click(buttons["Сохранить"])
+                current = buttons["Подтвердить"]
+                with self.assertRaisesRegex(ValueError, "устарело"):
+                    await click(stale)
+                self.assertIsNotNone(resolve(original["file"]))
+                buttons = await click(current)
+                self.assertEqual(buttons["📥 Скачать конфиг"], admin_button)
+                with self.assertRaisesRegex(ValueError, "устарело"):
+                    await click(current)
+                self.assertTrue(fixture.call("link")["url"].endswith(token))
+                updated = next(row for row in bundles() if row.get("amnezia"))
+                self.assertEqual(updated["amnezia"], original["amnezia"])
+                self.assertFalse(updated["qr"])
+                self.assertNotIn("file", updated)
+                self.assertIsNone(resolve(original["file"]))
+                self.assertIsNotNone(resolve(wg_file))
+                self.assertEqual(conf.read_text(), raw)
+                buttons = await click("choose:" + key)
+                buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
+                self.assertIn("AmneziaVPN", buttons)
+                self.assertNotIn("AmneziaWG", buttons)
+        asyncio.run(exercise())
+
     def test_page_menu_cleanup_after_delivery(self):
         async def exercise():
             msg = AsyncMock()
             result = dict(name="alex",url="https://example.org/page")
             msg.delete.side_effect = bot.TelegramBadRequest(method=None,message="too old")
             with patch.object(bot.vless_delivery,"send_link",AsyncMock()) as send, patch.object(bot,"vl_home",AsyncMock()) as home:
-                await bot.deliver_hub_page(msg,"id",result)
+                await bot.sharing_panel().deliver(msg,"id",result)
                 msg.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
                 home.assert_awaited_once_with(msg)
                 msg.reset_mock()
                 home.reset_mock()
                 send.side_effect = RuntimeError("delivery failed")
                 with self.assertRaises(RuntimeError):
-                    await bot.deliver_hub_page(msg,"id",result)
+                    await bot.sharing_panel().deliver(msg,"id",result)
                 msg.delete.assert_not_awaited()
                 home.assert_not_awaited()
         asyncio.run(exercise())
@@ -249,6 +332,44 @@ class Inventory(unittest.TestCase):
                 await bot.hub_input(message,state)
                 self.assertIn("уже есть",message.answer.await_args.args[0])
                 create.assert_awaited_once()
+        asyncio.run(exercise())
+
+    def test_creation_back_and_stale_buttons_never_issue_credentials(self):
+        async def exercise():
+            state, data = AsyncMock(), {}
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            state.get_data.side_effect = lambda: dict(data)
+            state.clear.side_effect = data.clear
+            message = AsyncMock()
+            message.text = "demo"
+            event = SimpleNamespace(message=message)
+            with patch.object(bot, "private_admin", return_value=True), \
+                    patch.object(bot, "hub_call", AsyncMock(return_value={"clients": []})), \
+                    patch.object(bot, "installed_profiles", return_value={"ovpn": "OpenVPN"}), \
+                    patch.object(bot, "attach_create", AsyncMock()) as create, \
+                    patch.object(bot, "show", AsyncMock()) as show:
+                def buttons(markup):
+                    return {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
+
+                async def click(action):
+                    self.assertTrue(action.startswith("hub:"))
+                    await bot.hub_menu(event, state, action[4:])
+                    return buttons(show.await_args.args[2])
+
+                start = await click("hub:new")
+                self.assertEqual(start["⬅️ Назад"], "clients:menu")
+                name = await click(start["♾ Постоянный"])
+                self.assertEqual(name["⬅️ Назад"], "hub:new")
+                await bot.hub_input(message, state)
+                choose = buttons(message.answer.await_args.kwargs["reply_markup"])
+                cert = await click(choose["OpenVPN"])
+                confirm = await click(cert["10 лет"])
+                stale = confirm["✅ Создать"]
+                name = await click(confirm["⬅️ Назад"])
+                self.assertEqual(await click(name["⬅️ Назад"]), start)
+                with self.assertRaisesRegex(ValueError, "устарел"):
+                    await click(stale)
+                create.assert_not_awaited()
         asyncio.run(exercise())
 
     def test_slow_awg_read_leaves_menu_responsive(self):
