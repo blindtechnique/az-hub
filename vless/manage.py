@@ -785,8 +785,8 @@ def traffic_snapshot(c, invocation, raw):
 
 
 def record_traffic(c, retiring=False):
-    # Called under the VLESS lock. The writer takes the AWG lock only
-    # non-blockingly. Never reset Xray counters or pass credentials to it.
+    # Called under the VLESS lock. Only quota snapshots allow a short
+    # wait for AWG. Never reset Xray counters or pass credentials to the writer.
     def query(*args):
         return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=3).strip()
 

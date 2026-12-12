@@ -52,8 +52,8 @@ def state_lock():
     """Взять замок неблокирующе. Возвращает открытый файл или None.
 
     Держать его надо ровно до конца записи, поэтому файл возвращается наружу:
-    закроется — отпустится. Ждать нельзя: у oneshot-юнита TimeoutStartSec по
-    умолчанию 90 с, и ожидание кончилось бы SIGTERM посреди транзакции.
+    закроется — отпустится. Обычный тик пропускает занятый замок.
+    Для квоты коротким ожиданием управляет snapshot_lock.
     """
     try:
         import fcntl
@@ -62,20 +62,39 @@ def state_lock():
     try:
         fh = open(AWG_LOCK, "w")
     except OSError as e:
-        print("[awg-stats] не открыть %s: %s — тик без защиты" % (AWG_LOCK, e),
+        print("[awg-stats] не открыть %s: %s" % (AWG_LOCK, e),
               file=sys.stderr)
         return None
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        raise BusyError() from None
     except OSError:
         fh.close()
-        raise BusyError()
+        raise
     return fh
 
 
 class BusyError(Exception):
     """Состояние слоя занято другой операцией — тик пропускается."""
 
+
+def snapshot_lock(wait):
+    """Wait only for the writer, never repeat a sample or a quota change."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fh = state_lock()
+        except BusyError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
+        else:
+            if fh is None:
+                raise OSError("Не удалось открыть блокировку статистики")
+            return fh
 
 
 def _have(binary: str) -> bool:
@@ -315,11 +334,12 @@ def poll_addresses():
         pass
 
 
-def refresh_vless():
+def refresh_vless(*, quota=False):
     if not os.path.isfile(VLESS):
         return False
     try:
-        return subprocess.run([VLESS, "stats", "--record"], timeout=10, capture_output=True).returncode == 0
+        env = dict(os.environ, AZ_QUOTA_SNAPSHOT="1") if quota else None
+        return subprocess.run([VLESS, "stats", "--record"], timeout=10, capture_output=True, env=env).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -1068,13 +1088,9 @@ def main():
     if cmd == "quota-poll":
         # Xray records into the same DB through a child command taking state_lock.
         # Release that lock before requesting its snapshot.
-        fh = state_lock()
-        try:
+        with snapshot_lock(3):
             missing = poll(fast=True)
-        finally:
-            if fh is not None:
-                fh.close()
-        if os.path.isfile(VLESS) and not refresh_vless():
+        if os.path.isfile(VLESS) and not refresh_vless(quota=True):
             raise SystemExit("VLESS counters unavailable")
         if missing:
             raise SystemExit("OpenVPN counters unavailable")
@@ -1091,10 +1107,9 @@ def main():
         return
     if cmd == "ingest-vless":
         snapshot = json.load(sys.stdin)
-        fh = state_lock()
-        if fh is None:
-            raise BusyError()
-        with fh:
+        # Only quota-poll requests a brief wait inside the 4s writer timeout.
+        # Lifecycle checkpoints and regular timer ticks stay non-blocking.
+        with snapshot_lock(0.75 if os.environ.get("AZ_QUOTA_SNAPSHOT") == "1" else 0):
             ingest_vless(snapshot)
         print("saved")
         return

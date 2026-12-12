@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -71,6 +73,82 @@ class Budget(unittest.TestCase):
         for sample in (text,text.replace(",","\t")):
             row,=stats.ovpn_rows("vpn",sample)
             self.assertEqual((row["ip"],row["since"],row["cid"]),("2001:db8::1","123","7"))
+
+    def test_quota_poll_waits_for_writer_and_releases_before_vless(self):
+        path = str(self.root / "writer.lock")
+        contended = threading.Event()
+        original = stats.state_lock
+
+        def watch():
+            try:
+                return original()
+            except stats.BusyError:
+                contended.set()
+                raise
+
+        def record(*args, **kwargs):
+            with original():
+                return True
+
+        with patch.object(stats, "AWG_LOCK", path), patch.object(stats, "VLESS", __file__), \
+                patch.object(stats, "state_lock", watch), patch.object(stats, "refresh_vless", side_effect=record) as refresh, \
+                patch.object(stats, "poll", return_value=[]) as poll, patch.object(sys, "argv", ["stats", "quota-poll"]), \
+                ThreadPoolExecutor(1) as pool:
+            with original():
+                future = pool.submit(stats.main)
+                self.assertTrue(contended.wait(2))
+                poll.assert_not_called()
+            future.result(timeout=5)
+            poll.assert_called_once_with(fast=True)
+            refresh.assert_called_once_with(quota=True)
+
+    def test_snapshot_timeout_and_lock_errors_do_not_start_poll(self):
+        with patch.object(sys, "argv", ["stats", "quota-poll"]), patch.object(stats, "poll") as poll, \
+                patch.object(stats, "state_lock", side_effect=stats.BusyError), \
+                patch.object(stats.time, "monotonic", side_effect=[10, 10.01, 13]), \
+                patch.object(stats.time, "sleep") as sleep:
+            with self.assertRaises(stats.BusyError):
+                stats.main()
+            sleep.assert_called_once()
+            poll.assert_not_called()
+        with patch.object(stats, "state_lock", return_value=None) as lock:
+            with self.assertRaises(OSError):
+                stats.snapshot_lock(3)
+            lock.assert_called_once()
+
+    def test_failed_snapshot_does_not_spend_confirmation(self):
+        self.apply("budget", "1")
+        args = ("budget", self.key, "+2")
+        token = self.call(*args)["confirm"]
+        before = self.path.read_bytes()
+        with patch.object(quota, "sample", side_effect=ValueError("Нет свежего снимка")):
+            with self.assertRaisesRegex(ValueError, "Нет свежего снимка"):
+                self.call(*args, token)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.call(*args, token)
+        self.assertEqual(self.show()["budget"]["limit"], 3*quota.GIB)
+
+    def test_concurrent_top_up_same_confirmation(self):
+        self.apply("budget", "1")
+        self.poll(self.session(1, 120, 80))
+        args = ("budget", self.key, "+1.5")
+        token = self.call(*args)["confirm"]
+        barrier = threading.Barrier(2, timeout=5)
+
+        def submit():
+            barrier.wait()
+            try:
+                return self.call(*args, token)["saved"]
+            except ValueError as exc:
+                self.assertIn("Карточка изменилась", str(exc))
+                return False
+
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(submit) for _ in range(2)]
+            self.assertCountEqual([job.result(timeout=10) for job in jobs], [True, False])
+        with self.assertRaisesRegex(ValueError, "Карточка изменилась"):
+            self.call(*args, token)
+        self.assertEqual(self.show()["budget"], dict(limit=5*quota.GIB//2, used=200, exhausted=False))
 
     def test_sessions_and_reissue(self):
         one,two=self.session(1,100,200),self.session(2,50,5)
