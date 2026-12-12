@@ -74,8 +74,7 @@ bash /var/lib/az-hub/recovery/project/install.sh --recover
 
 Бот работает от root. Назначайте администраторами только тех, кому доверяете ключи всех клиентов и резервные копии.
 
-<details>
-<summary>Как выглядят страница клиента, карточка в Telegram и консоль</summary>
+## Страница подключения, Telegram и консоль
 
 <p>
   <img src="docs/assets/connect.png" width="275" alt="Страница подключения с остатком трафика и кнопками импорта">
@@ -84,8 +83,6 @@ bash /var/lib/az-hub/recovery/project/install.sh --recover
 <img src="docs/assets/console.png" width="565" alt="Консоль az-hub с управлением сроком и общей квотой">
 
 Данные вымышлены. Карточка Telegram показана в макете чата.
-
-</details>
 
 ## Руководства
 
