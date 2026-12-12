@@ -1,5 +1,7 @@
 <div align="center">
 
+<a href="https://blindtechnique.github.io/az-hub/"><img src="docs/assets/az-hub.svg" width="72" height="72" alt="Сайт AZ Hub"></a>
+
 # AZ Hub · управление VPN для AntiZapret
 
 **Одна карточка на человека, одна страница для его подключений. Управляйте клиентами AntiZapret через Telegram или SSH, добавляйте AmneziaWG и VLESS по мере необходимости.**
