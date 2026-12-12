@@ -154,7 +154,8 @@ class Console(unittest.TestCase):
                 c = self.card()
                 c["profiles"][0].update(service="ovpn", source="openvpn", name="sam", label="OpenVPN", certificate_record="V")
                 with patch.object(bot.profile_status, "ovpn_sessions", return_value=value):
-                    body, markup = asyncio.run(bot.hub_card(c))
+                    body, _ = asyncio.run(bot.hub_card(c))
+                    _, markup = asyncio.run(bot.hub_card(c, view="protocols"))
                 self.assertTrue(markup.inline_keyboard[0][0].text.startswith(dot + " OpenVPN"))
                 if value is None:
                     self.assertIn("неизвестна",body)

@@ -56,7 +56,7 @@ def card_access(row, now):
     return reason, date, ("Лимит " + card_bytes(limit) if limit else "Без лимита трафика")
 
 
-def card_traffic(profiles, traffic):
+def card_traffic(profiles, traffic, *, compact=False):
     lines = ["", "📊 <b>Трафик</b>"]
     totals = {}
     counters = []
@@ -74,13 +74,14 @@ def card_traffic(profiles, traffic):
                 lines.append(f"{title}    ↓ {down}    ↑ {up}")
             else:
                 lines.append(title + "    Нет данных")
-        lines.append("<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>")
-        lines.append("")
-        lines.extend(f"{proto}    {card_bytes(n)}" for proto, n in totals.items())
+        if not compact:
+            lines.append("<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>")
+            lines.append("")
+            lines.extend(f"{proto}    {card_bytes(n)}" for proto, n in totals.items())
     else:
         lines.append("Нет накопленной статистики")
     if counters and any("up" not in traffic.get(row["ref"], {}) for row in profiles):
-        lines.append("Итог только по подключениям с данными")
+        lines.append("<i>Часть данных недоступна</i>" if compact else "Итог только по подключениям с данными")
     return lines
 
 
@@ -110,35 +111,96 @@ def budget_text(q):
             + " · осталось " + card_bytes(max(0,limit-used)))
 
 
-def render_card(card, presence, *, page_available):
+def profile_labels(card, source):
+    proto, _, mode = source["label"].partition(" · ")
+    if proto.startswith("AWG "):
+        proto = "AmneziaWG " + proto[4:]
+    prefix = (source["name"] + " · " if len(card["names"]) > 1 and source["name"] else "")
+    if source.get("device"):
+        prefix = card["devices"][source["device"]]["label"] + " · "
+    title = prefix + proto
+    mode = "Полный VPN" if mode == "VPN" else mode
+    button = title + (" · " + mode if mode else "")
+    modes = ("az", "vpn") if source["service"] in ("vless","ovpn") else (
+        "vpn" if mode == "Полный VPN" else "az",)
+    return proto, button, modes
+
+
+def render_protocols(card, presence, now, hold):
     key = card["id"]
+    rule = card.get("access", {})
+    blocked = rule.get("disabled_modes", [])
+    lines = card_heading(card)
+    rows, links = [], []
+    for source, (online, _) in zip(card["profiles"], presence, strict=True):
+        _, button, modes = profile_labels(card, source)
+        reason, date, limit = card_access(source, now)
+        reason = hold or reason
+        ref = source["ref"]
+        dot = "🟢 " if online else "⚪ "
+        if all(m in blocked for m in modes) or (reason and reason != "статус неизвестен"):
+            dot = "⏸ "
+        rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
+        extra = []
+        if reason and not hold:
+            extra.append(reason)
+        end = source.get("expires", 0)
+        if source["service"] != "ovpn" and (end is None or end and (
+                not rule.get("until") or end < rule["until"])):
+            extra.append(date)
+        if source.get("limit_bytes"):
+            extra.append(limit)
+        if extra:
+            links.append(html.escape(button) + " · " + " · ".join(extra))
+
+    nav = [("⬅️ Назад", "hub:card:" + key)]
+    lines.append("🔌 <b>Протоколы</b>")
+    if hold:
+        lines.append("⏸ " + hold.capitalize())
+    if rule.get("until"):
+        lines.append("📅 Общий срок — " + access_text(rule))
+    if card.get("access_warning"):
+        lines.append("⚠️ " + html.escape(card["access_warning"]))
+    if not rows:
+        lines.append("Нет подключений")
+    else:
+        for mode_id, label in (("az", "AntiZapret"), ("vpn", "Полный VPN")):
+            if mode_id in rule.get("disabled_modes", []):
+                lines.append("⏸ " + label + " выключен для всех протоколов")
+        for item in links:
+            if len(html.unescape("\n".join(lines + [item]))) > 3850:
+                lines.append("Остальные ограничения смотрите в профилях.")
+                break
+            lines.append(item)
+    rows.extend([[("➕ Добавить протокол", "hub:new:" + key)], nav])
+    return "\n".join(lines), rows
+
+
+def card_heading(card):
+    return ["👤 <b>" + html.escape(card["name"][:120]) + "</b>", ""]
+
+
+def render_stats(card, profiles, addresses, now):
+    key = card["id"]
+    lines = card_heading(card)
+    lines.extend(card_traffic(profiles, card.get("traffic", {})))
+    append_addresses(lines, addresses, now, compact=False)
+    return "\n".join(lines).rstrip(), [[("🔄 Обновить", "hub:stats:" + key)], [("⬅️ Назад", "hub:card:" + key)]]
+
+
+def render_card(card, presence, *, page_available, view="card"):
     now = int(time.time())
-    notes = html.escape(card["description"])
-    lines = ["👤 <b>" + html.escape(card["name"][:120]) + "</b>", ""]
     rule = card.get("access", {})
     budget = card.get("budget", {})
     hold = access_reason(rule, now) or ("общая квота исчерпана" if budget.get("exhausted") else "")
-    traffic = card.get("traffic", {})
-    profiles, rows, links, addresses, states, conditions = [], [], [], {}, [], []
+    if view == "protocols":
+        return render_protocols(card, presence, now, hold)
+    profiles, addresses, states, reasons, dates = [], {}, [], [], set()
+    blocked = rule.get("disabled_modes", [])
     for source, (online, recent) in zip(card["profiles"], presence, strict=True):
-        proto, _, mode = source["label"].partition(" · ")
-        if proto.startswith("AWG "):
-            proto = "AmneziaWG " + proto[4:]
-        prefix = (source["name"] + " · " if len(card["names"]) > 1 and source["name"] else "")
-        if source.get("device"):
-            prefix = card["devices"][source["device"]]["label"] + " · "
-        title = prefix + proto
-        mode = "Полный VPN" if mode == "VPN" else mode
-        button = title + (" · " + mode if mode else "")
-        ref = source["ref"]
+        proto, _, modes = profile_labels(card, source)
         profiles.append(dict(source, protocol=html.escape(proto)))
-        reason, date, limit = card_access(source, now)
-        reason = hold or reason
-        blocked = rule.get("disabled_modes", [])
         states.append(online)
-        dot = "🟢 " if online else "⚪ "
-        if not source.get("device"):
-            rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
         for item in recent:
             ip = item["ip"]
             old = addresses.get(ip, {})
@@ -146,29 +208,25 @@ def render_card(card, presence, *, page_available):
             if ip:
                 addresses[ip] = dict(rank=max(rank, old.get("rank", (False, 0))),
                                      location=item.get("location") or old.get("location", ""))
-        mark = "✅" if not reason else "❔" if reason == "статус неизвестен" else "⏸"
-        extra = " · " + reason if reason else ""
-        modes = (("az","AntiZapret"), ("vpn","Полный VPN")) if source["service"] in ("vless","ovpn") else (
-            ("vpn" if mode == "Полный VPN" else "az", mode),)
-        labels = []
-        for key_mode, m in modes:
-            disabled = key_mode in blocked
-            conditions.append((reason or ("режим выключен" if disabled else ""), date, limit))
-            labels.append(("⏸ " if disabled else f"{mark} ") + html.escape(title + (" · " + m if m else ""))
-                          + (" · выключен" if disabled else extra))
-        links.append((labels, date, limit))
+        reason, date, _ = card_access(source, now)
+        dates.add(date)
+        reasons.extend(hold or reason or ("режим выключен" if m in blocked else "") for m in modes)
+    if view == "stats":
+        return render_stats(card, profiles, addresses, now)
 
-    reasons = [r for r, _, _ in conditions]
+    lines = card_heading(card)
+    notes = html.escape(card["description"])
+    traffic = card.get("traffic", {})
     if card.get("access_warning"):
         lines.append("⚠️ " + html.escape(card["access_warning"]))
-    if rule:
-        lines.append("Общий срок — " + access_text(rule))
+    if rule.get("until"):
+        lines.append("📅 До " + deletion_date(rule["until"]))
     if card.get("delete_at"):
         lines.append("🗑 " + ("Удаление началось. Проверьте журнал." if card.get("deleting") else
-                              "Без продления удаление всей карточки " + deletion_date(card["delete_at"])))
+                              "Удаление без продления · " + deletion_date(card["delete_at"])))
     if hold:
         lines.append("⏸ " + hold.capitalize())
-    elif not conditions:
+    elif not profiles:
         lines.append("Нет доступных профилей")
     elif card.get("access_warning"):
         lines.append("❔ Проверьте фактический доступ")
@@ -180,19 +238,24 @@ def render_card(card, presence, *, page_available):
         lines.append("⏸ Доступ приостановлен")
     else:
         lines.append("🟡 Доступ открыт частично")
-    dates = {d for _, d, _ in conditions}
-    if len(dates) == 1:
-        if not rule or "Без ограничения срока" not in dates:
-            lines.append("📅 " + ("У профилей — " if rule else "") + next(iter(dates)))
-    else:
-        lines.append("📅 Сроки указаны у подключений")
+    if rule.get("disabled_modes"):
+        off = rule["disabled_modes"]
+        lines.append("⏸ Выключено · " + ", ".join(label for m, label in
+                     (("az", "AntiZapret"), ("vpn", "Полный VPN")) if m in off))
+    if rule.get("until"):
+        if any(r["service"] != "ovpn" and r.get("expires") and r["expires"] < rule["until"] for r in profiles):
+            lines.append("📅 У части профилей срок короче")
+    elif len(dates) == 1:
+        lines.append("📅 " + next(iter(dates)))
+    elif dates:
+        lines.append("📅 Разные сроки · см. «Протоколы»")
     limited = [r for r in profiles if r.get("limit_bytes")]
     per_limit = bool(limited) and sum(r["service"] == "vless" for r in profiles) > 1
     lines.append("📦 " + budget_text(budget))
     if limited and not per_limit:
         lines.append("Лимит " + card_bytes(limited[0]["limit_bytes"]) + " · VLESS")
     elif limited:
-        lines.append("Отдельные лимиты VLESS указаны у подключений")
+        lines.append("Отдельные лимиты VLESS · см. «Протоколы»")
     if any(states):
         lines.append("🟢 Онлайн")
     elif None in states:
@@ -209,39 +272,49 @@ def render_card(card, presence, *, page_available):
         unknown = card["missing"] - len(previous)
         if unknown:
             lines.append(f"Ранее привязанные профили без записи на сервере · {unknown}")
-    lines.extend(card_traffic(profiles, traffic))
-    lines.extend(["", "🌐 <b>Последние IP</b>"])
-    if not addresses:
+    lines.extend(card_traffic(profiles, traffic, compact=True))
+    append_addresses(lines, addresses, now, compact=True)
+    return "\n".join(lines).rstrip(), card_actions(card, page_available=page_available)
+
+
+def card_actions(card, *, page_available, speed_action=None):
+    """Only show a speed control when the caller provides a working action."""
+    key = card["id"]
+    devices = ("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)
+    rows = [[("🔌 Протоколы", "hub:protocols:" + key), devices]]
+    access = [("📅 Доступ и срок", "hub:access:" + key)]
+    if card.get("mode_access"):
+        access.insert(0, ("🔐 Режимы доступа", "hub:modes:" + key))
+    rows.append(access)
+    limits = [("📦 Квота", "hub:budget:" + key)]
+    if speed_action:
+        limits.append(("🚦 Скорость", speed_action))
+    rows.append(limits)
+    rows.append([("📊 Статистика", "hub:stats:" + key), ("📝 Описание", "hub:edit:" + key)])
+    if page_available or card.get("shared"):
+        rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
+    if card["public"] or card["description"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
+        rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
+                     ("Показать на странице", "hub:publish:" + key)])
+    grouping = [("Объединить", "hub:pick:" + key + ":0")]
+    if len(card["profiles"]) > 1:
+        grouping.append(("Отделить профиль", "hub:split:" + key))
+    rows.append(grouping)
+    if card["missing"]:
+        rows.append([("Отвязать отсутствующие профили", "hub:forget:" + key)])
+    refresh = ("🔄 Обновить", "hub:card:" + key)
+    back = ("⬅️ К списку", "clients:menu")
+    rows.append([refresh, back])
+    return rows
+
+
+def append_addresses(lines, addresses, now, *, compact):
+    if addresses or not compact:
+        lines.extend(["", "🌐 <b>Последний IP</b>" if compact else "🌐 <b>Последние IP</b>"])
+    if not addresses and not compact:
         lines.append("Нет данных")
-    for ip in sorted(addresses, key=lambda k: addresses[k]["rank"], reverse=True)[:5]:
+    for ip in sorted(addresses, key=lambda k: addresses[k]["rank"], reverse=True)[:1 if compact else 5]:
         live, seen = addresses[ip]["rank"]
         location = html.escape(addresses[ip]["location"][:100])
         lines.extend(["<code>" + html.escape(ip) + "</code>",
                       (location + " · " if location else "") + ("сейчас" if live else card_age(seen, now)), ""])
-    if lines[-1]:
-        lines.append("")
-    lines.append("🔌 <b>Подключения</b>")
-    for labels, date, limit in links:
-        details = ([date] if len(dates) > 1 else []) + ([limit] if per_limit else [])
-        block = labels + ([" · ".join(details)] if details else [])
-        if len(html.unescape("\n".join(lines + block))) > 3850:
-            lines.append("Остальные подключения доступны по кнопкам ниже.")
-            break
-        lines.extend(block)
-    rows.append([("➕ Добавить протокол", "hub:new:" + key)])
-    if card.get("mode_access"):
-        rows.append([("🔐 Режимы доступа", "hub:modes:" + key)])
-    rows.append([("📅 Доступ и срок", "hub:access:" + key), ("📦 Квота", "hub:budget:" + key)])
-    rows.append([("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)])
-    rows.append([("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")])
-    if page_available or card.get("shared"):
-        rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
-    if card["public"] or notes and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
-        rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
-                     ("Показать на странице", "hub:publish:" + key)])
-    if len(card["profiles"]) > 1:
-        rows.append([("Отделить профиль", "hub:split:" + key)])
-    if card["missing"]:
-        rows.append([("Отвязать отсутствующие профили", "hub:forget:" + key)])
-    rows.extend([[("🔄 Обновить", "hub:card:" + key)], [("⬅️ К списку", "clients:menu")]])
-    return "\n".join(lines), rows

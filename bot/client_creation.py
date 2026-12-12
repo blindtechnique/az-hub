@@ -87,7 +87,7 @@ class CreationFlow:
                    and r.get("certificate_record","V")=="V" for r in card["profiles"])]
         if matches:
             rows = [[("👤 " + c["name"][:65], "hub:card:"+c["id"])] for c in matches[:10]]
-            return await render("Такое имя уже есть. Откройте карточку и выберите «Добавить протокол» "
+            return await render("Такое имя уже есть. Откройте карточку и выберите «Протоколы → Добавить протокол» "
                                 "или введите другое имя.", rows+[[("Другое имя",start)],back("clients:menu")])
         installed = await asyncio.to_thread(self.installed)
         svc = draft.get("service")
@@ -174,7 +174,7 @@ class CreationFlow:
         if access_reason(card.get("access", {}), time.time()) or card.get("budget",{}).get("exhausted"):
             raise ValueError("Сначала возобновите доступ в карточке.")
         names = [n for n in card["names"] if self.name_re.fullmatch(n)]
-        nav = back("hub:card:" + key)
+        nav = back("hub:protocols:" + key)
         if not names and not (device or step):
             return await self.show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
         choice = {}

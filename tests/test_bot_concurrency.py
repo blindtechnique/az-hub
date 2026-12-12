@@ -106,7 +106,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
             cards.assert_awaited_once_with("list")
             targets = {x.args[0].from_user.id: x.args[2].inline_keyboard[-1][0].callback_data
                        for x in display.await_args_list}
-            self.assertEqual(targets, {42: "hub:card:merged", 43: "hub:card:other"})
+            self.assertEqual(targets, {42: "hub:card:merged", 43: "hub:protocols:other"})
 
     async def test_vless_prepare_not_shared(self):
         async def cli(*args):
@@ -205,7 +205,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                 raise ValueError("unavailable")
             return {"id": key}
 
-        async def render(card):
+        async def render(card, *, view):
+            self.assertEqual(view, "card")
             return card["id"], None
 
         with patch.object(bot, "hub_call", side_effect=read) as call, \

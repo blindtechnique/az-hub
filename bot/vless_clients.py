@@ -236,6 +236,7 @@ class Clients:
                 return await self.show(c, f"{label} для {name}?", kb([
                     [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
             reason = vl_status(info)
+            via_profiles = bool(parent)
             lookup = hub and not parent
             reads = [bot_jobs.shared_read(asyncio.to_thread, self.stats, "client", name, "vless")]
             if modern and not reason:
@@ -268,7 +269,7 @@ class Clients:
                 else:
                     lines.append("Без лимита трафика")
             if hub or parent:
-                target = "hub:card:" + parent if parent else "clients:menu"
+                target = ("hub:protocols:" if via_profiles else "hub:card:") + parent if parent else "clients:menu"
             else:
                 page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
                 target = f"vl:page:{page}" if page else "vl:menu"

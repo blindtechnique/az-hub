@@ -624,6 +624,54 @@ class Inventory(unittest.TestCase):
         self.assertEqual(cancelled, ["0"])
         self.assertEqual(render.call_args.args[1], [(None, recent), (True, [])])
 
+    def test_compact_card_protocols_and_stats_navigation(self):
+        from client_card import card_actions
+        key = self.pair()[0]["id"]
+        end = int(time.time()) + 86400
+        profiles = [
+            dict(name="alex", service=service, label=label + " · " + mode, ref=str(i)*32)
+            for i, (service, label, mode) in enumerate(
+                (s, l, m) for s, l in (("vanilla","WG"), ("antizapret","AWG 2.0"), ("antizapret3","AWG 3.1"))
+                for m in ("AntiZapret","VPN"))]
+        profiles.extend([dict(name="alex",service="ovpn",label="OpenVPN",ref="6"*32,expires="361211000000Z"),
+                         dict(name="alex",service="vless",label="VLESS",ref="7"*32,expires=end),
+                         dict(name="azd1",service="vless",label="VLESS",ref="8"*32,expires=end,device="d")])
+        card = dict(self.call("show",key), profiles=profiles, names=["alex"], name="alex", mode_access=True,
+                    devices={"d": {"label":"Phone"}}, access={"until": end, "disabled_modes":["vpn"]},
+                    delete_at=end+259200)
+        current = card_actions(card, page_available=True)
+        future = card_actions(card, page_available=True, speed_action="speed:demo")
+        self.assertEqual(len(current),len(future))
+        self.assertFalse(any(label == "🚦 Скорость" for row in current for label, _ in row))
+        self.assertIn([("📦 Квота","hub:budget:"+key), ("🚦 Скорость","speed:demo")],future)
+
+        async def exercise():
+            with (patch.object(bot,"hub_script",return_value=Path(__file__)),
+                  patch.object(bot,"hub_call",AsyncMock(return_value=card)),
+                  patch.object(bot,"card_presence",AsyncMock(return_value=(False,[]))),
+                  patch.object(bot,"show",AsyncMock()) as show):
+                buttons, _, click, _ = self.navigation(show)
+                text = await click("hub:card:" + key)
+                self.assertIn("Удаление без продления",text)
+                self.assertIn("Полный VPN",text)
+                self.assertNotIn("Без ограничения срока",text)
+                self.assertNotIn("➕ Добавить протокол",buttons)
+                self.assertFalse(any(x.startswith("hub:open:") for x in buttons.values()))
+                self.assertLessEqual(len(show.await_args.args[2].inline_keyboard), 9)
+                detail = await click(buttons["🔌 Протоколы"])
+                self.assertNotIn("Без ограничения срока",detail)
+                self.assertEqual(sum(v.startswith("hub:open:") for v in buttons.values()),9)
+                self.assertIn("⚪ Phone · VLESS",buttons)
+                self.assertIn("⏸ AmneziaWG 3.1 · Полный VPN",buttons)
+                self.assertEqual(list(buttons)[-2:],["➕ Добавить протокол","⬅️ Назад"])
+                await click(buttons["⚪ OpenVPN"])
+                self.assertEqual(buttons["⬅️ Назад"],"hub:protocols:"+key)
+                await click(buttons["⬅️ Назад"])
+                self.assertEqual(await click(buttons["⬅️ Назад"]),text)
+                self.assertIn("Последние IP",await click(buttons["📊 Статистика"]))
+                self.assertEqual(await click(buttons["⬅️ Назад"]),text)
+        asyncio.run(exercise())
+
     def test_unified_card(self):
         a,b = self.pair()
         self.apply("merge",a["id"],b["id"])
@@ -641,13 +689,19 @@ class Inventory(unittest.TestCase):
             db.execute("INSERT INTO vless_daily VALUES(?,'vpn','2000-01-01',6,7,0)",(uid,))
         with patch.object(az_geo,"local",side_effect=lambda ip: dict(city="<City>",isp="A&B") if ip=="9.9.9.9" else {}), patch.object(bot,"vl_call",AsyncMock(return_value=dict(online=True,addresses=[
                 dict(ip="8.8.8.8",provider="ISP",city="Москва")]))):
-            text,menu = asyncio.run(bot.hub_card(self.call("show",a["id"])))
+            live = self.call("show",a["id"])
+            text,menu = asyncio.run(bot.hub_card(live))
+            stats_text,_ = asyncio.run(bot.hub_card(live,view="stats"))
+            protocols,submenu = asyncio.run(bot.hub_card(live,view="protocols"))
         for value in ("Доступ открыт","Лимит 1,2 КБ · VLESS","Всего    ↓ 32 Б    ↑ 20 Б",
-                      "Сегодня    ↓ 8 Б    ↑ 6 Б","VLESS    22 Б","ISP · Москва · сейчас",
-                      "A&amp;B · &lt;City&gt; · 2 ч назад","✅ VLESS · AntiZapret","✅ VLESS · Полный VPN"):
+                      "Сегодня    ↓ 8 Б    ↑ 6 Б","ISP · Москва · сейчас"):
             self.assertIn(value,text)
+        for value in ("VLESS    22 Б", "A&amp;B · &lt;City&gt; · 2 ч назад"):
+            self.assertIn(value,stats_text)
+            self.assertNotIn(value,text)
+        self.assertIn("VLESS",protocols)
         self.assertIn("Общий трафик · без лимита",text)
-        first = [row[0].callback_data for row in menu.inline_keyboard]
+        first = [row[0].callback_data for row in submenu.inline_keyboard]
         self.assertEqual(first.index("hub:new:" + a["id"]),
                          1 + max(i for i, action in enumerate(first) if action.startswith("hub:open:")))
         self.assertIn("hub:budget:"+a["id"],[b.callback_data for row in menu.inline_keyboard for b in row])
@@ -659,17 +713,19 @@ class Inventory(unittest.TestCase):
         self.assertIn("Лимит исчерпан",prompt)
         self.assertEqual(state.update_data.await_args.kwargs["hub_pending"][2:],("budget",a["id"],"1","code"))
         self.assertEqual(text.count("8.8.8.8"),1)
-        self.assertEqual(sum(b.callback_data.startswith("hub:open:") for row in menu.inline_keyboard for b in row),2)
+        self.assertEqual(sum(b.callback_data.startswith("hub:open:") for row in submenu.inline_keyboard for b in row),2)
+        self.assertFalse(any(b.callback_data.startswith("hub:open:") for row in menu.inline_keyboard for b in row))
         self.assertEqual(card["revision"],self.call("show",a["id"])["revision"])
         self.put("antizapret-vless/state.json",json.dumps(dict(users=dict(
             alex=dict(az="a",vpn="b",expires=1,quota=dict(limit=1234,up=1234))))))
         expired = self.call("show",a["id"])
         with patch.object(bot,"vl_call",AsyncMock(side_effect=RuntimeError)):
             text,_ = asyncio.run(bot.hub_card(expired))
+            protocols,_ = asyncio.run(bot.hub_card(expired,view="protocols"))
         self.assertIn("Доступ открыт частично",text)
-        self.assertIn("срок истёк",text)
-        self.assertIn("До 01.01.1970",text)
-        self.assertIn("Без ограничения срока",text)
+        self.assertIn("срок истёк",protocols)
+        self.assertIn("До 01.01.1970",protocols)
+        self.assertIn("Разные сроки",text)
         vl = next(r for r in expired["profiles"] if r["service"]=="vless")
         vl["expires"] = 0
         self.assertEqual(bot.card_access(vl,now)[0],"лимит исчерпан")

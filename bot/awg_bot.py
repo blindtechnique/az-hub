@@ -467,7 +467,7 @@ def client_menu(svc: str, name: str, parent=None, delivery=()) -> InlineKeyboard
     rows.extend([button] for button in delivery)
     return kb(rows + [
         [("🗑 Удалить", f"cldel:{svc}:{name}")],
-        back("hub:card:" + parent) if parent else [("⬅️ К списку", "clients:list")],
+        back("hub:protocols:" + parent) if parent else [("⬅️ К списку", "clients:list")],
     ])
 
 
@@ -815,9 +815,9 @@ async def card_presence(row, info):
 CARD_PRESENCE_TIMEOUT = 8
 
 
-async def hub_card(card):
+async def hub_card(card, *, view="card"):
     statuses = await profile_status.card_statuses(card, card_presence, CARD_PRESENCE_TIMEOUT)
-    text, rows = render_card(card, statuses, page_available=page_enabled())
+    text, rows = render_card(card, statuses, page_available=page_enabled(), view=view)
     return text, kb(rows)
 
 
@@ -956,9 +956,9 @@ async def hub_menu(c, state, action):
     if op in ("page", "search", "pick"):
         return await show(c, *await client_list.menu(
             op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=browse_list))
-    if op == "card":
+    if op in ("card", "protocols", "stats"):
         card = await bot_jobs.shared_read(hub_call, "show", key)
-        return await show(c, *await hub_card(card))
+        return await show(c, *await hub_card(card, view=op))
     if op == "apply":
         saved = await hub_call(*pending[2:])
         if saved.get("url"):
@@ -1007,7 +1007,7 @@ async def hub_menu(c, state, action):
         if svc == "vless":
             return await vl_menu(c, state, "user:" + name, parent=key)
         if svc == "ovpn" and row.get("certificate_record") != "V":
-            return await show(c, "Архивная запись сертификата OpenVPN.", kb([nav]))
+            return await show(c, "Архивная запись сертификата OpenVPN.", kb([back("hub:protocols:" + key)]))
         text = html.escape(hub_profile(row))
         if svc == "vanilla":
             text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
