@@ -243,7 +243,10 @@ def main(tmp, stack):
         ping(sock)
     legacy = os.getenv("AZ_TEST_LEGACY") == "1"
     channels = {k:datagram(v) for k,v in proxies.items()}
-    for reason in (("profile",) if legacy else ("pause", "deadline", "profile", "quota")):
+    for reason in (("profile",) if legacy else ("vpn", "az", "pause", "deadline", "profile", "quota")):
+        def denied(k):
+            return k[0] == "alice" and (reason not in p.MODES or k[2] == reason)
+
         with contextlib.ExitStack() as held:
             old = {k: held.enter_context(opened(v)) for k,v in proxies.items() if k[0]=="alice"}
             for sock in old.values():
@@ -251,7 +254,9 @@ def main(tmp, stack):
             for channel in channels.values():
                 received(channel)
             expired = int(time.time())-1
-            if reason == "pause":
+            if reason in p.MODES:
+                a["hub_access"] = dict(until=0, paused=False, disabled_modes=[reason])
+            elif reason == "pause":
                 a["hub_access"] = dict(paused=True)
             elif reason == "deadline":
                 a["hub_access"] = dict(until=expired)
@@ -262,6 +267,11 @@ def main(tmp, stack):
             change()
             for k, sock in old.items():
                 try:
+                    if not denied(k):
+                        ping(sock)
+                        with opened(proxies[k]) as fresh:
+                            ping(fresh)
+                        continue
                     if legacy:
                         ping(sock)
                     else:
@@ -278,16 +288,19 @@ def main(tmp, stack):
             for sock in keep:
                 ping(sock)
             for k, channel in channels.items():
-                if k[0] == "bob":
+                if not denied(k):
                     received(channel)
                 elif not legacy:
                     send(channel)
             if not legacy:
                 import select
-                ready, _, _ = select.select([v for k,v in channels.items() if k[0]=="alice"], [], [], 1)
+                ready, _, _ = select.select([v for k,v in channels.items() if denied(k)], [], [], 1)
                 assert not ready, "revoked UDP still passed traffic"
             a.update(hub_access={}, expires=0, quota={})
             change()
+            for k, sock in old.items():
+                if not denied(k):
+                    ping(sock)
             for k in old:
                 with opened(proxies[k]) as fresh:
                     ping(fresh)

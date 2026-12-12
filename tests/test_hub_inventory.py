@@ -500,6 +500,16 @@ class Inventory(unittest.TestCase):
             await click(buttons["➡️"])
             self.assertEqual(buttons["office12"], "hub:card:" + key)
             await click(buttons["office12"])
+            await click(buttons["🔐 Режимы доступа"])
+            await click(buttons["Отключить полный VPN"])
+            await click(buttons["⬅️ Назад"])
+            self.assertNotIn("access",self.call("show",key))
+            await click(buttons["Отключить полный VPN"])
+            await click(buttons["Подтвердить в течение 2 минут"])
+            self.assertEqual(self.call("show",key)["access"]["disabled_modes"],["vpn"])
+            await click(buttons["Включить полный VPN"])
+            await click(buttons["Подтвердить в течение 2 минут"])
+            await click(buttons["⬅️ Назад"])
             for label, custom, value in (("📅 Доступ и срок", "Другой срок или дата", "31.12.2090"),
                                          ("📦 Квота", "Свой объём", "12,5")):
                 await click(buttons[label])

@@ -964,6 +964,8 @@ async def hub_menu(c, state, action):
         if saved.get("url"):
             return await sharing_panel().deliver(c.message, pending[3], saved)
         op, key = "card", saved["id"]
+        if pending[2] == "access" and pending[4].startswith("mode-"):
+            op, arg = "modes", ""
         if "wg_ref" in saved:
             op, arg = "open", saved["wg_ref"][:20]
         if "device" in saved:
@@ -979,7 +981,7 @@ async def hub_menu(c, state, action):
         return await creation_flow().menu(c, state, op, key, arg, data)
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
-    if op in ("access", "budget"):
+    if op in ("access", "budget", "modes"):
         return await show(c, *await client_limits.menu(
             op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
     if op in client_devices.MENU_OPS:

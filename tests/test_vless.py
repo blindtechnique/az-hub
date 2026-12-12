@@ -834,6 +834,71 @@ class Profiles(unittest.TestCase):
         self.assertIn(b"404",get(stable)[0])
 
 
+    def test_selective_mode_access(self):
+        c = dict(self.c, xhttp_port=24443, tls_port=8443)
+        u = self.u
+        bob = c["users"]["bob"] = p.new_user()
+        def build():
+            return json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+        def path(key):
+            return m.mobile_path(c, u, key)
+        initial = build()
+        before = copy.deepcopy(c)
+        for mode, other in (("vpn", "az"), ("az", "vpn")):
+            u["hub_access"] = dict(until=0, paused=False, disabled_modes=[mode])
+            self.assertEqual(m.withdrawn(before, c), ["alice"])
+            self.assertTrue(m.restores_client(c, before, "alice", before["users"]["alice"]))
+            self.assertEqual(m.withdrawn(c, before), [])
+            data = build()
+            self.assertNotIn(u[mode], str(data))
+            for inbound in p.server(c)["inbounds"]:
+                self.assertEqual({row["id"] for row in inbound["settings"]["clients"]},
+                                 {u[other], bob["az"], bob["vpn"]})
+            page = data["pages"][path("page-both")]
+            self.assertEqual({r[2] for r in page["choices"]+page["combined"]}, {other})
+            self.assertNotIn(path("page-"+mode), data["pages"])
+            self.assertEqual(data["pages"][path("page-"+other)], initial["pages"][path("page-"+other)])
+            for key, grant in initial["downloads"].items():
+                if grant["mode"] == mode and grant["page"] == path("page-both"):
+                    self.assertNotIn(key, data["downloads"])
+            for app in ("v2rayng", "happ"):
+                self.assertNotIn(path("app-"+app+"-"+mode), data["groups"])
+                group = data["groups"][path("app-"+app+"-both")]
+                self.assertEqual(group["scope"], other)
+                profiles = feed.render(data, group)
+                self.assertEqual(len(profiles), 3)
+                self.assertTrue(all(u[other] in str(profile) for profile in profiles))
+            for key in ("happ","xhttp-happ","tls-happ","xhttp-v2rayng-both","tls-v2rayng-both"):
+                result = feed.render(data, data[path(key)])
+                self.assertIn(u[other], str(result))
+                self.assertNotIn(u[mode], str(result))
+            self.assertEqual("/"+u["token"] in data, other == "az")
+            self.assertEqual(path("singbox") in data, other == "az")
+            self.assertEqual(path("vpn") in data, other == "vpn")
+            u["hub_access"]["disabled_modes"] = list(p.MODES)
+            self.assertFalse(p.active(u))
+            self.assertNotIn(path("page-both"), build()["pages"])
+            with patch.object(n, "discover", return_value=[c["fake"]]):
+                self.assertIn(u[mode], str(m.admin_file(c,"alice","happ","tls",mode)))
+            u.pop("hub_access")
+            self.assertEqual(before, c)
+            self.assertEqual(initial, build())
+
+    def test_mode_hwid(self):
+        c, u = self.c, self.u
+        u.update(device_binding=dict(nonce="a"*64), expires=2100000000,
+                 quota=dict(up=5, down=6, raw=[0]*4, limit=999, run="b"*32))
+        snapshot = copy.deepcopy(u)
+        u["hub_access"] = dict(until=0, paused=False, disabled_modes=["vpn"])
+        self.assertEqual(u,dict(snapshot,hub_access=u["hub_access"]))
+        data = json.loads(m.build(c,[c["fake"]],None,verify=False)[m.FEED])
+        self.assertNotIn(u["vpn"],str(data))
+        group = m.mobile_path(c,u,"app-happ-both")
+        self.assertEqual(data["_bindings"][group],u["device_binding"])
+        self.assertNotIn("downloads",data)
+        with self.assertRaises(ValueError):
+            p.enabled_modes(dict(hub_access=dict(disabled_modes="vpn")))
+
     def test_page_policy_keeps_scopes_and_admin_files(self):
         c = dict(self.c, xhttp_port=24443, tls_port=8443)
         c["users"]["bob"] = p.new_user()
@@ -887,6 +952,37 @@ class Profiles(unittest.TestCase):
         del u["device_binding"]
         m.change_access(c, "alice", "page-policy", "happ,v2rayng,singbox:on", 0)
         self.assertEqual(build(), initial)
+
+    def test_mode_download_menu(self):
+        admin = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=admin)
+        cb = SimpleNamespace(message=msg, from_user=admin)
+        info = dict(p.status(self.u), enabled_modes=["az","vpn"], pages=True, file_transports=["tcp","tls"])
+        def cli(op, *args):
+            if op == "list":
+                return {"alice": info}
+            if op == "settings":
+                return dict(base="https://example.org", app_subscriptions=True, port=443)
+            raise AssertionError(op)
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=cli)),
+              patch.object(bot, "stats", return_value="traffic"),
+              patch.object(bot, "vl_addresses", AsyncMock(return_value="")),
+              patch.object(bot, "show", AsyncMock()) as show):
+            def click(action):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), action))
+                msg.reply_markup = show.await_args.args[2]
+                buttons = [b.callback_data for row in msg.reply_markup.inline_keyboard for b in row]
+                self.assertTrue(all(len(b.encode()) <= 64 for b in buttons))
+                return buttons
+            info["enabled_modes"] = ["az"]
+            self.assertNotIn("vl:appfull:alice",click("download:alice"))
+            self.assertIn("vl:files.tls.happ.vpn:alice",click("files.tls:alice"))
+            self.assertNotIn("vl:tls-xboth:alice",click("files.tls:alice"))
+            info["enabled_modes"] = ["vpn"]
+            self.assertEqual(click("download:alice"),["vl:app-happ-vpn:alice","vl:app-v2rayng-vpn:alice",
+                                                     "vl:files:alice","vl:user:alice"])
+            info["enabled_modes"] = []
+            self.assertEqual(click("download:alice"),["vl:files:alice","vl:user:alice"])
 
     def test_admin_policy_menu_and_private_file_delivery(self):
         admin = SimpleNamespace(type="private", id=42)

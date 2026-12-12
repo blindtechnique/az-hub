@@ -198,6 +198,71 @@ class Access(unittest.TestCase):
         self.put("etc/wireguard/vpn.conf","# Client = one\n[Peer]\nPublicKey = AAA\nAllowedIPs = 0.0.0.0/0\n")
         self.assertTrue(access.sync(self.root,foreign)["errors"])
 
+    def test_mode_policy_across_protocols_and_devices(self):
+        import json
+        # Add separate AZ and VPN peers alongside the two pre-existing peers.
+        for i, path in enumerate(("wireguard/antizapret", "amnezia/amneziawg/antizapret-awg",
+                                  "amnezia/amneziawg/vpn-awg", "amnezia/amneziawg/vpn-awg31")):
+            peer = "# Client = one\n[Peer]" if not i else "[Peer]\n# one"
+            self.put("etc/"+path+".conf",peer+f"\nPublicKey = key{i}\nAllowedIPs = 10.77.2.{i+1}/32\n")
+        base = "etc/openvpn/server/"
+        for mode, folder in (("antizapret","ccd"), ("vpn","ccd2")):
+            self.put(base+folder+"/DEFAULT", "push route\n")
+            for proto in ("tcp","udp"):
+                unit = mode+"-"+proto
+                self.put(base+unit+".conf",f"client-config-dir {folder}\nmanagement /run/openvpn-server/{unit}.sock unix\n")
+        self.put("etc/openvpn/easyrsa3/pki/ca.crt","test issuer")
+        index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t360101000000Z\t\tFE\tunknown\t/CN=one\n")
+        rows = hub.inspect(self.root)["records"]
+        refs = [row["ref"] for row in rows]
+        device_refs = [r["ref"] for r in rows if r["source"].startswith("awg31/")]
+        self.assertEqual(len(device_refs),2)
+        group = dict(refs=refs,description="",public=[],
+                     devices={"a"*12:dict(label="phone",refs=device_refs)})
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        hub.save(self.path,{self.a:group})
+        before = index.read_bytes()
+        def verify(blocked, expected):
+            with patch.object(access,"firewall") as firewall, patch.object(access,"disconnect") as kick:
+                self.assertFalse(access.sync(self.root,lambda *a,**kw:"")["errors"])
+                self.assertEqual({name for name,_,_ in firewall.call_args.args[0]},expected)
+                self.assertEqual({args.args[0].name for args in kick.call_args_list},
+                                 {f"{m}-{p}.sock" for m in blocked for p in ("tcp","udp")})
+                for m,folder in (("antizapret","ccd"),("vpn","ccd2")):
+                    self.assertEqual(access.owned(self.root/base/folder/"one"),m in blocked)
+                    self.assertEqual((self.root/base/folder/"DEFAULT").read_text(),"push route\n")
+                self.assertEqual(before,index.read_bytes())
+        vpn = {"vpn","vpn-awg","vpn-awg31"}
+        az = {"antizapret","antizapret-awg","custom31"}
+        self.apply("mode-vpn-off")
+        verify(["vpn"],vpn)
+        self.apply("pause")
+        verify(["vpn","antizapret"],vpn | az)
+        self.apply("resume")
+        self.apply("+7")
+        verify(["vpn"],vpn)
+        self.apply("mode-az-off")
+        self.apply("mode-vpn-on")
+        verify(["antizapret"],az)
+        self.apply("mode-az-on")
+        verify([],set())
+        self.assertNotIn("disabled_modes",hub.load(self.path)[self.a]["access"])
+        self.assertEqual(hub.effective(dict(access={"until":0,"paused":False,"disabled_modes":["vpn"]},
+                                             budget={"limit":1,"used":2}))["disabled_modes"],["vpn"])
+
+    def test_mode_replay_rejected_and_split_keeps_policy(self):
+        self.apply(self.b,"merge")
+        plan = hub.request(self.root,"access",self.a,"mode-vpn-off")
+        self.apply("pause")
+        with self.assertRaises(ValueError):
+            hub.request(self.root,"access",self.a,"mode-vpn-off",plan["confirm"])
+        self.apply("mode-vpn-off")
+        with self.assertRaises(ValueError):
+            self.apply("mode-vpn-off")
+        card = hub.request(self.root,"show",self.a)
+        self.apply(card["profiles"][1]["ref"],"detach")
+        self.assertTrue(all(g["access"]["disabled_modes"]==["vpn"] for g in hub.load(self.path).values()))
+
     def test_openvpn_ownership(self):
         directory = self.root/"ccd"
         directory.mkdir()

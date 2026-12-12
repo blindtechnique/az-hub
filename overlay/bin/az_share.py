@@ -196,6 +196,7 @@ def formats(row):
 
 def choices(root, card, pages, issues):
     result = {}
+    disabled = card.get("access", {}).get("disabled_modes", [])
     for row in card["profiles"]:
         if row.get("device"):
             continue
@@ -204,6 +205,9 @@ def choices(root, card, pages, issues):
         formats_here, modes = formats(row)
         for fmt in formats_here:
             for mode in modes:
+                # Keep resolving old grants, but don't grant a disabled mode on a new URL.
+                if mode in disabled or (mode == "both" and disabled):
+                    continue
                 try:
                     digest, _, _ = source(root, row, fmt, mode, pages)
                 except ERRORS:
@@ -523,6 +527,7 @@ def resolve(root, token, standalone=False, *, groups=None):
         if not items:
             continue
         require(not registry.closed(group))
+        disabled = group.get("access", {}).get("disabled_modes", [])
         _, title, pages = settings(root, standalone)
         inventory = registry.inspect(root, with_peer_keys=landing)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
@@ -532,6 +537,8 @@ def resolve(root, token, standalone=False, *, groups=None):
         for item in items:
             try:
                 ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
+                if mode in disabled or len(disabled) == 2:
+                    continue
                 require(ref in group["refs"])
                 row = current[ref]
                 digest, content, expiry = source(root, row, fmt, mode, pages)
@@ -550,6 +557,13 @@ def resolve(root, token, standalone=False, *, groups=None):
                     return filename, content
                 if fmt == "vless":
                     bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined") if k in content}
+                    # The registry can lead Xray by one sync interval. Don't serve
+                    # an old dual-mode bundle until the restricted feed is ready.
+                    if disabled and mode == "both":
+                        mode = "az" if "vpn" in disabled else "vpn"
+                        links = bundle["choices"] + bundle.get("combined", [])
+                        if not links or any(row[2] != mode for row in links):
+                            continue
                     if row.get("hwid"):
                         bundle["hwid"] = True
                 else:
@@ -572,6 +586,8 @@ def resolve(root, token, standalone=False, *, groups=None):
                             del bundle["file"]
                             bundle["variants"] = {k:v for k,v in keys.items() if k}
                 bundle["label"] = item["label"].split(" · ", 1)[-1]
+                if fmt == "vless" and mode != item["mode"]:
+                    bundle["label"] = "VLESS · " + MODES[mode]
                 if any(other["ref"] != ref and other["label"].endswith(" · " + bundle["label"])
                        for other in items):
                     bundle["label"] += " (" + row["name"] + ")"

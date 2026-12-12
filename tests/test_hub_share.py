@@ -155,6 +155,47 @@ class Grants(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("attach",arg,plan["confirm"])
 
+    def test_access_modes_preserve_mixed_page(self):
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"vless"))
+        import manage as m
+        import profiles as p
+        arg = json.dumps(["alex","vless"])
+        plan = self.call("attach",arg)
+        u = p.new_user()
+        c = dict(version=1, host="vpn.example", sni="tls.example", port=38443, base="https://example.org/az",
+                 fake="198.18.0.0/15", az="172.29.240.0/24", vpn="172.28.240.0/24",
+                 transit="192.168.240.0/30", sid="a"*16, users={"alex":u})
+        key = ssl("genpkey","-algorithm","X25519","-outform","DER")
+        for field, raw in (("private",key),("public",ssl("pkey","-inform","DER","-pubout","-outform","DER",data=key))):
+            c[field] = base64.urlsafe_b64encode(raw[-32:]).decode().rstrip("=")
+        def save():
+            self.put("etc/antizapret-vless/state.json",json.dumps(c))
+            self.put("etc/antizapret-vless/feed.json",m.build(c,[c["fake"]],None,verify=False)[m.FEED].decode())
+        save()
+        self.call("attach",arg,plan["confirm"])
+        items = self.call("options")["options"]
+        token = self.issue(",".join(k for k,label in items.items() if "WireGuard" in label or "+" in label))
+        before = self.page(token)
+        self.assertEqual(len(before["bundles"]),2)
+        for mode, other in (("vpn","az"),("az","vpn")):
+            self.apply("access", "mode-"+mode+"-off")
+            # The old broad subscription must disappear even before Xray catches up.
+            if other == "az":
+                self.assertEqual(len(self.page(token)["bundles"]),1)
+            else:
+                self.assertIsNone(self.get(token))
+            m.project_access(c,self.root/hub.STORE)
+            save()
+            page = self.page(token)
+            self.assertEqual(len(page["bundles"]),2 if other == "az" else 1)
+            self.assertFalse(any("+" in s for s in self.call("options")["options"].values()))
+            vl, = [b for b in page["bundles"] if "choices" in b]
+            self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
+            self.apply("access", "mode-"+mode+"-on")
+            m.project_access(c,self.root/hub.STORE)
+            save()
+            self.assertEqual(before,self.page(token))
+
     def test_vless_bundle_uses_issued_scope_after_app_restriction(self):
         row = dict(name="alex", source="vless", ref="ref")
         # With only sing-box allowed, two different grants can both show only AZ.

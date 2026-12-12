@@ -21,8 +21,18 @@ def exhausted(group):
 def effective(group):
     rule = group.get("access")
     if exhausted(group):
-        return dict(until=(rule or {}).get("until",0), paused=True)
+        return dict(rule or {"until":0}, paused=True)
     return rule
+
+
+def profile_modes(row):
+    """Mode names are independent of protocol and interface names."""
+    origin, _, tunnel = row["source"].partition("/")
+    if origin in ("vless", "openvpn"):
+        return ("az", "vpn")
+    if tunnel in ("antizapret", "vpn"):
+        return ("az" if tunnel == "antizapret" else "vpn",)
+    raise ValueError("Нет обработчика режимов для " + origin)
 
 
 def quota_module():
@@ -261,7 +271,8 @@ def load(path):
             raise ValueError("Повреждена карточка клиента")
         if "access" in group:
             rule = group["access"]
-            if (not isinstance(rule, dict) or set(rule) != {"until", "paused"}
+            if (not isinstance(rule, dict) or set(rule)-{"disabled_modes"} != {"until", "paused"}
+                    or rule.get("disabled_modes", []) not in ([], ["az"], ["vpn"], ["az","vpn"])
                     or type(rule["paused"]) is not bool or type(rule["until"]) is not int
                     or not 0 <= rule["until"] <= 253402300799):
                 raise ValueError("Повреждён срок доступа")
@@ -451,7 +462,7 @@ def change(groups, view, op, key, arg="", confirm=""):
         if arg in delivery:
             separated["wg_delivery"] = {arg: delivery.pop(arg)}
         if plan.get("pause_detached"):
-            separated["access"] = dict(until=policy.get("access",{}).get("until",0),paused=True)
+            separated["access"] = dict(policy.get("access", {"until":0}), paused=True)
         groups[secrets.token_hex(10)] = separated
     if owner_budget or other_budget:
         q = dict(owner_budget or other_budget)
@@ -856,7 +867,7 @@ def request(root, op, key="", arg="", confirm=""):
             info = access_module().status(path, key) if (path.parent / "access-status.json").exists() or "access" in view[key] or view[key].get("budget",{}).get("limit") else {}
             if view[key]["missing"]:
                 info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
-            return dict(view[key], traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
+            return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
         if op == "budget":
@@ -950,7 +961,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("/"))
     parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
-    parser.add_argument("value", nargs="?", default="", help="budget: ГБ, +ГБ, reset, 0 (без лимита). access: pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
+    parser.add_argument("value", nargs="?", default="", help="budget: ГБ, +ГБ, reset, 0 (без лимита). access: mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")
     args = parser.parse_args()
     try:

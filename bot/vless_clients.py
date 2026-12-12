@@ -44,8 +44,10 @@ async def addresses(name, call):
         return "\n⚪ Статус и IP временно недоступны"
 
 
-def vl_status(info):
+def vl_status(info, *, include_modes=True):
     reasons = []
+    if include_modes and info.get("enabled_modes") == []:
+        reasons.append("оба режима выключены")
     if info.get("paused"):
         reasons.append("пауза в общей карточке")
     if info.get("expired"):
@@ -245,11 +247,16 @@ class Clients:
                 parent = lines.pop()
             if saved:
                 lines.insert(0, saved)
-            lines.append("\n⏸ Доступ приостановлен · " + reason if reason else "\n🟢 Доступ открыт")
+            partial = len(info.get("enabled_modes", ("az", "vpn"))) == 1
+            lines.append("\n⏸ Доступ приостановлен · " + reason if reason else
+                         "\n🟡 Доступ открыт частично" if partial else "\n🟢 Доступ открыт")
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
                          if info["expires"] else "Без ограничения срока")
-            rows = [] if reason else [[("📥 Скачать конфиг", "vl:download:" + name)]]
+            rows = [] if vl_status(info, include_modes=False) else [[("📥 Скачать конфиг", "vl:download:" + name)]]
             if modern:
+                if "enabled_modes" in info:
+                    lines.extend(("✅ " if mode in info["enabled_modes"] else "⏸ ") + label
+                                 for mode, label in (("az","AntiZapret"), ("vpn","Полный VPN")))
                 if "page_policy" in info:
                     rows.append([("Приложения и JSON", "vl:policy:" + name)])
                 rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])

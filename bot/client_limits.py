@@ -50,14 +50,61 @@ def access_summary(plan):
     return "\n".join(lines)
 
 
-async def plan(op, key, value, state, call):
+MODES = {"az": "AntiZapret", "vpn": "Полный VPN"}
+
+
+def mode_menu(card):
+    key = card["id"]
+    rule = card.get("access", {})
+    disabled = rule.get("disabled_modes", [])
+    lines = [f"🔐 <b>Режимы доступа · {html.escape(card['name'][:120])}</b>", ""]
+    rows = []
+    for mode, label in MODES.items():
+        on = mode not in disabled
+        lines.append(("✅ " if on else "⏸ ") + label)
+        action = "off" if on else "on"
+        title = "полный VPN" if mode == "vpn" else label
+        rows.append([(("Отключить " if on else "Включить ") + title,
+                      f"hub:modes:{key}:mode-{mode}-{action}")])
+    lines.extend(["", "Для всех устройств клиента и всех его протоколов. Ссылка на страницу сохранится."])
+    reason = access_reason(rule, time.time()) or ("квота исчерпана" if card.get("budget",{}).get("exhausted") else "")
+    if reason:
+        lines.extend(["", "⏸ Общая блокировка · " + reason])
+    if card.get("access_warning"):
+        lines.extend(["", "⚠️ " + html.escape(card["access_warning"])])
+    return "\n".join(lines), kb(rows + [back("hub:card:" + key)])
+
+
+def mode_summary(result, name, value):
+    _, mode, action = value.split("-")
+    verb = "Отключить" if action == "off" else "Включить"
+    lines = [f"<b>{verb} «{MODES[mode]}» для {html.escape(name[:120])}?</b>", ""]
+    if action == "off":
+        lines.append("Старые конфиги этого режима перестанут передавать трафик после применения. "
+                     "Из общей подписки режим исчезнет при её обновлении.")
+        if not result["selective_disconnect"] and any(r["source"] == "vless" for r in result["profiles"]):
+            lines.append("Эта сборка Xray может сохранить уже открытые соединения до разрыва.")
+    else:
+        lines.append("Старые конфиги снова заработают в пределах срока и квоты. "
+                     "Общая пауза сохранится. Обновите подписку, чтобы вернуть режим в приложение.")
+    lines.extend(["", "Изменение коснётся всех устройств клиента. Второй режим и ссылка останутся прежними."])
+    if result.get("missing"):
+        lines.append("⚠️ Часть профилей не найдена. Проверьте применение.")
+    lines.extend("⚠️ " + html.escape(w) for w in result.get("warnings", []))
+    return "\n".join(lines)
+
+
+async def plan(op, key, value, state, call, *, name=None):
     result = await call(op, key, value)
-    text = budget_summary(result, value) if op == "budget" else access_summary(result)
+    if name is not None:
+        text = mode_summary(result, name, value)
+    else:
+        text = budget_summary(result, value) if op == "budget" else access_summary(result)
     nonce = secrets.token_hex(8)
     await state.clear()
     await state.update_data(hub_pending=(nonce, time.monotonic() + 120, op, key, value, result["confirm"]))
     return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)],
-                     back(f"hub:{op}:{key}")])
+                     back(f"hub:{'modes' if name is not None else op}:{key}")])
 
 
 async def typed_value(text, data, state, call):
@@ -73,6 +120,12 @@ async def typed_value(text, data, state, call):
 
 
 async def menu(op, key, arg, card, *, state, input_state, call):
+    if op == "modes":
+        if not arg:
+            return mode_menu(card)
+        if not re.fullmatch("mode-(az|vpn)-(on|off)", arg):
+            raise ValueError("Откройте режимы доступа заново")
+        return await plan("access", key, arg, state, call, name=card["name"])
     if op == "budget":
         quota = card.get("budget", {})
         prefix = f"hub:budget:{key}:"

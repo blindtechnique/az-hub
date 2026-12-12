@@ -134,7 +134,7 @@ def render_card(card, presence, *, page_available):
         profiles.append(dict(source, protocol=html.escape(proto)))
         reason, date, limit = card_access(source, now)
         reason = hold or reason
-        conditions.append((reason, date, limit))
+        blocked = rule.get("disabled_modes", [])
         states.append(online)
         dot = "🟢 " if online else "⚪ "
         if not source.get("device"):
@@ -148,8 +148,14 @@ def render_card(card, presence, *, page_available):
                                      location=item.get("location") or old.get("location", ""))
         mark = "✅" if not reason else "❔" if reason == "статус неизвестен" else "⏸"
         extra = " · " + reason if reason else ""
-        modes = ("AntiZapret", "Полный VPN") if source["service"] == "vless" else (mode,)
-        labels = [f"{mark} " + html.escape(title + (" · " + m if m else "")) + extra for m in modes]
+        modes = (("az","AntiZapret"), ("vpn","Полный VPN")) if source["service"] in ("vless","ovpn") else (
+            ("vpn" if mode == "Полный VPN" else "az", mode),)
+        labels = []
+        for key_mode, m in modes:
+            disabled = key_mode in blocked
+            conditions.append((reason or ("режим выключен" if disabled else ""), date, limit))
+            labels.append(("⏸ " if disabled else f"{mark} ") + html.escape(title + (" · " + m if m else ""))
+                          + (" · выключен" if disabled else extra))
         links.append((labels, date, limit))
 
     reasons = [r for r, _, _ in conditions]
@@ -223,6 +229,8 @@ def render_card(card, presence, *, page_available):
             break
         lines.extend(block)
     rows.append([("➕ Добавить протокол", "hub:new:" + key)])
+    if card.get("mode_access"):
+        rows.append([("🔐 Режимы доступа", "hub:modes:" + key)])
     rows.append([("📅 Доступ и срок", "hub:access:" + key), ("📦 Квота", "hub:budget:" + key)])
     rows.append([("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)])
     rows.append([("📝 Описание", "hub:edit:" + key), ("Объединить", "hub:pick:" + key + ":0")])

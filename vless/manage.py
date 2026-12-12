@@ -290,9 +290,13 @@ def app_groups(c, data):
             continue
         for app in ("happ", "v2rayng"):
             for scope, modes in (("az", ["az"]), ("both", ["az", "vpn"]), ("vpn", ["vpn"])):
+                # Keep the original URL but never widen a single-mode subscription.
+                modes = [mode for mode in modes if mode in p.enabled_modes(user)]
+                if not modes:
+                    continue
                 if "az" in modes and "mobile" not in data:
                     continue
-                group = dict(target=app, scope=scope, expires=p.deadline(user),
+                group = dict(target=app, scope=modes[0] if len(modes) == 1 else scope, expires=p.deadline(user),
                              profiles=[], **profile_options(user))
                 if "quota" in user:
                     group["usage"] = usage(user["quota"])
@@ -310,9 +314,41 @@ def app_groups(c, data):
         data["groups"] = groups
 
 
+def restrict_modes(c, user, data):
+    """Narrow legacy URLs in place. Never return the disabled UUID, even in a download."""
+    modes = p.enabled_modes(user)
+    if modes == p.MODES or not modes:
+        return
+    mode, = modes
+    if mode == "vpn":
+        data.pop("/" + user["token"], None)
+        data.pop(mobile_path(c, user, "singbox"), None)
+    else:
+        data.pop(mobile_path(c, user, "vpn"), None)
+    for prefix in ("", "xhttp-", "tls-"):
+        if mode == "vpn":
+            for key in ("happ-az", "v2rayng", "v2rayng-tun"):
+                data.pop(mobile_path(c, user, prefix + key), None)
+        happ = data.get(mobile_path(c, user, prefix + "happ"))
+        if happ:
+            if mode == "az":
+                happ.pop("vpn")
+                happ.setdefault("happ_fingerprint", "firefox")
+            else:
+                happ.pop("uid")
+        if prefix:
+            both = mobile_path(c, user, prefix + "v2rayng-both")
+            single = mobile_path(c, user, prefix + ("v2rayng" if mode == "az" else "v2rayng-vpn"))
+            if both in data:
+                data[both] = dict(data[single])
+            if mode == "az":
+                data.pop(mobile_path(c, user, prefix + "v2rayng-vpn"), None)
+
+
 def restrict_feeds(c, data):
     groups = data.get("groups", {})
     for user in c["users"].values():
+        restrict_modes(c, user, data)
         apps, _ = p.effective_page_policy(user)
         if apps == list(p.PAGE_APPS):
             continue
@@ -335,6 +371,7 @@ def connection_pages(c, feed):
         if not p.active(user):
             continue
         apps, json_files = p.effective_page_policy(user)
+        modes = p.enabled_modes(user)
         choices = []
         for kind in transports:
             opts = dict(xhttp=kind != "tcp", tls=kind == "tls")
@@ -346,7 +383,7 @@ def connection_pages(c, feed):
                 if app in limited:
                     choices.append([app, kind, "az", limited[app]])
             pair = links(happ="both").get("happ")
-            if pair:
+            if pair and modes == p.MODES:
                 choices.append(["happ", kind, "both", pair])
             if kind == "tcp":
                 vpn = links(vpn_only=True).get("vpn")
@@ -359,8 +396,10 @@ def connection_pages(c, feed):
                     if link:
                         choices.append(["v2rayng", kind, scope, link])
         for scope in ("az", "both", "vpn"):
+            if scope != "both" and scope not in modes:
+                continue
             allowed = [row for row in choices if scope == "both" or row[2] == scope]
-            if apps == list(p.PAGE_APPS) and (
+            if modes == p.MODES and apps == list(p.PAGE_APPS) and (
                     not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed))):
                 continue
             page = dict(_scope=scope, _ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
@@ -374,6 +413,8 @@ def connection_pages(c, feed):
             page["combined"] = []
             for app in ("happ", "v2rayng"):
                 for grant in (("both", "az", "vpn") if scope == "both" else (scope,)):
+                    if grant == "both" and modes != p.MODES:
+                        continue
                     url = app_link(c, user, feed, app, grant).get(app)
                     if not url:
                         continue
@@ -991,6 +1032,7 @@ def withdrawn(old, new):
     return sorted(name for name, user in old.get("users", {}).items()
                   if any(new["users"].get(name, {}).get(k) != user[k] for k in ("az", "vpn", "token"))
                   or (p.active(user) and not p.active(new["users"][name]))
+                  or set(p.enabled_modes(user)) - set(p.enabled_modes(new["users"][name]))
                   or (new["users"][name]["expires"] and
                       (not user["expires"] or new["users"][name]["expires"] < user["expires"])))
 
@@ -1000,6 +1042,8 @@ def restores_client(current, restored, name, user):
     if not old or not p.active(old):
         return True
     if any(user[k] != old[k] for k in ("az", "vpn", "token")):
+        return True
+    if set(p.enabled_modes(user)) - set(p.enabled_modes(old)):
         return True
     if old["expires"] and (not user["expires"] or user["expires"] > old["expires"]):
         return True
@@ -1068,8 +1112,9 @@ def project_access(c, path=None):
             rule = group.get("access")
             budget = group.get("budget", {})
             if budget.get("limit") and budget["used"] >= budget["limit"]:
-                rule = dict(until=(rule or {}).get("until",0), paused=True)
+                rule = dict(rule or {"until":0}, paused=True)
             if rule is not None and (type(rule["paused"]) is not bool or type(rule["until"]) is not int
+                                     or rule.get("disabled_modes", []) not in ([], ["az"], ["vpn"], ["az","vpn"])
                                      or not 0 <= rule["until"] <= 253402300799):
                 return
             for ref in group["refs"]:
@@ -1340,14 +1385,14 @@ def export(c, name):
     nets = net.discover(c)
     return dict(az=p.client(c, u, "az", nets), vpn=ng_vpn(c, u),
                 link=p.link(c, u, name) if c["port"] else "",
-                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"]
+                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"] and "az" in p.enabled_modes(u)
                 and p.effective_page_policy(u)[0] == list(p.PAGE_APPS) else "")
 
 
 def admin_file(c, name, app, kind, mode):
     """Render one file locally for the administrator without publishing any URL."""
     user = c["users"][name]
-    p.require(p.active(user), "Проверьте срок и доступ клиента")
+    p.require(p.eligible(user), "Проверьте срок и доступ клиента")
     ports = p.inputs(p.advertised(c))
     p.require(kind in ports and (app != "singbox" or kind == "tcp")
               and (mode == "az" or app in ("happ", "v2rayng")), "Этот вариант недоступен")
@@ -1765,7 +1810,7 @@ def main(a):
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
                                   pages=bool(c["base"]), page_policy=p.page_policy(u), hwid=bool(u.get("device_binding")),
-                                  file_transports=list(p.inputs(c)),
+                                  file_transports=list(p.inputs(c)), enabled_modes=p.enabled_modes(u),
                                   primary=p.primary(c), tcp=bool(c["port"]))
                           if a.all else u["expires"] for n, u in c["users"].items()
                           if a.all or p.active(u)}))
