@@ -457,6 +457,57 @@ class Profiles(unittest.TestCase):
         self.assertEqual(json.loads(expired[m.FEED]), {})
         self.assertNotIn(self.u["az"].encode(), expired[m.SERVER])
 
+    def test_feed_boot_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "active.json"
+            pending = root / "pending.json"
+            for data in ("{}", "invalid", "[]", '{"boot":"earlier"}'):
+                marker.write_text(data)
+                self.assertFalse(feed.wait_ready(root, timeout=0))
+            with patch.object(m, "guarded_feed", return_value=True):
+                marker.write_bytes(m.encode(m.config_generation(b"{}", "run", "release")))
+            pending.touch()
+            self.assertFalse(feed.wait_ready(root, timeout=0))
+            with patch.object(feed.time, "sleep", side_effect=lambda _: pending.unlink()):
+                self.assertTrue(feed.wait_ready(root))
+            self.assertTrue(feed.wait_ready(root, timeout=0))
+            # During a port switch, only the deliberately invalid probe gets
+            # the expected 404. No real subscription can be served here.
+            pending.touch()
+            for token, status in (("0"*64, b"404"), ("1"*64, b"503")):
+                a, b = socket.socketpair()
+                with a, b, patch.object(feed, "ETC", root):
+                    b.sendall(("GET /" + token + " HTTP/1.0\r\n\r\n").encode())
+                    feed.Starting(a, ("127.0.0.1", 0), {"_boot_checked": True})
+                    raw = b.recv(4096)
+                    self.assertIn(status, raw.splitlines()[0])
+                    if status == b"503":
+                        self.assertIn(b"Retry-After: 3", raw)
+                        self.assertIn(b"no-store", raw)
+                        self.assertTrue(raw.endswith(b"\r\n\r\n"))
+
+    def test_feed_rollback_does_not_enable_legacy_worker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "UNIT", Path(tmp)):
+            fn = "az-vless-feed@.service"
+            path = Path(tmp)/fn
+            self.assertFalse(m.guarded_feed())
+            worker = units.units(self.c)[fn]
+            path.write_text(worker)
+            self.assertTrue(m.guarded_feed())
+            with patch.object(m, "system") as system:
+                m.configure_boot(dict(self.c, base="https://feed.test/az"))
+                self.assertEqual(system.call_args_list[0].args, ("enable", "--no-reload", m.SUB))
+                self.assertNotIn(m.SUB, system.call_args.args)
+                system.reset_mock()
+                m.configure_boot(dict(self.c, base=""))
+                system.assert_called_once_with("disable", "--no-reload", m.CORE, m.SUB)
+                system.reset_mock()
+                path.write_text(worker.replace(" --wait-ready", ""))
+                m.configure_boot(dict(self.c, base="https://feed.test/az"))
+                system.assert_called_once_with("disable", "--no-reload", m.CORE, m.SUB)
+                self.assertNotIn("boot", m.config_generation(b"{}", "run", "release"))
+
     def test_feed(self):
         def get(path, until):
             a, b = socket.socketpair()

@@ -93,7 +93,7 @@ WantedBy=sockets.target
         "az-vless-feed@.service": f"""[Unit]
 PartOf=az-vless-feed.socket
 [Service]
-ExecStart=/usr/bin/python3 -I {ROOT}/feed.py
+ExecStart=/usr/bin/python3 -I {ROOT}/feed.py --wait-ready
 StandardInput=socket
 StandardOutput=socket
 StateDirectory=az-hub-hwid
@@ -106,14 +106,15 @@ PrivateTmp=yes
 RuntimeMaxSec=10
 """,
         "az-vless-sync.timer": """[Timer]
-OnBootSec=8s
+OnBootSec=2s
 OnUnitActiveSec=15s
 AccuracySec=1s
 [Install]
 WantedBy=timers.target
 """,
         "az-vless-sync.service": f"""[Unit]
-After=antizapret.service
+Wants=network-online.target
+After=network-online.target antizapret.service
 [Service]
 Type=oneshot
 ExecStart={CTL} sync

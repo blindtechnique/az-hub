@@ -828,10 +828,18 @@ def installed(*names):
     return [name for name in names if (UNIT / name).is_file()]
 
 
-def close_access():
+def guarded_feed():
+    # The previous release may have been restored after a failed upgrade.
+    # Its worker reads feed.json immediately and must not start at boot.
+    worker = UNIT / "az-vless-feed@.service"
+    return worker.is_file() and b"/feed.py --wait-ready\n" in worker.read_bytes()
+
+
+def close_access(*, keep_waiting_feed=False):
     # Stop listeners first, including active proxy connections. Stopping only
     # the socket would leave existing connections and the old UUIDs alive.
-    system("stop", *installed(ENTRY), SUB, *installed(PROXY), *optional_units(), CORE)
+    sockets = [] if keep_waiting_feed else [SUB]
+    system("stop", *installed(ENTRY), *sockets, *installed(PROXY), *optional_units(), CORE)
 
 
 def generation():
@@ -842,6 +850,8 @@ def generation():
 
 def config_generation(data, invocation, release):
     marker = dict(invocation=invocation, release=release, config=hashlib.sha256(data).hexdigest())
+    if guarded_feed():
+        marker["boot"] = delivery.boot_id()
     static = json.loads(data)
     # Preserve the old marker format when rolling back the first upgrade.
     if "HandlerService" in static.get("api", {}).get("services", []):
@@ -917,11 +927,20 @@ def path_check(c, domain="", port=443, checked=False):
     return result
 
 
+def configure_boot(c):
+    # Only the guarded loopback listener may start before reconciliation.
+    # daemon-reload already loaded the units. Only configure next boot.
+    disabled = [CORE, *installed(ENTRY)]
+    if c["base"] and guarded_feed():
+        system("enable", "--no-reload", SUB)
+    else:
+        disabled.append(SUB)
+    system("disable", "--no-reload", *disabled)
+
+
 def activate(c, rebuild=False):
     system("daemon-reload")
-    # Boot through reconciliation, never expose yesterday's credentials
-    # before checking expiry, network ownership and pending operations.
-    system("disable", CORE, *installed(ENTRY), SUB)
+    configure_boot(c)
     if not live(TIMER):
         system("enable", "--now", TIMER)
     if rebuild or not net.healthy(c):
@@ -1210,7 +1229,11 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     try:
         if not fresh:
             checkpoint_traffic(old)
-            close_access()
+            # During first sync keep requests already queued by systemd. The
+            # worker cannot read any credentials until pending.json is gone.
+            waiting = (periodic and bool(c["base"]) and guarded_feed()
+                       and not delivery.boot_checked(ETC, delivery.boot_id()) and not live(CORE))
+            close_access(keep_waiting_feed=waiting)
             if release:
                 system("stop", NETWORK)
         if release:

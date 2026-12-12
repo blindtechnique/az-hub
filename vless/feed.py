@@ -18,6 +18,34 @@ ETC = Path("/etc/antizapret-vless")
 REGISTRY = Path("/opt/antizapret-awg/client-registry.json")
 
 
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def boot_checked(directory, boot):
+    try:
+        active = json.loads((directory / "active.json").read_bytes())
+        return bool(boot) and isinstance(active, dict) and active.get("boot") == boot
+    except (OSError, ValueError):
+        return False
+
+
+def wait_ready(directory, timeout=8):
+    # Only the loopback socket starts early. Never load a previous boot's feed
+    # or a snapshot while a withdrawal is pending. nginx waits up to 10 s.
+    boot = boot_id()
+    end = time.monotonic() + timeout
+    while True:
+        if boot_checked(directory, boot):
+            if not (directory / "pending.json").exists():
+                return True
+            # Keep the HTTPS self-check inside its two-second deadline.
+            end = min(end, time.monotonic() + .5)
+        if time.monotonic() >= end:
+            return False
+        time.sleep(.1)
+
+
 def page_descriptions(data, registry=REGISTRY):
     """Only explicitly published text crosses into the public response."""
     pages = data.get("pages", {})
@@ -256,6 +284,19 @@ class Response(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+
+class Starting(Response):
+    def do_GET(self):
+        # verify_switch probes this invalid token before committing a port
+        # change. Acknowledge only that negative check, without opening feed.json.
+        if self.server.get("_boot_checked") and self.path == "/" + "0" * 64:
+            return self.send_error(404)
+        self.send_response(503)
+        self.send_header("Retry-After", "3")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 class Feed(Response):
@@ -536,7 +577,7 @@ def _isolate_response():
                 os.dup2(sink.fileno(), stream.fileno())
 
 
-def serve(data, shared, standalone=False):
+def serve(data, shared, standalone=False, *, starting=False):
     import pwd
     _isolate_response()
     rules = {r["nonce"]: r for r in data.get("_bindings", {}).values()}
@@ -558,16 +599,18 @@ def serve(data, shared, standalone=False):
             data["_binding_channel"] = reader
         if pages:
             data["_account_channel"] = reader
-    import page_style
-    data["_appearance"] = page_style.for_request()
+    if not starting:
+        import page_style
+        data["_appearance"] = page_style.for_request()
     nobody = pwd.getpwnam("nobody")
     os.setgroups([])
     os.setgid(nobody.pw_gid)
     os.setuid(nobody.pw_uid)
     try:
         with _RequestSocket(fileno=sys.stdin.fileno()) as conn:
-            conn.settimeout(5)
-            Feed(conn, ("127.0.0.1", 0), data)
+            conn.settimeout(1 if starting else 5)
+            handler = Starting if starting else Feed
+            handler(conn, ("127.0.0.1", 0), data)
     except _PeerClosed:
         pass
     finally:
@@ -586,7 +629,11 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             pass
         sys.exit(0)
-    if len(sys.argv) != 1:
+    if sys.argv[1:] == ["--wait-ready"]:
+        if not wait_ready(ETC):
+            # Use the normal privilege drop even when returning a temporary error.
+            sys.exit(serve({"_boot_checked": boot_checked(ETC, boot_id())}, False, starting=True))
+    elif len(sys.argv) != 1:
         raise SystemExit("Usage: feed.py --happ-experiments NAME on|off or --happ-tls NAME on|firefox|off")
     # Isolated mode (-I) omits the root-owned release directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
