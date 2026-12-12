@@ -102,6 +102,8 @@ class Unified(unittest.TestCase):
                 self.assertEqual(api.call_args.args[0], "compare/v1.1.1...main?per_page=1")
 
     def test_alert_settings(self):
+        for actor in (11, 22):
+            self.assertNotIn("reconf:preset", self.call("upd:menu", actor)[1])
         self.assertIn("upd:alerts:off", self.call("upd:menu")[1])
         self.assertNotIn("upd:alerts:off", self.call("upd:menu", 22)[1])
         self.call("upd:alerts:off", 22)

@@ -309,7 +309,7 @@ class UpdateUI(unittest.TestCase):
             asyncio.run(b.on_cb(c, None))
             buttons = [row[0].callback_data for row in show.await_args.args[2].inline_keyboard]
             self.assertEqual(buttons, ["upd:check", "upd:alerts:off", "upd:doall", "upd:awg",
-                                       "upd:result", "reconf:preset", "menu:main"])
+                                       "upd:result", "menu:main"])
             c.message.chat.id = 22
             asyncio.run(b.on_cb(c, None))
             self.assertEqual([row[0].callback_data for row in show.await_args.args[2].inline_keyboard],

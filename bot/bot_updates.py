@@ -323,7 +323,6 @@ def upd_menu(owner=None):
         [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
         [("🛡 Безопасное обновление AZ-Hub", "upd:awg")],
         [("📋 Результат обновления", "upd:result")],
-        [("🛠 Перенастроить обфускацию", "reconf:preset")],
         back(),
     ])
 
@@ -432,8 +431,7 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
     rows.append([("📋 Результат обновления", "upd:result")])
     if not standalone:
         rows.extend([[("Проверить код AntiZapret", "upd:upstream")],
-                     [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
-                     [("🛠 Перенастроить обфускацию", "reconf:preset")]])
+                     [("📋 Обновить списки АнтиЗапрета", "upd:doall")]])
     rows.append(back() if d == "upd:menu" else back("upd:menu"))
     return await show(c, "\n".join(lines), kb(rows))
 

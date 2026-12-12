@@ -290,10 +290,12 @@ class Inventory(unittest.TestCase):
                 owner = SimpleNamespace(id=42, type="private")
                 cb = SimpleNamespace(message=SimpleNamespace(chat=owner), from_user=owner, answer=AsyncMock())
                 for key, expected in (("component:2","reconf:preset:2"), ("component:3","reconf3:preset"),
-                                      ("component:page","clients:menu"), ("component:list","component:page")):
+                                      ("component:page","style:menu"), ("component:list","component:page")):
                     cb.data = key
                     asyncio.run(bot.on_cb(cb, AsyncMock()))
                     self.assertIn(expected,str(show.await_args.args[2]))
+                    if key == "component:page":
+                        self.assertNotIn("clients:menu", str(show.await_args.args[2]))
                     self.assertEqual(show.await_args.args[2][-1], bot.back("menu:main" if key=="component:list" else "component:list"))
             self.put("services.env","LAYER2=0\nLAYER3=1\n")
             self.assertNotIn("component:2",str(bot.component_inventory().buttons()))

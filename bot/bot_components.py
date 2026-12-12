@@ -220,9 +220,7 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu):
             "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
             "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
         )
-        rows = [[("👥 Клиенты", "clients:menu")]]
-        if owner:
-            rows.insert(0, [("🎨 Оформление", "style:menu")])
+        rows = [[("🎨 Оформление", "style:menu")]] if owner else []
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""
