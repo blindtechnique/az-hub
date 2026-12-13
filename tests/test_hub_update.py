@@ -183,6 +183,24 @@ class Unified(unittest.TestCase):
                 asyncio.run(ui.check_release(bot, {11,22}, 11))
             bot.send_message.assert_not_awaited()
 
+    def test_information_matches_installed_revision_after_partial_upgrade(self):
+        (self.dest / "bot").mkdir()
+        (self.dest / "bot/awg_bot.py").write_text("newer bot")
+        (self.dest / ".hub-rev").write_text("d"*12)
+        response = dict(sha="a"*40, commit=dict(committer=dict(date="2026-12-12T19:26:42Z")))
+        with patch.object(hub, "github_json", return_value=response):
+            label = hub.installed_version(self.dest, None)
+            self.assertEqual(label,"202612121926 UTC")
+            self.assertIn("Установлено · " + label, self.call("upd:menu")[0])
+        self.branch.write_text("main")
+        self.assertEqual(hub.installed_version(self.dest, lambda *a, **k: (0,self.refs,"")), "1.0.1")
+        self.assertEqual(hub.installed_version(self.dest, lambda *a, **k: (1,"","")), "a"*12)
+        self.branch.unlink()
+        hub.AWG.unlink()
+        (self.dest / ".hub-channel").write_text("alpha")
+        with patch.object(hub, "github_json", side_effect=TimeoutError()):
+            self.assertEqual(hub.installed_version(self.dest, None), "d"*12)
+
     def test_alpha_commit_time_shown_and_hash_kept_for_install(self):
         def lookup(endpoint, **kwargs):
             revision = endpoint.split("/")[-1]

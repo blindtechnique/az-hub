@@ -73,9 +73,13 @@ def channel(dest, default):
     return read(dest / ".layer-branch") or read(dest / ".hub-channel") or default
 
 
+def revision_file(dest):
+    return dest / (".layer-rev" if AWG.exists() else ".hub-rev")
+
+
 def inventory(dest, default):
     branch = channel(dest, default)
-    rev = read(dest / (".layer-rev" if AWG.exists() else ".hub-rev"))
+    rev = read(revision_file(dest))
     parts = []
     if AWG.is_file():
         cfg = dict(re.findall(r"(?m)^(LAYER2|LAYER3|LAYER31)=['\"]?([01])", read(AWG)))
@@ -102,9 +106,9 @@ def inventory(dest, default):
     return dict(branch=branch, rev=rev, parts=parts, fingerprint=fingerprint)
 
 
-def refs(run):
+def refs(run, *, timeout=25):
     rc, out, _ = run(["git", "ls-remote", REPO, "refs/heads/main", "refs/heads/alpha",
-                      "refs/tags/v*"], timeout=25)
+                      "refs/tags/v*"], timeout=timeout)
     if rc:
         raise ValueError("GitHub недоступен. Повторите проверку позже.")
     lines = dict((ref, sha) for sha, ref in re.findall(r"(?m)^([a-f0-9]{40})\s+(\S+)$", out))
@@ -144,6 +148,35 @@ def display_version(rev, tags, branch):
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, HTTPException):
             pass
     return version(rev, tags)
+
+
+@lru_cache(maxsize=8)
+def main_version(run, rev):
+    _, tags = refs(run, timeout=3)
+    label = version(rev, tags)
+    if label == rev[:12]:
+        raise ValueError("No matching release tag")
+    return label
+
+
+def installed_version(dest, run):
+    """Match the updater's revision, even if individual files were replaced."""
+    branch = channel(dest, "")
+    marker = revision_file(dest)
+    rev = read(marker)
+    if branch in CHANNELS and re.fullmatch("[0-9a-f]{7,40}", rev):
+        if branch == "main":
+            try:
+                return main_version(run, rev)
+            except (OSError, ValueError):
+                return version(rev, {})
+        return display_version(rev, {}, branch)
+    # Legacy installations may have only the layer's install time.
+    if not marker.is_file():
+        marker = dest / ".layer-rev"
+    if marker.is_file():
+        return datetime.fromtimestamp(marker.stat().st_mtime, timezone.utc).strftime("%Y%m%d%H%M UTC")
+    return "не определена"
 
 
 def stable_target(current, *, switching=False):

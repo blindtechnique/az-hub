@@ -245,7 +245,7 @@ async def check_release(bot, admins, owner):
     last = initial.get("last")
     if last and tuple(map(int, tag[1:].split("."))) <= tuple(map(int, last[1:].split("."))):
         return
-    rev = hub_update.read(UPDATE_ROOT / (".layer-rev" if hub_update.AWG.exists() else ".hub-rev"))
+    rev = hub_update.read(hub_update.revision_file(UPDATE_ROOT))
     if last and not (re.fullmatch("[0-9a-f]{7,40}", rev) and sha.startswith(rev)):
         url = f"https://github.com/blindtechnique/az-hub/releases/tag/{tag}"
         await bot.send_message(owner, f"🔔 Вышла стабильная версия AZ Hub {tag} · main",

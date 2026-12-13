@@ -30,6 +30,7 @@ from backup_restore import BackupRestore
 import bot_schedule
 import bot_notifications
 import bot_updates
+import hub_update
 from bot_updates import UPDATE_ROOT
 import antizapret_settings
 import awg_settings
@@ -770,14 +771,10 @@ async def vl_menu(c, state, action, parent=None):
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
 
 def versions():
-    # A tools-only upgrade can replace the bot without changing the AWG revision.
-    dates = []
-    for path in (UPDATE_ROOT / ".layer-rev", UPDATE_ROOT / "bot/awg_bot.py", Path(VLESS)):
-        try:
-            dates.append(path.stat().st_mtime)
-        except OSError:
-            pass
-    version = time.strftime("%Y%m%d%H%M", time.gmtime(max(dates))) if dates else "нет даты установки"
+    try:
+        version = hub_update.installed_version(UPDATE_ROOT, run)
+    except (OSError, ValueError):
+        version = "не определена"
     lines = ["AZ-Hub · " + version]
     if os.access(VLESS, os.X_OK):
         rc, out, _ = run(["/opt/antizapret-vless/current/xray", "version"], timeout=3)
