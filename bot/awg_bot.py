@@ -116,6 +116,10 @@ def is_admin(cid: int) -> bool:
     return cid in ADMINS and bot_admins.current(cid)
 
 
+def manager(uid):
+    return is_admin(uid) and uid in bot_updates.managers(OWNER, ADMINS)
+
+
 def private_admin(event):
     return bot_admins.private_admin(event, is_admin)
 
@@ -310,16 +314,20 @@ def component_inventory():
     )
 
 
-def main_menu() -> InlineKeyboardMarkup:
+def main_menu(uid=None) -> InlineKeyboardMarkup:
+    full = manager(OWNER if uid is None else uid)
     rows = []
     standalone = standalone_vless()
     if not standalone or hub_script().is_file():
         rows.append([("👥 Клиенты", "clients:menu")])
     rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
-    rows.append([("🧩 Компоненты", "component:list")])
-    rows.append([("🔄 Обновление", "upd:menu"), ("🔔 Уведомления", "notify:menu")])
+    if full or not standalone:
+        rows.append([("🧩 Компоненты", "component:list")])
+    notices = ("🔔 Уведомления", "notify:menu")
+    rows.append([("🔄 Обновление", "upd:menu"), notices] if full else [notices])
     if not standalone or component_bundle().is_file():
-        rows.append([("💾 Бэкап", "archive:save"), ("♻️ Восстановить", "archive:restore")])
+        backup = ("💾 Бэкап", "archive:save")
+        rows.append([backup, ("♻️ Восстановить", "archive:restore")] if full else [backup])
     return kb(rows)
 
 
@@ -328,8 +336,8 @@ def component_bundle():
 
 
 async def geo_menu(c, action):
-    if not private_admin(c) or c.from_user.id != OWNER:
-        return await show(c, "Настройки доступны владельцу.", kb([back("info:server")]))
+    if not private_admin(c) or not manager(c.from_user.id):
+        return await show(c, "Настройки доступны владельцу и суперадминам.", kb([back("info:server")]))
     if action == "external":
         return await show(c, "Передавать публичные IP клиентов сервису ipinfo.io по HTTPS? "
                           "Сервис увидит каждый запрошенный адрес.",
@@ -533,7 +541,7 @@ async def cmd_start(m: Message, state: FSMContext):
         return await m.answer("⛔️ Доступ запрещён.")
     archives.drop_restore(m.chat.id)
     await state.clear()
-    await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+    await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu(m.chat.id))
 
 
 # ── ввод имени клиента ───────────────────────────────────────────────────────
@@ -551,7 +559,7 @@ async def style_input(m: Message, state: FSMContext):
 
 @dp.message(Flow.component_input, F.text)
 async def component_input(m: Message, state: FSMContext):
-    if private_admin(m) and m.from_user.id == OWNER:
+    if private_admin(m) and manager(m.from_user.id):
         return await bot_components.typed_input(m, state, call=component_call)
 
 
@@ -589,35 +597,35 @@ async def on_name(m: Message, state: FSMContext):
             cmd.extend(["--client-preset", preset])
         rc, out, err = await asyncio.to_thread(run, cmd)
         if rc != 0:
-            return await upd(f"❌ {html.escape(err or out)}", main_menu())
+            return await upd(f"❌ {html.escape(err or out)}", main_menu(m.chat.id))
         await client_notice(m, "created", name, service=svc)
         if await send_awg_files(m.chat.id, svc, name) is False:
-            return await upd("Клиент создан, но выдача файлов не завершена. Повторите скачивание.", main_menu())
+            return await upd("Клиент создан, но выдача файлов не завершена. Повторите скачивание.", main_menu(m.chat.id))
         await upd(f"✅ <b>{html.escape(name)}</b> ({svc}) готов"
                   + preset_note(preset)
                   + (f" · удалится через {ttl}" if ttl else ""))
-        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, svc))
+        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, svc, m.chat.id))
     elif kind == "vanilla":
         await upd(f"⏳ Создаю стокового WG <b>{html.escape(name)}</b> (оба туннеля)…")
         # client.sh 4 создаёт клиента сразу в antizapret+vpn (split и full)
         rc, out, err = await asyncio.to_thread(run_client_sh, ["4", name])
         if rc != 0:
-            return await upd(f"❌ {html.escape(err or out)[:900]}", main_menu())
+            return await upd(f"❌ {html.escape(err or out)[:900]}", main_menu(m.chat.id))
         await client_notice(m, "created", name, service="vanilla")
         await send_vanilla_wg_files(m.chat.id, name)
         await upd(f"✅ Стоковый WG <b>{html.escape(name)}</b> готов "
                   "(AntiZapret + Полный VPN)")
-        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "vanilla"))
+        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "vanilla", m.chat.id))
     elif kind in ("ovpn", "temp_ovpn"):
         days = data["days"]
         await upd(f"⏳ Создаю OpenVPN <b>{html.escape(name)}</b> ({days}д)…")
         rc, out, err = await asyncio.to_thread(run_client_sh, ["1", name, days])
         if rc != 0:
-            return await upd(f"❌ {html.escape(err or out)[:900]}", main_menu())
+            return await upd(f"❌ {html.escape(err or out)[:900]}", main_menu(m.chat.id))
         await client_notice(m, "created", name, service="ovpn")
         await send_ovpn_files(m.chat.id, name)
         await upd(f"✅ OpenVPN <b>{html.escape(name)}</b> готов")
-        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "ovpn"))
+        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "ovpn", m.chat.id))
 
 
 async def ask_name(c: CallbackQuery, state: FSMContext, **data):
@@ -633,7 +641,7 @@ async def on_azcfg_input(m: Message, state: FSMContext):
     if not is_admin(m.chat.id):
         return
     return await antizapret_settings.input_lines(
-        m, state, edits=_azcfg_edit, header=menu_header, main_menu=main_menu)
+        m, state, edits=_azcfg_edit, header=menu_header, main_menu=lambda: main_menu(m.chat.id))
 
 
 VLESS = "/usr/local/bin/az-vless"
@@ -665,7 +673,7 @@ def page_enabled():
 
 async def vl_home(message):
     # Keep the keyboard separate so the administrator can forward just the credentials.
-    await message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+    await message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu(message.chat.id))
 
 
 def vless_downloads():
@@ -684,7 +692,7 @@ async def vl_name(m: Message, state: FSMContext):
     try:
         await vl_call("add", parts[0], "--days", parts[1] if len(parts) == 2 else "0")
     except RuntimeError:
-        return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu())
+        return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu(m.chat.id))
     bot_jobs.invalidate_reads()
     await client_notice(m, "created", parts[0], service="vless")
     await m.answer("Клиент создан. Полный VPN можно получить отдельно в карточке клиента.",
@@ -701,7 +709,7 @@ async def deliver_new_vless(m, name):
     except (RuntimeError, ValueError, OSError):
         await m.answer("Клиент уже создан. Проверьте выдачу в его карточке.")
     finally:
-        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "vless"))
+        await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "vless", m.chat.id))
 
 
 def settings_panel(hub):
@@ -717,7 +725,7 @@ async def vl_probe_input(m: Message, state: FSMContext):
 
 @dp.message(Flow.vless_setting, F.text)
 async def vl_setting_input(m: Message, state: FSMContext):
-    if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
+    if not manager(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
         return
     return await settings_panel(hub_script().is_file()).input(m, state)
 
@@ -742,6 +750,8 @@ async def vl_menu(c, state, action, parent=None):
     try:
         op, _, name = action.partition(":")
         if op in vless_settings.ACTIONS:
+            if not manager(c.message.chat.id):
+                return
             return await settings_panel(hub).menu(c, state, op, name)
         if op == "add":
             await state.set_state(Flow.vless_name)
@@ -752,7 +762,8 @@ async def vl_menu(c, state, action, parent=None):
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
     clients = vless_clients.Clients(
-        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice)
+        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice,
+        privileged=manager(c.message.chat.id))
     return await clients.menu(c, state, op, name, hub=hub, parent=parent, nav=nav)
 
 
@@ -935,7 +946,7 @@ async def send_created(message, name, svc):
         await send_vanilla_wg_files(message.chat.id, name)
     else:
         await send_awg_files(message.chat.id, svc, name)
-    return await message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu())
+    return await message.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu(message.chat.id))
 
 
 async def attach_create(name, svc, preset, duration):
@@ -959,7 +970,7 @@ async def attach_create(name, svc, preset, duration):
 
 
 async def client_notice(event, kind, name, key="", service=""):
-    if not private_admin(event) or event.from_user.id == OWNER:
+    if not private_admin(event):
         return
     if not key and kind == "created" and hub_script().is_file():
         try:
@@ -1057,8 +1068,8 @@ async def hub_menu(c, state, action):
     return await show(c, *await hub_card(card))
 
 
-async def after_creation(name, service):
-    menu = main_menu()
+async def after_creation(name, service, uid=None):
+    menu = main_menu(uid)
     if not hub_script().is_file():
         return menu
     try:
@@ -1074,6 +1085,21 @@ async def after_creation(name, service):
     return menu
 
 
+def requires_manager(data):
+    # Old keyboards remain clickable after demotion or a restart.
+    if data.startswith("archive:"):
+        return data not in {"archive:save", "archive:send", "archive:stock", "archive:both", "archive:create"}
+    if data.startswith("azcfg:"):
+        return data not in {"azcfg:menu", "azcfg:doall"} and not data.startswith(
+            ("azcfg:edit:", "azcfg:add:", "azcfg:clear:"))
+    if data.startswith("vl:"):
+        return data.split(":", 2)[1] in vless_settings.ACTIONS
+    if data.startswith("component:"):
+        return data != "component:list"
+    return data.startswith(("upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
+                            "reconf3:", "parallel31:", "restore:", "schedule:vps", "schedule:report"))
+
+
 @dp.callback_query()
 async def on_cb(c: CallbackQuery, state: FSMContext):
     if not is_admin(c.message.chat.id):
@@ -1084,13 +1110,16 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d == "restore:ask":
         d = "archive:load:awg"
     await c.answer()
-    if not is_admin(c.message.chat.id):
+    if not is_admin(c.message.chat.id) or getattr(getattr(c, "from_user", None), "id", c.message.chat.id) != c.message.chat.id:
+        return
+    if requires_manager(d) and not manager(c.message.chat.id):
         return
 
     if d in bot_updates.ACTIONS or d.startswith(("upd:plan:", "upd:review:", "upd:apply:")):
         return await bot_updates.menu(c, d, show=show, run=run, unit_active=unit_active,
                                       start_bg_unit=start_bg_unit, watch_unit=watch_unit,
-                                      python=PY, runner=RUNNER_PY, doall=DOALL_SH, is_admin=is_admin,
+                                      python=PY, runner=RUNNER_PY, doall=DOALL_SH,
+                                      is_admin=is_admin if d == "azcfg:doall" else manager,
                                       owner=OWNER, standalone=standalone_vless())
 
     if d.startswith("doctor:page:"):
@@ -1126,11 +1155,11 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     if d.startswith("component:"):
         if bot_components.install_action(d):
-            return await bot_components.install(c, state, d, owner=private_admin(c) and c.from_user.id == OWNER,
+            return await bot_components.install(c, state, d, owner=private_admin(c) and manager(c.message.chat.id),
                                                 inventory=component_inventory, input_state=Flow.component_input,
                                                 call=component_call, show=show)
         await state.clear()
-        return await bot_components.menu(c, d, component_inventory(), owner=c.from_user.id == OWNER,
+        return await bot_components.menu(c, d, component_inventory(), owner=manager(c.message.chat.id),
                                          bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu)
 
     if d.startswith("admins:"):
@@ -1156,15 +1185,15 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             hub_script().is_file() and d.startswith(("cli:", "clinfo:", "cldl:", "cldel:", "clconfirm:", "vanilla:", "ovpn:",
                                                     "ovpndays:", "temp:", "temptype:", "tempod:"))):
         await state.clear()
-        return await show(c, menu_header(), main_menu())
+        return await show(c, menu_header(), main_menu(c.message.chat.id))
 
     if d == "menu:main":
         await state.clear()
-        return await show(c, menu_header(), main_menu())
+        return await show(c, menu_header(), main_menu(c.message.chat.id))
 
     if d == "info:server":
         rows = [[("🔄 Обновить", "info:server")]]
-        if c.message.chat.id == OWNER:
+        if manager(c.message.chat.id):
             rows.append([("👤 Администраторы", "admins:list")])
             if Path(STATS_PY).with_name("az_geo.py").is_file():
                 rows.append([("🌍 Геолокация", "geo:status")])
@@ -1269,7 +1298,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         elif pending and pending[0] == d and pending[1] > time.monotonic():
             svc, name = pending[2:4]
         else:
-            return await show(c, "Подтверждение устарело.", main_menu())
+            return await show(c, "Подтверждение устарело.", main_menu(c.message.chat.id))
         refs = []
         if hub_script().is_file():
             try:
@@ -1277,9 +1306,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                 refs = sorted(r["ref"] for card in data["clients"] for r in card["profiles"]
                               if r["service"] == svc and r["name"] == name and r.get("certificate_record", "V") == "V")
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-                return await show(c, "Не удалось сверить профиль. Удаление отменено.", main_menu())
+                return await show(c, "Не удалось сверить профиль. Удаление отменено.", main_menu(c.message.chat.id))
             if not refs or (len(refs) > 1 and svc != "vanilla"):
-                return await show(c, "Проверьте профиль в CLI. Удаление отменено.", main_menu())
+                return await show(c, "Проверьте профиль в CLI. Удаление отменено.", main_menu(c.message.chat.id))
         if d.startswith("cldel:"):
             token = "clconfirm:" + secrets.token_hex(8)
             await state.update_data(profile_delete=(token, time.monotonic()+120, svc, name, refs))
@@ -1287,7 +1316,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             return await show(c, "Удалить доступ " + html.escape(name + " · " + title) + "?",
                               kb([[("Удалить в течение 2 минут", token)], back("clients:menu")]))
         if pending[4] != refs:
-            return await show(c, "Профиль изменился. Удаление отменено.", main_menu())
+            return await show(c, "Профиль изменился. Удаление отменено.", main_menu(c.message.chat.id))
         if svc == "ovpn":
             rc, out, err = await asyncio.to_thread(run_client_sh, ["2", name], timeout=120)
         elif svc == "vanilla":
@@ -1423,7 +1452,8 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
 @dp.message(F.document)
 async def on_document(m: Message):
-    return await archives.on_document(m)
+    if private_admin(m) and manager(m.chat.id):
+        return await archives.on_document(m)
 
 
 archives = BackupRestore(bot=bot, run=run, show=show, component_bundle=component_bundle,

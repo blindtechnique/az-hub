@@ -437,6 +437,16 @@ class Components(unittest.TestCase):
                   patch.object(bot, "start_bg_unit", return_value=(0, "", "")) as start,
                   patch.object(bot, "unit_active", return_value=False),
                   patch.object(bot, "log_tail", return_value="")):
+                self.assertEqual(await click("component:list"), ["azcfg:menu","menu:main"])
+                self.assertEqual(await click("azcfg:doall"), ["azcfg:menu"])
+                start.reset_mock()
+                for action in ("azcfg:openvpn", "azcfg:patchset:0", "azcfg:dcoset:y", "upd:doall"):
+                    cb.data = action
+                    show.reset_mock()
+                    await bot.on_cb(cb, state)
+                    show.assert_not_awaited()
+                start.assert_not_called()
+                user.id = 42
                 self.assertIn("azcfg:openvpn", await click("component:list"))
                 self.assertEqual(await click("azcfg:menu"), [
                     "azcfg:edit:include-hosts", "azcfg:edit:exclude-hosts",

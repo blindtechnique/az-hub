@@ -221,7 +221,7 @@ class UpdateUI(unittest.TestCase):
             self.assertEqual(asyncio.run(updates.update_worker(b.bot, b.ADMINS, b.unit_active)), rc)
             self.assertEqual(updates.read_update()["phase"], phase)
             self.assertEqual(self.status.stat().st_mode & 0o777, 0o600)
-            self.assertEqual({c.args[0] for c in self.sent.await_args_list}, {11, 22})
+            self.assertEqual({c.args[0] for c in self.sent.await_args_list}, {11})
             self.assertIn("/root/a&amp;b.enc", self.sent.await_args.args[1])
 
     def test_no_false_success_or_rollback(self):
@@ -268,6 +268,7 @@ class UpdateUI(unittest.TestCase):
         self.sent.assert_not_awaited()
 
     def test_retry_only_missing_admin(self):
+        updates.write_json(self.root / ".bot-superadmins.json", dict(owner=11, ids=[22]))
         seen = []
         async def deliver(admin, *args, **kwargs):
             seen.append(admin)
@@ -279,6 +280,7 @@ class UpdateUI(unittest.TestCase):
         self.assertEqual(sorted(seen), [11, 22, 22])
 
     def test_partial_legacy_report_survives_another_restart(self):
+        updates.write_json(self.root / ".bot-superadmins.json", dict(owner=11, ids=[22]))
         updates.write_json(updates.STATUS_FILE, dict(awg_upd="ok", other=True))
         self.sent.side_effect = [None, OSError("offline")]
         with patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError):
@@ -294,6 +296,7 @@ class UpdateUI(unittest.TestCase):
                          dict(awg_upd=None, awg_reported=True, other=True))
 
     def test_detached_worker_rechecks_revoked_recipient_before_retry(self):
+        updates.write_json(self.root / ".bot-superadmins.json", dict(owner=11, ids=[22]))
         async def send(uid, *args, **kw):
             if uid == 22:
                 (self.root / "bot.env").write_text("AWG_BOT_ADMINS='11'\n")
@@ -311,9 +314,12 @@ class UpdateUI(unittest.TestCase):
             self.assertEqual(buttons, ["upd:check", "upd:alerts:off", "upd:doall", "upd:awg",
                                        "upd:result", "menu:main"])
             c.message.chat.id = 22
+            show.reset_mock()
             asyncio.run(b.on_cb(c, None))
-            self.assertEqual([row[0].callback_data for row in show.await_args.args[2].inline_keyboard],
-                             [action for action in buttons if action != "upd:alerts:off"])
+            show.assert_not_awaited()
+            updates.write_json(self.root / ".bot-superadmins.json", dict(owner=11, ids=[22]))
+            asyncio.run(b.on_cb(c, None))
+            self.assertEqual([row[0].callback_data for row in show.await_args.args[2].inline_keyboard], buttons)
             c.message.chat.id = 11
             updates.save_update({"phase": "updating"})
             c.data = "upd:result"

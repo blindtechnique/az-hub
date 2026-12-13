@@ -31,8 +31,6 @@ def options(uid, kind=None, enabled=None):
             db.execute("INSERT OR REPLACE INTO notice_options VALUES (?,?,?)", (uid, kind, enabled))
             if not enabled:
                 db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=?", (uid, kind))
-            if kind == "ssh":
-                db.execute("INSERT OR REPLACE INTO notice_state VALUES ('ssh',?)", (str(int(time.time())),))
         return {r["kind"]: bool(r["enabled"]) for r in db.execute(
             "SELECT kind,enabled FROM notice_options WHERE uid=?", (uid,))}
 
@@ -88,7 +86,7 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
     if not private_admin(c):
         return
     uid = c.from_user.id
-    mine = uid == owner
+    mine = uid in bot_updates.managers(owner, {owner, uid})
     parts = data.split(":")
     try:
         if data == "notify:threshold:custom":
@@ -115,9 +113,9 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
                 return await show(c, *content)
             return
         if data in ("notify:release:0", "notify:release:1"):
-            if not mine or not bot_updates.current_owner(owner, {uid}):
+            if not mine or not bot_updates.current_manager(uid, {uid}):
                 return
-            bot_updates.write_json(bot_updates.UPDATE_ROOT / ".release-alerts.json",
+            bot_updates.write_json(bot_updates.alert_path(uid),
                                    dict(bot_updates.alerts(uid), enabled=parts[2]=="1"))
             data = "notify:server"
         if len(parts) == 4 and parts[1] == "set":
@@ -136,7 +134,7 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
             rows = [button(k, settings) for k in SERVER]
             enabled = bot_updates.alerts(uid).get("enabled", True)
             rows.append([(("🔔 " if enabled else "🔕 ")+"Релизы main", f"notify:release:{int(not enabled)}")])
-            return await show(c, "<b>Сервер</b>\nУведомления владельца о событиях на этом VPS.",
+            return await show(c, "<b>Сервер</b>\nВаши уведомления о событиях на этом VPS.",
                               kb(rows+[back("notify:menu")]))
         percent, _ = await asyncio.to_thread(personal_threshold, uid)
         if not private_admin(c):
@@ -169,7 +167,10 @@ def queue(db, owner, kind, stamp, body, key="", now=None):
 async def audit(event, kind, name, key, *, owner, service=""):
     """Record a confirmed operation before file delivery. Never include a config."""
     actor = event.from_user
-    if not owner or actor.id == owner or kind not in ("created","deleted"):
+    if not owner or kind not in ("created","deleted"):
+        return
+    targets = bot_updates.configured_managers() - {actor.id}
+    if not targets:
         return
     user = getattr(actor, "username", None)
     label = "@"+user if isinstance(user,str) and re.fullmatch(r"\w{1,32}", user) else str(actor.id)
@@ -181,7 +182,8 @@ async def audit(event, kind, name, key, *, owner, service=""):
     text += f"\nАдминистратор {label} · {sources.utc(time.time())}"
     def record():
         with bot_schedule.tasks.connect() as db:
-            queue(db, owner, kind, stamp, text, key)
+            for uid in targets:
+                queue(db, uid, kind, stamp, text, key)
     try:
         await asyncio.to_thread(record)
     except (OSError, sqlite3.Error):
@@ -229,7 +231,7 @@ def seen(db, uid, kind, key, stamp):
 
 def claim(uid, owner, kind, key, stamp, queued, minimum=None):
     ids = bot_updates.configured_ids()
-    if not ids or uid not in ids or (kind not in PERSONAL and (uid != owner or ids[0] != owner)):
+    if not ids or uid not in ids or (kind not in PERSONAL and (ids[0] != owner or uid not in bot_updates.managers(owner, ids))):
         return False
     with bot_schedule.tasks.connect() as db:
         if not allowed(db, uid, kind):
@@ -292,11 +294,12 @@ async def clients(bot, admins, owner, call):
             last_send[uid] = time.monotonic()
 
 
-def server_events(owner, now):
+def server_events(owner, now, managers=None):
+    recipients = {owner} if managers is None else managers
     tasks = bot_schedule.tasks
     with tasks.connect() as db:
         state = {r["name"]:r["value"] for r in db.execute("SELECT * FROM notice_state")}
-        ssh_on = allowed(db, owner, "ssh")
+        ssh_on = any(allowed(db, uid, "ssh") for uid in recipients)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     start = max(int(state.get("ssh",now)),now-sources.DAY)
     ssh = []
@@ -313,33 +316,39 @@ def server_events(owner, now):
     with tasks.connect() as db:
         def save(key, val):
             db.execute("INSERT OR REPLACE INTO notice_state VALUES (?,?)", (key,str(val)))
-        db.execute("DELETE FROM notice_queue WHERE uid!=? OR created<?", (owner,now-sources.DAY))
+        def broadcast(kind, stamp, body):
+            for uid in recipients:
+                queue(db, uid, kind, stamp, body, now=now)
+
+        db.execute("DELETE FROM notice_queue WHERE created<?", (now-sources.DAY,))
         db.execute("DELETE FROM notice_seen WHERE created<? AND kind NOT IN ('quota','warning')",
                    (now-7*sources.DAY,))
         if state.get("boot",boot) != boot:
-            queue(db,owner,"boot",boot,"🔄 Сервер перезагружен · " + sources.utc(now),now=now)
+            broadcast("boot",boot,"🔄 Сервер перезагружен · " + sources.utc(now))
         save("boot",boot)
         save("ssh",now_ssh)
         for cursor, body in ssh:
-            queue(db,owner,"ssh",cursor,body,now=now)
+            broadcast("ssh",cursor,body)
         for (kind,unit),(failed,label) in status.items():
             name = kind+":"+unit
             value = "bad" if failed else "ok"
             if state.get(name,"ok") != value:
                 prefix = "⚠️ Проверьте" if failed else "✅ Снова в норме"
-                queue(db,owner,kind,f"{name}:{now}:{value}",f"{prefix} · {label}\n{sources.utc(now)}",now=now)
+                broadcast(kind,f"{name}:{now}:{value}",f"{prefix} · {label}\n{sources.utc(now)}")
             if state.get(name) != value:
                 save(name,value)
-        return [dict(row) for row in db.execute("SELECT * FROM notice_queue WHERE uid=? ORDER BY created", (owner,))]
+        return [dict(row) for row in db.execute("SELECT * FROM notice_queue ORDER BY created")
+                if row["uid"] in recipients]
 
 
 async def loop(bot, admins, owner, call):
     while True:
         try:
             if await asyncio.to_thread(bot_updates.current_owner,owner,admins):
-                rows = await asyncio.to_thread(server_events, owner, int(time.time()))
+                recipients = bot_updates.managers(owner, admins)
+                rows = await asyncio.to_thread(server_events, owner, int(time.time()), recipients)
                 for row in rows[:30]:
-                    await deliver(bot,admins,owner,owner,row["kind"],row["card"],row["stamp"],row["body"],queued=True)
+                    await deliver(bot,admins,owner,row["uid"],row["kind"],row["card"],row["stamp"],row["body"],queued=True)
                     await asyncio.sleep(1)
         except Exception as exc:
             print("События сервера",type(exc).__name__,file=sys.stderr)

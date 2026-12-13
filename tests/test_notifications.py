@@ -71,6 +71,69 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
         await self.click(42, "notify:release:0")
         self.assertEqual(bot_updates.alerts(42), dict(owner=42, last="v1", enabled=False))
 
+    async def test_superadmin_lifecycle(self):
+        self.enterContext(patch.object(bot, "UPDATE_ROOT", self.root))
+        self.enterContext(patch.object(bot.dp, "fsm", NS(get_context=lambda **kw: AsyncMock()), create=True))
+        self.enterContext(patch.object(bot.bot, "get_chat", AsyncMock(return_value=NS(username="demo")), create=True))
+        self.enterContext(patch.dict(bot.os.environ))
+        state = AsyncMock()
+        async def change(actor, target, verb):
+            self.show.reset_mock()
+            await bot.on_cb(self.event(actor, f"admins:{verb}:{target}"), state)
+            change = state.update_data.await_args.kwargs["admin_change"]
+            self.assertEqual(change[1:3], (target, verb))
+            state.get_data.return_value = {"admin_change": change}
+            await bot.on_cb(self.event(actor, "admins:apply:"+change[0]), state)
+            self.assertIn("Список обновлён",self.show.await_args.args[1])
+        def main(uid):
+            return {k.callback_data for row in bot.main_menu(uid).inline_keyboard for k in row}
+
+        original = self.env.read_bytes()
+        self.assertNotIn("upd:menu", main(77))
+        self.assertIn("archive:save", main(77))
+        await change(42,77,"promote")
+        self.assertEqual(main(77),main(42))
+        self.assertIn("archive:restore",main(77))
+        self.assertEqual((self.root/".bot-superadmins.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(bot_updates.configured_managers(),{42,77})
+        for actor, target, op in [(77,42,False),(77,42,"demote"),(77,77,"demote"),(99,77,"demote")]:
+            with self.assertRaises(ValueError):
+                await bot.save_admins(actor,target,op)
+        await change(77,99,"promote")
+        await self.click(77,"notify:release:0")
+        self.assertTrue(bot_updates.alerts(42)["enabled"])
+        self.assertFalse(bot_updates.alerts(77)["enabled"])
+        await self.click(77,"notify:set:ssh:0")
+        await self.click(77,"schedule:report:weekly")
+        await self.click(42,"schedule:report:daily")
+        await self.click(77,"schedule:personal:monthly")
+        notices.personal_threshold(77,34)
+        self.tasks.reconcile(self.admins,42,bot_updates.configured_managers())
+        self.assertEqual({row[:3] for row in self.rows("jobs")}, {
+            ("report",77,"weekly"),("report",42,"daily"),("personal",77,"monthly")})
+        with (patch.object(sources,"health",return_value={}),
+              patch.object(sources,"ssh_events",return_value=[("session","login")]) as journal):
+            notices.server_events(42, self.now-60, {42,77,99})
+            rows = notices.server_events(42, self.now, {42,77,99})
+            self.assertEqual({row["uid"] for row in rows if row["kind"]=="ssh"},{42,99})
+            journal.assert_called_once()
+        await notices.audit(self.event(42,"test"),"created","demo",KEY,owner=42)
+        self.assertEqual({row[0] for row in self.rows("notice_queue") if row[1]=="created"},{77,99})
+        await change(99,77,"demote")
+        self.assertEqual(self.env.read_bytes(),original)
+        self.assertNotIn("archive:restore", main(77))
+        self.assertEqual(bot_updates.configured_managers(),{42,99})
+        self.assertEqual(notices.personal_threshold(77)[0],34)
+        self.assertEqual({row[:3] for row in self.rows("jobs")}, {
+            ("report",42,"daily"),("personal",77,"monthly")})
+        self.assertFalse(any(row[0]==77 for row in self.rows("notice_queue")))
+        for raw in ("admins:promote:77","geo:off","vl:settings","component:install:2","style:menu",
+                    "restore:ask","archive:apply:test","upd:check","schedule:report:both","notify:server"):
+            self.assertFalse(await self.click(77,raw),raw)
+        await bot.save_admins(42,99,False)
+        await bot.save_admins(42,99,True)
+        self.assertEqual(bot_updates.configured_managers(),{42})
+
     async def test_report_preview_and_migration(self):
         self.tasks.change("report", 42, "both", self.now-9*sources.DAY)
         jobs = self.rows("jobs")

@@ -31,7 +31,7 @@ async def main(root):
     b.dp.message.filter(b.private_admin)
     b.dp.callback_query.filter(b.private_admin)
     b.bot_admins.install_guards(b.dp, b.bot, b.is_admin)
-    b.UPDATE_ROOT = root
+    b.UPDATE_ROOT = b.bot_updates.UPDATE_ROOT = root
     config = root / "bot.env"
     config.write_text("AWG_BOT_ADMINS=42,43\n")
     bot_schedule.tasks = bot_schedule.schedule.Schedules(root / "schedules")
@@ -74,6 +74,21 @@ async def main(root):
         await feed(buttons()["👤 Администраторы"])
         assert "@owner" in transport.calls[-1].text
         assert buttons()["Убрать @second"] == "admins:remove:43"
+        await feed(buttons()["Повысить"])
+        assert "суперадмина" in transport.calls[-1].text
+        await feed(confirm())
+        assert b.bot_updates.configured_managers() == {42,43}
+        await feed("menu:main", uid=43)
+        assert {"archive:restore","upd:menu"} <= set(buttons().values())
+        await feed("notify:menu", uid=43)
+        assert "schedule:report" in buttons().values()
+        await feed("admins:list")
+        await feed(buttons()["Понизить"])
+        await feed(confirm())
+        assert b.bot_updates.configured_managers() == {42}
+        await feed("menu:main", uid=43)
+        assert not {"archive:restore","upd:menu"}.intersection(buttons().values())
+        await feed("admins:list")
         await feed(buttons()["➕ Добавить администратора"])
         await feed("44", text=True)
         assert "@third" in transport.calls[-1].text
@@ -224,9 +239,9 @@ async def main(root):
             await feed(confirm())
             assert 43 in b.ADMINS
             await feed("component:page", uid=43)
-            assert "style:menu" not in buttons().values()
+            assert transport.calls[-1].__api_method__ == "answerCallbackQuery"
             await feed("style:icon", uid=43)
-            assert "владельцу" in transport.calls[-1].text
+            assert transport.calls[-1].__api_method__ == "answerCallbackQuery"
             await feed("component:page")
             await feed(buttons()["🎨 Оформление"])
             await feed(buttons()["Заголовок страницы"])

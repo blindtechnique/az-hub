@@ -13,6 +13,7 @@ base = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(base / "overlay/bin" if (base / "overlay/bin").is_dir() else base))
 import az_schedule as schedule
 import az_reports
+import bot_updates
 
 tasks = schedule.Schedules()
 
@@ -21,21 +22,24 @@ async def menu(c, data, *, owner, private_admin, show):
     if not private_admin(c):
         return
     uid = c.from_user.id
+    def privileged():
+        return uid in bot_updates.managers(owner, {owner, uid})
+
     parts = data.split(":")
     if len(parts) == 2 and parts[1] == "menu":
         rows = [[("📨 Мои копии в Telegram", "schedule:personal")]]
-        if uid == owner:
+        if privileged():
             rows.append([("🖥 Копии на VPS", "schedule:vps")])
         return await show(c, "<b>Расписание копий</b>\nЛичная отправка и хранение на VPS настраиваются отдельно.",
                           kb(rows + [back("archive:save")]))
     kind = parts[1]
-    if kind not in schedule.LABELS or (kind != "personal" and uid != owner) or len(parts) not in (2, 3):
+    if kind not in schedule.LABELS or (kind != "personal" and not privileged()) or len(parts) not in (2, 3):
         return
     recipient = 0 if kind == "vps" else uid
     choices = ("daily", "weekly", "both" if kind == "report" else "monthly", "off")
     note = {"vps": "На VPS останутся 7 последних комплектов. Ручные копии сохранятся. Бот для запуска не нужен.",
             "personal": "Бот пришлёт оба архива и restore.txt в этот чат. Архивы содержат приватные ключи без пароля.",
-            "report": "Трафик сервера и клиентов за вчера или прошлую неделю с понедельника по воскресенье. Только владельцу."}
+            "report": "Трафик сервера и клиентов за вчера или прошлую неделю с понедельника по воскресенье. Отправка в этот чат."}
     title = f"<b>{schedule.LABELS[kind]}</b>"
     try:
         if len(parts) == 3:
@@ -44,7 +48,7 @@ async def menu(c, data, *, owner, private_admin, show):
                 # Preview completed UTC days without advancing any delivery slots.
                 stamp = schedule.slot(kind, period, int(time.time()) // 86400 * 86400 + schedule.HOURS[kind]*3600)
                 text = await asyncio.to_thread(az_reports.report, tasks, period, stamp)
-                if private_admin(c) and uid == owner:
+                if private_admin(c) and privileged():
                     return await show(c, html.escape(text), kb([back("schedule:report")]))
                 return
             if parts[2] not in choices:
@@ -71,7 +75,7 @@ async def dispatch(job, archives, admins, owner):
 
     async def permitted():
         return (await asyncio.to_thread(tasks.current, job) and uid in admins
-                and (uid == owner if report else job["kind"] == "personal"))
+                and (uid in bot_updates.managers(owner, admins) if report else job["kind"] == "personal"))
 
     if not await asyncio.to_thread(tasks.claim, job):
         return
@@ -98,30 +102,32 @@ async def dispatch(job, archives, admins, owner):
 
 
 async def geo_notice(bot, admins, owner):
-    from bot_updates import current_owner
+    from bot_notifications import options
     import az_geo
 
     incident = await asyncio.to_thread(az_geo.pending_alert)
-    if incident is None or not await asyncio.to_thread(current_owner, owner, admins):
+    if incident is None or not await asyncio.to_thread(bot_updates.current_owner, owner, admins):
         return
-    await bot.send_message(owner, "⚠️ Не удалось обновить локальную геобазу. "
-                           "Если база уже была установлена, она продолжает использоваться.",
-                           reply_markup=kb([[("🌍 Геолокация", "geo:status")]]))
+    for uid in sorted(bot_updates.managers(owner, admins)):
+        if tasks.path.exists() and not (await asyncio.to_thread(options, uid)).get("geo", True):
+            continue
+        if bot_updates.current_manager(uid, admins):
+            await bot.send_message(uid, "⚠️ Не удалось обновить локальную геобазу. "
+                                   "Если база уже была установлена, она продолжает использоваться.",
+                                   reply_markup=kb([[("🌍 Геолокация", "geo:status")]]))
     await asyncio.to_thread(az_geo.write, az_geo.DATA/"alerted", incident)
 
 
 async def loop(archives, admins, owner):
     while True:
         try:
-            await asyncio.to_thread(tasks.reconcile, set(admins), owner)
+            await asyncio.to_thread(tasks.reconcile, set(admins), owner, bot_updates.managers(owner, admins))
             for job in await asyncio.to_thread(tasks.due, False):
                 await dispatch(job, archives, admins, owner)
         except Exception as exc:
             print("Расписания AZ Hub", type(exc).__name__, file=sys.stderr)
         try:
-            from bot_notifications import options
-            if (await asyncio.to_thread(options, owner)).get("geo", True):
-                await geo_notice(archives.bot, admins, owner)
+            await geo_notice(archives.bot, admins, owner)
         except Exception as exc:
             print("Уведомление геобазы", type(exc).__name__, file=sys.stderr)
         await asyncio.sleep(60)

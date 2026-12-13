@@ -307,6 +307,9 @@ class Unified(unittest.TestCase):
                 tx.verify_plan(plan)
             self.branch.unlink()
             new = dict(self.plan(), actor=22, target="alpha")
+            with self.assertRaises(ValueError):
+                tx.verify_plan(new)
+            ui.write_json(hub.DEST / ".bot-superadmins.json", dict(owner=11, ids=[22]))
             tx.verify_plan(new)
             (hub.DEST/"bot.env").write_text("AWG_BOT_ADMINS=11\n")
             with self.assertRaises(ValueError):

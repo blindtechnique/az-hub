@@ -19,6 +19,21 @@ STYLE = PAGE.with_name("appearance.json")
 APP = Path("/opt/az-hub-page")
 
 
+def managers(root, owner, admins):
+    """The first bot.env account is permanent. Delegations are local to this owner."""
+    result = {owner} if owner and owner in admins else set()
+    path = root / ".bot-superadmins.json"
+    try:
+        if result and not path.is_symlink() and not path.stat().st_mode & 0o077:
+            record = json.loads(path.read_bytes())
+            if (isinstance(record, dict) and record.get("owner") == owner
+                    and isinstance(record.get("ids"), list)):
+                result.update(uid for uid in record["ids"] if type(uid) is int and uid in admins)
+    except (OSError, ValueError):
+        pass
+    return result
+
+
 def github_json(endpoint, *, timeout=10):
     request = urllib.request.Request("https://api.github.com/repos/blindtechnique/az-hub/" + endpoint,
                                      headers={"User-Agent": "AZ-Hub-release-check",

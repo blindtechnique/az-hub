@@ -60,7 +60,7 @@ def verify_admin(plan):
     matches = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
     require(len(matches) == 1, "Проверьте администраторов")
     ids = [int(x) for x in matches[0][1].split(",") if x.strip()]
-    require(plan["actor"] in ids and (plan["branch"] == plan["target"] or plan["actor"] == ids[0]),
+    require(ids and plan["actor"] in hub.managers(hub.DEST, ids[0], ids),
             "Права изменились")
 
 

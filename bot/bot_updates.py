@@ -199,8 +199,28 @@ def configured_admins():
     return set(ids) if ids is not None else None
 
 
+def managers(owner, admins):
+    return hub_update.managers(UPDATE_ROOT, owner, admins)
+
+
+def configured_managers():
+    ids = configured_ids()
+    return managers(ids[0], ids) if ids else set()
+
+
+def current_manager(uid, admins):
+    return uid in admins and uid in configured_managers()
+
+
+def alert_path(uid):
+    ids = configured_ids()
+    if not ids or uid != ids[0]:
+        return UPDATE_ROOT / f".release-alerts-{uid}.json"
+    return UPDATE_ROOT / ".release-alerts.json"
+
+
 def alerts(owner):
-    data = read_json(UPDATE_ROOT / ".release-alerts.json")
+    data = read_json(alert_path(owner))
     return data if data.get("owner") == owner else {"owner": owner, "enabled": True}
 
 
@@ -216,10 +236,10 @@ def current_owner(owner, admins):
 
 async def check_release(bot, admins, owner):
     initial = alerts(owner)
-    if not initial.get("enabled") or not current_owner(owner, admins):
+    if not initial.get("enabled") or not current_manager(owner, admins):
         return
     result = await asyncio.to_thread(hub_update.latest_main_release)
-    if not result or alerts(owner) != initial or not current_owner(owner, admins):
+    if not result or alerts(owner) != initial or not current_manager(owner, admins):
         return
     tag, sha = result
     last = initial.get("last")
@@ -232,15 +252,19 @@ async def check_release(bot, admins, owner):
                                reply_markup=kb([[InlineKeyboardButton(text="Что нового", url=url)],
                                                 [("🔄 Обновление", "upd:menu")]]))
     # First check establishes a baseline. Never overwrite an opt-out during delivery.
-    if alerts(owner) == initial and current_owner(owner, admins):
-        write_json(UPDATE_ROOT / ".release-alerts.json", dict(initial, last=tag))
+    if alerts(owner) == initial and current_manager(owner, admins):
+        write_json(alert_path(owner), dict(initial, last=tag))
 
 
 async def release_loop(bot, admins, owner):
     await asyncio.sleep(45)
     while True:
         try:
-            await check_release(bot, admins, owner)
+            for uid in sorted(managers(owner, admins)):
+                try:
+                    await check_release(bot, admins, uid)
+                except Exception as exc:
+                    print("Проверка релизов", type(exc).__name__, file=sys.stderr)
         except Exception as exc:
             # Network and Telegram errors must not stop polling or consume the release.
             print("Проверка релизов AZ Hub — " + type(exc).__name__, file=sys.stderr)
@@ -252,9 +276,10 @@ async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
     pending = set(admins if pending is None else pending)
     for attempt in range(30):
         for admin in sorted(pending):
-            allowed = await asyncio.to_thread(configured_admins)
-            if allowed is None:
+            ids = await asyncio.to_thread(configured_ids)
+            if not ids:
                 break
+            allowed = managers(ids[0], ids)
             if admin in admins and admin in allowed:
                 try:
                     await bot.send_message(admin, text, parse_mode="HTML")
@@ -396,7 +421,7 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
     if d == "upd:channels":
         _plans.pop(actor, None)
         if actor != owner:
-            return await show(c, "Канал выбирает владелец.", nav)
+            return await show(c, "Канал выбирает владелец или суперадмин.", nav)
         return await show(c, "Выберите канал. Он сохранится только после успешного обновления.",
                           kb([[("Стабильный · main", "upd:plan:main")],
                               [("Разработка · alpha", "upd:plan:alpha")], back("upd:menu")]))
@@ -472,14 +497,19 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
 
 async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, python, runner, doall, is_admin,
                owner=None, standalone=False):
+    actor = c.message.chat.id
+    if d != "azcfg:doall":
+        if actor not in managers(owner, {owner, actor}) or not is_admin(actor):
+            return await show(c, "Обновление доступно владельцу и суперадминам.", kb([back()]))
+        owner = actor  # Use this manager's release preferences and confirmation.
     if d in ("upd:alerts:on", "upd:alerts:off"):
         actor = c.message.chat.id
         nav = kb([back("upd:menu")])
-        if actor != owner or not is_admin(actor) or not current_owner(owner, {actor}):
-            return await show(c, "Уведомления настраивает владелец.", nav)
+        if actor != owner or not is_admin(actor) or not current_manager(owner, {actor}):
+            return await show(c, "Уведомления доступны владельцу и суперадминам.", nav)
         enabled = d == "upd:alerts:on"
         try:
-            write_json(UPDATE_ROOT / ".release-alerts.json", dict(alerts(owner), enabled=enabled))
+            write_json(alert_path(owner), dict(alerts(owner), enabled=enabled))
         except OSError:
             return await show(c, "Не удалось сохранить настройку уведомлений.", nav)
         text = ("Буду сообщать о новых стабильных релизах main. Установка только по подтверждению."

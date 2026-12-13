@@ -85,14 +85,15 @@ def vl_transport_menu(name, info, key):
     return text, kb(rows)
 
 
-def vl_page(users, page):
+def vl_page(users, page, privileged=True):
     names = sorted(users, key=str.casefold)
     pages = max(1, (len(names) + CLIENTS_PER_PAGE - 1) // CLIENTS_PER_PAGE)
     page = min(max(0, page), pages - 1)
     start = page * CLIENTS_PER_PAGE
     chunk = names[start:start + CLIENTS_PER_PAGE]
-    rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")],
-            [("⚙️ Настройки VLESS", VL_BACK)]]
+    rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")]]
+    if privileged:
+        rows.append([("⚙️ Настройки VLESS", VL_BACK)])
     for name in chunk:
         info = users[name]
         reason = vl_status(info)
@@ -105,7 +106,7 @@ def vl_page(users, page):
                      (f"стр. {page+1}/{pages}", f"vl:page:{page}"),
                      ("➡️", f"vl:page:{(page+1) % pages}")])
         text += f" Показаны {start+1}–{start+len(chunk)}."
-    return text, kb(rows + [back("component:list")])
+    return text, kb(rows + [back("component:list" if privileged else "clients:menu")])
 
 
 async def access_input(m, state, call):
@@ -162,6 +163,7 @@ class Clients:
     stats: Callable
     read_cards: Callable
     deleted: Callable | None = None
+    privileged: bool = False
 
     async def menu(self, c, state, op, name, *, hub, parent, nav):
         saved = ""
@@ -194,7 +196,7 @@ class Clients:
             if not modern:
                 users = {n: dict(expires=v) for n, v in users.items()}
             if op in ("menu", "page"):
-                return await self.show(c, *vl_page(users, int(name) if name.isdigit() else 0))
+                return await self.show(c, *vl_page(users, int(name) if name.isdigit() else 0, self.privileged))
             if op in ("tls", "settls"):
                 name, _, value = name.partition(":")
                 if name not in users or not modern:

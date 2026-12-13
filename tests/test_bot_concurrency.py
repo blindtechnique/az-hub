@@ -41,7 +41,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(release.wait(5))
                 return (0, "{}", "") if action == "upd:check" else True
 
-            with (patch.object(bot, "is_admin", return_value=True),
+            with (patch.object(bot.bot_updates, "managers", return_value={42,43}),
+                  patch.object(bot, "is_admin", return_value=True),
                   patch.object(bot, "standalone_vless", return_value=False),
                   patch.object(bot.bot_updates, "read_update", return_value={"phase": "checking"}),
                   patch.object(bot, "hub_call", AsyncMock(return_value=dict(clients=[], issues=[]))),

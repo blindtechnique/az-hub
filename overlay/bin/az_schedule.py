@@ -19,7 +19,7 @@ BASE = Path("/opt/antizapret-awg")
 STATE = Path("/var/lib/az-hub-schedules")
 MODES = {"off": "Выключено", "daily": "Ежедневно", "weekly": "По понедельникам",
          "monthly": "1-го числа месяца", "both": "Ежедневно и по понедельникам"}
-LABELS = {"personal": "Мои копии в Telegram", "vps": "Копии на VPS", "report": "Отчёты владельцу"}
+LABELS = {"personal": "Мои копии в Telegram", "vps": "Копии на VPS", "report": "Мои отчёты"}
 HOURS = {"personal": 4, "vps": 3, "report": 6}
 
 
@@ -101,7 +101,20 @@ class Schedules:
         db.execute("DELETE FROM notice_seen WHERE uid=?", (uid,))
         db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
 
-    def reconcile(self, admins, owner):
+    @staticmethod
+    def clear_server_notices(db, uid):
+        db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
+        for table in ("notice_seen", "notice_options"):
+            db.execute(f"DELETE FROM {table} WHERE uid=? AND kind NOT IN ('expiry','deletion','warning','quota')", (uid,))
+
+    def clear_manager(self, uid):
+        if self.path.exists():
+            with self.connect() as db:
+                db.execute("DELETE FROM jobs WHERE kind='report' AND uid=?", (uid,))
+                self.clear_server_notices(db, uid)
+
+    def reconcile(self, admins, owner, managers=None):
+        managers = {owner} if managers is None else managers
         # A CLI update may have changed bot.env while the bot was stopped.
         if self.path.exists():
             with self.connect() as db:
@@ -110,9 +123,10 @@ class Schedules:
                 for row in known:
                     if row["uid"] not in admins:
                         self.clear_notices(db, row["uid"])
-                db.execute("DELETE FROM notice_queue WHERE uid!=?", (owner,))
+                    elif row["uid"] not in managers:
+                        self.clear_server_notices(db, row["uid"])
                 for row in db.execute("SELECT kind,uid,generation FROM jobs WHERE kind!='vps'").fetchall():
-                    if row["uid"] not in admins or (row["kind"] == "report" and row["uid"] != owner):
+                    if row["uid"] not in admins or (row["kind"] == "report" and row["uid"] not in managers):
                         db.execute("DELETE FROM jobs WHERE generation=?", (row["generation"],))
 
     def describe(self, kind, uid):

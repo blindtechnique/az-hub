@@ -126,7 +126,7 @@ def install_action(action):
 
 async def install(c, state, action, *, owner, inventory, input_state, call, show):
     if not owner:
-        return await show(c, "Устанавливать компоненты может только владелец бота.", kb([back()]))
+        return await show(c, "Устанавливать компоненты может владелец или суперадмин.", kb([back()]))
     pending = (await state.get_data()).get("component_pending")
     await state.clear()
     nav = back("component:list")
@@ -182,6 +182,11 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
 
 async def menu(c, action, installed, *, owner, bundle, show, home_menu):
     entries = installed.buttons()
+    if not owner:
+        if action != "component:list":
+            return
+        rows = [[entry] for entry in entries if entry[1] == "azcfg:menu"]
+        return await show(c, "🧩 <b>Компоненты</b>", kb(rows + [back()]))
     if action == "component:list":
         stock = [
             name

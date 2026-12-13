@@ -1,4 +1,4 @@
-"""Owner-only Telegram administration and revocation of active deliveries."""
+"""Telegram role management and revocation of active deliveries."""
 import asyncio
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -16,6 +16,8 @@ import time
 from aiogram.exceptions import TelegramAPIError
 from bot_keyboard import back, kb
 import bot_schedule
+import bot_updates
+import hub_update
 
 
 _changes = asyncio.Lock()
@@ -68,10 +70,16 @@ def install_guards(dp, bot, is_admin):
 
 def _persist(root, owner, admins, actor, target, add):
     """The first configured ID is the owner. Keep the installer's fallback in sync."""
-    if actor != owner or actor not in admins or target == owner or not 0 < target < 2**52:
+    managers = hub_update.managers(root, owner, admins)
+    if actor not in managers or actor == target or target == owner or not 0 < target < 2**52:
         raise ValueError("Недопустимый администратор")
-    if (target in admins) == add:
+    role = add in ("promote", "demote")
+    if role and (target not in admins or (target in managers) == (add == "promote")):
+        raise ValueError("Роль уже изменилась. Откройте список заново")
+    if not role and (target in admins) == add:
         raise ValueError("Список уже изменился")
+    if not role and type(add) is not bool:
+        raise ValueError("Недопустимая роль")
     updated = admins | {target} if add else admins - {target}
     value = ",".join(map(str, [owner, *sorted(updated - {owner})]))
     config = root / "bot.env"
@@ -96,6 +104,18 @@ def _persist(root, owner, admins, actor, target, add):
             if not ids or ids[0] != owner or set(ids) != admins:
                 raise ValueError("Список изменён вне бота. Проверьте настройки через SSH")
         changes.append((path, original, field.sub(lambda m: "AWG_BOT_ADMINS=" + m[1] + value + m[1], original)))
+
+    # A new grant must never inherit powers from a prior membership.
+    delegated = managers - {owner, target}
+    if add == "promote":
+        delegated.add(target)
+    path = root / ".bot-superadmins.json"
+    if path.is_symlink():
+        raise ValueError("Проверьте файл ролей")
+    if role or path.exists():
+        bot_updates.write_json(path, dict(owner=owner, ids=sorted(delegated)))
+    if role:
+        return None
 
     def write_private(path, content):
         tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
@@ -127,16 +147,22 @@ async def change(root, owner, admins, actor, target, add, *, dp, bot, archives, 
     async def commit():
         value = await asyncio.to_thread(_persist, root, owner, admins.copy(), actor, target, add)
         _grants.pop(target, None)
-        admins.discard(target)
-        os.environ["AWG_BOT_ADMINS"] = value
+        bot_updates._plans.pop(target, None)
+        if value is not None:
+            admins.discard(target)
+            os.environ["AWG_BOT_ADMINS"] = value
         archives.drop_restore(target)
         edits.pop(target, None)
         await dp.fsm.get_context(bot=bot, chat_id=target, user_id=target).clear()
         try:
-            await asyncio.to_thread(bot_schedule.tasks.revoke, target)
+            if value is None:
+                await asyncio.to_thread(bot_schedule.tasks.clear_manager, target)
+            else:
+                await asyncio.to_thread(bot_schedule.tasks.revoke, target)
+            (root / f".release-alerts-{target}.json").unlink(missing_ok=True)
         except (OSError, sqlite3.Error):
             print("Проверьте хранилище расписаний.", file=sys.stderr)
-        if add:
+        if add is True:
             admins.add(target)
 
     async with _changes:
@@ -159,6 +185,9 @@ class AdminMenu:
     show: Callable
     save: Callable
 
+    def managers(self):
+        return bot_updates.managers(self.owner, self.admins)
+
     async def label(self, uid, user=None):
         if user is None:
             try:
@@ -175,12 +204,18 @@ class AdminMenu:
         await state.clear()
         await state.update_data(admin_change=(nonce, target, add, time.monotonic() + 120))
         verb = "Дать права администратора" if add else "Отозвать права администратора"
-        warning = "\nАдминистратор сможет выдавать ключи, получать резервные копии и менять настройки сервера." if add else "\nУже выданные VPN-ключи останутся действительными."
+        warning = "\nАдминистратор сможет управлять клиентами, получать резервные копии с ключами и редактировать списки AntiZapret." if add else "\nУже выданные VPN-ключи останутся действительными."
+        if add == "promote":
+            verb = "Дать права суперадмина"
+            warning = "\nПолное управление сервером через бота, включая восстановление, обновления, назначение других суперадминов и доступ к отчётам."
+        elif add == "demote":
+            verb = "Оставить права обычного администратора"
+            warning = "\nПерсональные отчёты и уведомления о сервере отключатся. Доступ к клиентам и бэкапам останется."
         return (f"{verb} для {html.escape(await self.label(target))}?{warning}",
                 kb([[("Подтвердить в течение 2 минут", "admins:apply:" + nonce)], back("admins:list")]))
 
     async def typed_value(self, m, state):
-        if not self.private_admin(m) or m.from_user.id != self.owner:
+        if not self.private_admin(m) or m.from_user.id not in self.managers():
             return
         value = m.text.strip()
         if not re.fullmatch(r"[1-9][0-9]{0,15}", value) or int(value) >= 2**52 or int(value) in self.admins:
@@ -189,16 +224,23 @@ class AdminMenu:
         await m.answer(text, reply_markup=markup, parse_mode="HTML")
 
     async def menu(self, c, state, action):
-        if not self.private_admin(c) or c.from_user.id != self.owner:
+        if not self.private_admin(c) or c.from_user.id not in self.managers():
             return
         note = ""
         if action == "admins:add":
             await state.clear()
             await state.set_state(self.input_state)
             return await self.show(c, "Введите числовой Telegram ID нового администратора.", kb([back("admins:list")]))
+        if action.startswith(("admins:promote:", "admins:demote:")):
+            _, op, value = action.split(":", 2)
+            if (re.fullmatch(r"[1-9][0-9]{0,15}", value)
+                    and int(value) in self.admins - {self.owner, c.from_user.id}
+                    and (int(value) in self.managers()) == (op == "demote")):
+                return await self.show(c, *await self.confirmation(state, int(value), op))
+            return
         if action.startswith("admins:remove:"):
             value = action.removeprefix("admins:remove:")
-            if re.fullmatch(r"[1-9][0-9]{0,15}", value) and int(value) in self.admins - {self.owner}:
+            if re.fullmatch(r"[1-9][0-9]{0,15}", value) and int(value) in self.admins - {self.owner, c.from_user.id}:
                 return await self.show(c, *await self.confirmation(state, int(value), False))
         if action.startswith("admins:apply:"):
             change = (await state.get_data()).get("admin_change")
@@ -217,7 +259,18 @@ class AdminMenu:
             await state.clear()
         ids = sorted(self.admins - {self.owner})
         labels = await asyncio.gather(*(self.label(uid) for uid in ids))
-        rows = [[("Убрать " + label, f"admins:remove:{uid}")] for uid, label in zip(ids, labels)]
+        if not self.private_admin(c) or c.from_user.id not in self.managers():
+            return
+        elevated = self.managers()
+        rows = []
+        for uid, label in zip(ids, labels):
+            if uid == c.from_user.id:
+                continue
+            role = ("Понизить", f"admins:demote:{uid}") if uid in elevated else ("Повысить", f"admins:promote:{uid}")
+            rows.append([("Убрать " + label, f"admins:remove:{uid}"), role])
         rows.extend([[("➕ Добавить администратора", "admins:add")], back("info:server")])
-        owner = html.escape(await self.label(self.owner, c.from_user))
+        owner = html.escape(await self.label(self.owner, c.from_user if c.from_user.id == self.owner else None))
+        extra = [html.escape(label) for uid,label in zip(ids,labels) if uid in elevated]
+        if extra:
+            owner += "\nСуперадмины · " + ", ".join(extra)
         return await self.show(c, note + f"<b>Администраторы</b>\nВладелец · {owner}\nСменить владельца можно через SSH.", kb(rows))
