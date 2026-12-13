@@ -10,14 +10,17 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+from client_card import card_bytes, remaining_text
+
 DAY = 86400
+DEFAULT_REMAINING = 10
 
 
 def utc(when):
     return time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(when))
 
 
-def card_events(card, now):
+def card_events(card, now, remaining=DEFAULT_REMAINING):
     """Use actual access deadlines, never the validity of an OpenVPN certificate."""
     if card.get("deleting"):
         return {}
@@ -45,11 +48,25 @@ def card_events(card, now):
     limit, used = q.get("limit", 0), q.get("used", 0)
     if limit > 0 and q.get("next_reset", now+1) > now:
         cycle = f"{q.get('next_reset', 0)}:{limit}"
-        if used >= limit:
-            state = "Скорость ограничена" if q.get("slowed") else "Доступ по квоте приостановлен"
-            add("quota", cycle, "📦 Общая квота исчерпана. " + state)
-        elif used*10 >= limit*9:
-            add("warning", cycle, f"📦 Израсходовано {used*100//limit}% общей квоты")
+        if (limit-used)*100 <= limit*remaining:
+            rate = q.get("throttle")
+            if used >= limit:
+                kind = "quota"
+                if rate or q.get("slowed"):
+                    action = "🚦 Скорость ограничена" + (f" до {rate} Мбит/с" if rate else "")
+                else:
+                    action = "⏸ Доступ приостановлен"
+                title = "📦 Общая квота исчерпана"
+            else:
+                kind = "warning"
+                title = f"📦 Осталось {remaining_text(limit, used)}"
+                action = (f"После исчерпания скорость снизится до {rate} Мбит/с" if rate
+                          else "После исчерпания квоты доступ приостановится")
+            details = f"Израсходовано {card_bytes(used)} из {card_bytes(limit)}"
+            lines = [title, details, action]
+            if q.get("next_reset"):
+                lines.append("Обновление квоты · " + utc(q["next_reset"]))
+            add(kind, cycle, "\n".join(lines))
     return events
 
 

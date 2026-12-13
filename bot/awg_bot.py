@@ -98,6 +98,7 @@ class Flow(StatesGroup):
     style_input = State()
     component_input = State()
     hub_input = State()
+    notice_percent = State()
     admin_id = State()
     name = State()
     azcfg_input = State()
@@ -874,6 +875,11 @@ async def hub_plan(state, op, key, arg=""):
     return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)], back("hub:card:" + key)])
 
 
+@dp.message(Flow.notice_percent, F.text)
+async def notice_percent(m: Message, state: FSMContext):
+    return await bot_notifications.typed_threshold(m, state, private_admin)
+
+
 @dp.message(Flow.hub_input, F.text)
 async def hub_input(m: Message, state: FSMContext):
     if not private_admin(m):
@@ -1093,7 +1099,8 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d.startswith("notify:"):
         await state.clear()
         return await bot_notifications.menu(c, d, owner=OWNER, private_admin=private_admin,
-                                            show=show, call=hub_call, card_view=hub_card)
+                                            show=show, call=hub_call, card_view=hub_card,
+                                            state=state, input_state=Flow.notice_percent)
 
     if d.startswith("schedule:"):
         await state.clear()

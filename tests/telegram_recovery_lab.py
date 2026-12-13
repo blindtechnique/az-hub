@@ -102,6 +102,13 @@ async def main(root):
         assert "schedule:vps" in buttons()
         await feed("notify:menu")
         assert "notify:set:expiry:0" in buttons() and "schedule:report" not in buttons()
+        await feed("notify:threshold:custom")
+        incoming = dict(message_id=5,date=1,chat=dict(type="private",id=43),
+                        from_user=dict(id=43,is_bot=False,first_name="Local"),text="17%")
+        await b.dp.feed_update(b.bot,Update.model_validate(dict(update_id=999,message=incoming)))
+        assert "Ваш порог · 17%" in transport.calls[-1].text
+        await feed("notify:menu")
+        assert "Остаток · 17%" in str(transport.calls[-1].reply_markup)
         await feed("notify:set:expiry:0")
         assert "notify:set:expiry:1" in buttons()
         await feed("notify:menu", uid=42)

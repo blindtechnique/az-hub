@@ -15,7 +15,7 @@ from bot_keyboard import back, kb
 import notify_sources as sources
 
 PERSONAL = {"expiry":"До остановки · 24 ч", "deletion":"До удаления · 24 ч",
-            "warning":"Использовано 90% квоты", "quota":"Квота исчерпана"}
+            "warning":"Остаток трафика", "quota":"Квота исчерпана"}
 AUDIT = {"created":"Создание клиентов", "deleted":"Удаление клиентов", "ssh":"Вход по SSH"}
 SERVER = {"services":"Службы", "sync":"Сверка доступа", "boot":"Перезагрузка",
           "disk":"Заполнение диска", "cert":"Срок сертификатов", "kernel":"Модуль AWG",
@@ -37,19 +37,70 @@ def options(uid, kind=None, enabled=None):
             "SELECT kind,enabled FROM notice_options WHERE uid=?", (uid,))}
 
 
-def button(kind, settings):
+def threshold(db, uid):
+    row = db.execute("SELECT remaining FROM notice_threshold WHERE uid=?", (uid,)).fetchone()
+    return row[0] if row else sources.DEFAULT_REMAINING
+
+
+def personal_threshold(uid, value=None):
+    with bot_schedule.tasks.connect() as db:
+        if value is not None:
+            if type(value) is not int or not 1 <= value <= 99:
+                raise ValueError("Недопустимый процент")
+            db.execute("INSERT OR REPLACE INTO notice_threshold VALUES (?,?)", (uid, value))
+        return threshold(db, uid), allowed(db, uid, "warning")
+
+
+def threshold_view(percent, enabled, saved=False):
+    text = ("<b>Остаток трафика</b>\n" + ("✅ Сохранено\n" if saved else "")
+            + f"Ваш порог · {percent}%\nКогда останется столько или меньше, бот предупредит один раз за период."
+            + " При исчерпании действует отдельное уведомление.")
+    if not enabled:
+        text += "\n🔕 Предупреждение выключено. Включите его в «Уведомлениях»."
+    rows = [[(("✓ " if p == percent else "") + f"{p}%", f"notify:threshold:{p}") for p in group]
+            for group in ((5, 10, 20), (25, 50, 90))]
+    return text, kb(rows + [[("Другой процент", "notify:threshold:custom")], back("notify:menu")])
+
+
+async def typed_threshold(message, state, private_admin):
+    if not private_admin(message):
+        return
+    value = message.text.strip().removesuffix("%").strip()
+    if not re.fullmatch(r"[1-9][0-9]?", value):
+        return await message.answer("Введите целое число от 1 до 99.", reply_markup=kb([back("notify:threshold")]))
+    try:
+        percent, enabled = await asyncio.to_thread(personal_threshold, message.from_user.id, int(value))
+    except (OSError, sqlite3.Error):
+        return await message.answer("Не удалось сохранить порог.", reply_markup=kb([back("notify:threshold")]))
+    await state.clear()
+    if private_admin(message):
+        body, markup = threshold_view(percent, enabled, True)
+        await message.answer(body, reply_markup=markup, parse_mode="HTML")
+
+
+def button(kind, settings, label=None):
     on = settings.get(kind, True)
-    return [("🔔 " + CATEGORIES[kind] if on else "🔕 " + CATEGORIES[kind],
+    return [(("🔔 " if on else "🔕 ") + (label or CATEGORIES[kind]),
              f"notify:set:{kind}:{int(not on)}")]
 
 
-async def menu(c, data, *, owner, private_admin, show, call, card_view):
+async def menu(c, data, *, owner, private_admin, show, call, card_view, state, input_state):
     if not private_admin(c):
         return
     uid = c.from_user.id
     mine = uid == owner
     parts = data.split(":")
     try:
+        if data == "notify:threshold:custom":
+            await state.set_state(input_state)
+            return await show(c, "При каком остатке трафика предупредить? Введите целое число от 1 до 99.",
+                              kb([back("notify:threshold")]))
+        if data == "notify:threshold" or re.fullmatch(r"notify:threshold:[1-9][0-9]?", data):
+            value = int(parts[2]) if len(parts) == 3 else None
+            percent, enabled = await asyncio.to_thread(personal_threshold, uid, value)
+            if private_admin(c):
+                return await show(c, *threshold_view(percent, enabled, value is not None))
+            return
         if data == "notify:missing":
             return await show(c, "Карточка недоступна. Проверьте список клиентов.",
                               kb([[("👥 Клиенты", "clients:menu")], back()]))
@@ -87,7 +138,12 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view):
             rows.append([(("🔔 " if enabled else "🔕 ")+"Релизы main", f"notify:release:{int(not enabled)}")])
             return await show(c, "<b>Сервер</b>\nУведомления владельца о событиях на этом VPS.",
                               kb(rows+[back("notify:menu")]))
-        rows = [button(k, settings) for k in PERSONAL]
+        percent, _ = await asyncio.to_thread(personal_threshold, uid)
+        if not private_admin(c):
+            return
+        rows = [button("expiry", settings), button("deletion", settings),
+                button("warning", settings, f"Остаток · {percent}%") + [("Изменить порог", "notify:threshold")],
+                button("quota", settings)]
         if mine:
             rows += [button(k, settings) for k in AUDIT]
             rows.append([("🖥 Сервер", "notify:server"), ("📊 Отчёты", "schedule:report")])
@@ -132,6 +188,12 @@ async def audit(event, kind, name, key, *, owner, service=""):
         print("Не удалось записать событие клиента", file=sys.stderr)
 
 
+def minimum_threshold(card):
+    q = card["budget"]
+    # Round up so an actual balance of 10.01% cannot trigger a 10% alert.
+    return ((q["limit"]-q["used"])*100 + q["limit"]-1)//q["limit"]
+
+
 def pending_cards(cards, admins, now):
     candidates = []
     with bot_schedule.tasks.connect() as db:
@@ -139,16 +201,20 @@ def pending_cards(cards, admins, now):
         # inventory (e.g. unavailable VLESS) need not mean a client was removed.
         prior = {row["entity"] for row in db.execute(
             "SELECT DISTINCT entity FROM notice_seen WHERE kind IN ('quota','warning')")}
+        levels = {uid: threshold(db, uid) for uid in admins}
+        highest = max(levels.values(), default=sources.DEFAULT_REMAINING)
         for card in cards:
-            current = sources.card_events(card, now)
+            current = sources.card_events(card, now, highest)
             key = card["id"]
             q = card.get("budget", {})
             if key in prior:
                 prior.discard(key)
-                if not q.get("limit") or q["used"]*10 < q["limit"]*9:
+                if not q.get("limit") or not q["used"]:
                     db.execute("DELETE FROM notice_seen WHERE entity=? AND kind IN ('quota','warning')", (key,))
             for (kind, key), (stamp, _) in current.items():
                 for uid in admins:
+                    if kind == "warning" and minimum_threshold(card) > levels[uid]:
+                        continue
                     if allowed(db, uid, kind) and not seen(db, uid, kind, key, stamp):
                         candidates.append((uid,kind,key,stamp))
         db.executemany("DELETE FROM notice_seen WHERE entity=? AND kind IN ('quota','warning') AND created<?",
@@ -161,12 +227,14 @@ def seen(db, uid, kind, key, stamp):
                       (uid,kind,key,stamp)).fetchone()
 
 
-def claim(uid, owner, kind, key, stamp, queued):
+def claim(uid, owner, kind, key, stamp, queued, minimum=None):
     ids = bot_updates.configured_ids()
     if not ids or uid not in ids or (kind not in PERSONAL and (uid != owner or ids[0] != owner)):
         return False
     with bot_schedule.tasks.connect() as db:
         if not allowed(db, uid, kind):
+            return False
+        if kind == "warning" and (minimum is None or minimum > threshold(db, uid)):
             return False
         if queued and not db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=? AND stamp=?",
                                      (uid,kind,stamp)).rowcount:
@@ -180,8 +248,8 @@ def claim(uid, owner, kind, key, stamp, queued):
         return True
 
 
-async def deliver(bot, admins, owner, uid, kind, key, stamp, body, *, queued=False):
-    if uid not in admins or not await asyncio.to_thread(claim, uid, owner, kind, key, stamp, queued):
+async def deliver(bot, admins, owner, uid, kind, key, stamp, body, *, queued=False, minimum=None):
+    if uid not in admins or not await asyncio.to_thread(claim, uid, owner, kind, key, stamp, queued, minimum):
         return
     if uid not in admins:
         return
@@ -217,9 +285,10 @@ async def clients(bot, admins, owner, call):
             current = await call("show", key)
         except (ValueError, OSError, subprocess.SubprocessError):
             continue
-        event = sources.card_events(current, int(time.time())).get((kind,key))
+        event = sources.card_events(current, int(time.time()), 99).get((kind,key))
         if event and event[0] == stamp:
-            await deliver(bot,admins,owner,uid,kind,key,stamp,event[1])
+            minimum = minimum_threshold(current) if kind == "warning" else None
+            await deliver(bot, admins, owner, uid, kind, key, stamp, event[1], minimum=minimum)
             last_send[uid] = time.monotonic()
 
 

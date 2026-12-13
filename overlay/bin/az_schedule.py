@@ -65,6 +65,8 @@ class Schedules:
                 status TEXT, PRIMARY KEY(kind,uid,period))""")
             db.execute("""CREATE TABLE IF NOT EXISTS notice_options (
                 uid INTEGER, kind TEXT, enabled INTEGER, PRIMARY KEY(uid,kind))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_threshold (
+                uid INTEGER PRIMARY KEY, remaining INTEGER NOT NULL CHECK(remaining BETWEEN 1 AND 99))""")
             db.execute("""CREATE TABLE IF NOT EXISTS notice_seen (
                 uid INTEGER, kind TEXT, entity TEXT, stamp TEXT, created INTEGER, PRIMARY KEY(uid,kind,entity))""")
             db.execute("""CREATE TABLE IF NOT EXISTS notice_queue (
@@ -95,6 +97,7 @@ class Schedules:
     @staticmethod
     def clear_notices(db, uid):
         db.execute("DELETE FROM notice_options WHERE uid=?", (uid,))
+        db.execute("DELETE FROM notice_threshold WHERE uid=?", (uid,))
         db.execute("DELETE FROM notice_seen WHERE uid=?", (uid,))
         db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
 
@@ -103,7 +106,7 @@ class Schedules:
         if self.path.exists():
             with self.connect() as db:
                 known = db.execute("SELECT uid FROM notice_options UNION SELECT uid FROM notice_seen "
-                                   "UNION SELECT uid FROM notice_queue").fetchall()
+                                   "UNION SELECT uid FROM notice_queue UNION SELECT uid FROM notice_threshold").fetchall()
                 for row in known:
                     if row["uid"] not in admins:
                         self.clear_notices(db, row["uid"])

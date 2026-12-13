@@ -105,6 +105,16 @@ def speed_text(rate):
     return f"Скорость ↓ {down}  ↑ {up} Мбит/с"
 
 
+def remaining_text(limit, used):
+    left = max(0, limit-used)
+    # Avoid showing 0% when a small usable balance is still present.
+    tenths = left*1000//limit
+    percent = f"{tenths//10},{tenths%10}" if tenths%10 else str(tenths//10)
+    if left and not tenths:
+        percent = "менее 0,1"
+    return f"{card_bytes(left)} ({percent}%)"
+
+
 def budget_text(q):
     limit,used = q.get("limit",0),q.get("used",0)
     if not limit:
@@ -118,7 +128,7 @@ def budget_text(q):
     if q.get("throttle"):
         extra += ("\nКвота исчерпана · до " if q.get("slowed") else "\nПосле исчерпания · до ") + str(q["throttle"]) + " Мбит/с"
     return ("Общий лимит · " + card_bytes(limit) + "\nПотрачено · " + card_bytes(used)
-            + " · осталось " + card_bytes(max(0,limit-used)) + extra)
+            + " · осталось " + remaining_text(limit, used) + extra)
 
 
 def profile_labels(card, source):
@@ -166,7 +176,7 @@ def render_protocols(card, presence, now, hold):
     nav = [("⬅️ Назад", "hub:card:" + key)]
     lines.append("🔌 <b>Протоколы</b>")
     if hold:
-        lines.append("⏸ " + hold.capitalize())
+        lines.append("⏸ Доступ приостановлен · " + hold)
     if rule.get("until"):
         lines.append("📅 Общий срок — " + access_text(rule))
     if card.get("access_warning"):
@@ -235,7 +245,7 @@ def render_card(card, presence, *, page_available, view="card"):
         lines.append("🗑 " + ("Удаление началось. Проверьте журнал." if card.get("deleting") else
                               "Удаление без продления · " + deletion_date(card["delete_at"])))
     if hold:
-        lines.append("⏸ " + hold.capitalize())
+        lines.append("⏸ Доступ приостановлен · " + hold)
     elif not profiles:
         lines.append("Нет доступных профилей")
     elif card.get("access_warning"):
@@ -248,6 +258,8 @@ def render_card(card, presence, *, page_available, view="card"):
         lines.append("⏸ Доступ приостановлен")
     else:
         lines.append("🟡 Доступ открыт частично")
+    if not hold and "лимит исчерпан" in reasons:
+        lines.append("📦 Исчерпан отдельный лимит VLESS")
     if rule.get("disabled_modes"):
         off = rule["disabled_modes"]
         lines.append("⏸ Выключено · " + ", ".join(label for m, label in

@@ -135,6 +135,68 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
         q["limit"] = 0
         self.assertEqual(await self.scan(), [])
 
+    async def test_personal_remaining_and_custom_input(self):
+        self.assertIn("Остаток · 10%", await self.click(42, "notify:menu"))
+        self.assertIn("notify:threshold:90", await self.click(77, "notify:threshold"))
+        self.assertIn("Ваш порог · 90%", await self.click(77, "notify:threshold:90"))
+        self.assertIn("notify:threshold", await self.click(99, "notify:threshold:custom"))
+        for bad in ("0", "100", "-1", "10:42", "1.5"):
+            self.assertFalse(await self.click(99,"notify:threshold:"+bad))
+        self.assertFalse(await self.click(99, "notify:threshold:20", 42))
+        state = AsyncMock()
+        msg = NS(from_user=NS(id=99), chat=NS(id=99,type="private"), answer=AsyncMock(),text="101")
+        await bot.notice_percent(msg,state)
+        state.clear.assert_not_awaited()
+        msg.text = "17 %"
+        await bot.notice_percent(msg,state)
+        state.clear.assert_awaited_once()
+        bot_schedule.tasks = az_schedule.Schedules(self.root / "state")
+        self.assertEqual([notices.personal_threshold(u)[0] for u in (42,77,99)], [10,90,17])
+        self.card.pop("access")
+        q = self.card["budget"] = dict(limit=10000,used=999)
+        self.assertEqual(await self.scan(), [])
+        q["used"] = 1000
+        self.assertEqual(await self.scan(), [77])
+        self.assertIn("(90%)", self.api.send_message.await_args.args[1])
+        q["used"] = 8299
+        self.assertEqual(await self.scan(), [])
+        q["used"] += 1
+        self.assertEqual(await self.scan(), [99])
+        q["used"] = 9000
+        def lower():
+            notices.personal_threshold(42, 5)
+            return self.card
+        self.assertEqual(await self.scan(lower), [])
+        q["used"] = 9500
+        self.assertEqual(await self.scan(), [42])
+        q["used"] = 10000
+        self.assertEqual(await self.scan(), [42,77,99])
+        self.assertIn("Доступ приостановлен", self.api.send_message.await_args.args[1])
+        self.assertEqual(await self.scan(), [])
+        self.tasks.revoke(77)
+        self.tasks.reconcile({42,77},42)
+        self.assertEqual([notices.personal_threshold(u)[0] for u in (42,77,99)], [5,10,10])
+
+    async def test_warning_and_speed_message(self):
+        gb = 1024**3
+        self.card.pop("access")
+        q = self.card["budget"] = dict(limit=100*gb,used=90*gb,throttle=2,next_reset=self.now+3600)
+        self.assertEqual(await self.scan(), [42,77,99])
+        body = self.api.send_message.await_args.args[1]
+        for part in ("Осталось 10 ГБ (10%)", "90 ГБ из 100 ГБ", "снизится до 2 Мбит/с", "Обновление квоты"):
+            self.assertIn(part, body)
+        q.update(used=100*gb,slowed=True)
+        self.assertEqual(await self.scan(), [42,77,99])
+        body = self.api.send_message.await_args.args[1]
+        self.assertIn("квота исчерпана", body)
+        self.assertIn("Скорость ограничена до 2 Мбит/с", body)
+        self.assertNotIn("приостановлен", body)
+        q["used"] = 0
+        self.assertEqual(await self.scan(), [])
+        q["used"] = q["limit"]-1
+        self.assertEqual(await self.scan(), [42,77,99])
+        self.assertIn("менее 0,1%", self.api.send_message.await_args.args[1])
+
     async def test_revoked_during_delivery_and_link(self):
         async def send(uid, *args, **kwargs):
             self.admins.difference_update(self.admins-{uid})
