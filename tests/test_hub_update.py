@@ -40,6 +40,7 @@ class Unified(unittest.TestCase):
         self.app = root / "page"
         self.app.mkdir()
         self.sha = "b"*40
+        self.release = ("v1.1.1", self.sha)
         self.refs = ("a"*40 + "\trefs/tags/v1.0.1^{}\n" + "c"*40 + "\trefs/tags/v1.0.1\n" +
                      self.sha + "\trefs/heads/main\n" + self.sha + "\trefs/tags/v1.1.1\n" +
                      "d"*40 + "\trefs/heads/alpha\n")
@@ -70,6 +71,11 @@ class Unified(unittest.TestCase):
         hub.CURRENT.symlink_to(root/"release-old")
         self.show = AsyncMock()
         ui._plans.clear()
+        hub.commit_stamp.cache_clear()
+        self.addCleanup(hub.commit_stamp.cache_clear)
+        offline = patch.object(hub, "github_json", side_effect=TimeoutError())
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def backup_dir(self, **kw):
         folder = self.root / str(time.monotonic_ns())
@@ -82,11 +88,27 @@ class Unified(unittest.TestCase):
 
     def call(self, action, actor=11):
         cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=actor)))
-        asyncio.run(ui.menu(cb, action, show=self.show, owner=11, run=lambda *a, **k:(0,self.refs,""),
-                            unit_active=lambda u:False, start_bg_unit=None, watch_unit=None, python=None,
-                            runner=None, doall=None, is_admin=lambda x: x in (11,22)))
+        with patch.object(hub, "latest_main_release", return_value=self.release):
+            asyncio.run(ui.menu(cb, action, show=self.show, owner=11, run=lambda *a, **k:(0,self.refs,""),
+                                unit_active=lambda u:False, start_bg_unit=None, watch_unit=None, python=None,
+                                runner=None, doall=None, is_admin=lambda x: x in (11,22)))
         _, text, markup = self.show.await_args.args
         return text, [b.callback_data for row in markup.inline_keyboard for b in row]
+
+    def test_upstream_only_queries_antizapret(self):
+        cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=11)))
+        payload = dict(antizapret=dict(known=True, remote="abcdef"), layer=dict(branch="alpha"))
+        run = Mock(return_value=(0, json.dumps(payload), ""))
+        with patch.object(ui, "discover", side_effect=AssertionError):
+            asyncio.run(ui.menu(cb, "upd:upstream", show=self.show, owner=11, run=run,
+                                unit_active=None, start_bg_unit=None, watch_unit=None, python="python",
+                                runner="helper", doall=None, is_admin=lambda _: True))
+        run.assert_called_once_with(["python","helper","check-updates","--antizapret-only"], timeout=90)
+        _, text, markup = self.show.await_args.args
+        self.assertIn("AntiZapret", text)
+        self.assertNotIn("AZ-Hub", text)
+        self.assertNotIn("alpha", text)
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, "upd:menu")
 
     def test_main_release_only(self):
         release = dict(draft=False, prerelease=False, tag_name="v1.1.1", published_at="2026-12-12",
@@ -161,6 +183,99 @@ class Unified(unittest.TestCase):
                 asyncio.run(ui.check_release(bot, {11,22}, 11))
             bot.send_message.assert_not_awaited()
 
+    def test_alpha_commit_time_shown_and_hash_kept_for_install(self):
+        def lookup(endpoint, **kwargs):
+            revision = endpoint.split("/")[-1]
+            return dict(sha=revision.ljust(40, revision[0]),
+                        commit=dict(committer=dict(date="2026-12-12T22:58:20+03:00")))
+        with patch.object(hub, "github_json", side_effect=lookup):
+            text, actions = self.call("upd:menu")
+            self.assertIn("Установлено · 202612121958 UTC · aaaaaaa", text)
+            self.assertIn("Доступно · 202612121958 UTC · ddddddd · alpha", text)
+            self.assertNotIn("актуальна", text)
+            text, confirm = self.call(actions[0])
+            self.assertIn("202612121958 UTC", text)
+            with patch.object(ui, "start_update", return_value="OK") as start:
+                self.call(confirm[0])
+                self.assertEqual(start.call_args.args[2]["sha"], "d"*40)
+                report = dict(start.call_args.args[2], phase="ok")
+                self.assertIn("202612121958 UTC", ui.update_text(report, lambda _: False))
+
+    def test_alpha_date_fallback_and_same_version(self):
+        (self.dest / ".layer-rev").write_text("d"*12)
+        self.assertIn("Доступно · " + "d"*12, self.call("upd:menu")[0])
+        with patch.object(hub, "github_json", return_value=dict(sha="c"*40)):
+            self.assertIn("Доступно · " + "d"*12, self.call("upd:menu")[0])
+        response = dict(sha="d"*40, commit=dict(committer=dict(date="2026-12-12T19:58:20Z")))
+        with patch.object(hub, "github_json", return_value=response) as api:
+            text = self.call("upd:menu")[0]
+            self.assertEqual(text.count("202612121958 UTC"), 2)
+            self.assertIn("актуальна", text)
+            self.assertEqual(api.call_count, 1)
+            self.assertEqual(hub.display_version("d"*40, {"d"*40: "1.1.1"}, "main"), "1.1.1")
+
+    def test_main_only_advances_to_published_release(self):
+        self.branch.write_text("main")
+        self.refs = self.refs.replace(self.sha + "\trefs/heads/main", "e"*40 + "\trefs/heads/main")
+        rev = self.dest / ".layer-rev"
+        rev.write_text(self.sha[:12])
+        text, actions = self.call("upd:check")
+        self.assertIn("Последний релиз · 1.1.1", text)
+        self.assertIn("актуальна", text)
+        self.assertFalse(any((a or "").startswith("upd:review:") for a in actions))
+        for status in ("ahead", "behind", "diverged"):
+            rev.write_text("e"*12)
+            diff = dict(status=status, base_commit=dict(sha="e"*40))
+            with patch.object(hub, "github_json", return_value=diff):
+                text, actions = self.call("upd:check")
+            self.assertEqual(any((a or "").startswith("upd:review:") for a in actions), status=="ahead")
+            if status == "ahead":
+                self.assertEqual(ui._plans[11][2]["sha"], self.sha)
+            if status == "behind":
+                self.assertIn("новее релиза", text)
+        self.release = None
+        text, actions = self.call("upd:menu")
+        self.assertIn("недоступно", text)
+        self.assertFalse(any((a or "").startswith("upd:review:") for a in actions))
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_stable_cli_uses_release_and_preserves_channel(self):
+        repo = self.root / "upstream"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, "-c", "user.email=t@example.org",
+                                            "-c", "user.name=Test", *args], text=True).strip()
+        git("init", "-b", "main")
+        tools = repo / "overlay/bin"
+        tools.mkdir(parents=True)
+        for name in ("safe_update.py", "awg_rollback.py"):
+            (tools / name).touch()
+        receipt = self.root / "seen"
+        installer = repo / "install.sh"
+        installer.write_text(f'echo "$AWG_REPO_BRANCH $1" > "{receipt}"\n')
+        git("add", ".")
+        git("commit", "-m", "stable")
+        git("tag", "-a", "v1.1.1", "-m", "release")
+        sha = git("rev-parse", "HEAD")
+        installer.write_text("exit 91\n")
+        git("commit", "-am", "unreleased")
+        script = self.root / "update.sh"
+        script.write_text((ROOT / "update.sh").read_text().replace("EUID == 0", "1")
+                          .replace("/opt/antizapret-awg", str(self.dest))
+                          .replace(hub.REPO, repo.as_uri()))
+        self.branch.write_text("main")
+        resolver = self.dest / "hub_update.py"
+        def execute(response):
+            resolver.write_text(response)
+            return subprocess.run(["bash", script], capture_output=True, text=True)
+        self.assertEqual(execute('print("current")').returncode, 0)
+        self.assertNotEqual(execute("raise SystemExit(1)").returncode, 0)
+        self.assertNotEqual(execute('print("v1.1.1 " + "c"*40)').returncode, 0)
+        self.assertFalse(receipt.exists())
+        result = execute(f'print("v1.1.1 {sha}")')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(receipt.read_text().strip(), "main --safe-update")
+
     def test_preview_rights_and_one_shot(self):
         text, actions = self.call("upd:plan:main")
         for title in ("1.0.1", "1.1.1", "AmneziaWG 2.0", "AmneziaWG 3.1", "VLESS",
@@ -178,7 +293,7 @@ class Unified(unittest.TestCase):
             self.call(confirmation[0])
             self.call(confirmation[0])
             start.assert_called_once()
-            self.assertEqual(self.plan(), start.call_args.args[2])
+            self.assertEqual(dict(self.plan(), display="1.1.1"), start.call_args.args[2])
             self.assertNotIn("upd:channels", self.call("upd:menu", 22)[1])
 
     def test_channel_switch_and_revocation(self):
@@ -370,10 +485,17 @@ class Unified(unittest.TestCase):
         repo.mkdir()
         git("init", "-b", "main")
         git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "ok")
-        with patch.object(hub, "REPO", str(repo)):
-            tx.checkout(self.root/"first", dict(self.plan(), sha=git("rev-parse","HEAD")))
+        commit = git("rev-parse","HEAD")
+        git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "tag", "-a", "v1.1.1", "-m", "stable")
+        git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "docs")
+        with patch.object(hub, "REPO", str(repo)), patch.object(hub, "latest_main_release", return_value=("v1.1.1", commit)):
+            tx.checkout(self.root/"first", dict(self.plan(), sha=commit))
+            self.assertEqual(git("-C", str(self.root/"first"), "rev-parse", "HEAD"), commit)
             with self.assertRaises(ValueError):
                 tx.checkout(self.root/"second", self.plan())
+            git("branch", "alpha")
+            with self.assertRaises(ValueError):
+                tx.checkout(self.root/"third", dict(self.plan(), sha=commit,target="alpha"))
 
 
 class InterruptedUpdate(unittest.TestCase):

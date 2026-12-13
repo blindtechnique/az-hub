@@ -61,27 +61,22 @@ def card_traffic(profiles, traffic, *, compact=False):
     totals = {}
     counters = []
     for row in profiles:
+        proto = row["protocol"]
         info = traffic.get(row["ref"], {})
         if "up" not in info:
             continue
-        proto = row["protocol"]
         totals[proto] = totals.get(proto, 0) + info["total"]
         counters.append(info)
-    if counters:
-        for title, prefix in (("Всего", ""), ("Сегодня", "today_")):
-            if all(prefix + "up" in item for item in counters):
-                down, up = (card_bytes(sum(item[prefix + k] for item in counters)) for k in ("down", "up"))
-                lines.append(f"{title}    ↓ {down}    ↑ {up}")
-            else:
-                lines.append(title + "    Нет данных")
-        if not compact:
-            lines.append("<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>")
-            lines.append("")
-            lines.extend(f"{proto}    {card_bytes(n)}" for proto, n in totals.items())
-    else:
-        lines.append("Нет накопленной статистики")
-    if counters and any("up" not in traffic.get(row["ref"], {}) for row in profiles):
-        lines.append("<i>Часть данных недоступна</i>" if compact else "Итог только по подключениям с данными")
+    if not counters:
+        return []
+    for title, prefix in (("Всего", ""), ("Сегодня", "today_")):
+        if all(prefix + "up" in item and prefix + "down" in item for item in counters):
+            down, up = (card_bytes(sum(item[prefix + k] for item in counters)) for k in ("down", "up"))
+            lines.append(f"{title}    ↓ {down}    ↑ {up}")
+    if not compact:
+        lines.append("<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>")
+        lines.append("")
+        lines.extend(f"{proto}    {card_bytes(n)}" for proto, n in totals.items())
     return lines
 
 
@@ -103,12 +98,27 @@ def access_reason(rule, now):
     return ""
 
 
+def speed_text(rate):
+    if not rate["down"] and not rate["up"]:
+        return "Скорость без ограничений"
+    down, up = rate["down"] or "∞", rate["up"] or "∞"
+    return f"Скорость ↓ {down}  ↑ {up} Мбит/с"
+
+
 def budget_text(q):
     limit,used = q.get("limit",0),q.get("used",0)
     if not limit:
         return "Общий трафик · без лимита" + ("\nУчтено ранее · " + card_bytes(used) if used else "")
+    extra = ""
+    if q.get("period"):
+        label = {"day":"Сутки","week":"Неделя","month":"Месяц"}[q["period"]]
+        extra = "\n" + label + " · сброс " + time.strftime("%d.%m.%Y %H:%M UTC",time.gmtime(q["next_reset"]))
+        if limit != q["base_limit"]:
+            extra += "\nСледующая квота · " + card_bytes(q["base_limit"])
+    if q.get("throttle"):
+        extra += ("\nКвота исчерпана · до " if q.get("slowed") else "\nПосле исчерпания · до ") + str(q["throttle"]) + " Мбит/с"
     return ("Общий лимит · " + card_bytes(limit) + "\nПотрачено · " + card_bytes(used)
-            + " · осталось " + card_bytes(max(0,limit-used)))
+            + " · осталось " + card_bytes(max(0,limit-used)) + extra)
 
 
 def profile_labels(card, source):
@@ -183,7 +193,7 @@ def card_heading(card):
 def render_stats(card, profiles, addresses, now):
     key = card["id"]
     lines = card_heading(card)
-    lines.extend(card_traffic(profiles, card.get("traffic", {})))
+    lines.extend(card_traffic(profiles, card.get("traffic", {})) or ["📊 <b>Статистика</b>"])
     append_addresses(lines, addresses, now, compact=False)
     return "\n".join(lines).rstrip(), [[("🔄 Обновить", "hub:stats:" + key)], [("⬅️ Назад", "hub:card:" + key)]]
 
@@ -192,7 +202,7 @@ def render_card(card, presence, *, page_available, view="card"):
     now = int(time.time())
     rule = card.get("access", {})
     budget = card.get("budget", {})
-    hold = access_reason(rule, now) or ("общая квота исчерпана" if budget.get("exhausted") else "")
+    hold = access_reason(rule, now) or ("общая квота исчерпана" if budget.get("exhausted") and not budget.get("slowed") else "")
     if view == "protocols":
         return render_protocols(card, presence, now, hold)
     profiles, addresses, states, reasons, dates = [], {}, [], [], set()
@@ -252,6 +262,11 @@ def render_card(card, presence, *, page_available, view="card"):
     limited = [r for r in profiles if r.get("limit_bytes")]
     per_limit = bool(limited) and sum(r["service"] == "vless" for r in profiles) > 1
     lines.append("📦 " + budget_text(budget))
+    speed = card.get("speed")
+    if card.get("speed_warning"):
+        lines.append("⚠️ Проверьте ограничитель скорости")
+    elif speed and (speed["down"] or speed["up"]):
+        lines.append("🚦 " + speed_text(speed))
     if limited and not per_limit:
         lines.append("Лимит " + card_bytes(limited[0]["limit_bytes"]) + " · VLESS")
     elif limited:
@@ -274,7 +289,8 @@ def render_card(card, presence, *, page_available, view="card"):
             lines.append(f"Ранее привязанные профили без записи на сервере · {unknown}")
     lines.extend(card_traffic(profiles, traffic, compact=True))
     append_addresses(lines, addresses, now, compact=True)
-    return "\n".join(lines).rstrip(), card_actions(card, page_available=page_available)
+    return "\n".join(lines).rstrip(), card_actions(card, page_available=page_available,
+        speed_action="hub:speed:" + card["id"] if speed or card.get("speed_unavailable") else None)
 
 
 def card_actions(card, *, page_available, speed_action=None):
@@ -309,10 +325,8 @@ def card_actions(card, *, page_available, speed_action=None):
 
 
 def append_addresses(lines, addresses, now, *, compact):
-    if addresses or not compact:
+    if addresses:
         lines.extend(["", "🌐 <b>Последний IP</b>" if compact else "🌐 <b>Последние IP</b>"])
-    if not addresses and not compact:
-        lines.append("Нет данных")
     for ip in sorted(addresses, key=lambda k: addresses[k]["rank"], reverse=True)[:1 if compact else 5]:
         live, seen = addresses[ip]["rank"]
         location = html.escape(addresses[ip]["location"][:100])

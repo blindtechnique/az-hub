@@ -69,10 +69,19 @@ def page_configured():
 
 
 def checkout(repo, plan):
+    ref = plan["target"]
+    if ref == "main":
+        current = hub.inventory(hub.DEST, plan["branch"])
+        ref, expected, status = hub.stable_target(current["rev"], switching=plan["branch"] != "main")
+        require(status in ("update", "switch") and expected == plan["sha"],
+                "Релиз изменился, повторите проверку")
     command("git", "clone", "--single-branch", "--no-tags", "--depth", "1",
-            "--branch", plan["target"], hub.REPO, repo, timeout=180)
+            "--branch", ref, hub.REPO, repo, timeout=180)
     require(command("git", "-C", repo, "rev-parse", "HEAD", capture=True) == plan["sha"],
-            "Ветка изменилась, повторите проверку")
+            "Ревизия изменилась, повторите проверку")
+    if plan["target"] == "main":
+        # The installer records the update channel from the checked-out branch.
+        command("git", "-C", repo, "checkout", "-b", "main")
     require(command("git", "-C", repo, "branch", "--show-current", capture=True) == plan["target"],
             "Проект получен не из выбранной ветки")
 
@@ -324,7 +333,8 @@ def transaction(repo, work, plan, report, module, page, status=None):
 def main(plan, status):
     global lock_fd
     def report(phase, folder=None, step=None):
-        data = dict(phase=phase, time=int(time.time()), step=step, target=plan["target"], sha=plan["sha"])
+        data = dict(phase=phase, time=int(time.time()), step=step, target=plan["target"], sha=plan["sha"],
+                    display=plan.get("display"))
         if folder:
             data["backup"] = str(folder)
         try:

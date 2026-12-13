@@ -191,10 +191,31 @@ class Guard(unittest.TestCase):
              patch.object(g, "run", return_value="[::]:2222 (Stream)"), patch.object(g, "listeners") as ports, contextlib.redirect_stdout(io.StringIO()):
             ports.return_value = {"tcp *:2222": "systemd", "udp 127.0.0.53:53": "systemd-resolve"}
             g.inventory(base=True)
+            ports.return_value["udp 0.0.0.0:34413"] = "systemd-timesyn"
+            g.inventory(base=True)
+            for endpoint, owner in (("udp *:34414", "unknown"), ("tcp *:34414", "systemd-timesyn"),
+                                    ("udp *:53", "systemd-timesyn"), ("udp *:34414", "other,systemd-timesyn")):
+                with self.subTest(endpoint=endpoint, owner=owner), patch.dict(ports.return_value, {endpoint: owner}):
+                    with self.assertRaises(ValueError):
+                        g.inventory(base=True)
             ports.return_value["tcp *:443"] = "?"
             with self.assertRaises(ValueError):
                 g.inventory(base=True)
             g.inventory()
+
+    def test_wait_for_knot_reload_but_fail_if_dns_does_not_return(self):
+        old = dict(units=["kresd@1.service"], ports={"udp 127.1.1.1:53": "kresd"}, dns=["127.1.1.1"])
+        empty = dict(units=[], ports={}, dns=[])
+        with patch.object(g.time, "sleep"), patch.object(g, "snapshot", side_effect=[empty] * 8 + [old]):
+            g.verify(old)
+        with patch.object(g.time, "sleep"), patch.object(g, "snapshot", return_value=empty) as snap:
+            with self.assertRaisesRegex(ValueError, "DNS"):
+                g.verify(old)
+            self.assertEqual(snap.call_count, 20)
+            snap.reset_mock()
+            with self.assertRaisesRegex(ValueError, "ssh"):
+                g.verify(dict(old, units=["ssh.service"]))
+            self.assertEqual(snap.call_count, 5)
 
     def test_dropins(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(g, "UNITS", Path(tmp)):

@@ -194,7 +194,7 @@ def deploy(stack, dest, bindir):
         "awg-obfuscation.sh",
         "awg-selftest.py",
         "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_clients.py",
-        "az_access.py", "az_quota.py",
+        "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
@@ -208,6 +208,7 @@ def deploy(stack, dest, bindir):
     ]
     for name in names:
         replace(stack, dest / name, (ROOT / "bin" / name).read_bytes(), 0o755)
+    replace(stack, dest / "hub_update.py", (ROOT.parent / "bot/hub_update.py").read_bytes(), 0o644)
     console = bindir / "az-hub"
     if not os.path.lexists(console):
         console.symlink_to(dest / "az_schedule.py")
@@ -678,6 +679,9 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
             replace(rollback, saved, data.encode())
         host_guard.verify(protected)
         rollback.pop_all()
+    if dest == Path("/opt/antizapret-awg"):
+        if subprocess.run(["/usr/bin/python3", "-IB", dest / "az_ovpn_speed.py", "--install"]).returncode:
+            print("Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status.")
     print("Сервисы для новых клиентов — " + ", ".join(t[0] for t in targets))
     print("Слой 3.1 добавлен. Откройте указанные UDP-порты в сетевом экране сервера.")
 

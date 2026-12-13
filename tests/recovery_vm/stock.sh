@@ -69,3 +69,13 @@ port=$(jq -er '[.inbounds[] | select(.protocol=="socks")][0].port' client.json)
 "${ns[@]}" curl -fsS --noproxy '' --proxy "socks5h://127.0.0.1:$port" --max-time 15 http://93.184.216.34:18081/sample.bin -o /run/lab-sample.bin
 cmp /run/lab-sample.bin /var/local/lab-object/sample.bin
 echo 'VLESS old client data path, HTTPS subscription and page OK'
+
+# Use the original subscription's full tunnel on both VMs, including after reboot.
+rate=$("${ns[@]}" curl -fsS --noproxy '' --proxy "socks5h://127.0.0.1:$port" --max-time 25 \
+    -w '%{speed_download}' http://93.184.216.34:18081/rate.bin -o /run/lab-rate.bin)
+cmp /run/lab-rate.bin /var/local/lab-object/rate.bin
+LC_ALL=C awk -v bytes="$rate" 'BEGIN {
+    mbps = bytes * 8 / 1000000
+    printf "VLESS download %.2f Mbps (limit 8)\n", mbps
+    exit !(mbps >= 3 && mbps <= 9.6)
+}'

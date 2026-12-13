@@ -419,6 +419,56 @@ class Components(unittest.TestCase):
                 start.assert_not_called()
         asyncio.run(exercise())
 
+    def test_openvpn_component_navigation_and_stale_buttons(self):
+        async def exercise():
+            user = SimpleNamespace(id=43, type="private")
+            cb = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user, answer=AsyncMock())
+            state = AsyncMock()
+
+            async def click(action):
+                cb.data = action
+                show.reset_mock()
+                await bot.on_cb(cb, state)
+                return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+
+            with (patch.object(bot, "show", AsyncMock()) as show,
+                  patch.object(bot, "standalone_vless", return_value=False) as standalone,
+                  patch.object(bot, "has_openvpn", return_value=True) as installed,
+                  patch.object(bot, "start_bg_unit", return_value=(0, "", "")) as start,
+                  patch.object(bot, "unit_active", return_value=False),
+                  patch.object(bot, "log_tail", return_value="")):
+                self.assertIn("azcfg:openvpn", await click("component:list"))
+                self.assertEqual(await click("azcfg:menu"), [
+                    "azcfg:edit:include-hosts", "azcfg:edit:exclude-hosts",
+                    "azcfg:edit:include-ips", "azcfg:doall", "component:list"])
+                self.assertEqual(await click("azcfg:openvpn"), [
+                    "azcfg:patch", "azcfg:dco", "component:list"])
+                for action, parent in (("azcfg:doall", "azcfg:menu"), ("upd:doall", "upd:menu")):
+                    for code in (0, 1):
+                        start.return_value = (code, "", "error")
+                        self.assertEqual(await click(action), [parent])
+                        self.assertEqual(start.call_args.args[:2], ("az-doall", ["bash", bot.DOALL_SH]))
+                for op, value in (("patch", "1"), ("dco", "y")):
+                    actions = await click("azcfg:" + op)
+                    self.assertEqual(actions[-1], "azcfg:openvpn")
+                    action = f"azcfg:{op}set:{value}"
+                    self.assertIn(action, actions)
+                    start.return_value = (0, "", "")
+                    self.assertEqual(await click(action), ["azcfg:openvpn"])
+                    start.return_value = (1, "", "error")
+                    self.assertEqual(await click(action), ["azcfg:openvpn"])
+                installed.return_value = False
+                start.reset_mock()
+                self.assertNotIn("azcfg:openvpn", await click("component:list"))
+                for stale in ("azcfg:openvpn", "azcfg:patchset:0", "azcfg:dcoset:n"):
+                    self.assertEqual(await click(stale), ["component:list"])
+                start.assert_not_called()
+                installed.return_value = True
+                standalone.return_value = True
+                self.assertNotIn("azcfg:openvpn", await click("component:list"))
+
+        asyncio.run(exercise())
+
     def test_owner_confirm_once_and_navigation(self):
         async def exercise():
             owner = SimpleNamespace(id=42, type="private")

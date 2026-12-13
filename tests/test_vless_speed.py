@@ -1,0 +1,195 @@
+"""VLESS speed ownership, control-plane and isolation regressions (offline)."""
+import copy
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "vless"), str(ROOT / "overlay/bin")]
+import az_vless_speed as vl
+import az_queues as q
+import manage as m
+import network as net
+import profiles as p
+from test_vless import fixture
+
+
+class Speed(unittest.TestCase):
+    def setUp(self):
+        self.c = dict(fixture(), xhttp_port=24444, tls_port=443)
+        self.c["users"]["other"] = p.new_user()
+        self.ref = m.device_ref(self.c["users"]["alice"])
+        self.server = p.server(self.c)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.owner = Path(self.temp.name) / "owner"
+        self.owner.write_text("{}")
+        self.routes = []
+        self.out = {}
+        self.calls = []
+        for obj, key, val in [(net, "OWNER", self.owner), (net, "run", lambda *a, **k: ""),
+                              (net, "healthy", lambda c: True), (m, "api", self.api),
+                              (m, "system", lambda *args: "invocation")]:
+            pch = patch.object(obj, key, val)
+            pch.start()
+            self.addCleanup(pch.stop)
+
+    def api(self, cmd, *args, data=None):
+        self.calls.append(cmd)
+        if cmd == "lso":
+            return json.dumps(dict(outbounds=list(self.out.values())))
+        if cmd == "ado":
+            for item in json.loads(data)["outbounds"]:
+                self.out[item["tag"]] = dict(tag=item["tag"], senderSettings=dict(via=item["sendThrough"]),
+                                            proxySettings={"_TypedMessage_": "xray.proxy.freedom.Config"})
+        elif cmd == "adrules":
+            self.routes = json.loads(data)["routing"]["rules"]
+        elif cmd == "lsrules":
+            return json.dumps(dict(rules=[dict(tag=r["outboundTag"]) for r in self.routes]))
+        else:
+            self.fail(cmd)
+
+    def apply(self, *refs, boot=False):
+        m.speed_routes(self.c, self.server, dict(invocation="invocation"), refs, boot=boot)
+
+    def test_exact_identity_all_transports_and_unchanged_default(self):
+        original = copy.deepcopy(self.server)
+        self.apply(self.ref)
+        self.assertEqual(self.server, original)
+        self.assertEqual(self.routes[:1]+self.routes[3:], original["routing"]["rules"])
+        for rule in self.routes[1:3]:
+            mode = rule["outboundTag"].split("-")[-1]
+            self.assertEqual(rule["user"], ["regexp:^alice@"+mode+"$"])
+            self.assertEqual(set(rule["inboundTag"]), {p.INBOUND, p.XHTTP, p.TLS})
+            self.assertEqual(self.out[rule["outboundTag"]]["senderSettings"]["via"], p.addr(self.c, mode, 3))
+        self.calls.clear()
+        self.apply(self.ref)
+        self.assertEqual(self.calls, [])
+
+    def test_reuse_name_never_inherits_retired_address(self):
+        self.apply(self.ref)
+        self.c["users"]["alice"] = p.new_user()
+        with self.assertRaises(ValueError):
+            self.apply(self.ref)
+        self.apply()
+        self.assertEqual(self.routes, self.server["routing"]["rules"])
+        new = m.device_ref(self.c["users"]["alice"])
+        self.apply(new)
+        self.assertEqual(json.loads(self.owner.read_text())["speed_slots"], {self.ref: 3, new: 4})
+
+    def test_boot_only_current_limited_pairs(self):
+        with patch.object(m, "speed_refs", return_value={self.ref,"not-current"}):
+            self.apply(boot=True)
+        self.assertEqual(json.loads(self.owner.read_text())["speed_active"], {self.ref:"alice"})
+
+    def test_quota_throttling_keeps_access_except_for_manual_holds(self):
+        registry = Path(self.temp.name) / "registry.json"
+        user = self.c["users"]["alice"]
+        group = dict(refs=[self.ref],budget=dict(limit=1,used=2))
+        def sync():
+            registry.write_text(json.dumps(dict(version=1,groups=dict(client=group))))
+            m.project_access(self.c,registry)
+        sync()
+        self.assertTrue(user["hub_access"]["paused"])
+        group["budget"]["throttle"] = 2
+        sync()
+        self.assertNotIn("hub_access",user)
+        group["access"] = dict(until=900,paused=True)
+        sync()
+        self.assertTrue(user["hub_access"]["paused"])
+        self.assertNotIn("hub_access",self.c["users"]["other"])
+
+    def test_batch_uses_one_request_for_100_new_identities(self):
+        rows = [dict(name="user"+str(i),ref=f"{i:064x}") for i in range(100)]
+        state = (3,[],set(),{}, {})
+        with patch.object(vl,"snapshot",return_value=state), patch.object(vl,"prepare") as prepare:
+            vl.prepare_many(rows,{})
+            prepare.assert_called_once_with({r["ref"] for r in rows})
+
+    def test_speed_lock_waits_for_periodic_sync(self):
+        with tempfile.TemporaryFile() as lock:
+            with patch.object(m.fcntl, "flock", side_effect=[BlockingIOError(), None]) as acquire, \
+                    patch.object(m.time, "sleep") as pause:
+                m.speed_lock(lock)
+                self.assertEqual(acquire.call_count, 2)
+                acquire.assert_called_with(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                pause.assert_called_once()
+            with patch.object(m.fcntl, "flock", side_effect=BlockingIOError), \
+                    patch.object(m.time, "sleep") as pause, self.assertRaises(BlockingIOError):
+                m.speed_lock(lock, timeout=0)
+            pause.assert_not_called()
+
+    def test_busy_batch_waits_once_and_retries_on_next_sync(self):
+        rows = [dict(name="user"+str(i),ref=f"{i:064x}") for i in range(100)]
+        state = (3,[],set(),{}, {})
+        for error in (subprocess.CalledProcessError(os.EX_TEMPFAIL, "prepare"),
+                      subprocess.TimeoutExpired("prepare", 17)):
+            cache = {}
+            with patch.object(vl, "snapshot", return_value=state), \
+                    patch.object(vl.subprocess, "run", side_effect=error) as run:
+                with self.assertRaises(BlockingIOError):
+                    vl.prepare_many(rows, cache)
+                cache.pop("vless", None)
+                for row in rows:
+                    with self.assertRaises(BlockingIOError):
+                        vl.targets([row], cache)
+                self.assertEqual(run.call_count, 1)
+                run.side_effect = None
+                vl.prepare_many(rows, {})
+                self.assertEqual(run.call_count, 2)
+
+    def test_foreign_outbound_never_used(self):
+        self.out["azhub-3-vpn"] = dict(tag="azhub-3-vpn",senderSettings=dict(via="10.0.0.1"))
+        with self.assertRaises(ValueError):
+            self.apply(self.ref)
+        self.assertNotIn("adrules", self.calls)
+        self.assertNotIn("speed_active", json.loads(self.owner.read_text()))
+
+    def test_refuse_exhaustion_and_unknown_network(self):
+        for slots in ({str(k): k for k in range(3,255)}, {"bad": 2}):
+            with self.assertRaises(ValueError):
+                net.speed_addresses(self.c, dict(speed_slots=slots), ["new"])
+        with patch.object(net, "healthy", return_value=False), self.assertRaises(ValueError):
+            self.apply(self.ref)
+        self.assertEqual(self.calls, [])
+
+    def test_firewall_failure_removes_only_new_aliases(self):
+        calls = []
+        def kernel(*args, **kw):
+            calls.append(args)
+            if args[:2] == ("nft", "-f"):
+                raise ValueError()
+            return ""
+        with patch.object(net, "run", kernel), self.assertRaises(ValueError):
+            self.apply(self.ref)
+        self.assertEqual([a[-3] for a in calls if "del" in a], [p.addr(self.c, m, 3)+"/32" for m in ("az","vpn")])
+        self.assertEqual(self.owner.read_text(), "{}")
+
+    def test_preview_has_no_side_effect_and_no_unowned_addresses(self):
+        pools = [ipaddress.ip_network(self.c[m]) for m in ("az","vpn")]
+        rows = [dict(source="vless",name="alice",ref=self.ref)]
+        snap = (5,pools,set(),{self.ref:3},{})
+        with patch.object(vl, "snapshot", return_value=snap), patch.object(vl, "prepare") as prep:
+            self.assertEqual(vl.targets(rows, {}, preview=True), [])
+            prep.assert_not_called()
+            with self.assertRaises(ValueError):
+                vl.targets(rows, {})
+            prep.assert_called_once_with({self.ref})
+            snap[-1][self.ref] = "alice"
+            with self.assertRaises(ValueError):
+                vl.targets(rows, {})
+            snap[2].update(str(n[3]) for n in pools)
+            with patch.object(vl, "configured", return_value=True):
+                expected = sorted([vl.DEV,5,4,str(n[3])] for n in pools)
+                self.assertEqual(q.selectors(dict(profiles=rows),{},{}),expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

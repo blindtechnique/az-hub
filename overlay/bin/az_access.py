@@ -419,23 +419,30 @@ def status(path, key):
     return dict(access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
 
 
-def scheduled_sync(root):
-    """Enforce immediately, then allow one normal timer interval during boot."""
-    result = sync(root)
-    if not result.get("errors") or root != Path("/") or not os.getenv("INVOCATION_ID"):
-        return result
-    try:
-        # is-system-running exits nonzero while the boot jobs are in progress.
-        state = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
-                               text=True, timeout=2).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return result
-    if state not in ("initializing", "starting"):
-        return result
-    # sync() already wrote the error status and released its locks. Re-read all
-    # policies and cumulative counters, never replay a user's quota operation.
-    time.sleep(10)
-    return sync(root)
+def scheduled_sync(root, sync_speed):
+    """Apply ready profiles immediately. Retry incomplete boot passes without holding locks."""
+    deadline = time.monotonic() + 35
+    for attempt in range(11):
+        result = sync(root)
+        if root != Path("/"):
+            return result
+        warnings = sync_speed(root)
+        if warnings:
+            result = dict(result, speed_warnings=warnings)
+        if not (result.get("errors") or warnings) or not os.getenv("INVOCATION_ID"):
+            return result
+        if attempt == 10 or time.monotonic() + 2 >= deadline:
+            return result
+        try:
+            state = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
+                                   text=True, timeout=2).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return result
+        if state not in ("initializing", "starting"):
+            return result
+        # Both operations have released their locks. Re-read cumulative counters
+        # and the current registry, never replay a user's quota or speed change.
+        time.sleep(2)
 
 
 def sync(root, command=run):

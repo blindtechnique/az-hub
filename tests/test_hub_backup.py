@@ -294,6 +294,7 @@ class Cases(unittest.TestCase):
         import tarfile
         self.page(self.a)
         self.a.page.with_name("geo-mode").write_text("https")
+        self.a.page.with_name("geo-period").write_text("monthly")
         folder = self.a.root / "var/lib/az-hub/geo/db-test"
         folder.mkdir(parents=True)
         (folder.parent / "current").write_text(folder.name)
@@ -309,8 +310,12 @@ class Cases(unittest.TestCase):
             self.migrate("--plan")
             self.assertIn("az_geo.py update", str(report.call_args_list))
             self.assertEqual(target.read_text(),"https")
+            self.assertFalse(target.with_name("geo-period").exists())
             self.migrate("--apply","--accept-clients")
             self.assertEqual(target.read_text().strip(),"local")
+            import az_geo
+            self.assertEqual(az_geo.period(target.parent), "monthly")
+            self.assertEqual(target.with_name("geo-period").read_text().strip(),"monthly")
             shutil.copytree(folder.parent,self.b.root/"var/lib/az-hub/geo")
             report.reset_mock()
             self.migrate("--plan")
@@ -345,6 +350,38 @@ class Cases(unittest.TestCase):
         subprocess.run([sys.executable, ROOT / "overlay/bin/component_bundle.py", bundle], check=True)
         # CLI help is also available to unprivileged CI workers.
         subprocess.run([sys.executable, "-IB", bundle, "hub-backup", "--help"], check=True)
+
+    def test_speed_recovered_on_empty_registry_without_inheriting_by_name(self):
+        hub = backup.registry
+        self.page(self.a)
+        self.page(self.b)
+        for host, key in [(self.a, "old"), (self.b, "new")]:
+            wg = host.root / "etc/wireguard"
+            wg.mkdir(parents=True)
+            for mode, public in [("vpn", key), ("antizapret", "same")]:
+                (wg / (mode + ".conf")).write_text("# Client = guest\n[Peer]\nPublicKey = " + public + "\n")
+        rows = hub.inspect(self.a.root)["records"]
+        refs = sorted(r["ref"] for r in rows)
+        key = refs[0][:20]
+        limit = dict(down=8, up=4)
+        hub.save(self.a.reg, {key:dict(refs=refs, description="", public=[], speed=limit)})
+        self.cli(self.a, "backup", self.file)
+        with patch.object(hub.access_module(), "ensure_timer") as timer:
+            self.migrate("--plan")
+            self.assertFalse(self.b.reg.exists())
+            timer.assert_not_called()
+            self.migrate("--apply", "--accept-clients")
+            timer.assert_called_once_with(self.b.root)
+        groups = hub.load(self.b.reg)
+        self.assertEqual(groups[key]["speed"], limit)
+        view = hub.cards(hub.inspect(self.b.root), groups)
+        self.assertEqual(view[key]["missing"], 1)
+        self.assertEqual(view[key]["profiles"][0]["source"], "wg/antizapret")
+        self.assertEqual(len(view), 2)
+        self.assertEqual(set(view) & groups.keys(), {key})
+        with self.assertRaises(ValueError):
+            self.cli(self.b, "restore", self.file, "--recover-cards", "--apply")
+        self.assertEqual(groups, hub.load(self.b.reg))
 
     def test_partially_used_quota_on_clean_target(self):
         import az_quota

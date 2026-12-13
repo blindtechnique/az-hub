@@ -23,11 +23,12 @@ import time
 # The management installer also validates this entry point with isolated Python.
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client_card import (budget_text, card_access, card_bytes,
+from client_card import (budget_text, card_access, card_bytes, speed_text,
                          deletion_date, hub_profile, render_card)
 from bot_keyboard import back, kb, match_button
 from backup_restore import BackupRestore
 import bot_schedule
+import bot_notifications
 import bot_updates
 from bot_updates import UPDATE_ROOT
 import antizapret_settings
@@ -315,7 +316,7 @@ def main_menu() -> InlineKeyboardMarkup:
         rows.append([("👥 Клиенты", "clients:menu")])
     rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
     rows.append([("🧩 Компоненты", "component:list")])
-    rows.append([("🔄 Обновление", "upd:menu")])
+    rows.append([("🔄 Обновление", "upd:menu"), ("🔔 Уведомления", "notify:menu")])
     if not standalone or component_bundle().is_file():
         rows.append([("💾 Бэкап", "archive:save"), ("♻️ Восстановить", "archive:restore")])
     return kb(rows)
@@ -332,7 +333,14 @@ async def geo_menu(c, action):
         return await show(c, "Передавать публичные IP клиентов сервису ipinfo.io по HTTPS? "
                           "Сервис увидит каждый запрошенный адрес.",
                           kb([[("Да, включить", "geo:https")], back("geo:status")]))
-    if action not in ("status", "local", "https", "off", "refresh"):
+    if action == "period":
+        return await show(c, "<b>Автообновление геобазы</b>\n"
+                          "Выберите, как часто проверять обновления. Ручная проверка останется доступна.",
+                          kb([[("Ежедневно", "geo:auto-daily"), ("Еженедельно", "geo:auto-weekly")],
+                              [("Ежемесячно", "geo:auto-monthly"), ("Выключить", "geo:auto-off")],
+                              back("geo:status")]))
+    if action not in ("status", "local", "https", "off", "refresh",
+                      "auto-daily", "auto-weekly", "auto-monthly", "auto-off"):
         return
     script = Path(STATS_PY).with_name("az_geo.py")
     rc, out, err = await asyncio.to_thread(run, ["/usr/bin/python3", "-IB", str(script), action])
@@ -340,7 +348,9 @@ async def geo_menu(c, action):
     rows = [[("Локальная база", "geo:local")], [("Внешний HTTPS", "geo:external")],
             [("Выключить", "geo:off")]]
     if not rc and out.startswith("Локальная база"):
-        rows.append([("Обновить базы", "geo:refresh")])
+        rows.insert(0, [("🔄 Обновить сейчас", "geo:refresh"), ("📅 Автообновление", "geo:period")])
+    if rc or action == "refresh":
+        rows.insert(0, [("Проверить состояние", "geo:status")])
     rows.append(back("info:server"))
     return await show(c, "<b>Геолокация</b>\n" + html.escape(status[:400]) +
                       "\n\nЛокальная база определяет город и сеть на сервере. "
@@ -579,6 +589,7 @@ async def on_name(m: Message, state: FSMContext):
         rc, out, err = await asyncio.to_thread(run, cmd)
         if rc != 0:
             return await upd(f"❌ {html.escape(err or out)}", main_menu())
+        await client_notice(m, "created", name, service=svc)
         if await send_awg_files(m.chat.id, svc, name) is False:
             return await upd("Клиент создан, но выдача файлов не завершена. Повторите скачивание.", main_menu())
         await upd(f"✅ <b>{html.escape(name)}</b> ({svc}) готов"
@@ -591,6 +602,7 @@ async def on_name(m: Message, state: FSMContext):
         rc, out, err = await asyncio.to_thread(run_client_sh, ["4", name])
         if rc != 0:
             return await upd(f"❌ {html.escape(err or out)[:900]}", main_menu())
+        await client_notice(m, "created", name, service="vanilla")
         await send_vanilla_wg_files(m.chat.id, name)
         await upd(f"✅ Стоковый WG <b>{html.escape(name)}</b> готов "
                   "(AntiZapret + Полный VPN)")
@@ -601,6 +613,7 @@ async def on_name(m: Message, state: FSMContext):
         rc, out, err = await asyncio.to_thread(run_client_sh, ["1", name, days])
         if rc != 0:
             return await upd(f"❌ {html.escape(err or out)[:900]}", main_menu())
+        await client_notice(m, "created", name, service="ovpn")
         await send_ovpn_files(m.chat.id, name)
         await upd(f"✅ OpenVPN <b>{html.escape(name)}</b> готов")
         await m.answer(menu_header(), parse_mode="HTML", reply_markup=await after_creation(name, "ovpn"))
@@ -672,6 +685,7 @@ async def vl_name(m: Message, state: FSMContext):
     except RuntimeError:
         return await m.answer("Создание не подтверждено. Проверьте список и диагностику VLESS.", reply_markup=main_menu())
     bot_jobs.invalidate_reads()
+    await client_notice(m, "created", parts[0], service="vless")
     await m.answer("Клиент создан. Полный VPN можно получить отдельно в карточке клиента.",
                    reply_markup=kb([[("Открыть клиента", "vl:user:" + parts[0])], back("vl:menu")]))
     await deliver_new_vless(m, parts[0])
@@ -737,7 +751,7 @@ async def vl_menu(c, state, action, parent=None):
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
     clients = vless_clients.Clients(
-        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list)
+        vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice)
     return await clients.menu(c, state, op, name, hub=hub, parent=parent, nav=nav)
 
 
@@ -790,7 +804,7 @@ async def hub_call(op, key="", arg="", confirm=""):
         python = "/usr/bin/python3" if op in ("share", "share-keep", "repair-quic") else sys.executable
         proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
                               input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
-                              capture_output=True, text=True, timeout=900 if op.startswith("device-") else 75 if op in ("access","budget") else 15, env=env)
+                              capture_output=True, text=True, timeout=900 if op.startswith("device-") else 75 if op in ("access","budget","speed") else 15, env=env)
         data = json.loads(proc.stdout)
         if proc.returncode:
             raise ValueError(data.get("error", "Реестр недоступен"))
@@ -812,7 +826,9 @@ async def card_presence(row, info):
     return await profile_status.presence(row, info, vl_call)
 
 
-CARD_PRESENCE_TIMEOUT = 8
+# A slow Xray probe can complete in the background. The card already has
+# historical traffic and the last known address from the registry.
+CARD_PRESENCE_TIMEOUT = 0.65
 
 
 async def hub_card(card, *, view="card"):
@@ -839,6 +855,9 @@ async def hub_plan(state, op, key, arg=""):
     if plan.get("delete_at") and op in ("merge","detach"):
         lines.append("⚠️ Без продления все затронутые профили, включая присоединённые, будут удалены "
                      + deletion_date(plan["delete_at"]))
+    if plan.get("speed_policy"):
+        title = "У каждой карточки будет свой лимит" if op == "detach" else "Новый общий лимит скорости"
+        lines.append(title + " · " + speed_text(plan["speed_policy"]))
     if plan.get("budget_merge"):
         lines.append("После объединения расход сложится. " + budget_text(plan["budget_merge"]))
     if plan.get("pause_detached"):
@@ -864,7 +883,7 @@ async def hub_input(m: Message, state: FSMContext):
     try:
         if data.get("new_client"):
             return await creation_flow().typed_value(m, state, data["new_client"])
-        if data.get("budget_input") or data.get("access_input"):
+        if data.get("budget_input") or data.get("access_input") or data.get("speed_input"):
             text, markup = await client_limits.typed_value(m.text, data, state, hub_call)
         elif data.get("device_input"):
             text, markup = await client_devices.typed_value(m.text, data["device_input"], state, hub_call)
@@ -933,11 +952,27 @@ async def attach_create(name, svc, preset, duration):
         raise RuntimeError("Не удалось создать профиль")
 
 
+async def client_notice(event, kind, name, key="", service=""):
+    if not private_admin(event) or event.from_user.id == OWNER:
+        return
+    if not key and kind == "created" and hub_script().is_file():
+        try:
+            cards = (await hub_call("list"))["clients"]
+            matches = [card["id"] for card in cards if any(
+                p["name"] == name and p["service"] == service for p in card["profiles"])]
+            if len(matches) == 1:
+                key = matches[0]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    await bot_notifications.audit(event, kind, name, key, owner=OWNER, service=service)
+
+
 def creation_flow():
     return client_creation.CreationFlow(
         call=hub_call, show=show, card_view=hub_card, installed=installed_profiles,
         create=attach_create, deliver=send_created, input_state=Flow.hub_input,
         name_re=NAME_RE, presets=CLIENT_PRESETS, services=SVC_TITLE, version=primary_version,
+        created=client_notice,
     )
 
 
@@ -981,7 +1016,7 @@ async def hub_menu(c, state, action):
         return await creation_flow().menu(c, state, op, key, arg, data)
     card = await hub_call("show", key)
     nav = back("hub:card:" + key)
-    if op in ("access", "budget", "modes"):
+    if op in ("access", "budget", "modes", "speed"):
         return await show(c, *await client_limits.menu(
             op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
     if op in client_devices.MENU_OPS:
@@ -1055,6 +1090,11 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d.startswith("doctor:page:"):
         return await bot_doctor.doctor_turn(c, d, show=show)
 
+    if d.startswith("notify:"):
+        await state.clear()
+        return await bot_notifications.menu(c, d, owner=OWNER, private_admin=private_admin,
+                                            show=show, call=hub_call, card_view=hub_card)
+
     if d.startswith("schedule:"):
         await state.clear()
         return await bot_schedule.menu(c, d, owner=OWNER, private_admin=private_admin, show=show)
@@ -1119,7 +1159,6 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         rows = [[("🔄 Обновить", "info:server")]]
         if c.message.chat.id == OWNER:
             rows.append([("👤 Администраторы", "admins:list")])
-            rows.append([("📊 Отчёты по расписанию", "schedule:report")])
             if Path(STATS_PY).with_name("az_geo.py").is_file():
                 rows.append([("🌍 Геолокация", "geo:status")])
         body = await asyncio.to_thread(stats, "server")
@@ -1248,6 +1287,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             rc, out, err = await asyncio.to_thread(run_client_sh, ["5", name], timeout=120)
         else:
             rc, out, err = await asyncio.to_thread(run, [CLIENT_SH, "del", name, svc])
+        if rc == 0:
+            keys = [card["id"] for card in data["clients"] if any(
+                p["ref"] in refs for p in card["profiles"])] if refs else []
+            await client_notice(c, "deleted", name, keys[0] if len(keys) == 1 else "", svc)
         txt = (f"🗑 Удалён: {html.escape(name)}" if rc == 0
                else f"❌ {html.escape(err or out)[:500]}")
         return await show(c, txt, kb([[("⬅️ К списку", "clients:list")], back()]))
@@ -1396,14 +1439,16 @@ async def main():
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     reporter = asyncio.create_task(bot_updates.report_pending(bot, ADMINS))
     scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))
+    notices = asyncio.create_task(bot_notifications.loop(bot, ADMINS, OWNER, hub_call))
     releases = asyncio.create_task(bot_updates.release_loop(bot, ADMINS, OWNER))
     try:
         await dp.start_polling(bot)
     finally:
+        notices.cancel()
         scheduler.cancel()
         reporter.cancel()
         releases.cancel()
-        await asyncio.gather(scheduler, reporter, releases, return_exceptions=True)
+        await asyncio.gather(scheduler, reporter, releases, notices, return_exceptions=True)
 
 
 if __name__ == "__main__":

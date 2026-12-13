@@ -63,7 +63,7 @@ async def input_lines(m, state, *, edits, header, main_menu):
     await m.answer(f"✅ <b>{which}.txt</b>: добавлено {added}, удалено {removed}.\n"
                    "Чтобы применить — «📋 Обновить списки».",
                    parse_mode="HTML",
-                   reply_markup=kb([[("📋 Обновить списки", "upd:doall")],
+                   reply_markup=kb([[("📋 Обновить списки", "azcfg:doall")],
                                     [("⚙️ К настройкам", "azcfg:menu")]]))
 
 
@@ -75,21 +75,26 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
         if which not in TITLES:
             return await show(c, "Откройте настройки заново.", kb([back("azcfg:menu")]))
     if d == "azcfg:menu":
-        rows = []
-        installed = await asyncio.to_thread(has_openvpn)
-        if installed:
-            rows.append([("🩹 Патч OpenVPN (анти-цензура)", "azcfg:patch")])
-            rows.append([("⚡ OpenVPN DCO вкл/выкл", "azcfg:dco")])
-        rows.append([("📝 include-hosts (в туннель)", "azcfg:edit:include-hosts")])
-        rows.append([("📝 exclude-hosts (мимо туннеля)", "azcfg:edit:exclude-hosts")])
-        rows.append([("📝 include-ips (IP в туннель)", "azcfg:edit:include-ips")])
-        rows.append(back("component:list"))
+        rows = [
+            [("📝 include-hosts (в туннель)", "azcfg:edit:include-hosts")],
+            [("📝 exclude-hosts (мимо туннеля)", "azcfg:edit:exclude-hosts")],
+            [("📝 include-ips (IP в туннель)", "azcfg:edit:include-ips")],
+            [("📋 Обновить списки", "azcfg:doall")],
+            back("component:list"),
+        ]
         note = ("⚙️ <b>Настройки AntiZapret</b>\n"
-                "Штатные функции. Правки списков хостов/IP применяются после "
-                "«🔄 Обновление → 📋 Обновить списки».")
-        if not installed:
-            note += "\n\n(OpenVPN не установлен — патч и DCO скрыты.)"
+                "Чтобы применить изменения, выберите «📋 Обновить списки».")
         return await show(c, note, kb(rows))
+
+    if d == "azcfg:openvpn" or d.startswith(("azcfg:patch", "azcfg:dco")):
+        if not await asyncio.to_thread(has_openvpn):
+            return await show(c, "OpenVPN не установлен.", kb([back("component:list")]))
+    if d == "azcfg:openvpn":
+        return await show(c, "🔒 <b>Настройки OpenVPN</b>", kb([
+            [("🩹 Патч OpenVPN (анти-цензура)", "azcfg:patch")],
+            [("⚡ OpenVPN DCO вкл/выкл", "azcfg:dco")],
+            back("component:list"),
+        ]))
 
     if d == "azcfg:patch":
         return await show(c, "🩹 <b>Анти-цензурный патч OpenVPN</b> (только UDP)\n"
@@ -97,34 +102,34 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
                           "1) Strong — рекомендуется\n"
                           "2) Error-free — если Strong рвёт связь (роутеры MikroTik)",
                           kb([[("0", "azcfg:patchset:0"), ("1", "azcfg:patchset:1"),
-                               ("2", "azcfg:patchset:2")], back("azcfg:menu")]))
+                               ("2", "azcfg:patchset:2")], back("azcfg:openvpn")]))
     if d in ("azcfg:patchset:0", "azcfg:patchset:1", "azcfg:patchset:2"):
         val = d.split(":")[2]
         logf = f"{log_dir}/az-patch-openvpn.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-patch-openvpn",
                                    ["bash", "/root/antizapret/patch-openvpn.sh", val], logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:menu")]))
+            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:openvpn")]))
         return await watch_unit(c, "az-patch-openvpn", logf,
                                 f"🩹 <b>Патч OpenVPN → {val}…</b>",
                                 "✅ Готово (клиентам может понадобиться переподключение).",
-                                back_cb="azcfg:menu")
+                                back_cb="azcfg:openvpn")
 
     if d == "azcfg:dco":
         return await show(c, "⚡ <b>OpenVPN DCO</b> (Data Channel Offload, ускорение)\n"
                           "Требуется OpenVPN 2.7.",
                           kb([[("Включить", "azcfg:dcoset:y"),
-                               ("Выключить", "azcfg:dcoset:n")], back("azcfg:menu")]))
+                               ("Выключить", "azcfg:dcoset:n")], back("azcfg:openvpn")]))
     if d in ("azcfg:dcoset:y", "azcfg:dcoset:n"):
         val = d.split(":")[2]
         logf = f"{log_dir}/az-dco.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-dco",
                                    ["bash", "/root/antizapret/openvpn-dco.sh", val], logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:menu")]))
+            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:openvpn")]))
         return await watch_unit(c, "az-dco", logf,
                                 f"⚡ <b>DCO → {'вкл' if val=='y' else 'выкл'}…</b>",
-                                "✅ Готово.", back_cb="azcfg:menu")
+                                "✅ Готово.", back_cb="azcfg:openvpn")
 
     if d.startswith("azcfg:edit:"):
         try:
@@ -155,5 +160,5 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
             return await show(c, f"❌ {html.escape(str(e))}", kb([back("azcfg:menu")]))
         return await show(c, f"🗑 <b>{which}.txt</b> очищен.\n"
                           "Применится после «📋 Обновить списки».",
-                          kb([[("📋 Обновить списки сейчас", "upd:doall")],
+                          kb([[("📋 Обновить списки сейчас", "azcfg:doall")],
                               back("azcfg:menu")]))

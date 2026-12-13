@@ -106,10 +106,10 @@ def files(policy):
         if name in page_style.SITES and (APP/name).exists() and page_style.HOME.is_file() and page_style.read()["site"] == name:
             continue
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
-    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_share.py", "client_testa.py", "awg-export.py"):
+    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()
         result[APP/name] = (data, 0o644)
-        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_share.py"):
+        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py"):
             result[TOOLS/name] = (data, 0o755)
     result[APP/"nginx.conf"] = ((SRC/"page-nginx.conf").read_bytes(), 0o644)
     result.update({k: (v, 0o644) for k, v in guide_assets().items()})

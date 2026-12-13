@@ -5,7 +5,7 @@ import secrets
 import time
 
 from bot_keyboard import back, kb
-from client_card import access_reason, access_text, budget_text, card_access, deletion_date, hub_profile
+from client_card import access_reason, access_text, budget_text, card_access, deletion_date, hub_profile, speed_text
 
 
 def budget_summary(plan, value):
@@ -14,7 +14,13 @@ def budget_summary(plan, value):
               "Сроки, ручная пауза и отдельные лимиты VLESS сохранятся.")
     if value == "reset":
         text += "\nОбнулится только расход общей квоты. История трафика сохранится."
-    if plan["exhausted"]:
+    if value == "block":
+        text += "\nПосле исчерпания квоты доступ закроется."
+    if value.startswith("period-"):
+        text += "\nТекущий расход сохранится." if value != "period-off" else "\nАвтоматический сброс отключится."
+    if value.startswith("+") and plan.get("period"):
+        text += "\nПополнение действует до ближайшего сброса."
+    if plan["exhausted"] and not plan.get("slowed"):
         text += "\n⚠️ Лимит исчерпан. Доступ закроется при синхронизации."
     return text
 
@@ -67,7 +73,7 @@ def mode_menu(card):
         rows.append([(("Отключить " if on else "Включить ") + title,
                       f"hub:modes:{key}:mode-{mode}-{action}")])
     lines.extend(["", "Для всех устройств клиента и всех его протоколов. Ссылка на страницу сохранится."])
-    reason = access_reason(rule, time.time()) or ("квота исчерпана" if card.get("budget",{}).get("exhausted") else "")
+    reason = access_reason(rule, time.time()) or ("квота исчерпана" if (card.get("budget",{}).get("exhausted") and not card["budget"].get("slowed")) else "")
     if reason:
         lines.extend(["", "⏸ Общая блокировка · " + reason])
     if card.get("access_warning"):
@@ -96,7 +102,10 @@ def mode_summary(result, name, value):
 
 async def plan(op, key, value, state, call, *, name=None):
     result = await call(op, key, value)
-    if name is not None:
+    if op == "speed":
+        text = ("<b>Изменить скорость всех устройств?</b>\n" + speed_text(result)
+                + "\nОбщий лимит для всех протоколов. Переход займёт несколько секунд.")
+    elif name is not None:
         text = mode_summary(result, name, value)
     else:
         text = budget_summary(result, value) if op == "budget" else access_summary(result)
@@ -109,6 +118,8 @@ async def plan(op, key, value, state, call, *, name=None):
 
 async def typed_value(text, data, state, call):
     value = text.strip()
+    if data.get("speed_input"):
+        return await plan("speed", data["speed_input"], value, state, call)
     if data.get("budget_input"):
         owner, prefix = data["budget_input"]
         return await plan("budget", owner, prefix + value, state, call)
@@ -120,6 +131,32 @@ async def typed_value(text, data, state, call):
 
 
 async def menu(op, key, arg, card, *, state, input_state, call):
+    if op == "speed":
+        if card.get("speed_unavailable"):
+            return ("<b>Скорость · " + html.escape(card["name"][:120]) + "</b>\n\n"
+                    + html.escape(card["speed_unavailable"])
+                    + "\n\nДля общего лимита нужны все протоколы клиента.",
+                    kb([[("🔄 Проверить снова", "hub:speed:"+key)], back("hub:card:"+key)]))
+        if not card.get("speed"):
+            raise ValueError("Ограничитель скорости недоступен. Откройте карточку заново.")
+        prefix = f"hub:speed:{key}:"
+        if arg == "custom":
+            await state.set_state(input_state)
+            await state.update_data(speed_input=key)
+            return ("Укажите скорость в Мбит/с. Например, 20 в обе стороны или 20/5 для скачивания и отдачи.",
+                    kb([back(f"hub:speed:{key}")]))
+        if arg:
+            return await plan(op, key, arg, state, call)
+        normal = card.get("normal_speed",card["speed"])
+        body = ("<b>" + html.escape(card["name"][:120]) + "</b>\n" + speed_text(normal)
+                + "\n\nСкорость делится между всеми протоколами и устройствами клиента.")
+        rows = [[(n + " Мбит/с", prefix+n) for n in ("5","10","20")],
+                [("Своя скорость", prefix+"custom")]]
+        if card.get("budget",{}).get("slowed"):
+            body += "\nСейчас действует ограничение по квоте. Здесь меняется обычная скорость."
+        if normal["down"] or normal["up"]:
+            rows.append([("Без ограничений", prefix+"0")])
+        return body, kb(rows + [back("hub:card:"+key)])
     if op == "modes":
         if not arg:
             return mode_menu(card)
@@ -129,6 +166,23 @@ async def menu(op, key, arg, card, *, state, input_state, call):
     if op == "budget":
         quota = card.get("budget", {})
         prefix = f"hub:budget:{key}:"
+        if arg == "period":
+            return ("<b>Когда обновлять квоту?</b>\nВ 00:00 UTC. Текущий расход сохранится.",
+                    kb([[("Каждый день", prefix+"period-day")], [("По понедельникам", prefix+"period-week")],
+                        [("1-го числа месяца", prefix+"period-month")], [("Без сброса", prefix+"period-off")],
+                        back(prefix[:-1])]))
+        if card.get("speed_unavailable") and (arg in ("action", "slower") or arg.startswith("slow-")):
+            return ("<b>Снижение скорости недоступно</b>\n" + html.escape(card["speed_unavailable"]),
+                    kb([[("Закрыть доступ", prefix+"block")], back(prefix[:-1])]))
+        if arg == "action":
+            return ("<b>Когда квота исчерпана</b>\nПополнение или сброс вернут обычную скорость, если снова есть остаток.",
+                    kb([[("Закрыть доступ", prefix+"block")],
+                        [(v+" Мбит/с", prefix+"slow-"+v) for v in ("1","2","5")],
+                        [("Своя скорость", prefix+"slower")],back(prefix[:-1])]))
+        if arg == "slower":
+            await state.set_state(input_state)
+            await state.update_data(budget_input=(key,"slow-"))
+            return "Введите скорость в Мбит/с от 1 до 10000 для обоих направлений.", kb([back(prefix+"action")])
         if arg in ("custom", "add"):
             await state.set_state(input_state)
             await state.update_data(budget_input=(key, "+" if arg == "add" else ""))
@@ -143,6 +197,9 @@ async def menu(op, key, arg, card, *, state, input_state, call):
         rows = [[(n + " ГБ", prefix + n) for n in ("10", "50", "100")],
                 [("Свой объём", prefix + "custom")]]
         if quota.get("limit"):
+            rows.append([("Период",prefix+"period"),("После исчерпания",prefix+"action")])
+            if not quota.get("throttle"):
+                body += "\nПосле исчерпания доступ закрывается."
             rows.extend([[("Пополнить", prefix + "add")], [("Без лимита", prefix + "0")]])
         if quota.get("used") or quota.get("limit"):
             rows.append([("Обнулить расход квоты", prefix + "reset")])
@@ -159,7 +216,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
     prefix = "hub:access:" + key + ":"
     toggle = ("▶️ Снять паузу", prefix+"resume") if rule.get("paused") else ("⏸ Приостановить", prefix+"pause")
     body = ("<b>" + html.escape(card["name"][:120]) + "</b> · " + access_text(rule)
-            + "\n" + (access_reason(rule, time.time()) or ("Общая квота исчерпана" if card.get("budget",{}).get("exhausted") else "Общей блокировки нет"))
+            + "\n" + (access_reason(rule, time.time()) or ("Общая квота исчерпана" if (card.get("budget",{}).get("exhausted") and not card["budget"].get("slowed")) else "Общей блокировки нет"))
             + "\n\nДля всех протоколов и устройств. Дни добавляются к оставшемуся сроку "
               "или отсчитываются с текущего момента. Продление сохраняет ручную паузу. "
               "Отдельные ограничения профилей остаются в силе.")

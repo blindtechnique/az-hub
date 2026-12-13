@@ -118,6 +118,7 @@ header h1{min-width:0}
 <p id="deadline"></p>
 <dl><div><dt id="balanceLabel" data-en="Data remaining">Остаток квоты</dt><dd id="balance"></dd></div>
 <div id="spentRow" hidden><dt data-en="Data used">Использовано</dt><dd id="spent"></dd></div></dl>
+<p id="quotaNotice" hidden></p>
 <progress id="totalMeter" aria-label="Расход квоты" hidden></progress>
 </section>
 <section class="connection"><div class="setup"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
@@ -244,6 +245,11 @@ const qrLibrary=(()=>{
   const account=page.account||(individual?{until:displayedUntil,limit:q?.limit,used:q?q.up+q.down:null}:{})
   const {until,limit,used}=account
   el('deadline').textContent=until==null?'':deadline(until)
+  const notices=[]
+  if(account.throttle)notices.push(tr('Квота исчерпана · до ','Quota reached · up to ')+account.throttle+tr(' Мбит/с',' Mbps'))
+  if(account.next_reset)notices.push(tr('Обновление квоты · ','Quota resets · ')+new Date(account.next_reset*1000).toLocaleString(lang==='en'?'en-US':'ru-RU',{dateStyle:'medium',timeStyle:'short'}))
+  el('quotaNotice').textContent=notices.join(' · ')
+  el('quotaNotice').hidden=!notices.length
   el('balanceLabel').textContent=individual?tr('Квота подключения','Connection quota'):tr('Общий остаток','Data remaining')
   el('balance').textContent=limit==null?(individual?tr('Без лимита','Unlimited'):tr('Нет данных','Unavailable')):limit?size(Math.max(0,limit-used)):tr('Без лимита','Unlimited')
   if(used!=null){

@@ -249,6 +249,96 @@ class Budget(unittest.TestCase):
     def refresh(self):
         self.assertEqual(quota.refresh(self.root,self.path),[])
 
+    def test_calendar_boundaries_and_reset_after_downtime(self):
+        def stamp(date):
+            return int(quota.datetime.fromisoformat(date+"T00:00:00+00:00").timestamp())
+        for period,day,start,end in (
+                ("day","2028-02-29","2028-02-29","2028-03-01"),
+                ("week","2027-01-03","2026-12-28","2027-01-04"),
+                ("month","2026-12-25","2026-12-01","2027-01-01")):
+            self.assertEqual(quota.bounds(period,stamp(day)), (start,stamp(end)))
+        self.apply("merge",self.ids["wire"])
+        self.apply("merge",self.ids["proxy"])
+        identity=next(r["traffic_id"] for r in self.show()["profiles"] if r["source"]=="vless")
+        self.poll(self.session(1,100,100))
+        with patch.object(quota.time,"time",return_value=stamp("2026-01-01")):
+            self.apply("budget","1")
+            self.apply("budget","period-month")
+            self.apply("budget","+2")
+            self.assertEqual(self.show()["budget"]["limit"],3*quota.GIB)
+            stale = self.call("budget",self.key,"+1")["confirm"]
+        with stats.db() as db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',1000,10)")
+            db.execute("INSERT INTO daily VALUES('AAA','2026-03-01',23,20)")
+            db.execute("UPDATE totals SET rx_life=rx_life+80 WHERE pubkey LIKE 'ovpn:%'")
+            db.execute("INSERT OR REPLACE INTO daily SELECT pubkey,'2026-03-01',25,20 FROM ovpn_owner")
+            db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)",(identity,"az","2026-02-28",100,200,0))
+            db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)",(identity,"vpn","2026-03-02",2,3,0))
+        with patch.object(quota.time,"time",return_value=stamp("2026-03-02")):
+            with patch.object(quota,"sample",side_effect=ValueError("snapshot unavailable")):
+                self.assertEqual(quota.refresh(self.root,self.path),["snapshot unavailable"])
+            self.assertEqual(self.show()["budget"]["limit"],3*quota.GIB)
+            self.refresh()
+            self.refresh()
+            q=self.show()["budget"]
+            self.assertEqual((q["used"],q["limit"],q["next_reset"]),(93,quota.GIB,stamp("2026-04-01")))
+            with self.assertRaises(ValueError):
+                self.call("budget",self.key,"+1",stale)
+            self.apply("budget","period-off")
+            self.assertEqual(self.show()["budget"],dict(limit=quota.GIB,used=93,exhausted=False))
+
+    def test_throttle_never_overrides_lower_rate_pause_or_expiry(self):
+        import az_speed
+        self.apply("budget","0.0000001")
+        self.apply("budget","period-week")
+        self.apply("budget","slow-2")
+        self.poll(self.session(1,200,200))
+        self.refresh()
+        c=self.show()
+        self.assertTrue(c["budget"]["slowed"])
+        self.assertFalse(hub.closed(c))
+        self.assertEqual(az_speed.desired(c),(2,2))
+        self.assertEqual(az_speed.desired(dict(c,speed=dict(down=10,up=1))),(2,1))
+        self.assertTrue(hub.closed(dict(c,access=dict(until=1,paused=False))))
+        self.apply("access","pause")
+        self.assertTrue(hub.closed(self.show()))
+        self.apply("access","resume")
+        self.apply("budget","block")
+        self.assertTrue(hub.closed(self.show()))
+        self.apply("budget","slow-3")
+        self.apply("budget","+1")
+        self.assertFalse(hub.closed(self.show()))
+        self.assertEqual(az_speed.desired(self.show()),(0,0))
+        self.apply("budget","reset")
+        self.assertEqual(self.show()["budget"]["throttle"],3)
+        self.apply("budget","0")
+        self.assertFalse(hub.needs_speed(self.show()))
+
+    def test_throttle_policy_merge_and_explicit_disable(self):
+        self.apply("budget","1")
+        self.apply("budget","period-day")
+        self.apply("budget","2",self.ids["wire"])
+        with self.assertRaisesRegex(ValueError,"период"):
+            self.call("merge",self.key,self.ids["wire"])
+        self.apply("budget","period-off")
+        self.apply("budget","slow-2",self.ids["wire"])
+        with self.assertRaisesRegex(ValueError,"исчерпания"):
+            self.call("merge",self.key,self.ids["wire"])
+        self.apply("budget","block",self.ids["wire"])
+        self.apply("merge",self.ids["wire"])
+        self.assertEqual(self.show()["budget"], dict(limit=quota.GIB,used=0,exhausted=False))
+
+    def test_policy_validation(self):
+        with self.assertRaises(ValueError):
+            self.apply("budget","period-day")
+        self.apply("budget","1")
+        for value in ("slow-0","slow-10001","slow-1/2","period-year","period-"):
+            with self.assertRaises(ValueError):
+                self.call("budget",self.key,value)
+        for extra in (dict(period="day"),dict(base_limit=1),dict(throttle=True),dict(throttle=-3)):
+            with self.assertRaises(ValueError):
+                quota.validate(dict(limit=1,used=0,marks={},vless={},**extra))
+
     def test_formats(self):
         legacy = "OpenVPN CLIENT LIST\nCommon Name,Real Address,Bytes Received,Bytes Sent,Connected Since\nalice,1.2.3.4:53,10,20,2026-01-02 00:00:00\nROUTING TABLE"
         self.assertEqual(next(stats.ovpn_rows("vpn",legacy))["rx"],10)

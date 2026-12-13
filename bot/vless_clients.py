@@ -161,11 +161,22 @@ class Clients:
     addresses: Callable
     stats: Callable
     read_cards: Callable
+    deleted: Callable | None = None
 
     async def menu(self, c, state, op, name, *, hub, parent, nav):
         saved = ""
+        deleting = False
+        previous = None
         try:
             if op == "confirm":
+                # The CLI nonce still authorizes the operation. The marker only
+                # requests a pre-delete lookup for the notification button.
+                marker = name.startswith("delete-")
+                name = name.removeprefix("delete-")
+                deleting = self.deleted and (marker or (getattr(c.message, "text", "") or "").startswith(
+                    "Удалить оба профиля для "))
+                if deleting and hub:
+                    previous = await vl_parent(vl_return_name(c.message), self.read_cards)
                 await self.call("confirm", name, str(c.from_user.id))
                 bot_jobs.invalidate_reads()
                 saved = "✅ Изменения сохранены."
@@ -177,6 +188,8 @@ class Clients:
             except RuntimeError:
                 # A tools-only upgrade can leave the previous VLESS CLI installed.
                 users = await bot_jobs.shared_read(self.call, "list")
+            if deleting and name not in users:
+                await self.deleted(c, "deleted", name, previous or "", "VLESS")
             modern = all(isinstance(v, dict) for v in users.values())
             if not modern:
                 users = {n: dict(expires=v) for n, v in users.items()}
@@ -234,7 +247,8 @@ class Clients:
                 label = {"delete": "Удалить оба профиля", "rotate": "Заменить все ссылки подписок",
                          "reset-quota": "Обнулить расход лимита, сохранив общую статистику"}[op]
                 return await self.show(c, f"{label} для {name}?", kb([
-                    [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
+                    [("Подтвердить в течение 2 минут", "vl:confirm:" + ("delete-" if op == "delete" else "") + nonce)],
+                    back("vl:user:" + name)]))
             reason = vl_status(info)
             via_profiles = bool(parent)
             lookup = hub and not parent

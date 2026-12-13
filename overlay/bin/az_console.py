@@ -124,6 +124,8 @@ def access(card):
         return "Пауза", "33"
     if end and end <= time.time():
         return "Срок истёк", "31"
+    if card.get("budget", {}).get("slowed"):
+        return "Снижение скорости по квоте", "33"
     if card.get("budget", {}).get("exhausted"):
         return "Квота исчерпана", "31"
     if card.get("access_warning") or card.get("missing"):
@@ -131,11 +133,24 @@ def access(card):
     return "Без общей блокировки", "32"
 
 
+def speed_label(rate):
+    if not rate["down"] and not rate["up"]:
+        return "без ограничений"
+    return f"↓ {rate['down'] or '∞'}  ↑ {rate['up'] or '∞'} Мбит/с"
+
+
 def quota(q):
     limit, used = q.get("limit", 0), q.get("used", 0)
     if not limit:
         return "без лимита" + (f" · учтено {volume(used)}" if used else "")
-    return f"{volume(used)} из {volume(limit)} · осталось {volume(max(0, limit-used))}"
+    text = f"{volume(used)} из {volume(limit)} · осталось {volume(max(0, limit-used))}"
+    if q.get("period"):
+        text += " · сброс " + when(q["next_reset"]) + " до " + volume(q["base_limit"])
+    if q.get("throttle"):
+        text += f" · после исчерпания до {q['throttle']} Мбит/с"
+    else:
+        text += " · после исчерпания блокировка"
+    return text
 
 
 def recent_activity(root, card):
@@ -169,6 +184,10 @@ def details(card, recent=None):
     lines = [paint("● " + state, "1;" + color),
              "Срок    " + when(card.get("access", {}).get("until", 0)),
              "Квота   " + quota(card.get("budget", {}))]
+    if card.get("speed_warning"):
+        lines.append("Проверьте ограничитель скорости")
+    elif card.get("speed"):
+        lines.append("Скорость   " + speed_label(card["speed"]))
     if card.get("delete_at"):
         lines.append(paint("Автоудаление всей карточки " + when(card["delete_at"]), "31"))
     if card.get("description"):
@@ -206,11 +225,14 @@ def edit(root, card, op, arg):
     key = card["id"]
     plan = hub.request(root, op, key, arg)
     lines = [f"Профилей в карточке · {len(plan['profiles'])}"]
-    if op == "budget":
+    if op == "speed":
+        lines.append("Общая скорость · " + speed_label(plan))
+        lines.append("Переход займёт несколько секунд.")
+    elif op == "budget":
         lines.append("Новая общая квота · " + quota(plan))
         if arg == "reset":
             lines.append("Расход квоты обнулится. История трафика сохранится.")
-        if plan["exhausted"]:
+        if plan["exhausted"] and not plan.get("slowed"):
             lines.append("Квота исчерпана. Общий доступ закроется.")
     elif op == "access":
         rule = plan["access"]
@@ -232,11 +254,19 @@ def edit(root, card, op, arg):
     if time.monotonic() - started > 120:
         raise ValueError("Подтверждение устарело. Откройте план заново.")
     hub.request(root, op, key, arg, plan["confirm"])
+    if op == "speed":
+        return "Скорость изменена."
     return "Изменения сохранены." if op == "describe" else "Сохранено. Проверьте применение после синхронизации."
 
 
 def policy(root, card, op):
-    if op == "access":
+    if op == "speed":
+        if card.get("speed_unavailable"):
+            return card["speed_unavailable"]
+        choices = [(s + " Мбит/с", s) for s in ("5", "10", "20")]
+        choices += [("Своя скорость", ""), ("Без ограничений", "0")]
+        hint = "Обычная скорость всех устройств · " + speed_label(card.get("normal_speed",card["speed"]))
+    elif op == "access":
         paused = card.get("access", {}).get("paused")
         choices = [("+7 дней", "7"), ("+30 дней", "30"), ("+90 дней", "90"),
                    ("Свой срок или дата", ""), ("Убрать общий срок", "unlimited"),
@@ -251,12 +281,35 @@ def policy(root, card, op):
             choices += [("Пополнить", "+"), ("Без лимита", "0")]
         if q.get("used") or q.get("limit"):
             choices.append(("Обнулить расход квоты", "reset"))
+        if q.get("limit"):
+            choices.extend([("Период квоты", "period"), ("После исчерпания", "action")])
         hint = "Одна квота на все протоколы и устройства. " + quota(q)
     index = choose(card["name"], [s for s, _ in choices], hint)
     if not index:
         return ""
     value = choices[index - 1][1]
-    if value in ("", "+"):
+    if value == "period":
+        i = choose("Обновлять квоту в 00:00 UTC", ["Каждый день","По понедельникам","1-го числа месяца","Не обновлять"], "Текущий расход сохранится.")
+        if not i:
+            return ""
+        value = "period-" + ("day","week","month","off")[i-1]
+    elif value == "action":
+        reason = card.get("speed_unavailable")
+        choices = ["Закрыть доступ"] if reason else ["Закрыть доступ", "Снизить скорость"]
+        i = choose("После исчерпания квоты", choices, reason or "Общее правило для всех устройств")
+        if not i:
+            return ""
+        value = "block"
+        if i == 2:
+            raw = input("  Мбит/с в обоих направлениях › ").strip()
+            if not raw:
+                return ""
+            value = "slow-" + raw
+    elif op == "speed" and not value:
+        value = input("  Мбит/с · 20 или 20/5 (скачивание/отдача) › ").strip()
+        if not value:
+            return ""
+    elif value in ("", "+"):
         raw = input("  Дней или ДД.ММ.ГГГГ › " if op == "access" else "  Объём в ГБ › ").strip()
         if not raw:
             return ""
@@ -377,15 +430,21 @@ def card_menu(root, key):
     pos = 1
     while True:
         card = hub.request(root, "show", key)
-        pos = choose(card["name"], ["Доступ и срок", "Общая квота", "Описание", "Обновить"],
+        actions = ["access", "budget"]
+        options = ["Доступ и срок", "Общая квота"]
+        if card.get("speed") or card.get("speed_unavailable"):
+            actions.append("speed")
+            options.append("Скорость")
+        options += ["Описание", "Обновить"]
+        pos = choose(card["name"], options,
                      details(card, recent_activity(root, card)) + ("\n" + note if note else ""), "К списку", default=pos)
         if not pos:
             return
         note = ""
         try:
-            if pos <= 2:
-                note = policy(root, card, "access" if pos == 1 else "budget")
-            elif pos == 3:
+            if pos <= len(actions):
+                note = policy(root, card, actions[pos-1])
+            elif pos == len(actions)+1:
                 value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
                 if value:
                     note = edit(root, card, "describe", "" if value == "-" else value)

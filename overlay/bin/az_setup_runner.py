@@ -17,6 +17,7 @@ az_setup_runner.py — проверка обновлений кода для Tel
 """
 
 import argparse
+from pathlib import Path
 import hashlib
 import re
 import json
@@ -62,6 +63,12 @@ def _remote_file_sha(url):
 
 
 def _remote_head(repo, branch="main"):
+    if branch == "main" and repo == LAYER_REPO:
+        helper = Path(__file__).with_name("hub_update.py")
+        if not helper.is_file():
+            helper = Path(__file__).resolve().parents[2] / "bot/hub_update.py"
+        result = sh([sys.executable, "-IB", str(helper), "check", _read(LAYER_REV_FILE)], timeout=40)
+        return result.stdout.strip()[:12] if result.returncode == 0 else ""
     r = sh(["git", "ls-remote", repo, f"refs/heads/{branch}"], timeout=60)
     if r.returncode == 0 and r.stdout:
         return r.stdout.split()[0][:12]
@@ -93,9 +100,9 @@ def _layer_branch():
     return "alpha"
 
 
-def check_updates():
+def check_updates(*, antizapret_only=False):
     """Есть ли на GitHub изменения КОДА (не списков) — AntiZapret и слоя."""
-    res = {"antizapret": {}, "layer": {}}
+    res = {}
 
     # AntiZapret: хэш кода setup.sh. Локальный setup.sh не сохраняется после
     # установки, поэтому базой служит зафиксированный хэш (.az-setup-sha).
@@ -116,6 +123,9 @@ def check_updates():
         "known": known,
     }
 
+    if antizapret_only:
+        return res
+
     # Локальная сборка не идентифицирует коммит. Не присваиваем ей HEAD.
     branch = _layer_branch()
     remote = _remote_head(LAYER_REPO, branch).lower()[:12]
@@ -133,8 +143,9 @@ def check_updates():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=["check-updates"])
-    ap.parse_args()
-    print(json.dumps(check_updates(), ensure_ascii=False))
+    ap.add_argument("--antizapret-only", action="store_true", help="Проверить только код AntiZapret")
+    args = ap.parse_args()
+    print(json.dumps(check_updates(antizapret_only=args.antizapret_only), ensure_ascii=False))
     return 0
 
 

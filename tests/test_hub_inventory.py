@@ -243,7 +243,7 @@ class Inventory(unittest.TestCase):
                     return {b.text: b.callback_data for row in rows for b in row}
 
                 buttons = await click("sharing:" + key)
-                buttons = await click(buttons["Выбрать заново"])
+                buttons = await click(buttons["Выбрать протоколы для страницы"])
                 self.assertEqual(sum(v.startswith("hub:toggle:") for v in buttons.values()), 2)
                 self.assertFalse(any("Полный VPN" in label for label in buttons))
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
@@ -334,7 +334,7 @@ class Inventory(unittest.TestCase):
                             standalone_vless=lambda:False, kb=lambda rows:rows):
             menu = bot.main_menu()
             self.assertEqual([[label for label, _ in row] for row in menu], [
-                ["👥 Клиенты"], ["ℹ️ Информация","🩺 Диагностика"], ["🧩 Компоненты"], ["🔄 Обновление"],
+                ["👥 Клиенты"], ["ℹ️ Информация","🩺 Диагностика"], ["🧩 Компоненты"], ["🔄 Обновление","🔔 Уведомления"],
                 ["💾 Бэкап","♻️ Восстановить"]])
             with patch.object(bot,"show",AsyncMock()) as show, patch.object(bot.bot_components, "kb", lambda rows: rows):
                 owner = SimpleNamespace(id=42, type="private")
@@ -358,7 +358,7 @@ class Inventory(unittest.TestCase):
             state.clear.side_effect = data.clear
             message = AsyncMock()
             message.text = "first"
-            c = SimpleNamespace(message=message)
+            c = SimpleNamespace(message=message, from_user=SimpleNamespace(id=bot.OWNER))
             term = []
             async def call(op,*args):
                 if op=="list":
@@ -547,6 +547,21 @@ class Inventory(unittest.TestCase):
             self.assertIn("устарело", await click(confirm))
             self.assertEqual(self.call("show", key)["budget"]["limit"], 14 * 1024**3)
             await click("hub:card:" + key)
+            await click(buttons["📦 Квота"])
+            await click(buttons["Период"])
+            await click(buttons["⬅️ Назад"])
+            await click(buttons["Период"])
+            await click(buttons["По понедельникам"])
+            await click(buttons["Подтвердить в течение 2 минут"])
+            await click(buttons["📦 Квота"])
+            await click(buttons["После исчерпания"])
+            await click(buttons["Своя скорость"])
+            await enter("3")
+            text = await click(buttons["Подтвердить в течение 2 минут"])
+            self.assertIn("3 Мбит/с", text)
+            policy = self.call("show",key)["budget"]
+            self.assertEqual((policy["period"],policy["throttle"]), ("week",3))
+            await click("hub:card:" + key)
             await click(buttons["⬅️ К списку"])
             self.assertIn("guest", buttons)
 
@@ -624,6 +639,268 @@ class Inventory(unittest.TestCase):
         self.assertEqual(cancelled, ["0"])
         self.assertEqual(render.call_args.args[1], [(None, recent), (True, [])])
 
+    def test_speed_inherits_by_credential_and_never_by_reused_name(self):
+        for mode in ("antizapret", "vpn"):
+            self.put("wireguard/" + mode + ".conf", "# Client = one\n[Peer]\nPublicKey = " + mode + "\n")
+        a, b = self.call("list")["clients"]
+        key, other = a["id"], b["id"]
+        self.apply("describe", key, "owner")
+        self.apply("describe", other, "second")
+        path = self.root / hub.STORE
+        entries = hub.load(path)
+        entries[key]["speed"] = dict(down=8, up=4)
+        entries[other]["speed"] = dict(down=3, up=2)
+        hub.save(path, entries)
+        with self.assertRaisesRegex(ValueError, "одинаковые лимиты"):
+            self.call("merge", key, other)
+        del entries[other]["speed"]
+        hub.save(path, entries)
+        self.assertEqual(self.call("merge", other, key)["speed_policy"], entries[key]["speed"])
+        self.apply("merge", other, key)
+        self.assertEqual(hub.load(path)[other]["speed"], entries[key]["speed"])
+        ref = a["profiles"][0]["ref"]
+        self.apply("detach", other, ref)
+        self.assertEqual(len(hub.load(path)), 2)
+        self.assertTrue(all(g["speed"] == entries[key]["speed"] for g in hub.load(path).values()))
+        self.put("wireguard/vpn.conf", "# Client = one\n[Peer]\nPublicKey = replacement\n")
+        new = next(c for c in self.call("list")["clients"] if c["profiles"][0]["source"]=="wg/vpn")
+        self.assertNotIn(new["id"], hub.load(path))
+        with self.assertRaises(ValueError):
+            self.call("speed-sync")
+
+    def test_speed_validation_live_keys_and_filter_ownership(self):
+        import az_speed as speed
+        import az_queues as queues
+        for bad in (True, 5, dict(down=0, up=5), dict(down=True, up=5), dict(down=10, up=10001)):
+            with self.assertRaises(ValueError):
+                speed.policy(bad)
+        self.put("wireguard/vpn.conf", "# Client = one\n[Peer]\nPublicKey = A\nAllowedIPs = 10.1.1.1/32\n")
+        interfaces = {}
+        card, = hub.cards(hub.inspect(self.root, interfaces=interfaces), {}).values()
+        with patch.object(queues, "index", return_value=7), patch.object(speed, "run") as call:
+            call.return_value = "A\t10.1.1.1/32"
+            self.assertEqual(queues.selectors(card, interfaces, {}), [["vpn", 7, 4, "10.1.1.1"]])
+            for bad in ("A\t10.1.1.2/32", "B\t10.1.1.1/32", "A\t10.1.1.1/32\nB\t10.1.1.0/24"):
+                call.return_value = bad
+                with self.assertRaises(ValueError):
+                    queues.selectors(card, interfaces, {})
+        rule = dict(kind="flower", protocol="ip", chain=0, pref=23001, options=dict(
+            handle=1, keys=dict(src_ip="10.1.1.1"), actions=[dict(kind="mirred", mirred_action="redirect",
+            direction="egress", to_dev="ifb1", cookie="ours")]))
+        entry = dict(pref=23001, proto="ip", to="ifb1", field="src_ip", addr="10.1.1.1", cookie="ours")
+        self.assertTrue(queues.matches(rule, entry))
+        for change in (dict(cookie="foreign"), dict(to="ifb2"), dict(addr="10.1.1.2"), dict(pref=23002)):
+            self.assertFalse(queues.matches(rule, dict(entry, **change)))
+
+    def test_partial_speed_only_selects_verified_peers(self):
+        import az_queues as queues
+        import az_speed as speed
+        for mode, addr in [("vpn", "10.1.1.1"), ("antizapret", "10.2.2.2")]:
+            self.put("wireguard/" + mode + ".conf",
+                     f"# Client = guest\n[Peer]\nPublicKey = {mode}\nAllowedIPs = {addr}/32\n")
+        interfaces = {}
+        records = hub.inspect(self.root, interfaces=interfaces)["records"]
+        group = dict(refs=[r["ref"] for r in records])
+        card = dict(id="a"*20, profiles=records)
+        active = next(r for r in records if r["source"] == "wg/vpn")
+        expected = [["vpn", 15, 4, "10.1.1.1"]]
+
+        def peers(tool, show, dev, query):
+            return "vpn 10.1.1.1/32" if dev == "vpn" else "new 10.2.2.2/32"
+
+        with patch.object(queues, "index", return_value=15), patch.object(speed, "run", side_effect=peers):
+            for source in [card, dict(card, profiles=[active], missing=1)]:
+                binding, found, partial = queues.live_subset(source, group, interfaces, {})
+                self.assertEqual(found, expected)
+                self.assertTrue(partial)
+                self.assertEqual(speed.identity(binding), speed.identity(card))
+                with self.assertRaises(ValueError):
+                    queues.selectors(source, interfaces, {})
+            with self.assertRaises(ValueError):
+                queues.live_subset(card, dict(refs=[active["ref"], "f"*64]), interfaces, {})
+            with self.assertRaises(ValueError):
+                queues.live_subset(dict(card, profiles=[], missing=2), group, interfaces, {})
+
+    def test_speed_returning_interface_conflict_preserves_healthy_rules(self):
+        import az_queues as queues
+        import az_speed as speed
+        card = dict(id="c"*20, profiles=[dict(ref="f"*64)])
+        kept = ["vpn", 8, 4, "10.1.1.1"]
+        added = ["antizapret", 9, 4, "10.2.2.2"]
+        initial = dict(profiles=speed.identity(card), selectors=[kept],
+                       rules=[dict(dev="vpn", ix=8, addr=kept[-1])])
+        with (patch.object(speed, "DIRECTORY", self.root), patch.object(speed, "binding", return_value=True),
+              patch.object(speed, "rates"), patch.object(queues, "remove_rules") as cleanup,
+              patch.object(queues, "add_rules", side_effect=ValueError("conflict"))):
+            path = queues.file(card["id"])
+            queues.store(path, initial)
+            with self.assertRaises(ValueError):
+                queues.update_addresses(card, [kept, added])
+            cleanup.assert_called_with(card["id"], [], [added])
+            self.assertEqual(json.loads(path.read_bytes()), initial)
+
+    def test_speed_failed_registry_save_restores_kernel(self):
+        import az_speed as speed
+        key = self.pair()[0]["id"]
+        values = [8, 4]
+        def write(_, old, new):
+            self.assertEqual(tuple(values), old)
+            values[:] = new
+        with (patch.object(speed, "binding", return_value=("down","up")),
+              patch.object(speed, "rates", side_effect=lambda _: tuple(values)),
+              patch.object(speed, "apply", side_effect=write),
+              patch.object(hub, "save", side_effect=OSError)):
+            with self.assertRaises(OSError):
+                self.apply("speed",key,"20/5")
+        self.assertEqual(values,[8,4])
+
+    def test_speed_transition_both_directions_and_rollback(self):
+        import az_speed as speed
+        for bad in ("", "1.5", "-1", "3/0", "0/2", "10001", "10/2\n", "10;true", "1/2/3"):
+            with self.assertRaises(ValueError):
+                speed.parse(bad)
+        self.assertEqual(speed.parse("20"), (20, 20))
+        self.assertEqual(speed.parse("20/5"), (20, 5))
+        self.assertEqual(speed.parse("0"), (0, 0))
+        seq = list(speed.schedule((0, 10), (8, 2), (520, 20)))
+        self.assertEqual(seq[-1], (8, 2))
+        self.assertTrue(all(x >= y for a, b in zip(seq, seq[1:]) for x, y in zip(a, b)))
+        self.assertLessEqual(seq[0][1], 10)
+        self.assertEqual(list(speed.schedule((0, 0), (8, 4), (0, 0))), [(8, 4)])
+        self.assertEqual(list(speed.schedule((8, 4), (0, 0), (8, 4))), [(0, 0)])
+        actual = dict(down=10, up=8)
+
+        def fail_second(links, before, after):
+            actual[links[0]] = after[0]
+            if len(links) == 2:
+                raise ValueError("failed second direction")
+        with patch.object(speed, "current", side_effect=actual.get), patch.object(
+                speed, "write_rates", side_effect=fail_second):
+            with self.assertRaisesRegex(ValueError, "восстановлена"):
+                speed.apply(("down", "up"), (10, 8), (20, 12))
+        self.assertEqual(actual, dict(down=10, up=8))
+
+    def test_low_memory_skips_provision_and_batch_failure_is_local(self):
+        import az_queues as queues
+        import az_speed as speed
+        with patch.object(Path,"read_text",return_value="MemAvailable: 100000 kB\nCmaFree: 50000 kB\n"), \
+                patch.object(speed,"run") as run:
+            with self.assertRaisesRegex(ValueError,"памяти"):
+                queues.provision({},[],(2,2))
+            run.assert_not_called()
+        def verify(link):
+            if link == "broken":
+                raise ValueError("queue unavailable")
+            return (0,0)
+        with patch.object(speed,"rates",side_effect=verify), patch.object(speed,"apply") as apply:
+            self.assertEqual(speed.reconcile({"a":("ok",(2,2)), "b":("broken",(1,1))}),{"b"})
+            apply.assert_called_once_with("ok",(0,0),(2,2))
+
+    def test_speed_menu_explains_unavailable_and_rechecks(self):
+        import az_console as console
+        key = self.pair()[0]["id"]
+        card = dict(self.call("show", key), speed_unavailable="OpenVPN <offline>")
+        self.assertEqual(console.policy(self.root, card, "speed"), card["speed_unavailable"])
+
+        async def exercise():
+            with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(return_value=card)),
+                  patch.object(bot, "card_presence", AsyncMock(return_value=(False, []))),
+                  patch.object(bot, "show", AsyncMock()) as show):
+                buttons, _, click, _ = self.navigation(show)
+                await click("hub:card:" + key)
+                text = await click(buttons["🚦 Скорость"])
+                self.assertIn("OpenVPN &lt;offline&gt;", text)
+                self.assertNotIn("Своя скорость", buttons)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                await click("hub:budget:" + key + ":action")
+                self.assertIn("Закрыть доступ", buttons)
+                self.assertNotIn("Своя скорость", buttons)
+                await click("hub:speed:" + key)
+                card.pop("speed_unavailable")
+                card.update(speed=dict(down=0, up=0))
+                await click(buttons["🔄 Проверить снова"])
+                self.assertIn("Своя скорость", buttons)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+        asyncio.run(exercise())
+
+    def test_speed_confirmation_console_and_bot(self):
+        import az_speed as speed
+        import az_console as console
+        key = self.pair()[0]["id"]
+        self.assertNotIn("speed", self.call("show", key))
+        with self.assertRaisesRegex(ValueError, "не подготовлен"):
+            self.call("speed", key, "10")
+        actual = [0, 0]
+
+        def apply(links, old, target):
+            self.assertEqual(old, tuple(actual))
+            actual[:] = target
+
+        async def exercise():
+            async def call(op, *args):
+                result = self.call(op, *args)
+                if op == "show":
+                    result.update(speed.status(self.root, result))
+                return result
+            with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(side_effect=call)),
+                  patch.object(bot, "card_presence", AsyncMock(return_value=(False, []))),
+                  patch.object(bot, "show", AsyncMock()) as show):
+                buttons, data, click, enter = self.navigation(show)
+                await click("hub:card:" + key)
+                await click(buttons["🚦 Скорость"])
+                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                await click(buttons["Своя скорость"])
+                await enter("20/5")
+                self.assertEqual(actual, [0, 0])
+                self.assertEqual(buttons["⬅️ Назад"], "hub:speed:" + key)
+                text = await click(buttons["Подтвердить в течение 2 минут"])
+                self.assertIn("↓ 20  ↑ 5 Мбит/с", text)
+                await click(buttons["🚦 Скорость"])
+                await click(buttons["Без ограничений"])
+                await click(buttons["Подтвердить в течение 2 минут"])
+                self.assertEqual(actual, [0, 0])
+
+        with (patch.object(speed, "binding", return_value=("down", "up")),
+              patch.object(speed, "rates", side_effect=lambda _: tuple(actual)),
+              patch.object(speed, "apply", side_effect=apply)):
+            plan = self.call("speed", key, "10")
+            actual[:] = [5, 5]
+            with self.assertRaisesRegex(ValueError, "изменились"):
+                self.call("speed", key, "10", plan["confirm"])
+            self.apply("speed", key, "0")
+            asyncio.run(exercise())
+            card = dict(self.call("show", key), speed=dict(down=0, up=0))
+            with (patch.object(console, "choose", return_value=4),
+                  patch.object(console, "confirm", return_value=True),
+                  patch("builtins.input", return_value="25/7")):
+                console.policy(self.root, card, "speed")
+            self.assertEqual(actual, [25, 7])
+
+    def test_traffic_distinguishes_unrecorded_profiles_and_zero_bytes(self):
+        from client_card import card_traffic
+        rows = [dict(ref="wg", protocol="WG"), dict(ref="o", protocol="OpenVPN"),
+                dict(ref="a", protocol="VLESS"), dict(ref="b", protocol="VLESS")]
+        zero = dict(up=0, down=0, total=0, today_up=0, today_down=0)
+        data = {"wg": zero, "a": zero, "b": zero, "o": {"recent": []}}
+        compact = "\n".join(card_traffic(rows, data, compact=True))
+        self.assertIn("↓ 0 Б", compact)
+        self.assertEqual(len(compact.strip().splitlines()), 3)
+        del data["b"]
+        self.assertEqual(compact, "\n".join(card_traffic(rows, data, compact=True)))
+        detail = "\n".join(card_traffic(rows, data))
+        self.assertIn("VLESS    0 Б", detail)
+        self.assertNotIn("OpenVPN", detail)
+        for text in (compact, detail):
+            self.assertNotIn("статистики", text)
+            self.assertNotIn("Учтено", text)
+        self.assertEqual(card_traffic(rows, {}), [])
+        data["a"] = dict(up=1, down=2, total=3)
+        without_today = "\n".join(card_traffic(rows, data, compact=True))
+        self.assertIn("↓ 2 Б", without_today)
+        self.assertNotIn("Сегодня", without_today)
+
     def test_compact_card_protocols_and_stats_navigation(self):
         from client_card import card_actions
         key = self.pair()[0]["id"]
@@ -668,7 +945,9 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(buttons["⬅️ Назад"],"hub:protocols:"+key)
                 await click(buttons["⬅️ Назад"])
                 self.assertEqual(await click(buttons["⬅️ Назад"]),text)
-                self.assertIn("Последние IP",await click(buttons["📊 Статистика"]))
+                stats = await click(buttons["📊 Статистика"])
+                self.assertNotIn("Последние IP", stats)
+                self.assertNotIn("Нет данных", stats)
                 self.assertEqual(await click(buttons["⬅️ Назад"]),text)
         asyncio.run(exercise())
 
@@ -836,6 +1115,107 @@ class Inventory(unittest.TestCase):
             self.assertEqual(az_geo.generation(),previous)
             for name in az_geo.FILES:
                 self.assertEqual((previous/name).read_text(),name)
+
+    def test_geo_calendar_manual_check_and_failure(self):
+        import calendar
+        import fcntl
+        day = 86400
+        start = calendar.timegm((2028, 1, 31, 12, 0, 0))
+        data = self.root/"data"
+        data.mkdir()
+        def mark(name, stamp):
+            (data/name).touch()
+            os.utime(data/name, (stamp, stamp))
+        def period(value):
+            with patch.object(sys, "argv", ["az_geo.py", "auto-"+value]), patch("builtins.print"):
+                az_geo.main()
+        with (patch.dict(os.environ, AZ_GEO_LOOKUP="1"), patch.object(az_geo,"CONFIG",self.root),
+              patch.object(az_geo,"DATA",data), patch.object(az_geo,"local",return_value={}),
+              patch.object(az_geo.time,"time",return_value=start+1) as now,
+              patch.object(az_geo.subprocess, "run") as run):
+            mark("current", start-day)
+            mark("checked", start)
+            self.assertEqual(az_geo.next_check(), start+7*day)
+            self.assertIn("30.01.2028", az_geo.status())
+            self.assertIn("31.01.2028", az_geo.status())
+            self.assertIn("07.02.2028", az_geo.status())
+            period("monthly")
+            self.assertEqual(az_geo.next_check(), start+29*day)
+            period("daily")
+            self.assertFalse(az_geo.schedule())
+            now.return_value = start+day
+            self.assertTrue(az_geo.schedule())
+            period("off")
+            self.assertIsNone(az_geo.next_check())
+            self.assertFalse(az_geo.schedule())
+            self.assertTrue(az_geo.schedule(force=True))
+            self.assertEqual(run.call_count, 2)
+            period("weekly")
+            mark("attempt",start+day)
+            self.assertEqual(az_geo.next_check(),start+2*day)
+            with (data/"attempt").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertIsNone(az_geo.pending_alert())
+                self.assertFalse(az_geo.schedule(force=True))
+            self.assertIsNotNone(az_geo.pending_alert())
+            self.assertIn("не удалась",az_geo.status())
+            az_geo.select("off")
+            self.assertFalse(az_geo.schedule(force=True))
+            self.assertIsNone(az_geo.pending_alert())
+            with self.assertRaises(ValueError):
+                period("daily")
+            self.assertEqual(az_geo.period(),"weekly")
+
+    def test_geo_notification_owner_only_once_per_failure(self):
+        import bot_schedule
+        messenger = AsyncMock()
+        async def exercise():
+            with (patch.dict(os.environ, AZ_GEO_LOOKUP="1"), patch.object(az_geo, "CONFIG", self.root),
+                  patch.object(az_geo, "DATA", self.root), patch.object(bot.bot_updates, "UPDATE_ROOT", self.root)):
+                (self.root/"attempt").touch()
+                (self.root/"bot.env").write_text("AWG_BOT_ADMINS=43,42")
+                await bot_schedule.geo_notice(messenger, {42,43}, 42)
+                messenger.send_message.assert_not_awaited()
+                (self.root/"bot.env").write_text("AWG_BOT_ADMINS=42,43")
+                messenger.send_message.side_effect = OSError()
+                with self.assertRaises(OSError):
+                    await bot_schedule.geo_notice(messenger, {42,43}, 42)
+                messenger.send_message.reset_mock(side_effect=True)
+                for _ in range(2):
+                    await bot_schedule.geo_notice(messenger, {42,43}, 42)
+                messenger.send_message.assert_awaited_once()
+                self.assertEqual(messenger.send_message.await_args.args[0],42)
+                (self.root/"checked").touch()
+                self.assertIsNone(az_geo.pending_alert())
+                value = az_geo.stamp("checked")+10
+                os.utime(self.root/"attempt",(value,value))
+                await bot_schedule.geo_notice(messenger, {42,43}, 42)
+                self.assertEqual(messenger.send_message.await_count,2)
+        asyncio.run(exercise())
+
+    def test_geo_menu_period_actions_and_owner_guard(self):
+        async def exercise():
+            user = SimpleNamespace(id=42, type="private")
+            event = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user)
+            with (patch.object(bot,"OWNER",42), patch.object(bot,"is_admin",return_value=True),
+                  patch.object(bot,"show",AsyncMock()) as show, patch.object(bot,"run",return_value=(0,"Локальная база","")) as run):
+                async def click(action):
+                    await bot.geo_menu(event, action)
+                    return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+                buttons = await click("status")
+                self.assertIn("geo:refresh", buttons)
+                self.assertIn("geo:period", buttons)
+                options = await click("period")
+                self.assertEqual(options[-1], "geo:status")
+                for name in az_geo.PERIODS:
+                    self.assertIn("geo:auto-"+name, options)
+                    self.assertEqual((await click("auto-"+name))[-1], "info:server")
+                    self.assertEqual(run.call_args.args[0][-1], "auto-"+name)
+                run.reset_mock()
+                user.id = 43
+                await click("auto-off")
+                run.assert_not_called()
+        asyncio.run(exercise())
 
     def test_geo_owner_and_confirmation(self):
         event = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42,type="private")),

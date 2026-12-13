@@ -2,7 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from aiogram.exceptions import TelegramAPIError
 
@@ -21,21 +21,34 @@ class _ChatActivity:
 
 _activities = {}
 _reads = {}
+_indicators = WeakKeyDictionary()
+PRESENCE_TTL = 4.0
 
 
-async def shared_read(reader, *args):
-    """Share only overlapping, read-only work. Never retain completed results."""
-    key = (asyncio.get_running_loop(), reader, args)
+async def shared_read(reader, *args, presence_ref=None):
+    """Share overlapping reads. Only live indicators may outlast a request."""
+    loop = asyncio.get_running_loop()
+    scope = (reader, args, presence_ref)
+    if presence_ref:
+        recent = _indicators.setdefault(loop, {})
+        if scope in recent:
+            return recent[scope]
+    key = (loop, scope)
     task = _reads.get(key)
-    if task is None or task.done():
+    # A probe can be done one loop turn before finished() publishes its value.
+    if task is None or (task.done() and (not presence_ref or task.cancelled() or task.exception())):
         task = asyncio.create_task(reader(*args))
         _reads[key] = task
 
         def finished(done):
+            # A slow probe can finish after the card is visible. Keep only a
+            # successful reading for the same credentials, never access rights.
+            success = not done.cancelled() and done.exception() is None
             if _reads.get(key) is done:
                 del _reads[key]
-            if not done.cancelled():
-                done.exception()  # All waiters may have left before an error.
+                if success and presence_ref:
+                    recent[scope] = done.result()
+                    loop.call_later(PRESENCE_TTL, recent.pop, scope, None)
 
         task.add_done_callback(finished)
     return await asyncio.shield(task)
@@ -44,6 +57,7 @@ async def shared_read(reader, *args):
 def invalidate_reads():
     """Existing waiters finish normally. Subsequent screens take a new snapshot."""
     _reads.clear()
+    _indicators.clear()
 
 
 async def _typing(bot, chat):

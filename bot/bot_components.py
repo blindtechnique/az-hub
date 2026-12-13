@@ -46,6 +46,8 @@ class Inventory:
         entries = []
         if not self.standalone:
             entries.append(("⚙️ AntiZapret", "azcfg:menu"))
+            if self.openvpn:
+                entries.append(("🔒 OpenVPN", "azcfg:openvpn"))
         if self.awg2:
             entries.append(("🛡 AmneziaWG 2.0", "component:2"))
         if self.third_version:

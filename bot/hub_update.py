@@ -1,4 +1,7 @@
 """Read the installed AZ Hub inventory and resolve a specific official Git revision."""
+from datetime import datetime, timezone
+from functools import lru_cache
+from http.client import HTTPException
 import hashlib
 import json
 from pathlib import Path
@@ -16,11 +19,11 @@ STYLE = PAGE.with_name("appearance.json")
 APP = Path("/opt/az-hub-page")
 
 
-def github_json(endpoint):
+def github_json(endpoint, *, timeout=10):
     request = urllib.request.Request("https://api.github.com/repos/blindtechnique/az-hub/" + endpoint,
                                      headers={"User-Agent": "AZ-Hub-release-check",
                                               "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         data = json.loads(response.read(4 * 1024 * 1024))
     if not isinstance(data, dict):
         raise ValueError("Invalid GitHub response")
@@ -102,3 +105,68 @@ def version(rev, tags):
         return "локальная сборка" if rev else "не определена"
     matches = [label for sha, label in tags.items() if sha.startswith(rev)]
     return matches[0] if len(matches) == 1 else rev[:12]
+
+
+@lru_cache(maxsize=64)
+def commit_stamp(rev):
+    """Only cache a confirmed commit time. A transient failure must be retryable."""
+    if not re.fullmatch("[0-9a-f]{7,40}", rev):
+        raise ValueError("Invalid commit")
+    data = github_json("commits/" + rev, timeout=2)
+    sha = data["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", sha) or not sha.startswith(rev):
+        raise ValueError("Unexpected commit")
+    stamp = datetime.fromisoformat(data["commit"]["committer"]["date"].replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("Missing timezone")
+    return stamp.astimezone(timezone.utc).strftime("%Y%m%d%H%M") + " UTC"
+
+
+def display_version(rev, tags, branch):
+    if branch == "alpha":
+        try:
+            return commit_stamp(rev)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, HTTPException):
+            pass
+    return version(rev, tags)
+
+
+def stable_target(current, *, switching=False):
+    """Only offer a published release that advances the installed main revision."""
+    release = latest_main_release()
+    if not release:
+        raise ValueError("Нет подтверждённого релиза main")
+    tag, sha = release
+    if switching:
+        return tag, sha, "switch"
+    if not re.fullmatch("[0-9a-f]{7,40}", current):
+        raise ValueError("Неизвестна установленная ревизия main")
+    if sha.startswith(current):
+        return tag, sha, "same"
+    diff = github_json(f"compare/{current}...{sha}?per_page=1")
+    base = diff["base_commit"]["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", base) or not base.startswith(current):
+        raise ValueError("Не удалось проверить установленную версию")
+    status = diff.get("status")
+    if status not in ("ahead", "behind"):
+        raise ValueError("Истории версий не совпадают")
+    return tag, sha, "update" if status == "ahead" else "newer"
+
+
+if __name__ == "__main__":
+    import sys
+    try:
+        mode, local = sys.argv[1:]
+        if mode not in ("check", "update", "switch", "menu"):
+            raise ValueError
+        tag, sha, status = stable_target(local, switching=mode == "switch")
+        if mode == "check":
+            print(sha if status == "update" else local)
+        elif status in ("same", "newer") and mode != "menu":
+            print("current")
+        elif status == "newer":
+            raise ValueError
+        else:
+            print(tag, sha)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, HTTPException):
+        sys.exit("Не удалось подтвердить обновление main до стабильного релиза.")

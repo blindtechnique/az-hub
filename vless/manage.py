@@ -929,13 +929,100 @@ def hot_generation(c, files, recovering):
     return target
 
 
+def speed_lock(lock, timeout=5.0):
+    """Wait out a periodic sync without waiting indefinitely under Hub locks."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise
+            time.sleep(min(left, 0.1))
+
+
+def speed_refs():
+    registry = ETC.parent.parent / "opt/antizapret-awg/client-registry.json"
+    try:
+        data = json.loads(registry.read_bytes())
+        if data.get("version") == 1:
+            return {ref for g in data["groups"].values() if (g.get("speed") or g.get("budget", {}).get("throttle")) and not g.get("deleting")
+                    for ref in g["refs"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return set()
+
+
+def speed_outbounds(out):
+    def current():
+        return {o["tag"]: o for o in json.loads(api("lso"))["outbounds"]}
+
+    installed = current()
+    missing = [o for o in out if o["tag"] not in installed]
+    if missing:
+        api("ado", "stdin:", data=json.dumps(dict(outbounds=missing)))
+        installed = current()
+    for expected in out:
+        actual = installed.get(expected["tag"], {})
+        p.require(actual.get("senderSettings", {}).get("via") == expected["sendThrough"]
+                  and actual.get("proxySettings", {}).get("_TypedMessage_") == "xray.proxy.freedom.Config",
+                  "Не подтверждён исходящий адрес Xray")
+
+
+def speed_routes(c, server, marker, requested=(), *, boot=False):
+    """Only steer proven UUID pairs. Never match a public IP or a display name."""
+    owner = json.loads(net.OWNER.read_bytes())
+    users = {device_ref(u): name for name, u in c["users"].items()}
+    p.require(set(requested) <= users.keys(), "Профиль VLESS изменился")
+    known = owner.get("speed_slots", {})
+    wanted = (set(requested) | known.keys()) & users.keys()
+    if boot:
+        available = max(0, 252 - len(known))
+        wanted.update(sorted((speed_refs() & users.keys()) - known.keys())[:available])
+    old = owner.get("speed_active", {})
+    if not wanted and not old:
+        return
+    p.require("RoutingService" in server["api"]["services"], "Обновите модуль VLESS")
+    net.speed_addresses(c, owner, wanted)
+    active = {ref: users[ref] for ref in sorted(wanted)}
+    invocation = marker["invocation"]
+    if old == active and owner.get("speed_run") == invocation:
+        return
+    template = {o["tag"]: o for o in server["outbounds"]}
+    rules = list(server["routing"]["rules"])
+    tags = [i["tag"] for i in server["inbounds"]]
+    routes, out = [], []
+    for ref, name in active.items():
+        slot = owner["speed_slots"][ref]
+        for mode in p.MODES:
+            tag = f"azhub-{slot}-{mode}"
+            out.append(dict(template[mode], tag=tag, sendThrough=p.addr(c, mode, slot)))
+            routes.append(p.rule(tag, inboundTag=tags, user=[f"regexp:^{name}@{mode}$"]))
+    # Add new freedom handlers before changing routes. Retain the resolver and
+    # fallback rules verbatim. Existing connections never have to be recycled.
+    speed_outbounds(out)
+    rules[1:1] = routes
+    api("adrules", "stdin:", data=json.dumps(dict(routing=dict(rules=rules))))
+    actual = [r["tag"] for r in json.loads(api("lsrules"))["rules"]]
+    p.require(actual == [r["outboundTag"] for r in rules], "Не подтверждены маршруты скорости Xray")
+    p.require(system("show", "--property=InvocationID", "--value", CORE).strip() == invocation,
+              "Сменился запуск Xray")
+    owner.update(speed_active=active, speed_run=invocation)
+    net.save_owner(owner, "ready")
+
+
 def publish_users(c, files, changed, target, pending):
     # Persist intent before editing the live ACL. A service starting mid-write
     # must load the target credentials. Publish subscription links last.
     write(pending, encode(c))
     if SERVER in changed:
         write(SERVER, files[SERVER])
-    reconcile(json.loads(files[SERVER]))
+    server = json.loads(files[SERVER])
+    if "RoutingService" in server.get("api", {}).get("services", []):
+        speed_routes(c, server, target)
+    reconcile(server)
     p.require(generation() == target and serving(c), "Во время применения сменился запуск Xray")
     if STATE in changed:
         write(STATE, files[STATE])
@@ -999,6 +1086,13 @@ def activate(c, rebuild=False):
     marker = generation()
     if "static" in marker:
         verify_accounts()
+        server = json.loads(SERVER.read_bytes())
+        if "RoutingService" in server.get("api", {}).get("services", []):
+            # An optional limiter failure must not block startup for other users.
+            try:
+                speed_routes(c, server, marker, boot=True)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                print("Подготовка скорости VLESS отложена до сверки AZ Hub", file=sys.stderr)
     write(ETC / "active.json", encode(marker))
     if p.entry_ports(c):
         system("start", ENTRY)
@@ -1111,7 +1205,9 @@ def project_access(c, path=None):
         for group in data["groups"].values():
             rule = group.get("access")
             budget = group.get("budget", {})
-            if budget.get("limit") and budget["used"] >= budget["limit"]:
+            throttle = budget.get("throttle")
+            if (budget.get("limit") and budget["used"] >= budget["limit"]
+                    and not (type(throttle) is int and 1 <= throttle <= 10000)):
                 rule = dict(rule or {"until":0}, paused=True)
             if rule is not None and (type(rule["paused"]) is not bool or type(rule["until"]) is not int
                                      or rule.get("disabled_modes", []) not in ([], ["az"], ["vpn"], ["az","vpn"])
@@ -1569,6 +1665,7 @@ def parser():
     ap = argparse.ArgumentParser(description="Локальный модуль AntiZapret VLESS")
     ap.add_argument("--device-key", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("speed-prepare").add_argument("refs", nargs="+")
     for cmd in ("install", "update", "settings"):
         a = sub.add_parser(cmd)
         if cmd != "settings":
@@ -1733,6 +1830,10 @@ def main(a):
         p.validate(c)
     else:
         c = read()
+    if cmd == "speed-prepare":
+        p.require(applied(c) and net.healthy(c), "Сначала дождитесь готовности VLESS")
+        speed_routes(c, json.loads(SERVER.read_bytes()), generation(), a.refs)
+        return
     if cmd in ("prepare", "confirm"):
         confirmation(c, a)
         if cmd == "prepare":
@@ -1921,7 +2022,14 @@ if __name__ == "__main__":
             main(args)
         else:
             with open("/run/az-vless.lock", "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                if args.cmd == "speed-prepare":
+                    try:
+                        speed_lock(lock)
+                    except BlockingIOError:
+                        print("Выполняется другая операция VLESS", file=sys.stderr)
+                        sys.exit(os.EX_TEMPFAIL)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
                 main(args)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc) if isinstance(exc, ValueError) else "Ошибка VLESS: " + type(exc).__name__)

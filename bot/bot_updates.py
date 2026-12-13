@@ -93,7 +93,8 @@ def update_text(data, unit_active):
     if data.get("step") and str(data["step"]) in STEPS:
         lines.append(STEPS[str(data["step"])])
     if phase == "ok" and data.get("target") in hub_update.CHANNELS:
-        lines.append(f'{data["target"]} · <code>{html.escape(str(data.get("sha", ""))[:12])}</code>')
+        display = data.get("display") or str(data.get("sha", ""))[:12]
+        lines.append(f'{data["target"]} · <code>{html.escape(str(display)[:48])}</code>')
     stamp = data.get("time")
     if type(stamp) is int and 0 < stamp < 253402300800:
         lines.append(time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(stamp)))
@@ -333,12 +334,15 @@ def upd_menu(owner=None):
     ])
 
 
-ACTIONS = {"upd:menu", "upd:check", "upd:doall", "upd:result", "upd:awg", "updawg:go", "updawg:safe",
+ACTIONS = {"azcfg:doall", "upd:menu", "upd:check", "upd:doall", "upd:result", "upd:awg", "updawg:go", "updawg:safe",
            "upd:channels", "upd:upstream", "upd:alerts:on", "upd:alerts:off"}
 
 
-def check_versions(run, python, runner):
-    return run([python, runner, "check-updates"], timeout=90)
+def check_versions(run, python, runner, base_only=False):
+    args = [python, runner, "check-updates"]
+    if base_only:
+        args.append("--antizapret-only")
+    return run(args, timeout=90)
 
 
 def result_text(unit_active):
@@ -355,15 +359,34 @@ def default_channel():
     return url[len(OFFICIAL):-len("/install.sh")]
 
 
-def discover(run, need_refs):
+def discover(run, need_refs, target=None):
     branch = hub_update.channel(UPDATE_ROOT, default_channel())
     if not default_channel() or branch not in hub_update.CHANNELS or legacy_update_source():
         return None
     if not need_refs:
         return branch, None
     try:
-        return branch, (hub_update.inventory(UPDATE_ROOT, branch), *hub_update.refs(run))
-    except (OSError, ValueError, TypeError, AttributeError):
+        info = hub_update.inventory(UPDATE_ROOT, branch)
+        heads, tags = hub_update.refs(run)
+        target = target or branch
+        if target == "main":
+            tag, sha, info["stable"] = hub_update.stable_target(info["rev"], switching=branch != "main")
+            heads["main"] = sha
+            tags[sha] = tag[1:]
+        sha = heads.get(target)
+        if sha:
+            current = info["rev"]
+            same = target == branch and bool(re.fullmatch("[a-f0-9]{7,40}", current)) and sha.startswith(current)
+            available = hub_update.display_version(sha, tags, target)
+            installed = available if same else hub_update.display_version(current, tags, branch)
+            if not same and installed == available and available.endswith(" UTC"):
+                installed += " · " + current[:7]
+                available += " · " + sha[:7]
+            if info.get("stable") == "newer":
+                installed = "сборка после " + available
+            info.update(installed=installed, available=available)
+        return branch, (info, heads, tags)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, hub_update.HTTPException):
         return branch, None
 
 
@@ -386,8 +409,9 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             return await show(c, "Недостаточно прав.", nav)
         if d.startswith("upd:review:"):
             apply = "upd:apply:" + secrets.token_hex(10)
+            display = plan.get("display", plan["sha"][:12])
             _plans[actor] = (apply, expiry, plan)
-            return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{plan["sha"][:12]}</code>?\n\n'
+            return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{display}</code>?\n\n'
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
                               "Бот перезапустится, возможен краткий перерыв связи.",
                               kb([[("✅ Подтвердить обновление", apply)], back("upd:menu")]))
@@ -408,8 +432,10 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         if not is_admin(actor):
             return
         current = info["rev"]
-        lines += ["", "Установлено · " + hub_update.version(current, tags),
-                  "Доступно · " + hub_update.version(sha, tags) + " · " + target]
+        heading = "Последний релиз · " if target == "main" else "Доступно · "
+        lines += ["", "Установлено · " + info["installed"], heading + info["available"] + " · " + target]
+        if info.get("stable") == "newer":
+            lines.append("Установленная сборка новее релиза. Обновлений нет.")
         same = bool(re.fullmatch("[a-f0-9]{7,40}", current) and sha.startswith(current) and target == branch)
         if same:
             lines.append("Версия AZ Hub актуальна.")
@@ -421,15 +447,17 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         if target == "alpha":
             lines.append("Канал разработки может содержать ошибки.")
         lines.append("База AntiZapret останется без изменений.")
-        token = "upd:review:" + secrets.token_hex(10)
-        _plans[actor] = (token, time.monotonic() + 180,
-                         dict(actor=actor, branch=branch, target=target, sha=sha,
-                              fingerprint=info["fingerprint"]))
-        label = "Переустановить текущую версию" if same else "Обновить с резервной копией"
-        rows.append([("🛡 " + label, token)])
+        if target != "main" or info.get("stable") in ("update", "switch"):
+            token = "upd:review:" + secrets.token_hex(10)
+            _plans[actor] = (token, time.monotonic() + 180,
+                             dict(actor=actor, branch=branch, target=target, sha=sha,
+                                  fingerprint=info["fingerprint"], display=info["available"]))
+            label = "Переустановить текущую версию" if same else "Обновить с резервной копией"
+            rows.append([("🛡 " + label, token)])
         rows.append([InlineKeyboardButton(text="📋 Что нового", url=url)])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        lines.append("Не удалось проверить версию или состав установки. Обновление не запущено.")
+        lines.append("Не удалось подтвердить релиз main. Обновление недоступно." if target == "main"
+                     else "Не удалось проверить версию или состав установки. Обновление не запущено.")
     rows.append([("🔎 Проверить обновления", "upd:check")])
     if actor == owner:
         rows.append([("⚙️ Канал обновлений · " + branch, "upd:channels")])
@@ -457,13 +485,17 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
         text = ("Буду сообщать о новых стабильных релизах main. Установка только по подтверждению."
                 if enabled else "Уведомления о релизах main выключены.")
         return await show(c, text, kb([alert_button(owner), back("upd:menu")]))
+    lists_back = "azcfg:menu" if d == "azcfg:doall" else "upd:menu"
+    if d == "azcfg:doall":
+        d = "upd:doall"
     if standalone and d in ("upd:doall", "upd:upstream"):
         return await show(c, "Действие недоступно.", kb([back()]))
     if d not in ("upd:doall", "upd:result", "upd:upstream"):
         need_refs = d != "upd:channels" and not d.startswith(("upd:review:", "upd:apply:"))
         if need_refs:
             await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back("upd:menu")]))
-        result = await bot_jobs.shared_read(asyncio.to_thread, discover, run, need_refs)
+        target = d.split(":")[-1] if d.startswith("upd:plan:") else None
+        result = await bot_jobs.shared_read(asyncio.to_thread, discover, run, need_refs, target)
         if result:
             return await preview(c, d, *result, owner=owner, standalone=standalone, unit_active=unit_active,
                                  run=run, show=show, is_admin=is_admin)
@@ -473,9 +505,11 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
         return await show(c, "🔄 <b>Обновление</b>", upd_menu(owner if c.message.chat.id == owner else None))
 
     if d in ("upd:check", "upd:upstream"):
-        await show(c, "🔎 Проверяю изменения кода на GitHub…", kb([back("upd:menu")]))
+        base_only = d == "upd:upstream"
+        status = "Проверяю код AntiZapret…" if base_only else "Проверяю изменения кода на GitHub…"
+        await show(c, "🔎 " + status, kb([back("upd:menu")]))
         rc, out, err = await bot_jobs.shared_read(
-            asyncio.to_thread, check_versions, run, python, runner)
+            asyncio.to_thread, check_versions, run, python, runner, base_only)
         try:
             ch = json.loads(out)
         except Exception:  # noqa: BLE001
@@ -493,9 +527,11 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
                 return f"• {name}: 🟢 версия отличается → {action}"
             return f"• {name}: ✅ актуально, обновлять не обязательно"
 
-        txt = ("🔎 <b>Проверка обновлений (код, не списки)</b>\n\n"
-               + _line("AntiZapret", az, "обнови из терминала (см. ниже)") + "\n"
-               + _line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»") + "\n\n"
+        heading = "Код AntiZapret" if base_only else "Проверка обновлений (код, не списки)"
+        lines = [_line("AntiZapret", az, "обнови из терминала (см. ниже)")]
+        if not base_only:
+            lines.append(_line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»"))
+        txt = (f"🔎 <b>{heading}</b>\n\n" + "\n".join(lines) + "\n\n"
                "Полное обновление AntiZapret делается штатной командой в терминале "
                "сервера:\n<code>bash &lt;(wget -qO- --no-hsts --inet4-only "
                "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/main/"
@@ -508,9 +544,10 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
         logf = "/var/log/az-doall.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-doall", ["bash", doall], logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("upd:menu")]))
+            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back(lists_back)]))
         return await watch_unit(c, "az-doall", logf, "📋 <b>Обновление списков…</b>",
-                                "✅ Списки обновлены (custom-хук обновил и правила слоя AmneziaWG).")
+                                "✅ Списки обновлены (custom-хук обновил и правила слоя AmneziaWG).",
+                                back_cb=lists_back)
 
     if d == "upd:result":
         return await show(c, await asyncio.to_thread(result_text, unit_active),

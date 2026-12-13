@@ -1,8 +1,11 @@
 """Private Telegram schedules. No recipient is ever taken from callback data."""
 import asyncio
+import html
+import time
 from pathlib import Path
 import sqlite3
 import sys
+import subprocess
 
 from bot_keyboard import back, kb
 
@@ -36,15 +39,29 @@ async def menu(c, data, *, owner, private_admin, show):
     title = f"<b>{schedule.LABELS[kind]}</b>"
     try:
         if len(parts) == 3:
+            if kind == "report" and parts[2] in ("preview-daily", "preview-weekly"):
+                period = parts[2].removeprefix("preview-")
+                # Preview completed UTC days without advancing any delivery slots.
+                stamp = schedule.slot(kind, period, int(time.time()) // 86400 * 86400 + schedule.HOURS[kind]*3600)
+                text = await asyncio.to_thread(az_reports.report, tasks, period, stamp)
+                if private_admin(c) and uid == owner:
+                    return await show(c, html.escape(text), kb([back("schedule:report")]))
+                return
             if parts[2] not in choices:
                 return
             await asyncio.to_thread(tasks.change, kind, recipient, parts[2])
             title += "\n✅ Сохранено"
         current = await asyncio.to_thread(tasks.describe, kind, recipient)
-    except (OSError, sqlite3.Error, ValueError):
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError):
         return await show(c, "Не удалось открыть расписания. Проверьте права на VPS.", kb([back()]))
     rows = [[(schedule.MODES[mode], f"schedule:{kind}:{mode}")] for mode in choices]
-    rows.append(back("info:server" if kind == "report" else "schedule:menu"))
+    if not private_admin(c):
+        return
+    if kind == "report":
+        rows.append([("За вчера", "schedule:report:preview-daily"),
+                     ("За неделю", "schedule:report:preview-weekly")])
+        note[kind] += " Кнопки внизу показывают образец без изменения расписания."
+    rows.append(back("notify:menu" if kind == "report" else "schedule:menu"))
     return await show(c, f"{title}\n{current}\n\n{note[kind]}\nВремя запуска {schedule.HOURS[kind]:02}:00 UTC.", kb(rows))
 
 
@@ -80,6 +97,19 @@ async def dispatch(job, archives, admins, owner):
         await asyncio.to_thread(tasks.finish, job, ok)
 
 
+async def geo_notice(bot, admins, owner):
+    from bot_updates import current_owner
+    import az_geo
+
+    incident = await asyncio.to_thread(az_geo.pending_alert)
+    if incident is None or not await asyncio.to_thread(current_owner, owner, admins):
+        return
+    await bot.send_message(owner, "⚠️ Не удалось обновить локальную геобазу. "
+                           "Если база уже была установлена, она продолжает использоваться.",
+                           reply_markup=kb([[("🌍 Геолокация", "geo:status")]]))
+    await asyncio.to_thread(az_geo.write, az_geo.DATA/"alerted", incident)
+
+
 async def loop(archives, admins, owner):
     while True:
         try:
@@ -88,4 +118,10 @@ async def loop(archives, admins, owner):
                 await dispatch(job, archives, admins, owner)
         except Exception as exc:
             print("Расписания AZ Hub", type(exc).__name__, file=sys.stderr)
+        try:
+            from bot_notifications import options
+            if (await asyncio.to_thread(options, owner)).get("geo", True):
+                await geo_notice(archives.bot, admins, owner)
+        except Exception as exc:
+            print("Уведомление геобазы", type(exc).__name__, file=sys.stderr)
         await asyncio.sleep(60)

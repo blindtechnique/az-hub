@@ -158,20 +158,25 @@ def guards(c):
     ports = ", ".join(map(str, backends(c).values()))
     if len(backends(c)) > 1:
         ports = "{ " + ports + " }"
+    # Only explicitly assigned /32s on our two reserved networks may join .2.
+    slots = ", ".join(addr(c, m, 3) + "-" + addr(c, m, 254) for m in ("az", "vpn"))
     # A miss in AntiZapret's map must never escape via the default route.
     host = f"""
 table inet azvl {{
+ set speed_ips {{ type ipv4_addr; }}
  chain input {{
   type filter hook input priority -5; policy accept;
   iifname "{DEV}" ct state established,related accept
   iifname "{DEV}" ip saddr {{ {az}, {vpn} }} ip daddr {{ 127.1.1.1, 127.2.2.2 }} meta l4proto {{ tcp, udp }} th dport 53 accept
+  iifname "{DEV}" ip saddr {{ {slots} }} ip saddr @speed_ips ip daddr {{ 127.1.1.1, 127.2.2.2 }} meta l4proto {{ tcp, udp }} th dport 53 accept
   iifname "{DEV}" drop
  }}
  chain forward {{
   type filter hook forward priority -5; policy accept;
   oifname "{DEV}" ct state established,related accept
   oifname "{DEV}" drop
-  iifname "{DEV}" ip saddr != {{ {az}, {vpn} }} drop
+  iifname "{DEV}" ip saddr != {{ {az}, {vpn}, {slots} }} drop
+  iifname "{DEV}" ip saddr != {{ {az}, {vpn} }} ip saddr != @speed_ips drop
   iifname "{DEV}" ip daddr {fake} drop
   iifname "{DEV}" ip daddr {{ {PRIVATE} }} drop
  }}
@@ -201,11 +206,13 @@ table inet azvl {{
     # loss of the primary table. DNS exceptions must have been DNS before NAT.
     fence = f"""
 table ip azvl_fence {{
+ set speed_ips {{ type ipv4_addr; }}
  chain translated {{
   type filter hook prerouting priority -40; policy accept;
   iifname != "{DEV}" return
   ip saddr {backend} ip daddr {gateway} tcp sport {ports} ct state established accept
-  ip saddr != {{ {az}, {vpn} }} drop
+  ip saddr != {{ {az}, {vpn}, {slots} }} drop
+  ip saddr != {{ {az}, {vpn} }} ip saddr != @speed_ips drop
   ip daddr {{ 127.1.1.1, 127.2.2.2 }} ct original proto-dst 53 meta l4proto {{ tcp, udp }} th dport 53 accept
   fib daddr type local drop
   ip daddr {fake} drop
@@ -333,4 +340,46 @@ def up(c):
         require(healthy(c), "Не удалось проверить изоляцию VLESS")
     except BaseException:
         down()
+        raise
+
+
+def speed_addresses(c, owner, refs):
+    """Allocate monotonically for the lifetime of this veth, including revoked keys."""
+    slots = owner.setdefault("speed_slots", {})
+    new = sorted(set(refs) - slots.keys())
+    if not new:
+        return
+    require(sorted(slots.values()) == list(range(3, 3 + len(slots))), "Повреждены адреса скорости VLESS")
+    require(len(slots) + len(new) <= 252, "Закончились отдельные адреса скорости VLESS")
+    require(healthy(c), "Сеть VLESS изменилась")
+    addresses = []
+    for ref in new:
+        i = len(slots) + 3
+        slots[ref] = i
+        for mode in ("az", "vpn"):
+            addresses.append(addr(c, mode, i))
+    ns = ("ip", "netns", "exec", NS)
+    tables = {"rules": ("inet", "azvl"), "fence": ("ip", "azvl_fence")}
+    before = {k: run("nft", "-t", "list", "table", *t) for k, t in tables.items()}
+    added = []
+    def entries(op):
+        return "".join(f"{op} element {fam} {table} speed_ips {{ {', '.join(addresses)} }}\n"
+                       for fam, table in tables.values())
+
+    published = False
+    try:
+        for ipaddr in addresses:
+            run(*ns, "ip", "addr", "add", ipaddr + "/32", "dev", PEER)
+            added.append(ipaddr)
+        run("nft", "-f", "-", data=entries("add"))
+        published = True
+        for key, table in tables.items():
+            owner[key] = run("nft", "list", "table", *table)
+            require(run("nft", "-t", "list", "table", *table) == before[key], "Правила VLESS изменились")
+        save_owner(owner, "ready")
+    except Exception:
+        if published:
+            run("nft", "-f", "-", data=entries("delete"))
+        for ipaddr in added:
+            run(*ns, "ip", "addr", "del", ipaddr + "/32", "dev", PEER)
         raise

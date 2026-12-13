@@ -321,7 +321,8 @@ def advance(root, work, state, keys, commands, empty, password, call=run, ask=co
         finally:
             os.environ.pop("BACKUP_PASS", None)
     if az_geo.mode(root / "etc/az-hub") == "local":
-        print("Локальные геобазы не входят в резервную копию. После переноса включится их автообновление.")
+        schedule = az_geo.PERIODS[az_geo.period(root / "etc/az-hub")]
+        print(f"Локальные геобазы не входят в резервную копию. Автообновление · {schedule}.")
         if yes("Скачать базы сразу после переноса?"):
             checkpoint(work, state, geo=True)
     release_stats(root, call)

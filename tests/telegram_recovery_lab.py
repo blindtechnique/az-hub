@@ -100,9 +100,34 @@ async def main(root):
         await feed("schedule:personal:daily")
         await feed("schedule:menu", uid=42)
         assert "schedule:vps" in buttons()
+        await feed("notify:menu")
+        assert "notify:set:expiry:0" in buttons() and "schedule:report" not in buttons()
+        await feed("notify:set:expiry:0")
+        assert "notify:set:expiry:1" in buttons()
+        await feed("notify:menu", uid=42)
+        assert "notify:set:expiry:0" in buttons() and "schedule:report" in buttons()
+        await feed("schedule:report", uid=42)
+        assert "notify:menu" in buttons()
         await feed("schedule:report:both", uid=42)
-        transport.files.clear()
         import time
+        key = "a"*20
+        card = dict(id=key, name="demo", profiles=[], access=dict(until=int(time.time())+600))
+        async def hub(op, *args):
+            return dict(clients=[card]) if op == "list" else card
+        async def display(current):
+            assert current == card
+            return "demo", b.kb([b.back("clients:menu")])
+        first = len(transport.calls)
+        with patch.object(b.bot_updates, "configured_ids", return_value=[42,43]), \
+                patch.object(b, "hub_call", hub), patch.object(b, "hub_card", display):
+            for _ in range(2):
+                await b.bot_notifications.clients(b.bot,b.ADMINS,b.OWNER,hub)
+            assert [m.chat_id for m in transport.calls[first:] if m.__api_method__=="sendMessage"] == [42]
+            assert buttons() == ["notify:card:"+key]
+            await feed(buttons()[0], uid=42)
+            assert buttons() == ["clients:menu"]
+        print("Personal switches, owner reports, single notification and card navigation OK")
+        transport.files.clear()
         jobs = bot_schedule.tasks.due(False, time.time() + 8 * 86400)
         assert len(jobs) == 3
         first = len(transport.calls)

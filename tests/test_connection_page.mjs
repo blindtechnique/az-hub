@@ -178,6 +178,10 @@ const sb='sing-box://import-remote-profile?url='+encodeURIComponent(base+'remote
 const account={limit:8*1024**3,used:3*1024**3,until:2e9}
 const nativeBundles=[{label:'WireGuard',format:'wg',mode:'az',file:'wg.conf'},
                      {label:'OpenVPN',format:'ovpn',mode:'az',file:'az.ovpn'}]
+const afterQuota=render({bundles:nativeBundles,account:{limit:100,used:125,throttle:2,next_reset:2e9}})
+assert.equal(afterQuota.quotaNotice.hidden,false)
+assert.match(afterQuota.quotaNotice.textContent,/до 2 Мбит\/с.*Обновление квоты/)
+assert.equal(afterQuota.balance.textContent,'0 Б')
 const unlimitedCard=render({bundles:nativeBundles,account:{limit:0}})
 assert.equal(unlimitedCard.balanceLabel.textContent,'Общий остаток')
 assert.equal(unlimitedCard.balance.textContent,'Без лимита')

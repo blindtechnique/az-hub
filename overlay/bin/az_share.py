@@ -499,6 +499,10 @@ def account_summary(root, group, inventory=None):
     summary = dict(until=group.get("access", {}).get("until", 0), limit=budget.get("limit", 0))
     if summary["limit"]:
         summary["used"] = budget["used"]
+        if budget.get("next_reset"):
+            summary["next_reset"] = budget["next_reset"]
+        if budget.get("throttle") and registry.exhausted(group):
+            summary["throttle"] = budget["throttle"]
     elif (root / registry.STORE.parent / "stats.db").is_file():
         if inventory is None:
             inventory = registry.inspect(root, with_peer_keys=True)

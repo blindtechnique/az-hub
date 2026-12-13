@@ -97,7 +97,13 @@ class Grants(unittest.TestCase):
         page = self.page(token)
         self.assertEqual(page["account"], dict(until=2_000_000_000,limit=10240,used=612))
         self.assertEqual(page["bundles"], [dict(b,expires=2_000_000_000) for b in original])
-        group["budget"]["used"] = 10240
+        group["budget"].update(used=10240,throttle=2,period="day",next_reset=2_000_000_000,base_limit=10240)
+        hub.save(path, groups)
+        slowed = self.page(token)
+        self.assertEqual(slowed["account"]["throttle"], 2)
+        self.assertEqual(slowed["account"]["next_reset"], 2_000_000_000)
+        self.assertEqual(slowed["bundles"], page["bundles"])
+        del group["budget"]["throttle"]
         hub.save(path, groups)
         for value in (token, original[0]["file"]):
             with self.assertRaises(ValueError):

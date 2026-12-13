@@ -76,6 +76,8 @@ run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
+run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
+run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
@@ -83,6 +85,7 @@ run "AZ Hub: два администратора во время Доктора 
 run "AZ Hub: отдельная установка страницы и откат" "$PY" tests/test_page_setup.py
 run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_backup.py
 run "AZ Hub: расписания, отчёты и консоль" "$PY" tests/test_schedules.py
+run "AZ Hub: личные уведомления и права" "$PY" tests/test_notifications.py
 run "AZ Hub: управление клиентами через SSH и навигация в терминале" "$PY" tests/test_console.py
 run "Xray: сравнение ревизий и уведомления без сетевых запросов" "$PY" tests/test_xray_watch.py
 run "AZ Hub: права общей страницы и выдача файлов" "$PY" tests/test_hub_share.py

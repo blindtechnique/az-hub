@@ -69,6 +69,17 @@ class Console(unittest.TestCase):
             self.assertFalse(self.card().get("budget", {}).get("limit"))
         self.assertEqual(self.v.read_bytes(), old)
 
+    def test_period_and_rate_action(self):
+        with patch.object(ui,"confirm",return_value=True):
+            ui.edit(self.root,self.card(),"budget","100")
+            with patch.object(ui,"choose",side_effect=[8,3,9,2]), patch("builtins.input",return_value="2"):
+                ui.policy(self.root,self.card(),"budget")
+                ui.policy(self.root,self.card(),"budget")
+        q = self.card()["budget"]
+        self.assertEqual((q["period"],q["throttle"]), ("month",2))
+        self.assertIn("сброс",ui.quota(q))
+        self.assertIn("2 Мбит/с",ui.quota(q))
+
     def test_stale_confirmation_and_unknown_input(self):
         def changed(*args):
             plan = hub.request(self.root, "describe", self.key, "new")

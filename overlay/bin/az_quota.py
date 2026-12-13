@@ -1,5 +1,7 @@
 """Card quotas consume deltas from AZ Hub's existing cumulative statistics."""
 import contextlib
+import time
+from datetime import datetime, timezone, timedelta
 import fcntl
 import re
 import secrets
@@ -25,8 +27,35 @@ def amount(value):
     return n
 
 
+PERIODS = ("day", "week", "month")
+
+
+def bounds(period, now):
+    day = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "month":
+        start = day.replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1)
+    else:
+        start = day - timedelta(days=day.weekday() if period == "week" else 0)
+        end = start + timedelta(days=7 if period == "week" else 1)
+    return start.date().isoformat(), int(end.timestamp())
+
+
+def public(q):
+    result = {k:q[k] for k in ("limit","used","period","base_limit","next_reset","throttle") if k in q}
+    result["exhausted"] = bool(q["limit"] and q["used"] >= q["limit"])
+    if q.get("throttle"):
+        result["slowed"] = result["exhausted"]
+    return result
+
+
 def validate(q):
     if (not isinstance(q,dict) or any(type(q.get(k)) is not int or q[k]<0 for k in ("limit","used"))
+            or ("throttle" in q and (not q["limit"] or type(q["throttle"]) is not int or not 1 <= q["throttle"] <= 10000))
+            or ({"period","base_limit","next_reset"}.intersection(q) and
+                (q.get("period") not in PERIODS or type(q.get("next_reset")) is not int
+                 or not 0 < q["next_reset"] <= 253402300799 or type(q.get("base_limit")) is not int
+                 or not 0 < q["base_limit"] <= q["limit"]))
             or q["limit"]>MAX or not isinstance(q.get("marks"),dict)
             or not isinstance(q.get("vless"),dict)
             or any(not re.fullmatch("[0-9a-f]{64}",r) or type(n) is not int or n<0 for r,n in q["marks"].items())
@@ -48,7 +77,7 @@ def sample(root, *, checkpoint=True):
         raise ValueError("Нет свежего снимка трафика. Проверьте сборщик статистики") from None
 
 
-def totals(root, groups, inventory):
+def totals(root, groups, inventory, *, starts=None, recent=None):
     """Read one consistent snapshot. Resolve even recently removed keys from their saved identifiers."""
     wanted = {r for g in groups.values() for r in g["refs"]}
     identities = {r:uid for g in groups.values() for r,uid in g["budget"]["vless"].items()}
@@ -61,7 +90,12 @@ def totals(root, groups, inventory):
             keys = inventory.get("peer_keys")
             if keys is None:
                 keys = hub.inspect(root, with_peer_keys=True)["peer_keys"]
+            def period_bytes(ref, pk):
+                if starts and ref in starts:
+                    recent[ref], = db.execute("SELECT coalesce(sum(rx+tx),0) FROM daily WHERE pubkey=? AND day BETWEEN ? AND ?",
+                                              (pk, *starts[ref])).fetchone()
             for ref in wanted.intersection(keys):
+                period_bytes(ref, keys[ref])
                 row = db.execute("SELECT rx_life+tx_life FROM totals WHERE pubkey=?", (keys[ref],)).fetchone()
                 if row:
                     sums[ref] = row[0]
@@ -75,14 +109,21 @@ def totals(root, groups, inventory):
                         ref = hub.fingerprint(source,pk)
                         if ref in missing:
                             sums[ref] = n
+                            period_bytes(ref, pk)
             ovpn = {row["ref"] for row in inventory["records"] if row["source"] == "openvpn"}
             for ref in wanted.intersection(ovpn | missing):
                 row = db.execute("""SELECT sum(rx_life+tx_life) FROM ovpn_owner
                                     JOIN totals USING(pubkey) WHERE ref=?""", (ref,)).fetchone()
+                if starts and ref in starts:
+                    recent[ref], = db.execute("""SELECT coalesce(sum(rx+tx),0) FROM ovpn_owner
+                        JOIN daily USING(pubkey) WHERE ref=? AND day BETWEEN ? AND ?""", (ref,*starts[ref])).fetchone()
                 if row[0] is not None:
                     sums[ref] = row[0]
             for ref in wanted.intersection(identities):
                 n, = db.execute("SELECT sum(up+down) FROM vless_daily WHERE identity=?", (identities[ref],)).fetchone()
+                if starts and ref in starts:
+                    recent[ref], = db.execute("SELECT coalesce(sum(up+down),0) FROM vless_daily WHERE identity=? AND day BETWEEN ? AND ?",
+                                              (identities[ref],*starts[ref])).fetchone()
                 if n is not None:
                     sums[ref] = n
     except sqlite3.Error:
@@ -90,16 +131,30 @@ def totals(root, groups, inventory):
     return sums,identities
 
 
-def account(root,groups,inventory,*,baseline=()):
+def account(root,groups,inventory,*,baseline=(),rollover=True):
     active = {k:g for k,g in groups.items() if g.get("budget",{}).get("limit")}
     if not active:
         return False
-    sums,ids = totals(root,active,inventory)
+    now = int(time.time())
+    if not rollover:
+        # Keep the old watermark until the first successful sample of the new period.
+        active = {k:g for k,g in active.items() if g["budget"].get("next_reset",now+1)>now}
+        if not active:
+            return False
+    due = {k:bounds(g["budget"]["period"],now) for k,g in active.items()
+           if g["budget"].get("next_reset",now+1) <= now}
+    today = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    starts = {r:(start,today) for k,(start,_) in due.items() for r in active[k]["refs"]}
+    recent = {}
+    sums,ids = (totals(root,active,inventory,starts=starts,recent=recent) if due else totals(root,active,inventory))
     changed = False
-    for group in active.values():
+    for key,group in active.items():
         q = group["budget"]
         marks = {r:q["marks"][r] for r in group["refs"] if r in q["marks"]}
         vless = {r:ids[r] for r in group["refs"] if r in ids}
+        if key in due:
+            q.update(limit=q["base_limit"],used=0,next_reset=due[key][1])
+            changed = True
         used = q["used"]
         for ref in group["refs"]:
             if ref not in sums:
@@ -107,7 +162,9 @@ def account(root,groups,inventory,*,baseline=()):
             current = sums[ref]
             previous = marks.get(ref,0)
             if ref not in baseline:
-                used += max(0,current-previous)
+                delta = max(0,current-previous)
+                # Clip the first delta after downtime to this UTC period only.
+                used += min(delta,recent[ref]) if ref in recent else delta
             # Lifetime totals already handle daemon restarts. A temporarily older
             # database snapshot must not both refund and then charge the same bytes.
             marks[ref] = max(previous,current)
@@ -132,7 +189,7 @@ def refresh(root,path):
         fcntl.flock(lock,fcntl.LOCK_EX)
         groups = hub.load(path)
         try:
-            if account(root,groups,hub.inspect(root, with_peer_keys=True)):
+            if account(root,groups,hub.inspect(root, with_peer_keys=True),rollover=not errors):
                 hub.save(path,groups)
         except ValueError as exc:
             errors.append(str(exc))
@@ -143,7 +200,27 @@ def change(root,groups,inventory,card,value,confirm):
     key = card["id"]
     old = groups.get(key,{}).get("budget",{})
     limit,used = old.get("limit",0),old.get("used",0)
-    if value=="reset":
+    options = {k:old[k] for k in ("period","base_limit","next_reset","throttle") if k in old}
+    if value.startswith(("period-","slow-")) or value=="block":
+        if not limit:
+            raise ValueError("Сначала задайте объём квоты")
+        if value=="block":
+            options.pop("throttle",None)
+        elif value.startswith("slow-"):
+            if not re.fullmatch(r"slow-[1-9][0-9]{0,4}",value) or int(value[5:])>10000:
+                raise ValueError("Введите скорость от 1 до 10000 Мбит/с")
+            options["throttle"] = int(value[5:])
+        else:
+            period = value[7:]
+            if period=="off":
+                for field in ("period","base_limit","next_reset"):
+                    options.pop(field,None)
+            elif period in PERIODS:
+                options.update(period=period,base_limit=options.get("base_limit",limit),
+                               next_reset=bounds(period,time.time())[1])
+            else:
+                raise ValueError("Неизвестный период квоты")
+    elif value=="reset":
         used = 0
     elif value.startswith("+"):
         extra = amount(value[1:])
@@ -152,9 +229,13 @@ def change(root,groups,inventory,card,value,confirm):
         limit += extra
     else:
         limit = amount(value)
-    token = hub.fingerprint("budget",key,card["revision"],value)[:24]
-    result = dict(id=key,limit=limit,used=used,remaining=max(0,limit-used) if limit else None,
-                  exhausted=bool(limit and used>=limit),profiles=card["profiles"])
+        if not limit:
+            options.clear()
+        elif "period" in options:
+            options["base_limit"] = limit
+    token = hub.fingerprint("budget",key,card["revision"],value,options)[:24]
+    result = dict(public(dict(limit=limit,used=used,**options)),id=key,
+                  remaining=max(0,limit-used) if limit else None,profiles=card["profiles"])
     if not confirm:
         return dict(result,confirm=token)
     if not secrets.compare_digest(confirm,token):
@@ -165,9 +246,9 @@ def change(root,groups,inventory,card,value,confirm):
     if not limit and not used:
         group.pop("budget",None)
     elif limit and old.get("limit") and value != "reset":
-        old["limit"] = limit
+        group["budget"] = dict(limit=limit,used=used,marks=old["marks"],vless=old["vless"],**options)
     else:
-        group["budget"] = dict(limit=limit,used=used,marks={},vless={})
+        group["budget"] = dict(limit=limit,used=used,marks={},vless={},**options)
         if limit:
             account(root,{key:group},inventory,baseline=group["refs"])
     return dict(result,saved=True)

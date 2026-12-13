@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 HUB = Path('/opt/antizapret-awg')
@@ -28,11 +29,33 @@ def setup():
             apply('merge', client, card['id'])
     apply('access', client, '7')
     apply('budget', client, '1')
+    # Avoid a legitimate month rollover between recording the ledger and restoring it.
+    from az_quota import bounds
+    if bounds('month', time.time())[1] > time.time() + 7200:
+        apply('budget', client, 'period-month')
+    apply('speed', client, '8/4')
+    apply('budget', client, 'slow-2')
     (PHONE / 'id').write_text(client)
+    check_speed(client)
+
+
+def check_speed(client):
+    # After a cold boot wait for the real queues, without manually triggering sync.
+    deadline = time.monotonic() + 60
+    while True:
+        card = request('show', client)
+        expected = dict(down=8, up=4)
+        assert card['budget']['throttle'] == 2 and not card['budget']['slowed']
+        assert card['normal_speed'] == expected
+        if not card.get('speed_warning') and card.get('speed') == expected:
+            return card
+        if time.monotonic() >= deadline:
+            raise AssertionError('The restored speed policy is not active')
+        time.sleep(2)
 
 
 def snapshot():
-    card = request('show', (PHONE / 'id').read_text())
+    card = check_speed((PHONE / 'id').read_text())
     profiles = sorted(p['ref'] for p in card['profiles'])
     sources = sorted(p['source'] for p in card['profiles'])
     assert sources == ['awg2/vpn', 'awg3/vpn', 'openvpn', 'vless', 'wg/antizapret', 'wg/vpn'], sources
@@ -43,7 +66,7 @@ def snapshot():
         assert db.execute('pragma integrity_check').fetchall() == [('ok',)]
         daily = {t: sorted(list(row) for row in db.execute('SELECT * FROM ' + t))
                  for t in ('daily', 'vless_daily')}
-    return dict(profiles=profiles, access=card['access'], budget=card['budget'],
+    return dict(profiles=profiles, speed=card['speed'], access=card['access'], budget=card['budget'],
                 traffic=traffic, daily=daily, awg_expiry=(HUB/'expiry.tsv').read_text(),
                 vless={k: vless[k] for k in ('az', 'vpn', 'expires')},
                 personal={k: vless['quota'][k] for k in ('up', 'down', 'limit')})
@@ -67,7 +90,7 @@ def main(stage):
         assert data == before, [key for key in before if before[key] != data[key]]
     elif stage == 'growth':
         before = json.loads(path.read_bytes())
-        for key in ('profiles', 'access', 'vless', 'awg_expiry'):
+        for key in ('profiles', 'speed', 'access', 'vless', 'awg_expiry'):
             assert before[key] == data[key], key
         for budget in ('budget', 'personal'):
             assert data[budget]['limit'] == before[budget]['limit']

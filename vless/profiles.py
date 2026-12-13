@@ -366,7 +366,7 @@ def server(c):
     # uses independent counters and does not need a request log.
     return dict(log=dict(access="none", loglevel="warning"), stats={},
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True, statsUserOnline=True)}),
-                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService"]),
+                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService", "RoutingService"]),
                 dns=az_dns(addr(c, "az", 1)),
                 inbounds=inbounds,
                 outbounds=[dict(protocol="blackhole", tag="deny"),

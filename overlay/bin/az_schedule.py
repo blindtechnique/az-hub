@@ -63,6 +63,13 @@ class Schedules:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 kind TEXT, uid INTEGER, period TEXT, generation TEXT, stamp INTEGER,
                 status TEXT, PRIMARY KEY(kind,uid,period))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_options (
+                uid INTEGER, kind TEXT, enabled INTEGER, PRIMARY KEY(uid,kind))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_seen (
+                uid INTEGER, kind TEXT, entity TEXT, stamp TEXT, created INTEGER, PRIMARY KEY(uid,kind,entity))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_queue (
+                uid INTEGER, kind TEXT, stamp TEXT, body TEXT, card TEXT, created INTEGER, PRIMARY KEY(uid,kind,stamp))""")
+            db.execute("CREATE TABLE IF NOT EXISTS notice_state (name TEXT PRIMARY KEY,value TEXT)")
             yield db
 
     def change(self, kind, uid, mode, now=None):
@@ -83,11 +90,24 @@ class Schedules:
         if self.path.exists() and uid > 0:
             with self.connect() as db:
                 db.execute("DELETE FROM jobs WHERE uid=?", (uid,))
+                self.clear_notices(db, uid)
+
+    @staticmethod
+    def clear_notices(db, uid):
+        db.execute("DELETE FROM notice_options WHERE uid=?", (uid,))
+        db.execute("DELETE FROM notice_seen WHERE uid=?", (uid,))
+        db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
 
     def reconcile(self, admins, owner):
         # A CLI update may have changed bot.env while the bot was stopped.
         if self.path.exists():
             with self.connect() as db:
+                known = db.execute("SELECT uid FROM notice_options UNION SELECT uid FROM notice_seen "
+                                   "UNION SELECT uid FROM notice_queue").fetchall()
+                for row in known:
+                    if row["uid"] not in admins:
+                        self.clear_notices(db, row["uid"])
+                db.execute("DELETE FROM notice_queue WHERE uid!=?", (owner,))
                 for row in db.execute("SELECT kind,uid,generation FROM jobs WHERE kind!='vps'").fetchall():
                     if row["uid"] not in admins or (row["kind"] == "report" and row["uid"] != owner):
                         db.execute("DELETE FROM jobs WHERE generation=?", (row["generation"],))
@@ -197,11 +217,16 @@ def main(argv, root=Path("/")):
     cli = argparse.ArgumentParser(description="AZ Hub · консоль и расписания", allow_abbrev=False)
     options = cli.add_mutually_exclusive_group(required=True)
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
+    options.add_argument("--ovpn-speed", choices=("status", "enable", "disable"),
+                         help="Сопоставление адресов OpenVPN для ограничения скорости")
     options.add_argument("--ovpn-events", choices=("status", "enable", "disable"),
                          help="Итоговые счётчики OpenVPN при отключении")
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.ovpn_speed:
+        import az_ovpn_speed
+        return az_ovpn_speed.configure(args.ovpn_speed)
     if args.ovpn_events:
         import az_ovpn_events
         return az_ovpn_events.main([args.ovpn_events])

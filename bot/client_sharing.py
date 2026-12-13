@@ -137,7 +137,7 @@ class Sharing:
                 labels += "\nПриложение AWG · " + AWG_PAGE_APPS[options["awg_apps"]]
             return await self.show(c, "В общую ссылку включены\n" + labels, kb([
                 [("Отправить ссылку и QR", "hub:link:" + key)],
-                [("Выбрать заново", "hub:choose:" + key)],
+                [("Выбрать протоколы для страницы", "hub:choose:" + key)],
                 [("Отозвать общую ссылку", "hub:unshare:" + key)], nav]))
         items = options["options"]
         if not items:
