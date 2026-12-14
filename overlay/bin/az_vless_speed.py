@@ -11,7 +11,7 @@ import az_speed as speed
 ETC = Path("/etc/antizapret-vless")
 OWNER = Path("/run/az-vless.owner")
 NS = Path("/run/netns/az-vless")
-DEV = "azvl-host"
+DEV = speed.VLESS_DEV
 
 
 def configured():

@@ -37,6 +37,7 @@ def identity(card):
 
 
 DIRECTORY = Path("/run/az-hub/speed")
+VLESS_DEV = "azvl-host"
 
 
 def publish(card, down, up):

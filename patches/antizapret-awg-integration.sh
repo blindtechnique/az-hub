@@ -572,6 +572,16 @@ deploy_overlay() {
         return 1
     }
     chmod +x "$DEST"/*.sh "$DEST"/*.py 2>/dev/null || true
+    # Existing speed settings predate the early boot unit. Never start it mid-session.
+    if [ -f /etc/systemd/system/az-hub-access.timer ] && systemctl is-enabled --quiet az-hub-access.timer; then
+        python3 -IB - "$DEST" <<'PYBOOT' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import az_access
+az_access.ensure_timer(Path("/"))
+PYBOOT
+    fi
     ln -sf "$DEST/awg-obfuscation.sh" /usr/local/bin/awg-obfuscation
     ln -sf "$DEST/client-awg.sh" /usr/local/bin/awg-client
     ln -sf "$DEST/awg-backup.sh" /usr/local/bin/awg-backup

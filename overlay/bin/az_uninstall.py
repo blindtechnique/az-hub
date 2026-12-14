@@ -613,9 +613,10 @@ def apply(plan, folder, hub):
             if workers:
                 run("systemctl", "stop", *workers)
             require(inventory(Path("/")) == plan.clients, "Изменились клиенты после подтверждения")
-            if plan.queues:
+            if plan.queues or (QUEUES.parent / "boot.json").exists():
                 import az_queues
                 with az_queues.network_lock():
+                    az_queues.boot_release(set())
                     for key in plan.queues:
                         az_queues.detach(key)
             require(not list(QUEUES.glob("*.json")), "Изменились очереди скорости")

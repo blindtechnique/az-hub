@@ -169,10 +169,72 @@ class Access(unittest.TestCase):
             self.assertEqual(hub.request(Path("/"), "access-sync"), failure)
             run.assert_not_called()
 
+    def test_boot_guard_scoped_to_limited_peers_and_quota(self):
+        import az_queues as queues
+        interfaces = {}
+        hub.inspect(self.root, interfaces=interfaces)
+        key = hub.fingerprint("wg/vpn", "AAA")
+        other = hub.fingerprint("awg31/antizapret", "BBB")
+        groups = {"a": dict(refs=[key], speed=dict(down=2, up=2)),
+                  "b": dict(refs=[other], budget=dict(throttle=3, used=999, limit=1000))}
+        self.assertEqual(queues.boot_targets(groups, interfaces), {"a": [("vpn", 4, "10.77.1.5")]})
+        groups["b"]["budget"]["used"] = 1000
+        both = queues.boot_targets(groups, interfaces)
+        self.assertEqual(both["b"], [("custom31", 4, "10.88.2.6"), ("custom31", 6, "fd00::6")])
+        groups["a"].pop("speed")
+        self.assertNotIn("a", queues.boot_targets(groups, interfaces))
+        groups["b"]["refs"] = ["0"*64]
+        self.assertEqual(queues.boot_targets(groups, interfaces), {})
+        groups["a"]["speed"] = dict(down=8, up=4)
+        dev, config = interfaces["wg/vpn"]
+        interfaces["wg/vpn"] = (dev, config+"[Peer]\nPublicKey=ccc\nAllowedIPs=10.77.1.0/24\n")
+        with self.assertRaises(ValueError):
+            queues.boot_targets(groups, interfaces)
+
+    def test_boot_release_is_scoped_retryable_and_respects_address_reuse(self):
+        import json
+        import az_queues as q
+        import az_speed
+        d = self.root / "run/az-hub/speed"
+        marker = d / "boot.json"
+        def inspect(_, interfaces):
+            interfaces["wg/vpn"] = ("vpn", "[Peer]\nPublicKey = AAA\nAllowedIPs = 10.77.1.5/32\n"
+                                         "[Peer]\nPublicKey = BBB\nAllowedIPs = 10.77.1.6/32\n")
+        groups = {k:dict(refs=[hub.fingerprint("wg/vpn", k)], speed=dict(down=2, up=2))
+                  for k in ("AAA", "BBB")}
+        with patch.object(az_speed, "DIRECTORY", d), patch.object(hub, "inspect", inspect), patch.object(az_speed, "run") as nft:
+            self.assertEqual(q.boot_start(groups), 2)
+            self.assertFalse(access.doctor(self.root, 0)[0])
+            self.assertIn("10.77.1.5", nft.call_args.kwargs["data"])
+            state = json.loads(marker.read_text())
+            table = state["table"]
+            tables = "table inet "+table
+            nft.side_effect = [tables, 'comment "foreign"']
+            with self.assertRaises(ValueError):
+                q.boot_release(set())
+            owned = 'comment "'+state["tag"]+'"'
+            nft.side_effect = [tables, owned, OSError()]
+            with self.assertRaises(OSError):
+                q.boot_release({"BBB"})
+            self.assertEqual(json.loads(marker.read_text()), state)
+            nft.side_effect = [tables, owned, ""]
+            q.boot_release({"AAA", "BBB"}, {"BBB":[("vpn", 4, "10.77.1.6")]})
+            self.assertNotIn("10.77.1.5", nft.call_args.kwargs["data"])
+            self.assertIn("10.77.1.6", nft.call_args.kwargs["data"])
+            self.assertEqual(list(json.loads(marker.read_text())["pending"]), ["BBB"])
+            nft.side_effect = [tables, owned, ""]
+            q.boot_release(set())
+            nft.assert_called_with("nft", "delete", "table", "inet", table)
+            self.assertFalse(marker.exists())
+
     def test_timer_and_isolated_cli(self):
         with patch.object(access,"run") as run:
             access.install_timer(self.root)
             self.assertIn("enable", run.call_args.args)
+            boot = (self.root/"az-hub-access.boot.service").read_text()
+            self.assertIn("Before=network-pre.target", boot)
+            self.assertIn("az_clients.py speed-boot", boot)
+            self.assertIn("az-hub-access.timer", boot)
             unit = self.root/"az-hub-access.service"
             self.assertIn("az_clients.py access-sync",unit.read_text())
             unit.write_text("foreign")

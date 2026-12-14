@@ -73,6 +73,31 @@ class Speed(unittest.TestCase):
         self.apply(self.ref)
         self.assertEqual(self.calls, [])
 
+    def test_cake_tuning_only_on_slow_owned_vless_downloads(self):
+        target = [[vl.DEV, 42, 4, "10.5.0.4"]]
+        wg = ["vpn", 55, 4, "10.3.0.4"]
+        self.assertEqual(q.download_rtt(target, 2), 300)
+        for targets, rate in (([wg], 2), (target + [wg], 1), (target, 0), (target, 10), ([], 2)):
+            self.assertEqual(q.download_rtt(targets, rate), 100)
+        key = "a"*20
+        endpoint = ("azhd"+key[:11], 45, "1337:", "az-hub:"+key+":down")
+        state = {}
+        with patch.object(q.speed, "run") as run, patch.object(q, "store") as store, patch.object(q.speed, "current") as check:
+            q.tune_download(key, state, ("other", *endpoint[1:]), target, 2)
+            run.assert_not_called()
+            check.side_effect = ValueError()
+            with self.assertRaises(ValueError):
+                q.tune_download(key, state, endpoint, target, 2)
+            run.assert_not_called()
+            check.side_effect = None
+            q.tune_download(key, state, endpoint, target, 2)
+            q.tune_download(key, state, endpoint, target, 2)
+            run.assert_called_once_with("tc", "qdisc", "change", "dev", endpoint[0], "root",
+                                        "handle", "1337:", "cake", "rtt", "300ms")
+            store.assert_called_once()
+            q.tune_download(key, state, endpoint, target, 5)
+            self.assertEqual(run.call_args.args[-1], "100ms")
+
     def test_reuse_name_never_inherits_retired_address(self):
         self.apply(self.ref)
         self.c["users"]["alice"] = p.new_user()
