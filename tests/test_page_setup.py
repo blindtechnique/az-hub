@@ -231,9 +231,16 @@ class PageSetup(unittest.TestCase):
                 home.write_bytes(b"index")
                 old = dict(style.DEFAULT, public=True, site="home.html")
                 config.write_bytes(style.encode(old))
+
+                def open_lock(path, flags):
+                    self.assertEqual((path, flags), ("/run/az-vless.lock", "a"))
+                    return (root/"az-vless.lock").open(flags)
+
                 with patch.multiple(style, CONFIG=config, VLESS=state, HOME=home, SITE=site, FRONT=front), \
+                        patch.object(style, "open", open_lock, create=True), \
                         patch.object(style, "command") as command:
                     result = style.action(dict(key="public",value=False,apply=True,revision=style.revision(old)))
+                self.assertTrue((root/"az-vless.lock").is_file())
                 self.assertFalse(result["settings"]["public"])
                 self.assertFalse(home.exists())
                 self.assertFalse(front.exists())

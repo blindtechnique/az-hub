@@ -83,7 +83,7 @@ run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
-run "AZ Hub: отдельная установка страницы и откат" "$PY" tests/test_page_setup.py
+run "AZ Hub: отдельная установка страницы и откат" "$PY" -u tests/test_page_setup.py
 run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_backup.py
 run "AZ Hub: расписания, отчёты и консоль" "$PY" tests/test_schedules.py
 run "AZ Hub: личные уведомления и права" "$PY" tests/test_notifications.py
