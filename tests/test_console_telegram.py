@@ -75,6 +75,9 @@ class ConsoleTelegram(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_inactive_bot_and_permissions(self):
+        text = self.menu(5, 0, 0)
+        for item in ("За вчера", "За прошлую неделю", "Расписание владельца"):
+            self.assertIn(item, text)
         text = self.menu(11, 3, 1, 0, 0, 0, 0)
         self.assertIn("Бот остановлен", text)
         self.assertIn("Назначить суперадмином", text)

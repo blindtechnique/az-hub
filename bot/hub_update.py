@@ -201,12 +201,53 @@ def stable_target(current, *, switching=False):
     return tag, sha, "update" if status == "ahead" else "newer"
 
 
+def legacy_release(tag):
+    return tuple(map(int, tag.removeprefix("v").split("."))) <= (1, 1, 1)
+
+
+def switch_blocker(dest, tag):
+    """Releases through 1.1.1 reject newer access rules or silently ignore them."""
+    if not legacy_release(tag):
+        return ""
+    try:
+        registry = dest / "client-registry.json"
+        if registry.is_symlink() or STATE.is_symlink() or (dest / "bot.env").is_symlink():
+            raise ValueError
+        groups = json.loads(registry.read_bytes())["groups"] if registry.exists() else {}
+        for group in groups.values():
+            if "disabled_modes" in group.get("access", {}):
+                return "Релиз не поддерживает раздельное отключение режимов доступа."
+            budget = group.get("budget", {})
+            if group.get("speed") or budget.get("throttle"):
+                return "Релиз не поддерживает ограничения скорости."
+            if "period" in budget:
+                return "Релиз не поддерживает автоматическое обновление квоты."
+        if STATE.exists():
+            users = json.loads(STATE.read_bytes()).get("users", {})
+            if any(u.get("hub_access", {}).get("disabled_modes") for u in users.values()):
+                return "Релиз не поддерживает отключённые режимы VLESS."
+        if (dest / "bot.env").exists():
+            from telegram_store import configured_ids
+            admins = configured_ids(dest)
+            if not admins:
+                raise ValueError
+            if len(set(admins)) > 1:
+                return "Релиз не сохраняет разделение прав администраторов."
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return "Не удалось проверить совместимость настроек с релизом."
+    return ""
+
+
 def discover(dest, branch, run, target=None):
     info = inventory(dest, branch)
     heads, tags = refs(run)
     target = target or branch
     if target == "main":
         tag, sha, info["stable"] = stable_target(info["rev"], switching=branch != "main")
+        if branch != target:
+            info["blocker"] = switch_blocker(dest, tag)
+            if legacy_release(tag) and not info["blocker"]:
+                info["warning"] = "В этом релизе нет меню смены канала. Для возврата в alpha понадобится установщик."
         heads["main"] = sha
         tags[sha] = tag[1:]
     sha = heads.get(target)

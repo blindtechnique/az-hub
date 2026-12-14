@@ -191,17 +191,16 @@ def run_vps(tasks, base=BASE):
 
 
 def tick(activity=None):
+    from az_reports import sample
+
     tasks = Schedules()
-    if not tasks.path.exists():
-        return
     if tasks.due(True):
         subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block",
                         "--unit=az-hub-scheduled-backup", "/usr/bin/python3", "-IB",
                         BASE / "az_schedule.py", "run-vps"], timeout=5, check=True)
     with tasks.connect() as db:
-        if db.execute("SELECT 1 FROM jobs WHERE kind='report'").fetchone():
-            from az_reports import sample
-            sample(db, activity=activity)
+        # Local console reports need history even on hosts without Telegram.
+        sample(db, activity=activity)
 
 
 def owner_id(base):

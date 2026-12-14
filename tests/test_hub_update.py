@@ -294,9 +294,27 @@ class Unified(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(receipt.read_text().strip(), "main --safe-update")
 
-    def test_preview_rights_and_one_shot(self):
+    def test_legacy_switch_must_preserve_roles_and_recheck_after_preview(self):
         text, actions = self.call("upd:plan:main")
-        for title in ("1.0.1", "1.1.1", "AmneziaWG 2.0", "AmneziaWG 3.1", "VLESS",
+        self.assertIn("разделение прав", text)
+        self.assertFalse(any((a or "").startswith("upd:review:") for a in actions))
+        self.assertNotIn(11, ui._plans)
+        (self.dest / "bot.env").write_text("AWG_BOT_ADMINS=11\n")
+        _, actions = self.call("upd:plan:main")
+        self.assertTrue(actions[0].startswith("upd:review:"))
+        plan = self.plan()
+        with patch.object(tx, "command", side_effect=["", self.sha, "", "main"]), \
+                patch.object(hub, "latest_main_release", return_value=self.release):
+            tx.checkout(self.root / "download", plan)
+        (self.dest / "client-registry.json").write_text('{"groups":{"c":{"speed":{"down":1,"up":1}}}}')
+        with self.assertRaisesRegex(ValueError, "скорости"):
+            tx.verify_plan(plan)
+        self.assertEqual(self.branch.read_text(), "alpha")
+
+    def test_preview_rights_and_one_shot(self):
+        self.release = ("v1.2.0", self.sha)
+        text, actions = self.call("upd:plan:main")
+        for title in ("1.0.1", "1.2.0", "AmneziaWG 2.0", "AmneziaWG 3.1", "VLESS",
                       "выдача выключена", "Telegram"):
             self.assertIn(title, text)
         url = self.show.await_args.args[2].inline_keyboard[1][0].url
@@ -311,7 +329,7 @@ class Unified(unittest.TestCase):
             self.call(confirmation[0])
             self.call(confirmation[0])
             start.assert_called_once()
-            self.assertEqual(dict(self.plan(), display="1.1.1"), start.call_args.args[2])
+            self.assertEqual(dict(self.plan(), display="1.2.0"), start.call_args.args[2])
             self.assertNotIn("upd:channels", self.call("upd:menu", 22)[1])
 
     def test_channel_switch_and_revocation(self):
@@ -468,6 +486,7 @@ class Unified(unittest.TestCase):
                 self.assertTrue(json.loads(hub.STATE.read_bytes())["revoked"])
 
     def test_old_confirmation_and_changed_channel(self):
+        self.release = ("v1.2.0", self.sha)
         with patch.object(ui, "start_update") as start:
             _, actions = self.call("upd:plan:main")
             with patch.object(ui.time, "monotonic", return_value=time.monotonic()+181):

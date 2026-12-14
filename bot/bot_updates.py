@@ -423,10 +423,14 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         lines.append("")
         if target != branch:
             lines.append(f"⚠️ Смена канала {branch} → {target}. Версия может оказаться старше.")
+            if info.get("warning"):
+                lines.append(info["warning"])
         if target == "alpha":
             lines.append("Канал разработки может содержать ошибки.")
         lines.append("База AntiZapret останется без изменений.")
-        if target != "main" or info.get("stable") in ("update", "switch"):
+        if info.get("blocker"):
+            lines.append("⛔ Переход недоступен. " + info["blocker"])
+        elif target != "main" or info.get("stable") in ("update", "switch"):
             token = "upd:review:" + secrets.token_hex(10)
             _plans[actor] = (token, time.monotonic() + 180,
                              dict(actor=actor, branch=branch, target=target, sha=sha,

@@ -538,6 +538,54 @@ class Console(unittest.TestCase):
             ui.choose("lab", ["Протоколы"] + ["Пункт"] * 10, "\n".join(["Строка"]*6), default=7)
         self.assertIn("Протоколы", sys.stdout.getvalue())
 
+    def test_ssh_viewport_accounts_for_wrapped_actions_and_colours(self):
+        labels = ["   1   Клиенты", "   2   Очень длинное имя клиента · Доступ открыт",
+                  "   3   Telegram · администраторы и уведомления", "   0   Назад"]
+        details = ["  AZ Hub", "  ─────", "  \033[32m● Службы работают\033[0m", ""]
+        for width, height in ((32, 12), (36, 16), (40, 24), (80, 24)):
+            for idx, label in enumerate(labels):
+                lines, _, _ = ui.viewport(details, labels, idx, width, height, 0)
+                self.assertIn(label, lines)
+                used = sum(len(list(ui.screen_lines(line, width))) for line in lines)
+                self.assertLessEqual(used + 3, height)
+        self.assertEqual(list(ui.screen_lines("\033[32mab界c\033[0m", 4)),
+                         ["\033[32mab界\033[0m", "\033[32mc\033[0m"])
+
+    def test_ssh_short_header_and_multiline_actions(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave, "r") as stream, patch.object(sys, "stdin", stream), \
+                patch.object(ui, "terminal", return_value=True), \
+                patch.object(ui, "keypress", side_effect=["down", "enter"]), \
+                patch.object(ui.shutil, "get_terminal_size", return_value=os.terminal_size((32, 12))), \
+                patch.dict(os.environ, NO_COLOR="1"):
+            result = ui.choose("202612141200 UTC · alpha", ["Клиенты", "Telegram · администраторы и уведомления"],
+                               "Службы\nСтатистика")
+        self.assertEqual(result, 2)
+        frame = sys.stdout.getvalue().split("\033[2J\033[H")[-1]
+        self.assertIn("202612141200 UTC · alpha", frame)
+        self.assertIn("›  2   Telegram", frame)
+        self.assertIn("администраторы", frame)
+        self.assertLessEqual(len(frame.splitlines()) + 1, 12)
+        self.assertTrue(all(len(line) <= 32 for line in frame.splitlines()))
+
+    def test_long_plan_can_be_paged_without_confirming(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        text = "\n".join(f"Проверка {n}" for n in range(13))
+        with os.fdopen(slave, "r") as stream, patch.object(sys, "stdin", stream), \
+                patch.object(ui, "terminal", return_value=True), \
+                patch.object(ui, "keypress", side_effect=["next", "]", "prev", "[", "\r"]), \
+                patch.object(ui.shutil, "get_terminal_size", return_value=os.terminal_size((32, 12))):
+            self.assertFalse(ui.confirm("План", text))
+        frames = sys.stdout.getvalue().split("\033[2J\033[H")[1:]
+        self.assertIn("Проверка 0", frames[0])
+        self.assertIn("Проверка 12", frames[2])
+        self.assertEqual(frames[0], frames[-1])
+        for frame in frames:
+            self.assertIn("Отмена", frame)
+            self.assertIn("PgUp", frame)
+
     def test_real_arrow_keys_and_terminal_restore(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)

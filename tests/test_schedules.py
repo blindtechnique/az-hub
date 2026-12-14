@@ -151,6 +151,23 @@ class Cases(unittest.TestCase):
                 asyncio.run(bot_schedule.dispatch(job, bot.archives, {42,99}, 99))
             self.assertEqual(send.await_count, 2)
 
+    def test_local_history_without_bot_or_report_jobs(self):
+        (self.base / "bot.env").unlink()
+        self.assertFalse(self.tasks.path.exists())
+        with patch.object(schedule, "Schedules", return_value=self.tasks), \
+                patch.object(schedule.time, "time", return_value=self.start) as clock, \
+                patch.object(schedule.subprocess, "run") as run, \
+                patch.object(az_reports, "counters", side_effect=[("eth0", 100, 200), ("eth0", 150, 300)]):
+            schedule.tick({"wg": 2})
+            clock.return_value += 60
+            schedule.tick({"wg": 4})
+            run.assert_not_called()
+        with self.tasks.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+            self.assertEqual(tuple(db.execute("SELECT samples,total,peak FROM metrics WHERE name='wg'").fetchone()),
+                             (2, 6, 4))
+            self.assertEqual(tuple(db.execute("SELECT rx,tx,seconds FROM network").fetchone()), (50, 100, 60))
+
     def test_change_via_cli_and_timer(self):
         for kind, uid in (("personal", 99), ("report", 42), ("vps", 0)):
             self.tasks.change(kind, uid, "daily", self.start)

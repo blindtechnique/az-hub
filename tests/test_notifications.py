@@ -344,6 +344,57 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
                 result = notices.server_events(42, self.now+i)
                 self.assertEqual([r["kind"] for r in result], ["boot"])
 
+    async def test_restart_during_incident_and_recovery_after_reboot(self):
+        bot_updates.write_json(self.root/".bot-superadmins.json", dict(owner=42, ids=[77]))
+        notices.options(77, "boot", False)
+        notices.personal_threshold(77, 23)
+        self.tasks.change("report", 42, "both")
+        self.tasks.change("personal", 99, "weekly")
+        jobs = sorted(self.rows("jobs"))
+        unit = "awg3@vpn-awg3.service"
+
+        def poll(seconds, failed):
+            # A new worker opens the same on-disk database after restart.
+            bot_schedule.tasks = az_schedule.Schedules(self.root/"state")
+            health = {("services", unit): (failed, "Служба " + unit)}
+            with patch.object(sources, "health", return_value=health), \
+                    patch.object(sources, "ssh_events", return_value=[]):
+                return notices.server_events(42, self.now + seconds, bot_updates.configured_managers())
+
+        async def send(rows):
+            for row in rows:
+                await notices.deliver(self.api, self.admins, 42, row["uid"], row["kind"],
+                                      row["card"], row["stamp"], row["body"], queued=True)
+
+        self.assertEqual(poll(0, False), [])
+        failed = poll(60, True)
+        self.assertCountEqual([row["uid"] for row in failed], [42, 77])
+        await send(failed[:1])
+        await send(poll(120, True))
+        await send(failed)  # A stale batch must not claim either message twice.
+        self.assertEqual(self.api.send_message.await_count, 2)
+        self.assertEqual(poll(180, True), [])
+        recovered = poll(240, False)
+        self.assertCountEqual([row["uid"] for row in recovered], [42, 77])
+        self.assertTrue(all("Снова в норме" in row["body"] for row in recovered))
+        await send(recovered)
+        self.assertEqual(poll(300, False), [])
+
+        notices.options(77, "services", False)
+        await send(poll(360, True))
+        with self.tasks.connect() as db:
+            db.execute("UPDATE notice_state SET value='previous' WHERE name='boot'")
+        after_boot = poll(420, False)
+        self.assertCountEqual([(r["uid"],r["kind"]) for r in after_boot],
+                              [(42,"boot"),(42,"services")])
+        await send(after_boot)
+        self.assertEqual(poll(480, False), [])
+        self.assertCountEqual([call.args[0] for call in self.api.send_message.await_args_list],
+                              [42]*5 + [77]*2)
+        self.assertEqual(sorted(self.rows("jobs")), jobs)
+        self.assertEqual(notices.personal_threshold(77)[0], 23)
+        self.assertFalse(notices.options(77)["services"])
+
     async def test_journal_and_service_transitions(self):
         row = dict(_COMM="sshd-session", _UID="0", __REALTIME_TIMESTAMP=self.now*1000000,
                    __CURSOR="cursor", MESSAGE="Accepted publickey for alice from 2001:db8::1 port 125 ssh2: private")

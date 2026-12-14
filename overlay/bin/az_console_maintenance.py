@@ -47,12 +47,14 @@ def plan_update(target):
         parts[-1] = "Инструменты консоли"
     lines = [f"Установлено · {version['installed']} · {branch}",
              f"Цель · {version['available']} · {target}", *parts]
+    if version.get("blocker"):
+        return None, lines + ["Переход недоступен. " + version["blocker"]]
     if version.get("stable") == "newer":
         return None, lines + ["Установленная сборка новее последнего релиза."]
     if branch == target and re.fullmatch("[a-f0-9]{7,40}", version["rev"]) and sha.startswith(version["rev"]):
         return None, lines + ["Уже установлена актуальная версия."]
     if branch != target:
-        lines.append("Смена канала может вернуть более старую версию и прежнее меню.")
+        lines.append(version.get("warning", "Смена канала может вернуть более старую версию и прежнее меню."))
     if target == "alpha":
         lines.append("alpha — канал разработки.")
     lines += ["До установки будут проверены оба архива и restore.txt.",

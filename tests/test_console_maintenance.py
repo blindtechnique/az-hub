@@ -63,6 +63,29 @@ class Maintenance(unittest.TestCase):
         with patch.object(hub, "stable_target", side_effect=ValueError), self.assertRaises(ValueError):
             self.plan("main")
 
+    def test_old_release_checks_active_policies_before_confirm(self):
+        registry = self.d / "client-registry.json"
+        with patch.object(hub, "stable_target", return_value=("v1.1.1", self.target, "switch")):
+            for group, reason in [
+                ({"access": {"disabled_modes": ["vpn"]}}, "режимов"),
+                ({"speed": {"up": 1, "down": 2}}, "скорости"),
+                ({"budget": {"limit": 200, "throttle": 1}}, "скорости"),
+                ({"budget": {"period": "month"}}, "квоты"),
+            ]:
+                registry.write_text(json.dumps({"groups": {"id": group}}))
+                plan, lines = self.plan("main")
+                self.assertIsNone(plan)
+                self.assertIn(reason, lines[-1])
+            registry.write_text("{")
+            self.assertIsNone(self.plan("main")[0])
+            registry.write_text('{"groups":{"id":{"access":{"until":123,"paused":false},"budget":{"limit":5}}}}')
+            plan, lines = self.plan("main")
+            self.assertIsNotNone(plan)
+            self.assertIn("понадобится установщик", str(lines))
+            hub.STATE.write_text('{"users":{"test":{"hub_access":{"disabled_modes":["vpn"]}}}}')
+            self.assertIsNone(self.plan("main")[0])
+            self.assertEqual(self.channel.read_text(), "alpha")
+
     def test_alpha_current_and_cancel(self):
         plan, lines = self.plan()
         self.assertIn("202612131313 UTC", plan["display"])

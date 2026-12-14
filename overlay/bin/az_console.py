@@ -8,7 +8,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
+import unicodedata
 
 import az_clients as hub
 import az_console_info as info
@@ -43,7 +45,50 @@ def keypress(fd):
             break
     return {b"": "back", b"[A": "up", b"[B": "down", b"[C": "enter", b"[D": "back",
             b"OA": "up", b"OB": "down", b"OC": "enter", b"OD": "back",
-            b"[H": "home", b"[F": "end"}.get(seq, "")
+            b"[H": "home", b"[F": "end", b"[5~": "prev", b"[6~": "next"}.get(seq, "")
+
+
+def screen_lines(line, width):
+    """Keep terminal colour across wraps and reset it at page boundaries."""
+    row, style, used = "", "", 0
+    for token in re.findall(r"\x1b\[[0-9;]*m|.", line):
+        if token.startswith("\x1b"):
+            style = "" if token in ("\x1b[m", "\x1b[0m") else style + token
+        else:
+            cells = 0 if unicodedata.combining(token) else 2 if unicodedata.east_asian_width(token) in "WF" else 1
+            if used + cells > width:
+                yield row + ("\033[0m" if style else "")
+                row, used = style, 0
+            used += cells
+        row += token
+    yield row + ("\033[0m" if style else "")
+
+
+def viewport(lines, entries, selected, width, height, page):
+    """Reserve the footer and newline. Fit whole actions around the cursor."""
+    details = [row for line in lines for row in screen_lines(line, width)]
+    sizes = [sum(1 for line in entry.splitlines() for _ in screen_lines(line, width)) for entry in entries]
+    space = max(1, height - 3)
+    capacity = max(1, space - min(sum(sizes), max(3, max(sizes))))
+    if len(details) > capacity and not details[-1]:
+        details.pop()
+    pages = max(1, (len(details) + capacity - 1) // capacity)
+    page = min(max(0, page), pages - 1)
+    shown = details[page * capacity:(page + 1) * capacity]
+    spare = space - len(shown) - sizes[selected]
+    first = last = selected
+    while spare > 0:
+        left = first > 0 and sizes[first - 1] <= spare
+        right = last + 1 < len(entries) and sizes[last + 1] <= spare
+        if left and (not right or selected - first <= last - selected):
+            first -= 1
+            spare -= sizes[first]
+        elif right:
+            last += 1
+            spare -= sizes[last]
+        else:
+            break
+    return shown + entries[first:last + 1], page, pages
 
 
 def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None):
@@ -52,33 +97,40 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
     active = default if rows and 0 <= default < len(labels) else 0
     order = [*range(1, len(labels)), 0]
     digits = ""
+    page = 0
 
     def draw(interactive):
+        nonlocal page
         width, height = shutil.get_terminal_size((80, 24))
         rule = "─" * max(12, min(width - 5, 58))
-        lines = [paint("  AZ Hub   /   " + clean(title), "1;36"), "  " + rule]
+        heading = "  AZ Hub   /   " + clean(title)
+        if interactive and len(heading) > width:
+            heading = "AZ Hub  " + clean(title)
+        titles = textwrap.wrap(heading, width, break_on_hyphens=False) if interactive else [heading]
+        lines = [paint(line, "1;36") for line in titles] + ["  " + rule]
         if hint:
             lines += ["  " + line for line in hint.splitlines()] + [""]
-        visible = order
-        if interactive:
-            # Reserve two footer lines and the final newline. Count actual
-            # wrapped hint lines without charging space for ANSI colours.
-            occupied = sum(max(1, (len(re.sub(r"\x1b\[[0-9;]*m", "", line)) + width - 1) // width)
-                           for line in lines)
-            count = max(3, height - occupied - 3)
-            first = max(0, min(len(order) - count, order.index(active) - count // 2))
-            visible = order[first:first + count]
-        for i in visible:
-            line = f"{i:2}   {clean(labels[i])}"
+        entries = []
+        for i in order:
+            label = clean(labels[i])
+            if interactive and width >= 20:
+                label = "\n        ".join(textwrap.wrap(label, width - 8, break_on_hyphens=False))
+            line = f"{i:2}   {label}"
             if colors and i in colors:
                 line = paint(line, colors[i])
             if interactive and i == active:
-                lines.append(paint(" › ", "1;36") + paint(line, "1;7"))
+                entries.append(paint(" › ", "1;36") + paint(line, "1;7"))
             else:
-                lines.append("   " + line)
+                entries.append("   " + line)
         if interactive:
+            lines, page, pages = viewport(lines, entries, order.index(active), width, height, page)
             nav = "  ↑ ↓  Выбор    Enter  Открыть    ←  Назад    " if width >= 52 else "  ↑↓  Enter  ← Назад  "
-            lines += ["  " + rule, paint(nav + digits, "2")]
+            if width < 27:
+                nav = " ↑↓ Enter ← "
+            footer = "  " + rule if pages == 1 else f"  [ ]  {page + 1}/{pages}   PgUp PgDn"
+            lines += [footer[:width], paint((nav + digits)[:width], "2")]
+        else:
+            lines += entries
         print(("\033[2J\033[H" if interactive else "\n") + "\n".join(lines), flush=True)
 
     if not terminal():
@@ -100,6 +152,9 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
             key = keypress(fd)
             if key in ("back", "q"):
                 return 0
+            if key in ("prev", "next", "[", "]"):
+                page += 1 if key in ("next", "]") else -1
+                continue
             if key in ("\n", "\r", "enter"):
                 if not digits or digits in map(str, order):
                     return active

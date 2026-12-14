@@ -54,6 +54,9 @@ def verify_plan(plan):
             "Неверная версия")
     current = hub.inventory(hub.DEST, plan["branch"])
     require(current["fingerprint"] == plan["fingerprint"], "Состав установки изменился")
+    if plan.get("switch_tag"):
+        reason = hub.switch_blocker(hub.DEST, plan["switch_tag"])
+        require(not reason, reason)
     verify_admin(plan)
     require(BOT_UNIT.is_file() == bot_expected(plan), "Изменилась установка бота")
     if hub.STATE.exists() != hub.CURRENT.is_symlink():
@@ -87,6 +90,9 @@ def checkout(repo, plan):
         ref, expected, status = hub.stable_target(current["rev"], switching=plan["branch"] != "main")
         require(status in ("update", "switch") and expected == plan["sha"],
                 "Релиз изменился, повторите проверку")
+        if status == "switch":
+            # Use the verified tag, never the display string from the UI.
+            plan["switch_tag"] = ref
     command("git", "clone", "--single-branch", "--no-tags", "--depth", "1",
             "--branch", ref, hub.REPO, repo, timeout=180)
     require(command("git", "-C", repo, "rev-parse", "HEAD", capture=True) == plan["sha"],
