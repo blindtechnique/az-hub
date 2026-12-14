@@ -1,6 +1,15 @@
 """Telegram controls for the stock AntiZapret settings."""
 import asyncio
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
 import html
+import os
+import secrets
+import stat
+import tempfile
+import time
 from pathlib import Path
 import threading
 
@@ -14,6 +23,68 @@ TITLES = {"include-hosts": "домены В туннель",
 _locks = {name: threading.Lock() for name in TITLES}
 
 
+@dataclass(frozen=True)
+class Clear:
+    which: str
+    digest: bytes
+    nonce: str
+    expires: float
+
+
+@contextmanager
+def writing(which):
+    with _locks[which]:
+        fd = os.open(CONFIG, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+
+def snapshot(which):
+    with _locks[which]:
+        path = CONFIG / (which + ".txt")
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("Ожидался обычный файл списка.")
+        data = path.read_bytes()
+        return hashlib.sha256(data).digest(), len(data.splitlines())
+
+
+def replace_list(path, data, allowed):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise OSError("Проверьте тип файла списка.")
+    with tempfile.NamedTemporaryFile(dir=CONFIG, prefix=".az-list-", delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            if info:
+                os.fchown(tmp.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(tmp.fileno(), info.st_mode & 0o777)
+            os.fsync(tmp.fileno())
+            if not allowed():
+                raise PermissionError("Подтверждение устарело или доступ отозван.")
+            os.replace(name, path)
+        finally:
+            name.unlink(missing_ok=True)
+
+
+def clear(request, is_admin, uid):
+    with writing(request.which):
+        path = CONFIG / (request.which + ".txt")
+
+        def allowed():
+            return (hashlib.sha256(path.read_bytes()).digest() == request.digest
+                    and time.monotonic() < request.expires and is_admin(uid))
+
+        replace_list(path, b"", allowed)
+
+
 def preview(which):
     with _locks[which]:
         try:
@@ -23,13 +94,10 @@ def preview(which):
             return ""
 
 
-def update(which, text):
+def update(which, text, allowed):
     # Serialize read-modify-write for this file, including a concurrent clear.
-    with _locks[which]:
+    with writing(which):
         path = CONFIG / (which + ".txt")
-        if text is None:
-            path.write_text("", encoding="utf-8")
-            return
         try:
             existing = path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
@@ -47,17 +115,17 @@ def update(which, text):
             elif line not in existing:
                 existing.append(line)
                 added += 1
-        path.write_text("\n".join(existing) + ("\n" if existing else ""), encoding="utf-8")
+        replace_list(path, "".join(line + "\n" for line in existing).encode(), allowed)
         return added, removed
 
 
-async def input_lines(m, state, *, edits, header, main_menu):
+async def input_lines(m, state, *, edits, header, main_menu, is_admin):
     which = edits.pop(m.chat.id, None)
     await state.clear()
     if which not in TITLES:
         return await m.answer(header(), parse_mode="HTML", reply_markup=main_menu())
     try:
-        added, removed = await asyncio.to_thread(update, which, m.text)
+        added, removed = await asyncio.to_thread(update, which, m.text, lambda: is_admin(m.chat.id))
     except (OSError, UnicodeError) as exc:
         return await m.answer(f"❌ Не удалось записать: {exc}", reply_markup=kb([back("azcfg:menu")]))
     await m.answer(f"✅ <b>{which}.txt</b>: добавлено {added}, удалено {removed}.\n"
@@ -67,8 +135,9 @@ async def input_lines(m, state, *, edits, header, main_menu):
                                     [("⚙️ К настройкам", "azcfg:menu")]]))
 
 
-async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir):
-    edits.pop(c.from_user.id, None)
+async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir, is_admin):
+    uid = c.from_user.id
+    request = edits.pop(uid, None)
     await state.clear()
     if d.startswith(("azcfg:edit:", "azcfg:clear:", "azcfg:add:")):
         which = d.split(":", 2)[2]
@@ -155,7 +224,32 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
 
     if d.startswith("azcfg:clear:"):
         try:
-            await asyncio.to_thread(update, which, None)
+            digest, count = await asyncio.to_thread(snapshot, which)
+        except FileNotFoundError:
+            count = 0
+        except OSError as exc:
+            return await show(c, html.escape(str(exc)), kb([back("azcfg:menu")]))
+        cancel = f"azcfg:edit:{which}"
+        if not count:
+            return await show(c, "Файл уже пуст.", kb([back(cancel)]))
+        if not is_admin(uid):
+            return
+        nonce = secrets.token_hex(12)
+        edits[uid] = Clear(which, digest, nonce, time.monotonic() + 120)
+        return await show(c, f"🗑 Очистить <b>{which}.txt</b>?\n"
+                          f"Строк в файле · {count}\nВсе строки будут удалены. Подтвердите в течение 2 минут.",
+                          kb([[("🗑 Подтвердить очистку", "azcfg:confirm:" + nonce)],
+                              [("Отмена", cancel)]]))
+
+    if d.startswith("azcfg:confirm:"):
+        if not isinstance(request, Clear) or d != "azcfg:confirm:" + request.nonce:
+            return await show(c, "Откройте список и подтвердите очистку заново.", kb([back("azcfg:menu")]))
+        which = request.which
+        try:
+            await asyncio.to_thread(clear, request, is_admin, uid)
+        except PermissionError:
+            return await show(c, "Очистка отменена. Проверьте права и содержимое файла.",
+                              kb([back(f"azcfg:edit:{which}")]))
         except OSError as e:
             return await show(c, f"❌ {html.escape(str(e))}", kb([back("azcfg:menu")]))
         return await show(c, f"🗑 <b>{which}.txt</b> очищен.\n"

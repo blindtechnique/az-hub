@@ -1341,6 +1341,8 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     target = None
     if not fresh and not release and set(changed) <= {STATE, SERVER, FEED}:
         target = hot_generation(c, files, recovering)
+    if target:
+        net.recover_speed(c)
     if target and net.healthy(c):
         reservation = ETC / "reserved.json"
         if not reservation.exists() or reservation.read_bytes() != encode([c["az"], c["vpn"]]):
@@ -1831,6 +1833,7 @@ def main(a):
     else:
         c = read()
     if cmd == "speed-prepare":
+        net.recover_speed(c)
         p.require(applied(c) and net.healthy(c), "Сначала дождитесь готовности VLESS")
         speed_routes(c, json.loads(SERVER.read_bytes()), generation(), a.refs)
         return

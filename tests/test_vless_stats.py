@@ -94,6 +94,48 @@ class DoctorPages(unittest.TestCase):
                 patch.object(bot, "main_menu") as main_menu, patch.object(bot, "show", AsyncMock()) as show:
             asyncio.run(scenario())
 
+    def test_fake_ip_returns_to_exact_general_report_page(self):
+        chat = SimpleNamespace(id=42, type="private")
+        msg = SimpleNamespace(chat=chat, from_user=chat, answer=AsyncMock(), text="example.org")
+        cb = SimpleNamespace(message=msg, from_user=chat, answer=AsyncMock())
+        data, state = {}, AsyncMock()
+        state.get_data.side_effect = data.copy
+        state.clear.side_effect = data.clear
+        state.update_data.side_effect = lambda **kwargs: data.update(kwargs)
+        result = json.dumps({"checks": [{"status": "OK", "text": str(n)} for n in range(32)]})
+
+        async def click(action):
+            cb.data = action
+            await bot.on_cb(cb, state)
+            return {b.text:b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row}
+
+        async def scenario():
+            buttons = await click("doctor:deep")
+            page = buttons["Следующая ▶"]
+            buttons = await click(page)
+            original = show.await_args.args[1]
+            for submit in (False, True):
+                prompt = await click(buttons["Проверить Fake IP VLESS"])
+                self.assertEqual(prompt["⬅️ Назад"], page)
+                if submit:
+                    await doctor.probe_input(msg, state, run=bot.run)
+                    reply = msg.answer.await_args.kwargs["reply_markup"]
+                    self.assertEqual(reply.inline_keyboard[-1][0].callback_data, page)
+                buttons = await click(page)
+                self.assertNotIn("probe_back", data)
+                self.assertEqual(show.await_args.args[1], original)
+            self.assertEqual(run.call_count, 2)
+            for manager, target in ((True, "vl:settings"), (False, "clients:menu")):
+                with patch.object(bot, "manager", return_value=manager):
+                    self.assertEqual((await click("vl:doctor"))["⬅️ Назад"], target)
+
+        with (patch.object(bot, "run", return_value=(0, result, "")) as run,
+              patch.object(bot, "standalone_vless", return_value=False),
+              patch.object(bot, "hub_script", return_value=Path(__file__)),
+              patch.object(bot, "VLESS", sys.executable),
+              patch.object(bot, "show", AsyncMock()) as show):
+            asyncio.run(scenario())
+
     def test_long_selftest_keeps_html_and_last_result(self):
         import xml.etree.ElementTree as ET
         pages = doctor.doctor_pages(doctor.render_selftest("a<&" * 1700 + "\n✓ last"))

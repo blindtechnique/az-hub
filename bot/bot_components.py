@@ -200,21 +200,20 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu):
         if stock:
             text.append("Штатные протоколы · " + ", ".join(stock))
         rows = [[entry] for entry in entries]
-        if owner:
-            if bundle.is_file():
-                missing = installed.missing()
-                text.append(
-                    "Перед установкой бот покажет план." if missing else "Все компоненты установлены."
-                )
-                rows.extend([("➕ " + COMPONENTS[k], "component:add:" + k)] for k in missing)
-                rows.append([("📋 Результат установки", "component:status")])
-            else:
-                text.append(
-                    "Обновите инструменты из каталога AZ-Hub · <code>bash install.sh --page-tools</code>"
-                )
+        if bundle.is_file():
+            missing = installed.missing()
+            text.append(
+                "Перед установкой бот покажет план." if missing else "Все компоненты установлены."
+            )
+            rows.extend([("➕ " + COMPONENTS[k], "component:add:" + k)] for k in missing)
+            rows.append([("📋 Результат установки", "component:status")])
+        else:
+            text.append(
+                "Обновите инструменты из каталога AZ-Hub · <code>bash install.sh --page-tools</code>"
+            )
         return await show(c, "\n".join(text), kb(rows + [back()]))
     if action not in {cb for _, cb in entries}:
-        return await show(c, "Компонент недоступен.", kb([back()]))
+        return await show(c, "Компонент недоступен.", kb([back("component:list")]))
     if action == "component:home":
         return await home_menu(c)
     if action == "component:page":
@@ -227,7 +226,7 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu):
             "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
             "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
         )
-        rows = [[("🎨 Оформление", "style:menu")]] if owner else []
+        rows = [[("🎨 Оформление", "style:menu")]]
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""

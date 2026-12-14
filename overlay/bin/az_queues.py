@@ -27,7 +27,6 @@ def network_lock():
 def unavailable(card):
     """Explain why a single limit cannot cover the whole card."""
     import az_ovpn_speed as ov
-    import az_vless_speed as vl
 
     if card.get("deleting"):
         return "Карточка удаляется."
@@ -41,8 +40,10 @@ def unavailable(card):
             return ("На сервере не включён обработчик скорости OpenVPN. "
                     "Включите его командой az-hub --ovpn-speed enable. "
                     "Настройка вступит в силу после перезапуска экземпляров OpenVPN.")
-    if "vless" in sources and not vl.configured():
-        return "Проверьте настройку ограничения скорости VLESS на сервере."
+    if "vless" in sources:
+        import az_vless_speed as vl
+        if not vl.configured():
+            return "Проверьте настройку ограничения скорости VLESS на сервере."
     if any(s.split("/")[0] not in ("wg", "awg2", "awg3", "awg31") for s in sources - {"openvpn", "vless"}):
         return "Один из протоколов пока не поддерживает ограничение скорости."
     return ""
@@ -52,9 +53,19 @@ def eligible(card):
     return not unavailable(card)
 
 
+def peer_addresses(cache, source, dev, config, identity):
+    # The cache belongs to one locked pass. Validate both the saved and live peer lists.
+    import az_access
+    key = ("wg-addresses", source, dev, config)
+    if key not in cache:
+        cache[key] = az_access.peer_networks(source, dev, config)
+    entries = cache[key]
+    return sorted({az_access.single_address(dev, ref, net, entries)
+                   for ref, net in entries if ref == identity})
+
+
 def selectors(card, interfaces, cache, *, preview=False):
     """Match both the registered key and the live peer. Never infer ownership by name."""
-    import az_access
     reason = unavailable(card)
     if reason:
         raise ValueError(reason)
@@ -84,9 +95,8 @@ def selectors(card, interfaces, cache, *, preview=False):
                 raise ValueError("Интерфейс изменился")
             cache[dev] = ix, source, "\n".join(live)
         ix, origin, peers = cache[dev]
-        refs = {row["ref"]}
-        expected = az_access.networks({source: (dev, text)}, refs)
-        if not expected or origin != source or expected != az_access.networks({source: (dev, peers)}, refs):
+        expected = peer_addresses(cache, source, dev, text, row["ref"])
+        if not expected or origin != source or expected != peer_addresses(cache, source, dev, peers, row["ref"]):
             raise ValueError("Адрес или ключ активного профиля изменился")
         result.extend([dev, ix, version, addr] for _, version, addr in expected)
     rows = [r for r in card["profiles"] if r["source"] == "vless"]
@@ -114,6 +124,118 @@ def store(path, state):
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def boot_targets(groups, interfaces):
+    import az_access
+    limited = {ref: key for key, group in groups.items()
+               if not group.get("deleting") and any(speed.desired(group))
+               for ref in group["refs"]}
+    if not limited:
+        return {}
+    pending = {}
+    for source, (dev, text) in interfaces.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", dev):
+            raise ValueError("Неизвестный интерфейс")
+        entries = az_access.peer_networks(source, dev, text, limited)
+        for ref, net in entries:
+            if ref in limited:
+                target = az_access.single_address(dev, ref, net, entries)
+                pending.setdefault(limited[ref], []).append(target)
+    return pending
+
+
+def boot_start(groups):
+    """Hold only configured WG addresses until their first verified queue."""
+    import az_clients
+    if not any(any(speed.desired(g)) for g in groups.values()):
+        return 0
+    interfaces = {}
+    az_clients.inspect(Path("/"), interfaces=interfaces)
+    pending = boot_targets(groups, interfaces)
+    if not pending:
+        return 0
+    with network_lock():
+        marker = speed.DIRECTORY / "boot.json"
+        if marker.exists():
+            raise ValueError("Проверка скорости уже началась")
+        name = "azh_boot_" + secrets.token_hex(12)
+        tag = "AZ-Hub-start-" + secrets.token_hex(16)
+        lines = [f'create table inet {name} {{ comment "{tag}"; }}']
+        families = []
+        for chain, priority in (("prerouting", -310), ("postrouting", -150)):
+            lines.append(f"add chain inet {name} {chain} {{ type filter hook {chain} priority {priority}; }}")
+        for version, family in ((4, "ip"), (6, "ip6")):
+            elements = boot_elements(pending.values(), version)
+            if not elements:
+                continue
+            families.append(version)
+            lines.append(f"add set inet {name} hold{version} {{ type ifname . ipv{version}_addr; }}")
+            lines.append(f"add element inet {name} hold{version} {{ {elements} }}")
+            for chain, selector, field in (("prerouting", "iifname", "saddr"),
+                                            ("postrouting", "oifname", "daddr")):
+                lines.append(f"add rule inet {name} {chain} {selector} . {family} {field} @hold{version} drop")
+        store(marker, dict(table=name, tag=tag, families=families, pending=pending))
+        try:
+            speed.run("nft", "-f", "-", data="\n".join(lines)+"\n")
+        except ERRORS:
+            marker.unlink(missing_ok=True)
+            raise
+    return len(pending)
+
+
+def boot_elements(rows, version):
+    elements = set()
+    for targets in rows:
+        for dev, family, address in targets:
+            if family != version:
+                continue
+            ip = ipaddress.ip_address(address)
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", dev) or ip.version != version:
+                raise ValueError("Неверная запись адреса при загрузке")
+            elements.add(f'"{dev}" . {ip}')
+    return ", ".join(sorted(elements))
+
+
+def boot_release(waiting, current=None):
+    """Release verified queues in batches. Never time out into an unshaped connection."""
+    marker = speed.DIRECTORY / "boot.json"
+    if not marker.exists():
+        return
+    state = json.loads(marker.read_bytes())
+    name, tag = state["table"], state["tag"]
+    if not (re.fullmatch(r"azh_boot_[0-9a-f]{24}", name) and
+            re.fullmatch(r"AZ-Hub-start-[0-9a-f]{32}", tag)):
+        raise ValueError("Сменилась таблица запуска")
+    pending = state["pending"]
+    keep = {}
+    for key in pending.keys() & waiting:
+        # Never retain an address that has changed owner since boot.
+        rows = [r for r in pending[key] if current is None or tuple(r) in current.get(key, ())]
+        if rows:
+            keep[key] = rows
+    if keep == pending:
+        return
+    if "table inet " + name not in speed.run("nft", "list", "tables").splitlines():
+        marker.unlink()
+        raise ValueError("Таблица запуска удалена во время восстановления")
+    if f'comment "{tag}"' not in speed.run("nft", "-t", "list", "table", "inet", name):
+        raise ValueError("Чужая таблица запуска")
+    if not keep:
+        speed.run("nft", "delete", "table", "inet", name)
+        marker.unlink()
+        return
+    # Replacing set contents atomically also survives a crash before storing the marker.
+    lines = []
+    for version in state["families"]:
+        if version not in (4, 6):
+            raise ValueError("Некорректное семейство адресов")
+        lines.append(f"flush set inet {name} hold{version}")
+        elements = boot_elements(keep.values(), version)
+        if elements:
+            lines.append(f"add element inet {name} hold{version} {{ {elements} }}")
+    speed.run("nft", "-f", "-", data="\n".join(lines)+"\n")
+    store(marker, dict(state, pending=keep))
 
 
 def filters(dev, direction):
@@ -269,13 +391,37 @@ def memory_guard():
         raise ValueError("Недостаточно свободной памяти для новой очереди скорости")
 
 
+def download_rtt(targets, rate):
+    """Allow more burst headroom on slow Xray downloads, not on shared WG queues."""
+    if 0 < rate <= 2 and targets and all(target[0] == speed.VLESS_DEV for target in targets):
+        return 300
+    return 100
+
+
+def tune_download(key, state, endpoint, targets, rate):
+    """Migrate only CAKE instances we own. Never replace a live queue."""
+    target = download_rtt(targets, rate)
+    if state.get("download_rtt", 100) == target:
+        return
+    dev, _, handle, _ = endpoint
+    if dev != "azhd" + key[:11] or handle != "1337:":
+        return
+    # Revalidate ownership and type immediately before a live change.
+    speed.current(endpoint)
+    speed.run("tc", "qdisc", "change", "dev", dev, "root", "handle", handle,
+              "cake", "rtt", f"{target}ms")
+    state["download_rtt"] = target
+    store(file(key), state)
+
+
 def provision(card, targets, pair, *, smooth=False):
     memory_guard()
     key = card["id"]
     path = file(key)
     if path.exists() or (speed.DIRECTORY / path.name).exists():
         raise ValueError("Старая привязка скорости ещё не снята")
-    state = dict(links={}, rules=[], selectors=targets, profiles=speed.identity(card))
+    state = dict(links={}, rules=[], selectors=targets, profiles=speed.identity(card),
+                 download_rtt=download_rtt(targets, pair[0]))
     store(path, state)
     try:
         for side, value in zip(("down", "up"), pair):
@@ -292,7 +438,8 @@ def provision(card, targets, pair, *, smooth=False):
             speed.run("ip", "link", "set", name, "up")
             rate = ["unlimited"] if smooth or not value else ["bandwidth", f"{value}mbit"]
             speed.run("tc", "qdisc", "add", "dev", name, "root", "handle", "1337:", "cake",
-                      *rate, "besteffort", "flows", "split-gso")
+                      *rate, "besteffort", "flows", "split-gso",
+                      *(["rtt", "300ms"] if side == "down" and state["download_rtt"] == 300 else []))
         down, up = (state["links"][k][0] for k in ("down", "up"))
         add_rules(key, state, targets)
         speed.publish(card, down, up)
@@ -371,11 +518,12 @@ def sync(groups, cards, interfaces, *, only=None):
     active = {k for k, g in groups.items() if az_clients.needs_speed(g) and not g.get("deleting")}
     owned = {f.stem for f in (directory / "owned").glob("*.json")}
     if only is None and len(active) > 1:
-        import az_vless_speed
         rows = [r for key in active for r in cards.get(key, {}).get("profiles", [])
                 if r["source"] == "vless" and r["ref"] in groups[key]["refs"]]
         try:
-            az_vless_speed.prepare_many(rows, cache)
+            if rows:
+                import az_vless_speed
+                az_vless_speed.prepare_many(rows, cache)
         except ERRORS:
             cache.pop("vless", None)  # Verify individual cards below.
     filters_cache = {}
@@ -419,6 +567,8 @@ def sync(groups, cards, interfaces, *, only=None):
                             speed.apply(endpoints, speed.rates(endpoints), pair)
                         elif tuple(speed.current(e, snapshot) for e in endpoints) != pair:
                             changes[key] = endpoints, pair
+                        if old == targets:
+                            tune_download(key, state, endpoints[0], targets, pair[0])
                         if kept != targets:
                             # Allow all previous owners to retire these IPs first.
                             moved[key] = (card, targets)
@@ -439,11 +589,21 @@ def sync(groups, cards, interfaces, *, only=None):
                 errors.add(key)
         except ERRORS:
             errors.add(key)
+    boot = only is None and (directory / "boot.json").exists()
+    waiting = set(pending)
+    if boot:
+        boot_release(waiting | errors, boot_targets(groups, interfaces))
     for key, args in pending.items():
         try:
             provision(*args)
         except ERRORS:
             errors.add(key)
+        if boot:
+            waiting.remove(key)
+            if waiting and len(waiting) % 8 == 0:
+                boot_release(waiting | errors)
+    if boot:
+        boot_release(errors)
     # The card must not report a healthy limit when only a subset was verified.
     for key in (active if only is None else active & only):
         try:

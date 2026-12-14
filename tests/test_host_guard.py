@@ -3,7 +3,6 @@ import os
 import contextlib
 import io
 import tempfile
-import subprocess
 import sys
 import unittest
 from pathlib import Path

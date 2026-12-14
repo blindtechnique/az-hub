@@ -87,7 +87,7 @@ async def device_card(card, did, device, presence):
             last = max(recent, key=lambda a: (bool(a.get("live")), a.get("seen") or 0))
             when = "сейчас" if last.get("live") else card_age(last.get("seen") or 0, int(time.time()))
             lines.append(html.escape(" · ".join(filter(None, [last["ip"], last.get("location"), when]))))
-        rows.append([(row["label"], f"hub:open:{key}:{row['ref'][:20]}")])
+        rows.append([(row["label"], f"hub:dopen:{key}:{row['ref'][:20]}")])
         if row["service"] == "vless":
             mode = row.get("hwid")
             binding = {"bound": "привязан", "waiting": "ожидается первый запрос"}.get(mode, "выключен")

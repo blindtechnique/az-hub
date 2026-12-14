@@ -73,6 +73,31 @@ class Speed(unittest.TestCase):
         self.apply(self.ref)
         self.assertEqual(self.calls, [])
 
+    def test_cake_tuning_only_on_slow_owned_vless_downloads(self):
+        target = [[vl.DEV, 42, 4, "10.5.0.4"]]
+        wg = ["vpn", 55, 4, "10.3.0.4"]
+        self.assertEqual(q.download_rtt(target, 2), 300)
+        for targets, rate in (([wg], 2), (target + [wg], 1), (target, 0), (target, 10), ([], 2)):
+            self.assertEqual(q.download_rtt(targets, rate), 100)
+        key = "a"*20
+        endpoint = ("azhd"+key[:11], 45, "1337:", "az-hub:"+key+":down")
+        state = {}
+        with patch.object(q.speed, "run") as run, patch.object(q, "store") as store, patch.object(q.speed, "current") as check:
+            q.tune_download(key, state, ("other", *endpoint[1:]), target, 2)
+            run.assert_not_called()
+            check.side_effect = ValueError()
+            with self.assertRaises(ValueError):
+                q.tune_download(key, state, endpoint, target, 2)
+            run.assert_not_called()
+            check.side_effect = None
+            q.tune_download(key, state, endpoint, target, 2)
+            q.tune_download(key, state, endpoint, target, 2)
+            run.assert_called_once_with("tc", "qdisc", "change", "dev", endpoint[0], "root",
+                                        "handle", "1337:", "cake", "rtt", "300ms")
+            store.assert_called_once()
+            q.tune_download(key, state, endpoint, target, 5)
+            self.assertEqual(run.call_args.args[-1], "100ms")
+
     def test_reuse_name_never_inherits_retired_address(self):
         self.apply(self.ref)
         self.c["users"]["alice"] = p.new_user()
@@ -194,6 +219,45 @@ class Speed(unittest.TestCase):
                 run.side_effect = None
                 vl.prepare_many(rows, {})
                 self.assertEqual(run.call_count, 2)
+
+    def test_full_pool_stops_before_new_rules(self):
+        slots = {str(i): i for i in range(3,255)}
+        snap = (5, [], set(), slots, {})
+        with patch.object(vl, "prepare") as prep:
+            for preview in (True, False):
+                with self.assertRaisesRegex(ValueError, "252"):
+                    vl.targets([dict(ref=self.ref, name="alice")], {"vless":snap}, preview=preview)
+            prep.assert_not_called()
+
+    def test_recover_interrupted_batch_without_touching_previous_owner(self):
+        c = self.c
+        original = dict(tag="lab", revision=net.revision(c), speed_slots={"old":3})
+        self.owner.write_text(json.dumps(original))
+        journal = net.speed_journal()
+        journal.write_text(json.dumps(dict(tag="lab", start=4, end=5, tables=dict(rules="ok", fence="ok"))))
+        old = [p.addr(c, m, 3) for m in p.MODES]
+        new = [p.addr(c, m, 4) for m in p.MODES]
+        rows = [dict(local=a, prefixlen=32, label=net.SPEED_LABEL) for a in old+new]
+        writes = []
+        def kernel(*args, **kw):
+            if "addr" in args and "show" in args:
+                return json.dumps([dict(addr_info=rows)])
+            if "set" in args:
+                return json.dumps(dict(nftables=[dict(set=dict(elem=old+new))]))
+            if "-t" in args:
+                return "ok"
+            writes.append(kw.get("data") or args[-3])
+        with patch.object(net, "owned", return_value=(True,)*4), patch.object(net, "run", kernel):
+            rows[-1]["label"] = "foreign"
+            with self.assertRaisesRegex(ValueError, "Посторонний"):
+                net.recover_speed(c)
+            self.assertFalse(writes)
+            self.assertTrue(journal.exists())
+            rows[-1]["label"] = net.SPEED_LABEL
+            net.recover_speed(c)
+            net.recover_speed(c)
+        self.assertEqual(writes, [net.speed_elements("delete", sorted(new)), *(a+"/32" for a in new)])
+        self.assertEqual(json.loads(self.owner.read_bytes()), original)
 
     def test_foreign_outbound_never_used(self):
         self.out["azhub-3-vpn"] = dict(tag="azhub-3-vpn",senderSettings=dict(via="10.0.0.1"))

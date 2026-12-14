@@ -265,8 +265,7 @@ class ProfileDelivery:
             qr = base + ".conf.png"
             rc, elog, uri = await bot_jobs.finish_in_thread(self.run_export, conf, os.path.basename(base), os.path.dirname(conf))
             if rc != 0 and not os.path.exists(qr) and uri is None:
-                hint = ("нет модуля QR — выполните: "
-                        "<code>/opt/antizapret-awg/venv/bin/pip install segno</code>"
+                hint = ("Проверьте окружение бота и повторите установку через AZ Hub."
                         if "ModuleNotFoundError" in elog or "ImportError" in elog else "")
                 await self.bot.send_message(
                     chat, f"⚠️ {label}: QR/URI не сгенерированы. {hint}\n"

@@ -350,6 +350,30 @@ class Console(unittest.TestCase):
                 self.assertRaises(ValueError):
             pr.edit_list(self.root,"include-hosts")
         self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4","0"]):
+            self.assertFalse(pr.edit_list(self.root,"include-hosts"))
+        self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"approve",return_value=False) as ask:
+            pr.edit_list(self.root,"include-hosts")
+            self.assertEqual(ask.call_args.args[0],path.name)
+            self.assertIn("строки · 1",ask.call_args.args[1][0])
+        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"confirm",return_value=True), \
+             patch.object(ui.time,"monotonic",side_effect=[1,122]), self.assertRaises(ValueError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        path.write_text("before.example\n")
+        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"approve",side_effect=changed), \
+             self.assertRaises(ValueError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4","1"]), patch.object(pr.os,"replace",side_effect=OSError), \
+             self.assertRaises(OSError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4","1"]):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_bytes(),b"")
+        self.assertEqual(path.stat().st_mode & 0o777,0o640)
         (stock/"openvpn-dco.sh").touch()
         with patch("builtins.input",side_effect=["1","2","0","0"]), patch.object(pr,"job") as job:
             pr.openvpn(self.root)

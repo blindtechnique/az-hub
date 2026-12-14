@@ -37,6 +37,7 @@ def identity(card):
 
 
 DIRECTORY = Path("/run/az-hub/speed")
+VLESS_DEV = "azvl-host"
 
 
 def publish(card, down, up):
@@ -287,8 +288,11 @@ def change(root, card, value, confirm, groups, interfaces, save):
     old = rates(endpoints) if endpoints else policy(stored) if stored else (0, 0)
     token = hashlib.sha256(json.dumps([card["revision"], endpoints, old, target, targets, stored, managed]).encode()).hexdigest()
     if not confirm:
-        return dict(confirm=token, profiles=[r["ref"] for r in card["profiles"]],
+        plan = dict(confirm=token, profiles=[r["ref"] for r in card["profiles"]],
                     down=target[0], up=target[1], id=key)
+        if target[0] and not managed and any(r.get("source") == "vless" for r in card["profiles"]):
+            plan["warning"] = "Первый лимит VLESS действует на новые соединения. Для уже открытых переподключите клиент."
+        return plan
     if token != confirm:
         raise ValueError("Состав карточки или скорость изменились. Откройте карточку заново.")
     if target[0]:

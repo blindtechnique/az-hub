@@ -13,8 +13,12 @@ class Transport(Local):
         super().__init__()
         self.started = asyncio.Event()
         self.resume = asyncio.Event()
+        self.late = False
 
     async def make_request(self, bot, method, timeout=None):
+        if method.__api_method__ == "answerCallbackQuery" and self.late:
+            self.late = False
+            raise b.TelegramBadRequest(method=method, message="Bad Request: query is too old and response timeout expired or query ID is invalid")
         if method.__api_method__ == "getChat":
             return SimpleNamespace(username={43: "second", 44: "third"}[method.chat_id])
         result = await super().make_request(bot, method, timeout)
@@ -113,7 +117,9 @@ async def main(root):
 
         async def vless(*args):
             if args == ("list", "--all"):
-                return {"demo": dict(expires=0, pages=True)}
+                return {"demo": dict(expires=0, pages=True, file_transports=["tcp"])}
+            if args == ("settings",):
+                return {"base": "https://example.org", "app_subscriptions": True, "port": 443}
             if args == ("online", "demo"):
                 return dict(online=False, addresses=[])
             if args == ("prepare", "renew", "demo", "42", "7"):
@@ -131,6 +137,14 @@ async def main(root):
                 assert buttons()["Открыть карточку"] == "hub:card:merged"
             await feed(buttons()["⬅️ Назад"])
             assert "vl:download:demo" in buttons().values()
+            await feed(buttons()["📥 Скачать конфиг"])
+            await feed(buttons()["Все конфиги"])
+            for expected in ("vl:download:demo", "vl:user:demo", "hub:protocols:merged"):
+                assert buttons()["⬅️ Назад"] == expected, buttons()
+                if not expected.startswith("hub:"):
+                    transport.late = expected == "vl:user:demo"
+                    await feed(expected, markup=transport.calls[-1].reply_markup)
+                    assert not transport.late
             await feed(buttons()["📅 Срок VLESS"])
             await feed("7", text=True)
             await feed(buttons()["Подтвердить в течение 2 минут"], markup=transport.calls[-1].reply_markup)
@@ -267,6 +281,25 @@ async def main(root):
                 assert buttons()["⬅️ Назад"] == layer
                 await feed(buttons()["⬅️ Назад"])
                 assert buttons()["⬅️ Назад"] == "component:list"
+            with patch.object(b.antizapret_settings, "CONFIG", root):
+                listing = root / "include-hosts.txt"
+                listing.write_text("demo.example\n")
+                await feed("azcfg:clear:include-hosts")
+                confirm = buttons()["🗑 Подтвердить очистку"]
+                assert listing.read_bytes()
+                await feed(buttons()["Отмена"])
+                await feed(confirm)
+                assert listing.read_bytes()
+                await feed("azcfg:clear:include-hosts")
+                stale = buttons()["🗑 Подтвердить очистку"]
+                transport.late = True
+                await feed(stale)
+                assert listing.read_bytes() and "Кнопка устарела" in transport.calls[-1].text
+                await feed(stale)
+                assert listing.read_bytes()
+                await feed("azcfg:clear:include-hosts")
+                await feed(buttons()["🗑 Подтвердить очистку"])
+                assert not listing.read_bytes()
             await feed("azcfg:add:include-hosts")
             await feed(buttons()["⬅️ Назад"])
             assert buttons()["⬅️ Назад"] == "component:list" and not b._azcfg_edit

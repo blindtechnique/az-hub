@@ -1,0 +1,47 @@
+"""Offline integration test. AZ_BOT_WHEELS must contain the pinned wheels."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    if not os.environ.get("AZ_BOT_WHEELS"):
+        sys.exit("Укажите AZ_BOT_WHEELS с проверенными пакетами")
+    with tempfile.TemporaryDirectory() as work:
+        base = Path(work)
+        dest = base / "installed"
+        helper = base / "overlay/bin/az_bot_runtime.py"
+        for folder in ("overlay/bin", "vless", "bot"):
+            (base / folder).mkdir(parents=True)
+            for module in (ROOT / folder).glob("*.py"):
+                shutil.copyfile(module, base / folder / module.name)
+        shutil.copyfile(ROOT / "bot/requirements.txt", base / "bot/requirements.txt")
+        lock = base / "bot/requirements.txt"
+        cmd = [sys.executable, "-IB", helper, dest]
+        env = dict(os.environ, PIP_NO_INDEX="1", PIP_NO_CACHE_DIR="1")
+        old = Path(sp.check_output(cmd, env=env, text=True).strip())
+        assert old.is_file()
+        assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
+        original = lock.read_text()
+        lock.write_text(re.sub(r"(?<=sha256:)[0-9a-f]{64}", "0"*64, original, count=1))
+        failure = sp.run(cmd, env=env, capture_output=True, text=True)
+        assert failure.returncode and "hashes" in failure.stderr.lower(), failure.stderr
+        assert [p for p in (dest / "bot-envs").iterdir() if p.is_dir()] == [old.parents[1]]
+        lock.write_text(original + "\n# next revision\n")
+        new = Path(sp.check_output(cmd, env=env, text=True).strip())
+        assert old != new
+        for python in (new, old):
+            sp.run([python, "-IB", "-c", "import aiogram,segno"], check=True)
+        lock.write_text(original)
+        assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
+        print("Pinned bot runtime, offline install, failed hash, upgrade and rollback OK")
+
+
+if __name__ == "__main__":
+    main()

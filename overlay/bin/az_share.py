@@ -194,7 +194,20 @@ def formats(row):
     return (row["service"],), tuple(MODES) if origin == "vless" else ("az", "vpn")
 
 
-def choices(root, card, pages, issues):
+def vless_mode(page, issued, disabled):
+    """The scope identifies a stable URL. The live feed may grant less."""
+    modes = {row[2] for field in ("choices", "combined") for row in page.get(field, [])}
+    if not modes or not modes.issubset(MODES):
+        return None
+    if "both" in modes:
+        modes = {"az", "vpn"}
+    # Fail closed while the feed still contains the just-disabled mode.
+    if modes.intersection(disabled) or (issued != "both" and modes != {issued}):
+        return None
+    return "both" if len(modes) == 2 else next(iter(modes))
+
+
+def choices(root, card, pages, issues, *, live=None):
     result = {}
     disabled = card.get("access", {}).get("disabled_modes", [])
     for row in card["profiles"]:
@@ -206,11 +219,16 @@ def choices(root, card, pages, issues):
         for fmt in formats_here:
             for mode in modes:
                 # Keep resolving old grants, but don't grant a disabled mode on a new URL.
-                if mode in disabled or (mode == "both" and disabled):
+                if mode in disabled:
                     continue
                 try:
-                    digest, _, _ = source(root, row, fmt, mode, pages)
+                    digest, content, _ = source(root, row, fmt, mode, pages)
+                    actual = vless_mode(content, mode, disabled) if fmt == "vless" else mode
                 except ERRORS:
+                    continue
+                if live is not None and actual:
+                    live[row["ref"], fmt, mode, digest] = actual
+                if actual != mode:
                     continue
                 label = {"wg":"WireGuard", "am":"AmneziaWG 1.5", "ovpn":"OpenVPN",
                          "vless":"VLESS"}.get(fmt, row["label"].split(" · ")[0])
@@ -365,6 +383,25 @@ def variant(raw, preset, params):
     return ("\n".join(lines) + "\n\n[Peer]" + peer).encode()
 
 
+def visible_labels(grant, live, policies):
+    labels = []
+    for item in grant.get("items", []):
+        ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
+        actual = live.get((ref, fmt, mode, item["digest"]))
+        if not actual or (fmt != "vless" and not downloads(
+                item, grant.get("standalone", False), policies.get(ref))):
+            continue
+        label = item["label"]
+        if actual != mode:
+            label = label.rsplit(" · ", 1)[0] + " · " + MODES[actual]
+        if fmt in AWG_FORMATS:
+            apps = delivery_apps(item, grant.get("standalone", False), policies.get(ref))
+            if len(apps) == 1:
+                label += " · " + ("AmneziaVPN" if "amnezia" in apps else "AmneziaWG")
+        labels.append(label)
+    return labels
+
+
 def issue(root, groups, card, op, arg, confirm, issues):
     key = card["id"]
     group = groups.get(key, {})
@@ -390,17 +427,24 @@ def issue(root, groups, card, op, arg, confirm, issues):
         if op == "link":
             require(old, "Сначала создайте страницу")
             return dict(url=base + "/" + old["token"], name=card["name"])
-        available = choices(root, card, pages, issues)
+        live = {} if op == "options" else None
+        available = {} if registry.closed(group) else choices(root, card, pages, issues, live=live)
         policies = group.get("wg_delivery", {})
         available = {k:v for k,v in available.items() if v["fmt"] not in WG_FORMATS
                      or delivery_apps(v, standalone, policies.get(v["ref"]))}
         if op == "options":
+            scopes_by_ref = {}
+            for token, item in available.items():
+                if item["fmt"] == "vless":
+                    scopes_by_ref.setdefault(item["ref"], []).append(token)
             return dict(options={k:v["label"] for k,v in available.items()}, shared=bool(old),
+                        vless_groups=[ids for ids in scopes_by_ref.values() if len(ids) > 1],
                         awg_options=[k for k,v in available.items() if standalone and v["fmt"] in AWG_FORMATS],
                         awg_allowed={k:sorted(delivery_apps(v, standalone, policies[v["ref"]]))
                                      for k,v in available.items() if v["fmt"] in AWG_FORMATS and v["ref"] in policies},
                         awg_apps=next((v.get("awg_apps", "both") for v in (old or {}).get("items", [])
                                        if v["fmt"] in AWG_FORMATS), "both"),
+                        visible=visible_labels(old or {}, live, policies),
                         current=[v["label"] for v in old["items"]] if old else [])
         ids, sep, apps = arg.partition(":")
         apps = apps if sep else "both"
@@ -561,13 +605,9 @@ def resolve(root, token, standalone=False, *, groups=None):
                     return filename, content
                 if fmt == "vless":
                     bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined") if k in content}
-                    # The registry can lead Xray by one sync interval. Don't serve
-                    # an old dual-mode bundle until the restricted feed is ready.
-                    if disabled and mode == "both":
-                        mode = "az" if "vpn" in disabled else "vpn"
-                        links = bundle["choices"] + bundle.get("combined", [])
-                        if not links or any(row[2] != mode for row in links):
-                            continue
+                    mode = vless_mode(bundle, mode, disabled)
+                    if not mode:
+                        continue
                     if row.get("hwid"):
                         bundle["hwid"] = True
                 else:

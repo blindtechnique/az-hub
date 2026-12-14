@@ -1,5 +1,4 @@
 """Local-only Telegram, SQLite, journal and client registry fixtures."""
-import asyncio
 import json
 from pathlib import Path
 import tempfile
@@ -47,6 +46,43 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
     def rows(self, table):
         with self.tasks.connect() as db:
             return [tuple(r) for r in db.execute("SELECT * FROM "+table)]
+
+    async def test_menu_routes_for_all_roles_and_installations(self):
+        bot_updates.write_json(self.root/".bot-superadmins.json", dict(owner=42, ids=[77]))
+
+        def targets(markup):
+            values = [b.callback_data for row in markup.inline_keyboard for b in row]
+            self.assertEqual(len(values), len(set(values)))
+            self.assertTrue(all(0 < len(value.encode()) <= 64 for value in values))
+            return set(values)
+
+        for standalone in (False, True):
+            inventory = bot.bot_components.Inventory(
+                standalone=standalone, awg2=not standalone, third_version="" if standalone else "3.1",
+                parallel31=False, vless=True, hub=True, page=True, page_configured=True,
+                home=True, wireguard=not standalone, openvpn=not standalone)
+            with (patch.object(bot, "standalone_vless", return_value=standalone),
+                  patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "component_bundle", return_value=Path(__file__)),
+                  patch.object(bot, "component_inventory", return_value=inventory)):
+                for uid in (42, 77, 99):
+                    full = uid in (42, 77)
+                    home = targets(bot.main_menu(uid))
+                    self.assertTrue({"clients:menu", "notify:menu", "archive:save"} <= home)
+                    self.assertEqual("upd:menu" in home, full)
+                    self.assertEqual("archive:restore" in home, full)
+                    self.assertEqual("component:list" in home, full or not standalone)
+                    if "component:list" not in home:
+                        continue
+                    await self.click(uid, "component:list")
+                    actions = targets(self.show.await_args.args[2])
+                    self.assertIn("menu:main", actions)
+                    self.assertNotIn("vl:menu", actions)
+                    if full:
+                        self.assertIn("vl:settings", actions)
+                    else:
+                        self.assertEqual(actions, {"azcfg:menu", "menu:main"})
+                        self.assertFalse(any(bot.requires_manager(a) for a in home | actions))
 
     async def test_roles_and_revocation(self):
         owner = await self.click(42, "notify:menu")

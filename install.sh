@@ -58,9 +58,9 @@
 #   --migrate          миграция со старых режимов replace/keep на parallel
 #                      (ключи клиентов сохраняются, конфиги нужно раздать заново)
 #   --install-bot [T A]  доустановить Telegram-бот ПОСЛЕ установки слоя.
-#                      Токен и chat_id можно передать аргументами или ввести
-#                      интерактивно. Повторный запуск обновляет токен/админов.
-#   --bot-token X      токен бота для --install-bot без интерактива
+#                      Введите токен скрыто или используйте --bot-token-stdin.
+#   --bot-token-stdin  прочитать одну строку со стандартного ввода для --install-bot
+#   --bot-token X      прежний способ. Токен может быть виден в списке процессов.
 #   --bot-admins X     chat_id админов через запятую. Сам по себе, без
 #                      --install-bot, меняет ТОЛЬКО список админов и
 #                      перезапускает бота — переустановка не нужна.
@@ -173,7 +173,7 @@ CLI_PRESET=""; CLI_TEMPLATE=""; CLI_FP=""; CLI_PORTS=""
 CLI_PRESET3=""; CLI_TEMPLATE3=""; CLI_PORTS3=""
 # какие версии протокола поднимать: 2 | 3 | both
 CLI_AWG_VER=""
-CLI_BOT_TOKEN=""; CLI_BOT_ADMINS=""
+CLI_BOT_TOKEN=""; CLI_BOT_ADMINS=""; BOT_TOKEN_STDIN=0
 
 # ── самозагрузка (curl|bash): клонируем и re-exec, с защитой от зацикливания ──
 SELF="${BASH_SOURCE[0]:-$0}"
@@ -235,7 +235,10 @@ while [ $# -gt 0 ]; do
             if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then CLI_BOT_ADMINS="$1"; shift; fi ;;
         --remove-bot) REMOVE_BOT=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
-        --bot-token) CLI_BOT_TOKEN="$2"; shift 2 ;;
+        --bot-token-stdin) BOT_TOKEN_STDIN=1; shift ;;
+        --bot-token)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "Не указан токен" >&2; exit 2; }
+            CLI_BOT_TOKEN="$2"; shift 2 ;;
         --bot-admins) CLI_BOT_ADMINS="$2"; shift 2 ;;
         --awg-ports) CLI_PORTS="${2:-}"; [[ -n "$CLI_PORTS" ]] || { echo "--awg-ports требует два порта" >&2; exit 2; }; shift 2 ;;
         --awg3-ports) CLI_PORTS3="${2:-}"; [[ -n "$CLI_PORTS3" ]] || { echo "--awg3-ports требует два порта" >&2; exit 2; }; shift 2 ;;
@@ -269,6 +272,19 @@ while [ $# -gt 0 ]; do
         *) echo "Неизвестный флаг: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ "$BOT_TOKEN_STDIN" == 1 ]]; then
+    if [[ "$INSTALL_BOT" != 1 || -n "$CLI_BOT_TOKEN" ]]; then
+        echo "Используйте --bot-token-stdin только с --install-bot и без токена в аргументах." >&2
+        exit 2
+    fi
+    if [[ "$PLAN" == 0 ]]; then
+        IFS= read -rs CLI_BOT_TOKEN || [[ -n "$CLI_BOT_TOKEN" ]] || { echo "Нет токена на stdin" >&2; exit 2; }
+        [[ "$CLI_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { echo "Неверный формат токена" >&2; exit 2; }
+    fi
+elif [[ -n "$CLI_BOT_TOKEN" ]]; then
+    echo "Токен в аргументах виден в списке процессов. Используйте скрытый ввод или --bot-token-stdin." >&2
+fi
 
 [ "$(id -u)" = 0 ] || { echo "Запускать под root (sudo)"; exit 1; }
 log() { printf '\033[1;35m[install]\033[0m %s\n' "$*"; }
@@ -732,6 +748,8 @@ PY
     else
         mkdir -p "$(dirname "$STATE")"
     fi
+    # Keep interactive credentials in this shell until the verified bot is deployed.
+    if [[ -n "$BOT_TOKEN" ]]; then CLI_BOT_TOKEN="$BOT_TOKEN"; fi
     cat > "$STATE" <<EOF
 AWG_PRESET='$PRESET'
 AWG_TEMPLATE='$TEMPLATE'
@@ -739,7 +757,7 @@ AWG_PRESET3='$PRESET3'
 AWG_TEMPLATE3='$TEMPLATE3'
 AWG_FP='$FP'
 AWG_BOT_INSTALL='$BOT_INSTALL'
-AWG_BOT_TOKEN='$BOT_TOKEN'
+AWG_BOT_TOKEN=''
 AWG_BOT_ADMINS='$BOT_ADMINS'
 AWG_MTU='$MTU'
 AWG_HOST='$HOST'
@@ -778,11 +796,11 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
         return 2
     fi
     log "Установка бота…"
+    local bot_python
+    bot_python="$(python3 -IB "$REPO_DIR/overlay/bin/az_bot_runtime.py" "$DEST")" || return 1
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
     cp "$REPO_DIR/overlay/bin/"{az_schedule,az_reports,az_console,az_console_info,az_console_card,az_console_delivery,az_console_files,az_console_components,az_console_protocols}.py "$DEST/"
     mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py "$DEST/bot/"
-    [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
-    "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
     # /etc/systemd/system читается всеми, и токен оттуда утекает любому
     # локальному пользователю.
@@ -792,6 +810,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     {
         while IFS= read -r line || [[ -n "$line" ]]; do
             case "$line" in
+                AWG_VENV_PY=*) printf 'AWG_VENV_PY=%s\n' "$bot_python" ;;
                 AWG_BOT_TOKEN=*) printf 'AWG_BOT_TOKEN=%s\n' "$token" ;;
                 AWG_BOT_ADMINS=*) printf 'AWG_BOT_ADMINS=%s\n' "$admins" ;;
                 \#*) continue ;;
@@ -801,7 +820,14 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
         echo "AWG_INSTALL_SH_URL=https://raw.githubusercontent.com/blindtechnique/az-hub/${REPO_BRANCH}/install.sh"
     } > "$envfile"
     mv -f "$envfile" "$DEST/bot.env"
-    cp "$REPO_DIR/bot/awg-bot.service" /etc/systemd/system/awg-bot.service
+    if [ -f "$STATE" ] && grep -q '^AWG_BOT_TOKEN=.' "$STATE"; then
+        sed -i "s/^AWG_BOT_TOKEN=.*/AWG_BOT_TOKEN=''/" "$STATE"
+    fi
+    local unitfile
+    unitfile="$(mktemp /etc/systemd/system/.awg-bot.XXXXXXXX)"
+    sed "s#^ExecStart=/opt/antizapret-awg/venv/bin/python #ExecStart=$bot_python #" "$REPO_DIR/bot/awg-bot.service" > "$unitfile"
+    chmod 644 "$unitfile"
+    mv -f "$unitfile" /etc/systemd/system/awg-bot.service
 
     # если юнит остался от прежней версии — вычищаем из него токен
     if grep -q '^Environment=AWG_BOT_TOKEN=' /etc/systemd/system/awg-bot.service 2>/dev/null; then
@@ -877,7 +903,7 @@ set_bot_admins() {  # set_bot_admins <chat_id через запятую>
 
 setup_bot() {  # вызывается из awg_layer при первичной установке (данные из STATE)
     [ "${AWG_BOT_INSTALL:-0}" = 1 ] || { log "Бот не выбран — пропуск"; return; }
-    local t="${AWG_BOT_TOKEN:-}" a="${AWG_BOT_ADMINS:-}"
+    local t="${CLI_BOT_TOKEN:-}" a="${AWG_BOT_ADMINS:-}"
     # бот мог ставиться позже через --install-bot: тогда в STATE флаг есть,
     # а токена нет — берём действующие значения оттуда, где они реально лежат
     [ -z "$t" ] && t="$(bot_prev AWG_BOT_TOKEN)"
@@ -916,7 +942,7 @@ install_bot_only() {
     fi
     if [ -z "$token" ] || [ -z "$admins" ]; then
         log "❌ Нужны и токен, и chat_id. Примеры:"
-        log "   bash install.sh --install-bot 123456:ABC 111222333"
+        log "   bash install.sh --install-bot --bot-admins 111222333"
         log "   bash install.sh --bot-admins 111222333,444555666   (только админы)"
         exit 2
     fi

@@ -162,7 +162,10 @@ class Plan:
                 self.add(events.dropin(dev), events.settings(dev))
                 self.add(speed.dropin(dev), *(speed.override(p) for p in speed.PROGRAMS))
                 self.ovpn.append(f"openvpn-server@{dev}.service")
-        self.add(speed.HOOK, speed.CLIENT)
+        if not speed.old_hook(speed.HOOK):
+            self.add(speed.HOOK, speed.CLIENT)
+        else:
+            self.add(speed.HOOK)
         self.unit(speed.UNIT + ".socket", speed.LISTENER)
         self.unit(speed.UNIT + "@.service", speed.WORKER)
 
@@ -374,11 +377,35 @@ def active(unit):
     return run("systemctl", "show", "-p", "ActiveState", "--value", unit) in ("active", "activating", "reloading")
 
 
+def check_awg_mode(hub):
+    """Old installs share WireGuard interfaces or redirects with stock AntiZapret."""
+    if not hub.awg:
+        return
+    path = hub.etc / "services.env"
+    require(not path.is_symlink(), "Ссылка вместо services.env")
+    stamp(path)
+    config = backup.awg.env(path)
+    mode = config.get("MODE")
+    if mode == "parallel":
+        return
+    if mode is None and (config.get("AZ_IFACE"), config.get("VPN_IFACE")) == ("antizapret", "vpn"):
+        mode = "replace"
+    require(mode in ("keep", "replace"), "Неизвестная схема AWG. Проверьте services.env")
+    reason = ("AmneziaWG заменяет штатный WireGuard. Изменятся порт и адрес AWG."
+              if mode == "replace" else "AmneziaWG использует порты перенаправления WireGuard. Изменится порт AWG.")
+    raise ValueError(f"Старая установка AWG ({mode}). {reason}\n"
+                     "1. Сохраните вне VPS снимок сервера и текущие конфиги.\n"
+                     "2. В каталоге проекта выполните bash install.sh --migrate и подтвердите переход в parallel.\n"
+                     "3. Проверьте штатный WireGuard. Для продолжения работы AWG выдайте обновлённые конфиги.\n"
+                     "4. Повторите bash install.sh --uninstall --plan. Удаление не начато.")
+
+
 def discover(hub):
     for path in (safe_update.JOURNAL / "pending.json", hub.v.parent / "pending.json",
                  hub.etc / ".restore-in-progress", hub.etc / ".migrate-in-progress",
                  Path("/var/lib/az-hub/recovery/state.json"), SYSTEM / "awg-resume.service"):
         require(not exists(path), f"Сначала завершите установку, обновление или восстановление ({path})")
+    check_awg_mode(hub)
     result = Plan()
     result.common()
     result.awg(hub)
@@ -586,9 +613,10 @@ def apply(plan, folder, hub):
             if workers:
                 run("systemctl", "stop", *workers)
             require(inventory(Path("/")) == plan.clients, "Изменились клиенты после подтверждения")
-            if plan.queues:
+            if plan.queues or (QUEUES.parent / "boot.json").exists():
                 import az_queues
                 with az_queues.network_lock():
+                    az_queues.boot_release(set())
                     for key in plan.queues:
                         az_queues.detach(key)
             require(not list(QUEUES.glob("*.json")), "Изменились очереди скорости")

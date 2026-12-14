@@ -235,12 +235,20 @@ class Grants(unittest.TestCase):
             self.put("etc/antizapret-vless/feed.json",m.build(c,[c["fake"]],None,verify=False)[m.FEED].decode())
         save()
         self.call("attach",arg,plan["confirm"])
-        items = self.call("options")["options"]
+        options = self.call("options")
+        items = options["options"]
+        scope_ids, = options["vless_groups"]
+        self.assertEqual(set(scope_ids), {k for k,label in items.items() if "VLESS" in label})
+        with self.assertRaises(ValueError):
+            self.call("share", ",".join(scope_ids))
         token = self.issue(",".join(k for k,label in items.items() if "WireGuard" in label or "+" in label))
         before = self.page(token)
         self.assertEqual(len(before["bundles"]),2)
         for mode, other in (("vpn","az"),("az","vpn")):
             self.apply("access", "mode-"+mode+"-off")
+            stale = self.call("options")
+            self.assertFalse(any("VLESS" in s for s in stale["visible"]))
+            self.assertFalse(any("+" in s for s in stale["options"].values()))
             # The old broad subscription must disappear even before Xray catches up.
             if other == "az":
                 self.assertEqual(len(self.page(token)["bundles"]),1)
@@ -250,7 +258,12 @@ class Grants(unittest.TestCase):
             save()
             page = self.page(token)
             self.assertEqual(len(page["bundles"]),2 if other == "az" else 1)
-            self.assertFalse(any("+" in s for s in self.call("options")["options"].values()))
+            opts = self.call("options")
+            self.assertTrue(any("+" in s for s in opts["current"]))
+            self.assertEqual([s for s in opts["visible"] if "VLESS" in s],
+                             ["alex · VLESS · " + share.MODES[other]])
+            self.assertFalse(any("+" in s for s in opts["options"].values()))
+            self.assertEqual(len(opts["visible"]), len(page["bundles"]))
             vl, = [b for b in page["bundles"] if "choices" in b]
             self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
             self.apply("access", "mode-"+mode+"-on")
@@ -264,6 +277,9 @@ class Grants(unittest.TestCase):
         pages = {"/"+scope: dict(_ref="ref", _scope=scope, client="alex", expires=0,
                                  choices=[] if scope=="vpn" else [["singbox","tcp","az","scoped"]])
                  for scope in ("az","both","vpn")}
+        row.update(service="vless", label="VLESS")
+        options = share.choices(self.root, dict(profiles=[row]), pages, [])
+        self.assertEqual([s["mode"] for s in options.values()], ["az"])
         for scope in pages:
             digest, content, _ = share.source(self.root, row, "vless", scope[1:], pages)
             self.assertEqual(digest, hub.fingerprint(scope))
@@ -366,6 +382,7 @@ class Grants(unittest.TestCase):
         self.assertEqual(self.cards()[0]["missing"],1)
         available = self.call("options")["options"]
         self.assertEqual(set(available),set(options)-{missing})
+        self.assertEqual(self.call("options")["visible"], list(available.values()))
         with self.assertRaises(ValueError):
             self.call("share",missing)
         kept, = available

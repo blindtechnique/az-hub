@@ -26,6 +26,24 @@ class Uninstall(unittest.TestCase):
         self.plan = u.Plan()
         self.args = SimpleNamespace(rollback=False, plan=False)
 
+    def test_legacy_modes_explain_migration_before_service_inspection(self):
+        hub = u.RemovalHub(self.root)
+        hub.etc.mkdir(parents=True)
+        path = hub.etc / "services.env"
+        with patch.object(u.Plan, "common", side_effect=AssertionError("unexpected service inspection")):
+            for mode in ("keep", "replace", ""):
+                data = (f"MODE={mode}\n" if mode else "") + "AZ_IFACE=antizapret\nVPN_IFACE=vpn\n"
+                path.write_text(data)
+                with self.assertRaisesRegex(ValueError, "(?s)" + (mode or "replace") + ".*--migrate.*--uninstall --plan"):
+                    u.discover(hub)
+                self.assertEqual(path.read_text(), data)
+                self.assertFalse(hub.store.exists())
+            path.write_text("MODE=custom\n")
+            with self.assertRaisesRegex(ValueError, "Неизвестная схема"):
+                u.check_awg_mode(hub)
+            path.write_text("MODE=parallel\n")
+            u.check_awg_mode(hub)
+
     def test_move_only_confirmed_files_and_restore(self):
         template = "awg-quick@.service.d/override.conf"
         data = (ROOT / "overlay/systemd" / template).read_bytes()

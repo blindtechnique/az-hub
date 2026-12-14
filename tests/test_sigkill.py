@@ -15,7 +15,7 @@ import unittest
 
 if sys.argv[1:2] == ["--resume"]:
     sys.path.insert(0, str(Path(sys.argv[2]) / "journal/bin"))
-    import safe_update  # load the journal copy before importing the fixture
+    import safe_update  # noqa: F401 - load the journal copy before importing the fixture
 
 import test_safe_update as fixture
 su = fixture.su

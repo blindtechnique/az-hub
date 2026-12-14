@@ -297,6 +297,7 @@ def down():
     if fence:
         run("nft", "delete", "table", "ip", "azvl_fence")
     OWNER.unlink()
+    speed_journal().unlink(missing_ok=True)
 
 
 def up(c):
@@ -343,6 +344,63 @@ def up(c):
         raise
 
 
+SPEED_TABLES = {"rules": ("inet", "azvl"), "fence": ("ip", "azvl_fence")}
+SPEED_LABEL = PEER + ":azh"
+
+
+def speed_journal():
+    return OWNER.with_suffix(".speed-pending")
+
+
+def speed_elements(op, addresses):
+    return "".join(f"{op} element {fam} {table} speed_ips {{ {', '.join(addresses)} }}\n"
+                   for fam, table in SPEED_TABLES.values())
+
+
+def recover_speed(c):
+    """Undo an interrupted batch before retrying. Never remove an unmarked alias."""
+    journal = speed_journal()
+    if not journal.exists():
+        return
+    tx = json.loads(journal.read_bytes())
+    owner = json.loads(OWNER.read_bytes())
+    require(all(owned()) and tx["tag"] == owner["tag"] and owner["revision"] == revision(c),
+            "Сменился владелец сети VLESS")
+    slots = owner.get("speed_slots", {})
+    start, end = tx["start"], tx["end"]
+    require(3 <= start < end <= 255 and len(slots) + 3 in (start, end),
+            "Изменился пул адресов VLESS")
+    if len(slots) + 3 == end:  # owner was atomically committed
+        require(healthy(c), "Сеть VLESS изменилась")
+        journal.unlink()
+        return
+    pending = {addr(c, m, n) for m in ("az", "vpn") for n in range(start, end)}
+    ns = ("ip", "netns", "exec", NS)
+    link, = json.loads(run(*ns, "ip", "-j", "-4", "addr", "show", "dev", PEER))
+    remove = []
+    for row in link["addr_info"]:
+        if row["local"] in pending:
+            require(row.get("label") == SPEED_LABEL and row["prefixlen"] == 32,
+                    "Посторонний адрес в пуле VLESS")
+            remove.append(row["local"])
+    # Both sets are published in one nft transaction. Verify both before editing.
+    old = {addr(c, m, n) for m in ("az", "vpn") for n in range(3, start)}
+    sets = []
+    for key, table in SPEED_TABLES.items():
+        require(run("nft", "-t", "list", "table", *table) == tx["tables"][key],
+                "Изменены правила VLESS")
+        data = json.loads(run("nft", "-j", "list", "set", *table, "speed_ips"))
+        item, = [r["set"] for r in data["nftables"] if "set" in r]
+        sets.append(set(item.get("elem", [])))
+    require(sets[0] == sets[1] and sets[0] in (old, old | pending), "Изменён набор адресов VLESS")
+    if sets[0] != old:
+        run("nft", "-f", "-", data=speed_elements("delete", sorted(pending)))
+    for address in remove:
+        run(*ns, "ip", "addr", "del", address + "/32", "dev", PEER)
+    require(healthy(c), "Не подтверждено восстановление сети VLESS")
+    journal.unlink()
+
+
 def speed_addresses(c, owner, refs):
     """Allocate monotonically for the lifetime of this veth, including revoked keys."""
     slots = owner.setdefault("speed_slots", {})
@@ -359,19 +417,23 @@ def speed_addresses(c, owner, refs):
         for mode in ("az", "vpn"):
             addresses.append(addr(c, mode, i))
     ns = ("ip", "netns", "exec", NS)
-    tables = {"rules": ("inet", "azvl"), "fence": ("ip", "azvl_fence")}
+    tables = SPEED_TABLES
     before = {k: run("nft", "-t", "list", "table", *t) for k, t in tables.items()}
     added = []
-    def entries(op):
-        return "".join(f"{op} element {fam} {table} speed_ips {{ {', '.join(addresses)} }}\n"
-                       for fam, table in tables.values())
-
+    journal = speed_journal()
+    require(not journal.exists(), "Не завершена выдача адресов VLESS")
+    with tempfile.NamedTemporaryFile(dir=journal.parent, delete=False, mode="w") as f:
+        json.dump(dict(tag=owner.get("tag"), tables=before, start=len(slots)+3-len(new),
+                       end=len(slots)+3), f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, journal)
     published = False
     try:
         for ipaddr in addresses:
-            run(*ns, "ip", "addr", "add", ipaddr + "/32", "dev", PEER)
+            run(*ns, "ip", "addr", "add", ipaddr + "/32", "dev", PEER, "label", SPEED_LABEL)
             added.append(ipaddr)
-        run("nft", "-f", "-", data=entries("add"))
+        run("nft", "-f", "-", data=speed_elements("add", addresses))
         published = True
         for key, table in tables.items():
             owner[key] = run("nft", "list", "table", *table)
@@ -379,7 +441,9 @@ def speed_addresses(c, owner, refs):
         save_owner(owner, "ready")
     except Exception:
         if published:
-            run("nft", "-f", "-", data=entries("delete"))
+            run("nft", "-f", "-", data=speed_elements("delete", addresses))
         for ipaddr in added:
             run(*ns, "ip", "addr", "del", ipaddr + "/32", "dev", PEER)
+        journal.unlink()
         raise
+    journal.unlink()

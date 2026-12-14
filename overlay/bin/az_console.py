@@ -263,6 +263,8 @@ def edit(root, card, op, arg):
     if op == "speed":
         lines.append("Общая скорость · " + speed_label(plan))
         lines.append("Переход займёт несколько секунд.")
+        if plan.get("warning"):
+            lines.append(plan["warning"])
     elif op == "budget":
         lines.append("Новая общая квота · " + quota(plan))
         if arg == "reset":

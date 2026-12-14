@@ -149,6 +149,22 @@ def ensure_timer(root):
 
 def timer_units():
     return {
+        "boot.service": """[Unit]
+Description=AZ Hub temporary WG speed guard
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target az-hub-access.service
+Wants=network-pre.target
+ConditionPathExists=/opt/antizapret-awg/client-registry.json
+ConditionPathExists=/etc/systemd/system/timers.target.wants/az-hub-access.timer
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_clients.py speed-boot
+UMask=0077
+TimeoutStartSec=10
+[Install]
+WantedBy=multi-user.target
+""",
         "service": """[Unit]
 Description=AZ Hub client access
 After=local-fs.target
@@ -176,18 +192,22 @@ def install_timer(directory):
         path = directory / (UNIT + "." + ext)
         if path.is_symlink() or (path.exists() and path.read_text() != body):
             raise ValueError("Конфликт службы " + path.name)
+    for ext, body in units.items():
+        path = directory / (UNIT + "." + ext)
         if not path.exists():
             installed = False
             with path.open("x") as f:
                 f.write(body)
     if installed:
         try:
+            run("systemctl", "is-enabled", UNIT + ".boot.service")
             run("systemctl", "is-enabled", UNIT + ".timer")
             run("systemctl", "is-active", UNIT + ".timer")
             return
         except ValueError:
             pass
     run("systemctl", "daemon-reload")
+    run("systemctl", "enable", UNIT + ".boot.service")
     run("systemctl", "enable", "--now", UNIT + ".timer")
 
 
@@ -195,27 +215,35 @@ def wake():
     run("systemctl", "start", "--no-block", UNIT + ".service")
 
 
+def peer_networks(source, iface, text, blocked=()):
+    entries = []
+    for section in re.split(r"(?im)^\s*\[peer\]\s*(?:#.*)?$", text)[1:]:
+        pairs = re.findall(r"(?im)^[ \t]*(publickey|allowedips)[ \t]*=[ \t]*([^#\n]+)", section)
+        keys = [v.strip() for k,v in pairs if k.lower() == "publickey"]
+        addresses = [a.strip() for k,v in pairs if k.lower() == "allowedips" for a in v.split(",")]
+        if len(keys) != 1:
+            raise ValueError("Неоднозначный ключ " + iface)
+        ref = registry.fingerprint(source, keys[0])
+        if ref in blocked and not addresses:
+            raise ValueError("Нет адреса " + iface)
+        entries.extend((ref, ipaddress.ip_network(a, strict=False)) for a in addresses)
+    return entries
+
+
+def single_address(iface, ref, net, entries):
+    if net.num_addresses != 1 or any(other != ref and n.version == net.version and n.overlaps(net)
+                                     for other, n in entries):
+        raise ValueError("Пересечение адресов " + iface)
+    return iface, net.version, str(net.network_address)
+
+
 def networks(interfaces, blocked):
     targets = set()
     for source, (iface, text) in interfaces.items():
-        entries = []
-        for section in re.split(r"(?im)^\s*\[peer\]\s*(?:#.*)?$", text)[1:]:
-            pairs = re.findall(r"(?im)^[ \t]*(publickey|allowedips)[ \t]*=[ \t]*([^#\n]+)", section)
-            keys = [v.strip() for k,v in pairs if k.lower() == "publickey"]
-            addresses = [a.strip() for k,v in pairs if k.lower() == "allowedips" for a in v.split(",")]
-            if len(keys) != 1:
-                raise ValueError("Неоднозначный ключ " + iface)
-            ref = registry.fingerprint(source, keys[0])
-            if ref in blocked and not addresses:
-                raise ValueError("Нет адреса " + iface)
-            entries.extend((ref, ipaddress.ip_network(a, strict=False)) for a in addresses)
+        entries = peer_networks(source, iface, text, blocked)
         for ref, net in entries:
-            if ref not in blocked:
-                continue
-            if net.num_addresses != 1 or any(other != ref and n.version == net.version and n.overlaps(net)
-                                             for other, n in entries):
-                raise ValueError("Пересечение адресов " + iface)
-            targets.add((iface, net.version, str(net.network_address)))
+            if ref in blocked:
+                targets.add(single_address(iface, ref, net, entries))
     return sorted(targets)
 
 
@@ -449,6 +477,55 @@ def scheduled_sync(root, sync_speed):
         time.sleep(2)
 
 
+def last_success(report):
+    if report.get("errors") or report.get("waiting_since") is not None:
+        return report.get("last_success")
+    return report.get("time")
+
+
+def doctor(root, now, command=subprocess.run):
+    """Report only enforcement health, without client identifiers or raw errors."""
+    path = root / registry.STORE
+    status_path = path.parent / "access-status.json"
+    try:
+        guard = root / "run/az-hub/speed/boot.json"
+        if guard.exists():
+            return False, "WG/AWG ожидает восстановления скорости · проверьте az-hub-access.service"
+        report = json.loads(status_path.read_bytes()) if status_path.exists() else {}
+        if not isinstance(report, dict):
+            raise ValueError()
+        if not any(report.get(k) for k in ("cards", "pending", "errors", "managed")):
+            if not any(registry.effective(g) or g.get("budget", {}).get("limit")
+                       for g in registry.load(path).values()):
+                return None
+        timer = command(["systemctl", "is-active", "--quiet", UNIT + ".timer"],
+                        capture_output=True, timeout=3).returncode == 0
+        result = command(["systemctl", "show", "--value", "-p", "Result", UNIT + ".service"],
+                         capture_output=True, text=True, timeout=3)
+        issues = []
+        if not timer:
+            issues.append("таймер неактивен")
+        if result.returncode or result.stdout.strip() != "success":
+            issues.append("проверьте службу")
+        if report.get("errors") or report.get("waiting_since") is not None:
+            issues.append("изменения ещё не применены")
+        stamp = last_success(report)
+        if stamp is None:
+            issues.append("нет успешной сверки")
+        else:
+            if not 0 <= now - stamp <= 300:
+                issues.append("данные устарели или сбиты часы")
+            date = dt.datetime.fromtimestamp(stamp, UTC).strftime("%d.%m.%Y %H:%M:%S UTC")
+        parts = issues.copy()
+        if timer:
+            parts.append("таймер активен")
+        if stamp is not None:
+            parts.append("последняя успешная сверка " + date)
+        return not issues, " · ".join(parts)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError):
+        return False, "не удалось проверить таймер или прочитать результат сверки"
+
+
 def sync(root, command=run):
     path = root / registry.STORE
     report = path.parent/"access-status.json"
@@ -493,6 +570,8 @@ def sync(root, command=run):
                            pending=sorted(removed) if issues or waiting is not None else [])
             if waiting is not None:
                 payload["waiting_since"] = waiting
+            if (issues or waiting is not None) and last_success(old) is not None:
+                payload["last_success"] = last_success(old)
             # Atomic JSON, private to root. Keep the cleanup obligation across crashes.
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
                 tmp.write(json.dumps(payload).encode())

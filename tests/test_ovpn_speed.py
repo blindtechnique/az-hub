@@ -174,6 +174,43 @@ management /run/openvpn-server/vpn-udp.sock unix
             self.assertTrue(ov.event(os.getpid(), self.dev, "update", addr, "other", "ff", addr))
             self.assertFalse(ov.event(os.getpid(), self.dev, "update", addr, "first", "abcd", addr))
 
+    def test_worker_outage_is_scoped_to_limited_certificate_and_address(self):
+        import subprocess
+        key = "a"*20
+        cards = {key:dict(profiles=[self.client])}
+        group = dict(budget=dict(limit=100, used=90, throttle=2))
+        ov.RUNTIME.mkdir()
+        script = self.root / "learn"
+        script.write_text(ov.CLIENT.replace("/run/az-hub-ovpn-speed", str(ov.RUNTIME)))
+
+        def hook(name="first", serial="ab:cd", action="add"):
+            env = dict(dev=self.dev, tls_serial_hex_0=serial, ifconfig_pool_remote_ip="10.28.0.9")
+            return subprocess.run([sys.executable, "-IB", script, action, "10.28.0.9", name],
+                                  env=env, check=False).returncode
+
+        ov.refresh_limits({key:group}, cards)
+        self.assertEqual(hook(), 0)
+        group["budget"]["used"] = 100
+        ov.refresh_limits({key:group}, cards)
+        self.assertEqual(hook(), 1)
+        self.assertEqual(hook(action="update"), 1)
+        self.assertEqual(hook(action="delete"), 0)
+        self.assertEqual(hook(name="second"), 0)
+        self.assertEqual(hook(serial="01"), 0)
+        ov.refresh_limits({}, cards)
+        self.assertEqual(hook(), 0)
+        (ov.RUNTIME / "vpn-udp-10.28.0.9").touch()
+        self.assertEqual(hook(), 1)
+
+    def test_only_exact_previous_hook_can_be_upgraded(self):
+        with patch.object(ov, "HOOK", self.root / "hook"):
+            ov.HOOK.write_text("custom")
+            self.assertFalse(ov.old_hook(ov.HOOK))
+            ov.write_hook(ov.CLIENT.encode())
+            self.assertEqual(ov.HOOK.read_text(), ov.CLIENT)
+            self.assertEqual(ov.HOOK.stat().st_mode & 0o777, 0o755)
+            self.assertFalse(ov.old_hook(ov.HOOK))
+
     def test_custom_service_rejected_before_edits(self):
         with patch.object(ov.subprocess,"check_output",return_value="argv[]=openvpn --config vpn-udp.conf --custom ;"):
             with self.assertRaises(ValueError):

@@ -165,7 +165,7 @@ class Clients:
     deleted: Callable | None = None
     privileged: bool = False
 
-    async def menu(self, c, state, op, name, *, hub, parent, nav):
+    async def menu(self, c, state, op, name, *, hub, target, nav):
         saved = ""
         deleting = False
         previous = None
@@ -252,8 +252,7 @@ class Clients:
                     [("Подтвердить в течение 2 минут", "vl:confirm:" + ("delete-" if op == "delete" else "") + nonce)],
                     back("vl:user:" + name)]))
             reason = vl_status(info)
-            via_profiles = bool(parent)
-            lookup = hub and not parent
+            lookup = hub and not target
             reads = [bot_jobs.shared_read(asyncio.to_thread, self.stats, "client", name, "vless")]
             if modern and not reason:
                 reads.append(self.addresses(name))
@@ -262,6 +261,11 @@ class Clients:
             lines = await asyncio.gather(*reads)
             if lookup:
                 parent = lines.pop()
+                # A nested Back button has no registry key. Resolve the current
+                # owner after merges, while keeping the card after a renewal.
+                returning = not saved and op == "user" and vl_return_name(c.message) == name
+                prefix = "hub:protocols:" if returning else "hub:card:"
+                target = prefix + parent if parent else "clients:menu"
             if saved:
                 lines.insert(0, saved)
             partial = len(info.get("enabled_modes", ("az", "vpn"))) == 1
@@ -284,9 +288,7 @@ class Clients:
                     rows.append([("Обнулить расход лимита", "vl:reset-quota:" + name)])
                 else:
                     lines.append("Без лимита трафика")
-            if hub or parent:
-                target = ("hub:protocols:" if via_profiles else "hub:card:") + parent if parent else "clients:menu"
-            else:
+            if not target:
                 page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
                 target = f"vl:page:{page}" if page else "vl:menu"
             rows.extend([[("Заменить все ссылки подписок", "vl:rotate:" + name)],

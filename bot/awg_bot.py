@@ -23,7 +23,7 @@ import time
 # The management installer also validates this entry point with isolated Python.
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client_card import (budget_text, card_access, card_bytes, speed_text,
+from client_card import (budget_text, card_access as card_access, speed_text,
                          deletion_date, hub_profile, render_card)
 from bot_keyboard import back, kb, match_button
 from backup_restore import BackupRestore
@@ -50,7 +50,7 @@ import client_devices
 import client_list
 import client_sharing
 import client_limits
-from client_list import CLIENTS_PER_PAGE, hub_list
+from client_list import CLIENTS_PER_PAGE, hub_list as hub_list
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -60,7 +60,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     Message, CallbackQuery,
-    InlineKeyboardMarkup, InlineKeyboardButton,
+    InlineKeyboardMarkup,
 )
 
 TOKEN = os.environ.get("AWG_BOT_TOKEN", "")
@@ -90,6 +90,8 @@ CLIENT_SH_LOCK = os.environ.get("AWG_CLIENT_SH_LOCK", "/run/antizapret-client.lo
 CLIENT_SH_LOCK_WAIT = 30
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+if "bot-envs" in Path(sys.prefix).parts and VENV_PY == "/opt/antizapret-awg/venv/bin/python":
+    VENV_PY = sys.executable
 PY = VENV_PY if os.path.exists(VENV_PY) else "python3"
 bot = Bot(TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -159,7 +161,7 @@ def vanilla_wg_names() -> list:
     for s in out.splitlines():
         s = s.strip()
         # client.sh 6 печатает имена клиентов; фильтруем служебные строки
-        if NAME_RE.match(s) and s not in ("antizapret", "vpn"):
+        if NAME_RE.fullmatch(s) and s not in ("antizapret", "vpn"):
             names.append(s)
     return names
 
@@ -480,14 +482,14 @@ def clients_menu(*, installed_only=False) -> InlineKeyboardMarkup:
     return kb(rows)
 
 
-def client_menu(svc: str, name: str, parent=None, delivery=()) -> InlineKeyboardMarkup:
+def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=()) -> InlineKeyboardMarkup:
     rows = [
-        [("ℹ️ Информация", f"clinfo:{svc}:{name}")],
+        [("ℹ️ Информация", detail or f"clinfo:{svc}:{name}")],
         [("📥 Скачать конфиг", f"cldl:{svc}:{name}")]]
     rows.extend([button] for button in delivery)
     return kb(rows + [
         [("🗑 Удалить", f"cldel:{svc}:{name}")],
-        back("hub:protocols:" + parent) if parent else [("⬅️ К списку", "clients:list")],
+        back(target) if target else [("⬅️ К списку", "clients:list")],
     ])
 
 
@@ -495,13 +497,13 @@ def client_menu(svc: str, name: str, parent=None, delivery=()) -> InlineKeyboard
 
 def awg_names(svc: str) -> list:
     rc, out, _ = run([CLIENT_SH, "list", svc])
-    return [s.strip() for s in out.splitlines() if NAME_RE.match(s.strip())]
+    return [s.strip() for s in out.splitlines() if NAME_RE.fullmatch(s.strip())]
 
 
 def ovpn_names() -> list:
     rc, out, _ = run_client_sh(["3"], timeout=60)
     return [s.strip() for s in out.splitlines()
-            if NAME_RE.match(s.strip()) and s.strip() != "antizapret-server"]
+            if NAME_RE.fullmatch(s.strip()) and s.strip() != "antizapret-server"]
 
 
 def legacy_client_list():
@@ -569,7 +571,7 @@ async def on_name(m: Message, state: FSMContext):
     if not is_admin(m.chat.id):
         return
     name = m.text.strip()
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         return await m.answer("Имя: 1–32 символа (буквы, цифры, _ , -). Ещё раз:")
     data = await state.get_data()
     await state.clear()
@@ -642,7 +644,7 @@ async def on_azcfg_input(m: Message, state: FSMContext):
     if not is_admin(m.chat.id):
         return
     return await antizapret_settings.input_lines(
-        m, state, edits=_azcfg_edit, header=menu_header, main_menu=lambda: main_menu(m.chat.id))
+        m, state, edits=_azcfg_edit, is_admin=is_admin, header=menu_header, main_menu=lambda: main_menu(m.chat.id))
 
 
 VLESS = "/usr/local/bin/az-vless"
@@ -685,6 +687,10 @@ def vless_downloads():
 async def vl_name(m: Message, state: FSMContext):
     if not is_admin(m.chat.id) or m.chat.type != "private" or m.from_user.id != m.chat.id:
         return
+    if hub_script().is_file():
+        await state.clear()
+        return await m.answer("Создайте клиента в общем списке.", reply_markup=kb([
+            [("➕ Создать", "hub:new")], back("clients:menu")]))
     parts = m.text.strip().split()
     if (len(parts) not in (1, 2) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", parts[0])
             or (len(parts) == 2 and not re.fullmatch(r"[1-9][0-9]{0,3}", parts[1]))):
@@ -742,14 +748,20 @@ async def vl_access_input(m: Message, state: FSMContext):
     return await vless_clients.access_input(m, state, vl_call)
 
 
-async def vl_menu(c, state, action, parent=None):
+async def vl_menu(c, state, action, parent=None, *, device=None):
     if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
         return await c.message.answer("VLESS доступен администратору в личном чате.")
-    await state.clear()
     hub = hub_script().is_file()
-    nav = kb([back("clients:menu" if hub else "vl:menu")])
+    op, _, name = action.partition(":")
+    if hub and op in ("menu", "page", "add"):
+        # Pre-registry keyboards may still be visible after an upgrade.
+        return await registry_screen(c, state, "new" if op == "add" else "page")
+    await state.clear()
+    target = ("hub:protocols:" + parent) if parent else None
+    if device:
+        target = f"hub:phone:{parent}:{device}"
+    nav = kb([back(target or ("clients:menu" if hub else "vl:menu"))])
     try:
-        op, _, name = action.partition(":")
         if op in vless_settings.ACTIONS:
             if not manager(c.message.chat.id):
                 return
@@ -758,14 +770,19 @@ async def vl_menu(c, state, action, parent=None):
             await state.set_state(Flow.vless_name)
             return await show(c, "Введите имя. Для временного клиента добавьте срок в днях, например ivan 7.", nav)
         if op in ("doctor", "probe"):
+            target = "vl:menu"
+            if hub:
+                target = "vl:settings" if manager(c.message.chat.id) else "clients:menu"
             async with bot_jobs.activity(bot, c.message.chat.id):
-                return await bot_doctor.vless_menu(c, state, op, probe_state=Flow.vless_probe, run=run, show=show)
+                return await bot_doctor.vless_menu(
+                    c, state, op, probe_state=Flow.vless_probe, run=run, show=show,
+                    target=target, report=name)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
     clients = vless_clients.Clients(
         vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice,
         privileged=manager(c.message.chat.id))
-    return await clients.menu(c, state, op, name, hub=hub, parent=parent, nav=nav)
+    return await clients.menu(c, state, op, name, hub=hub, target=target, nav=nav)
 
 
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
@@ -990,6 +1007,43 @@ def creation_flow():
     )
 
 
+async def profile_info(c, svc, name, refresh, target):
+    if svc == "ovpn":
+        live, hist = await asyncio.gather(
+            profile_status.ovpn_status(name),
+            bot_jobs.shared_read(asyncio.to_thread, stats, "client", name, "openvpn"),
+        )
+        body = live + ("\n\n— — —\n" + hist if hist and "не найден" not in hist else "")
+    else:
+        # Names are only unique within a layer.
+        origin = {"vanilla": "vanilla", "antizapret3": "awg3", "vpn3": "awg3",
+                  "antizapret31": "awg31", "vpn31": "awg31"}.get(svc, "awg2")
+        body = await bot_jobs.shared_read(asyncio.to_thread, stats, "client", name, origin)
+    return await show(c, body, kb([[("🔄 Обновить", refresh)], back(target)]), stamp=True)
+
+
+async def registry_screen(c, state, action):
+    if not private_admin(c):
+        return
+    try:
+        return await hub_menu(c, state, action)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        # Never replay writes, credential delivery or a stale confirmation.
+        op, _, rest = action.partition(":")
+        key = rest.partition(":")[0]
+        rows = []
+        if op == "page":
+            rows.append([("🔄 Повторить", "clients:menu")])
+        else:
+            if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices"):
+                rows.append([("🔄 Повторить", f"hub:{op}:{key}")])
+            if key and op in client_sharing.PAGE_ACTIONS:
+                rows.append([("👤 К карточке", "hub:card:" + key)])
+            rows.append([("👥 Клиенты", "clients:menu")])
+        msg = str(exc) if type(exc) is ValueError else "Реестр временно недоступен"
+        return await show(c, html.escape(msg), kb(rows + [back()]))
+
+
 async def hub_menu(c, state, action):
     op, _, rest = action.partition(":")
     key, _, arg = rest.partition(":")
@@ -1028,7 +1082,7 @@ async def hub_menu(c, state, action):
         return await show(c, *await hub_plan(state, op, key, arg))
     if op in ("new", "attach", "begin", "create", "dissue"):
         return await creation_flow().menu(c, state, op, key, arg, data)
-    card = await hub_call("show", key)
+    card = await bot_jobs.shared_read(hub_call, "show", key)
     nav = back("hub:card:" + key)
     if op in ("access", "budget", "modes", "speed"):
         return await show(c, *await client_limits.menu(
@@ -1043,7 +1097,7 @@ async def hub_menu(c, state, action):
     if op == "split":
         return await show(c, "Какой профиль отделить?", kb([
             [(hub_profile(r)[:90], f"hub:detach:{key}:{r['ref'][:20]}")] for r in card["profiles"]] + [nav]))
-    if op in ("open", "detach"):
+    if op in ("open", "dopen", "info", "dinfo", "detach"):
         matches = [r for r in card["profiles"] if r["ref"].startswith(arg)]
         if len(matches) != 1:
             raise ValueError("Профиль изменился")
@@ -1053,15 +1107,22 @@ async def hub_menu(c, state, action):
         name, svc = row["name"], row["service"]
         if not name or not NAME_RE.fullmatch(name):
             raise ValueError("Для этого имени используйте прежний CLI")
+        # The same profile can be opened from both Protocols and Devices.
+        device = row.get("device") if op in ("dopen", "dinfo") else None
+        target = f"hub:phone:{key}:{device}" if device else "hub:protocols:" + key
         if svc == "vless":
-            return await vl_menu(c, state, "user:" + name, parent=key)
+            return await vl_menu(c, state, "user:" + name, parent=key, device=device)
         if svc == "ovpn" and row.get("certificate_record") != "V":
-            return await show(c, "Архивная запись сертификата OpenVPN.", kb([back("hub:protocols:" + key)]))
+            return await show(c, "Архивная запись сертификата OpenVPN.", kb([back(target)]))
+        prefix = "hub:d" if device else "hub:"
+        detail = f"{prefix}info:{key}:{arg}"
+        if op in ("info", "dinfo"):
+            return await profile_info(c, svc, name, detail, f"{prefix}open:{key}:{arg}")
         text = html.escape(hub_profile(row))
         if svc == "vanilla":
             text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
         delivery = client_sharing.profile_buttons([(key, row)])
-        return await show(c, text, client_menu(svc, name, parent=key, delivery=delivery))
+        return await show(c, text, client_menu(svc, name, target=target, detail=detail, delivery=delivery))
     return await show(c, *await hub_card(card))
 
 
@@ -1088,13 +1149,20 @@ def requires_manager(data):
         return data not in {"archive:save", "archive:send", "archive:stock", "archive:both", "archive:create"}
     if data.startswith("azcfg:"):
         return data not in {"azcfg:menu", "azcfg:doall"} and not data.startswith(
-            ("azcfg:edit:", "azcfg:add:", "azcfg:clear:"))
+            ("azcfg:edit:", "azcfg:add:", "azcfg:clear:", "azcfg:confirm:"))
     if data.startswith("vl:"):
         return data.split(":", 2)[1] in vless_settings.ACTIONS
     if data.startswith("component:"):
         return data != "component:list"
     return data.startswith(("upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
                             "reconf3:", "parallel31:", "restore:", "schedule:vps", "schedule:report"))
+
+
+def late_navigation(data):
+    # Only reopen read-only views. Never replay a confirmation, export or change.
+    return (data in {"menu:main", "clients:menu", "component:list", "azcfg:menu", "vl:menu"}
+            or data.startswith(("hub:card:", "hub:protocols:", "hub:stats:", "hub:page:", "azcfg:edit:",
+                                "vl:user:", "vl:download:", "vl:files:", "vl:page:")))
 
 
 @dp.callback_query()
@@ -1106,9 +1174,22 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         archives.drop_restore(c.message.chat.id)
     if d == "restore:ask":
         d = "archive:load:awg"
-    await c.answer()
+    expired = False
+    try:
+        await c.answer()
+    except TelegramBadRequest as exc:
+        # A long-poll reconnect can deliver callbacks too late to acknowledge.
+        if "query is too old" not in str(exc).lower():
+            raise
+        expired = True
     if not is_admin(c.message.chat.id) or getattr(getattr(c, "from_user", None), "id", c.message.chat.id) != c.message.chat.id:
         return
+    if expired and not late_navigation(d):
+        _azcfg_edit.pop(c.message.chat.id, None)
+        await state.clear()
+        return await show(c, "Кнопка устарела. Откройте нужное меню заново.", main_menu(c.message.chat.id))
+    if not d.startswith("azcfg:") and isinstance(_azcfg_edit.get(c.message.chat.id), antizapret_settings.Clear):
+        _azcfg_edit.pop(c.message.chat.id, None)
     if requires_manager(d) and not manager(c.message.chat.id):
         return
 
@@ -1120,6 +1201,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
                                       owner=OWNER, standalone=standalone_vless())
 
     if d.startswith("doctor:page:"):
+        context = await state.get_data()
+        if isinstance(context, dict) and context.get("probe_back") == d:
+            await state.clear()
         return await bot_doctor.doctor_turn(c, d, show=show)
 
     if d.startswith("notify:"):
@@ -1162,21 +1246,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d.startswith("admins:"):
         return await admins_menu(c, state, d)
 
-    if hub_script().is_file() and (d.startswith("hub:") or d in ("clients:menu", "clients:list")
-                                   or d.startswith("clients:list:")):
-        if not private_admin(c):
-            return
-        action = d[4:] if d.startswith("hub:") else "page:" + d.partition("clients:list:")[2]
-        try:
-            return await hub_menu(c, state, action)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            msg = str(exc) if type(exc) is ValueError else "Реестр временно недоступен"
-            rows = [[("Клиенты", "clients:menu")]]
-            if not standalone_vless():
-                rows.append([("Список WG, AWG и OpenVPN", "legacy:list:0")])
-            if os.access(VLESS, os.X_OK):
-                rows.append([("Список VLESS", "vl:menu")])
-            return await show(c, html.escape(msg), kb(rows + [back()]))
+    if d.startswith(("hub:", "clients:list:", "legacy:list:")) or d in ("clients:menu", "clients:list"):
+        if hub_script().is_file():
+            action = d[4:] if d.startswith("hub:") else "page:" + d.partition("clients:list:")[2]
+            return await registry_screen(c, state, action)
 
     if standalone_vless() and d not in ("menu:main", "info:server", "doctor:run") and not (
             hub_script().is_file() and d.startswith(("cli:", "clinfo:", "cldl:", "cldel:", "clconfirm:", "vanilla:", "ovpn:",
@@ -1185,7 +1258,6 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await show(c, menu_header(), main_menu(c.message.chat.id))
 
     if d == "menu:main":
-        await state.clear()
         return await show(c, menu_header(), main_menu(c.message.chat.id))
 
     if d == "info:server":
@@ -1225,10 +1297,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
             # последнюю. Так до хвоста списка добираться одним нажатием.
             prev_p = (page - 1) % pages
             next_p = (page + 1) % pages
-            prefix = "legacy:list" if hub_script().is_file() else "clients:list"
-            rows.append([("⬅️", f"{prefix}:{prev_p}"),
-                         (f"стр. {page + 1}/{pages}", f"{prefix}:{page}"),
-                         ("➡️", f"{prefix}:{next_p}")])
+            rows.append([("⬅️", f"clients:list:{prev_p}"),
+                         (f"стр. {page + 1}/{pages}", f"clients:list:{page}"),
+                         ("➡️", f"clients:list:{next_p}")])
         rows.append(back("clients:menu"))
         legend = ("Выбери клиента:\n"
                   "🌐 AWG 2.0 · AntiZapret (split)   🔒 AWG 2.0 · полный VPN\n")
@@ -1253,26 +1324,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     if d.startswith("clinfo:"):
         _, svc, name = d.split(":", 2)
-        if svc == "ovpn":
-            # живые сессии (гео/IP/трафик сейчас) + накопленная история из БД
-            live, hist = await asyncio.gather(
-                profile_status.ovpn_status(name),
-                bot_jobs.shared_read(asyncio.to_thread, stats, "client", name, "openvpn"),
-            )
-            body = live
-            if hist and "не найден" not in hist:
-                body = live + "\n\n— — —\n" + hist
-            return await show(c, body,
-                              kb([[("🔄 Обновить", f"clinfo:{svc}:{name}")],
-                                  [("⬅️ Назад", f"cli:{svc}:{name}")]]), stamp=True)
-        # Имя клиента уникально только внутри слоя: 'phone' может быть и в 2.0,
-        # и в 3.0, и в ванили. Поэтому статистику всегда просим с origin.
-        origin = {"vanilla": "vanilla", "antizapret3": "awg3", "vpn3": "awg3",
-                  "antizapret31": "awg31", "vpn31": "awg31"}.get(svc, "awg2")
-        args = ["client", name, origin]
-        return await show(c, await asyncio.to_thread(stats, *args),
-                          kb([[("🔄 Обновить", f"clinfo:{svc}:{name}")],
-                              [("⬅️ Назад", f"cli:{svc}:{name}")]]), stamp=True)
+        return await profile_info(c, svc, name, d, f"cli:{svc}:{name}")
 
     if d.startswith("cldl:"):
         _, svc, name = d.split(":", 2)
@@ -1428,7 +1480,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
 
     if d.startswith("azcfg:"):
         return await antizapret_settings.menu(
-            c, state, d, edits=_azcfg_edit, input_state=Flow.azcfg_input, has_openvpn=has_openvpn,
+            c, state, d, edits=_azcfg_edit, is_admin=is_admin, input_state=Flow.azcfg_input, has_openvpn=has_openvpn,
             show=show, start_bg_unit=start_bg_unit, watch_unit=watch_unit, log_dir=LOG_DIR)
 
     if d.startswith(("obf:", "reconf:", "reconf3:", "parallel31:")):
@@ -1469,7 +1521,7 @@ async def main():
         except (OSError, ValueError, subprocess.SubprocessError):
             print("Не удалось проверить варианты QUIC на ранее выданных страницах.", file=sys.stderr)
     await bot.set_my_commands([BotCommand(command="start", description="Меню")])
-    print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}")
+    print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}", flush=True)
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     reporter = asyncio.create_task(bot_updates.report_pending(bot, ADMINS))
     scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))

@@ -132,13 +132,25 @@ class Sharing:
             return await self.plan(c, state, op, key, "")
         options = await bot_jobs.shared_read(self.call, "options", key)
         if op == "sharing" and options["shared"]:
-            labels = "\n".join(html.escape(x) for x in options["current"])
-            if options.get("awg_apps") in ("awg", "amnezia"):
-                labels += "\nПриложение AWG · " + AWG_PAGE_APPS[options["awg_apps"]]
-            return await self.show(c, "В общую ссылку включены\n" + labels, kb([
-                [("Отправить ссылку и QR", "hub:link:" + key)],
-                [("Выбрать протоколы для страницы", "hub:choose:" + key)],
-                [("Отозвать общую ссылку", "hub:unshare:" + key)], nav]))
+            visible = options.get("visible")
+            rows = []
+            if visible is None:
+                # A legacy registry can only report the original selection.
+                text = "Сохранённый выбор\n" + "\n".join(map(html.escape, options["current"]))
+            elif visible:
+                text = "Сейчас на странице\n" + "\n".join(map(html.escape, visible))
+            else:
+                text = "Сейчас на странице нет доступных подключений."
+            if visible is None or visible:
+                if visible is None and options.get("awg_apps") in ("awg", "amnezia"):
+                    text += "\nПриложение AWG · " + AWG_PAGE_APPS[options["awg_apps"]]
+                rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
+            if options["options"]:
+                rows.append([("Выбрать протоколы для страницы", "hub:choose:" + key)])
+            rows.append([("Отозвать общую ссылку", "hub:unshare:" + key)])
+            return await self.show(c, text, kb(rows + [nav]))
+        if options["shared"]:
+            nav = back("hub:sharing:" + key)
         items = options["options"]
         if not items:
             return await self.show(c, "Нет доступных файлов. Проверьте срок, ключи и наличие готовых конфигураций.", kb([nav]))
@@ -168,6 +180,11 @@ class Sharing:
             elif arg in selected:
                 selected.remove(arg)
             elif arg in items:
+                # A profile has one scope. Other VLESS profiles stay selected.
+                for group in options.get("vless_groups", []):
+                    if arg in group:
+                        selected = [k for k in selected if k not in group]
+                        break
                 selected.append(arg)
             else:
                 raise ValueError("Профиль изменился. Откройте выбор заново.")
@@ -178,24 +195,31 @@ class Sharing:
             rows.append([("⬅️", f"hub:more:{key}:{(page-1)%pages}"),
                          (f"{page+1}/{pages}", f"hub:more:{key}:{page}"),
                          ("➡️", f"hub:more:{key}:{(page+1)%pages}")])
-        has_awg = bool(set(selected).intersection(options.get("awg_options", [])))
-        if selected:
-            if has_awg:
-                rules = [options["awg_allowed"][k] for k in selected if k in options.get("awg_allowed", {})]
-                if apps != "both" and any(apps not in allowed for allowed in rules):
-                    apps = "both"
+        awg = set(selected).intersection(options.get("awg_options", []))
+        ask_app = False
+        if awg:
+            rules = [options.get("awg_allowed", {}).get(k, ("awg", "amnezia")) for k in awg]
+            common = set.intersection(*(set(rule) for rule in rules))
+            ask_app = bool(common) and any(len(rule) > 1 for rule in rules)
+            if apps not in common:
+                apps = "both"
+            if ask_app:
                 for k, label in AWG_PAGE_APPS.items():
-                    if k == "both" and rules:
+                    if k == "both" and any(len(rule) == 1 for rule in rules):
                         label = "По настройкам профилей"
-                    elif any(k not in allowed for allowed in rules):
+                    elif k != "both" and k not in common:
                         continue
                     rows.append([(("✅ " if apps == k else "") + label, f"hub:awgapps:{key}:{k}")])
+        if selected:
             rows.append([(f"Проверить выбор · {len(selected)}", "hub:issue:" + key)])
         await state.update_data(share_selection=(key, selected, page, apps))
-        text = ("Отметьте подключения для одной личной ссылки. Полный VPN выбирайте только по просьбе клиента."
-                "\nДля двух режимов VLESS отметьте один общий пункт.")
-        if has_awg:
+        text = "Отметьте подключения для одной личной ссылки. Полный VPN выбирайте только по просьбе клиента."
+        if options.get("vless_groups"):
+            text += "\nДля каждого профиля VLESS выберите один вариант. Новый выбор заменяет предыдущий."
+        if ask_app:
             text += "\nДля отмеченных профилей AWG выберите приложение."
+        elif awg:
+            text += "\nПриложения AWG · " + app_names(set().union(*rules)) + " (по настройкам профилей)"
         return await self.show(c, text, kb(rows + [nav]))
 
     async def plan(self, c, state, op, key, arg):
@@ -243,4 +267,4 @@ class Sharing:
         lines.append("Ранее полученные ключи, файлы, отдельные страницы и подписки VLESS останутся действительными.")
         apply = await confirmation(state, op, key, arg, plan["keep_confirm" if keep else "confirm"])
         return await self.show(c, "\n".join(lines), kb([
-            [("Подтвердить в течение 2 минут", apply)], back("hub:card:" + key)]))
+            [("Подтвердить в течение 2 минут", apply)], back("hub:sharing:" + key)]))

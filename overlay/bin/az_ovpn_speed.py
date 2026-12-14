@@ -1,4 +1,5 @@
 """Identify the owner of OpenVPN tunnel addresses before OpenVPN installs a route."""
+import hashlib
 import ipaddress
 import json
 import os
@@ -28,7 +29,7 @@ PROGRAMS = ("openvpn", "/usr/local/sbin/openvpn", "/usr/sbin/openvpn")
 
 # Run as the OpenVPN user. Never pass keys or the full environment to the worker.
 CLIENT = r"""#!/usr/bin/python3 -IB
-import os, socket, sys, json, ipaddress
+import os, socket, sys, json, ipaddress, hashlib
 from pathlib import Path
 action, raw, *names = sys.argv[1:]
 try:
@@ -46,12 +47,20 @@ try:
         s.settimeout(4)
         s.connect(str(root / "events.sock"))
         s.sendall(json.dumps(msg).encode() + b"\n")
-        if s.recv(1) == b"1":
-            sys.exit(0)
+        reply = s.recv(1)
+        if reply in (b"0", b"1"):
+            sys.exit(int(reply == b"0" and action != "delete"))
 except OSError:
     pass
 # No outage for unrelated addresses if the helper is unavailable.
-sys.exit(int(action != "delete" and (root / (dev + "-" + addr)).exists()))
+if action == "delete":
+    sys.exit(0)
+if (root / (dev + "-" + addr)).exists():
+    sys.exit(1)
+if msg[3] and msg[4] and msg[5] == addr:
+    number = int(msg[4].replace(":", ""), 16)
+    ident = hashlib.sha256(f"{msg[3]}/{number}".encode()).hexdigest()
+    sys.exit(int((root / ("limited-" + ident)).exists()))
 """
 LISTENER = f"""[Unit]
 Description=AZ Hub OpenVPN address events
@@ -158,6 +167,24 @@ def systemctl(*args):
         raise ValueError("Не удалось настроить службу ограничителя OpenVPN") from exc
 
 
+def old_hook(path):
+    # The previously shipped learn-address script, byte for byte.
+    return (path == HOOK and path.is_file() and not path.is_symlink() and
+            hashlib.sha256(path.read_bytes()).hexdigest() ==
+            "cf24c32b182ad261294abf2d0f5f129559d50fd79bdff05eaf4d8655556477bf")
+
+
+def write_hook(body):
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=HOOK.parent, delete=False) as tmp:
+        tmp.write(body)
+        os.fchmod(tmp.fileno(), 0o755)
+    try:
+        os.replace(tmp.name, HOOK)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 def configure(action, *, quiet=False):
     if action not in ("enable", "disable", "status"):
         raise ValueError("Неизвестное действие")
@@ -185,10 +212,11 @@ def configure(action, *, quiet=False):
             files[path] = path.read_text()
     for path, body in files.items():
         if path.is_symlink() or path.parent.is_symlink() or (path.exists() and
-                (path.stat().st_uid or path.stat().st_mode & 0o022 or path.read_text() != body)):
+                (path.stat().st_uid or path.stat().st_mode & 0o022 or (path.read_text() != body and not old_hook(path)))):
             raise ValueError("Чужая настройка " + str(path))
     if action == "enable":
         created = []
+        previous = HOOK.read_bytes() if old_hook(HOOK) else None
         try:
             for path, body in files.items():
                 if path.exists():
@@ -198,6 +226,8 @@ def configure(action, *, quiet=False):
                     created.append(path)
                     f.write(body)
                     os.fchmod(f.fileno(), 0o755 if path == HOOK else 0o644)
+            if previous is not None:
+                write_hook(CLIENT.encode())
             systemctl("daemon-reload")
             for dev in devs:
                 text = subprocess.check_output(["systemctl", "show", "openvpn-server@"+dev,
@@ -206,6 +236,8 @@ def configure(action, *, quiet=False):
                     raise ValueError("Другие настройки изменяют запуск OpenVPN " + dev)
             systemctl("enable", "--now", UNIT+".socket")
         except Exception:
+            if previous is not None:
+                write_hook(previous)
             if SYSTEM/(UNIT+".socket") in created:
                 subprocess.run(["systemctl", "disable", "--now", UNIT+".socket"], timeout=15, capture_output=True)
             for path in reversed(created):
@@ -293,6 +325,27 @@ def serial(value):
     if not re.fullmatch(r"[a-fA-F0-9]{1,2}(?::[a-fA-F0-9]{2}){0,31}|[a-fA-F0-9]{1,64}", value):
         raise ValueError("Неверный номер сертификата")
     return int(value.replace(":", ""), 16)
+
+
+def refresh_limits(groups, cards):
+    """Cover new leases during a worker outage. Called under the network lock."""
+    if not RUNTIME.is_dir() or RUNTIME.is_symlink():
+        return
+    wanted = set()
+    for key, group in groups.items():
+        if group.get("deleting") or not any(speed.desired(group)):
+            continue
+        for row in cards.get(key, {}).get("profiles", []):
+            if row["source"] != "openvpn" or row["certificate_record"] != "V":
+                continue
+            identity = f"{row['name']}/{serial(row['serial'])}"
+            wanted.add(RUNTIME / ("limited-" + hashlib.sha256(identity.encode()).hexdigest()))
+    current = {p for p in RUNTIME.glob("limited-*") if re.fullmatch("limited-[0-9a-f]{64}", p.name)}
+    for path in wanted - current:
+        with path.open("xb"):
+            pass
+    for path in current - wanted:
+        path.unlink(missing_ok=True)
 
 
 def state_file(dev):

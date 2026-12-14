@@ -16,8 +16,6 @@ overlay/bin/client-awg.sh :: pipe-fallible :: cpriv="$(awg genkey)"; cpub="$(pri
 overlay/bin/client-awg.sh :: pipe-fallible :: cpub="$(printf '%s' "$cpriv" | awg pubkey)" \ :: отказ закрыт `|| die` в той же строке: и сообщение, и код уходят вызывающему
 overlay/bin/client-awg.sh :: pipe-fallible :: printf '%s' "$priv" | awg pubkey :: последняя команда server_pubkey: её код и есть ответ, вызывающий закрывает его `|| die`
 patches/antizapret-awg-integration.sh :: pipe-fallible :: [ -z "$rev" ] && rev="$(git ls-remote https://github.com/blindtechnique/az-hub.git "refs/heads/$branch" 2>/dev/null | cut -c1-12)" :: вся группа закрыта `|| true` строкой ниже: ревизия слоя не обязательна
-patches/antizapret-awg-integration.sh :: pipe-fallible :: _valid_key() { [ -n "$1" ] && printf '%s' "$1" | awg pubkey >/dev/null 2>&1; } :: предикат: код возврата и есть ответ, вызывается только в условии
-patches/antizapret-awg-integration.sh :: pipe-fallible :: _valid_key3() { [ -n "$1" ] && printf '%s' "$1" | awg pubkey >/dev/null 2>&1; } :: предикат: код возврата и есть ответ, вызывается только в условии
 patches/antizapret-awg-integration.sh :: pipe-fallible :: sha="$(curl -fsSL 'https://go.dev/dl/?mode=json' | python3 -c " :: python3 в хвосте конвейера отдаёт 0 и на пустом входе; проверка `[ -n "$sha" ]` ниже теперь достижима
 
 # Привязка stdin к терминалу при установке через bash <(curl…): там stdin занят

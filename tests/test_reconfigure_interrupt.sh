@@ -117,12 +117,20 @@ done
 cat > "$S/awg" <<'EOS'
 #!/bin/sh
 if [ "$1" = showconf ]; then cat "$AWG_DIR/$2.conf"; exit $?; fi
+# Consume stdin like the real tool. An immediate exit can race the writer (SIGPIPE).
+if [ "$1" = pubkey ]; then
+    key=$(cat)
+    [ -n "$key" ] || exit 1
+    echo "PUB_$key"
+    exit 0
+fi
+if [ "$1" = genkey ]; then echo unexpected-regeneration >&2; exit 1; fi
 exit 0
 EOS
 printf '#!/bin/sh\nexit 0\n' > "$S/ss"
 {
     echo '#!/bin/bash'
-    echo 'c=/tmp/shufcnt; n=$(( $(cat "$c" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$c"'
+    echo 'c=$AWG_DIR/shufcnt; n=$(( $(cat "$c" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$c"'
     echo 'echo $(( 33000 + n ))'
 } > "$S/shuf"
 # md5sum зовётся ТОЛЬКО из regen_all, по разу на клиента в начале итерации.
@@ -140,6 +148,13 @@ prof() { grep -h '^Jc' "$CL"/antizapret/*-am.conf 2>/dev/null | sort | uniq -c |
 srv_jc() { sed -n 's/^Jc *= *//p' "$AWG/antizapret-awg.conf" 2>/dev/null | head -1; }
 env_jc() { sed -n "s/^AWG_Jc='\\(.*\\)'/\\1/p" "$AWG/obfuscation.env" 2>/dev/null | head -1; }
 
+check_keys() {
+    local service
+    for service in antizapret vpn; do
+        grep -Fxq "PrivateKey = SRV_$service" "$AWG/$service-awg.conf" || bad "сменился ключ сервера $service"
+    done
+}
+
 head_ "2. Смерть между переездом сервера и переписыванием клиентов"
 before_env="$(env_jc)"
 { MD5_KILL=1 bash "$INTEG" --awg 2 --reconfigure --preset high --fp chrome --mtu 1320 \
@@ -149,6 +164,7 @@ before_env="$(env_jc)"
 grep -q 'не подключится никто' "$W/run1.log"     && ok "прогон сказал вслух, что клиенты остались на старом профиле"     || bad "отказ regen-all не сообщён" "$(tail -3 "$W/run1.log")"
 [ "$rc" != 0 ] && ok "и вернул ненулевой код ($rc) — автоматика увидит отказ"     || bad "код возврата 0 при неработающих клиентах" "это и есть зелень поверх сломанного"
 
+check_keys
 after_env="$(env_jc)"
 if [ -n "$after_env" ] && [ "$after_env" != "$before_env" ]; then
     ok "профиль сервера сменился: Jc $before_env → $after_env"
@@ -176,6 +192,7 @@ bash "$INTEG" --awg 2 --preset high --fp chrome --mtu 1320 >"$W/run2.log" 2>&1
 rc=$?
 [ "$rc" = 0 ] && ok "повторный прогон отработал успешно" \
     || bad "повторный прогон отказал (код $rc)" "$(tail -3 "$W/run2.log")"
+check_keys
 [ "$(env_jc)" = "$after_env" ] && ok "профиль НЕ перевыпущен заново (Jc $after_env)" \
     || bad "профиль сменился повторно" "было $after_env, стало $(env_jc)"
 cl="$(prof)"

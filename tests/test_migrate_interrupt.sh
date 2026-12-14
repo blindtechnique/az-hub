@@ -104,6 +104,14 @@ done
 cat > "$S/awg" <<'EOS'
 #!/bin/sh
 if [ "$1" = showconf ]; then cat "$AWG_DIR/$2.conf"; exit $?; fi
+# Consume stdin like the real tool. An immediate exit can race the writer (SIGPIPE).
+if [ "$1" = pubkey ]; then
+    key=$(cat)
+    [ -n "$key" ] || exit 1
+    echo "PUB_$key"
+    exit 0
+fi
+if [ "$1" = genkey ]; then echo unexpected-regeneration >&2; exit 1; fi
 exit 0
 EOS
 # Порт предсказуемый, но КАЖДЫЙ РАЗ другой: pick_random_port зовут дважды, и
@@ -111,7 +119,7 @@ EOS
 # значением он крутил бы все 200 попыток и отказал.
 {
     echo '#!/bin/bash'
-    echo 'c=/tmp/shufcnt; n=$(( $(cat "$c" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$c"'
+    echo 'c=$AWG_DIR/shufcnt; n=$(( $(cat "$c" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$c"'
     echo 'echo $(( 33000 + n ))'
 } > "$S/shuf"
 printf '#!/bin/sh\nexit 0\n' > "$S/ss"

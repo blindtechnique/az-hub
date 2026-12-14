@@ -351,6 +351,46 @@ class Cases(unittest.TestCase):
         # CLI help is also available to unprivileged CI workers.
         subprocess.run([sys.executable, "-IB", bundle, "hub-backup", "--help"], check=True)
 
+    def test_encrypted_migration_keeps_schedules_and_recipients_local(self):
+        from az_schedule import Schedules, STATE, owner_id
+
+        def schedules(host):
+            return Schedules(host.root / STATE.relative_to("/"))
+
+        def rows(tasks):
+            with tasks.connect() as db:
+                return list(map(tuple, db.execute("SELECT * FROM jobs ORDER BY kind,uid,period")))
+
+        self.page(self.a)
+        (self.a.dest / "bot.env").write_text("AWG_BOT_ADMINS=101,202\n")
+        source = schedules(self.a)
+        source.change("personal", 101, "daily")
+        source.change("personal", 202, "monthly")
+        source.change("report", 101, "both")
+        source.change("vps", 0, "weekly")
+        original = rows(source)
+        self.assertEqual(len(original), 5)
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.file = self.cli(self.a, "backup", self.file, "--encrypt", "--include-bot")
+
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                self.b = self.host("scheduled" if configured else "new")
+                self.page(self.b)
+                (self.b.dest / "bot.env").write_text("AWG_BOT_ADMINS=303\n")
+                target = schedules(self.b)
+                if configured:
+                    target.change("personal", 303, "weekly")
+                    target.change("report", 303, "weekly")
+                    target.change("vps", 0, "monthly")
+                expected = rows(target) if configured else []
+                for flags in (("--plan",), ("--apply", "--accept-clients")):
+                    os.environ["BACKUP_PASS"] = "disposable test password"
+                    self.migrate("--keep-links", *flags)
+                    self.assertEqual(owner_id(self.b.dest), 303)
+                    self.assertEqual(rows(target) if target.path.exists() else [], expected)
+        self.assertEqual(rows(source), original)
+
     def test_speed_recovered_on_empty_registry_without_inheriting_by_name(self):
         hub = backup.registry
         self.page(self.a)

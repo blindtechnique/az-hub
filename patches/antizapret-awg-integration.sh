@@ -572,6 +572,16 @@ deploy_overlay() {
         return 1
     }
     chmod +x "$DEST"/*.sh "$DEST"/*.py 2>/dev/null || true
+    # Existing speed settings predate the early boot unit. Never start it mid-session.
+    if [ -f /etc/systemd/system/az-hub-access.timer ] && systemctl is-enabled --quiet az-hub-access.timer; then
+        python3 -IB - "$DEST" <<'PYBOOT' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import az_access
+az_access.ensure_timer(Path("/"))
+PYBOOT
+    fi
     ln -sf "$DEST/awg-obfuscation.sh" /usr/local/bin/awg-obfuscation
     ln -sf "$DEST/client-awg.sh" /usr/local/bin/awg-client
     ln -sf "$DEST/awg-backup.sh" /usr/local/bin/awg-backup
@@ -837,7 +847,7 @@ build_iface3() {
     # (конфиг перезаписывается усекающим редиректом — прерывание в этом окне
     # оставляет файл без строки PrivateKey). Пустую строку отбракует _valid_key.
     _extract_key3() { grep '^PrivateKey' "$1" 2>/dev/null | head -1 | cut -d= -f2- | tr -d ' \t' || true; }
-    _valid_key3()   { [ -n "$1" ] && printf '%s' "$1" | awg pubkey >/dev/null 2>&1; }
+    _valid_key3()   { [ -n "$1" ] && awg pubkey >/dev/null 2>&1 <<< "$1"; }
     if [ -f "$conf" ]; then
         priv="$(_extract_key3 "$conf")"
         peers="$(awk '/^\[Peer\]/{p=1} p{print}' "$conf")"
@@ -845,7 +855,10 @@ build_iface3() {
     if _valid_key3 "$priv"; then
         log "Интерфейс $name: ключ сервера сохранён"
     else
-        priv="$(awg genkey)"
+        if ! priv="$(awg genkey)" || ! _valid_key3 "$priv"; then
+            err "Не удалось получить ключ для $name. Конфигурация сохранена без изменений."
+            return 1
+        fi
         log "Интерфейс $name: сгенерирован новый ключ"
     fi
     umask 077
@@ -951,14 +964,17 @@ build_iface() {
     # (конфиг перезаписывается усекающим редиректом — прерывание в этом окне
     # оставляет файл без строки PrivateKey). Пустую строку отбракует _valid_key.
     _extract_key() { grep '^PrivateKey' "$1" 2>/dev/null | head -1 | cut -d= -f2- | tr -d ' \t' || true; }
-    _valid_key()   { [ -n "$1" ] && printf '%s' "$1" | awg pubkey >/dev/null 2>&1; }
+    _valid_key()   { [ -n "$1" ] && awg pubkey >/dev/null 2>&1 <<< "$1"; }
 
     if [ -f "$conf" ]; then priv="$(_extract_key "$conf")"; fi
     if ! _valid_key "$priv" && [ -f "$src_wg" ]; then priv="$(_extract_key "$src_wg")"; fi
     if _valid_key "$priv"; then
         log "Интерфейс $name: ключ сервера валиден, сохраняю"
     else
-        priv="$(awg genkey)"
+        if ! priv="$(awg genkey)" || ! _valid_key "$priv"; then
+            err "Не удалось получить ключ для $name. Конфигурация сохранена без изменений."
+            return 1
+        fi
         log "Интерфейс $name: сгенерирован новый ключ (старый отсутствовал/битый)"
     fi
     # сохраняем существующие [Peer]-блоки

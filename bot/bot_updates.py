@@ -171,11 +171,6 @@ def configured_ids():
     return telegram_store.configured_ids(UPDATE_ROOT)
 
 
-def configured_admins():
-    ids = configured_ids()
-    return set(ids) if ids is not None else None
-
-
 def managers(owner, admins):
     return hub_update.managers(UPDATE_ROOT, owner, admins)
 

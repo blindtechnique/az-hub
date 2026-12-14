@@ -195,7 +195,7 @@ def edit_list(root, key):
         raise ValueError("Проверьте путь списка.")
     raw = path.read_bytes() if path.exists() else b""
     lines = raw.decode("utf8").splitlines(keepends=True)
-    pos = ui.choose(LISTS[key], ["Добавить запись", "Удалить запись", "Посмотреть список"],
+    pos = ui.choose(LISTS[key], ["Добавить запись", "Удалить запись", "Посмотреть список", "Очистить файл"],
                     f"{path.name} · строк {len(lines)}")
     if not pos:
         return ""
@@ -211,53 +211,57 @@ def edit_list(root, key):
             if not step:
                 return ""
             page += step
-    value = input("  Одна запись · Enter для отмены › ").strip()
-    if not value:
-        return ""
-    if pos == 1:
-        value = list_value(key, value)
-        if any(s.strip() == value for s in lines):
-            return "Запись уже есть."
-        new = raw + (b"\n" if raw and not raw.endswith(b"\n") else b"") + (value + "\n").encode()
+    if pos == 4:
+        if not raw:
+            return "Файл уже пуст."
+        new = b""
+        change = f"Очистить файл целиком? Будут удалены все строки · {len(lines)}"
     else:
-        new = "".join(v for v in lines if v.strip() != value).encode()
-        if new == raw:
-            return "Запись не найдена."
-    if not ui.approve(path.name, [("Добавить " if pos == 1 else "Удалить ") + ui.clean(value),
-                                  "Для применения отдельно выберите «Обновить списки»."]):
-        return ""
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
-        temp = Path(tmp.name)
-        tmp.write(new)
-    try:
-        if path.resolve() != path or (path.read_bytes() if path.exists() else b"") != raw:
-            raise ValueError("Список изменился. Откройте его заново.")
-        if path.exists():
-            meta = path.stat()
-            os.chown(temp, meta.st_uid, meta.st_gid)
-            temp.chmod(meta.st_mode & 0o777)
+        value = input("  Одна запись · Enter для отмены › ").strip()
+        if not value:
+            return ""
+        if pos == 1:
+            value = list_value(key, value)
+            if any(s.strip() == value for s in lines):
+                return "Запись уже есть."
+            new = raw + (b"\n" if raw and not raw.endswith(b"\n") else b"") + (value + "\n").encode()
         else:
-            temp.chmod(0o644)
-        os.replace(temp, path)
+            new = "".join(v for v in lines if v.strip() != value).encode()
+            if new == raw:
+                return "Запись не найдена."
+        change = ("Добавить " if pos == 1 else "Удалить ") + ui.clean(value)
+    if not ui.approve(path.name, [change, "Для применения отдельно выберите «Обновить списки»."]):
+        return ""
+    # Cooperate with the bot without creating a lockfile in AntiZapret.
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _save_list(path, new, raw)
     finally:
-        temp.unlink(missing_ok=True)
+        os.close(fd)
     return "Сохранено. Для применения обновите списки."
 
 
-def stock(root):
-    note = ""
-    while True:
-        op = select("AntiZapret", {**LISTS, "update":"Обновить списки"}, note)
-        if not op:
-            return
-        if op == "update":
-            script = root / "root/antizapret/doall.sh"
-            if not script.is_file():
-                raise ValueError("Штатный скрипт обновления не найден.")
-            if ui.approve("Обновить списки", ["Запустить doall.sh из установленного AntiZapret?"]):
-                note = job("az-doall", ["/bin/bash", str(script)])
-        else:
-            note = edit_list(root, op)
+def _save_list(path, new, raw):
+    if path.resolve() != path or (path.read_bytes() if path.exists() else b"") != raw:
+        raise ValueError("Список изменился. Откройте его заново.")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            tmp.write(new)
+            tmp.flush()
+            if path.exists():
+                meta = path.stat()
+                if meta.st_nlink != 1:
+                    raise ValueError("Проверьте тип файла списка.")
+                os.fchown(tmp.fileno(), meta.st_uid, meta.st_gid)
+                os.fchmod(tmp.fileno(), meta.st_mode & 0o777)
+            else:
+                os.fchmod(tmp.fileno(), 0o644)
+            os.fsync(tmp.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 LAYERS = {"awg2": ("", "antizapret-awg", "vpn-awg"),

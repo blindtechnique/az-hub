@@ -901,7 +901,9 @@ def speed_sync(root):
             return ["Сверка скорости отложена до завершения операции"]
         groups = load(path)
         if not any(needs_speed(g) for g in groups.values()) and not any(
-                Path("/run/az-hub/speed/owned").glob("*.json")):
+                Path("/run/az-hub/speed/owned").glob("*.json")) and not any(
+                Path("/run/az-hub-ovpn-speed").glob("limited-*")) and not Path(
+                "/run/az-hub/speed/boot.json").exists():
             return []
         speed_module()
         import az_queues
@@ -910,6 +912,7 @@ def speed_sync(root):
         import az_ovpn_speed
         snapshots = az_ovpn_speed.snapshots()
         with az_queues.network_lock():
+            az_ovpn_speed.refresh_limits(groups, view)
             az_ovpn_speed.prune(snapshots)
             failed = az_queues.sync(groups, view, interfaces)
         return ["Скорость не подтверждена для карточек: " + ", ".join(failed)] if failed else []
@@ -923,6 +926,12 @@ def request(root, op, key="", arg="", confirm=""):
         return access_module().prune(Path(root).resolve())
     if op == "access-sync":
         return access_module().scheduled_sync(root, speed_sync)
+    if op == "speed-boot":
+        if root != Path("/"):
+            raise ValueError("Защита запуска доступна только на установленной системе")
+        speed_module()
+        import az_queues
+        return dict(protected=az_queues.boot_start(load(path)))
     if op == "speed-sync":
         return dict(errors=speed_sync(root))
     def execute(lock=None):
@@ -967,7 +976,10 @@ def request(root, op, key="", arg="", confirm=""):
             if root == Path("/") and confirm:
                 import az_queues
                 with az_queues.network_lock():
-                    return module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
+                    import az_ovpn_speed
+                    result = module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
+                    az_ovpn_speed.refresh_limits(groups, view)
+                    return result
             return module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
         if op == "budget":
             if key not in view:
@@ -986,6 +998,8 @@ def request(root, op, key="", arg="", confirm=""):
                         except (OSError,ValueError,TypeError):
                             az_queues.sync(load(path), view, interfaces, only={key})
                             raise
+                        import az_ovpn_speed
+                        az_ovpn_speed.refresh_limits(groups, view)
                         return result
             if confirm:
                 save(path,groups)
@@ -1076,7 +1090,7 @@ def main():
     import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
     parser.add_argument("value", nargs="?", default="", help="speed: Мбит/с, например 20, 20/5 (скачивание/отдача), 0 (без лимита). budget: ГБ, +ГБ, reset, 0 (без лимита), period-day, period-week, period-month, period-off, slow-2, block. access: mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")

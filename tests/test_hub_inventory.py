@@ -115,6 +115,30 @@ class Inventory(unittest.TestCase):
                     send.assert_awaited_once()
         asyncio.run(exercise())
 
+    def test_page_scope_choices_are_per_profile_and_skip_redundant_controls(self):
+        opts = dict(shared=True, current=["alex · VLESS · Полный VPN"], visible=[],
+                    options={"a":"alex · AZ","b":"alex · VPN","c":"alex · AWG","d":"second · AZ"},
+                    vless_groups=[["a","b"]], awg_options=["c"], awg_allowed={"c":["amnezia"]})
+        async def exercise():
+            with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(return_value=opts)) as call,
+                  patch.object(bot, "show", AsyncMock()) as show):
+                buttons, data, click, _ = self.navigation(show)
+                text = await click("hub:sharing:id")
+                self.assertNotIn("Полный VPN", text)
+                self.assertNotIn("Отправить ссылку и QR", buttons)
+                self.assertIn("Отозвать общую ссылку", buttons)
+                await click(buttons["Выбрать протоколы для страницы"])
+                for key in ("a", "c", "d", "b"):
+                    await click("hub:toggle:id:" + key)
+                self.assertEqual(data["share_selection"][1], ["c", "d", "b"])
+                self.assertFalse(any(v.startswith("hub:awgapps:") for v in buttons.values()))
+                del opts["options"]["b"]
+                text = await click(buttons["Проверить выбор · 3"])
+                self.assertIn("Профили изменились", text)
+                self.assertTrue(all(entry.args[0] == "options" for entry in call.await_args_list))
+        asyncio.run(exercise())
+
     def test_shared_page_selection_and_delivery(self):
         async def exercise():
             state = AsyncMock()
@@ -244,6 +268,7 @@ class Inventory(unittest.TestCase):
 
                 buttons = await click("sharing:" + key)
                 buttons = await click(buttons["Выбрать протоколы для страницы"])
+                self.assertEqual(buttons["⬅️ Назад"], "hub:sharing:" + key)
                 self.assertEqual(sum(v.startswith("hub:toggle:") for v in buttons.values()), 2)
                 self.assertFalse(any("Полный VPN" in label for label in buttons))
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
@@ -278,8 +303,10 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(conf.read_text(), raw)
                 buttons = await click("choose:" + key)
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
-                self.assertIn("AmneziaVPN", buttons)
-                self.assertNotIn("AmneziaWG", buttons)
+                # Only one representation remains. Name it without a redundant picker.
+                self.assertIn("Приложения AWG · AmneziaVPN", display.await_args.args[1])
+                self.assertNotIn("AmneziaWG", display.await_args.args[1])
+                self.assertFalse(any(action.startswith("hub:awgapps:") for action in buttons.values()))
                 buttons = await click(buttons["Проверить выбор · 1"])
                 buttons = await click(buttons["🔗 Сохранить прежнюю ссылку"])
                 self.assertIn("Все, у кого есть прежняя ссылка", display.await_args.args[1])
@@ -910,11 +937,11 @@ class Inventory(unittest.TestCase):
             for i, (service, label, mode) in enumerate(
                 (s, l, m) for s, l in (("vanilla","WG"), ("antizapret","AWG 2.0"), ("antizapret3","AWG 3.1"))
                 for m in ("AntiZapret","VPN"))]
-        profiles.extend([dict(name="alex",service="ovpn",label="OpenVPN",ref="6"*32,expires="361211000000Z"),
+        profiles.extend([dict(name="alex",service="ovpn",label="OpenVPN",ref="6"*32,expires="361211000000Z", certificate_record="V"),
                          dict(name="alex",service="vless",label="VLESS",ref="7"*32,expires=end),
                          dict(name="azd1",service="vless",label="VLESS",ref="8"*32,expires=end,device="d")])
         card = dict(self.call("show",key), profiles=profiles, names=["alex"], name="alex", mode_access=True,
-                    devices={"d": {"label":"Phone"}}, access={"until": end, "disabled_modes":["vpn"]},
+                    devices={"d": {"label":"Phone", "refs":["8"*32]}}, access={"until": end, "disabled_modes":["vpn"]},
                     delete_at=end+259200)
         current = card_actions(card, page_available=True)
         future = card_actions(card, page_available=True, speed_action="speed:demo")
@@ -941,6 +968,27 @@ class Inventory(unittest.TestCase):
                 self.assertIn("⚪ Phone · VLESS",buttons)
                 self.assertIn("⏸ AmneziaWG 3.1 · Полный VPN",buttons)
                 self.assertEqual(list(buttons)[-2:],["➕ Добавить протокол","⬅️ Назад"])
+                with (patch.object(bot.profile_status, "ovpn_status", AsyncMock(return_value="live")),
+                      patch.object(bot, "stats", return_value="history")):
+                    for label in ("⚪ OpenVPN", "⏸ AmneziaWG 3.1 · Полный VPN"):
+                        profile = buttons[label]
+                        await click(profile)
+                        await click(buttons["ℹ️ Информация"])
+                        await click(buttons["🔄 Обновить"])
+                        self.assertEqual(buttons["⬅️ Назад"], profile)
+                        await click(buttons["⬅️ Назад"])
+                        self.assertEqual(buttons["⬅️ Назад"], "hub:protocols:" + key)
+                        await click(buttons["⬅️ Назад"])
+                with (patch.object(bot, "vl_call", AsyncMock(return_value={"azd1": 0})),
+                      patch.object(bot, "stats", return_value="history")):
+                    await click(buttons["⚪ Phone · VLESS"])
+                    self.assertEqual(buttons["⬅️ Назад"], "hub:protocols:" + key)
+                    await click("hub:phone:" + key + ":d")
+                    await click(buttons["VLESS"])
+                    self.assertEqual(buttons["⬅️ Назад"], "hub:phone:" + key + ":d")
+                    await click(buttons["⬅️ Назад"])
+                    self.assertIn("Включить HWID", buttons)
+                await click("hub:protocols:" + key)
                 await click(buttons["⚪ OpenVPN"])
                 self.assertEqual(buttons["⬅️ Назад"],"hub:protocols:"+key)
                 await click(buttons["⬅️ Назад"])
@@ -1251,6 +1299,45 @@ class Inventory(unittest.TestCase):
             action = markup.inline_keyboard[0][0].callback_data.removeprefix("hub:")
             asyncio.run(bot.hub_menu(None, state, action))
             self.assertEqual(len(self.call("list")["clients"]), 1)
+
+    def test_registry_owns_old_lists_and_never_retries_a_write(self):
+        chat = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat, answer=AsyncMock())
+        state = AsyncMock()
+        state.get_data.return_value = {}
+
+        async def click(action):
+            cb.data = action
+            await bot.on_cb(cb, state)
+            return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+
+        async def scenario():
+            for old in ("vl:menu", "vl:page:2", "legacy:list:0", "clients:list:0", "clients:menu"):
+                buttons = await click(old)
+                self.assertIn("hub:new", buttons)
+                self.assertIn("hub:search", buttons)
+                self.assertFalse(any(x.startswith(("vl:", "legacy:")) for x in buttons))
+            self.assertIn("hub:begin:permanent", await click("vl:add"))
+            legacy.assert_not_called()
+            listing.side_effect = OSError("down")
+            self.assertEqual(await click("vl:menu"), ["clients:menu", "menu:main"])
+            for op in ("sharing", "link"):
+                buttons = await click("hub:" + op + ":id")
+                self.assertIn("hub:card:id", buttons)
+                self.assertEqual("hub:" + op + ":id" in buttons, op == "sharing")
+                self.assertNotIn("vl:menu", buttons)
+            self.assertEqual(registry.await_count, 2)
+            with patch.object(bot, "hub_script", return_value=self.root / "absent"):
+                self.assertIn("vl:add", await click("vl:menu"))
+                legacy.assert_awaited_once()
+
+        with (patch.object(bot, "hub_script", return_value=Path(hub.__file__)),
+              patch.object(bot, "is_admin", return_value=True),
+              patch.object(bot, "show", AsyncMock()) as show,
+              patch.object(bot, "browse_list", AsyncMock(return_value=dict(clients=[], issues=[]))) as listing,
+              patch.object(bot, "hub_call", AsyncMock(side_effect=OSError("down"))) as registry,
+              patch.object(bot, "vl_call", AsyncMock(return_value={})) as legacy):
+            asyncio.run(scenario())
 
     def test_creation_offers_new_profile_and_delete_rechecks_key(self):
         a, b = self.pair()

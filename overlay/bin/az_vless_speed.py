@@ -11,7 +11,7 @@ import az_speed as speed
 ETC = Path("/etc/antizapret-vless")
 OWNER = Path("/run/az-vless.owner")
 NS = Path("/run/netns/az-vless")
-DEV = "azvl-host"
+DEV = speed.VLESS_DEV
 
 
 def configured():
@@ -104,6 +104,8 @@ def targets(rows, cache, *, preview=False):
         cache["vless"] = snapshot()
     ix, pools, addresses, slots, active = cache["vless"]
     refs = {r["ref"] for r in rows}
+    if len(refs | slots.keys()) > 252:
+        raise ValueError("Исчерпан пул из 252 адресов скорости VLESS. Действующие назначения сохранены.")
     if not preview and any(active.get(r["ref"]) != r["name"] for r in rows):
         prepare_once(refs, cache)
         ix, pools, addresses, slots, active = cache["vless"] = snapshot()

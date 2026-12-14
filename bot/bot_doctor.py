@@ -100,14 +100,20 @@ def doctor_view(token, index):
         nav.append(("◀ Предыдущая", f"doctor:page:{token}:{index-1}"))
     if index + 1 < len(pages):
         nav.append(("Следующая ▶", f"doctor:page:{token}:{index+1}"))
-    text = pages[index] + f"\n\n<i>Страница {index+1} из {len(pages)} · проверено {stamp}</i>"
+    text = pages[index]
+    # The probe can return to this exact report without running a deep check again.
+    rows = [[(label, f"vl:probe:{token}:{index}" if action == "vl:probe:report" else action)
+             for label, action in row] for row in rows]
+    if len(pages) == 1:
+        return text + f"\n\n<i>проверено {stamp}</i>", kb(rows)
+    text += f"\n\n<i>Страница {index+1} из {len(pages)} · проверено {stamp}</i>"
     return text, kb([nav, *rows])
 
 
 def doctor_report(chat, body, rows):
     pages = doctor_pages(body)
     stamp = time.strftime("%H:%M:%S")
-    if len(pages) == 1:
+    if len(pages) == 1 and not any(action == "vl:probe:report" for row in rows for _, action in row):
         return pages[0] + f"\n\n<i>проверено {stamp}</i>", kb(rows)
     now = time.monotonic()
     for key, report in list(_doctor_reports.items()):
@@ -171,30 +177,36 @@ async def overview(c, action, *, run, show, standalone, python, vless_path):
     if action != "doctor:selftest" and not standalone and Path(SELFTEST).is_file():
         rows.append([("📄 Проверить конфиги клиентов", "doctor:selftest")])
     if Path(vless_path).is_file():
-        rows.append([("Проверить Fake IP VLESS", "vl:probe")])
+        rows.append([("Проверить Fake IP VLESS", "vl:probe:report")])
     rows.append(back())
     return await show(c, *doctor_report(c.message.chat.id, body, rows))
 
 
 
-async def vless_menu(c, state, op, *, probe_state, run, show):
+async def vless_menu(c, state, op, *, probe_state, run, show, target="vl:menu", report=""):
     if op == "probe":
         await state.set_state(probe_state)
+        destination = "vl:doctor"
+        if re.fullmatch(r"[0-9a-f]{12}:[0-9]{1,6}", report):
+            destination = "doctor:page:" + report
+            await state.update_data(probe_back=destination)
         return await show(c, "Введите домен из своего списка AntiZapret. Проверим выдачу Fake IP и соединение по TCP 443.",
-                          kb([back("vl:doctor")]))
+                          kb([back(destination)]))
     _, out, err = await bot_jobs.diagnose(run, [DOCTOR, "--vless-only", "--json"])
-    rows = [[("Проверить Fake IP", "vl:probe")], back("vl:menu")]
+    rows = [[("Проверить Fake IP", "vl:probe")], back(target)]
     return await show(c, *doctor_report(c.message.chat.id, render_doctor(out, err), rows))
 
 
 async def probe_input(m, state, *, run):
     domain = m.text.strip().lower()
-    nav = kb([back("vl:doctor")])
+    data = await state.get_data()
+    destination = data.get("probe_back", "vl:doctor") if isinstance(data, dict) else "vl:doctor"
+    nav = kb([back(destination)])
     if len(domain) > 253 or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}", domain):
         return await m.answer("Введите только домен, например youtube.com", reply_markup=nav)
     await state.clear()
     command = [DOCTOR, "--vless-only", "--json", "--vless-domain", domain]
     _, out, err = await bot_jobs.diagnose(run, command)
     text, nav = doctor_report(m.chat.id, f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err),
-                              [back("vl:doctor")])
+                              [back(destination)])
     await m.answer(text, parse_mode="HTML", reply_markup=nav)

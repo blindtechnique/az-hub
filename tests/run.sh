@@ -14,6 +14,9 @@ ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$ROOT" || exit 1
 PY="${PYTHON:-python3}"
 FILTER="${1:-}"
+if [ -z "$FILTER" ]; then
+    "$PY" tests/preflight.py || exit 1
+fi
 
 pass=0; fail=0; skipped=0
 FAILED=""
@@ -69,6 +72,7 @@ if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile �
 
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
+run "Безопасная установка бота и DKMS" "$PY" tests/test_security122.py
 run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py
 run "Безопасное удаление AZ Hub" "$PY" tests/test_uninstall.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py

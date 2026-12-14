@@ -53,40 +53,34 @@ def credentials():
     return f"AWG_BOT_TOKEN={token}\nAWG_BOT_ADMINS={admins}\n".encode()
 
 
-def smoke(python):
-    # Import the real handlers without polling Telegram or using production credentials.
-    return python.is_file() and sp.run(
-        [python, "-IB", "-c", "import runpy,segno,sys; runpy.run_path(sys.argv[1])",
-         ROOT / "bot/awg_bot.py"],
-        env=dict(os.environ, AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="1"),
-        capture_output=True, timeout=30).returncode == 0
+def prepare_bot():
+    if sp.run([sys.executable, "-c", "import ensurepip,venv"], capture_output=True).returncode:
+        sp.run(["apt-get", "install", "-y", "--no-upgrade", "--no-install-recommends", "python3-venv"],
+               env=dict(os.environ, NEEDRESTART_MODE="l"), check=True)
+    sys.path.insert(0, str(ROOT / "overlay/bin"))
+    try:
+        import az_bot_runtime
+        return az_bot_runtime.prepare(DEST)
+    finally:
+        sys.path.pop(0)
 
 
 def bot_python(existing, files):
-    normal = DEST / "venv/bin/python"
-    private = DEST / "vless-bot-venv/bin/python"
-    if existing:
-        unit = (UNITS / BOT).read_text()
-        python = next((p for p in (normal, private)
-                       if f"ExecStart={p} {DEST}/bot/awg_bot.py" in unit), None)
-        require(python, "Нестандартная служба бота. Проверьте ExecStart")
-        if smoke(python):
-            return python
-        require(python == normal, "Проверьте зависимости vless-bot-venv")
-        # Keep Environment/EnvironmentFile entries and the original AWG interpreter.
-        files[UNITS / BOT] = (unit.replace(f"ExecStart={normal} ", f"ExecStart={private} ").encode(),
-                              (UNITS / BOT).stat().st_mode & 0o777)
-    elif smoke(normal):
-        return normal
-    # Do not pip-install into the working AWG environment.
-    if not smoke(private):
-        if sp.run([sys.executable, "-c", "import ensurepip,venv"], capture_output=True).returncode:
-            sp.run(["apt-get", "install", "-y", "--no-upgrade", "--no-install-recommends", "python3-venv"],
-                   env=dict(os.environ, NEEDRESTART_MODE="l"), check=True)
-        sp.run([sys.executable, "-m", "venv", private.parents[1]], check=True)
-        sp.run([private, "-m", "pip", "install", "-q", "-r", ROOT / "bot/requirements.txt"], check=True)
-        require(smoke(private), "Не удалось проверить зависимости бота")
-    return private
+    if not existing:
+        return prepare_bot()
+    path = UNITS / BOT
+    unit = path.read_text()
+    match = re.search(r"^ExecStart=(\S+) " + re.escape(str(DEST / "bot/awg_bot.py")) + r"$", unit, re.M)
+    require(match, "Нестандартная служба бота. Проверьте ExecStart")
+    current = Path(match[1])
+    require(current in (DEST / "venv/bin/python", DEST / "vless-bot-venv/bin/python") or re.fullmatch(
+        re.escape(str(DEST / "bot-envs")) + r"/cpython-\d+-[0-9a-f]{64}/bin/python", str(current)),
+        "Нестандартная служба бота. Проверьте ExecStart")
+    python = prepare_bot()
+    if current != python:
+        files[path] = (unit.replace(f"ExecStart={current} ", f"ExecStart={python} ").encode(),
+                       path.stat().st_mode & 0o777)
+    return python
 
 
 def snapshot(db, target):

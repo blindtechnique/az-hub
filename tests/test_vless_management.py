@@ -23,7 +23,7 @@ class Tools(unittest.TestCase):
         self.states = {}
         for p in [patch.multiple(m, DEST=r/"dest", UNITS=r/"units", BIN=r/"bin",
                                  AWG=r/"services.env", LOCK=r/"lock", BACKUPS=r/"backups",
-                                 ctl=self.ctl, smoke=lambda py: True),
+                                 ctl=self.ctl, prepare_bot=lambda: m.DEST / "venv/bin/python"),
                   patch.object(m.time, "sleep"), patch.object(m, "credentials", return_value=b"secret")]:
             p.start()
             self.addCleanup(p.stop)
@@ -195,9 +195,16 @@ class Tools(unittest.TestCase):
         self.legacy("main")
         unit = m.UNITS/m.BOT
         original = unit.read_bytes()
-        with patch.object(m, "smoke", side_effect=lambda p: "vless-bot-venv" in p.parts):
+        runtime = m.DEST / "bot-envs" / ("cpython-312-" + "0"*64) / "bin/python"
+        with patch.object(m, "prepare_bot", side_effect=ValueError("bad hash")):
+            with self.assertRaisesRegex(ValueError, "bad hash"):
+                self.apply()
+        self.assertEqual(unit.read_bytes(), original)
+        with patch.object(m, "prepare_bot", return_value=runtime):
             self.apply()
-        self.assertEqual(unit.read_bytes(), original.replace(b"/venv/bin/", b"/vless-bot-venv/bin/"))
+            self.apply()
+        self.assertEqual(unit.read_bytes(), original.replace(
+            str(m.DEST / "venv/bin/python").encode(), str(runtime).encode()))
         self.assertEqual(self.calls.count(("restart", m.BOT)), 1)
 
 

@@ -105,6 +105,8 @@ async def plan(op, key, value, state, call, *, name=None):
     if op == "speed":
         text = ("<b>Изменить скорость всех устройств?</b>\n" + speed_text(result)
                 + "\nОбщий лимит для всех протоколов. Переход займёт несколько секунд.")
+        if result.get("warning"):
+            text += "\n" + result["warning"]
     elif name is not None:
         text = mode_summary(result, name, value)
     else:
