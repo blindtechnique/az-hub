@@ -622,6 +622,16 @@ def apply(folder, etc, dest, args, *, finish=None):
     previous = layers(etc, local)
     active = layers(config, plan)
     services = validate(config, plan)
+    if getattr(args, "preserve_profiles", False):
+        require(previous == active and set(services) == set(validate(etc, local)),
+                "В архиве другой набор интерфейсов AWG")
+        for iface in services:
+            live = (etc / (iface + ".conf")).read_text()
+            saved = (config / (iface + ".conf")).read_text()
+            require(field(live, "PrivateKey") == field(saved, "PrivateKey") and
+                    sorted(re.split(r"(?im)^\s*\[Peer\]", live)[1:]) ==
+                    sorted(re.split(r"(?im)^\s*\[Peer\]", saved)[1:]),
+                    "Архив изменит ключи или клиентов AWG")
     retired, obsolete = [], []
     for slot, version in previous.items():
         changed = active.get(slot) != version
@@ -792,8 +802,11 @@ def main():
     restore.add_argument("--replace-layers", action="store_true")
     restore.add_argument("--accept-clients", action="store_true")
     restore.add_argument("--plan", action="store_true")
+    restore.add_argument("--preserve-profiles", action="store_true", help=argparse.SUPPRESS)
     restore.add_argument("--legacy-services", type=Path)
     args = parser.parse_args()
+    if args.action == "restore" and args.preserve_profiles:
+        args.telegram = args.hub_only = args.preserve_clients = True
     if args.action == "restore" and args.telegram:
         require(not (args.restore_bot or args.accept_clients or args.replace_layers),
                 "Изменение состава клиентов, слоёв и бота подтверждается через SSH")

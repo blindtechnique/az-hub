@@ -68,6 +68,7 @@ issue)
     az-vless subscriptions labxt --app happ --access both > group.links
     az-vless subscriptions labxt --page both > page.links
     cp page.links /root/old/page.json
+    python3 /opt/antizapret-awg/az_geo.py auto-off >/dev/null
     python3 "$lab/policy.py" setup
     ;;
 exercise)
@@ -115,6 +116,7 @@ PY
     tar xf /root/phone.tar -C /root
     cmp /root/ext/three.conf /opt/antizapret-awg/clients/vpn3/vpn3-labthree-am.conf
     cmp /root/ext/three.vpn /opt/antizapret-awg/clients/vpn3/vpn3-labthree.vpn
+    grep -Fxq off /etc/az-hub/geo-period
     python3 "$lab/policy.py" compare
     ;;
 *) exit 2 ;;

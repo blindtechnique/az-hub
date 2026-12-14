@@ -1,0 +1,713 @@
+"""Unified bot updates. Local Git, real page files, no external services."""
+import asyncio
+import fcntl
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+import aiogram_stub
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "bot"), str(ROOT / "vless")]
+aiogram_stub.install()
+import bot_updates as ui
+import hub_update as hub
+import update_install as tx
+import update_recovery as recovery
+import page_setup as page
+import manage
+
+
+class Unified(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        self.dest = root / "tools"
+        self.dest.mkdir()
+        (self.dest / "bot.env").write_text("AWG_BOT_ADMINS=11,22\n")
+        self.branch = self.dest / ".layer-branch"
+        self.branch.write_text("alpha")
+        (self.dest / ".layer-rev").write_text("a"*12)
+        self.app = root / "page"
+        self.app.mkdir()
+        self.sha = "b"*40
+        self.release = ("v1.1.1", self.sha)
+        self.refs = ("a"*40 + "\trefs/tags/v1.0.1^{}\n" + "c"*40 + "\trefs/tags/v1.0.1\n" +
+                     self.sha + "\trefs/heads/main\n" + self.sha + "\trefs/tags/v1.1.1\n" +
+                     "d"*40 + "\trefs/heads/alpha\n")
+        for p in (patch.multiple(hub, DEST=self.dest, APP=self.app, STATE=root/"state", AWG=root/"services.env",
+                                 PAGE=root/"page.json", STYLE=root/"style.json", CURRENT=root/"current"),
+                  patch.multiple(ui, UPDATE_ROOT=self.dest, INSTALL_SH_URL=ui.OFFICIAL+"alpha/install.sh",
+                                 UPDATE_CLI=str(root/"cli"), UPDATE_LOG=str(root/"log")),
+                  patch.multiple(tx, BOT_UNIT=root/"unit", BACKUPS=root/"backups", LOCK=root/"lock"),
+                  patch.multiple(page, APP=self.app, TOOLS=self.dest, POLICY=root/"page.json",
+                                 UNITS=root/"units", run=lambda *a: None),
+                  patch.multiple(page.page_style, HOME=self.app/"public.html", CONFIG=root/"style.json",
+                                 FRONT=root/"front.conf"),
+                  patch.object(page.https, "SITE", root/"site.conf"),
+                  patch.object(page, "LOCATION", root/"location"),
+                  patch.object(page.host_guard, "snapshot", return_value={}),
+                  patch.object(page.host_guard, "verify"),
+                  patch.object(
+                      page, "sp", SimpleNamespace(run=lambda *a, **k: SimpleNamespace(returncode=0))),
+                  patch.object(page.tempfile, "mkdtemp", side_effect=self.backup_dir)):
+            p.start()
+            self.addCleanup(p.stop)
+        tx.BOT_UNIT.touch()
+        hub.AWG.write_text("LAYER2=1\nLAYER31=1\n")
+        hub.PAGE.write_text('{"base":"https://test.invalid:8443/connect","managed":false,"enabled":false}')
+        (self.app/"page_server.py").write_text("old")
+        hub.STATE.write_text("{}")
+        (root/"release-old").mkdir()
+        hub.CURRENT.symlink_to(root/"release-old")
+        self.show = AsyncMock()
+        ui._plans.clear()
+        hub.commit_stamp.cache_clear()
+        self.addCleanup(hub.commit_stamp.cache_clear)
+        offline = patch.object(hub, "github_json", side_effect=TimeoutError())
+        offline.start()
+        self.addCleanup(offline.stop)
+
+    def backup_dir(self, **kw):
+        folder = self.root / str(time.monotonic_ns())
+        folder.mkdir()
+        return str(folder)
+
+    def plan(self):
+        return dict(actor=11, target="main", branch="alpha", sha=self.sha,
+                    fingerprint=hub.inventory(self.dest, "alpha")["fingerprint"])
+
+    def call(self, action, actor=11):
+        cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=actor)))
+        with patch.object(hub, "latest_main_release", return_value=self.release):
+            asyncio.run(ui.menu(cb, action, show=self.show, owner=11, run=lambda *a, **k:(0,self.refs,""),
+                                unit_active=lambda u:False, start_bg_unit=None, watch_unit=None, python=None,
+                                runner=None, doall=None, is_admin=lambda x: x in (11,22)))
+        _, text, markup = self.show.await_args.args
+        return text, [b.callback_data for row in markup.inline_keyboard for b in row]
+
+    def test_upstream_only_queries_antizapret(self):
+        cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=11)))
+        payload = dict(antizapret=dict(known=True, remote="abcdef"), layer=dict(branch="alpha"))
+        run = Mock(return_value=(0, json.dumps(payload), ""))
+        with patch.object(ui, "discover", side_effect=AssertionError):
+            asyncio.run(ui.menu(cb, "upd:upstream", show=self.show, owner=11, run=run,
+                                unit_active=None, start_bg_unit=None, watch_unit=None, python="python",
+                                runner="helper", doall=None, is_admin=lambda _: True))
+        run.assert_called_once_with(["python","helper","check-updates","--antizapret-only"], timeout=90)
+        _, text, markup = self.show.await_args.args
+        self.assertIn("AntiZapret", text)
+        self.assertNotIn("AZ-Hub", text)
+        self.assertNotIn("alpha", text)
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, "upd:menu")
+
+    def test_main_release_only(self):
+        release = dict(draft=False, prerelease=False, tag_name="v1.1.1", published_at="2026-12-12",
+                       target_commitish=self.sha)
+        diff = dict(status="ahead", base_commit={"sha": self.sha})
+        for changes in (dict(draft=True), dict(prerelease=True), dict(tag_name="v1.2.0-rc"),
+                        dict(target_commitish="alpha"), dict(published_at=None)):
+            with patch.object(hub, "github_json", return_value={**release, **changes}) as api:
+                self.assertIsNone(hub.latest_main_release())
+                api.assert_called_once_with("releases/latest")
+        for status in ("ahead", "identical", "diverged", "behind"):
+            with patch.object(hub, "github_json", side_effect=[release, dict(diff, status=status)]) as api:
+                expected = ("v1.1.1", self.sha) if status in ("ahead", "identical") else None
+                self.assertEqual(hub.latest_main_release(), expected)
+                self.assertEqual(api.call_args.args[0], "compare/v1.1.1...main?per_page=1")
+
+    def test_alert_settings(self):
+        for actor in (11, 22):
+            self.assertNotIn("reconf:preset", self.call("upd:menu", actor)[1])
+        self.assertIn("upd:alerts:off", self.call("upd:menu")[1])
+        self.assertNotIn("upd:alerts:off", self.call("upd:menu", 22)[1])
+        self.call("upd:alerts:off", 22)
+        self.assertTrue(ui.alerts(11)["enabled"])
+        self.call("upd:alerts:off")
+        self.call("upd:alerts:off")
+        self.assertIn("upd:alerts:on", self.call("upd:menu")[1])
+        self.assertEqual((self.dest/".release-alerts.json").stat().st_mode & 0o777, 0o600)
+        with patch.object(hub, "latest_main_release") as api:
+            asyncio.run(ui.check_release(AsyncMock(), {11,22}, 11))
+            api.assert_not_called()
+        self.call("upd:alerts:on")
+        self.assertTrue(ui.alerts(11)["enabled"])
+
+    def test_alert_once_after_success(self):
+        bot = AsyncMock()
+        def check():
+            asyncio.run(ui.check_release(bot, {11,22}, 11))
+        with patch.object(hub, "latest_main_release", return_value=("v1.1.1", self.sha)) as api:
+            check()
+            check()
+            bot.send_message.assert_not_awaited()
+            api.return_value = ("v1.2.0", self.sha)
+            bot.send_message.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                check()
+            bot.send_message.side_effect = None
+            check()
+            check()
+            api.return_value = ("v1.1.9", self.sha)
+            check()
+            api.return_value = ("v1.10.0", "a"*40)
+            check()
+            self.assertEqual(ui.alerts(11)["last"], "v1.10.0")
+            self.assertEqual(bot.send_message.await_count, 2)
+            self.assertEqual(bot.send_message.await_args.args[0], 11)
+            self.assertIn("v1.2.0", bot.send_message.await_args.args[1])
+            self.assertEqual(bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[1][0].callback_data,
+                             "upd:menu")
+
+    def test_alert_rechecks_owner_and_opt_out(self):
+        bot = AsyncMock()
+        path = self.dest/".release-alerts.json"
+        ui.write_json(path, dict(owner=11, enabled=True, last="v1.0.0"))
+        for change in (lambda: ui.write_json(path, dict(owner=11, enabled=False)),
+                       lambda: (self.dest/"bot.env").write_text("AWG_BOT_ADMINS=22,11\n")):
+            self.call("upd:alerts:on")
+            ui.write_json(path, dict(owner=11, enabled=True, last="v1.0.0"))
+            def lookup(change=change):
+                change()
+                return "v2.0.0", self.sha
+            with patch.object(hub, "latest_main_release", side_effect=lookup):
+                asyncio.run(ui.check_release(bot, {11,22}, 11))
+            bot.send_message.assert_not_awaited()
+
+    def test_information_matches_installed_revision_after_partial_upgrade(self):
+        (self.dest / "bot").mkdir()
+        (self.dest / "bot/awg_bot.py").write_text("newer bot")
+        (self.dest / ".hub-rev").write_text("d"*12)
+        response = dict(sha="a"*40, commit=dict(committer=dict(date="2026-12-12T19:26:42Z")))
+        with patch.object(hub, "github_json", return_value=response):
+            label = hub.installed_version(self.dest, None)
+            self.assertEqual(label,"202612121926 UTC")
+            self.assertIn("Установлено · " + label, self.call("upd:menu")[0])
+        self.branch.write_text("main")
+        self.assertEqual(hub.installed_version(self.dest, lambda *a, **k: (0,self.refs,"")), "1.0.1")
+        self.assertEqual(hub.installed_version(self.dest, lambda *a, **k: (1,"","")), "a"*12)
+        self.branch.unlink()
+        hub.AWG.unlink()
+        (self.dest / ".hub-channel").write_text("alpha")
+        with patch.object(hub, "github_json", side_effect=TimeoutError()):
+            self.assertEqual(hub.installed_version(self.dest, None), "d"*12)
+
+    def test_alpha_commit_time_shown_and_hash_kept_for_install(self):
+        def lookup(endpoint, **kwargs):
+            revision = endpoint.split("/")[-1]
+            return dict(sha=revision.ljust(40, revision[0]),
+                        commit=dict(committer=dict(date="2026-12-12T22:58:20+03:00")))
+        with patch.object(hub, "github_json", side_effect=lookup):
+            text, actions = self.call("upd:menu")
+            self.assertIn("Установлено · 202612121958 UTC · aaaaaaa", text)
+            self.assertIn("Доступно · 202612121958 UTC · ddddddd · alpha", text)
+            self.assertNotIn("актуальна", text)
+            text, confirm = self.call(actions[0])
+            self.assertIn("202612121958 UTC", text)
+            with patch.object(ui, "start_update", return_value="OK") as start:
+                self.call(confirm[0])
+                self.assertEqual(start.call_args.args[2]["sha"], "d"*40)
+                report = dict(start.call_args.args[2], phase="ok")
+                self.assertIn("202612121958 UTC", ui.update_text(report, lambda _: False))
+
+    def test_alpha_date_fallback_and_same_version(self):
+        (self.dest / ".layer-rev").write_text("d"*12)
+        self.assertIn("Доступно · " + "d"*12, self.call("upd:menu")[0])
+        with patch.object(hub, "github_json", return_value=dict(sha="c"*40)):
+            self.assertIn("Доступно · " + "d"*12, self.call("upd:menu")[0])
+        response = dict(sha="d"*40, commit=dict(committer=dict(date="2026-12-12T19:58:20Z")))
+        with patch.object(hub, "github_json", return_value=response) as api:
+            text = self.call("upd:menu")[0]
+            self.assertEqual(text.count("202612121958 UTC"), 2)
+            self.assertIn("актуальна", text)
+            self.assertEqual(api.call_count, 1)
+            self.assertEqual(hub.display_version("d"*40, {"d"*40: "1.1.1"}, "main"), "1.1.1")
+
+    def test_main_only_advances_to_published_release(self):
+        self.branch.write_text("main")
+        self.refs = self.refs.replace(self.sha + "\trefs/heads/main", "e"*40 + "\trefs/heads/main")
+        rev = self.dest / ".layer-rev"
+        rev.write_text(self.sha[:12])
+        text, actions = self.call("upd:check")
+        self.assertIn("Последний релиз · 1.1.1", text)
+        self.assertIn("актуальна", text)
+        self.assertFalse(any((a or "").startswith("upd:review:") for a in actions))
+        for status in ("ahead", "behind", "diverged"):
+            rev.write_text("e"*12)
+            diff = dict(status=status, base_commit=dict(sha="e"*40))
+            with patch.object(hub, "github_json", return_value=diff):
+                text, actions = self.call("upd:check")
+            self.assertEqual(any((a or "").startswith("upd:review:") for a in actions), status=="ahead")
+            if status == "ahead":
+                self.assertEqual(ui._plans[11][2]["sha"], self.sha)
+            if status == "behind":
+                self.assertIn("новее релиза", text)
+        self.release = None
+        text, actions = self.call("upd:menu")
+        self.assertIn("недоступно", text)
+        self.assertFalse(any((a or "").startswith("upd:review:") for a in actions))
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_stable_cli_uses_release_and_preserves_channel(self):
+        repo = self.root / "upstream"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, "-c", "user.email=t@example.org",
+                                            "-c", "user.name=Test", *args], text=True).strip()
+        git("init", "-b", "main")
+        tools = repo / "overlay/bin"
+        tools.mkdir(parents=True)
+        for name in ("safe_update.py", "awg_rollback.py"):
+            (tools / name).touch()
+        receipt = self.root / "seen"
+        installer = repo / "install.sh"
+        installer.write_text(f'echo "$AWG_REPO_BRANCH $1" > "{receipt}"\n')
+        git("add", ".")
+        git("commit", "-m", "stable")
+        git("tag", "-a", "v1.1.1", "-m", "release")
+        sha = git("rev-parse", "HEAD")
+        installer.write_text("exit 91\n")
+        git("commit", "-am", "unreleased")
+        script = self.root / "update.sh"
+        script.write_text((ROOT / "update.sh").read_text().replace("EUID == 0", "1")
+                          .replace("/opt/antizapret-awg", str(self.dest))
+                          .replace(hub.REPO, repo.as_uri()))
+        self.branch.write_text("main")
+        resolver = self.dest / "hub_update.py"
+        def execute(response):
+            resolver.write_text(response)
+            return subprocess.run(["bash", script], capture_output=True, text=True)
+        self.assertEqual(execute('print("current")').returncode, 0)
+        self.assertNotEqual(execute("raise SystemExit(1)").returncode, 0)
+        self.assertNotEqual(execute('print("v1.1.1 " + "c"*40)').returncode, 0)
+        self.assertFalse(receipt.exists())
+        result = execute(f'print("v1.1.1 {sha}")')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(receipt.read_text().strip(), "main --safe-update")
+
+    def test_legacy_switch_must_preserve_roles_and_recheck_after_preview(self):
+        text, actions = self.call("upd:plan:main")
+        self.assertIn("разделение прав", text)
+        self.assertFalse(any((a or "").startswith("upd:review:") for a in actions))
+        self.assertNotIn(11, ui._plans)
+        (self.dest / "bot.env").write_text("AWG_BOT_ADMINS=11\n")
+        _, actions = self.call("upd:plan:main")
+        self.assertTrue(actions[0].startswith("upd:review:"))
+        plan = self.plan()
+        with patch.object(tx, "command", side_effect=["", self.sha, "", "main"]), \
+                patch.object(hub, "latest_main_release", return_value=self.release):
+            tx.checkout(self.root / "download", plan)
+        (self.dest / "client-registry.json").write_text('{"groups":{"c":{"speed":{"down":1,"up":1}}}}')
+        with self.assertRaisesRegex(ValueError, "скорости"):
+            tx.verify_plan(plan)
+        self.assertEqual(self.branch.read_text(), "alpha")
+
+    def test_preview_rights_and_one_shot(self):
+        self.release = ("v1.2.0", self.sha)
+        text, actions = self.call("upd:plan:main")
+        for title in ("1.0.1", "1.2.0", "AmneziaWG 2.0", "AmneziaWG 3.1", "VLESS",
+                      "выдача выключена", "Telegram"):
+            self.assertIn(title, text)
+        url = self.show.await_args.args[2].inline_keyboard[1][0].url
+        self.assertTrue(url.endswith("/" + self.sha + "/CHANGELOG.md"))
+        self.assertNotIn("Публичная главная", text)
+        with patch.object(ui, "start_update", return_value="OK") as start:
+            self.call(actions[0], 22)
+            self.call("upd:plan:main", 22)
+            start.assert_not_called()
+            _, confirmation = self.call(actions[0])
+            start.assert_not_called()
+            self.call(confirmation[0])
+            self.call(confirmation[0])
+            start.assert_called_once()
+            self.assertEqual(dict(self.plan(), display="1.2.0"), start.call_args.args[2])
+            self.assertNotIn("upd:channels", self.call("upd:menu", 22)[1])
+
+    def test_channel_switch_and_revocation(self):
+        plan = self.plan()
+        with patch.object(tx, "command"):
+            tx.verify_plan(plan)
+            with self.assertRaises(ValueError):
+                tx.verify_plan(dict(plan, actor=22))
+            hub.AWG.unlink()
+            with self.assertRaises(ValueError):
+                tx.verify_plan(plan)
+            self.branch.unlink()
+            new = dict(self.plan(), actor=22, target="alpha")
+            with self.assertRaises(ValueError):
+                tx.verify_plan(new)
+            ui.write_json(hub.DEST / ".bot-superadmins.json", dict(owner=11, ids=[22]))
+            tx.verify_plan(new)
+            (hub.DEST/"bot.env").write_text("AWG_BOT_ADMINS=11\n")
+            with self.assertRaises(ValueError):
+                tx.verify_plan(new)
+
+    def test_standalone(self):
+        hub.AWG.unlink()
+        self.branch.unlink()
+        (self.dest/".hub-channel").write_text("main")
+        (self.dest/".hub-rev").write_text(self.sha)
+        text, _ = self.call("upd:menu")
+        self.assertIn("актуальна", text)
+        self.assertNotIn("AmneziaWG", text)
+        with patch.object(tx, "command") as command:
+            tx.management(ROOT, self.plan(), self.root)
+            command.assert_called_once_with("bash", ROOT/"install.sh", "--page-tools", "--yes")
+
+    def test_bundle_integrity(self):
+        folder = tx.BACKUPS/"set-1"
+        folder.mkdir(parents=True)
+        guide = ""
+        for kind, name in (("hub", "hub-test.tar.gz"), ("stock", "stock.tar.gz")):
+            (folder/name).write_text(name)
+            guide += f"AZH1 {kind} {hashlib.sha256(name.encode()).hexdigest()} 1 {name}\n"
+        (folder/"restore.txt").write_text(guide)
+        with patch.object(tx, "command", return_value="done\n"+str(folder)):
+            self.assertEqual(tx.backup(ROOT), folder)
+            (folder/"stock.tar.gz").write_text("broken")
+            with self.assertRaises(ValueError):
+                tx.backup(ROOT)
+
+    def exercise(self, fail=None):
+        events = []
+        def vless(mod, undo):
+            events.append("apply vless")
+            undo.append(lambda: events.append("restore vless"))
+        def tools(*args):
+            events.append("tools")
+            self.assertEqual((self.app/"page_server.py").read_bytes(), (ROOT/"vless/page_server.py").read_bytes())
+            self.assertFalse(page.config()["enabled"])
+            if fail:
+                raise fail("fixture")
+        with patch.object(tx, "command"), patch.object(tx, "backup", return_value=self.root), \
+                patch.object(tx, "update_vless", side_effect=vless), patch.object(tx, "management", side_effect=tools):
+            rc = tx.transaction(ROOT, self.root, self.plan(), lambda phase,*a:events.append(phase), manage, page)
+        return rc, events
+
+    def test_management_failure_reverts_real_page_and_vless_in_reverse(self):
+        old = hub.PAGE.read_bytes()
+        rc, events = self.exercise(ValueError)
+        self.assertEqual(rc, 2)
+        self.assertEqual(events[-3:], ["recovering", "restore vless", "rolled_back"])
+        self.assertEqual(hub.PAGE.read_bytes(), old)
+        self.assertEqual((self.app/"page_server.py").read_text(), "old")
+        self.assertFalse((self.app/"lean-qr.js").exists())
+
+    def test_failed_rollback_never_reports_success(self):
+        self.assertEqual(self.exercise(tx.RecoveryError)[0], 3)
+
+    def test_owner_removed_while_updating(self):
+        def revoke(module, undo):
+            (hub.DEST/"bot.env").write_text("AWG_BOT_ADMINS=22\n")
+
+        with patch.object(tx, "command"), patch.object(tx, "backup", return_value=self.root), \
+                patch.object(tx, "update_vless", side_effect=revoke), patch.object(tx, "management") as tools:
+            rc = tx.transaction(ROOT, self.root, self.plan(), lambda *a: None, manage, page)
+            self.assertEqual(rc, 2)
+            self.assertEqual((self.app/"page_server.py").read_text(), "old")
+            tools.assert_not_called()
+
+    def test_awg_native_rollback_result(self):
+        receipt = self.root/"awg.json"
+        def fail(*args, env):
+            self.assertEqual(env["AWG_REPO_BRANCH"], "main")
+            self.assertEqual(env["AWG_UPDATE_RESULT"], str(receipt))
+            self.assertEqual(args[-1], "--safe-update")
+            raise subprocess.CalledProcessError(2, args)
+        with patch.object(tx, "command", side_effect=fail):
+            receipt.write_text('{"phase":"rolled_back"}')
+            with self.assertRaises(ValueError):
+                tx.management(ROOT, self.plan(), self.root)
+            receipt.write_text('{"phase":"recovering"}')
+            with self.assertRaises(tx.RecoveryError):
+                tx.management(ROOT, self.plan(), self.root)
+
+    def test_success_and_disabled_issuer(self):
+        rc, events = self.exercise()
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[-1], "ok")
+        self.assertFalse(page.config()["enabled"])
+        self.assertFalse(page.page_style.HOME.exists())
+
+    def test_home_and_custom_index(self):
+        hub.STYLE.write_text('{"public":true, "site":"home.html"}')
+        template = self.app/"home.html"
+        template.write_text("before")
+        page.page_style.HOME.write_text("before")
+        with patch.object(page.page_style, "home_policy", return_value=page.config()):
+            self.assertEqual(self.exercise(ValueError)[0], 2)
+            self.assertEqual(page.page_style.HOME.read_text(), "before")
+            self.assertEqual(template.read_text(), "before")
+            self.assertEqual(self.exercise()[0], 0)
+            self.assertEqual(page.page_style.HOME.read_bytes(), (ROOT/"vless/home.html").read_bytes())
+            page.page_style.HOME.write_text("custom")
+            self.assertEqual(self.exercise()[0], 0)
+            self.assertEqual(page.page_style.HOME.read_text(), "custom")
+
+    def test_vless_unchanged_skip_and_revert_against_current_state(self):
+        old = hub.CURRENT.resolve()
+        binary = old/"xray"
+        binary.write_bytes(b"fixture")
+        sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        new = self.root/"release-new"
+        new.mkdir()
+        undo = []
+        commands = []
+
+        def apply(src, xray, digest):
+            self.assertEqual((xray, digest), (binary, sha))
+            commands.append(src)
+            hub.CURRENT.unlink()
+            hub.CURRENT.symlink_to(old if src == old else new)
+
+        with patch.object(tx, "check_vless"), patch.object(tx, "vless_code", side_effect=apply):
+            with self.assertRaises(ValueError):
+                tx.update_vless(manage, undo)
+            with patch.object(manage.disconnect, "BINARY", sha):
+                for name in manage.FILES:
+                    shutil.copyfile(manage.SRC/name, old/name)
+                tx.update_vless(manage, undo)
+                self.assertEqual(undo, [])
+                (old/"feed.py").write_text("previous")
+                tx.update_vless(manage, undo)
+                hub.STATE.write_text('{"usage":123, "revoked":true}')
+                undo.pop()()
+                self.assertEqual(commands, [manage.SRC, old])
+                self.assertEqual(hub.CURRENT.resolve(), old)
+                self.assertTrue(json.loads(hub.STATE.read_bytes())["revoked"])
+
+    def test_old_confirmation_and_changed_channel(self):
+        self.release = ("v1.2.0", self.sha)
+        with patch.object(ui, "start_update") as start:
+            _, actions = self.call("upd:plan:main")
+            with patch.object(ui.time, "monotonic", return_value=time.monotonic()+181):
+                self.call(actions[0])
+            self.call("updawg:safe")
+            start.assert_not_called()
+
+    def test_standalone_worker_plan_and_sanitized_env(self):
+        plan = self.plan()
+        with patch.object(ui.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
+                patch.dict(ui.os.environ, AWG_BOT_TOKEN="secret", AWG_BOT_ADMINS="11,22"):
+            service = []
+            def start(args, **kw):
+                service.extend(args)
+                return 0,"",""
+            ui.start_update(start, lambda unit:False, plan)
+            encoded = next(a.split("=", 2)[2] for a in service if a.startswith("--setenv=AZ_HUB_UPDATE_PLAN="))
+            ui.os.environ["AZ_HUB_UPDATE_PLAN"] = encoded
+            ui.run_update()
+            self.assertEqual(json.loads(run.call_args.args[0][-2]), plan)
+            env = run.call_args.kwargs["env"]
+            self.assertFalse({"AWG_BOT_TOKEN", "AWG_BOT_ADMINS", "AZ_HUB_UPDATE_PLAN"} & env.keys())
+
+    def test_damaged_backup_stops_before_upgrade(self):
+        with patch.object(tx, "command"), patch.object(tx, "backup", side_effect=ValueError), \
+                patch.object(tx, "update_vless") as vless, patch.object(tx, "management") as tools:
+            self.assertEqual(tx.transaction(ROOT, self.root, self.plan(), lambda *a:None, manage, page),1)
+            vless.assert_not_called()
+            tools.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_branch_moved_after_confirmation(self):
+        repo = self.root/"source"
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+        repo.mkdir()
+        git("init", "-b", "main")
+        git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "ok")
+        commit = git("rev-parse","HEAD")
+        git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "tag", "-a", "v1.1.1", "-m", "stable")
+        git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "docs")
+        with patch.object(hub, "REPO", str(repo)), patch.object(hub, "latest_main_release", return_value=("v1.1.1", commit)):
+            tx.checkout(self.root/"first", dict(self.plan(), sha=commit))
+            self.assertEqual(git("-C", str(self.root/"first"), "rev-parse", "HEAD"), commit)
+            with self.assertRaises(ValueError):
+                tx.checkout(self.root/"second", self.plan())
+            git("branch", "alpha")
+            with self.assertRaises(ValueError):
+                tx.checkout(self.root/"third", dict(self.plan(), sha=commit,target="alpha"))
+
+
+class InterruptedUpdate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        self.status = root / "status"
+        self.path = root / "page"
+        self.path.write_bytes(b"old")
+        self.path.chmod(0o640)
+        for context in (
+            patch.multiple(recovery, ROOT=root / "journal", LOCK=root / "lock",
+                           CURRENT=root / "current", VLESS_PENDING=root / "vless-pending",
+                           AWG=root / "awg"),
+            patch.object(recovery, "install_watch"), patch.object(recovery, "stop_watch"),
+            patch.object(recovery, "run"), patch.object(ui, "RECOVERY", root / "journal"),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        recovery.AWG.mkdir()
+        self.journal = recovery.Journal.arm(dict(target="alpha", sha="a"*40), self.status, root, True)
+        self.journal.stage_files({self.path: (b"new", 0o644)}, step="web")
+        recovery.atomic(self.path, b"new", 0o644)
+
+    def phase(self):
+        return json.loads(self.status.read_bytes())["phase"]
+
+    def test_rollback_without_bot_does_not_start_or_require_it(self):
+        self.journal.save(standalone=True, timer=["enabled", "active"], links={}, bot=False)
+        recovery.main(True)
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.path.read_bytes(), b"old")
+        self.assertFalse(any("awg-bot" in call.args for call in recovery.run.call_args_list))
+
+    def test_wait_for_locks_and_awg_then_restore_once(self):
+        with recovery.LOCK.open("a") as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            recovery.main(True)
+        awg = recovery.AWG / "pending.json"
+        awg.touch()
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertFalse(self.status.exists())
+        awg.unlink()
+        recovery.main(True)
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(recovery.read(self.path), (b"old", 0o640))
+        self.path.write_bytes(b"later edit")
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"later edit")
+
+    def test_manual_edit_stops_replay_before_any_write(self):
+        other = self.root / "created"
+        self.journal.stage_files({other: (b"generated", 0o600)})
+        recovery.atomic(other, b"generated")
+        self.path.write_bytes(b"edited")
+        with self.assertRaises(ValueError):
+            recovery.main(True)
+        self.assertEqual(self.phase(), "recovery_failed")
+        self.assertTrue(other.exists())
+        self.assertEqual(self.path.read_bytes(), b"edited")
+        recovery.atomic(self.path, b"new", 0o644)
+        recovery.main(True)
+        self.assertTrue(recovery.pending())
+        recovery.main(False)
+        self.assertFalse(other.exists())
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_second_interruption_mid_restore(self):
+        other = self.root / "deleted"
+        other.write_bytes(b"old file")
+        self.journal.stage_files({other: None}, managed=True)
+        other.unlink()
+        original = recovery.atomic
+
+        def interrupt(path, *args):
+            original(path, *args)
+            if path == other:
+                raise KeyboardInterrupt
+
+        with patch.object(recovery, "atomic", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            recovery.main(True)
+        self.assertEqual(other.read_bytes(), b"old file")
+        self.assertTrue(recovery.pending())
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"old")
+        recovery.run.assert_any_call("nginx", "-t")
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_commit_marker_prevents_rollback_before_receipt(self):
+        self.journal.save(step="tools")
+        marker = recovery.AWG / "completed.json"
+        marker.write_text(json.dumps(dict(result=self.journal.data["receipt"])))
+        recovery.main(True)
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertEqual(self.phase(), "ok")
+
+    def test_old_awg_marker_does_not_confirm_current_update(self):
+        self.journal.save(step="tools")
+        (recovery.AWG / "completed.json").write_text('{"result":"old-job"}')
+        recovery.main(True)
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_rebuild_old_vless_code_from_live_state(self):
+        old, new = self.root / "previous", self.root / "new"
+        for path in (old, new):
+            path.mkdir()
+            (path / "xray").write_bytes(b"binary")
+            (path / "manage.py").write_text(path.name)
+        recovery.CURRENT.symlink_to(new)
+        self.journal.save(vless=dict(old=str(old), files=recovery.release(old), new=recovery.release(new)),
+                          has_vless=True)
+        state = self.root / "state.json"
+        state.write_bytes(b'{"usage":777,"revoked":true}')
+        recovery.main(True)
+        recovery.run.assert_any_call("/usr/bin/python3", "-B", old / "manage.py", "update",
+                                     "--xray", old / "xray", "--sha256", recovery.digest(b"binary"))
+        self.assertEqual(state.read_bytes(), b'{"usage":777,"revoked":true}')
+        self.assertEqual(self.phase(), "rolled_back")
+
+    def test_prevent_new_update_during_recovery(self):
+        with patch.object(ui, "UPDATE_ROOT", self.root):
+            (self.root / "bot.env").touch()
+            msg = ui.start_update(None, lambda _: False)
+            self.assertIn("Результат обновления", msg)
+            active = Mock(return_value=False)
+            self.assertIn("Возвращаю", ui.update_text(dict(phase="web"), active))
+            active.assert_called_once_with(ui.UPDATE_UNIT)
+
+    def test_interrupted_standalone_tools_keep_counters_and_existing_links(self):
+        tools = page.management
+        binary = self.root / "az_schedule.py"
+        binary.write_bytes(b"old tool")
+        link = self.root / "az-hub"
+        doctor = self.root / "awg-doctor"
+        doctor.symlink_to(self.root / "awg-doctor.sh")
+        db = self.root / "stats.db"
+        db.write_bytes(b"initial")
+
+        def install(args):
+            self.assertTrue(args.yes and args.page_tools)
+            tools.deploy({binary: (b"new tool", 0o755)}, False, True)
+
+        def deploy(files, start, existing):
+            recovery.atomic(binary, *files[binary])
+            link.symlink_to(binary)
+            db.write_bytes(b"new counters")
+            raise KeyboardInterrupt
+
+        with patch.object(hub, "AWG", self.root / "no-awg"), patch.multiple(
+                tools, BIN=self.root, DEST=self.root, install=install, deploy=deploy,
+                state=lambda unit: ("enabled", "active")):
+            with self.assertRaises(KeyboardInterrupt):
+                tx.management(ROOT, {}, self.root, self.journal, page)
+            self.assertIs(tools.deploy, deploy)
+        recovery.main(True)
+        self.assertEqual(binary.read_bytes(), b"old tool")
+        self.assertEqual(db.read_bytes(), b"new counters")
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(doctor.is_symlink())
+        recovery.run.assert_any_call("systemctl", "restart", "awg-bot")
+
+    def test_known_bad_awg_recovery_requires_manual_repair(self):
+        (recovery.AWG / "pending.json").touch()
+        (recovery.AWG / "manual").touch()
+        with self.assertRaises(ValueError):
+            recovery.main(True)
+        self.assertEqual(self.phase(), "recovery_failed")
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertTrue(recovery.pending())
+
+
+if __name__ == "__main__":
+    unittest.main()

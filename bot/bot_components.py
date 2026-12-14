@@ -46,6 +46,8 @@ class Inventory:
         entries = []
         if not self.standalone:
             entries.append(("⚙️ AntiZapret", "azcfg:menu"))
+            if self.openvpn:
+                entries.append(("🔒 OpenVPN", "azcfg:openvpn"))
         if self.awg2:
             entries.append(("🛡 AmneziaWG 2.0", "component:2"))
         if self.third_version:
@@ -124,7 +126,7 @@ def install_action(action):
 
 async def install(c, state, action, *, owner, inventory, input_state, call, show):
     if not owner:
-        return await show(c, "Устанавливать компоненты может только владелец бота.", kb([back()]))
+        return await show(c, "Устанавливать компоненты может владелец или суперадмин.", kb([back()]))
     pending = (await state.get_data()).get("component_pending")
     await state.clear()
     nav = back("component:list")
@@ -180,6 +182,11 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
 
 async def menu(c, action, installed, *, owner, bundle, show, home_menu):
     entries = installed.buttons()
+    if not owner:
+        if action != "component:list":
+            return
+        rows = [[entry] for entry in entries if entry[1] == "azcfg:menu"]
+        return await show(c, "🧩 <b>Компоненты</b>", kb(rows + [back()]))
     if action == "component:list":
         stock = [
             name
@@ -220,9 +227,7 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu):
             "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
             "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
         )
-        rows = [[("👥 Клиенты", "clients:menu")]]
-        if owner:
-            rows.insert(0, [("🎨 Оформление", "style:menu")])
+        rows = [[("🎨 Оформление", "style:menu")]] if owner else []
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""

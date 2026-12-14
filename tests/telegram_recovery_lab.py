@@ -86,23 +86,64 @@ async def main(root):
         assert "archive:both" in buttons()
         await feed("archive:both")
         assert set(transport.files)=={"backup-test.tar.gz","hub-test.tar.gz","restore.txt"}
+        await feed("menu:main")
+        assert "archive:save" in buttons() and not {"archive:restore","upd:menu"}.intersection(buttons())
+        first = len(transport.calls)
         await feed("archive:restore")
-        assert {"archive:load:both","archive:load:stock","archive:load:hub"} <= set(buttons())
         await feed("archive:load:hub")
-        await feed("hub-test.tar.gz",document=True)
+        await feed("hub-test.tar.gz", document=True)
+        assert all(m.__api_method__ == "answerCallbackQuery" for m in transport.calls[first:])
+        await feed("menu:main", uid=42)
+        assert {"archive:restore","upd:menu"} <= set(buttons())
+        await feed("archive:restore", uid=42)
+        assert {"archive:load:both","archive:load:stock","archive:load:hub"} <= set(buttons())
+        await feed("archive:load:hub",uid=42)
+        await feed("hub-test.tar.gz",uid=42,document=True)
         confirm = next(x for x in buttons() if x.startswith("archive:apply:"))
         assert not applied
-        await feed(confirm)
-        await feed(confirm)
+        await feed(confirm,uid=42)
+        await feed(confirm,uid=42)
         assert applied==[True]
         await feed("schedule:menu")
         assert "schedule:personal" in buttons() and "schedule:vps" not in buttons()
         await feed("schedule:personal:daily")
         await feed("schedule:menu", uid=42)
         assert "schedule:vps" in buttons()
+        await feed("notify:menu")
+        assert "notify:set:expiry:0" in buttons() and "schedule:report" not in buttons()
+        await feed("notify:threshold:custom")
+        incoming = dict(message_id=5,date=1,chat=dict(type="private",id=43),
+                        from_user=dict(id=43,is_bot=False,first_name="Local"),text="17%")
+        await b.dp.feed_update(b.bot,Update.model_validate(dict(update_id=999,message=incoming)))
+        assert "Ваш порог · 17%" in transport.calls[-1].text
+        await feed("notify:menu")
+        assert "Остаток · 17%" in str(transport.calls[-1].reply_markup)
+        await feed("notify:set:expiry:0")
+        assert "notify:set:expiry:1" in buttons()
+        await feed("notify:menu", uid=42)
+        assert "notify:set:expiry:0" in buttons() and "schedule:report" in buttons()
+        await feed("schedule:report", uid=42)
+        assert "notify:menu" in buttons()
         await feed("schedule:report:both", uid=42)
-        transport.files.clear()
         import time
+        key = "a"*20
+        card = dict(id=key, name="demo", profiles=[], access=dict(until=int(time.time())+600))
+        async def hub(op, *args):
+            return dict(clients=[card]) if op == "list" else card
+        async def display(current):
+            assert current == card
+            return "demo", b.kb([b.back("clients:menu")])
+        first = len(transport.calls)
+        with patch.object(b.bot_updates, "configured_ids", return_value=[42,43]), \
+                patch.object(b, "hub_call", hub), patch.object(b, "hub_card", display):
+            for _ in range(2):
+                await b.bot_notifications.clients(b.bot,b.ADMINS,b.OWNER,hub)
+            assert [m.chat_id for m in transport.calls[first:] if m.__api_method__=="sendMessage"] == [42]
+            assert buttons() == ["notify:card:"+key]
+            await feed(buttons()[0], uid=42)
+            assert buttons() == ["clients:menu"]
+        print("Personal switches, owner reports, single notification and card navigation OK")
+        transport.files.clear()
         jobs = bot_schedule.tasks.due(False, time.time() + 8 * 86400)
         assert len(jobs) == 3
         first = len(transport.calls)

@@ -1,5 +1,7 @@
 """Optional address enrichment. Only an explicit HTTPS selection sends an IP."""
 import argparse
+import calendar
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import ipaddress
@@ -18,6 +20,7 @@ from http.client import HTTPException
 CONFIG = Path("/etc/az-hub")
 DATA = Path("/var/lib/az-hub/geo")
 MODES = {"local": "Локальная база", "https": "Внешний HTTPS", "off": "Выключено"}
+PERIODS = {"daily": "ежедневно", "weekly": "еженедельно", "monthly": "ежемесячно", "off": "выключено"}
 RELEASE = "https://api.github.com/repos/P3TERX/GeoLite.mmdb/releases/latest"
 FILES = ("GeoLite2-City.mmdb", "GeoLite2-ASN.mmdb")
 EMPTY = dict(city="", country="", isp="")
@@ -203,36 +206,129 @@ def update():
             discard(old)
 
 
+def period(config=None):
+    config = config or CONFIG
+    try:
+        value = (config/"geo-period").read_text().strip()
+    except FileNotFoundError:
+        return "weekly"
+    except UnicodeError:
+        return "off"
+    return value if value in PERIODS else "off"
+
+
+def stamp(name):
+    try:
+        return (DATA/name).stat().st_mtime
+    except FileNotFoundError:
+        return 0
+
+
+def next_check():
+    choice = period()
+    if choice == "off":
+        return None
+    checked = stamp("checked")
+    attempt = stamp("attempt")
+    if attempt > checked:
+        return attempt + 86400
+    if not checked:
+        return 0
+    if choice == "monthly":
+        last = datetime.fromtimestamp(checked, timezone.utc)
+        year, month = last.year + (last.month == 12), last.month % 12 + 1
+        day = min(last.day, calendar.monthrange(year, month)[1])
+        return last.replace(year=year, month=month, day=day).timestamp()
+    return checked + (86400 if choice == "daily" else 7*86400)
+
+
+def running():
+    try:
+        with (DATA/"attempt").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        return True
+    return False
+
+
+def pending_alert():
+    # One notification per incident, including an interrupted download.
+    if mode() != "local" or (DATA.parent/"recovery/state.json").exists():
+        return None
+    attempt = stamp("attempt")
+    checked = stamp("checked")
+    if attempt <= checked or running():
+        return None
+    incident = str(checked)
+    try:
+        if (DATA/"alerted").read_text().strip() == incident:
+            return None
+    except FileNotFoundError:
+        pass
+    return incident
+
+
 def schedule(force=False):
     if mode() != "local" or (DATA.parent/"recovery/state.json").exists():
-        return
-    for name, interval in (("attempt", 86400), ("checked", 7*86400)):
-        path = DATA/name
-        if not force and path.exists() and time.time() - path.stat().st_mtime < interval:
-            return
-    subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block", "--unit=az-hub-geo-update",
-                    "--property=RuntimeMaxSec=300", "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), "update"],
-                   check=True, timeout=5)
+        return False
+    if not force:
+        due = next_check()
+        if due is None or due > time.time():
+            return False
+    if running():
+        return False
+    try:
+        subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=az-hub-geo-update",
+                        "--property=RuntimeMaxSec=300", "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), "update"],
+                       check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        if not running():
+            DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (DATA/"attempt").touch()
+        raise
+    return True
 
 
 def status():
     current = mode()
-    text = MODES[current]
-    if current == "local":
-        try:
-            local("8.8.8.8")
-            text += " · " + time.strftime("%d.%m.%Y", time.localtime((DATA/"current").stat().st_mtime))
-        except (ImportError, OSError, ValueError, RuntimeError):
-            text += " · база пока недоступна. Проверьте az-hub-geo-update в журнале."
-    return text
+    if current != "local":
+        return MODES[current]
+
+    def date(ts):
+        return time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(ts)) if ts else "—"
+
+    lines = [MODES[current]]
+    try:
+        local("8.8.8.8")
+        lines.append("Последнее обновление · " + date(stamp("current")))
+    except (ImportError, OSError, ValueError, RuntimeError):
+        lines.append("Локальная база пока недоступна.")
+    checked = stamp("checked")
+    lines.append("Последняя успешная проверка · " + date(checked))
+    lines.append("Автообновление · " + PERIODS[period()])
+    due = next_check()
+    if running():
+        lines.append("Проверка выполняется…")
+    else:
+        if stamp("attempt") > checked:
+            lines.append("⚠️ Последняя попытка не удалась.")
+        if due is not None:
+            lines.append("Следующая проверка · " + (date(due) if due > time.time() else "при опросе статистики"))
+    return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=[*MODES, "status", "update", "refresh", "setup"], nargs="?", default="status")
+    parser.add_argument("action", choices=[*MODES, *("auto-"+p for p in PERIODS), "status", "update", "refresh", "setup"], nargs="?", default="status")
     action = parser.parse_args().action
     if action in MODES:
         select(action)
+    if action.startswith("auto-"):
+        if mode() != "local":
+            raise ValueError("Расписание доступно только для локальной базы.")
+        write(CONFIG/"geo-period", action[5:])
     if action == "setup":
         try:
             reader()
@@ -244,8 +340,9 @@ def main():
     elif action == "refresh":
         if mode() != "local":
             raise ValueError("Обновление доступно только для локальной базы.")
-        schedule(force=True)
-        print(status() + "\nПроверка обновлений запущена. Откройте раздел позже для проверки результата.")
+        if not schedule(force=True) and not running():
+            raise ValueError("Проверка временно недоступна во время восстановления.")
+        print(status() + "\nОткройте раздел позже для проверки результата.")
         return
     elif action in ("setup", "local"):
         schedule()

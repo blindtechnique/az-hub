@@ -1,0 +1,260 @@
+"""Root-only file exports and explicit display of credentials in the console."""
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+from urllib.parse import urlsplit
+
+import az_clients as hub
+import az_console as ui
+import az_share as share
+from az_console_card import PRESETS, fresh
+from az_console_delivery import APPS, VL, info, vless
+
+TRANSPORTS = {"tcp": ("TCP REALITY", "--tcp"), "xhttp": ("XHTTP REALITY", "--xhttp"),
+              "tls": ("XHTTP TLS", "--xhttp-tls")}
+FILES = {**APPS, "v2rayng-tun": "v2rayNG · TUN Xray"}
+
+
+def save(root, filename, data):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,215}", filename) or not data:
+        raise ValueError("Проверьте имя и содержимое файла.")
+    home = root / "root"
+    if home.is_symlink() or not home.is_dir():
+        raise ValueError("Каталог /root недоступен.")
+    directory = Path(tempfile.mkdtemp(prefix="az-hub-", dir=home))
+    path = directory / filename
+    try:
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as stream:
+            stream.write(data)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
+    return path
+
+
+def qr(payload):
+    """Return a matrix with quiet zone and a PNG, never truncate a profile."""
+    buf = io.BytesIO()
+    try:
+        import segno
+    except ImportError:
+        try:
+            import qrcode
+            symbol = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, border=4)
+            symbol.add_data(payload)
+            symbol.make(fit=True)
+            symbol.make_image().save(buf, format="PNG")
+            return symbol.get_matrix(), buf.getvalue()
+        except ImportError:
+            raise ValueError("Для QR установите python3-segno.") from None
+        except (qrcode.exceptions.DataOverflowError, ValueError):
+            return None
+    data = payload
+    if len(payload.encode()) > 2953 and "[Interface]" in payload:
+        try:
+            data = importlib.import_module("awg-export").qr_segments(payload) or payload
+        except ImportError:
+            pass
+    try:
+        symbol = segno.make(data, error="l", micro=False)
+    except segno.DataOverflowError:
+        return None
+    symbol.save(buf, kind="png", scale=6, border=4)
+    return list(symbol.matrix_iter(border=4)), buf.getvalue()
+
+
+def display(matrix):
+    width, height = shutil.get_terminal_size((80, 24))
+    n = len(matrix)
+    rows = (n+1)//2
+    if width <= n or height < rows+3:
+        return f"Нужно окно от {n+1} × {rows+3}. Увеличьте его или сохраните PNG."
+    blank = [0]*n
+    lines = []
+    for i in range(0, n, 2):
+        below = matrix[i+1] if i+1 < n else blank
+        lines.append(ui.paint("".join(" ▀▄█"[int(a)+2*int(b)] for a,b in zip(matrix[i], below)), "30;107"))
+    print(("\033[2J\033[H" if ui.terminal() else "") + "\n".join(lines), flush=True)
+    input("  Enter · Назад ")
+    return ""
+
+
+def output(root, title, filename, raw, *, address=False):
+    """Do not print secrets as part of normal navigation or diagnostics."""
+    opts = {"show": "Показать ссылку"} if address else {"save": "Сохранить файл"}
+    if address or filename.endswith(".conf"):
+        opts.update(qr="Показать QR", png="Сохранить QR в PNG")
+    hint = "Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале." if address else (
+        "Файлы с ключами останутся в /root до удаления.")
+    pos = 1
+    while True:
+        pos = ui.choose(title, list(opts.values()), hint, default=pos)
+        if not pos:
+            return
+        action = list(opts)[pos-1]
+        if action == "show":
+            print("\n" + raw.decode() + "\n", flush=True)
+            input("  Enter · Назад ")
+            continue
+        dest, content = filename, raw
+        if action in ("qr", "png"):
+            encoded = qr(raw.decode("utf-8-sig"))
+            if not encoded:
+                hint = "Конфиг слишком большой для QR. Сохраните файл."
+                continue
+            if action == "qr":
+                hint = display(encoded[0]) or hint
+                continue
+            dest, content = filename + ".png", encoded[1]
+        path = save(root, dest, content)
+        hint = "Сохранено только для root\n" + ui.clean(path) + "\nУдалите файл после передачи."
+        pos = 0
+
+
+def link(root, title, url):
+    parsed = urlsplit(url) if isinstance(url, str) and url.isprintable() else None
+    if not parsed or parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Нет действующей HTTPS-ссылки.")
+    output(root, title, "az-hub-link", url.encode(), address=True)
+
+
+def subscriptions(root, card, row):
+    name = row["name"]
+    state = info(root, name)
+    allowed, _ = state["page_policy"]
+    modes = state["enabled_modes"]
+    items = [(app, mode) for app in VL if app in allowed and (not state["hwid"] or app == "happ")
+             for mode in ("az", "both", "vpn") if (mode in modes or mode == "both" and len(modes) == 2)
+             and (app != "singbox" or mode == "az" and state["tcp"])]
+    if not items or not state["pages"]:
+        raise ValueError("Нет доступных подписок. Проверьте права клиента и режимы.")
+    pos = ui.choose("Подписки · " + name, [APPS[a] + " · " + share.MODES[m] for a,m in items],
+                    "Все совместимые транспорты." + (" Включена привязка HWID." if state["hwid"] else ""))
+    if pos:
+        app, mode = items[pos-1]
+        result = vless(root, "subscriptions", name, "--app", app, "--access", mode)
+        fresh(root, card)
+        link(root, name + " · " + APPS[app] + " · " + share.MODES[mode], result.get(app))
+
+
+def vless_file(root, card, row):
+    name = row["name"]
+    state = info(root, name)
+    transports = [k for k in TRANSPORTS if k in state["file_transports"]]
+    pos = ui.choose("Все конфиги · " + name, [TRANSPORTS[k][0] for k in transports],
+                    "Файл для администратора. Права страницы не изменятся.")
+    if not pos:
+        return
+    kind = transports[pos-1]
+    items = [(a, m) for a in (*VL, "v2rayng-tun") if a != "singbox" or kind == "tcp"
+             for m in (("az", "vpn") if a in ("happ", "v2rayng") else ("az",))]
+    labels = [FILES[a] + " · " + share.MODES[m] + ("" if m in state["enabled_modes"] else " · выключен")
+              for a,m in items]
+    pos = ui.choose(TRANSPORTS[kind][0], labels, "Экспорт JSON не включает отключённый режим.")
+    if pos:
+        app, mode = items[pos-1]
+        data = vless(root, "export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
+        if not isinstance(data, (dict, list)) or not data:
+            raise ValueError("Не удалось подготовить JSON.")
+        fresh(root, card)
+        filename = f"{mode}-{kind}-{app}-{name}.json"
+        output(root, filename, filename, (json.dumps(data, ensure_ascii=False, indent=2)+"\n").encode())
+
+
+def local_file(root, card, row):
+    if not share.allowed(row, hub.inspect(root)["issues"]):
+        raise ValueError("Профиль неоднозначен или его срок недоступен. Проверьте конфигурацию.")
+    formats, modes = share.formats(row)
+    items = []
+    for fmt in formats:
+        for mode in modes:
+            try:
+                raw = share.source(root, row, fmt, mode, {})[1]
+            except share.ERRORS:
+                continue
+            title = {"wg": "WireGuard", "am": "AmneziaWG 1.5", "ovpn": "OpenVPN"}.get(fmt, row["label"].split(" · ")[0])
+            ext = "ovpn" if fmt == "ovpn" else "conf"
+            label = title + " · " + share.MODES[mode]
+            items.append((f"{label} · .{ext}", fmt, mode, ext, raw))
+            if fmt in share.AWG_FORMATS:
+                items.append((label + " · AmneziaVPN .vpn", fmt, mode, "vpn", raw))
+    if not items:
+        raise ValueError("Нет проверенных файлов для профиля. Проверьте ключ и срок действия.")
+    pos = ui.choose("Все конфиги · " + row["name"], [i[0] for i in items],
+                    "Только для администратора. Доступ клиента не изменится.")
+    if not pos:
+        return
+    label, fmt, mode, ext, raw = items[pos-1]
+    kind = row["source"].partition("/")[0] if fmt == "awg" else fmt
+    name = f'{mode}-{kind}-{row["name"]}'
+    preset = None
+    if row.get("version") == "3.1":
+        presets = [None, *PRESETS]
+        n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
+                      "Варианты используют один ключ. Подключайте только один.")
+        if not n:
+            return
+        preset = presets[n-1]
+    fresh(root, card)
+    if raw != share.source(root, row, fmt, mode, {})[1]:
+        raise ValueError("Файл изменился. Откройте профиль заново.")
+    if preset:
+        try:
+            import client_testa
+        except ImportError:
+            raise ValueError("Модуль AWG 3.1 не установлен. Выберите текущий вариант.") from None
+        current = client_testa.saved_preset(raw.decode("utf-8-sig").splitlines()) or "default"
+        if current != preset:
+            variant = share.alternatives(root, row, raw, only=preset).get(preset)
+            if not variant:
+                raise ValueError("Вариант недоступен. Проверьте настройки AWG.")
+            raw = share.variant(raw, preset, variant["params"])
+        name += "-" + share.PRESET_FILES[preset]
+    if ext == "vpn":
+        try:
+            _, raw = share.amnezia(raw, name, fmt == "am")
+        except (ValueError, KeyError, TypeError, RuntimeError, ImportError) as exc:
+            raise ValueError("Не удалось подготовить файл AmneziaVPN.") from exc
+    output(root, label, name + "." + ext, raw)
+
+
+def profile(root, card, row, title, hint):
+    from az_console_delivery import policy
+    if not row.get("name"):
+        ui.choose(title, [], hint + "\nПроверьте имя профиля.")
+        return
+    options = {"files": "Все конфиги"}
+    if row["source"] == "vless":
+        options["link"] = "Подписки и QR"
+    if row.get("wg_delivery") or row["source"] == "vless":
+        options["policy"] = "Выбор приложений для клиента"
+    note = ""
+    pos = 1
+    while True:
+        pos = ui.choose(title, list(options.values()), hint + ("\n" + note if note else ""), default=pos)
+        if not pos:
+            return
+        action = list(options)[pos-1]
+        note = ""
+        try:
+            fresh(root, card)
+            if action == "policy":
+                note = policy(root, card, row)
+                card = hub.request(root, "show", card["id"])
+                row = next((r for r in card["profiles"] if r["ref"] == row["ref"]), None)
+                if not row:
+                    return
+            elif action == "link":
+                subscriptions(root, card, row)
+            elif row["source"] == "vless":
+                vless_file(root, card, row)
+            else:
+                local_file(root, card, row)
+        except ui.ERRORS as exc:
+            note = ui.paint(ui.message(exc), "31")

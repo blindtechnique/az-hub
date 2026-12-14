@@ -63,7 +63,8 @@ async def presence(row, info, vl_call):
     online = info.get("online")
     if row["service"] == "vless" and row["name"]:
         try:
-            data = await asyncio.wait_for(bot_jobs.shared_read(vl_call, "online", row["name"]), timeout=8)
+            data = await asyncio.wait_for(bot_jobs.shared_read(
+                vl_call, "online", row["name"], presence_ref=row.get("ref")), timeout=8)
             online = data["online"]
             for item in data.get("addresses", []) + ([data["last_seen"]] if data.get("last_seen") else []):
                 location = " · ".join(filter(None, (item.get("provider"), item.get("city"))))

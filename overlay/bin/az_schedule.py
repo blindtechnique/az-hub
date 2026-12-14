@@ -19,7 +19,7 @@ BASE = Path("/opt/antizapret-awg")
 STATE = Path("/var/lib/az-hub-schedules")
 MODES = {"off": "Выключено", "daily": "Ежедневно", "weekly": "По понедельникам",
          "monthly": "1-го числа месяца", "both": "Ежедневно и по понедельникам"}
-LABELS = {"personal": "Мои копии в Telegram", "vps": "Копии на VPS", "report": "Отчёты владельцу"}
+LABELS = {"personal": "Мои копии в Telegram", "vps": "Копии на VPS", "report": "Мои отчёты"}
 HOURS = {"personal": 4, "vps": 3, "report": 6}
 
 
@@ -63,6 +63,15 @@ class Schedules:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 kind TEXT, uid INTEGER, period TEXT, generation TEXT, stamp INTEGER,
                 status TEXT, PRIMARY KEY(kind,uid,period))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_options (
+                uid INTEGER, kind TEXT, enabled INTEGER, PRIMARY KEY(uid,kind))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_threshold (
+                uid INTEGER PRIMARY KEY, remaining INTEGER NOT NULL CHECK(remaining BETWEEN 1 AND 99))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_seen (
+                uid INTEGER, kind TEXT, entity TEXT, stamp TEXT, created INTEGER, PRIMARY KEY(uid,kind,entity))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_queue (
+                uid INTEGER, kind TEXT, stamp TEXT, body TEXT, card TEXT, created INTEGER, PRIMARY KEY(uid,kind,stamp))""")
+            db.execute("CREATE TABLE IF NOT EXISTS notice_state (name TEXT PRIMARY KEY,value TEXT)")
             yield db
 
     def change(self, kind, uid, mode, now=None):
@@ -83,13 +92,41 @@ class Schedules:
         if self.path.exists() and uid > 0:
             with self.connect() as db:
                 db.execute("DELETE FROM jobs WHERE uid=?", (uid,))
+                self.clear_notices(db, uid)
 
-    def reconcile(self, admins, owner):
+    @staticmethod
+    def clear_notices(db, uid):
+        db.execute("DELETE FROM notice_options WHERE uid=?", (uid,))
+        db.execute("DELETE FROM notice_threshold WHERE uid=?", (uid,))
+        db.execute("DELETE FROM notice_seen WHERE uid=?", (uid,))
+        db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
+
+    @staticmethod
+    def clear_server_notices(db, uid):
+        db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
+        for table in ("notice_seen", "notice_options"):
+            db.execute(f"DELETE FROM {table} WHERE uid=? AND kind NOT IN ('expiry','deletion','warning','quota')", (uid,))
+
+    def clear_manager(self, uid):
+        if self.path.exists():
+            with self.connect() as db:
+                db.execute("DELETE FROM jobs WHERE kind='report' AND uid=?", (uid,))
+                self.clear_server_notices(db, uid)
+
+    def reconcile(self, admins, owner, managers=None):
+        managers = {owner} if managers is None else managers
         # A CLI update may have changed bot.env while the bot was stopped.
         if self.path.exists():
             with self.connect() as db:
+                known = db.execute("SELECT uid FROM notice_options UNION SELECT uid FROM notice_seen "
+                                   "UNION SELECT uid FROM notice_queue UNION SELECT uid FROM notice_threshold").fetchall()
+                for row in known:
+                    if row["uid"] not in admins:
+                        self.clear_notices(db, row["uid"])
+                    elif row["uid"] not in managers:
+                        self.clear_server_notices(db, row["uid"])
                 for row in db.execute("SELECT kind,uid,generation FROM jobs WHERE kind!='vps'").fetchall():
-                    if row["uid"] not in admins or (row["kind"] == "report" and row["uid"] != owner):
+                    if row["uid"] not in admins or (row["kind"] == "report" and row["uid"] not in managers):
                         db.execute("DELETE FROM jobs WHERE generation=?", (row["generation"],))
 
     def describe(self, kind, uid):
@@ -154,17 +191,16 @@ def run_vps(tasks, base=BASE):
 
 
 def tick(activity=None):
+    from az_reports import sample
+
     tasks = Schedules()
-    if not tasks.path.exists():
-        return
     if tasks.due(True):
         subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block",
                         "--unit=az-hub-scheduled-backup", "/usr/bin/python3", "-IB",
                         BASE / "az_schedule.py", "run-vps"], timeout=5, check=True)
     with tasks.connect() as db:
-        if db.execute("SELECT 1 FROM jobs WHERE kind='report'").fetchone():
-            from az_reports import sample
-            sample(db, activity=activity)
+        # Local console reports need history even on hosts without Telegram.
+        sample(db, activity=activity)
 
 
 def owner_id(base):
@@ -175,6 +211,18 @@ def owner_id(base):
     if len(fields) == 1 and fields[0][1].split(",")[0].strip().isdigit():
         return int(fields[0][1].split(",")[0])
     return None
+
+
+def bot_installed(root):
+    """Removal can leave bot.env, schedules or the code directory behind."""
+    base = root / BASE.relative_to("/")
+    files = (root / "etc/systemd/system/awg-bot.service", base / "bot/awg_bot.py", base / "bot.env")
+    try:
+        if not all(p.is_file() and not p.is_symlink() for p in files):
+            return False
+        return bool(owner_id(base) and re.search(r"""(?m)^AWG_BOT_TOKEN=['"]?[^'"\s]+""", files[-1].read_text()))
+    except (OSError, UnicodeError):
+        return False
 
 
 def configure(tasks, base, kind, mode):
@@ -196,12 +244,23 @@ def status(tasks, base):
 def main(argv, root=Path("/")):
     cli = argparse.ArgumentParser(description="AZ Hub · консоль и расписания", allow_abbrev=False)
     options = cli.add_mutually_exclusive_group(required=True)
+    options.add_argument("--uninstall", action="store_true", help="Удаление AZ Hub. Для просмотра добавьте --plan")
+    if argv[:1] == ["--uninstall"]:
+        here = Path(__file__).resolve().parent
+        program = (["-IB", str(here / "az_uninstall.py")] if (here / "az_uninstall.py").is_file()
+                   else ["-IB", str(here / "components.pyz"), "uninstall"])
+        os.execv("/usr/bin/python3", ["python3", *program, *argv[1:]])
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
+    options.add_argument("--ovpn-speed", choices=("status", "enable", "disable"),
+                         help="Сопоставление адресов OpenVPN для ограничения скорости")
     options.add_argument("--ovpn-events", choices=("status", "enable", "disable"),
                          help="Итоговые счётчики OpenVPN при отключении")
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.ovpn_speed:
+        import az_ovpn_speed
+        return az_ovpn_speed.configure(args.ovpn_speed)
     if args.ovpn_events:
         import az_ovpn_events
         return az_ovpn_events.main([args.ovpn_events])
@@ -211,6 +270,8 @@ def main(argv, root=Path("/")):
         from az_console import console
         return console(tasks, root)
     if len(args.schedule) == 2 and args.schedule[0] in ("vps", "report"):
+        if args.schedule[0] == "report" and args.schedule[1] != "off" and not bot_installed(root):
+            raise ValueError("Для отправки отчётов нужен установленный Telegram-бот.")
         configure(tasks, base, *args.schedule)
     elif args.schedule not in ([], ["status"]):
         cli.error("Проверьте параметры расписания. Справка доступна с --schedule --help")

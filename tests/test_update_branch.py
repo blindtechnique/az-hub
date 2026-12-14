@@ -61,6 +61,8 @@ def run(layer_branch, bot_env_line, layer_rev):
         if layer_rev:
             open(R.LAYER_REV_FILE, "w").write(layer_rev + "\n")
         ASKED.clear()
+        only = R.check_updates(antizapret_only=True)
+        assert set(only) == {"antizapret"} and not ASKED
         lay = R.check_updates()["layer"]
         healed = (open(R.LAYER_BRANCH_FILE).read().strip()
                   if os.path.exists(R.LAYER_BRANCH_FILE) else "-")

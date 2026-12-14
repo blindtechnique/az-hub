@@ -213,7 +213,12 @@ if [ -f "$DEST/.layer-rev" ]; then
         [ -n "$branch" ] && echo "$branch" > "$DEST/.layer-branch" 2>/dev/null
     fi
     [ -n "$branch" ] || branch=alpha
-    new="$(git ls-remote "https://github.com/blindtechnique/az-hub.git" "refs/heads/$branch" 2>/dev/null | cut -c1-12)"
+    if [[ "$branch" == main ]]; then
+        new="$(python3 -IB "$DEST/hub_update.py" check "$cur" 2>/dev/null)" || new=""
+        new="${new:0:12}"
+    else
+        new="$(git ls-remote "https://github.com/blindtechnique/az-hub.git" "refs/heads/$branch" 2>/dev/null | cut -c1-12)"
+    fi
     if ! [[ "$cur" =~ ^[[:xdigit:]]{7,40}$ ]]; then
         add_row "AZ-Hub ($branch, без сравнения)" "$cur" "${new:-?}" 0
     elif [ -n "$new" ] && [[ "$cur" != "$new"* && "$new" != "$cur"* ]]; then

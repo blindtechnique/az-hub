@@ -128,7 +128,7 @@ def select_experiments(data, folder):
     # Empty markers contain no subscription URLs. Rotation changes the path.
     enabled = {p.name for p in folder.glob("*") if p.is_file()}
     for path, item in data.items():
-        if item.get("target") == "happ" and "vpn" in item and not item.get("xhttp_port"):
+        if item.get("target") == "happ" and "vpn" in item and "uid" in item and not item.get("xhttp_port"):
             key = selector(path)
             item["experiments"] = key in enabled
             item["tls_trial"] = "firefox" if key + ".firefox" in enabled else key + ".tls" in enabled
@@ -227,6 +227,11 @@ def render_base(data, item):
         import singbox
         pool = templates["v2rayng"]["fakedns"][0]["ipPool"]
         return singbox.config(with_id(data["template"], item["uid"], item), pool, *item.get("transport", []))
+    if target == "happ" and "uid" not in item:
+        vpn = with_id(templates["vpn"], item["vpn"], item)
+        if "happ_fingerprint" in item:
+            reality(vpn)["fingerprint"] = item["happ_fingerprint"]
+        return [transport(vpn, item.get("transport"))]
     az = with_id(templates[target], item["uid"], item)
     if target == "happ":
         # No full credential in this entry. Even experimental switches must
@@ -429,7 +434,7 @@ class Feed(Response):
             return self.send_error(404)
         titles = self.server.get("tls_titles" if item.get("tls_host") else "xhttp_titles" if item.get("xhttp_port") else "titles")
         self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles,
-                          item.get("usage"), item.get("scope"))
+                          item.get("usage"), "vpn" if item.get("target") == "happ" and "uid" not in item else item.get("scope"))
 
 
 def preview(path):

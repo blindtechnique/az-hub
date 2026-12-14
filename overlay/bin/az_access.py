@@ -67,7 +67,23 @@ def change(root, groups, card, action, confirm, now=None):
         temporary = True
     duration = re.fullmatch(r"\+?([0-9]{1,5})([mh]?)", action)
     stamp = now
-    if action in ("pause", "resume"):
+    toggle = re.fullmatch(r"mode-(az|vpn)-(on|off)", action)
+    if toggle:
+        if temporary and original.startswith("temporary:"):
+            raise ValueError("Укажите срок временной карточки")
+        mode, state = toggle.groups()
+        disabled = set(rule.get("disabled_modes", []))
+        if (mode in disabled) == (state == "off"):
+            raise ValueError("Режим уже изменён. Обновите карточку.")
+        if state == "off":
+            disabled.add(mode)
+        else:
+            disabled.remove(mode)
+        if disabled:
+            rule["disabled_modes"] = sorted(disabled)
+        else:
+            rule.pop("disabled_modes", None)
+    elif action in ("pause", "resume"):
         rule["paused"] = action == "pause"
     elif action in ("unlimited","retain"):
         temporary = False
@@ -131,8 +147,8 @@ def ensure_timer(root):
     install_timer(root / "etc/systemd/system")
 
 
-def install_timer(directory):
-    units = {
+def timer_units():
+    return {
         "service": """[Unit]
 Description=AZ Hub client access
 After=local-fs.target
@@ -151,6 +167,10 @@ AccuracySec=1s
 [Install]
 WantedBy=timers.target
 """}
+
+
+def install_timer(directory):
+    units = timer_units()
     installed = True
     for ext, body in units.items():
         path = directory / (UNIT + "." + ext)
@@ -297,22 +317,26 @@ def ccd(directory, denied):
         raise ValueError("Свои настройки OpenVPN в " + directory.name + ". Запрет применён не полностью")
 
 
-def openvpn(root, rows, blocked):
+def openvpn(root, rows, blocked, policies=None):
     base = root / "etc/openvpn/server"
     if base.resolve() != base:
         raise ValueError("Нестандартный путь OpenVPN")
     valid = [r for r in rows if r["source"] == "openvpn" and r["certificate_record"] == "V"]
-    denied = {}
+    denied_by_mode = {"az": {}, "vpn": {}}
     for r in valid:
-        if r["ref"] in blocked:
-            name = r["name"]
-            if (not name or name == "DEFAULT" or not re.fullmatch(r"[a-zA-Z0-9_.@-]+", name)
-                    or sum(x["name"] == name for x in valid) != 1):
-                raise ValueError("Неоднозначное имя OpenVPN")
-            denied[name] = r["ref"]
+        for key in registry.profile_modes(r):
+            if r["ref"] in blocked or key in ((policies or {}).get(r["ref"]) or {}).get("disabled_modes", []):
+                name = r["name"]
+                if (not name or name == "DEFAULT" or not re.fullmatch(r"[a-zA-Z0-9_.@-]+", name)
+                        or sum(x["name"] == name for x in valid) != 1):
+                    raise ValueError("Неоднозначное имя OpenVPN")
+                denied_by_mode[key][name] = r["ref"]
     sockets = []
     errors = []
-    for mode, folder in (("antizapret","ccd"), ("vpn","ccd2")):
+    for key, mode, folder in (("az","antizapret","ccd"), ("vpn","vpn","ccd2")):
+        denied = denied_by_mode[key]
+        if denied and not any((base/(mode+"-"+p+".conf")).exists() for p in ("udp","tcp")):
+            errors.append("Нет штатных конфигураций OpenVPN " + mode)
         try:
             ccd(base / folder, denied)
         except (ValueError, OSError) as exc:
@@ -336,8 +360,8 @@ def openvpn(root, rows, blocked):
                 except ValueError:
                     continue
                 errors.append("Нет сокета " + unit)
-            sockets.append((path, base / folder))
-    for path, directory in sockets:
+            sockets.append((path, base / folder, denied))
+    for path, directory, denied in sockets:
         try:
             # Never disconnect a name we cannot safely keep suspended.
             effective = {name for name, ref in denied.items()
@@ -346,8 +370,6 @@ def openvpn(root, rows, blocked):
             disconnect(path, effective)
         except (OSError, ValueError):
             errors.append("Проверьте сокет " + path.name)
-    if denied and not sockets:
-        errors.append("Нет штатных конфигураций OpenVPN")
     if errors:
         raise ValueError(", ".join(errors))
 
@@ -367,8 +389,8 @@ def check_vless(root, policies):
         marker = json.loads((directory/"active.json").read_bytes())
         if marker.get("config") != hashlib.sha256(raw).hexdigest() or (directory/"pending.json").exists():
             raise AwaitingXray("Xray ещё не подтвердил применение")
-    live = {client.get("id") for inbound in server["inbounds"]
-            for client in inbound.get("settings", {}).get("clients", [])}
+    live = [{client.get("id") for client in inbound.get("settings", {}).get("clients", [])}
+            for inbound in server["inbounds"]]
     for user in state["users"].values():
         pair = [user["az"], user["vpn"]]
         rule = policies.get(registry.fingerprint("vless", pair))
@@ -376,8 +398,9 @@ def check_vless(root, policies):
         exhausted = quota.get("limit", 0) and quota.get("up", 0)+quota.get("down", 0) >= quota["limit"]
         expired = user.get("expires") and user["expires"] <= time.time()
         allowed = not (registry.closed({"access":rule or {}}) or exhausted or expired)
-        expected = set(pair) if allowed else set()
-        if rule != user.get("hub_access") or live.intersection(pair) != expected:
+        disabled = (rule or {}).get("disabled_modes", [])
+        expected = {user[m] for m in ("az","vpn") if m not in disabled} if allowed else set()
+        if rule != user.get("hub_access") or not live or any(ids.intersection(pair) != expected for ids in live):
             raise AwaitingXray("Ожидается синхронизация VLESS")
 
 
@@ -400,23 +423,30 @@ def status(path, key):
     return dict(access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
 
 
-def scheduled_sync(root):
-    """Enforce immediately, then allow one normal timer interval during boot."""
-    result = sync(root)
-    if not result.get("errors") or root != Path("/") or not os.getenv("INVOCATION_ID"):
-        return result
-    try:
-        # is-system-running exits nonzero while the boot jobs are in progress.
-        state = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
-                               text=True, timeout=2).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return result
-    if state not in ("initializing", "starting"):
-        return result
-    # sync() already wrote the error status and released its locks. Re-read all
-    # policies and cumulative counters, never replay a user's quota operation.
-    time.sleep(10)
-    return sync(root)
+def scheduled_sync(root, sync_speed):
+    """Apply ready profiles immediately. Retry incomplete boot passes without holding locks."""
+    deadline = time.monotonic() + 35
+    for attempt in range(11):
+        result = sync(root)
+        if root != Path("/"):
+            return result
+        warnings = sync_speed(root)
+        if warnings:
+            result = dict(result, speed_warnings=warnings)
+        if not (result.get("errors") or warnings) or not os.getenv("INVOCATION_ID"):
+            return result
+        if attempt == 10 or time.monotonic() + 2 >= deadline:
+            return result
+        try:
+            state = subprocess.run(["systemctl", "is-system-running"], capture_output=True,
+                                   text=True, timeout=2).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return result
+        if state not in ("initializing", "starting"):
+            return result
+        # Both operations have released their locks. Re-read cumulative counters
+        # and the current registry, never replay a user's quota or speed change.
+        time.sleep(2)
 
 
 def sync(root, command=run):
@@ -477,11 +507,13 @@ def sync(root, command=run):
                 if kind == "wg":
                     if inventory["issues"] and any("wg" in i or "interface" in i for i in inventory["issues"]):
                         raise ValueError("Проверьте конфиги WG/AWG")
-                    firewall(networks(interfaces, blocked), command)
+                    denied = {r["ref"] for r in rows if "/" in r["source"] and
+                              set(registry.profile_modes(r)).intersection((policies.get(r["ref"]) or {}).get("disabled_modes", []))}
+                    firewall(networks(interfaces, blocked | denied), command)
                 elif kind == "openvpn":
                     if any("openvpn" in i for i in inventory["issues"]):
                         raise ValueError("Проверьте реестр сертификатов")
-                    openvpn(root, rows, blocked)
+                    openvpn(root, rows, blocked, policies)
                 elif kind == "vless":
                     check_vless(root, policies)
             except AwaitingXray as exc:

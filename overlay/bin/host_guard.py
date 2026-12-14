@@ -133,7 +133,11 @@ def snapshot():
     return dict(units=services(), ports=ports, dns=dns, warp_ports=ports_by_name, warp_off=disabled)
 
 
-def verify(before, attempts=5):
+def verify(before, attempts=None):
+    # Knot can spend several seconds reloading large lists on low-memory hosts.
+    automatic = attempts is None
+    if automatic:
+        attempts = 20
     for attempt in range(attempts):
         if attempt:
             time.sleep(1)
@@ -148,6 +152,10 @@ def verify(before, attempts=5):
         lost.extend("DNS "+addr for addr in before.get("dns", []) if addr not in now.get("dns", []))
         if not lost:
             return
+        if automatic and attempt >= 4 and not all(
+                re.fullmatch(r"kresd@\d+\.service|(?:DNS |(?:tcp|udp) )127\.(?:1\.1\.1|2\.2\.2)(?::53)?", item)
+                for item in lost):
+            break
     raise ValueError("После установки изменились службы или порты: " + ", ".join(lost)
                      + ". Проверьте доступ и журнал. Чужие службы автоматически не перезапускаются.")
 
@@ -222,6 +230,11 @@ def inventory(base=False, *, inspect_base=True):
         if address not in ("::1",) and not address.startswith("127.") and not (
                 endpoint.startswith("tcp ") and set(owner.split(",")) <= {"sshd", "sshd-session", "systemd"}
                 and ("ssh" in owner or endpoint.rsplit(":", 1)[-1] in ssh_ports)):
+            # ss truncates systemd-timesyncd to 15 characters. Its NTP client
+            # briefly binds a high UDP port during startup on a clean Ubuntu VM.
+            if (endpoint.startswith("udp ") and owner in ("systemd-timesyn", "systemd-timesyncd")
+                    and int(endpoint.rsplit(":", 1)[1]) >= 32768):
+                continue
             if owner not in ("systemd-network", "systemd-networkd", "dhclient", "chronyd"):
                 blockers.append(endpoint)
     if base and (found or blockers):

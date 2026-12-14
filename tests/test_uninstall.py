@@ -1,0 +1,318 @@
+"""Local fixtures only. No real systemd, network or /etc changes."""
+import contextlib
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "overlay/bin"))
+import az_uninstall as u
+import component_bundle
+import restore_guide
+
+
+class Uninstall(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.files = self.root / "vault"
+        self.plan = u.Plan()
+        self.args = SimpleNamespace(rollback=False, plan=False)
+
+    def test_legacy_modes_explain_migration_before_service_inspection(self):
+        hub = u.RemovalHub(self.root)
+        hub.etc.mkdir(parents=True)
+        path = hub.etc / "services.env"
+        with patch.object(u.Plan, "common", side_effect=AssertionError("unexpected service inspection")):
+            for mode in ("keep", "replace", ""):
+                data = (f"MODE={mode}\n" if mode else "") + "AZ_IFACE=antizapret\nVPN_IFACE=vpn\n"
+                path.write_text(data)
+                with self.assertRaisesRegex(ValueError, "(?s)" + (mode or "replace") + ".*--migrate.*--uninstall --plan"):
+                    u.discover(hub)
+                self.assertEqual(path.read_text(), data)
+                self.assertFalse(hub.store.exists())
+            path.write_text("MODE=custom\n")
+            with self.assertRaisesRegex(ValueError, "Неизвестная схема"):
+                u.check_awg_mode(hub)
+            path.write_text("MODE=parallel\n")
+            u.check_awg_mode(hub)
+
+    def test_move_only_confirmed_files_and_restore(self):
+        template = "awg-quick@.service.d/override.conf"
+        data = (ROOT / "overlay/systemd" / template).read_bytes()
+        for name in ("antizapret-awg", "vpn-awg"):
+            path = self.root / template.replace("@", "@" + name)
+            path.parent.mkdir()
+            path.write_bytes(data)
+            self.plan.add(path, data)
+        custom = self.root / template
+        custom.parent.mkdir()
+        custom.write_text("custom")
+        other = path.with_name("local.conf")
+        other.write_text("keep")
+        with self.assertRaises(ValueError):
+            self.plan.add(custom, data)
+        u.relocate(self.files, self.plan.files)
+        self.assertFalse(path.exists())
+        self.assertEqual(custom.read_text(), "custom")
+        self.assertEqual(other.read_text(), "keep")
+        u.restore_files(self.files, self.plan.files)
+        self.assertEqual(path.read_bytes(), data)
+        u.restore_files(self.files, self.plan.files)
+
+    def test_no_follow_and_no_overwrite(self):
+        target = self.root / "foreign"
+        target.write_text("outside")
+        link = self.root / "az-hub"
+        link.symlink_to(target)
+        with self.assertRaises(ValueError):
+            self.plan.add(link)
+        self.plan.link(link, self.root / "wrong")
+        self.assertFalse(self.plan.files)
+        parent = self.root / "redirect"
+        parent.symlink_to(self.root)
+        with self.assertRaises(ValueError):
+            self.plan.add(parent / "foreign")
+        self.plan.link(link, target)
+        u.relocate(self.files, self.plan.files)
+        self.assertEqual(target.read_text(), "outside")
+        link.write_text("replacement")
+        with self.assertRaises(ValueError):
+            u.restore_files(self.files, self.plan.files)
+        self.assertEqual(link.read_text(), "replacement")
+
+    def test_change_during_operation_undo(self):
+        a, b = self.root / "first", self.root / "second"
+        for path in (a, b):
+            path.write_text("ours")
+            self.plan.add(path)
+        b.write_text("other")
+        with self.assertRaises(ValueError):
+            u.relocate(self.files, self.plan.files)
+        u.restore_files(self.files, self.plan.files)
+        self.assertEqual(a.read_text(), "ours")
+        self.assertEqual(b.read_text(), "other")
+
+    def test_shared_hook_roundtrip(self):
+        path = self.root / "custom-up.sh"
+        old = b"#!/bin/bash\n# admin\n" + u.HOOK + b"echo local\n"
+        path.write_bytes(old)
+        path.chmod(0o750)
+        self.plan.add(path)
+        with patch.object(u, "CUSTOM", path):
+            u.relocate(self.files, self.plan.files)
+            self.assertEqual(path.read_bytes(), old.replace(u.HOOK, b""))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+            u.restore_files(self.files, self.plan.files)
+            self.assertEqual(path.read_bytes(), old)
+
+    def test_closed_stock_clients(self):
+        row = dict(name="user", source="wg/antizapret", ref="a"*64)
+        groups = {"card": dict(refs=[row["ref"]], access={"until": 0, "paused": False})}
+        cards = {"card": dict(profiles=[row], revision="1")}
+        with patch.object(u.clients, "inspect", return_value=dict(issues=[], records=[row])), \
+             patch.object(u.clients, "load", return_value=groups), patch.object(u.clients, "cards", return_value=cards):
+            self.assertTrue(u.inventory(self.root)["stock"])
+            for rule in (dict(paused=True), dict(until=1), dict(disabled_modes=["az"])):
+                groups["card"]["access"] = rule
+                with self.assertRaisesRegex(ValueError, "штатного клиента"):
+                    u.inventory(self.root)
+            groups["card"]["access"] = {}
+            groups["card"]["budget"] = dict(used=10, limit=10)
+            with patch.object(u.clients, "exhausted", return_value=True), self.assertRaises(ValueError):
+                u.inventory(self.root)
+
+    def test_verified_pair(self):
+        records = {}
+        for kind, prefix in (("hub", "hub"), ("stock", "backup")):
+            path = self.root / (prefix + "-old.tar.gz")
+            with tarfile.open(path, "w:gz") as archive:
+                archive.addfile(tarfile.TarInfo("contents"))
+            records[kind] = (path.name, u.backup.digest(path), 1)
+        receipt = self.root / "restore.txt"
+        receipt.write_text(restore_guide.render(records, [], ""))
+        self.assertEqual(len(u.verify(self.root)), 3)
+        path.write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            u.verify(self.root)
+
+    def test_plan_refuses_cross_device_including_custom_hook(self):
+        path = self.root / "custom-up.sh"
+        path.write_bytes(u.HOOK)
+        self.plan.add(path)
+        with patch.object(u, "STORE", self.root / "not-created"), patch.object(u, "CUSTOM", path):
+            u.check_filesystem(self.plan)
+            self.assertFalse(u.STORE.exists())
+            with patch.object(Path, "lstat") as stat:
+                stat.return_value.st_dev = self.root.stat().st_dev + 1
+                with self.assertRaisesRegex(ValueError, "разных файловых системах"):
+                    u.check_filesystem(self.plan)
+
+    def test_confirm_exact(self):
+        for value in ("", "y", "yes", "REMOVE AZ HUB ", "REMOVE AZ HUB"):
+            with patch("builtins.input", return_value=value):
+                self.assertEqual(u.confirm(u.CONFIRM), value == u.CONFIRM)
+
+    def test_gates(self):
+        self.plan.clients = dict(stock=[], layer=[], shares=0)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(u.os, "geteuid", return_value=0))
+            stack.enter_context(patch("az_stock.private_directory"))
+            stack.enter_context(patch.object(u, "STORE", self.root))
+            stack.enter_context(patch.object(u, "PENDING", self.root / ".pending"))
+            tty = stack.enter_context(patch.object(sys.stdin, "isatty", return_value=True))
+            discover = stack.enter_context(patch.object(u, "discover", return_value=self.plan))
+            bundle = stack.enter_context(patch.object(u.backup, "bundle", return_value=self.root))
+            verify = stack.enter_context(patch.object(u, "verify", return_value=["a"]))
+            confirm = stack.enter_context(patch.object(u, "confirm", return_value=False))
+            apply = stack.enter_context(patch.object(u, "apply"))
+            self.args.plan = True
+            u.main(self.args)
+            self.args.plan = False
+            tty.return_value = False
+            with self.assertRaises(ValueError):
+                u.main(self.args)
+            bundle.assert_not_called()
+            tty.return_value = True
+            bundle.side_effect = OSError("no space")
+            with self.assertRaises(OSError):
+                u.main(self.args)
+            confirm.assert_not_called()
+            bundle.side_effect = None
+            u.main(self.args)
+            confirm.assert_called_once()
+            confirm.return_value = True
+            verify.side_effect = [["a"], ["b"]]
+            with self.assertRaisesRegex(ValueError, "архивы"):
+                u.main(self.args)
+            verify.side_effect = None
+            discover.side_effect = [self.plan, u.Plan()]
+            with self.assertRaisesRegex(ValueError, "План изменился"):
+                u.main(self.args)
+            apply.assert_not_called()
+
+    def test_partial_rollback_drops_locks_before_restart(self):
+        import host_guard
+        held = []
+
+        @contextlib.contextmanager
+        def lock():
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+        def refresh(state):
+            self.assertFalse(held)
+            if not path.exists():
+                raise ValueError("foreign port disappeared")
+
+        path = self.root / "unit.service"
+        path.write_text("previous")
+        self.plan.add(path)
+        folder = self.root / ".uninstall-1"
+        folder.mkdir()
+        pending = self.root / ".uninstall-pending"
+        hub = SimpleNamespace(locked=lock, db=self.root / "db")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            for name, value in (("STORE", self.root), ("PENDING", pending), ("QUEUES", self.root / "queues"),
+                                ("refresh", refresh), ("run", lambda *args: ""), ("inventory", lambda *_: {}),
+                                ("protected", lambda *_: {}), ("discover", lambda *_: self.plan)):
+                stack.enter_context(patch.object(u, name, value))
+            check = stack.enter_context(patch.object(host_guard, "verify"))
+            with self.assertRaisesRegex(ValueError, "foreign port"):
+                u.apply(self.plan, folder, hub)
+            check.assert_not_called()
+        self.assertEqual(path.read_text(), "previous")
+        self.assertFalse(pending.exists())
+
+    def test_reject_foreign_dependency_and_overrides(self):
+        self.plan.units["awg-stats.timer"] = "/etc/systemd/system/awg-stats.timer"
+        info = "FragmentPath=/etc/systemd/system/awg-stats.timer\nNeedDaemonReload=no\nDropInPaths="
+        for suffix in ("/etc/systemd/system/awg-stats.timer.d/other.conf", "\nRequiredBy=x-ui.service"):
+            with patch.object(u, "run", return_value=info + suffix), self.assertRaises(ValueError):
+                self.plan.dependencies()
+
+    def test_only_verified_awg_exports_leave_the_live_tree(self):
+        path = self.root / "vpn3-client-am.conf"
+        server = "PrivateKey = server\n[Peer]\nPublicKey = user\n"
+        path.write_text("PrivateKey = user\n[Peer]\nPublicKey = server\n")
+        link = self.root / "vpn3-client.vpn"
+        link.write_text("vpn://example")
+        other = self.root / "other.conf"
+        other.write_text("unrelated")
+        with patch.object(u.backup.awg, "pubkey", side_effect=lambda text: u.backup.awg.field(text, "PrivateKey")):
+            self.plan.exports(self.root, "vpn3", server)
+            self.assertEqual(set(self.plan.files), {str(path), str(link)})
+            u.relocate(self.files, self.plan.files)
+            self.assertTrue(other.exists())
+            self.assertFalse(list(self.root.glob("*-am.conf")))
+            u.restore_files(self.files, self.plan.files)
+            self.assertTrue(link.exists())
+            with self.assertRaisesRegex(ValueError, "принадлежность"):
+                self.plan.exports(self.root, "vpn3", server.replace("user", "different"))
+            path.write_text("PrivateKey = user\n[Peer]\nPublicKey = other\n")
+            with self.assertRaisesRegex(ValueError, "принадлежность"):
+                self.plan.exports(self.root, "vpn3", server)
+
+    def test_https_reuse_requires_same_site_and_unchanged_nginx(self):
+        import https_reinstall as web
+        import json
+        base = "https://example.test:8443/az"
+        folder = self.root / "uninstall-example"
+        files = {}
+        for path, content in ((web.BASE, base + "\n"), (web.SITE, "original")):
+            saved = folder / "files" / path
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved.write_text(content)
+            files["/" + path] = u.stamp(saved)
+        with patch.object(web, "signature", return_value="previous") as signature:
+            self.assertFalse(web.allowed(base, self.root))
+            (folder / "journal.json").write_text(json.dumps(dict(web=True, files=files, nginx_after="previous")))
+            self.assertTrue(web.allowed(base, self.root))
+            self.assertFalse(web.allowed(base.replace("8443", "443"), self.root))
+            self.assertFalse(web.allowed(base.replace("example", "other"), self.root))
+            signature.return_value = "other"
+            self.assertFalse(web.allowed(base, self.root))
+            signature.return_value = "previous"
+            saved.write_text("changed")
+            self.assertFalse(web.allowed(base, self.root))
+
+    def test_retry_busy_writer_never_repeats_operation(self):
+        hub = u.RemovalHub(self.root)
+        with patch.object(u.backup.Hub, "locked", side_effect=[
+                u.backup.BackupBusy(), contextlib.nullcontext()]) as acquire, patch.object(u.time, "sleep"):
+            calls = []
+            with self.assertRaises(u.backup.BackupBusy), hub.locked():
+                calls.append("once")
+                raise u.backup.BackupBusy()
+            self.assertEqual(calls, ["once"])
+            self.assertEqual(acquire.call_count, 2)
+        with patch.object(u.backup.Hub, "locked", side_effect=u.backup.BackupBusy()), \
+                patch.object(u.time, "monotonic", side_effect=[1, 10]):
+            with self.assertRaisesRegex(ValueError, "Сервер занят"), hub.locked():
+                self.fail("unlocked")
+
+    def test_cli_and_installed_bundle(self):
+        bundle = self.root / "components.pyz"
+        bundle.write_bytes(component_bundle.build(ROOT))
+        result = subprocess.run([sys.executable, "-IB", bundle, "uninstall", "--help"],
+                                capture_output=True, text=True, check=True)
+        self.assertIn("--rollback", result.stdout)
+        for args in (["--uninstall", "--yes"], ["--plan", "--uninstall", "--update"], ["--update", "--uninstall"]):
+            result = subprocess.run(["bash", ROOT / "install.sh", *args], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

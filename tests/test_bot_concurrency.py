@@ -41,7 +41,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(release.wait(5))
                 return (0, "{}", "") if action == "upd:check" else True
 
-            with (patch.object(bot, "is_admin", return_value=True),
+            with (patch.object(bot.bot_updates, "managers", return_value={42,43}),
+                  patch.object(bot, "is_admin", return_value=True),
                   patch.object(bot, "standalone_vless", return_value=False),
                   patch.object(bot.bot_updates, "read_update", return_value={"phase": "checking"}),
                   patch.object(bot, "hub_call", AsyncMock(return_value=dict(clients=[], issues=[]))),
@@ -106,7 +107,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
             cards.assert_awaited_once_with("list")
             targets = {x.args[0].from_user.id: x.args[2].inline_keyboard[-1][0].callback_data
                        for x in display.await_args_list}
-            self.assertEqual(targets, {42: "hub:card:merged", 43: "hub:card:other"})
+            self.assertEqual(targets, {42: "hub:card:merged", 43: "hub:protocols:other"})
 
     async def test_vless_prepare_not_shared(self):
         async def cli(*args):
@@ -205,7 +206,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                 raise ValueError("unavailable")
             return {"id": key}
 
-        async def render(card):
+        async def render(card, *, view):
+            self.assertEqual(view, "card")
             return card["id"], None
 
         with patch.object(bot, "hub_call", side_effect=read) as call, \
@@ -265,6 +267,61 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(addresses[1]["ip"], ip)
             vless.assert_awaited_once_with("online", "demo")
             ovpn.assert_called_once_with()
+
+    async def test_slow_vless_indicator_survives_card_deadline_only_for_same_key(self):
+        release, finished = asyncio.Event(), asyncio.Event()
+        row = dict(name="demo", service="vless", ref="key-1")
+        previous = [dict(ip="192.0.2.3", seen=123)]
+        card = dict(profiles=[row], traffic={"key-1": dict(recent=previous)})
+
+        async def online(*args):
+            await release.wait()
+            finished.set()
+            return dict(online=True, addresses=[])
+
+        self.addCleanup(bot.bot_jobs.invalidate_reads)
+        with patch.object(bot, "vl_call", side_effect=online) as query:
+            statuses = await asyncio.wait_for(
+                bot.profile_status.card_statuses(card, bot.card_presence, .05), 1)
+            self.assertEqual(statuses, [(None, previous)])
+            release.set()
+            await asyncio.wait_for(finished.wait(), 1)
+            self.assertEqual(await bot.card_presence(row, {}), (True, []))
+            self.assertEqual(query.await_count, 1)
+            await bot.card_presence(dict(row, ref="key-2"), {})
+            self.assertEqual(query.await_count, 2)
+            bot.bot_jobs.invalidate_reads()
+            await bot.card_presence(row, {})
+            self.assertEqual(query.await_count, 3)
+
+    async def test_presence_cache_expires_and_never_reuses_errors(self):
+        row = dict(name="demo", service="vless", ref="key-1")
+        query = AsyncMock(side_effect=[RuntimeError(), dict(online=True), dict(online=False)])
+        self.addCleanup(bot.bot_jobs.invalidate_reads)
+        with patch.object(bot.bot_jobs, "PRESENCE_TTL", .02):
+            self.assertEqual(await bot.profile_status.presence(row, {}, query), (None, []))
+            self.assertEqual(await bot.profile_status.presence(row, {}, query), (True, []))
+            await asyncio.sleep(.04)
+            self.assertEqual(await bot.profile_status.presence(row, {}, query), (False, []))
+
+    async def test_invalidated_presence_does_not_repopulate_after_a_change(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def stale():
+            started.set()
+            await release.wait()
+            return False
+
+        reader = AsyncMock(side_effect=stale)
+        old = asyncio.create_task(bot.bot_jobs.shared_read(reader, presence_ref="old"))
+        self.addCleanup(bot.bot_jobs.invalidate_reads)
+        await asyncio.wait_for(started.wait(), 1)
+        bot.bot_jobs.invalidate_reads()
+        release.set()
+        self.assertFalse(await old)
+        reader.side_effect = None
+        reader.return_value = True
+        self.assertTrue(await bot.bot_jobs.shared_read(reader, presence_ref="old"))
 
     async def test_openvpn_different_cards_and_details_share_only_active_read(self):
         sessions = {"alice": [("vpn-udp", "192.0.2.1", "now", 12, 4)],

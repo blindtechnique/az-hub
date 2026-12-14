@@ -76,6 +76,13 @@ def wg():
     def ping():
         return sp.run([*ns,"ping","-c1","-W1","10.96.0.1"],stdout=sp.DEVNULL).returncode == 0
     assert ping()
+    set_access(key,"mode-vpn-off")
+    assert ping()
+    set_access(key,"mode-az-off")
+    assert not ping()
+    set_access(key,"mode-az-on")
+    assert ping()
+    set_access(key,"mode-vpn-on")
     set_access(key,"pause")
     assert not ping()
     assert run("wg","show","antizapret","peers") == pubs[1]
@@ -130,6 +137,13 @@ def awg(binary):
     def ping():
         return sp.run([*ns,"ping","-c1","-W1","10.98.0.1"],stdout=sp.DEVNULL).returncode==0
     assert ping()
+    set_access(key,"mode-vpn-off")
+    assert ping()
+    set_access(key,"mode-az-off")
+    assert not ping()
+    set_access(key,"mode-az-on")
+    assert ping()
+    set_access(key,"mode-vpn-on")
     set_access(key,"pause")
     assert not ping()
     set_access(key,"resume")
@@ -163,13 +177,19 @@ def ovpn():
     start("server","--proto","tcp-server","--port","41443","--server","10.97.0.0","255.255.255.0",
           "--dh","none","--client-config-dir",str(base/"ccd"),"--management",str(sock),"unix")
     wait(sock.exists)
-    def client(name):
-        return start(name,"--client","--proto","tcp-client","--remote","127.0.0.1","41443","--nobind",
+    full = sock.with_name("vpn-tcp.sock")
+    put("etc/openvpn/server/vpn-tcp.conf",
+        "cd /etc/openvpn/server\nclient-config-dir ccd2\nmanagement /run/openvpn-server/vpn-tcp.sock unix\n")
+    start("server","--proto","tcp-server","--port","41444","--server","10.99.0.0","255.255.255.0",
+          "--dh","none","--client-config-dir",str(base/"ccd2"),"--management",str(full),"unix")
+    wait(full.exists)
+    def client(name,port="41443"):
+        return start(name,"--client","--proto","tcp-client","--remote","127.0.0.1",port,"--nobind",
                      "--route-noexec","--ifconfig-noexec","--connect-retry","1","1")
-    def online():
+    def online(path=sock):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(3)
-            s.connect(str(sock))
+            s.connect(str(path))
             s.sendall(b"status 3\n")
             names = set()
             for line in s.makefile("rb"):
@@ -181,6 +201,17 @@ def ovpn():
     client("control")
     wait(lambda: online()=={b"alice",b"control"})
     key = next(c["id"] for c in hub.request(root,"list")["clients"] if c["name"]=="alice")
+    client("alice","41444")
+    client("control","41444")
+    wait(lambda: online(full)=={b"alice",b"control"})
+    set_access(key,"mode-vpn-off")
+    wait(lambda: online(full)=={b"control"})
+    assert online()=={b"alice",b"control"}
+    assert not (base/"ccd/alice").exists() and access.owned(base/"ccd2/alice")
+    set_access(key,"mode-vpn-on")
+    client("alice","41444")
+    wait(lambda: online(full)=={b"alice",b"control"})
+    print("OpenVPN VPN-only disconnect, AZ untouched, same certificate reconnected")
     set_access(key,"pause")
     wait(lambda: online()=={b"control"})
     client("alice")
@@ -225,7 +256,7 @@ def xray(binary):
     key = next(c["id"] for c in hub.request(root,"list")["clients"] if c["name"]=="target")
     def server():
         clients = [dict(id=u[mode],email=name+"@"+mode) for name,u in users.items()
-                   for mode in ("az","vpn") if p.active(u)]
+                   for mode in p.enabled_modes(u) if p.active(u)]
         return dict(inbounds=[dict(tag="lab",listen="127.0.0.1",port=41234,protocol="vless",
                                    settings=dict(decryption="none",clients=clients))],
                     outbounds=[dict(protocol="freedom")],
@@ -256,13 +287,14 @@ def xray(binary):
                     return False
                 with peer:
                     return peer.recv(2)==b"ok"
-        for action, expected in (("30",True),("pause",False),("7",False),("resume",True)):
+        for action, expected in (("30",p.MODES),("mode-vpn-off",("az",)),("pause",()),("7",()),
+                                 ("resume",("az",)),("mode-vpn-on",p.MODES)):
             token = hub.request(root,"access",key,action)["confirm"]
             hub.request(root,"access",key,action,token)
             m.project_access(state,root/hub.STORE)
             m.reconcile(server())
             for mode in ("az","vpn"):
-                assert allowed(users["target"][mode]) == expected, (action, mode, (root/"log").read_text()[-700:])
+                assert allowed(users["target"][mode]) == (mode in expected), (action, mode, (root/"log").read_text()[-700:])
                 assert allowed(users["other"][mode])
             assert proc.poll() is None
     print("Xray hot ACL checked on both UUIDs, control client remained available")

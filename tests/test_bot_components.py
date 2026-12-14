@@ -38,6 +38,7 @@ class Components(unittest.TestCase):
                 c,
                 STORE=r / "jobs",
                 LOCK=r / "lock",
+                WEB_LOCK=r / "web-lock",
                 BASE=r / "base-url",
                 PAGE=r / "page",
                 STATE=r / "state",
@@ -196,6 +197,29 @@ class Components(unittest.TestCase):
             c.worker(self.bundle, job)
         install.assert_not_called()
         self.assertEqual(c.request(self.bundle, dict(op="status"))["state"], "error")
+
+    def test_existing_page_switch_checks_revision_and_preserves_every_other_field(self):
+        data = dict(enabled=True, managed=True, base="https://example.org/connect", extra=123)
+        c.PAGE.write_text(json.dumps(data))
+        def switch(**args):
+            return c.request(self.bundle,dict(op="issuance",**args))
+        old = switch()
+        with patch.object(c,"active",return_value=False), patch.object(c,"run") as run:
+            switch(enabled=False,revision=old["revision"])
+            run.assert_not_called()
+            self.assertEqual(json.loads(c.PAGE.read_bytes()),dict(data,enabled=False))
+            with self.assertRaises(c.Refused):
+                switch(enabled=True,revision=old["revision"])
+            current=switch()
+            with patch.object(c,"active",return_value=True), self.assertRaises(c.Refused):
+                switch(enabled=True,revision=current["revision"])
+            run.side_effect = c.Refused("Нет службы")
+            with self.assertRaises(c.Refused):
+                switch(enabled=True,revision=current["revision"])
+            self.assertFalse(switch()["enabled"])
+            run.side_effect = None
+            switch(enabled=True,revision=current["revision"])
+            self.assertEqual(json.loads(c.PAGE.read_bytes()),data)
 
     def test_appearance(self):
         cfg = self.root / "appearance.json"
@@ -417,6 +441,66 @@ class Components(unittest.TestCase):
                 await click(42, "azcfg:clear:include-hosts")
                 self.assertEqual(path.read_bytes(), b"")
                 start.assert_not_called()
+        asyncio.run(exercise())
+
+    def test_openvpn_component_navigation_and_stale_buttons(self):
+        async def exercise():
+            user = SimpleNamespace(id=43, type="private")
+            cb = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user, answer=AsyncMock())
+            state = AsyncMock()
+
+            async def click(action):
+                cb.data = action
+                show.reset_mock()
+                await bot.on_cb(cb, state)
+                return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+
+            with (patch.object(bot, "show", AsyncMock()) as show,
+                  patch.object(bot, "standalone_vless", return_value=False) as standalone,
+                  patch.object(bot, "has_openvpn", return_value=True) as installed,
+                  patch.object(bot, "start_bg_unit", return_value=(0, "", "")) as start,
+                  patch.object(bot, "unit_active", return_value=False),
+                  patch.object(bot, "log_tail", return_value="")):
+                self.assertEqual(await click("component:list"), ["azcfg:menu","menu:main"])
+                self.assertEqual(await click("azcfg:doall"), ["azcfg:menu"])
+                start.reset_mock()
+                for action in ("azcfg:openvpn", "azcfg:patchset:0", "azcfg:dcoset:y", "upd:doall"):
+                    cb.data = action
+                    show.reset_mock()
+                    await bot.on_cb(cb, state)
+                    show.assert_not_awaited()
+                start.assert_not_called()
+                user.id = 42
+                self.assertIn("azcfg:openvpn", await click("component:list"))
+                self.assertEqual(await click("azcfg:menu"), [
+                    "azcfg:edit:include-hosts", "azcfg:edit:exclude-hosts",
+                    "azcfg:edit:include-ips", "azcfg:doall", "component:list"])
+                self.assertEqual(await click("azcfg:openvpn"), [
+                    "azcfg:patch", "azcfg:dco", "component:list"])
+                for action, parent in (("azcfg:doall", "azcfg:menu"), ("upd:doall", "upd:menu")):
+                    for code in (0, 1):
+                        start.return_value = (code, "", "error")
+                        self.assertEqual(await click(action), [parent])
+                        self.assertEqual(start.call_args.args[:2], ("az-doall", ["bash", bot.DOALL_SH]))
+                for op, value in (("patch", "1"), ("dco", "y")):
+                    actions = await click("azcfg:" + op)
+                    self.assertEqual(actions[-1], "azcfg:openvpn")
+                    action = f"azcfg:{op}set:{value}"
+                    self.assertIn(action, actions)
+                    start.return_value = (0, "", "")
+                    self.assertEqual(await click(action), ["azcfg:openvpn"])
+                    start.return_value = (1, "", "error")
+                    self.assertEqual(await click(action), ["azcfg:openvpn"])
+                installed.return_value = False
+                start.reset_mock()
+                self.assertNotIn("azcfg:openvpn", await click("component:list"))
+                for stale in ("azcfg:openvpn", "azcfg:patchset:0", "azcfg:dcoset:n"):
+                    self.assertEqual(await click(stale), ["component:list"])
+                start.assert_not_called()
+                installed.return_value = True
+                standalone.return_value = True
+                self.assertNotIn("azcfg:openvpn", await click("component:list"))
+
         asyncio.run(exercise())
 
     def test_owner_confirm_once_and_navigation(self):

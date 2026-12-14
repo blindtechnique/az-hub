@@ -76,7 +76,8 @@ class TelegramBadRequest(TelegramAPIError):
 
 
 class InlineKeyboardButton:
-    def __init__(self, text="", callback_data="", copy_text=None, style=None):
+    def __init__(self, text="", callback_data="", copy_text=None, style=None, url=None):
+        self.url = url
         self.style = style
         self.copy_text = copy_text
         self.text, self.callback_data = text, callback_data

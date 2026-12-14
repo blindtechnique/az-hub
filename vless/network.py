@@ -158,20 +158,25 @@ def guards(c):
     ports = ", ".join(map(str, backends(c).values()))
     if len(backends(c)) > 1:
         ports = "{ " + ports + " }"
+    # Only explicitly assigned /32s on our two reserved networks may join .2.
+    slots = ", ".join(addr(c, m, 3) + "-" + addr(c, m, 254) for m in ("az", "vpn"))
     # A miss in AntiZapret's map must never escape via the default route.
     host = f"""
 table inet azvl {{
+ set speed_ips {{ type ipv4_addr; }}
  chain input {{
   type filter hook input priority -5; policy accept;
   iifname "{DEV}" ct state established,related accept
   iifname "{DEV}" ip saddr {{ {az}, {vpn} }} ip daddr {{ 127.1.1.1, 127.2.2.2 }} meta l4proto {{ tcp, udp }} th dport 53 accept
+  iifname "{DEV}" ip saddr {{ {slots} }} ip saddr @speed_ips ip daddr {{ 127.1.1.1, 127.2.2.2 }} meta l4proto {{ tcp, udp }} th dport 53 accept
   iifname "{DEV}" drop
  }}
  chain forward {{
   type filter hook forward priority -5; policy accept;
   oifname "{DEV}" ct state established,related accept
   oifname "{DEV}" drop
-  iifname "{DEV}" ip saddr != {{ {az}, {vpn} }} drop
+  iifname "{DEV}" ip saddr != {{ {az}, {vpn}, {slots} }} drop
+  iifname "{DEV}" ip saddr != {{ {az}, {vpn} }} ip saddr != @speed_ips drop
   iifname "{DEV}" ip daddr {fake} drop
   iifname "{DEV}" ip daddr {{ {PRIVATE} }} drop
  }}
@@ -201,11 +206,13 @@ table inet azvl {{
     # loss of the primary table. DNS exceptions must have been DNS before NAT.
     fence = f"""
 table ip azvl_fence {{
+ set speed_ips {{ type ipv4_addr; }}
  chain translated {{
   type filter hook prerouting priority -40; policy accept;
   iifname != "{DEV}" return
   ip saddr {backend} ip daddr {gateway} tcp sport {ports} ct state established accept
-  ip saddr != {{ {az}, {vpn} }} drop
+  ip saddr != {{ {az}, {vpn}, {slots} }} drop
+  ip saddr != {{ {az}, {vpn} }} ip saddr != @speed_ips drop
   ip daddr {{ 127.1.1.1, 127.2.2.2 }} ct original proto-dst 53 meta l4proto {{ tcp, udp }} th dport 53 accept
   fib daddr type local drop
   ip daddr {fake} drop
@@ -290,6 +297,7 @@ def down():
     if fence:
         run("nft", "delete", "table", "ip", "azvl_fence")
     OWNER.unlink()
+    speed_journal().unlink(missing_ok=True)
 
 
 def up(c):
@@ -334,3 +342,108 @@ def up(c):
     except BaseException:
         down()
         raise
+
+
+SPEED_TABLES = {"rules": ("inet", "azvl"), "fence": ("ip", "azvl_fence")}
+SPEED_LABEL = PEER + ":azh"
+
+
+def speed_journal():
+    return OWNER.with_suffix(".speed-pending")
+
+
+def speed_elements(op, addresses):
+    return "".join(f"{op} element {fam} {table} speed_ips {{ {', '.join(addresses)} }}\n"
+                   for fam, table in SPEED_TABLES.values())
+
+
+def recover_speed(c):
+    """Undo an interrupted batch before retrying. Never remove an unmarked alias."""
+    journal = speed_journal()
+    if not journal.exists():
+        return
+    tx = json.loads(journal.read_bytes())
+    owner = json.loads(OWNER.read_bytes())
+    require(all(owned()) and tx["tag"] == owner["tag"] and owner["revision"] == revision(c),
+            "Сменился владелец сети VLESS")
+    slots = owner.get("speed_slots", {})
+    start, end = tx["start"], tx["end"]
+    require(3 <= start < end <= 255 and len(slots) + 3 in (start, end),
+            "Изменился пул адресов VLESS")
+    if len(slots) + 3 == end:  # owner was atomically committed
+        require(healthy(c), "Сеть VLESS изменилась")
+        journal.unlink()
+        return
+    pending = {addr(c, m, n) for m in ("az", "vpn") for n in range(start, end)}
+    ns = ("ip", "netns", "exec", NS)
+    link, = json.loads(run(*ns, "ip", "-j", "-4", "addr", "show", "dev", PEER))
+    remove = []
+    for row in link["addr_info"]:
+        if row["local"] in pending:
+            require(row.get("label") == SPEED_LABEL and row["prefixlen"] == 32,
+                    "Посторонний адрес в пуле VLESS")
+            remove.append(row["local"])
+    # Both sets are published in one nft transaction. Verify both before editing.
+    old = {addr(c, m, n) for m in ("az", "vpn") for n in range(3, start)}
+    sets = []
+    for key, table in SPEED_TABLES.items():
+        require(run("nft", "-t", "list", "table", *table) == tx["tables"][key],
+                "Изменены правила VLESS")
+        data = json.loads(run("nft", "-j", "list", "set", *table, "speed_ips"))
+        item, = [r["set"] for r in data["nftables"] if "set" in r]
+        sets.append(set(item.get("elem", [])))
+    require(sets[0] == sets[1] and sets[0] in (old, old | pending), "Изменён набор адресов VLESS")
+    if sets[0] != old:
+        run("nft", "-f", "-", data=speed_elements("delete", sorted(pending)))
+    for address in remove:
+        run(*ns, "ip", "addr", "del", address + "/32", "dev", PEER)
+    require(healthy(c), "Не подтверждено восстановление сети VLESS")
+    journal.unlink()
+
+
+def speed_addresses(c, owner, refs):
+    """Allocate monotonically for the lifetime of this veth, including revoked keys."""
+    slots = owner.setdefault("speed_slots", {})
+    new = sorted(set(refs) - slots.keys())
+    if not new:
+        return
+    require(sorted(slots.values()) == list(range(3, 3 + len(slots))), "Повреждены адреса скорости VLESS")
+    require(len(slots) + len(new) <= 252, "Закончились отдельные адреса скорости VLESS")
+    require(healthy(c), "Сеть VLESS изменилась")
+    addresses = []
+    for ref in new:
+        i = len(slots) + 3
+        slots[ref] = i
+        for mode in ("az", "vpn"):
+            addresses.append(addr(c, mode, i))
+    ns = ("ip", "netns", "exec", NS)
+    tables = SPEED_TABLES
+    before = {k: run("nft", "-t", "list", "table", *t) for k, t in tables.items()}
+    added = []
+    journal = speed_journal()
+    require(not journal.exists(), "Не завершена выдача адресов VLESS")
+    with tempfile.NamedTemporaryFile(dir=journal.parent, delete=False, mode="w") as f:
+        json.dump(dict(tag=owner.get("tag"), tables=before, start=len(slots)+3-len(new),
+                       end=len(slots)+3), f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, journal)
+    published = False
+    try:
+        for ipaddr in addresses:
+            run(*ns, "ip", "addr", "add", ipaddr + "/32", "dev", PEER, "label", SPEED_LABEL)
+            added.append(ipaddr)
+        run("nft", "-f", "-", data=speed_elements("add", addresses))
+        published = True
+        for key, table in tables.items():
+            owner[key] = run("nft", "list", "table", *table)
+            require(run("nft", "-t", "list", "table", *table) == before[key], "Правила VLESS изменились")
+        save_owner(owner, "ready")
+    except Exception:
+        if published:
+            run("nft", "-f", "-", data=speed_elements("delete", addresses))
+        for ipaddr in added:
+            run(*ns, "ip", "addr", "del", ipaddr + "/32", "dev", PEER)
+        journal.unlink()
+        raise
+    journal.unlink()

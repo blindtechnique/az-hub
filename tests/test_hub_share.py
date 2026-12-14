@@ -57,6 +57,62 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_console_page_address_and_export_policy(self):
+        import az_console as ui
+        import az_console_delivery as delivery
+        import az_console_files as files
+        import contextlib
+        import io
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        def perform(fn, keys):
+            with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect=keys.split()):
+                card = self.call("show")
+                fn(self.root, card, *([] if fn == delivery.page else [card["profiles"][0]]))
+            self.assertNotIn("https://", out.getvalue())
+            self.assertNotIn("PrivateKey", out.getvalue())
+
+        perform(delivery.page, "1 2 0")
+        self.assertFalse(self.call("show")["shared"])
+        perform(delivery.page, "1 2 1 0")
+        address = self.call("link")["url"]
+        token = address.split("/")[-1]
+        resolve = lambda value: share.resolve(self.root, value, standalone=True)
+        self.assertTrue(resolve(token))
+        perform(delivery.page, "2 1 2 1 1 0")
+        self.assertEqual(self.call("link")["url"], address)
+        perform(delivery.page, "2 1 2 2 1 0")
+        self.assertIsNone(resolve(token))
+        new = self.call("link")["url"].split("/")[-1]
+        self.assertTrue(resolve(new))
+        perform(delivery.policy, "2 3 0")
+        self.assertTrue(resolve(new))
+        perform(delivery.policy, "2 3 1")
+        self.assertIsNone(resolve(new))
+        perform(files.local_file, "1 1 0")
+        path, = (self.root / "root").glob("az-hub-*/*.conf")
+        self.assertEqual(path.read_bytes(), self.wg.read_bytes())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIsNone(resolve(new))
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="8 3 1 0".split()):
+            ui.card_menu(self.root, self.id)
+        self.assertIn("Ссылка отозвана", out.getvalue())
+        self.assertFalse(self.call("show")["shared"])
+
+    def test_console_stale_selection_and_changed_key(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        old = self.call("show")
+        token = self.issue()
+        with patch("az_console.choose", side_effect=[1, 2, 1]), self.assertRaises(ValueError):
+            delivery.page(self.root, old)
+        self.assertTrue(self.call("link")["url"].endswith(token))
+        card = self.call("show")
+        self.wg.write_text(self.raw.replace("PrivateKey", "NotTheKey"))
+        with self.assertRaises(ValueError):
+            files.local_file(self.root, card, card["profiles"][0])
+        self.assertFalse(list((self.root / "root").glob("az-hub-*")))
+
     def test_pause_keeps_original_page_and_download(self):
         token = self.issue()
         group = hub.load(self.root/hub.STORE)[self.id]
@@ -97,7 +153,13 @@ class Grants(unittest.TestCase):
         page = self.page(token)
         self.assertEqual(page["account"], dict(until=2_000_000_000,limit=10240,used=612))
         self.assertEqual(page["bundles"], [dict(b,expires=2_000_000_000) for b in original])
-        group["budget"]["used"] = 10240
+        group["budget"].update(used=10240,throttle=2,period="day",next_reset=2_000_000_000,base_limit=10240)
+        hub.save(path, groups)
+        slowed = self.page(token)
+        self.assertEqual(slowed["account"]["throttle"], 2)
+        self.assertEqual(slowed["account"]["next_reset"], 2_000_000_000)
+        self.assertEqual(slowed["bundles"], page["bundles"])
+        del group["budget"]["throttle"]
         hub.save(path, groups)
         for value in (token, original[0]["file"]):
             with self.assertRaises(ValueError):
@@ -155,6 +217,47 @@ class Grants(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("attach",arg,plan["confirm"])
 
+    def test_access_modes_preserve_mixed_page(self):
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"vless"))
+        import manage as m
+        import profiles as p
+        arg = json.dumps(["alex","vless"])
+        plan = self.call("attach",arg)
+        u = p.new_user()
+        c = dict(version=1, host="vpn.example", sni="tls.example", port=38443, base="https://example.org/az",
+                 fake="198.18.0.0/15", az="172.29.240.0/24", vpn="172.28.240.0/24",
+                 transit="192.168.240.0/30", sid="a"*16, users={"alex":u})
+        key = ssl("genpkey","-algorithm","X25519","-outform","DER")
+        for field, raw in (("private",key),("public",ssl("pkey","-inform","DER","-pubout","-outform","DER",data=key))):
+            c[field] = base64.urlsafe_b64encode(raw[-32:]).decode().rstrip("=")
+        def save():
+            self.put("etc/antizapret-vless/state.json",json.dumps(c))
+            self.put("etc/antizapret-vless/feed.json",m.build(c,[c["fake"]],None,verify=False)[m.FEED].decode())
+        save()
+        self.call("attach",arg,plan["confirm"])
+        items = self.call("options")["options"]
+        token = self.issue(",".join(k for k,label in items.items() if "WireGuard" in label or "+" in label))
+        before = self.page(token)
+        self.assertEqual(len(before["bundles"]),2)
+        for mode, other in (("vpn","az"),("az","vpn")):
+            self.apply("access", "mode-"+mode+"-off")
+            # The old broad subscription must disappear even before Xray catches up.
+            if other == "az":
+                self.assertEqual(len(self.page(token)["bundles"]),1)
+            else:
+                self.assertIsNone(self.get(token))
+            m.project_access(c,self.root/hub.STORE)
+            save()
+            page = self.page(token)
+            self.assertEqual(len(page["bundles"]),2 if other == "az" else 1)
+            self.assertFalse(any("+" in s for s in self.call("options")["options"].values()))
+            vl, = [b for b in page["bundles"] if "choices" in b]
+            self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
+            self.apply("access", "mode-"+mode+"-on")
+            m.project_access(c,self.root/hub.STORE)
+            save()
+            self.assertEqual(before,self.page(token))
+
     def test_vless_bundle_uses_issued_scope_after_app_restriction(self):
         row = dict(name="alex", source="vless", ref="ref")
         # With only sing-box allowed, two different grants can both show only AZ.
@@ -165,6 +268,57 @@ class Grants(unittest.TestCase):
             digest, content, _ = share.source(self.root, row, "vless", scope[1:], pages)
             self.assertEqual(digest, hub.fingerprint(scope))
             self.assertEqual(content, pages[scope])
+
+    def test_keep_url_with_explicit_grant_and_revoke_excluded_files(self):
+        self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
+        opts = self.call("options")["options"]
+        wg = next(k for k, label in opts.items() if "WireGuard" in label)
+        both = ",".join(opts)
+        with self.assertRaises(ValueError):
+            self.call("share-keep", both)
+        token = self.issue(wg)
+        original = self.page(token)["bundles"][0]["file"]
+        plan = self.call("share", both)
+        self.assertNotEqual(plan["confirm"], plan["keep_confirm"])
+        for op, arg, digest in (("share-keep", both, plan["confirm"]),
+                                ("share", both, plan["keep_confirm"]),
+                                ("share-keep", wg, plan["keep_confirm"])):
+            with self.assertRaises(ValueError):
+                self.call(op, arg, digest)
+        self.assertEqual(len(self.page(token)["bundles"]), 1)
+        result = self.call("share-keep", both, plan["keep_confirm"])
+        self.assertEqual(result["url"], "https://example.org/az/" + token)
+        files = {item["format"]:item["file"] for item in self.page(token)["bundles"]}
+        self.assertEqual(files["wg"], original)
+        self.assertIsNotNone(self.get(files["am"]))
+        self.apply("share-keep", wg)
+        self.assertIsNone(self.get(files["am"]))
+        self.assertIsNotNone(self.get(original))
+        stale = self.call("share-keep", both)
+        new = self.issue(wg)
+        self.assertIsNone(self.get(token))
+        self.assertIsNone(self.get(original))
+        with self.assertRaises(ValueError):
+            self.call("share-keep", both, stale["confirm"])
+        self.assertEqual(len(self.page(new)["bundles"]), 1)
+
+    def test_keep_standalone_page_cannot_override_pause_or_change_namespace(self):
+        key, = self.call("options")["options"]
+        token = self.issue(key)
+        cfg = self.put("etc/az-hub/page.json", '{"base":"https://example.org/connect","enabled":true}')
+        self.assertIsNone(self.call("share", key)["keep_confirm"])
+        with self.assertRaises(ValueError):
+            self.call("share-keep", key)
+        addr = self.apply("share", key)["url"]
+        self.assertNotIn(token, addr)
+        self.assertEqual(self.apply("share-keep", key)["url"], addr)
+        self.apply("access", "pause")
+        with self.assertRaises(ValueError):
+            self.call("share-keep", key)
+        self.apply("access", "resume")
+        cfg.write_text('{"base":"https://example.org/connect","enabled":false}')
+        with self.assertRaises(ValueError):
+            self.call("share-keep", key)
 
     def test_selection_replacement_and_detach(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf",self.raw)

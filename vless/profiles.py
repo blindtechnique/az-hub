@@ -226,6 +226,7 @@ def validate(c):
         require(user["token"] not in tokens, "Повтор токена")
         tokens.add(user["token"])
         page_policy(user)
+        enabled_modes(user)
         transports(user)
         if "quota" in user:
             q = user["quota"]
@@ -266,9 +267,20 @@ def status(u):
                 limit=limit, up=up, down=down, exhausted=bool(limit and up + down >= limit))
 
 
-def active(u):
+def enabled_modes(u):
+    blocked = u.get("hub_access", {}).get("disabled_modes", [])
+    require(isinstance(blocked, list) and all(m in MODES for m in blocked)
+            and len(set(blocked)) == len(blocked), "Некорректные режимы доступа VLESS")
+    return tuple(m for m in MODES if m not in blocked)
+
+
+def eligible(u):
     info = status(u)
     return not (info.get("paused") or info["expired"] or info["exhausted"])
+
+
+def active(u):
+    return eligible(u) and bool(enabled_modes(u))
 
 
 def routes(text, fake):
@@ -336,7 +348,7 @@ def server(c):
         # independent of membership, including when the last user leaves.
         rules.append(rule(mode, inboundTag=list(backends(c)), user=["regexp:^" + NAME + "@" + mode + "$"]))
         for name, u in c["users"].items():
-            if active(u):
+            if active(u) and mode in enabled_modes(u):
                 clients.append(dict(id=u[mode], email=name + "@" + mode, flow=FLOW))
     inbounds = []
     for tag, port in backends(c).items():
@@ -354,7 +366,7 @@ def server(c):
     # uses independent counters and does not need a request log.
     return dict(log=dict(access="none", loglevel="warning"), stats={},
                 policy=dict(levels={"0": dict(statsUserUplink=True, statsUserDownlink=True, statsUserOnline=True)}),
-                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService"]),
+                api=dict(tag="api", listen="127.0.0.1:10085", services=["StatsService", "HandlerService", "RoutingService"]),
                 dns=az_dns(addr(c, "az", 1)),
                 inbounds=inbounds,
                 outbounds=[dict(protocol="blackhole", tag="deny"),

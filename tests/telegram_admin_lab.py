@@ -31,7 +31,7 @@ async def main(root):
     b.dp.message.filter(b.private_admin)
     b.dp.callback_query.filter(b.private_admin)
     b.bot_admins.install_guards(b.dp, b.bot, b.is_admin)
-    b.UPDATE_ROOT = root
+    b.UPDATE_ROOT = b.bot_updates.UPDATE_ROOT = root
     config = root / "bot.env"
     config.write_text("AWG_BOT_ADMINS=42,43\n")
     bot_schedule.tasks = bot_schedule.schedule.Schedules(root / "schedules")
@@ -74,6 +74,21 @@ async def main(root):
         await feed(buttons()["👤 Администраторы"])
         assert "@owner" in transport.calls[-1].text
         assert buttons()["Убрать @second"] == "admins:remove:43"
+        await feed(buttons()["Повысить"])
+        assert "суперадмина" in transport.calls[-1].text
+        await feed(confirm())
+        assert b.bot_updates.configured_managers() == {42,43}
+        await feed("menu:main", uid=43)
+        assert {"archive:restore","upd:menu"} <= set(buttons().values())
+        await feed("notify:menu", uid=43)
+        assert "schedule:report" in buttons().values()
+        await feed("admins:list")
+        await feed(buttons()["Понизить"])
+        await feed(confirm())
+        assert b.bot_updates.configured_managers() == {42}
+        await feed("menu:main", uid=43)
+        assert not {"archive:restore","upd:menu"}.intersection(buttons().values())
+        await feed("admins:list")
         await feed(buttons()["➕ Добавить администратора"])
         await feed("44", text=True)
         assert "@third" in transport.calls[-1].text
@@ -98,7 +113,7 @@ async def main(root):
 
         async def vless(*args):
             if args == ("list", "--all"):
-                return {"demo": dict(expires=0)}
+                return {"demo": dict(expires=0, pages=True)}
             if args == ("online", "demo"):
                 return dict(online=False, addresses=[])
             if args == ("prepare", "renew", "demo", "42", "7"):
@@ -110,6 +125,12 @@ async def main(root):
                   dict(id="merged", profiles=[dict(service="vless", name="demo")])]))),
               patch.object(b, "vl_call", side_effect=vless) as cli):
             await feed("vl:user:demo")
+            assert not any(action.startswith("vl:connect") for action in buttons().values())
+            for old in ("connect", "connect-az", "connect-vpn", "connect-both"):
+                await feed(f"vl:{old}:demo")
+                assert buttons()["Открыть карточку"] == "hub:card:merged"
+            await feed(buttons()["⬅️ Назад"])
+            assert "vl:download:demo" in buttons().values()
             await feed(buttons()["📅 Срок VLESS"])
             await feed("7", text=True)
             await feed(buttons()["Подтвердить в течение 2 минут"], markup=transport.calls[-1].reply_markup)
@@ -218,9 +239,9 @@ async def main(root):
             await feed(confirm())
             assert 43 in b.ADMINS
             await feed("component:page", uid=43)
-            assert "style:menu" not in buttons().values()
+            assert transport.calls[-1].__api_method__ == "answerCallbackQuery"
             await feed("style:icon", uid=43)
-            assert "владельцу" in transport.calls[-1].text
+            assert transport.calls[-1].__api_method__ == "answerCallbackQuery"
             await feed("component:page")
             await feed(buttons()["🎨 Оформление"])
             await feed(buttons()["Заголовок страницы"])

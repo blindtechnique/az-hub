@@ -1,0 +1,272 @@
+"""Local component manager. Plans and confirmations use the installed AZ Hub bundle."""
+import base64
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import time
+
+import az_console as ui
+import az_console_info as info
+
+LABELS = {"awg2": "AmneziaWG 2.0", "awg31": "AmneziaWG 3.1", "vless": "VLESS",
+          "page": "Страница подключения", "home": "Заглушка"}
+STYLE = {"heading": "Заголовок", "tab": "Название вкладки", "accent": "Цвет", "icon": "Иконка"}
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def bundle(root):
+    return root / ui.BASE.relative_to("/") / "components.pyz"
+
+
+def call(root, op, **args):
+    try:
+        proc = subprocess.run(["/usr/bin/python3", "-IB", bundle(root)],
+                              input=json.dumps(dict(args, op=op)), text=True, capture_output=True,
+                              env={"PATH": PATH}, check=True, timeout=195)
+        result = json.loads(proc.stdout)
+        if not isinstance(result, dict):
+            raise ValueError
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("Нет ответа от установщика. Проверьте результат установки и версию инструментов.") from None
+    if result.get("error"):
+        raise ValueError(ui.clean(result["error"]))
+    return result
+
+
+def status(root):
+    while True:
+        result = call(root, "status")
+        state = result["state"]
+        text = {"running": "Выполняется", "ok": "Завершено", "error": "Ошибка", "idle": "Нет запусков"}[state]
+        lines = [ui.paint(text, {"error":"31", "ok":"32"}.get(state, "33"))]
+        if state != "idle":
+            lines.extend(ui.clean(s) for s in result["message"].splitlines())
+        if not ui.choose("Результат установки", ["Обновить"], "\n".join(lines)):
+            return
+
+
+def install(root, kind, existing_https):
+    value = ""
+    if kind not in ("home", "page") or not existing_https:
+        prompt = {"home": "Домен сайта на HTTPS 443",
+                  "page": "Домен и необязательный HTTPS-порт · по умолчанию 8443",
+                  "vless": "Домен или IPv4 и порт REALITY · по умолчанию 443",
+                  }.get(kind, "Домен или IPv4 · можно добавить два UDP-порта для AntiZapret и полного VPN")
+        print("\n  " + LABELS[kind] + "\n  " + prompt)
+        if kind == "vless" and not existing_https:
+            print("  Для новых HTTPS-подписок добавьте порт третьим параметром, например vpn.example.org 443 8443")
+        value = input("  Параметры через пробел · Enter для отмены › ").strip()
+        if not value:
+            return
+    print("  Проверяю параметры установки…", flush=True)
+    plan = call(root, "plan", kind=kind, value=value)
+    lines = [ui.clean(s) for s in plan["text"].splitlines()]
+    lines.append("При ошибке пакеты и выпущенный сертификат могут остаться.")
+    issued = int(time.time())
+    if ui.approve("План установки", lines):
+        call(root, "start", issued=issued, kind=kind, value=plan["value"], digest=plan["digest"])
+        status(root)
+
+
+def icon(root, value):
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("Укажите полный путь на сервере.")
+    path = root / path.relative_to("/")
+    if ".." in path.parts or path.resolve() != path or not path.is_file():
+        raise ValueError("Нужен обычный файл без символических ссылок.")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Выберите файл изображения.")
+        raw = stream.read(5*1024**2+1)
+    if not 0 < len(raw) <= 5*1024**2:
+        raise ValueError("Нужно изображение до 5 МБ.")
+    return call(root, "icon", value=base64.b64encode(raw).decode("ascii"))["icon"]
+
+
+def style_lines(settings):
+    values = [settings["heading"] or "Из подписки", settings["tab"] or "Подключение VPN",
+              settings["accent"] or "Стандартный", "Своя" if settings["icon"] else "Стандартная"]
+    return [label + " · " + ui.clean(value) for label, value in zip(STYLE.values(), values)]
+
+
+def style(root, home=False):
+    pos, note = 1, ""
+    title = "Заглушка" if home else "Оформление страницы"
+    while True:
+        old = call(root, "appearance")
+        settings = old["settings"]
+        if home:
+            state = settings["public"]
+            rows = ["Выключить" if state else "Включить"]
+            lines = [ui.clean(old["root"]), "Включена" if state else "Выключена"]
+            if not old["managed"]:
+                lines.append("Для внешнего nginx требуется отдельно настроить корень сайта на 443.")
+        else:
+            rows = [*style_lines(settings), "Сбросить оформление"]
+            lines = ["Изменения увидят все клиенты."]
+        pos = ui.choose(title, rows, "\n".join(lines + [note]), default=pos)
+        if not pos:
+            return
+        note = ""
+        try:
+            if home:
+                key, value = "public", not state
+            elif pos > len(STYLE):
+                key, value = "reset", False
+            else:
+                key = list(STYLE)[pos-1]
+                prompt = {"accent":"Цвет в формате #2563EB", "icon":"Путь к PNG, JPEG или WebP на сервере"}
+                print("  " + prompt.get(key, STYLE[key]))
+                value = input("  Новое значение · минус для сброса, Enter для отмены › ").strip()
+                if not value:
+                    continue
+                if key == "icon" and value != "-":
+                    value = icon(root, value)
+            preview = call(root, "appearance", key=key, value=value)
+            if old["revision"] != preview["revision"]:
+                raise ValueError("Настройки изменились. Повторите выбор.")
+            lines = [rows[0] + " заглушку на HTTPS 443?", ui.clean(old["root"])] if home else style_lines(preview["settings"])
+            if home and not value:
+                lines.append("Если порт 443 используется VLESS, он останется открыт.")
+            if key == "reset":
+                lines.append("Сбросится только оформление. Заглушка сохранится.")
+            if ui.approve(title, lines):
+                call(root, "appearance", key=key, value=value, revision=preview["revision"], apply=True)
+                note = "Сохранено."
+        except ui.ERRORS as exc:
+            note = ui.paint(ui.message(exc), "31")
+
+
+def page(root):
+    while True:
+        state = call(root, "issuance")
+        enabled = state["enabled"]
+        pos = ui.choose(LABELS["page"], ["Оформление", ("Отключить" if enabled else "Включить") + " новую выдачу"],
+                        "Новая выдача " + ("включена" if enabled else "выключена") +
+                        "\nДля выбора профилей откройте карточку клиента.")
+        if not pos:
+            return
+        if pos == 1:
+            style(root)
+        elif ui.approve("Новая выдача", ["Выключить выдачу?" if enabled else "Включить выдачу?",
+                                       "Ранее выданные ссылки и подписки сохранятся."]):
+            call(root, "issuance", enabled=not enabled, revision=state["revision"])
+
+
+def metadata(root, filename):
+    path = root / "etc/az-hub" / filename
+    if not path.exists():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Проверьте " + filename)
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError("Проверьте " + filename)
+    return data
+
+
+def inventory(root, units):
+    choices = ui.protocols(root)
+    entries = {}
+    if (root / "root/antizapret/doall.sh").is_file() or "AntiZapret" in units:
+        entries["stock"] = "AntiZapret"
+    if "ovpn" in choices or "OpenVPN" in units:
+        entries["ovpn"] = "OpenVPN"
+    if "vanilla" in choices or "WG / AWG 1.5" in units:
+        entries["wg"] = "WG / AWG 1.5"
+    for suffix in ("", "3", "31"):
+        title = choices.get("antizapret"+suffix) or choices.get("vpn"+suffix)
+        if title:
+            entries["awg"+(suffix or "2")] = title.split(" · ")[0].replace("AmneziaWG", "AWG")
+    if "vless" in choices or "VLESS" in units:
+        entries["vless"] = "VLESS"
+    page_config = metadata(root, "page.json")
+    appearance = metadata(root, "appearance.json")
+    if page_config.get("base"):
+        entries["page"] = LABELS["page"]
+    if appearance.get("site") or appearance.get("public"):
+        entries["home"] = LABELS["home"]
+    for name in units:
+        if name not in entries.values():
+            entries["unit:"+name] = name
+    if bundle(root).is_file():
+        for key, name in LABELS.items():
+            if key not in entries and name.replace("AmneziaWG", "AWG") not in entries.values():
+                entries["add:"+key] = "+ Установить · " + name
+        entries["status"] = "Результат установки"
+    if units:
+        entries["services"] = "Состояние служб"
+    entries["refresh"] = "Обновить"
+    return entries, page_config, appearance
+
+
+def services(name, rows):
+    lines = []
+    for unit, state in rows:
+        text, color = info.state([(unit, state)])
+        lines.append(f"{ui.clean(unit)}\n  {ui.paint(text, color)}")
+    ui.choose(name, [], "\n".join(lines) or "Нет сведений от systemd.")
+
+
+def show(root):
+    import az_console_protocols as protocols
+    previous, note = "", ""
+    while True:
+        units = info.units(root)
+        entries, policy, appearance = inventory(root, units)
+        labels, colors = [], {}
+        for op, name in entries.items():
+            label = name
+            if op in ("home", "page"):
+                on = appearance.get("public") if op == "home" else policy.get("enabled")
+                label += " · " + ("включена" if on else "выключена")
+                colors[len(labels)+1] = "32" if on else "33"
+            if name in units:
+                state, color = info.state(units[name])
+                if op != "page" or color != "32":
+                    colors[len(labels)+1] = color
+                    label += " · " + state
+            labels.append(label)
+        hint = "Выберите компонент для настройки или просмотра служб."
+        if not bundle(root).is_file():
+            hint += "\nДля доустановки обновите инструменты AZ Hub."
+        pos = ui.choose("Компоненты", labels, hint + ("\n" + note if note else ""),
+                        default=list(entries).index(previous)+1 if previous in entries else 1, colors=colors)
+        if not pos:
+            return
+        previous = op = list(entries)[pos-1]
+        name = entries[op]
+        note = ""
+        try:
+            if op == "refresh":
+                continue
+            if op == "services":
+                while True:
+                    k = ui.choose("Состояние служб", list(units))
+                    if not k:
+                        break
+                    label = list(units)[k-1]
+                    services(label, units[label])
+            elif op == "status":
+                status(root)
+            elif op.startswith("add:"):
+                install(root, op[4:], bool(policy.get("base") or (root / "etc/az-subscription/base").is_file()))
+            elif op == "page" and bundle(root).is_file():
+                page(root)
+            elif op == "home" and bundle(root).is_file():
+                style(root, home=True)
+            elif op == "stock":
+                protocols.stock(root)
+            elif op == "ovpn":
+                protocols.openvpn(root)
+            elif op.startswith("awg"):
+                protocols.awg(root, op, name)
+            elif op == "vless" and (root / "usr/local/bin/az-vless").is_file():
+                protocols.vless(root)
+            else:
+                services(name, units.get(name, []))
+        except ui.ERRORS as exc:
+            note = ui.paint(ui.message(exc), "31")

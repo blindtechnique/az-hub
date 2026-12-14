@@ -45,8 +45,16 @@ tls=/etc/nginx/conf.d/az-tls.conf
 hook=/etc/letsencrypt/renewal-hooks/deploy/az-nginx
 default=/etc/nginx/sites-enabled/default
 web=/var/www/az-acme
+[[ ! -L $state && ! -L $state/base ]] || die 'Проверьте путь к настройкам HTTPS'
 if [[ ! -f $state/base ]]; then
-    [[ ! -e /etc/nginx && ! -e $state && ! -e $hook ]] || die 'Обнаружена существующая конфигурация. Используйте --plan для ручной интеграции.'
+    if [[ -e /etc/nginx || -e $state || -e $hook || -L $state || -L $hook ]]; then
+        [[ -d $state && ! -e $hook && ! -L $hook &&
+           ! -e $http && ! -L $http && ! -e $tls && ! -L $tls && ! -e $default && ! -L $default ]] ||
+            die 'Обнаружена существующая конфигурация. Используйте --plan для ручной интеграции.'
+        python3 -IB "$src/https_reinstall.py" "$base" ||
+            die 'Обнаружена существующая конфигурация. Используйте --plan для ручной интеграции.'
+        echo 'Подтверждена прежняя установка HTTPS AZ Hub с тем же адресом.'
+    fi
     for p in 80 "$port"; do
         listeners=$(ss -Hlnt "sport = :$p")
         [[ -z $listeners ]] || die "TCP $p уже занят"

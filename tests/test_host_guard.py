@@ -191,10 +191,31 @@ class Guard(unittest.TestCase):
              patch.object(g, "run", return_value="[::]:2222 (Stream)"), patch.object(g, "listeners") as ports, contextlib.redirect_stdout(io.StringIO()):
             ports.return_value = {"tcp *:2222": "systemd", "udp 127.0.0.53:53": "systemd-resolve"}
             g.inventory(base=True)
+            ports.return_value["udp 0.0.0.0:34413"] = "systemd-timesyn"
+            g.inventory(base=True)
+            for endpoint, owner in (("udp *:34414", "unknown"), ("tcp *:34414", "systemd-timesyn"),
+                                    ("udp *:53", "systemd-timesyn"), ("udp *:34414", "other,systemd-timesyn")):
+                with self.subTest(endpoint=endpoint, owner=owner), patch.dict(ports.return_value, {endpoint: owner}):
+                    with self.assertRaises(ValueError):
+                        g.inventory(base=True)
             ports.return_value["tcp *:443"] = "?"
             with self.assertRaises(ValueError):
                 g.inventory(base=True)
             g.inventory()
+
+    def test_wait_for_knot_reload_but_fail_if_dns_does_not_return(self):
+        old = dict(units=["kresd@1.service"], ports={"udp 127.1.1.1:53": "kresd"}, dns=["127.1.1.1"])
+        empty = dict(units=[], ports={}, dns=[])
+        with patch.object(g.time, "sleep"), patch.object(g, "snapshot", side_effect=[empty] * 8 + [old]):
+            g.verify(old)
+        with patch.object(g.time, "sleep"), patch.object(g, "snapshot", return_value=empty) as snap:
+            with self.assertRaisesRegex(ValueError, "DNS"):
+                g.verify(old)
+            self.assertEqual(snap.call_count, 20)
+            snap.reset_mock()
+            with self.assertRaisesRegex(ValueError, "ssh"):
+                g.verify(dict(old, units=["ssh.service"]))
+            self.assertEqual(snap.call_count, 5)
 
     def test_dropins(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(g, "UNITS", Path(tmp)):
@@ -210,31 +231,6 @@ class Guard(unittest.TestCase):
             path.symlink_to("missing")
             with self.assertRaises(ValueError):
                 g.check_dropins()
-
-    def test_uninstall_preserves_other_overrides(self):
-        repo = Path(g.__file__).resolve().parents[2]
-        script = (repo / "install.sh").read_text()
-        start = script.index("remove_managed_dropins() {")
-        function = script[start:script.index("\n}", start)+2]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            template = "awg-quick@.service.d/override.conf"
-            data = (repo / "overlay/systemd" / template).read_bytes()
-            for name in ("", "antizapret-awg", "vpn-awg"):
-                path = root / template.replace("@", "@"+name)
-                path.parent.mkdir()
-                path.write_bytes(data)
-            custom = root / template
-            custom.write_text("custom")
-            other = path.with_name("local.conf")
-            other.write_text("keep")
-            function = function.replace("/etc/systemd/system/", tmp+"/")
-            subprocess.run(["bash", "-ec", function+"\nremove_managed_dropins"],
-                           env={"REPO_DIR": str(repo)}, check=True)
-            self.assertEqual(custom.read_text(), "custom")
-            self.assertEqual(other.read_text(), "keep")
-            self.assertFalse(path.exists())
-            self.assertFalse((root / template.replace("@", "@antizapret-awg")).exists())
 
     def test_adjacent_services(self):
         old = dict(units=["ssh.socket", "x-ui.service"], ports={"tcp *:443": "nginx"}, dns=["127.1.1.1"])

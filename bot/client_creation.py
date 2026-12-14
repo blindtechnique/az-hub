@@ -31,6 +31,7 @@ class CreationFlow:
     presets: dict
     services: dict
     version: Callable
+    created: Callable | None = None
 
     async def menu(self, c, state, op, key, arg, data):
         if op == "dissue":
@@ -87,7 +88,7 @@ class CreationFlow:
                    and r.get("certificate_record","V")=="V" for r in card["profiles"])]
         if matches:
             rows = [[("👤 " + c["name"][:65], "hub:card:"+c["id"])] for c in matches[:10]]
-            return await render("Такое имя уже есть. Откройте карточку и выберите «Добавить протокол» "
+            return await render("Такое имя уже есть. Откройте карточку и выберите «Протоколы → Добавить протокол» "
                                 "или введите другое имя.", rows+[[("Другое имя",start)],back("clients:menu")])
         installed = await asyncio.to_thread(self.installed)
         svc = draft.get("service")
@@ -159,6 +160,8 @@ class CreationFlow:
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                 return await render("Создание не подтверждено. Профиль мог появиться без общего срока. "
                                     "Проверьте карточку до выдачи.",[back("clients:menu")])
+            if self.created:
+                await self.created(event, "created", name, key)
             await render("✅ Клиент создан.",[[("Открыть карточку","hub:card:"+key)]])
             return await self.deliver(message, name, svc)
         await state.update_data(creation=dict(until=time.monotonic()+120,actions=actions))
@@ -171,10 +174,10 @@ class CreationFlow:
         card = next((i for i in data["clients"] if i["id"] == key), None)
         if not card or card["missing"]:
             raise ValueError("Проверьте отсутствующие профили в карточке.")
-        if access_reason(card.get("access", {}), time.time()) or card.get("budget",{}).get("exhausted"):
+        if access_reason(card.get("access", {}), time.time()) or (card.get("budget",{}).get("exhausted") and not card["budget"].get("slowed")):
             raise ValueError("Сначала возобновите доступ в карточке.")
         names = [n for n in card["names"] if self.name_re.fullmatch(n)]
-        nav = back("hub:card:" + key)
+        nav = back("hub:protocols:" + key)
         if not names and not (device or step):
             return await self.show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
         choice = {}

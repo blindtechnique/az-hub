@@ -42,8 +42,8 @@ XHTTP_ACTIONS = {"xhttp", *VL_XHTTP_LINKS, *VL_XHTTP_FILES}
 
 
 def handles(op):
-    return (op in TCP_ACTIONS or op in XHTTP_ACTIONS or op in {"connect", "appfull", "download", "separate"}
-            or op.startswith("app-") or (op.startswith("connect-") and op[8:] in VL_PAGES)
+    return (op in TCP_ACTIONS or op in XHTTP_ACTIONS or op in {"appfull", "download", "separate"}
+            or op.startswith("app-")
             or (op.startswith("tls-") and op[4:] in XHTTP_ACTIONS))
 
 
@@ -94,11 +94,10 @@ async def finish_delivery(message, home):
 
 
 class Downloads:
-    def __init__(self, call, show, home, page_enabled):
+    def __init__(self, call, show, home):
         self.call = call
         self.show = show
         self.home = home
-        self.page_enabled = page_enabled
 
     async def policy(self, c, op, name, info):
         apps, files = info["page_policy"]
@@ -133,6 +132,7 @@ class Downloads:
     async def admin_files(self, c, op, name, info):
         parts = op.split(".")
         flags = info["file_transports"]
+        modes = info.get("enabled_modes", ["az", "vpn"])
         if len(parts) == 1:
             rows = [[(TRANSPORTS[k][0], f"vl:files.{k}:{name}")] for k in flags]
             return await self.show(c, "Все конфиги · " + name, kb(rows + [back("vl:download:" + name)]))
@@ -140,7 +140,7 @@ class Downloads:
         if kind not in flags:
             raise ValueError("Транспорт выключен")
         if len(parts) == 2:
-            rows = [[("JSON · " + label + " · " + VL_PAGES[mode], f"vl:files.{kind}.{app}.{mode}:{name}")]
+            rows = [[(("" if mode in modes else "⏸ ") + "JSON · " + label + " · " + VL_PAGES[mode], f"vl:files.{kind}.{app}.{mode}:{name}")]
                     for app, label in FILE_APPS.items() if app != "singbox" or kind == "tcp"
                     for mode in (("az", "vpn") if app in ("happ", "v2rayng") else ("az",))]
             apps, _ = info.get("page_policy", (list(VL_APPS), True))
@@ -155,27 +155,25 @@ class Downloads:
                     prefix = "tls-" if kind == "tls" else ""
                     links = [(label, prefix + action, app.removesuffix("-tun"))
                              for action, (label, app, _) in VL_XHTTP_LINKS.items()]
-                rows.extend([("Подписка · " + label, f"vl:{action}:{name}")] for label, action, app in links if app in apps)
+                for label, action, app in links:
+                    scope = VL_XHTTP_LINKS[action.removeprefix("tls-")][2] if kind != "tcp" else (
+                        "both" if action == "happfull" else "az")
+                    if app in apps and (scope in modes or scope == "both" and len(modes) == 2):
+                        rows.append([("Подписка · " + label, f"vl:{action}:{name}")])
             if kind == "tcp" and set(apps) == set(VL_APPS):
-                rows.append([("Полный VPN · vless://", "vl:vpnlink:" + name)])
-                if info.get("pages"):
+                if "vpn" in modes:
+                    rows.append([("Полный VPN · vless://", "vl:vpnlink:" + name)])
+                if info.get("pages") and "vpn" in modes:
                     rows.append([("Полный VPN · универсальная подписка", "vl:vpnsub:" + name)])
+                if info.get("pages") and "az" in modes:
                     rows.append([("AntiZapret · JSON и ссылка", "vl:send:" + name)])
-            return await self.show(c, TRANSPORTS[kind][0] + " · " + name, kb(rows + [back("vl:files:" + name)]))
+            hint = "\n⏸ Файл можно скачать. Подключение выключено на сервере." if len(modes) < 2 else ""
+            return await self.show(c, TRANSPORTS[kind][0] + " · " + name + hint, kb(rows + [back("vl:files:" + name)]))
         _, _, app, mode = parts
         profile = await self.call("export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
         await send_document(c.message, f"{mode}-{app}-{kind}-{name}.json", profile,
                             f"{name} · {FILE_APPS[app]} · {TRANSPORTS[kind][0]} · {VL_PAGES[mode]}")
         return await finish_delivery(c.message, self.home)
-
-    async def page_link(self, message, name, scope):
-        if not self.page_enabled():
-            return False
-        links = await self.call("subscriptions", name, "--page", scope)
-        if not links or not links.get("page"):
-            return False
-        await send_link(message, "page", f"Подключение · {name} · {VL_PAGES[scope]}", links["page"])
-        return True
 
     async def export(self, message, name, mode="az", *, flags=()):
         data = await self.call("export", name, *flags)
@@ -243,17 +241,9 @@ class Downloads:
 
     async def menu(self, c, op, name, info, *, modern, nav):
         apps, _ = info.get("page_policy", (list(VL_APPS), True))
+        modes = info.get("enabled_modes", ["az", "vpn"])
         if info.get("hwid"):
             apps = [app for app in apps if app == "happ"]
-        if op == "connect":
-            rows = [[(label, f"vl:connect-{scope}:{name}")] for scope, label in VL_PAGES.items()]
-            return await self.show(c, f"Подключение · {name}\nВыберите доступ для получателя ссылки.",
-                              kb(rows + [back("vl:user:" + name)]))
-        if op.startswith("connect-") and op[8:] in VL_PAGES:
-            if not await self.page_link(c.message, name, op[8:]):
-                return await self.show(c, "Этот вариант недоступен. Проверьте HTTPS и включённые входы.",
-                                  kb([back("vl:connect:" + name)]))
-            return await finish_delivery(c.message, self.home)
         if op.startswith("tls-") and op[4:] in XHTTP_ACTIONS:
             return await self.xhttp(c, op[4:], name, tls=True)
         if op in XHTTP_ACTIONS:
@@ -263,7 +253,8 @@ class Downloads:
             return await self.show(c, "TCP Reality выключен. Откройте список доступных конфигов.", nav)
         if op == "appfull":
             rows = [[(f"{VL_APPS[app]} · {VL_PAGES[scope]}", f"vl:app-{app}-{scope}:{name}")]
-                    for scope in ("both", "vpn") for app in ("happ", "v2rayng") if app in apps]
+                    for scope in ("both", "vpn") for app in ("happ", "v2rayng") if app in apps
+                    and "vpn" in modes and (scope == "vpn" or "az" in modes)]
             return await self.show(c, f"Полный VPN · {name}\nВыберите приложение и доступ.",
                               kb(rows + [back("vl:download:" + name)]))
         if op.startswith("app-"):
@@ -285,9 +276,11 @@ class Downloads:
                     # Keep the original downloads available with older CLI versions.
                     pass
             if op == "download" and (info.get("file_transports") or (settings.get("app_subscriptions") and settings.get("base"))):
-                rows = [[(label + " · AntiZapret", f"vl:app-{app}-az:{name}")]
-                        for app, label in VL_APPS.items() if settings.get("base") and settings.get("app_subscriptions") and app in apps and (app != "singbox" or settings.get("port"))]
-                if rows and ("happ" in apps or "v2rayng" in apps):
+                scope = "az" if "az" in modes else "vpn"
+                rows = [[(label + " · " + VL_PAGES[scope], f"vl:app-{app}-{scope}:{name}")]
+                        for app, label in VL_APPS.items() if modes and settings.get("base") and settings.get("app_subscriptions")
+                        and app in apps and (app != "singbox" or scope == "az" and settings.get("port"))]
+                if rows and len(modes) == 2 and ("happ" in apps or "v2rayng" in apps):
                     rows.append([("С полным VPN", "vl:appfull:" + name)])
                 if info.get("file_transports"):
                     rows.append([("Все конфиги", "vl:files:" + name)])

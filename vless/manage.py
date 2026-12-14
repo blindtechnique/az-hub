@@ -290,9 +290,13 @@ def app_groups(c, data):
             continue
         for app in ("happ", "v2rayng"):
             for scope, modes in (("az", ["az"]), ("both", ["az", "vpn"]), ("vpn", ["vpn"])):
+                # Keep the original URL but never widen a single-mode subscription.
+                modes = [mode for mode in modes if mode in p.enabled_modes(user)]
+                if not modes:
+                    continue
                 if "az" in modes and "mobile" not in data:
                     continue
-                group = dict(target=app, scope=scope, expires=p.deadline(user),
+                group = dict(target=app, scope=modes[0] if len(modes) == 1 else scope, expires=p.deadline(user),
                              profiles=[], **profile_options(user))
                 if "quota" in user:
                     group["usage"] = usage(user["quota"])
@@ -310,9 +314,41 @@ def app_groups(c, data):
         data["groups"] = groups
 
 
+def restrict_modes(c, user, data):
+    """Narrow legacy URLs in place. Never return the disabled UUID, even in a download."""
+    modes = p.enabled_modes(user)
+    if modes == p.MODES or not modes:
+        return
+    mode, = modes
+    if mode == "vpn":
+        data.pop("/" + user["token"], None)
+        data.pop(mobile_path(c, user, "singbox"), None)
+    else:
+        data.pop(mobile_path(c, user, "vpn"), None)
+    for prefix in ("", "xhttp-", "tls-"):
+        if mode == "vpn":
+            for key in ("happ-az", "v2rayng", "v2rayng-tun"):
+                data.pop(mobile_path(c, user, prefix + key), None)
+        happ = data.get(mobile_path(c, user, prefix + "happ"))
+        if happ:
+            if mode == "az":
+                happ.pop("vpn")
+                happ.setdefault("happ_fingerprint", "firefox")
+            else:
+                happ.pop("uid")
+        if prefix:
+            both = mobile_path(c, user, prefix + "v2rayng-both")
+            single = mobile_path(c, user, prefix + ("v2rayng" if mode == "az" else "v2rayng-vpn"))
+            if both in data:
+                data[both] = dict(data[single])
+            if mode == "az":
+                data.pop(mobile_path(c, user, prefix + "v2rayng-vpn"), None)
+
+
 def restrict_feeds(c, data):
     groups = data.get("groups", {})
     for user in c["users"].values():
+        restrict_modes(c, user, data)
         apps, _ = p.effective_page_policy(user)
         if apps == list(p.PAGE_APPS):
             continue
@@ -335,6 +371,7 @@ def connection_pages(c, feed):
         if not p.active(user):
             continue
         apps, json_files = p.effective_page_policy(user)
+        modes = p.enabled_modes(user)
         choices = []
         for kind in transports:
             opts = dict(xhttp=kind != "tcp", tls=kind == "tls")
@@ -346,7 +383,7 @@ def connection_pages(c, feed):
                 if app in limited:
                     choices.append([app, kind, "az", limited[app]])
             pair = links(happ="both").get("happ")
-            if pair:
+            if pair and modes == p.MODES:
                 choices.append(["happ", kind, "both", pair])
             if kind == "tcp":
                 vpn = links(vpn_only=True).get("vpn")
@@ -359,8 +396,10 @@ def connection_pages(c, feed):
                     if link:
                         choices.append(["v2rayng", kind, scope, link])
         for scope in ("az", "both", "vpn"):
+            if scope != "both" and scope not in modes:
+                continue
             allowed = [row for row in choices if scope == "both" or row[2] == scope]
-            if apps == list(p.PAGE_APPS) and (
+            if modes == p.MODES and apps == list(p.PAGE_APPS) and (
                     not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed))):
                 continue
             page = dict(_scope=scope, _ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
@@ -374,6 +413,8 @@ def connection_pages(c, feed):
             page["combined"] = []
             for app in ("happ", "v2rayng"):
                 for grant in (("both", "az", "vpn") if scope == "both" else (scope,)):
+                    if grant == "both" and modes != p.MODES:
+                        continue
                     url = app_link(c, user, feed, app, grant).get(app)
                     if not url:
                         continue
@@ -888,13 +929,100 @@ def hot_generation(c, files, recovering):
     return target
 
 
+def speed_lock(lock, timeout=5.0):
+    """Wait out a periodic sync without waiting indefinitely under Hub locks."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise
+            time.sleep(min(left, 0.1))
+
+
+def speed_refs():
+    registry = ETC.parent.parent / "opt/antizapret-awg/client-registry.json"
+    try:
+        data = json.loads(registry.read_bytes())
+        if data.get("version") == 1:
+            return {ref for g in data["groups"].values() if (g.get("speed") or g.get("budget", {}).get("throttle")) and not g.get("deleting")
+                    for ref in g["refs"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return set()
+
+
+def speed_outbounds(out):
+    def current():
+        return {o["tag"]: o for o in json.loads(api("lso"))["outbounds"]}
+
+    installed = current()
+    missing = [o for o in out if o["tag"] not in installed]
+    if missing:
+        api("ado", "stdin:", data=json.dumps(dict(outbounds=missing)))
+        installed = current()
+    for expected in out:
+        actual = installed.get(expected["tag"], {})
+        p.require(actual.get("senderSettings", {}).get("via") == expected["sendThrough"]
+                  and actual.get("proxySettings", {}).get("_TypedMessage_") == "xray.proxy.freedom.Config",
+                  "Не подтверждён исходящий адрес Xray")
+
+
+def speed_routes(c, server, marker, requested=(), *, boot=False):
+    """Only steer proven UUID pairs. Never match a public IP or a display name."""
+    owner = json.loads(net.OWNER.read_bytes())
+    users = {device_ref(u): name for name, u in c["users"].items()}
+    p.require(set(requested) <= users.keys(), "Профиль VLESS изменился")
+    known = owner.get("speed_slots", {})
+    wanted = (set(requested) | known.keys()) & users.keys()
+    if boot:
+        available = max(0, 252 - len(known))
+        wanted.update(sorted((speed_refs() & users.keys()) - known.keys())[:available])
+    old = owner.get("speed_active", {})
+    if not wanted and not old:
+        return
+    p.require("RoutingService" in server["api"]["services"], "Обновите модуль VLESS")
+    net.speed_addresses(c, owner, wanted)
+    active = {ref: users[ref] for ref in sorted(wanted)}
+    invocation = marker["invocation"]
+    if old == active and owner.get("speed_run") == invocation:
+        return
+    template = {o["tag"]: o for o in server["outbounds"]}
+    rules = list(server["routing"]["rules"])
+    tags = [i["tag"] for i in server["inbounds"]]
+    routes, out = [], []
+    for ref, name in active.items():
+        slot = owner["speed_slots"][ref]
+        for mode in p.MODES:
+            tag = f"azhub-{slot}-{mode}"
+            out.append(dict(template[mode], tag=tag, sendThrough=p.addr(c, mode, slot)))
+            routes.append(p.rule(tag, inboundTag=tags, user=[f"regexp:^{name}@{mode}$"]))
+    # Add new freedom handlers before changing routes. Retain the resolver and
+    # fallback rules verbatim. Existing connections never have to be recycled.
+    speed_outbounds(out)
+    rules[1:1] = routes
+    api("adrules", "stdin:", data=json.dumps(dict(routing=dict(rules=rules))))
+    actual = [r["tag"] for r in json.loads(api("lsrules"))["rules"]]
+    p.require(actual == [r["outboundTag"] for r in rules], "Не подтверждены маршруты скорости Xray")
+    p.require(system("show", "--property=InvocationID", "--value", CORE).strip() == invocation,
+              "Сменился запуск Xray")
+    owner.update(speed_active=active, speed_run=invocation)
+    net.save_owner(owner, "ready")
+
+
 def publish_users(c, files, changed, target, pending):
     # Persist intent before editing the live ACL. A service starting mid-write
     # must load the target credentials. Publish subscription links last.
     write(pending, encode(c))
     if SERVER in changed:
         write(SERVER, files[SERVER])
-    reconcile(json.loads(files[SERVER]))
+    server = json.loads(files[SERVER])
+    if "RoutingService" in server.get("api", {}).get("services", []):
+        speed_routes(c, server, target)
+    reconcile(server)
     p.require(generation() == target and serving(c), "Во время применения сменился запуск Xray")
     if STATE in changed:
         write(STATE, files[STATE])
@@ -958,6 +1086,13 @@ def activate(c, rebuild=False):
     marker = generation()
     if "static" in marker:
         verify_accounts()
+        server = json.loads(SERVER.read_bytes())
+        if "RoutingService" in server.get("api", {}).get("services", []):
+            # An optional limiter failure must not block startup for other users.
+            try:
+                speed_routes(c, server, marker, boot=True)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                print("Подготовка скорости VLESS отложена до сверки AZ Hub", file=sys.stderr)
     write(ETC / "active.json", encode(marker))
     if p.entry_ports(c):
         system("start", ENTRY)
@@ -991,6 +1126,7 @@ def withdrawn(old, new):
     return sorted(name for name, user in old.get("users", {}).items()
                   if any(new["users"].get(name, {}).get(k) != user[k] for k in ("az", "vpn", "token"))
                   or (p.active(user) and not p.active(new["users"][name]))
+                  or set(p.enabled_modes(user)) - set(p.enabled_modes(new["users"][name]))
                   or (new["users"][name]["expires"] and
                       (not user["expires"] or new["users"][name]["expires"] < user["expires"])))
 
@@ -1000,6 +1136,8 @@ def restores_client(current, restored, name, user):
     if not old or not p.active(old):
         return True
     if any(user[k] != old[k] for k in ("az", "vpn", "token")):
+        return True
+    if set(p.enabled_modes(user)) - set(p.enabled_modes(old)):
         return True
     if old["expires"] and (not user["expires"] or user["expires"] > old["expires"]):
         return True
@@ -1067,9 +1205,12 @@ def project_access(c, path=None):
         for group in data["groups"].values():
             rule = group.get("access")
             budget = group.get("budget", {})
-            if budget.get("limit") and budget["used"] >= budget["limit"]:
-                rule = dict(until=(rule or {}).get("until",0), paused=True)
+            throttle = budget.get("throttle")
+            if (budget.get("limit") and budget["used"] >= budget["limit"]
+                    and not (type(throttle) is int and 1 <= throttle <= 10000)):
+                rule = dict(rule or {"until":0}, paused=True)
             if rule is not None and (type(rule["paused"]) is not bool or type(rule["until"]) is not int
+                                     or rule.get("disabled_modes", []) not in ([], ["az"], ["vpn"], ["az","vpn"])
                                      or not 0 <= rule["until"] <= 253402300799):
                 return
             for ref in group["refs"]:
@@ -1200,6 +1341,8 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     target = None
     if not fresh and not release and set(changed) <= {STATE, SERVER, FEED}:
         target = hot_generation(c, files, recovering)
+    if target:
+        net.recover_speed(c)
     if target and net.healthy(c):
         reservation = ETC / "reserved.json"
         if not reservation.exists() or reservation.read_bytes() != encode([c["az"], c["vpn"]]):
@@ -1340,14 +1483,14 @@ def export(c, name):
     nets = net.discover(c)
     return dict(az=p.client(c, u, "az", nets), vpn=ng_vpn(c, u),
                 link=p.link(c, u, name) if c["port"] else "",
-                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"]
+                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"] and "az" in p.enabled_modes(u)
                 and p.effective_page_policy(u)[0] == list(p.PAGE_APPS) else "")
 
 
 def admin_file(c, name, app, kind, mode):
     """Render one file locally for the administrator without publishing any URL."""
     user = c["users"][name]
-    p.require(p.active(user), "Проверьте срок и доступ клиента")
+    p.require(p.eligible(user), "Проверьте срок и доступ клиента")
     ports = p.inputs(p.advertised(c))
     p.require(kind in ports and (app != "singbox" or kind == "tcp")
               and (mode == "az" or app in ("happ", "v2rayng")), "Этот вариант недоступен")
@@ -1524,6 +1667,7 @@ def parser():
     ap = argparse.ArgumentParser(description="Локальный модуль AntiZapret VLESS")
     ap.add_argument("--device-key", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("speed-prepare").add_argument("refs", nargs="+")
     for cmd in ("install", "update", "settings"):
         a = sub.add_parser(cmd)
         if cmd != "settings":
@@ -1688,6 +1832,11 @@ def main(a):
         p.validate(c)
     else:
         c = read()
+    if cmd == "speed-prepare":
+        net.recover_speed(c)
+        p.require(applied(c) and net.healthy(c), "Сначала дождитесь готовности VLESS")
+        speed_routes(c, json.loads(SERVER.read_bytes()), generation(), a.refs)
+        return
     if cmd in ("prepare", "confirm"):
         confirmation(c, a)
         if cmd == "prepare":
@@ -1765,7 +1914,7 @@ def main(a):
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
                                   pages=bool(c["base"]), page_policy=p.page_policy(u), hwid=bool(u.get("device_binding")),
-                                  file_transports=list(p.inputs(c)),
+                                  file_transports=list(p.inputs(c)), enabled_modes=p.enabled_modes(u),
                                   primary=p.primary(c), tcp=bool(c["port"]))
                           if a.all else u["expires"] for n, u in c["users"].items()
                           if a.all or p.active(u)}))
@@ -1876,7 +2025,14 @@ if __name__ == "__main__":
             main(args)
         else:
             with open("/run/az-vless.lock", "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                if args.cmd == "speed-prepare":
+                    try:
+                        speed_lock(lock)
+                    except BlockingIOError:
+                        print("Выполняется другая операция VLESS", file=sys.stderr)
+                        sys.exit(os.EX_TEMPFAIL)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
                 main(args)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc) if isinstance(exc, ValueError) else "Ошибка VLESS: " + type(exc).__name__)

@@ -169,7 +169,7 @@ class Hub:
             awg.snapshot(stage, self.etc, self.dest, hub_only=True, include=layout(self.etc)[0])
         registry.load(self.reg)
         for path in (self.reg, self.v, self.page, self.style, self.page.with_name("no-geo"),
-                     self.page.with_name("geo-mode"),
+                     self.page.with_name("geo-mode"), self.page.with_name("geo-period"),
                      self.dest / ".layer-rev", self.dest / ".layer-branch"):
             if path.exists():
                 copy(path, data / path.name)
@@ -353,7 +353,7 @@ class Hub:
                 require(resolved and len(json.loads(resolved[1])["bundles"]) == len(check["share"]["items"]),
                         "Не подтверждены все права старой страницы. Повторите без --keep-links")
         self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-        restricted = any(g.get("access") or g.get("budget",{}).get("limit") for g in groups.values())
+        restricted = any(g.get("speed") or g.get("access") or g.get("budget",{}).get("limit") for g in groups.values())
         if restricted:
             registry.access_module().ensure_timer(self.root)
         registry.save(self.reg, groups)
@@ -374,6 +374,12 @@ class Hub:
         transfer = (args.migrate or args.recover_stats) and stats.exists()
         privacy = self.page.with_name("no-geo")
         disable_geo = (data / "no-geo").exists() and not privacy.exists()
+        period_file = privacy.with_name("geo-period")
+        saved_period = None
+        if args.migrate and not period_file.exists() and (data / "geo-period").exists():
+            saved_period = (data / "geo-period").read_bytes().strip()
+            require(saved_period in (b"daily", b"weekly", b"monthly", b"off"), "Неизвестный период геобазы")
+            log("Перенос расписания геобазы")
         mode_file = privacy.with_name("geo-mode")
         previous_mode = mode_file.read_bytes() if mode_file.exists() else None
         saved_mode = (data / "geo-mode").read_bytes().strip() if (data / "geo-mode").exists() else b"local"
@@ -399,7 +405,7 @@ class Hub:
                 ready = False
             if not ready:
                 log("Локальные геобазы в архив не входят. После восстановления их можно скачать "
-                    "в боте через Информация → Геолокация → Обновить базы или по SSH командой "
+                    "в боте через Информация → Геолокация → Обновить сейчас или по SSH командой "
                     "python3 -IB /opt/antizapret-awg/az_geo.py update")
         if transfer:
             require(empty_db(self.db), "На цели есть история статистики. Перезапись запрещена")
@@ -418,7 +424,7 @@ class Hub:
             log("Только план. При применении права страниц повторно проверяются по восстановленным профилям.")
             return
         require(not args.migrate or args.accept_clients, "Для переезда подтвердите --accept-clients")
-        if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode)):
+        if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode, saved_period)):
             log("Изменений нет.")
             return
         before = stage.parent / "before"
@@ -427,6 +433,10 @@ class Hub:
         rescue = self.publish(before)
         try:
             with contextlib.ExitStack() as undo:
+                if saved_period:
+                    period_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    atomic(period_file, saved_period + b"\n")
+                    undo.callback(period_file.unlink)
                 if new_mode:
                     mode_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     atomic(mode_file, new_mode)

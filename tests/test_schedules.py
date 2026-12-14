@@ -78,7 +78,11 @@ class Cases(unittest.TestCase):
         click(99, "backup:run")
         self.assertNotIn("backup:run", str(show.await_args.args[2]))
         self.assertIn("schedule:menu", str(show.await_args))
+        show.reset_mock()
         click(99, "archive:restore")
+        click(99, "restore:ask")
+        show.assert_not_awaited()
+        click(42, "archive:restore")
         self.assertIn("archive:load:awg", str(show.await_args))
         click(99, "schedule:menu")
         self.assertNotIn("schedule:vps", str(show.await_args))
@@ -147,6 +151,23 @@ class Cases(unittest.TestCase):
                 asyncio.run(bot_schedule.dispatch(job, bot.archives, {42,99}, 99))
             self.assertEqual(send.await_count, 2)
 
+    def test_local_history_without_bot_or_report_jobs(self):
+        (self.base / "bot.env").unlink()
+        self.assertFalse(self.tasks.path.exists())
+        with patch.object(schedule, "Schedules", return_value=self.tasks), \
+                patch.object(schedule.time, "time", return_value=self.start) as clock, \
+                patch.object(schedule.subprocess, "run") as run, \
+                patch.object(az_reports, "counters", side_effect=[("eth0", 100, 200), ("eth0", 150, 300)]):
+            schedule.tick({"wg": 2})
+            clock.return_value += 60
+            schedule.tick({"wg": 4})
+            run.assert_not_called()
+        with self.tasks.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+            self.assertEqual(tuple(db.execute("SELECT samples,total,peak FROM metrics WHERE name='wg'").fetchone()),
+                             (2, 6, 4))
+            self.assertEqual(tuple(db.execute("SELECT rx,tx,seconds FROM network").fetchone()), (50, 100, 60))
+
     def test_change_via_cli_and_timer(self):
         for kind, uid in (("personal", 99), ("report", 42), ("vps", 0)):
             self.tasks.change(kind, uid, "daily", self.start)
@@ -206,10 +227,18 @@ class Cases(unittest.TestCase):
     def test_vps_independent_and_cli(self):
         with patch.object(schedule.time, "time", return_value=self.start), contextlib.redirect_stdout(io.StringIO()):
             schedule.main(["--schedule", "vps", "daily"], self.root)
+            with self.assertRaisesRegex(ValueError, "Telegram"):
+                schedule.main(["--schedule", "report", "both"], self.root)
+            unit = self.root / "etc/systemd/system/awg-bot.service"
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.touch()
+            (self.base / "bot").mkdir(exist_ok=True)
+            (self.base / "bot/awg_bot.py").touch()
+            (self.base / "bot.env").write_text("AWG_BOT_ADMINS=42,99\nAWG_BOT_TOKEN=42:offline\n")
             schedule.main(["--schedule", "report", "both"], self.root)
             with self.assertRaises(ValueError):
                 schedule.main(["--schedule", "report", "monthly"], self.root)
-            with patch("builtins.input", side_effect=["x", "4", "2", "5", "4", "1", "0", "6", "", "0"]):
+            with patch("builtins.input", side_effect=["x", "7", "2", "5", "3", "4", "0", "1", "0", "5", "1", "", "0", "0"]):
                 schedule.main(["--menu"], self.root)
         self.assertIn("понедельникам", self.tasks.describe("vps", 0))
         self.assertEqual(self.tasks.describe("report", 42), "Выключено")

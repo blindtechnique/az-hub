@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_clients.py", "az_access.py", "az_quota.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):
@@ -185,7 +185,7 @@ def deploy(files, start_bot, existing):
         raise
 
 
-def install(args):
+def install(args, *, setup_speed=False):
     az = BIN / "az-vless"
     page_only = getattr(args, "page_tools", False)
     if not page_only:
@@ -205,11 +205,22 @@ def install(args):
     else:
         print("Можно подключить Telegram-бота отдельно. Для нового бота могут понадобиться python3-venv и зависимости.")
     files = {DEST / name: ((ROOT / "overlay/bin" / name).read_bytes(), 0o755) for name in SCRIPTS}
+    # Stock AWG 1.5 export on a server without the optional AWG layer.
+    if not os.path.lexists(DEST / "awg-export.py"):
+        files[DEST / "awg-export.py"] = ((ROOT / "overlay/bin/awg-export.py").read_bytes(), 0o755)
     import runpy
     bundle = runpy.run_path(str(ROOT / "overlay/bin/component_bundle.py"))
     files[DEST / "components.pyz"] = (bundle["build"](ROOT), 0o600)
     if not AWG.exists() and not (DEST / ".layer-branch").exists():
         files[DEST / ".vless-tools"] = (b"standalone\n", 0o600)
+        if (ROOT / ".git").exists() and shutil.which("git"):
+            def git(*args):
+                return sp.run(["git", "-C", ROOT, *args], capture_output=True, timeout=10).stdout.strip()
+            channel = git("branch", "--show-current")
+            revision = git("rev-parse", "HEAD")
+            if channel in (b"main", b"alpha") and re.fullmatch(b"[0-9a-f]{40}", revision):
+                files[DEST / ".hub-channel"] = (channel + b"\n", 0o600)
+                files[DEST / ".hub-rev"] = (revision + b"\n", 0o600)
     for name in ("awg-stats.service", TIMER):
         unit = UNITS / name
         if not unit.exists():
@@ -232,7 +243,7 @@ def install(args):
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
         python = bot_python(existing, files)
-        for name in ("backup_restore.py", "bot_schedule.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "vless_delivery.py"):
+        for name in ("backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py"):
             files[DEST / "bot" / name] = ((ROOT / "bot" / name).read_bytes(), 0o644)
         files[DEST / "bot/awg_bot.py"] = ((ROOT / "bot/awg_bot.py").read_bytes(), 0o755)
         if start:
@@ -246,6 +257,8 @@ def install(args):
                 "Настройки бота изменились. Повторите запуск")
         deploy(files, start, existing)
     if DEST == Path("/opt/antizapret-awg"):
+        if setup_speed and sp.run(["/usr/bin/python3", "-IB", DEST / "az_ovpn_speed.py", "--install"]).returncode:
+            print("Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status.")
         if sp.run(["/usr/bin/python3", "-IB", DEST / "az_geo.py", "setup"]).returncode:
             print("Геолокация пока недоступна. Остальные инструменты установлены.")
     if page_only:
@@ -265,7 +278,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         require(os.geteuid() == 0, "Нужен root")
-        install(args)
+        install(args, setup_speed=True)
     except (KeyboardInterrupt, EOFError):
         sys.exit("Ввод прерван")
     except (ValueError, OSError, sqlite3.Error, sp.SubprocessError) as exc:

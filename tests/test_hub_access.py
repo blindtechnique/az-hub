@@ -111,26 +111,34 @@ class Access(unittest.TestCase):
         self.assertNotIn("flush",calls[0])
         self.assertIn("access_checked",hub.request(self.root,"show",self.a))
 
-    def test_boot_sync_is_immediate_and_retries_only_once(self):
+    def test_boot_rechecks_access_and_speed_together_until_ready(self):
         failure = {"errors": ["not ready"]}
         success = {"errors": []}
-        for state, first, last, attempts in (
-                ("starting", failure, success, 2), ("starting", failure, failure, 2),
-                ("starting", success, failure, 1), ("running", failure, success, 1),
-                ("stopping", failure, success, 1)):
-            with self.subTest(state=state, first=first, last=last), \
-                    patch.dict(access.os.environ, INVOCATION_ID="lab"), \
-                    patch.object(access, "sync", side_effect=[first, last]) as sync, \
+        with patch.dict(access.os.environ, INVOCATION_ID="lab"), \
+                patch.object(access, "sync", side_effect=[failure, success, success]) as sync, \
+                patch.object(hub, "speed_sync", side_effect=[[], ["Xray starting"], []]) as speed, \
+                patch.object(access.subprocess, "run") as run, patch.object(access.time, "sleep") as sleep:
+            run.return_value.stdout = "starting\n"
+            self.assertEqual(hub.request(Path("/"), "access-sync"), success)
+            self.assertEqual(sync.call_count, 3)
+            self.assertEqual(speed.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            sleep.assert_called_with(2)
+
+    def test_boot_retries_are_bounded_and_do_not_hide_errors(self):
+        failure = {"errors": ["not ready"]}
+        for state, attempts in (("starting", 11), ("running", 1), ("stopping", 1)):
+            with self.subTest(state=state), patch.dict(access.os.environ, INVOCATION_ID="lab"), \
+                    patch.object(access, "sync", return_value=failure) as sync, \
+                    patch.object(hub, "speed_sync", return_value=["queue missing"]), \
                     patch.object(access.subprocess, "run") as run, patch.object(access.time, "sleep") as sleep:
                 run.return_value.stdout = state + "\n"
                 result = hub.request(Path("/"), "access-sync")
                 self.assertEqual(sync.call_count, attempts)
-                self.assertEqual(result, last if attempts == 2 else first)
+                self.assertEqual(result, dict(failure, speed_warnings=["queue missing"]))
                 self.assertEqual(sleep.call_count, attempts - 1)
-                if attempts == 2:
-                    sleep.assert_called_once_with(10)
         with patch.dict(access.os.environ, INVOCATION_ID=""), patch.object(access, "sync", return_value=failure), \
-                patch.object(access.subprocess, "run") as run:
+                patch.object(hub, "speed_sync", return_value=[]), patch.object(access.subprocess, "run") as run:
             self.assertEqual(hub.request(Path("/"), "access-sync"), failure)
             run.assert_not_called()
 
@@ -197,6 +205,71 @@ class Access(unittest.TestCase):
         self.assertIn("access_warning",hub.request(self.root,"show",self.a))
         self.put("etc/wireguard/vpn.conf","# Client = one\n[Peer]\nPublicKey = AAA\nAllowedIPs = 0.0.0.0/0\n")
         self.assertTrue(access.sync(self.root,foreign)["errors"])
+
+    def test_mode_policy_across_protocols_and_devices(self):
+        import json
+        # Add separate AZ and VPN peers alongside the two pre-existing peers.
+        for i, path in enumerate(("wireguard/antizapret", "amnezia/amneziawg/antizapret-awg",
+                                  "amnezia/amneziawg/vpn-awg", "amnezia/amneziawg/vpn-awg31")):
+            peer = "# Client = one\n[Peer]" if not i else "[Peer]\n# one"
+            self.put("etc/"+path+".conf",peer+f"\nPublicKey = key{i}\nAllowedIPs = 10.77.2.{i+1}/32\n")
+        base = "etc/openvpn/server/"
+        for mode, folder in (("antizapret","ccd"), ("vpn","ccd2")):
+            self.put(base+folder+"/DEFAULT", "push route\n")
+            for proto in ("tcp","udp"):
+                unit = mode+"-"+proto
+                self.put(base+unit+".conf",f"client-config-dir {folder}\nmanagement /run/openvpn-server/{unit}.sock unix\n")
+        self.put("etc/openvpn/easyrsa3/pki/ca.crt","test issuer")
+        index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t360101000000Z\t\tFE\tunknown\t/CN=one\n")
+        rows = hub.inspect(self.root)["records"]
+        refs = [row["ref"] for row in rows]
+        device_refs = [r["ref"] for r in rows if r["source"].startswith("awg31/")]
+        self.assertEqual(len(device_refs),2)
+        group = dict(refs=refs,description="",public=[],
+                     devices={"a"*12:dict(label="phone",refs=device_refs)})
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        hub.save(self.path,{self.a:group})
+        before = index.read_bytes()
+        def verify(blocked, expected):
+            with patch.object(access,"firewall") as firewall, patch.object(access,"disconnect") as kick:
+                self.assertFalse(access.sync(self.root,lambda *a,**kw:"")["errors"])
+                self.assertEqual({name for name,_,_ in firewall.call_args.args[0]},expected)
+                self.assertEqual({args.args[0].name for args in kick.call_args_list},
+                                 {f"{m}-{p}.sock" for m in blocked for p in ("tcp","udp")})
+                for m,folder in (("antizapret","ccd"),("vpn","ccd2")):
+                    self.assertEqual(access.owned(self.root/base/folder/"one"),m in blocked)
+                    self.assertEqual((self.root/base/folder/"DEFAULT").read_text(),"push route\n")
+                self.assertEqual(before,index.read_bytes())
+        vpn = {"vpn","vpn-awg","vpn-awg31"}
+        az = {"antizapret","antizapret-awg","custom31"}
+        self.apply("mode-vpn-off")
+        verify(["vpn"],vpn)
+        self.apply("pause")
+        verify(["vpn","antizapret"],vpn | az)
+        self.apply("resume")
+        self.apply("+7")
+        verify(["vpn"],vpn)
+        self.apply("mode-az-off")
+        self.apply("mode-vpn-on")
+        verify(["antizapret"],az)
+        self.apply("mode-az-on")
+        verify([],set())
+        self.assertNotIn("disabled_modes",hub.load(self.path)[self.a]["access"])
+        self.assertEqual(hub.effective(dict(access={"until":0,"paused":False,"disabled_modes":["vpn"]},
+                                             budget={"limit":1,"used":2}))["disabled_modes"],["vpn"])
+
+    def test_mode_replay_rejected_and_split_keeps_policy(self):
+        self.apply(self.b,"merge")
+        plan = hub.request(self.root,"access",self.a,"mode-vpn-off")
+        self.apply("pause")
+        with self.assertRaises(ValueError):
+            hub.request(self.root,"access",self.a,"mode-vpn-off",plan["confirm"])
+        self.apply("mode-vpn-off")
+        with self.assertRaises(ValueError):
+            self.apply("mode-vpn-off")
+        card = hub.request(self.root,"show",self.a)
+        self.apply(card["profiles"][1]["ref"],"detach")
+        self.assertTrue(all(g["access"]["disabled_modes"]==["vpn"] for g in hub.load(self.path).values()))
 
     def test_openvpn_ownership(self):
         directory = self.root/"ccd"

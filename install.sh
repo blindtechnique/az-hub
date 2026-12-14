@@ -66,12 +66,27 @@
 #                      перезапускает бота — переустановка не нужна.
 #                      Список заменяется целиком: перечисляй всех, включая себя.
 #   --remove-bot       удалить только Telegram-бот (слой AmneziaWG остаётся)
-#   --uninstall        полностью удалить слой AmneziaWG (ваниль не трогается)
+#   --uninstall        план, резервная копия и удаление AZ Hub. Только план — добавить --plan
 #
 # Запуск БЕЗ флагов на сервере с уже установленным слоем показывает меню:
 # переустановка / новая обфускация / бот / обновление / удаление. Без
 # терминала (автоматизация) выполняется безопасное обновление (--update).
 set -euo pipefail
+
+# Do not fall through to bootstrap, migrations or ordinary install with mixed options.
+for option in "$@"; do
+    if [[ $option == --uninstall ]]; then
+        if [[ $# == 2 && $1 == --plan && $2 == --uninstall ]]; then
+            set -- --uninstall --plan
+        fi
+        if [[ $1 != --uninstall || $# -gt 2 || ( $# == 2 && $2 != --plan && $2 != --rollback ) ]]; then
+            echo "Используйте --uninstall отдельно, с --plan или --rollback" >&2
+            exit 2
+        fi
+        shift
+        exec python3 -IB "$(dirname "${BASH_SOURCE[0]:-$0}")/overlay/bin/az_uninstall.py" "$@"
+    fi
+done
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
@@ -764,8 +779,8 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     fi
     log "Установка бота…"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
-    cp "$REPO_DIR/overlay/bin/"{az_schedule,az_reports,az_console}.py "$DEST/"
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,vless_delivery,awg_bot}.py "$DEST/bot/"
+    cp "$REPO_DIR/overlay/bin/"{az_schedule,az_reports,az_console,az_console_info,az_console_card,az_console_delivery,az_console_files,az_console_components,az_console_protocols}.py "$DEST/"
+    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py "$DEST/bot/"
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
     # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
@@ -919,7 +934,7 @@ remove_bot_only() {
     systemctl disable --now awg-bot 2>/dev/null || true
     rm -f /etc/systemd/system/awg-bot.service
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/"{backup_restore,bot_schedule,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,vless_delivery,awg_bot}.py
+    rm -f "$DEST/bot/"{backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }
@@ -982,6 +997,9 @@ awg_layer() {
     publish_choices
     setup_stats
     setup_bot
+    if [ "$expect_fresh" = 1 ]; then
+        python3 -IB "$DEST/az_ovpn_speed.py" --install || log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."
+    fi
     if [ -t 0 ]; then configure_endpoints; fi
     echo
     log "✅ Готово. AmneziaWG работает параллельно штатным сервисам AntiZapret."
@@ -1061,86 +1079,10 @@ migrate_layer() {
         ${VPN_PORT_CHOICE:+--vpn-port "$VPN_PORT_CHOICE"}
 }
 
-# ── полное удаление слоя AmneziaWG (ваниль не трогается) ─────────────────────
-remove_managed_dropins() {
-    # Preserve administrator overrides, including other files in the same directory.
-    local rel src dir
-    for rel in awg-quick@.service.d/override.conf awg-quick@{antizapret,vpn}-awg.service.d/override.conf antizapret.service.d/awg-reintegrate.conf; do
-        dir="/etc/systemd/system/${rel%/*}"
-        src="$REPO_DIR/overlay/systemd/$rel"
-        case "$rel" in awg-quick@*) src="$REPO_DIR/overlay/systemd/awg-quick@.service.d/override.conf" ;; esac
-        if [ ! -L "$dir" ] && [ ! -L "$dir/${rel##*/}" ] && [ -f "$dir/${rel##*/}" ] && cmp -s "$src" "$dir/${rel##*/}"; then
-            rm -f -- "$dir/${rel##*/}"
-            rmdir "$dir" 2>/dev/null || true
-        fi
-    done
-}
-
 remove_layer() {
-    layer_installed || { log "Слой AmneziaWG не установлен — удалять нечего."; exit 0; }
-    local AZ_IFACE="" VPN_IFACE="" AZ_SUBNET="" VPN_SUBNET=""
-    # shellcheck disable=SC1091
-    . /etc/amnezia/amneziawg/services.env 2>/dev/null || true
-    AZ_IFACE="${AZ_IFACE:-antizapret-awg}"; VPN_IFACE="${VPN_IFACE:-vpn-awg}"
-    echo
-    log "⚠️ Полное удаление слоя AmneziaWG:"
-    log "   • интерфейсы $AZ_IFACE/$VPN_IFACE, порты, профиль обфускации;"
-    log "   • ВСЕ клиенты AWG (ключи и конфиги в $DEST/clients);"
-    log "   • Telegram-бот, статистика, таймеры, симлинки awg-client/awg-backup;"
-    log "   • ванильный AntiZapret (WireGuard/OpenVPN) продолжит работать как раньше."
-    if [ -x "$DEST/awg-backup.sh" ] && ask_yn "Сделать бэкап слоя перед удалением?" y; then
-        "$DEST/awg-backup.sh" backup || { log "Бэкап не удался. Удаление остановлено."; return 1; }
-    fi
-    ask_yn "Точно удалить слой ПОЛНОСТЬЮ?" n || { log "Отменено"; exit 0; }
-
-    if [ -f "$DEST/az_ovpn_events.py" ] && [ -d /var/lib/az-hub-ovpn ]; then
-        python3 -IB "$DEST/az_ovpn_events.py" disable || return 1
-    fi
-    log "Останавливаю сервисы…"
-    systemctl disable --now awg-bot awg-stats.timer awg-expire.timer \
-        awg-reintegrate.service 2>/dev/null || true
-    systemctl stop awg-stats.service awg-expire.service 2>/dev/null || true
-    for i in "${AZ3_IFACE:-}" "${VPN3_IFACE:-}" "${AZ31_IFACE:-}" "${VPN31_IFACE:-}"; do
-        [ -z "$i" ] || systemctl disable --now "awg3@$i" 2>/dev/null || true
-    done
-    for i in "$AZ_IFACE" "$VPN_IFACE"; do
-        systemctl disable --now "awg-quick@$i" 2>/dev/null || true
-        ip link del "$i" 2>/dev/null || true
-    done
-
-    log "Убираю юниты, дроп-ины и симлинки…"
-    rm -f /etc/systemd/system/awg-bot.service \
-          /etc/systemd/system/awg-stats.service /etc/systemd/system/awg-stats.timer \
-          /etc/systemd/system/awg-expire.service /etc/systemd/system/awg-expire.timer \
-          /etc/systemd/system/awg-reintegrate.service
-    remove_managed_dropins
-    systemctl daemon-reload 2>/dev/null || true
-    rm -f /usr/local/bin/az-awg2-update
-    if [ "$(readlink /usr/local/bin/az-hub || true)" = "$DEST/az_schedule.py" ]; then
-        rm -f /usr/local/bin/az-hub
-    fi
-    rm -f /usr/local/bin/awg-obfuscation /usr/local/bin/awg-client /usr/local/bin/awg-backup
-
-    # DNS-view наших подсетей из kresd.conf (строки вида view:addr('X.Y.Z.1/24'…)
-    local s gw
-    for s in "$AZ_SUBNET" "$VPN_SUBNET" "${AZ3_SUBNET:-}" "${VPN3_SUBNET:-}" "${AZ31_SUBNET:-}" "${VPN31_SUBNET:-}"; do
-        [ -n "$s" ] || continue
-        [[ "$s" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-        gw="${s//./[.]}"
-        sed -i "\\#view:addr('${gw}[.][01]/24'#d" /etc/knot-resolver/kresd.conf 2>/dev/null || true
-    done
-    systemctl restart kresd@1 2>/dev/null || true
-
-    rm -rf /etc/amnezia/amneziawg "$DEST"
-    systemctl restart antizapret 2>/dev/null || true
-    echo
-    log "✅ Слой AmneziaWG удалён. Ваниль работает штатно."
-    log "   Пакеты amneziawg-tools и модуль ядра оставлены (не мешают);"
-    log "   убрать вручную: apt remove amneziawg amneziawg-tools"
-    log "   Поставить слой заново: bash install.sh"
+    exec python3 -IB "$REPO_DIR/overlay/bin/az_uninstall.py"
 }
 
-# ── меню при повторном запуске без флагов на сервере с установленным слоем ───
 menu_existing() {
     if [ ! -t 0 ]; then
         # автоматизация/pipe: молча ничего не ломаем — только безопасное обновление
@@ -1159,7 +1101,7 @@ menu_existing() {
     echo "      конфиги клиентов раздать заново)"
     echo "   3) Telegram-бот: установить / обновить токен / удалить"
     echo "   4) Безопасное обновление с бэкапом, проверкой и откатом [по умолчанию]"
-    echo "   5) Удалить слой полностью (ваниль останется работать)"
+    echo "   5) Удалить AZ Hub (план, резервная копия и подтверждение)"
     echo "   6) Адрес подключения клиентов 2.0 и 3.1 (домен или IP)"
     echo "   7) Посмотреть или сменить UDP-порты 2.0 и 3.1"
     echo "   8) Домен маскировки клиентов 3.1"

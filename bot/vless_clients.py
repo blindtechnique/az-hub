@@ -44,8 +44,10 @@ async def addresses(name, call):
         return "\n⚪ Статус и IP временно недоступны"
 
 
-def vl_status(info):
+def vl_status(info, *, include_modes=True):
     reasons = []
+    if include_modes and info.get("enabled_modes") == []:
+        reasons.append("оба режима выключены")
     if info.get("paused"):
         reasons.append("пауза в общей карточке")
     if info.get("expired"):
@@ -83,14 +85,15 @@ def vl_transport_menu(name, info, key):
     return text, kb(rows)
 
 
-def vl_page(users, page):
+def vl_page(users, page, privileged=True):
     names = sorted(users, key=str.casefold)
     pages = max(1, (len(names) + CLIENTS_PER_PAGE - 1) // CLIENTS_PER_PAGE)
     page = min(max(0, page), pages - 1)
     start = page * CLIENTS_PER_PAGE
     chunk = names[start:start + CLIENTS_PER_PAGE]
-    rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")],
-            [("⚙️ Настройки VLESS", VL_BACK)]]
+    rows = [[("➕ Создать", "vl:add"), ("🩺 Диагностика", "vl:doctor")]]
+    if privileged:
+        rows.append([("⚙️ Настройки VLESS", VL_BACK)])
     for name in chunk:
         info = users[name]
         reason = vl_status(info)
@@ -103,7 +106,7 @@ def vl_page(users, page):
                      (f"стр. {page+1}/{pages}", f"vl:page:{page}"),
                      ("➡️", f"vl:page:{(page+1) % pages}")])
         text += f" Показаны {start+1}–{start+len(chunk)}."
-    return text, kb(rows + [back("component:list")])
+    return text, kb(rows + [back("component:list" if privileged else "clients:menu")])
 
 
 async def access_input(m, state, call):
@@ -159,12 +162,23 @@ class Clients:
     addresses: Callable
     stats: Callable
     read_cards: Callable
-    page_enabled: Callable
+    deleted: Callable | None = None
+    privileged: bool = False
 
     async def menu(self, c, state, op, name, *, hub, parent, nav):
         saved = ""
+        deleting = False
+        previous = None
         try:
             if op == "confirm":
+                # The CLI nonce still authorizes the operation. The marker only
+                # requests a pre-delete lookup for the notification button.
+                marker = name.startswith("delete-")
+                name = name.removeprefix("delete-")
+                deleting = self.deleted and (marker or (getattr(c.message, "text", "") or "").startswith(
+                    "Удалить оба профиля для "))
+                if deleting and hub:
+                    previous = await vl_parent(vl_return_name(c.message), self.read_cards)
                 await self.call("confirm", name, str(c.from_user.id))
                 bot_jobs.invalidate_reads()
                 saved = "✅ Изменения сохранены."
@@ -176,11 +190,13 @@ class Clients:
             except RuntimeError:
                 # A tools-only upgrade can leave the previous VLESS CLI installed.
                 users = await bot_jobs.shared_read(self.call, "list")
+            if deleting and name not in users:
+                await self.deleted(c, "deleted", name, previous or "", "VLESS")
             modern = all(isinstance(v, dict) for v in users.values())
             if not modern:
                 users = {n: dict(expires=v) for n, v in users.items()}
             if op in ("menu", "page"):
-                return await self.show(c, *vl_page(users, int(name) if name.isdigit() else 0))
+                return await self.show(c, *vl_page(users, int(name) if name.isdigit() else 0, self.privileged))
             if op in ("tls", "settls"):
                 name, _, value = name.partition(":")
                 if name not in users or not modern:
@@ -202,6 +218,15 @@ class Clients:
             if name not in users:
                 return await self.show(c, saved or "Клиент недоступен.", nav)
             info = users[name]
+            if op == "connect" or op.startswith("connect-"):
+                # Old Telegram keyboards may outlive a merge. Never substitute
+                # a broader card URL for the VLESS-only link they requested.
+                key = await vl_parent(name, self.read_cards) if hub else None
+                if key:
+                    return await self.show(c, "Откройте карточку клиента → «Протоколы страницы подключения».",
+                                           kb([[("Открыть карточку", "hub:card:" + key)], back("vl:user:" + name)]))
+                return await self.show(c, "Эта кнопка устарела. Конфиги доступны в профиле VLESS.",
+                                       kb([back("vl:user:" + name)]))
             if "page_policy" in info and (op == "policy" or op.startswith(("policy-", "savepolicy-"))):
                 return await self.downloads.policy(c, op, name, info)
             if info.get("file_transports") and (op in ("files", "separate") or op.startswith("files.")):
@@ -224,8 +249,10 @@ class Clients:
                 label = {"delete": "Удалить оба профиля", "rotate": "Заменить все ссылки подписок",
                          "reset-quota": "Обнулить расход лимита, сохранив общую статистику"}[op]
                 return await self.show(c, f"{label} для {name}?", kb([
-                    [("Подтвердить в течение 2 минут", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
+                    [("Подтвердить в течение 2 минут", "vl:confirm:" + ("delete-" if op == "delete" else "") + nonce)],
+                    back("vl:user:" + name)]))
             reason = vl_status(info)
+            via_profiles = bool(parent)
             lookup = hub and not parent
             reads = [bot_jobs.shared_read(asyncio.to_thread, self.stats, "client", name, "vless")]
             if modern and not reason:
@@ -237,13 +264,16 @@ class Clients:
                 parent = lines.pop()
             if saved:
                 lines.insert(0, saved)
-            lines.append("\n⏸ Доступ приостановлен · " + reason if reason else "\n🟢 Доступ открыт")
+            partial = len(info.get("enabled_modes", ("az", "vpn"))) == 1
+            lines.append("\n⏸ Доступ приостановлен · " + reason if reason else
+                         "\n🟡 Доступ открыт частично" if partial else "\n🟢 Доступ открыт")
             lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
                          if info["expires"] else "Без ограничения срока")
-            rows = [] if reason else [[("📥 Скачать конфиг", "vl:download:" + name)]]
-            if not reason and info.get("pages") and self.page_enabled():
-                rows.insert(0, [("🔗 Страница подключения", "vl:connect:" + name)])
+            rows = [] if vl_status(info, include_modes=False) else [[("📥 Скачать конфиг", "vl:download:" + name)]]
             if modern:
+                if "enabled_modes" in info:
+                    lines.extend(("✅ " if mode in info["enabled_modes"] else "⏸ ") + label
+                                 for mode, label in (("az","AntiZapret"), ("vpn","Полный VPN")))
                 if "page_policy" in info:
                     rows.append([("Приложения и JSON", "vl:policy:" + name)])
                 rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
@@ -255,7 +285,7 @@ class Clients:
                 else:
                     lines.append("Без лимита трафика")
             if hub or parent:
-                target = "hub:card:" + parent if parent else "clients:menu"
+                target = ("hub:protocols:" if via_profiles else "hub:card:") + parent if parent else "clients:menu"
             else:
                 page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
                 target = f"vl:page:{page}" if page else "vl:menu"

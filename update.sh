@@ -25,9 +25,41 @@ update() {
         branch=$(cat /opt/antizapret-awg/.layer-branch)
     fi
     git check-ref-format --branch "$branch" >/dev/null
+    local ref="$branch" expected="" selection mode=update current="" channel="" helper
+    if [[ "$branch" == main ]]; then
+        helper=/opt/antizapret-awg/hub_update.py
+        if [[ -f "${BASH_SOURCE[0]%/*}/bot/hub_update.py" ]]; then
+            helper="${BASH_SOURCE[0]%/*}/bot/hub_update.py"
+        fi
+        if [[ -r /opt/antizapret-awg/.layer-rev ]]; then
+            current=$(cat /opt/antizapret-awg/.layer-rev)
+        fi
+        if [[ -r /opt/antizapret-awg/.layer-branch ]]; then
+            channel=$(cat /opt/antizapret-awg/.layer-branch)
+        fi
+        if [[ "$channel" == alpha ]]; then
+            mode=switch
+        elif [[ "$menu" == 1 ]]; then
+            mode=menu
+        fi
+        selection=$(python3 -IB "$helper" "$mode" "$current") || exit 1
+        if [[ "$selection" == current ]]; then
+            echo "Новых стабильных релизов AZ Hub нет."
+            return 0
+        fi
+        read -r ref expected <<< "$selection"
+        [[ "$ref" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && "$expected" =~ ^[0-9a-f]{40}$ ]] || exit 1
+    fi
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
-    git clone --depth 1 --branch "$branch" https://github.com/blindtechnique/az-hub.git "$work/repo"
+    git clone --depth 1 --branch "$ref" https://github.com/blindtechnique/az-hub.git "$work/repo"
+    if [[ "$branch" == main ]]; then
+        [[ "$(git -C "$work/repo" rev-parse HEAD)" == "$expected" ]] || {
+            echo "Релиз изменился. Повторите проверку." >&2
+            exit 1
+        }
+        git -C "$work/repo" checkout -b main
+    fi
     [[ -f "$work/repo/overlay/bin/safe_update.py" && -f "$work/repo/overlay/bin/awg_rollback.py" ]] || {
         echo "Ветка $branch не поддерживает безопасное обновление с откатом" >&2
         exit 1

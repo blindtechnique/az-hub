@@ -70,20 +70,26 @@ if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile �
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
 run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py
+run "Безопасное удаление AZ Hub" "$PY" tests/test_uninstall.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
+run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
+run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
-run "AZ Hub: отдельная установка страницы и откат" "$PY" tests/test_page_setup.py
+run "AZ Hub: отдельная установка страницы и откат" "$PY" -u tests/test_page_setup.py
 run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_backup.py
 run "AZ Hub: расписания, отчёты и консоль" "$PY" tests/test_schedules.py
+run "AZ Hub: личные уведомления и права" "$PY" tests/test_notifications.py
 run "AZ Hub: управление клиентами через SSH и навигация в терминале" "$PY" tests/test_console.py
+run "AZ Hub: каналы обновлений и восстановление из консоли" "$PY" tests/test_console_maintenance.py
+run "AZ Hub: Telegram в консоли только с установленным ботом" "$PY" tests/test_console_telegram.py
 run "Xray: сравнение ревизий и уведомления без сетевых запросов" "$PY" tests/test_xray_watch.py
 run "AZ Hub: права общей страницы и выдача файлов" "$PY" tests/test_hub_share.py
 if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
@@ -209,6 +215,7 @@ run "VLESS: обновление инструментов без изменен�
 run "счётчик считает людей, а не конфиги"       "$PY" tests/test_stats_overview.py
 
 run "Безопасное обновление из меню и Telegram" python3 tests/test_update_ui.py
+run "Единое обновление установленных компонентов" python3 tests/test_hub_update.py
 run "Восстановление после SIGKILL" python3 tests/test_sigkill.py
 run "Обновление с проверкой" python3 tests/test_safe_update.py
 run "Архивы и сроки" python3 tests/test_release.py

@@ -18,11 +18,34 @@ def exhausted(group):
     return bool(q.get("limit") and q["used"] >= q["limit"])
 
 
+def needs_speed(group):
+    return bool(group.get("speed") or group.get("budget", {}).get("throttle"))
+
+
 def effective(group):
     rule = group.get("access")
-    if exhausted(group):
-        return dict(until=(rule or {}).get("until",0), paused=True)
+    if exhausted(group) and not group["budget"].get("throttle"):
+        return dict(rule or {"until":0}, paused=True)
     return rule
+
+
+def profile_modes(row):
+    """Mode names are independent of protocol and interface names."""
+    origin, _, tunnel = row["source"].partition("/")
+    if origin in ("vless", "openvpn"):
+        return ("az", "vpn")
+    if tunnel in ("antizapret", "vpn"):
+        return ("az" if tunnel == "antizapret" else "vpn",)
+    raise ValueError("Нет обработчика режимов для " + origin)
+
+
+def speed_module():
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import az_speed
+    return az_speed
 
 
 def quota_module():
@@ -261,7 +284,8 @@ def load(path):
             raise ValueError("Повреждена карточка клиента")
         if "access" in group:
             rule = group["access"]
-            if (not isinstance(rule, dict) or set(rule) != {"until", "paused"}
+            if (not isinstance(rule, dict) or set(rule)-{"disabled_modes"} != {"until", "paused"}
+                    or rule.get("disabled_modes", []) not in ([], ["az"], ["vpn"], ["az","vpn"])
                     or type(rule["paused"]) is not bool or type(rule["until"]) is not int
                     or not 0 <= rule["until"] <= 253402300799):
                 raise ValueError("Повреждён срок доступа")
@@ -269,6 +293,8 @@ def load(path):
                 or group.get("temporary") and not group.get("access", {}).get("until")
                 or group.get("deleting") and not group.get("temporary")):
             raise ValueError("Повреждён срок удаления")
+        if "speed" in group:
+            speed_module().policy(group["speed"])
         if "budget" in group:
             quota_module().validate(group["budget"])
         rules = group.get("wg_delivery", {})
@@ -362,8 +388,15 @@ def cards(inventory, groups):
         # Polling changes usage constantly. Only changes of policy or access
         # invalidate the administrator's pending confirmation.
         card["revision"] = fingerprint(card, meta.get("generation"),budget.get("limit",0),exhausted(meta))
+        if meta.get("speed"):
+            card["revision"] = fingerprint(card["revision"], meta["speed"])
         if budget:
-            card["budget"] = dict(limit=budget["limit"],used=budget["used"],exhausted=exhausted(meta))
+            card["budget"] = quota_module().public(budget)
+            if budget.get("throttle"):
+                card["normal_speed"] = meta.get("speed",dict(down=0, up=0))
+            if budget.get("period") or budget.get("throttle"):
+                card["revision"] = fingerprint(card["revision"], *(budget.get(k) for k in
+                                                ("period","next_reset","base_limit","throttle")))
     return result
 
 
@@ -428,11 +461,26 @@ def change(groups, view, op, key, arg="", confirm=""):
     plan = dict(action=op, client=key, description=note, visible=bool(public), confirm=token,
                 revoke_shared=revoke, delete_at=card.get("delete_at"),
                 profiles=card["profiles"] + (target["profiles"] if target else []))
+    rate = groups.get(key, {}).get("speed")
+    other = groups.get(arg, {}).get("speed") if target else None
+    if rate and other and rate != other:
+        raise ValueError("Перед объединением задайте одинаковые лимиты скорости")
+    if (target or op == "detach") and (rate or other):
+        plan["speed_policy"] = rate or other
     owner_budget = groups.get(key,{}).get("budget")
     other_budget = groups.get(arg,{}).get("budget") if target else None
     if op=="merge" and (owner_budget or other_budget):
-        plan["budget_merge"] = dict(limit=(owner_budget or {}).get("limit") or (other_budget or {}).get("limit",0),
-                                    used=sum(q["used"] for q in (owner_budget,other_budget) if q))
+        if (owner_budget or {}).get("limit") and (other_budget or {}).get("limit") and any(
+                owner_budget.get(k) != other_budget.get(k) for k in ("period","throttle")):
+            raise ValueError("Перед объединением выберите одинаковый период и действие после исчерпания квоты")
+        primary = owner_budget if (owner_budget or {}).get("limit") else other_budget or owner_budget
+        plan["budget_merge"] = quota_module().public(dict(primary,
+            used=sum(q["used"] for q in (owner_budget,other_budget) if q)))
+    if target and any(needs_speed(groups.get(k,{})) for k in (key,arg)):
+        speed_module()
+        import az_queues
+        if not az_queues.eligible(card) or not az_queues.eligible(target):
+            raise ValueError("Сначала снимите ограничение скорости для объединения разных протоколов")
     if op=="detach" and (owner_budget or {}).get("limit"):
         plan["pause_detached"] = True
     if not confirm:
@@ -444,6 +492,8 @@ def change(groups, view, op, key, arg="", confirm=""):
         delivery.update(groups.get(arg, {}).get("wg_delivery", {}))
         groups.pop(arg, None)
     policy = {"access": card["access"]} if "access" in card else {}
+    if rate or other:
+        policy["speed"] = rate or other
     if card.get("temporary"):
         policy["temporary"] = True
     if op == "detach":
@@ -451,12 +501,12 @@ def change(groups, view, op, key, arg="", confirm=""):
         if arg in delivery:
             separated["wg_delivery"] = {arg: delivery.pop(arg)}
         if plan.get("pause_detached"):
-            separated["access"] = dict(until=policy.get("access",{}).get("until",0),paused=True)
+            separated["access"] = dict(policy.get("access", {"until":0}), paused=True)
         groups[secrets.token_hex(10)] = separated
     if owner_budget or other_budget:
-        q = dict(owner_budget or other_budget)
+        q = dict(owner_budget if (owner_budget or {}).get("limit") else other_budget or owner_budget)
         if target:
-            q.update(plan["budget_merge"])
+            q["used"] = plan["budget_merge"]["used"]
         for field in ("marks","vless"):
             q[field] = {r:v for original in (owner_budget,other_budget) if original
                         for r,v in original[field].items() if r in refs}
@@ -604,6 +654,16 @@ def attach(groups, view, key, arg, confirm):
     name, svc = json.loads(arg)
     if not card or card["missing"] or name not in card["names"]:
         raise ValueError("Карточка изменилась. Выберите клиента заново.")
+    if needs_speed(groups.get(key, {})) and svc == "ovpn":
+        speed_module()
+        import az_ovpn_speed
+        if not az_ovpn_speed.configured():
+            raise ValueError("Сначала настройте ограничитель скорости OpenVPN")
+    if needs_speed(groups.get(key, {})) and svc == "vless":
+        speed_module()
+        import az_vless_speed
+        if not az_vless_speed.configured():
+            raise ValueError("Сначала обновите модуль VLESS")
     matches = [(owner, r) for owner, other in view.items() for r in other["profiles"]
                if r["service"] == svc and r["name"] == name and r.get("certificate_record", "V") == "V"]
     token = fingerprint("attach", card["revision"], name, svc)[:24]
@@ -717,6 +777,11 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
         if len(parts) != 3:
             raise ValueError("Укажите протокол, срок и вариант")
         svc, ttl, preset = parts
+        if svc == "vless" and needs_speed(group):
+            speed_module()
+            import az_vless_speed
+            if not az_vless_speed.configured():
+                raise ValueError("Сначала обновите модуль VLESS")
         name = "azd" + did
         if svc not in DEVICE_SERVICES or card["missing"] or any(
                 r["name"] == name and r["service"] == svc for other in view.values() for r in other["profiles"]):
@@ -819,6 +884,39 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
     commit()
     return dict(saved=True, id=key, device=did)
 
+def speed_sync(root):
+    import fcntl
+    if root != Path("/"):
+        raise ValueError("Для применения скорости нужен корень установленной системы")
+    path = root / STORE
+    if not path.exists():
+        if (Path("/run/az-hub/speed/owned")).exists():
+            raise ValueError("Реестр недоступен. Сохраняю очереди скорости")
+        return []
+    with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
+        try:
+            for stream in (actions, lock):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ["Сверка скорости отложена до завершения операции"]
+        groups = load(path)
+        if not any(needs_speed(g) for g in groups.values()) and not any(
+                Path("/run/az-hub/speed/owned").glob("*.json")) and not any(
+                Path("/run/az-hub-ovpn-speed").glob("limited-*")):
+            return []
+        speed_module()
+        import az_queues
+        interfaces = {}
+        view = cards(inspect(root, interfaces=interfaces), groups)
+        import az_ovpn_speed
+        snapshots = az_ovpn_speed.snapshots()
+        with az_queues.network_lock():
+            az_ovpn_speed.refresh_limits(groups, view)
+            az_ovpn_speed.prune(snapshots)
+            failed = az_queues.sync(groups, view, interfaces)
+        return ["Скорость не подтверждена для карточек: " + ", ".join(failed)] if failed else []
+
+
 def request(root, op, key="", arg="", confirm=""):
     import fcntl
     path = Path(root) / STORE
@@ -826,10 +924,13 @@ def request(root, op, key="", arg="", confirm=""):
     if op == "access-prune":
         return access_module().prune(Path(root).resolve())
     if op == "access-sync":
-        return access_module().scheduled_sync(root)
+        return access_module().scheduled_sync(root, speed_sync)
+    if op == "speed-sync":
+        return dict(errors=speed_sync(root))
     def execute(lock=None):
         quotas = {}
-        inventory = inspect(root, quota_state=quotas if op == "show" else None,
+        interfaces = {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None
+        inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
                             with_peer_keys=(op == "show" or bool(confirm)))
         groups = load(path)
         if confirm and op in ("budget","merge","detach","forget","device-clean","device-revoke"):
@@ -854,15 +955,45 @@ def request(root, op, key="", arg="", confirm=""):
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
             info = access_module().status(path, key) if (path.parent / "access-status.json").exists() or "access" in view[key] or view[key].get("budget",{}).get("limit") else {}
+            if root == Path("/"):
+                info.update(speed_module().details(root, view[key], groups.get(key, {}).get("speed")))
             if view[key]["missing"]:
                 info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
-            return dict(view[key], traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
+            return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
+        if op == "speed":
+            if key not in view:
+                raise ValueError("Откройте карточку заново")
+            module = speed_module()
+            if root == Path("/") and confirm:
+                import az_queues
+                with az_queues.network_lock():
+                    import az_ovpn_speed
+                    result = module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
+                    az_ovpn_speed.refresh_limits(groups, view)
+                    return result
+            return module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
         if op == "budget":
             if key not in view:
                 raise ValueError("Откройте карточку заново")
             result = quota_module().change(root,groups,inventory,view[key],arg,confirm)
+            if root == Path("/") and arg.startswith("slow-"):
+                speed_module()
+                import az_queues
+                az_queues.selectors(view[key], interfaces, {}, preview=True)
+                if confirm:
+                    with az_queues.network_lock():
+                        if az_queues.sync(groups, view, interfaces, only={key}):
+                            raise ValueError("Не удалось подготовить ограничение скорости. Проверьте подключения и свободную память.")
+                        try:
+                            save(path,groups)
+                        except (OSError,ValueError,TypeError):
+                            az_queues.sync(load(path), view, interfaces, only={key})
+                            raise
+                        import az_ovpn_speed
+                        az_ovpn_speed.refresh_limits(groups, view)
+                        return result
             if confirm:
                 save(path,groups)
             return result
@@ -873,7 +1004,7 @@ def request(root, op, key="", arg="", confirm=""):
             if confirm:
                 save(path, groups)
             return result
-        if op in ("attach", "device-issue", "share", "link") and closed(groups.get(key, {})):
+        if op in ("attach", "device-issue", "share", "share-keep", "link") and closed(groups.get(key, {})):
             raise ValueError("Сначала возобновите доступ в карточке")
         if op in DEVICE_OPS:
             return device_action(root, path, groups, view, op, key, arg, confirm, lock)
@@ -882,7 +1013,7 @@ def request(root, op, key="", arg="", confirm=""):
             if confirm:
                 save(path, groups)
             return result
-        if op in ("options", "share", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
+        if op in ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
             import sys
             here = str(Path(__file__).resolve().parent)
             if here not in sys.path:
@@ -939,6 +1070,10 @@ def request(root, op, key="", arg="", confirm=""):
         fcntl.flock(actions, fcntl.LOCK_EX)
         fcntl.flock(lock, fcntl.LOCK_EX)
         result = execute(lock)
+    if root == Path("/") and op in ("merge","detach","forget","attach","device-clean","device-revoke","device-issue","device-recover"):
+        warnings = speed_sync(root)
+        if warnings:
+            result["speed_warnings"] = warnings
     if op in ("access","budget") and root == Path("/"):
         access_module().wake()
     return result
@@ -948,9 +1083,9 @@ def main():
     import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
-    parser.add_argument("value", nargs="?", default="", help="budget: ГБ, +ГБ, reset, 0 (без лимита). access: pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
+    parser.add_argument("value", nargs="?", default="", help="speed: Мбит/с, например 20, 20/5 (скачивание/отдача), 0 (без лимита). budget: ГБ, +ГБ, reset, 0 (без лимита), period-day, period-week, period-month, period-off, slow-2, block. access: mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")
     args = parser.parse_args()
     try:

@@ -66,7 +66,8 @@ class Appearance:
     input_state: object
 
     def owns(self, event):
-        return self.private_admin(event) and event.from_user.id == self.owner
+        from bot_updates import managers
+        return self.private_admin(event) and event.from_user.id in managers(self.owner, {self.owner, event.from_user.id})
 
     async def home_menu(self, c, prefix="", info=None):
         try:
@@ -106,7 +107,7 @@ class Appearance:
 
     async def action(self, c, state, action):
         if not self.owns(c):
-            return await self.show(c, "Оформление доступно владельцу в личном чате.", kb([back()]))
+            return await self.show(c, "Оформление доступно владельцу и суперадминам в личном чате.", kb([back()]))
         pending = (await state.get_data()).get("style_pending")
         if action.startswith("save:") and (not pending or action != "save:" + pending[0]):
             return await self.show(c, "Подтверждение устарело. Откройте настройки заново.", kb([back("style:menu")]))

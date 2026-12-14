@@ -21,6 +21,7 @@ import profiles
 ROOT = Path(__file__).resolve().parents[1]
 STORE = Path("/var/lib/az-hub/components")
 LOCK = Path("/run/az-hub-components.lock")
+WEB_LOCK = Path("/run/az-hub-web-install.lock")
 BASE = Path("/etc/az-subscription/base")
 PAGE = Path("/etc/az-hub/page.json")
 STATE = Path("/etc/antizapret-vless/state.json")
@@ -317,8 +318,34 @@ def worker(bundle, job):
         raise
 
 
+def issuance(data):
+    """Gate creation of grants only. Never rewrite a URL or redeploy nginx."""
+    with LOCK.open("a") as lock, WEB_LOCK.open("a") as web:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(web, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(PAGE.is_file() and not PAGE.is_symlink(), "Сначала настройте страницу.")
+        source = PAGE.read_bytes()
+        current = json.loads(source)
+        check(current.get("base") and type(current.get("enabled")) is bool, "Проверьте настройки страницы.")
+        if "enabled" not in data:
+            return dict(enabled=current["enabled"], revision=digest(source))
+        check(type(data["enabled"]) is bool and data.get("revision") == digest(source),
+              "Настройки страницы изменились. Откройте меню заново.")
+        check(not active() and not Path("/var/lib/az-hub/update/pending.json").exists(),
+              "Дождитесь завершения установки или восстановления.")
+        if data["enabled"]:
+            run(["systemctl", "is-active", "--quiet", "az-hub-page.socket"])
+        check(PAGE.read_bytes() == source, "Настройки страницы изменились.")
+        current["enabled"] = data["enabled"]
+        import page_setup
+        management.replace(PAGE, page_setup.encode(current), 0o600)
+        return dict(enabled=current["enabled"])
+
+
 def request(bundle, data):
     op = data["op"]
+    if op == "issuance":
+        return issuance(data)
     if op in ("appearance", "icon"):
         import page_style
         try:
@@ -330,7 +357,7 @@ def request(bundle, data):
     if op == "status":
         path = STORE / "result.json"
         if not path.exists():
-            return dict(state="idle", message="Установок из бота пока не было.")
+            return dict(state="idle", message="Установок пока не было.")
         result = json.loads(path.read_text())
         if result["state"] == "running" and not active() and time.time() - result["time"] > 10:
             result.update(state="error", message="Служба остановлена. Проверьте журнал на сервере.")
@@ -342,6 +369,8 @@ def request(bundle, data):
     STORE.mkdir(parents=True, mode=0o700, exist_ok=True)
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(not Path("/var/lib/az-hub/update/pending.json").exists(),
+              "Дождитесь восстановления AZ Hub. Проверьте результат обновления.")
         return start(bundle, data)
 
 

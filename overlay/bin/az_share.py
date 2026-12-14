@@ -196,6 +196,7 @@ def formats(row):
 
 def choices(root, card, pages, issues):
     result = {}
+    disabled = card.get("access", {}).get("disabled_modes", [])
     for row in card["profiles"]:
         if row.get("device"):
             continue
@@ -204,6 +205,9 @@ def choices(root, card, pages, issues):
         formats_here, modes = formats(row)
         for fmt in formats_here:
             for mode in modes:
+                # Keep resolving old grants, but don't grant a disabled mode on a new URL.
+                if mode in disabled or (mode == "both" and disabled):
+                    continue
                 try:
                     digest, _, _ = source(root, row, fmt, mode, pages)
                 except ERRORS:
@@ -365,6 +369,7 @@ def issue(root, groups, card, op, arg, confirm, issues):
     key = card["id"]
     group = groups.get(key, {})
     old = group.get("share")
+    keep = op == "share-keep"
     if op == "unshare":
         require(old, "Общая ссылка уже отключена")
         selected = old["items"]
@@ -417,13 +422,20 @@ def issue(root, groups, card, op, arg, confirm, issues):
                             "Приложение отключено в настройках выдачи профиля")
         vl = [v["ref"] for v in selected if v["fmt"] == "vless"]
         require(len(vl) == len(set(vl)), "Для двух режимов VLESS выберите один пункт «AntiZapret + полный VPN»")
-    token = registry.fingerprint(op, key, card["revision"], base, selected)[:24]
+    can_keep = bool(old and op != "unshare" and bool(old.get("standalone")) == standalone)
+    if keep:
+        require(can_keep, "Нет действующей страницы по этому адресу. Создайте новую ссылку.")
+    # Bind reuse to this exact previous grant. A rotation or a different selection
+    # invalidates the approval, even when both operations target the same card.
+    keep_token = (registry.fingerprint("share-keep", key, card["revision"], base, old["token"], selected)[:24]
+                  if can_keep else None)
+    token = keep_token if keep else registry.fingerprint(op, key, card["revision"], base, selected)[:24]
     if not confirm:
-        return dict(action=op, confirm=token, replacing=bool(old),
-                    profile_rules=op == "share" and any("issued_policy" in v for v in selected),
-                    awg_apps=apps if op == "share" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
+        return dict(action=op, confirm=token, replacing=bool(old), keep_confirm=keep_token,
+                    profile_rules=op != "unshare" and any("issued_policy" in v for v in selected),
+                    awg_apps=apps if op != "unshare" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
                     labels=[v["label"] for v in selected],
-                    description=card["description"] if op == "share" and card["public"] else "")
+                    description=card["description"] if op != "unshare" and card["public"] else "")
     require(confirm == token, "План изменился. Проверьте его заново")
     if not group:
         group = groups[key] = dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[])
@@ -435,13 +447,22 @@ def issue(root, groups, card, op, arg, confirm, issues):
         return dict(saved=True, id=key)
     for item in selected:
         if item["fmt"] != "vless":
+            if keep:
+                # Only unchanged content, mode and delivery permissions may keep
+                # a download URL. Never copy entries omitted from the new selection.
+                prior = next((v for v in old["items"] if v.get("file") and
+                              {k: val for k, val in v.items() if k not in ("file", "variants")} == item), None)
+                if prior:
+                    item.update(prior)
+                    continue
             item["file"] = secrets.token_hex(32)
             row = next(r for r in card["profiles"] if r["ref"] == item["ref"])
             if row.get("version") == "3.1":
                 digest, raw, _ = source(root, row, item["fmt"], item["mode"], pages)
                 require(digest == item["digest"])
                 item["variants"] = alternatives(root, row, raw)
-    group["share"] = dict(token=secrets.token_hex(32), items=selected, standalone=standalone)
+    group["share"] = dict(token=old["token"] if keep else secrets.token_hex(32),
+                          items=selected, standalone=standalone)
     return dict(saved=True, id=key, name=card["name"], url=base + "/" + group["share"]["token"])
 
 
@@ -478,6 +499,10 @@ def account_summary(root, group, inventory=None):
     summary = dict(until=group.get("access", {}).get("until", 0), limit=budget.get("limit", 0))
     if summary["limit"]:
         summary["used"] = budget["used"]
+        if budget.get("next_reset"):
+            summary["next_reset"] = budget["next_reset"]
+        if budget.get("throttle") and registry.exhausted(group):
+            summary["throttle"] = budget["throttle"]
     elif (root / registry.STORE.parent / "stats.db").is_file():
         if inventory is None:
             inventory = registry.inspect(root, with_peer_keys=True)
@@ -506,6 +531,7 @@ def resolve(root, token, standalone=False, *, groups=None):
         if not items:
             continue
         require(not registry.closed(group))
+        disabled = group.get("access", {}).get("disabled_modes", [])
         _, title, pages = settings(root, standalone)
         inventory = registry.inspect(root, with_peer_keys=landing)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
@@ -515,6 +541,8 @@ def resolve(root, token, standalone=False, *, groups=None):
         for item in items:
             try:
                 ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
+                if mode in disabled or len(disabled) == 2:
+                    continue
                 require(ref in group["refs"])
                 row = current[ref]
                 digest, content, expiry = source(root, row, fmt, mode, pages)
@@ -533,6 +561,13 @@ def resolve(root, token, standalone=False, *, groups=None):
                     return filename, content
                 if fmt == "vless":
                     bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined") if k in content}
+                    # The registry can lead Xray by one sync interval. Don't serve
+                    # an old dual-mode bundle until the restricted feed is ready.
+                    if disabled and mode == "both":
+                        mode = "az" if "vpn" in disabled else "vpn"
+                        links = bundle["choices"] + bundle.get("combined", [])
+                        if not links or any(row[2] != mode for row in links):
+                            continue
                     if row.get("hwid"):
                         bundle["hwid"] = True
                 else:
@@ -555,6 +590,8 @@ def resolve(root, token, standalone=False, *, groups=None):
                             del bundle["file"]
                             bundle["variants"] = {k:v for k,v in keys.items() if k}
                 bundle["label"] = item["label"].split(" · ", 1)[-1]
+                if fmt == "vless" and mode != item["mode"]:
+                    bundle["label"] = "VLESS · " + MODES[mode]
                 if any(other["ref"] != ref and other["label"].endswith(" · " + bundle["label"])
                        for other in items):
                     bundle["label"] += " (" + row["name"] + ")"

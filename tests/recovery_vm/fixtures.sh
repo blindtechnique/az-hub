@@ -25,5 +25,6 @@ dpkg-deb -x nginx_*.deb /root/nginx-package
 install -m 755 /root/nginx-package/usr/sbin/nginx /root/origin-bin
 install -d -m 755 /var/local/lab-object /var/log/nginx /var/lib/nginx/{body,proxy,fastcgi,uwsgi,scgi}
 head -c 8192 /dev/zero > /var/local/lab-object/sample.bin
-chmod 644 /var/local/lab-object/sample.bin
+head -c 3145728 /dev/zero > /var/local/lab-object/rate.bin
+chmod 644 /var/local/lab-object/{sample,rate}.bin
 bash "$lab/origin.sh"
