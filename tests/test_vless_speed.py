@@ -89,6 +89,56 @@ class Speed(unittest.TestCase):
             self.apply(boot=True)
         self.assertEqual(json.loads(self.owner.read_text())["speed_active"], {self.ref:"alice"})
 
+    def test_accounting_write_keeps_live_selectors_on_mixed_card(self):
+        etc = self.owner.parent
+        (etc/"state.json").write_text(json.dumps(self.c))
+        pending = copy.deepcopy(self.c)
+        pending["users"]["alice"]["quota"] = {"down": 1234}
+        (etc/"pending.json").write_text(json.dumps(pending))
+        (etc/"active.json").write_text(json.dumps(dict(invocation="run")))
+        (etc/"reserved.json").write_text(json.dumps([self.c["az"], self.c["vpn"]]))
+        tag = "azvl-" + "a"*24
+        alias = etc/"ifalias"
+        alias.write_text(tag)
+        self.owner.write_text(json.dumps(dict(
+            phase="ready", inode=etc.stat().st_ino, tag=tag, speed_run="run",
+            speed_slots={self.ref: 3}, speed_active={self.ref: "alice"})))
+        ips = [p.addr(self.c, mode, 3) for mode in p.MODES]
+        link = json.dumps([{"addr_info": [dict(local=ip, prefixlen=32) for ip in ips]}])
+        card = dict(id="1"*20, profiles=[dict(source="vless", name="alice", ref=self.ref),
+                                        dict(source="openvpn", ref="b"*64, certificate_record="V")])
+        group = dict(refs=[r["ref"] for r in card["profiles"]])
+        with (patch.multiple(vl, ETC=etc, OWNER=self.owner, NS=etc),
+              patch.object(vl, "Path", return_value=alias),
+              patch.object(vl, "configured", return_value=True),
+              patch.object(vl.speed, "run", side_effect=["run", link]),
+              patch.object(q, "index", return_value=5),
+              patch("az_ovpn_speed.configured", return_value=True),
+              patch("az_ovpn_speed.targets", return_value=[]),
+              patch.object(vl, "prepare") as prep):
+            _, targets, partial = q.live_subset(card, group, {}, {})
+            self.assertFalse(partial)
+            self.assertEqual(targets, sorted([vl.DEV, 5, 4, ip] for ip in ips))
+            prep.assert_not_called()
+
+    def test_pending_requires_same_name_and_both_keys_in_both_states(self):
+        etc = self.owner.parent
+        active = {self.ref: "alice", m.device_ref(self.c["users"]["other"]): "other"}
+        with patch.object(vl, "ETC", etc):
+            for file in ("pending.json","state.json"):
+                for field in ("az", "vpn", "removed"):
+                    with self.subTest(file=file, field=field):
+                        for name in ("pending.json","state.json"):
+                            data = copy.deepcopy(self.c)
+                            if name == file:
+                                if field == "removed":
+                                    del data["users"]["alice"]
+                                else:
+                                    data["users"]["alice"][field] = p.new_user()[field]
+                            (etc/name).write_text(json.dumps(data))
+                        self.assertEqual(vl.confirmed_routes(active),
+                                         {m.device_ref(self.c["users"]["other"]): "other"})
+
     def test_quota_throttling_keeps_access_except_for_manual_holds(self):
         registry = Path(self.temp.name) / "registry.json"
         user = self.c["users"]["alice"]

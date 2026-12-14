@@ -1,5 +1,6 @@
 """Print installation errors from the disposable guest without dumping generated credentials."""
 from pathlib import Path
+import json
 import re
 
 files = sorted(Path('/root').glob('*.log'), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -17,3 +18,16 @@ for file in files[:4]:
             errors.append(line[:240])
     if errors:
         print(file.name, *errors[-5:], sep='\n')
+
+# Distinguish an absent redirect from a throughput failure without logging
+# client references, credentials, addresses or the contents of the VLESS state.
+for path in Path('/run/az-hub/speed/owned').glob('*.json'):
+    try:
+        state = json.loads(path.read_bytes())
+        selectors = sum(row[0] == 'azvl-host' for row in state['selectors'])
+        rules = sum(rule['dev'] == 'azvl-host' for rule in state['rules'])
+        print('VLESS speed selectors', selectors, 'rules', rules,
+              'partial', bool(state.get('partial')),
+              'pending', Path('/etc/antizapret-vless/pending.json').exists())
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        print('Speed queue state unavailable')

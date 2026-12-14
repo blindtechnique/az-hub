@@ -44,6 +44,24 @@ def prepare_once(refs, cache):
         raise
 
 
+def confirmed_routes(active):
+    """Keep live selectors across accounting writes, never across a key change."""
+    try:
+        pending = (ETC / "pending.json").read_bytes()
+    except FileNotFoundError:
+        return active
+    # A traffic checkpoint also creates pending.json. Dropping every route
+    # here removes working redirects from mixed cards until the next timer.
+    from az_clients import fingerprint
+    for data in (pending, (ETC / "state.json").read_bytes()):
+        users = json.loads(data)["users"]
+        if not isinstance(users, dict):
+            raise ValueError("Некорректный список профилей VLESS")
+        active = {ref: name for ref, name in active.items()
+                  if name in users and fingerprint("vless", [users[name]["az"], users[name]["vpn"]]) == ref}
+    return active
+
+
 def snapshot():
     from az_queues import index
 
@@ -54,7 +72,7 @@ def snapshot():
     if (owner["phase"] != "ready" or NS.stat().st_ino != owner["inode"]
             or not re.fullmatch("azvl-[0-9a-f]{24}", owner["tag"])
             or Path("/sys/class/net", DEV, "ifalias").read_text().strip() != owner["tag"]
-            or not run or run != marker["invocation"] or (ETC / "pending.json").exists()):
+            or not run or run != marker["invocation"]):
         raise ValueError("Изменился запуск или сеть VLESS")
     link, = json.loads(speed.run("ip", "-n", "az-vless", "-j", "-4", "addr", "show", "dev", "azvl-peer"))
     addresses = {a["local"] for a in link["addr_info"] if a["prefixlen"] == 32}
@@ -65,7 +83,7 @@ def snapshot():
             or len(set(slots.values())) != len(slots) or index(DEV) != ix):
         raise ValueError("Некорректные адреса скорости VLESS")
     active = owner.get("speed_active", {}) if owner.get("speed_run") == run else {}
-    return ix, pools, addresses, slots, active
+    return ix, pools, addresses, slots, confirmed_routes(active)
 
 
 def prepare_many(rows, cache):
