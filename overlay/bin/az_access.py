@@ -449,6 +449,52 @@ def scheduled_sync(root, sync_speed):
         time.sleep(2)
 
 
+def last_success(report):
+    if report.get("errors") or report.get("waiting_since") is not None:
+        return report.get("last_success")
+    return report.get("time")
+
+
+def doctor(root, now, command=subprocess.run):
+    """Report only enforcement health, without client identifiers or raw errors."""
+    path = root / registry.STORE
+    status_path = path.parent / "access-status.json"
+    try:
+        report = json.loads(status_path.read_bytes()) if status_path.exists() else {}
+        if not isinstance(report, dict):
+            raise ValueError()
+        if not any(report.get(k) for k in ("cards", "pending", "errors", "managed")):
+            if not any(registry.effective(g) or g.get("budget", {}).get("limit")
+                       for g in registry.load(path).values()):
+                return None
+        timer = command(["systemctl", "is-active", "--quiet", UNIT + ".timer"],
+                        capture_output=True, timeout=3).returncode == 0
+        result = command(["systemctl", "show", "--value", "-p", "Result", UNIT + ".service"],
+                         capture_output=True, text=True, timeout=3)
+        issues = []
+        if not timer:
+            issues.append("таймер неактивен")
+        if result.returncode or result.stdout.strip() != "success":
+            issues.append("проверьте службу")
+        if report.get("errors") or report.get("waiting_since") is not None:
+            issues.append("изменения ещё не применены")
+        stamp = last_success(report)
+        if stamp is None:
+            issues.append("нет успешной сверки")
+        else:
+            if not 0 <= now - stamp <= 300:
+                issues.append("данные устарели или сбиты часы")
+            date = dt.datetime.fromtimestamp(stamp, UTC).strftime("%d.%m.%Y %H:%M:%S UTC")
+        parts = issues.copy()
+        if timer:
+            parts.append("таймер активен")
+        if stamp is not None:
+            parts.append("последняя успешная сверка " + date)
+        return not issues, " · ".join(parts)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError):
+        return False, "не удалось проверить таймер или прочитать результат сверки"
+
+
 def sync(root, command=run):
     path = root / registry.STORE
     report = path.parent/"access-status.json"
@@ -493,6 +539,8 @@ def sync(root, command=run):
                            pending=sorted(removed) if issues or waiting is not None else [])
             if waiting is not None:
                 payload["waiting_since"] = waiting
+            if (issues or waiting is not None) and last_success(old) is not None:
+                payload["last_success"] = last_success(old)
             # Atomic JSON, private to root. Keep the cleanup obligation across crashes.
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
                 tmp.write(json.dumps(payload).encode())

@@ -34,6 +34,33 @@ class Access(unittest.TestCase):
         args = (self.root,op,key or self.a,value)
         return hub.request(*args,hub.request(*args)["confirm"])
 
+    def test_doctor_tracks_last_success_through_failure_and_recovery(self):
+        def system(args, **kw):
+            return subprocess.CompletedProcess(args, 0, stdout="success")
+        def stopped(args, **kw):
+            return subprocess.CompletedProcess(args, 3, stdout="failed")
+        now = 1800000000
+        self.assertIsNone(access.doctor(self.root, now, system))
+        self.apply("pause")
+        self.assertFalse(access.doctor(self.root, now, system)[0])
+        with patch("time.time", return_value=now):
+            access.sync(self.root, lambda *a, **k: "")
+        good, text = access.doctor(self.root, now, system)
+        self.assertTrue(good)
+        self.assertIn("UTC", text)
+        self.assertFalse(access.doctor(self.root, now + 301, system)[0])
+        self.assertIn("таймер неактивен", access.doctor(self.root, now, stopped)[1])
+        with patch("time.time", return_value=now+15), patch.object(access, "firewall", side_effect=ValueError("private")):
+            failed = access.sync(self.root, lambda *a, **k: "")
+        self.assertEqual(failed["last_success"], now)
+        good, text = access.doctor(self.root, now+16, system)
+        self.assertFalse(good)
+        self.assertIn("UTC", text)
+        self.assertNotIn("private", text)
+        with patch("time.time", return_value=now+40):
+            access.sync(self.root, lambda *a, **k: "")
+        self.assertTrue(access.doctor(self.root, now+41, system)[0])
+
     def test_wait_for_xray_is_bounded_and_never_confirms_early(self):
         import json
         self.apply("pause")

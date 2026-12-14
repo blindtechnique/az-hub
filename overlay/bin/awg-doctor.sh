@@ -225,6 +225,24 @@ check_marks() {
 }
 check_marks
 
+if [ -f "$DEST/az_access.py" ] && [ -f "$DEST/az_clients.py" ]; then
+    if access_health="$(python3 -IB - "$DEST" <<'PYACCESS'
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import az_access
+result = az_access.doctor(Path("/"), time.time())
+if result:
+    print(result[1])
+    sys.exit(0 if result[0] else 1)
+PYACCESS
+    )"; then
+        if [ -n "$access_health" ]; then ok "Доступ и квоты · $access_health"; fi
+    else
+        warn "Доступ и квоты · ${access_health:-не удалось получить состояние сверки}"
+    fi
+fi
+
 if [[ -f "$DEST/.vless-tools" && ! -e "$SERVICES" && ! -e "$DEST/.layer-branch" &&
       ! -e "$AWG_DIR/.restore-in-progress" ]]; then
     VL_ONLY=1
