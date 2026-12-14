@@ -11,8 +11,9 @@ import sys
 import time
 
 import az_clients as hub
+import az_console_info as info
 from az_reports import volume
-from az_schedule import BASE, HOURS, LABELS, MODES, configure, slot, status
+from az_schedule import BASE, HOURS, LABELS, MODES, bot_installed, configure, owner_id, slot, status
 
 
 def terminal():
@@ -60,7 +61,11 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
             lines += ["  " + line for line in hint.splitlines()] + [""]
         visible = order
         if interactive:
-            count = max(3, height - len(lines) - 4)
+            # Reserve two footer lines and the final newline. Count actual
+            # wrapped hint lines without charging space for ANSI colours.
+            occupied = sum(max(1, (len(re.sub(r"\x1b\[[0-9;]*m", "", line)) + width - 1) // width)
+                           for line in lines)
+            count = max(3, height - occupied - 3)
             first = max(0, min(len(order) - count, order.index(active) - count // 2))
             visible = order[first:first + count]
         for i in visible:
@@ -72,7 +77,8 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
             else:
                 lines.append("   " + line)
         if interactive:
-            lines += ["  " + rule, paint("  ↑ ↓  Выбор    Enter  Открыть    ←  Назад    " + digits, "2")]
+            nav = "  ↑ ↓  Выбор    Enter  Открыть    ←  Назад    " if width >= 52 else "  ↑↓  Enter  ← Назад  "
+            lines += ["  " + rule, paint(nav + digits, "2")]
         print(("\033[2J\033[H" if interactive else "\n") + "\n".join(lines), flush=True)
 
     if not terminal():
@@ -130,6 +136,9 @@ def access(card):
         return "Квота исчерпана", "31"
     if card.get("access_warning") or card.get("missing"):
         return "Нужна проверка", "33"
+    disabled = rule.get("disabled_modes", [])
+    if disabled:
+        return ("Оба режима отключены", "33") if len(disabled) == 2 else ("Доступ открыт частично", "33")
     return "Без общей блокировки", "32"
 
 
@@ -179,46 +188,17 @@ def recent_activity(root, card):
     return seen
 
 
-def details(card, recent=None):
-    state, color = access(card)
-    lines = [paint("● " + state, "1;" + color),
-             "Срок    " + when(card.get("access", {}).get("until", 0)),
-             "Квота   " + quota(card.get("budget", {}))]
-    if card.get("speed_warning"):
-        lines.append("Проверьте ограничитель скорости")
-    elif card.get("speed"):
-        lines.append("Скорость   " + speed_label(card["speed"]))
-    if card.get("delete_at"):
-        lines.append(paint("Автоудаление всей карточки " + when(card["delete_at"]), "31"))
-    if card.get("description"):
-        lines.append("Описание   " + clean(card["description"]))
-    if card.get("missing"):
-        lines.append(f"Не найдено профилей · {card['missing']}")
-    if card.get("access_warning"):
-        lines.append(paint(clean(card["access_warning"]), "33"))
-    counters = card.get("traffic", {})
-    if counters:
-        lines.append("Трафик   " + "   ".join(arrow + " " + volume(sum(v.get(k, 0) or 0 for v in counters.values()))
-                                               for k, arrow in (("down", "↓"), ("up", "↑"))))
-    for profile in card["profiles"]:
-        traffic = counters.get(profile["ref"], {})
-        active = traffic.get("online", (recent or {}).get(profile["ref"]))
-        dot = paint("●", "32") if active else ("○" if active is False else "·")
-        label = clean(profile["label"])
-        if profile.get("device"):
-            label += " · " + clean(card["devices"][profile["device"]]["label"])
-        if profile.get("certificate_record", "V") != "V":
-            label += " · сертификат недействителен"
-        elif isinstance(profile.get("expires"), int) and profile["expires"]:
-            label += " · срок профиля " + when(profile["expires"])
-        if profile.get("exhausted"):
-            label += " · квота профиля исчерпана"
-        lines.append(f"{dot} {label}")
-    return "\n".join(lines)
-
-
 def confirm(title, text):
     return choose(title, ["Подтвердить"], text, "Отмена", default=0) == 1
+
+
+def approve(title, lines):
+    started = time.monotonic()
+    if not confirm(title, "\n".join(lines)):
+        return False
+    if time.monotonic() - started > 120:
+        raise ValueError("Подтверждение устарело. Откройте план заново.")
+    return True
 
 
 def edit(root, card, op, arg):
@@ -248,11 +228,8 @@ def edit(root, card, op, arg):
                   "Оно будет видно только администраторам."]
     if card["missing"]:
         lines.append("Часть профилей отсутствует. Проверьте применение.")
-    started = time.monotonic()
-    if not confirm(card["name"], "\n".join(lines)):
+    if not approve(card["name"], lines):
         return ""
-    if time.monotonic() - started > 120:
-        raise ValueError("Подтверждение устарело. Откройте план заново.")
     hub.request(root, op, key, arg, plan["confirm"])
     if op == "speed":
         return "Скорость изменена."
@@ -357,6 +334,23 @@ def protocols(root):
     return choices
 
 
+def create_profile(root, name, service, duration="", preset="default"):
+    binary = root / "usr/local/bin"
+    if service == "vless":
+        cmd = [binary / "az-vless", "add", name, "--days", duration or "0"]
+    elif service in ("vanilla", "ovpn"):
+        cmd = ["flock", "-w", "30", root / "run/antizapret-client.lock", root / "root/antizapret/client.sh"]
+        cmd += ["4", name] if service == "vanilla" else ["1", name, duration or "3650"]
+    else:
+        cmd = [binary / "awg-client", "add", name, service]
+        if preset != "default":
+            cmd.extend(["--client-preset", preset])
+        if duration and duration != "0":
+            cmd.extend(["--ttl", duration])
+    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=180)
+
+
 def create(root):
     kind = choose("Новый клиент", ["Постоянный", "Временный"])
     if not kind:
@@ -385,20 +379,11 @@ def create(root):
         description += f"\nДней доступа · {days}\nЧерез 3 дня после истечения удалятся все профили карточки."
     if not confirm("Создать · " + name, description):
         return
-    binary = root / "usr/local/bin"
-    if service == "vless":
-        cmd = [binary / "az-vless", "add", name, "--days", "0"]
-    elif service in ("vanilla", "ovpn"):
-        cmd = ["flock", "-w", "30", root / "run/antizapret-client.lock", root / "root/antizapret/client.sh"]
-        cmd += ["4", name] if service == "vanilla" else ["1", name, "3650"]
-    else:
-        cmd = [binary / "awg-client", "add", name, service]
     before = hub.inspect(root)
     if before["issues"] or any((p["name"] or "").casefold() == name.casefold() for p in before["records"]):
         raise ValueError("Проверьте состав клиентов и состояние профилей перед созданием.")
     try:
-        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=180)
+        create_profile(root, name, service)
         cards = [c for c in hub.request(root, "list")["clients"] if any(p["name"] == name for p in c["profiles"])]
         expected = 2 if service == "vanilla" else 1
         if len(cards) != expected or any(len(c["profiles"]) != 1 or c["profiles"][0]["service"] != service
@@ -426,30 +411,8 @@ def message(exc):
 
 
 def card_menu(root, key):
-    note = ""
-    pos = 1
-    while True:
-        card = hub.request(root, "show", key)
-        actions = ["access", "budget"]
-        options = ["Доступ и срок", "Общая квота"]
-        if card.get("speed") or card.get("speed_unavailable"):
-            actions.append("speed")
-            options.append("Скорость")
-        options += ["Описание", "Обновить"]
-        pos = choose(card["name"], options,
-                     details(card, recent_activity(root, card)) + ("\n" + note if note else ""), "К списку", default=pos)
-        if not pos:
-            return
-        note = ""
-        try:
-            if pos <= len(actions):
-                note = policy(root, card, actions[pos-1])
-            elif pos == len(actions)+1:
-                value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
-                if value:
-                    note = edit(root, card, "describe", "" if value == "-" else value)
-        except ERRORS as exc:
-            note = paint(message(exc), "31")
+    from az_console_card import show
+    show(root, key)
 
 
 def clients(root):
@@ -490,38 +453,172 @@ def clients(root):
             page += 1 if action == "Следующая страница" else -1
 
 
-def console(tasks, root=Path("/")):
+def uninstall_menu(base):
+    # Use the same entry point as az-hub --uninstall, including its TTY,
+    # backup and confirmation checks. Never pass a confirmation on stdin.
+    launcher = (Path(__file__).resolve().with_name("az_schedule.py")
+                if base == BASE else base / "az_schedule.py")
+    command = ["/usr/bin/python3", "-IB", launcher, "--uninstall"]
+    while True:
+        action = choose("Удаление AZ Hub", ["Посмотреть план", "Создать копии и перейти к подтверждению"],
+                        "Штатный AntiZapret и его клиенты сохранятся.\n"
+                        "Бот, страницы и туннели AZ Hub прекратят работу.\n"
+                        "При перезапуске OpenVPN связь ненадолго прервётся.", colors={2: "31"})
+        if not action:
+            return False
+        if action == 1:
+            subprocess.run([*command, "--plan"], check=True)
+            input("\n  Enter  ·  К выбору действия ")
+            continue
+        if not sys.stdin.isatty():
+            raise ValueError("Для удаления откройте интерактивный терминал.")
+        installed = base / "az_schedule.py"
+        was_installed = installed.is_file()
+        result = subprocess.run(command)
+        # Do not redraw a console that has just been uninstalled.
+        if was_installed and not installed.exists():
+            return True
+        if result.returncode:
+            raise ValueError("Удаление остановлено. Проверьте сообщение выше.")
+        input("\n  Enter  ·  Главное меню ")
+        return False
+
+
+def service_summary(groups):
+    if not groups:
+        return "Службы  ·  статус недоступен"
+    shown = []
+    for label, rows in groups.items():
+        note, color = info.state(rows)
+        if label not in ("AntiZapret", "VLESS", "WG / AWG 1.5", "OpenVPN") and not label.startswith("AWG ") and color == "32":
+            continue
+        shown.append(("● " + label + (" · " + note if color != "32" else ""), color))
+    if not shown:
+        return paint("● Службы работают", "32")
+    width = max(20, shutil.get_terminal_size((80, 24)).columns - 5)
+    lines = []
+    size = 0
+    for part, color in shown:
+        if not lines or size + 3 + len(part) > width:
+            lines.append("")
+            size = 0
+        if size:
+            lines[-1] += "   "
+            size += 3
+        lines[-1] += paint(part, color)
+        size += len(part)
+    return "\n".join(lines)
+
+
+def dashboard(root):
+    return "\n".join((service_summary(info.units(root)), info.clients(root)))
+
+
+def components(root):
+    from az_console_components import show
+    show(root)
+
+
+def information(root):
+    pos = 1
+    while True:
+        lines = [clean(line) for line in info.server(root)]
+        lines.extend(("", info.clients(root), "Активность за последние 3 минуты"))
+        pos = choose("Сервер · " + info.version(root), ["Обновить", "Компоненты"],
+                     "\n".join(lines), default=pos)
+        if not pos:
+            return
+        if pos == 2:
+            components(root)
+
+
+def schedule_menu(tasks, base, kind, root):
+    if kind == "report":
+        if not bot_installed(root):
+            return
+        owner = owner_id(base)
+    modes = ["daily", "weekly", "monthly" if kind == "vps" else "both", "off"]
+    note = "Хранить 7 последних комплектов на VPS" if kind == "vps" else "Отправлять только владельцу в Telegram"
+    n = choose(LABELS[kind], [MODES[m] for m in modes],
+               f"{tasks.describe(kind, 0) if kind == 'vps' else status(tasks, base)}\n{note} · {HOURS[kind]:02}:00 UTC", default=0)
+    if n:
+        if kind == "report" and (not bot_installed(root) or owner_id(base) != owner):
+            raise ValueError("Настройки бота изменились. Откройте меню заново.")
+        configure(tasks, base, kind, modes[n-1])
+
+
+def reports(tasks, base, root):
     from az_reports import report
+    pos = 1
+    while True:
+        installed = bot_installed(root)
+        rows = ["За вчера", "За прошлую неделю"]
+        if installed:
+            rows.append("Расписание владельца")
+        pos = choose("Отчёты", rows, status(tasks, base) if installed else "Просмотр на сервере", default=pos)
+        if not pos:
+            return
+        if pos == 3:
+            schedule_menu(tasks, base, "report", root)
+        else:
+            period = "daily" if pos == 1 else "weekly"
+            stamp = slot("report", period, time.time() + HOURS["report"] * 3600)
+            print(report(tasks, period, stamp, root))
+            input("\n  Enter  ·  К отчётам ")
+
+
+def console(tasks, root=Path("/")):
     base = root / BASE.relative_to("/")
     pos = 1
     while True:
-        pos = choose("Управление", ["Клиенты", "Диагностика", "Создать полный бэкап",
-                     "Расписание копий на VPS", "Отчёты владельцу", "Отчёт за вчера",
-                     "Отчёт за прошлую неделю"], status(tasks, base), "Выход", default=pos)
+        rows = ["Клиенты", "Информация о сервере", "Диагностика",
+                "Компоненты", "Отчёты", "Создать полный бэкап", "Расписание копий на VPS",
+                "Удалить AZ Hub", "Обновление и канал", "Восстановить из архива"]
+        if bot_installed(root):
+            rows.append("Telegram · администраторы и уведомления")
+        pos = choose(info.version(root), rows, dashboard(root), "Выход", default=pos, colors={8: "31"})
         if not pos:
             return
         try:
             if pos == 1:
                 clients(root)
-                continue
-            if pos == 2:
-                subprocess.run([root / "usr/local/bin/awg-doctor"], check=True)
+            elif pos == 2:
+                information(root)
             elif pos == 3:
+                subprocess.run([root / "usr/local/bin/awg-doctor"], check=True)
+                input("\n  Enter  ·  Главное меню ")
+            elif pos == 4:
+                components(root)
+            elif pos == 5:
+                reports(tasks, base, root)
+            elif pos == 6:
                 if not confirm("Создать оба архива и restore.txt", "Архивы содержат приватные ключи."):
                     continue
                 subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
-            elif pos in (4, 5):
-                kind = "vps" if pos == 4 else "report"
-                modes = ["daily", "weekly", "monthly" if pos == 4 else "both", "off"]
-                note = "Хранить 7 последних комплектов на VPS" if pos == 4 else "Отправлять только владельцу в Telegram"
-                n = choose(LABELS[kind], [MODES[m] for m in modes], f"{note} · {HOURS[kind]:02}:00 UTC", default=0)
-                if n:
-                    configure(tasks, base, kind, modes[n - 1])
-                continue
-            else:
-                period = "daily" if pos == 6 else "weekly"
-                stamp = slot("report", period, time.time() + HOURS["report"] * 3600)
-                print(report(tasks, period, stamp, root))
+                input("\n  Enter  ·  Главное меню ")
+            elif pos == 7:
+                schedule_menu(tasks, base, "vps", root)
+            elif pos == 8 and uninstall_menu(base):
+                return
+            elif pos in (9, 10, 11):
+                # Keep the same stdin buffer for arrow keys and numbered input over SSH.
+                package = base / "components.pyz"
+                modules = [str(package / d) for d in ("overlay/bin", "bot")]
+                sys.path[:0] = modules
+                try:
+                    if pos == 11:
+                        if bot_installed(root):
+                            import az_console_telegram
+                            az_console_telegram.menu(root, tasks)
+                        continue
+                    action = "update" if pos == 9 else "restore"
+                    import az_console_maintenance
+                    if az_console_maintenance.main([action]) == 10:
+                        return
+                except ImportError as exc:
+                    raise ValueError("Проверьте установку компонентов AZ Hub.") from exc
+                finally:
+                    del sys.path[:len(modules)]
         except ERRORS as exc:
             print(paint(message(exc), "31"))
-        input("\n  Enter  ·  Главное меню ")
+            input("\n  Enter  ·  Главное меню ")

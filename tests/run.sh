@@ -70,6 +70,7 @@ if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile �
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
 run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py
+run "Безопасное удаление AZ Hub" "$PY" tests/test_uninstall.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
@@ -87,6 +88,8 @@ run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_back
 run "AZ Hub: расписания, отчёты и консоль" "$PY" tests/test_schedules.py
 run "AZ Hub: личные уведомления и права" "$PY" tests/test_notifications.py
 run "AZ Hub: управление клиентами через SSH и навигация в терминале" "$PY" tests/test_console.py
+run "AZ Hub: каналы обновлений и восстановление из консоли" "$PY" tests/test_console_maintenance.py
+run "AZ Hub: Telegram в консоли только с установленным ботом" "$PY" tests/test_console_telegram.py
 run "Xray: сравнение ревизий и уведомления без сетевых запросов" "$PY" tests/test_xray_watch.py
 run "AZ Hub: права общей страницы и выдача файлов" "$PY" tests/test_hub_share.py
 if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then

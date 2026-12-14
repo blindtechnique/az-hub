@@ -206,6 +206,42 @@ class PageSetup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.managed_site(base,legacy+b"# manual\n")
 
+    def test_disable_home_preserves_vless_443_and_subscription_site(self):
+        style = p.page_style
+        host = "test.example"
+        for mode in ("off", "on", "keep", "only", "tls-only"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                front = root/"az-hub-public.conf"
+                site = root/"az-tls.conf"
+                home = root/"public.html"
+                config = root/"appearance.json"
+                state = root/"state.json"
+                marker = root/"page.json"
+                marker.write_text(json.dumps(dict(base="https://test.example:8443/connect", managed=True)))
+                (root/"page_style.py").touch()
+                gateway = "on" if mode == "tls-only" else mode
+                state.write_text(json.dumps(dict(port=0 if mode=="tls-only" else 443,
+                                                 shared_443=gateway, tls_port=8443, sni="other.test")))
+                original = p.https.render(host, [8443], 8443, "10.20.0.2:14445")
+                published = p.https.shared_config(original, host, "10.20.0.2:14445", gateway)
+                site.write_bytes(published)
+                inode = site.stat().st_ino
+                front.write_bytes(style.shared_site(host))
+                home.write_bytes(b"index")
+                old = dict(style.DEFAULT, public=True, site="home.html")
+                config.write_bytes(style.encode(old))
+                with patch.multiple(style, CONFIG=config, VLESS=state, HOME=home, SITE=site, FRONT=front), \
+                        patch.object(style, "command") as command:
+                    result = style.action(dict(key="public",value=False,apply=True,revision=style.revision(old)))
+                self.assertFalse(result["settings"]["public"])
+                self.assertFalse(home.exists())
+                self.assertFalse(front.exists())
+                self.assertEqual(site.read_bytes(),published)
+                self.assertEqual(site.stat().st_ino,inode)
+                self.assertEqual([x.args for x in command.call_args_list],
+                                 [("nginx","-t"),("systemctl","reload","nginx")])
+
     def test_first_default_and_decline_are_persistent(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
             policy = Path(folder)/"page.json"

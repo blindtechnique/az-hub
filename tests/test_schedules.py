@@ -210,10 +210,18 @@ class Cases(unittest.TestCase):
     def test_vps_independent_and_cli(self):
         with patch.object(schedule.time, "time", return_value=self.start), contextlib.redirect_stdout(io.StringIO()):
             schedule.main(["--schedule", "vps", "daily"], self.root)
+            with self.assertRaisesRegex(ValueError, "Telegram"):
+                schedule.main(["--schedule", "report", "both"], self.root)
+            unit = self.root / "etc/systemd/system/awg-bot.service"
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.touch()
+            (self.base / "bot").mkdir(exist_ok=True)
+            (self.base / "bot/awg_bot.py").touch()
+            (self.base / "bot.env").write_text("AWG_BOT_ADMINS=42,99\nAWG_BOT_TOKEN=42:offline\n")
             schedule.main(["--schedule", "report", "both"], self.root)
             with self.assertRaises(ValueError):
                 schedule.main(["--schedule", "report", "monthly"], self.root)
-            with patch("builtins.input", side_effect=["x", "4", "2", "5", "4", "1", "0", "6", "", "0"]):
+            with patch("builtins.input", side_effect=["x", "7", "2", "5", "3", "4", "0", "1", "0", "5", "1", "", "0", "0"]):
                 schedule.main(["--menu"], self.root)
         self.assertIn("понедельникам", self.tasks.describe("vps", 0))
         self.assertEqual(self.tasks.describe("report", 42), "Выключено")

@@ -12,8 +12,9 @@ from urllib.parse import urlsplit
 
 from client_card import card_bytes, remaining_text
 
+from telegram_store import DEFAULT_REMAINING
+
 DAY = 86400
-DEFAULT_REMAINING = 10
 
 
 def utc(when):

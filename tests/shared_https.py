@@ -196,10 +196,18 @@ def exercise(tmp, install, args, ctl, run, fails, sessions, app_dns):
         for check in sessions:
             check()
         print("Shared 443, old and new TLS, live TCP REALITY, website and AWG OK")
+        # Test both continuing streams and fresh connections to the same 443 entry.
+        # A working subscription alone does not establish that the tunnels survived.
         public(False)
         assert get("https://direct.test/", True) == "404"
+        for stream, port in ((live[-3], 10833), (live[-1], 10835)):
+            exchange(stream, profiles.addr(c, "vpn"))
+            with contextlib.ExitStack() as fresh:
+                hold(fresh, port, profiles.addr(c, "vpn"))
         assert get(new) == get(old)
         public(True)
+        for stream in (live[-3], live[-1]):
+            exchange(stream, profiles.addr(c, "vpn"))
         fails(ctl, "settings", "--sni", host, "--yes")
         switch("only")
         assert get(new)
@@ -265,7 +273,7 @@ def exercise(tmp, install, args, ctl, run, fails, sessions, app_dns):
         assert "realitySettings" not in json.dumps(profile)
         assert get(grouped) == get(grouped.replace("direct.test/", "direct.test:19443/"))
         fails(ctl, "export", "secure", "--tcp")
-        connect(export("--xhttp-tls"), 10843)
+        tls_stream = connect(export("--xhttp-tls"), 10843)
         # A request with the old foreign SNI must not obtain the REALITY target certificate.
         import ssl
         ctx = ssl.create_default_context(cafile=str(tmp/"cert"))
@@ -275,7 +283,11 @@ def exercise(tmp, install, args, ctl, run, fails, sessions, app_dns):
                 assert ("DNS", host) in sock.getpeercert()["subjectAltName"]
         public(False)
         assert get("https://direct.test/", True) == "404"
+        exchange(tls_stream, profiles.addr(c, "vpn"))
+        with contextlib.ExitStack() as fresh:
+            hold(fresh, 10843, profiles.addr(c, "vpn"))
         public(True)
+        exchange(tls_stream, profiles.addr(c, "vpn"))
         run(ctl, "doctor")
         for check in sessions:
             check()

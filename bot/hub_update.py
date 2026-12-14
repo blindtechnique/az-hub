@@ -201,6 +201,29 @@ def stable_target(current, *, switching=False):
     return tag, sha, "update" if status == "ahead" else "newer"
 
 
+def discover(dest, branch, run, target=None):
+    info = inventory(dest, branch)
+    heads, tags = refs(run)
+    target = target or branch
+    if target == "main":
+        tag, sha, info["stable"] = stable_target(info["rev"], switching=branch != "main")
+        heads["main"] = sha
+        tags[sha] = tag[1:]
+    sha = heads.get(target)
+    if sha:
+        current = info["rev"]
+        same = target == branch and bool(re.fullmatch("[a-f0-9]{7,40}", current)) and sha.startswith(current)
+        available = display_version(sha, tags, target)
+        installed = available if same else display_version(current, tags, branch)
+        if not same and installed == available and available.endswith(" UTC"):
+            installed += " · " + current[:7]
+            available += " · " + sha[:7]
+        if info.get("stable") == "newer":
+            installed = "сборка после " + available
+        info.update(installed=installed, available=available)
+    return info, heads, tags
+
+
 if __name__ == "__main__":
     import sys
     try:

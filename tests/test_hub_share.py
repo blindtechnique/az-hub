@@ -57,6 +57,62 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_console_page_address_and_export_policy(self):
+        import az_console as ui
+        import az_console_delivery as delivery
+        import az_console_files as files
+        import contextlib
+        import io
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        def perform(fn, keys):
+            with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect=keys.split()):
+                card = self.call("show")
+                fn(self.root, card, *([] if fn == delivery.page else [card["profiles"][0]]))
+            self.assertNotIn("https://", out.getvalue())
+            self.assertNotIn("PrivateKey", out.getvalue())
+
+        perform(delivery.page, "1 2 0")
+        self.assertFalse(self.call("show")["shared"])
+        perform(delivery.page, "1 2 1 0")
+        address = self.call("link")["url"]
+        token = address.split("/")[-1]
+        resolve = lambda value: share.resolve(self.root, value, standalone=True)
+        self.assertTrue(resolve(token))
+        perform(delivery.page, "2 1 2 1 1 0")
+        self.assertEqual(self.call("link")["url"], address)
+        perform(delivery.page, "2 1 2 2 1 0")
+        self.assertIsNone(resolve(token))
+        new = self.call("link")["url"].split("/")[-1]
+        self.assertTrue(resolve(new))
+        perform(delivery.policy, "2 3 0")
+        self.assertTrue(resolve(new))
+        perform(delivery.policy, "2 3 1")
+        self.assertIsNone(resolve(new))
+        perform(files.local_file, "1 1 0")
+        path, = (self.root / "root").glob("az-hub-*/*.conf")
+        self.assertEqual(path.read_bytes(), self.wg.read_bytes())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIsNone(resolve(new))
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="8 3 1 0".split()):
+            ui.card_menu(self.root, self.id)
+        self.assertIn("Ссылка отозвана", out.getvalue())
+        self.assertFalse(self.call("show")["shared"])
+
+    def test_console_stale_selection_and_changed_key(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        old = self.call("show")
+        token = self.issue()
+        with patch("az_console.choose", side_effect=[1, 2, 1]), self.assertRaises(ValueError):
+            delivery.page(self.root, old)
+        self.assertTrue(self.call("link")["url"].endswith(token))
+        card = self.call("show")
+        self.wg.write_text(self.raw.replace("PrivateKey", "NotTheKey"))
+        with self.assertRaises(ValueError):
+            files.local_file(self.root, card, card["profiles"][0])
+        self.assertFalse(list((self.root / "root").glob("az-hub-*")))
+
     def test_pause_keeps_original_page_and_download(self):
         token = self.issue()
         group = hub.load(self.root/hub.STORE)[self.id]

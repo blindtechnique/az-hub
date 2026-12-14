@@ -5,19 +5,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import html
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
 import sys
-import tempfile
 import time
 
 from aiogram.exceptions import TelegramAPIError
 from bot_keyboard import back, kb
 import bot_schedule
 import bot_updates
-import hub_update
+from telegram_store import persist as _persist
 
 
 _changes = asyncio.Lock()
@@ -66,80 +64,6 @@ def install_guards(dp, bot, is_admin):
     dp.message.middleware(inbound)
     dp.callback_query.middleware(inbound)
     bot.session.middleware(outbound)
-
-
-def _persist(root, owner, admins, actor, target, add):
-    """The first configured ID is the owner. Keep the installer's fallback in sync."""
-    managers = hub_update.managers(root, owner, admins)
-    if actor not in managers or actor == target or target == owner or not 0 < target < 2**52:
-        raise ValueError("Недопустимый администратор")
-    role = add in ("promote", "demote")
-    if role and (target not in admins or (target in managers) == (add == "promote")):
-        raise ValueError("Роль уже изменилась. Откройте список заново")
-    if not role and (target in admins) == add:
-        raise ValueError("Список уже изменился")
-    if not role and type(add) is not bool:
-        raise ValueError("Недопустимая роль")
-    updated = admins | {target} if add else admins - {target}
-    value = ",".join(map(str, [owner, *sorted(updated - {owner})]))
-    config = root / "bot.env"
-    state = root / "install-state.env"
-    field = re.compile(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]*)\1$""")
-    changes = []
-    for path in (state, config):
-        if path.is_symlink():
-            raise ValueError("Проверьте файлы установки через SSH")
-        if path == state and not path.exists():
-            continue
-        original = path.read_text()
-        if path == state and "AWG_BOT_ADMINS=" not in original:
-            continue
-        matches = field.findall(original)
-        if len(matches) != 1 or original.count("AWG_BOT_ADMINS=") != 1:
-            raise ValueError("Проверьте список администраторов через SSH")
-        raw_ids = matches[0][1]
-        # A component-only installation may leave the installer fallback empty.
-        if path != state or raw_ids:
-            ids = [int(x) for x in raw_ids.split(",") if x.strip()]
-            if not ids or ids[0] != owner or set(ids) != admins:
-                raise ValueError("Список изменён вне бота. Проверьте настройки через SSH")
-        changes.append((path, original, field.sub(lambda m: "AWG_BOT_ADMINS=" + m[1] + value + m[1], original)))
-
-    # A new grant must never inherit powers from a prior membership.
-    delegated = managers - {owner, target}
-    if add == "promote":
-        delegated.add(target)
-    path = root / ".bot-superadmins.json"
-    if path.is_symlink():
-        raise ValueError("Проверьте файл ролей")
-    if role or path.exists():
-        bot_updates.write_json(path, dict(owner=owner, ids=sorted(delegated)))
-    if role:
-        return None
-
-    def write_private(path, content):
-        tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-        try:
-            with tmp as f:
-                f.write(content.encode())
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
-
-    done = []
-    try:
-        for path, original, new in changes:
-            if path.read_text() != original:
-                raise ValueError("Файл настроек изменился. Откройте список заново")
-            write_private(path, new)
-            done.append((path, original))
-    except Exception:
-        for path, original in reversed(done):
-            write_private(path, original)
-        raise
-    return value
 
 
 async def change(root, owner, admins, actor, target, add, *, dp, bot, archives, edits):

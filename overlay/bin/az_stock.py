@@ -115,7 +115,37 @@ def stage(home, store, file, *, plan=False):
     return digest
 
 
-def restore(home, store, lock, digest):
+def check_profiles(archive, root=Path("/")):
+    """Compare protected material, including revoked certificates, without extracting hooks."""
+    pki = root / "etc/openvpn/easyrsa3/pki"
+    expected = {"wireguard/" + name: root / "etc/wireguard" / name
+                for name in ("antizapret.conf", "vpn.conf", "key")}
+    for name in ("ca.crt", "index.txt", "serial"):
+        expected["easyrsa3/pki/" + name] = pki / name
+    prefixes = ("easyrsa3/pki/issued/", "easyrsa3/pki/private/")
+    for prefix in prefixes:
+        for path in (root / "etc/openvpn" / prefix).iterdir():
+            expected[prefix + path.name] = path
+    with tarfile.open(archive, "r:gz") as tar:
+        seen = set()
+        for item in tar:
+            name = item.name
+            if name not in expected and not name.startswith(prefixes):
+                continue
+            if name in seen or name not in expected or not item.isfile():
+                raise ValueError("В архиве другой состав ключей или сертификатов")
+            path = expected[name]
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
+                raise ValueError("Архив изменит штатные профили или удостоверяющий центр")
+            with tar.extractfile(item) as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != checksum(path):
+                    raise ValueError("Архив изменит штатные профили или удостоверяющий центр")
+            seen.add(name)
+        if seen != set(expected) or not REQUIRED <= seen:
+            raise ValueError("Не все действующие ключи и сертификаты присутствуют в архиве")
+
+
+def restore(home, store, lock, digest, *, preserve=False):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Неверная сумма")
     src = store / ("stock-restore-" + digest + ".tar.gz")
@@ -126,6 +156,8 @@ def restore(home, store, lock, digest):
     with lock.open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check_target(home)
+        if preserve:
+            check_profiles(src)
         target = home / ("backup-" + digest + ".tar.gz")
         with target.open("xb") as dst, src.open("rb") as inp:
             shutil.copyfileobj(inp, dst)
@@ -147,6 +179,18 @@ if __name__ == "__main__":
             sys.exit(0)
         if len(sys.argv) == 3 and sys.argv[1] == "restore":
             restore(home, store, lock, sys.argv[2])
+            sys.exit(0)
+        if len(sys.argv) == 3 and sys.argv[1] in ("restore-safe", "restore-pair"):
+            with Path("/run/az-hub-components.lock").open("a") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+                if Path("/var/lib/az-hub/update/pending.json").exists():
+                    raise ValueError("Сначала завершите обновление AZ Hub")
+                restore(home, store, lock, sys.argv[2], preserve=True)
+                if sys.argv[1] == "restore-pair":
+                    with (store / ".console-resume/stock-ok").open("x") as done:
+                        done.write(sys.argv[2])
+                        done.flush()
+                        os.fsync(done.fileno())
             sys.exit(0)
         if len(sys.argv) != 1:
             raise ValueError("Неизвестная операция")

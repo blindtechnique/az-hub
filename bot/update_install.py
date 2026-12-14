@@ -23,6 +23,14 @@ BOT_UNIT = Path("/etc/systemd/system/awg-bot.service")
 lock_fd = None
 
 
+class ConsolePlan(dict):
+    """Only the local root entry point constructs this type. Bot JSON is always a plain dict."""
+
+
+def bot_expected(plan):
+    return not isinstance(plan, ConsolePlan) or plan["bot"]
+
+
 class Undo(list):
     journal = None
 
@@ -47,15 +55,19 @@ def verify_plan(plan):
     current = hub.inventory(hub.DEST, plan["branch"])
     require(current["fingerprint"] == plan["fingerprint"], "Состав установки изменился")
     verify_admin(plan)
-    require(BOT_UNIT.is_file(), "Нет установленной службы бота")
+    require(BOT_UNIT.is_file() == bot_expected(plan), "Изменилась установка бота")
     if hub.STATE.exists() != hub.CURRENT.is_symlink():
         raise ValueError("Неполная установка VLESS")
     if hub.PAGE.exists() and page_configured() and not (hub.APP / "page_server.py").is_file():
         raise ValueError("Неполная установка страницы")
-    command("systemctl", "is-active", "--quiet", "awg-bot")
+    if bot_expected(plan):
+        command("systemctl", "is-active", "--quiet", "awg-bot")
 
 
 def verify_admin(plan):
+    if isinstance(plan, ConsolePlan):
+        require(os.geteuid() == 0 and BOT_UNIT.is_file() == plan["bot"], "Проверьте права и установку бота")
+        return
     text = (hub.DEST / "bot.env").read_text()
     matches = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
     require(len(matches) == 1, "Проверьте администраторов")
@@ -219,7 +231,7 @@ def management(repo, plan, work, journal=None, page=None):
         deploy = tools.deploy
 
         def guarded(files, start, existing):
-            require(existing and not start, "Изменились настройки бота")
+            require(existing == bot_expected(plan) and not start, "Изменились настройки бота")
             # Only links created by deploy may be removed again. The stats
             # database itself must never be restored from an old snapshot.
             links = {str(tools.BIN / name): str(tools.DEST / target)
@@ -264,7 +276,7 @@ def transaction(repo, work, plan, report, module, page, status=None):
         folder = backup(repo)
         verify_plan(plan)
         if status is not None:
-            undo.journal = recovery.Journal.arm(plan, status, folder, hub.AWG.exists())
+            undo.journal = recovery.Journal.arm(plan, status, folder, hub.AWG.exists(), bot=bot_expected(plan))
         if hub.STATE.exists():
             step = "vless"
             if undo.journal:
@@ -303,7 +315,8 @@ def transaction(repo, work, plan, report, module, page, status=None):
                 failed = True
         if undo or step == "tools":
             try:
-                command("systemctl", "is-active", "--quiet", "awg-bot")
+                if bot_expected(plan):
+                    command("systemctl", "is-active", "--quiet", "awg-bot")
                 if hub.STATE.exists():
                     check_vless()
                 if hub.PAGE.exists() and page_configured():
@@ -354,6 +367,8 @@ def main(plan, status):
                 return 3
             if sp.run(["systemctl", "is-active", "--quiet", "az-hub-component"]).returncode == 0:
                 raise BlockingIOError
+            if isinstance(plan, ConsolePlan):
+                report("checkout")
             work = Path(tmp)
             repo = work / "repo"
             verify_plan(plan)

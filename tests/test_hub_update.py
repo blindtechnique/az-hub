@@ -545,6 +545,13 @@ class InterruptedUpdate(unittest.TestCase):
     def phase(self):
         return json.loads(self.status.read_bytes())["phase"]
 
+    def test_rollback_without_bot_does_not_start_or_require_it(self):
+        self.journal.save(standalone=True, timer=["enabled", "active"], links={}, bot=False)
+        recovery.main(True)
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.path.read_bytes(), b"old")
+        self.assertFalse(any("awg-bot" in call.args for call in recovery.run.call_args_list))
+
     def test_wait_for_locks_and_awg_then_restore_once(self):
         with recovery.LOCK.open("a") as locked:
             fcntl.flock(locked, fcntl.LOCK_EX)

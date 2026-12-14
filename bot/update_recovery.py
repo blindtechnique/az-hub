@@ -131,7 +131,7 @@ class Journal:
         self.data = data
 
     @classmethod
-    def arm(cls, plan, status, backup, awg):
+    def arm(cls, plan, status, backup, awg, *, bot=True):
         ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
         validate_root()
         check(not pending(), "Сначала завершите восстановление AZ Hub")
@@ -141,7 +141,7 @@ class Journal:
         (ROOT / "manual").unlink(missing_ok=True)
         receipt = ROOT / ("awg-" + secrets.token_hex(12) + ".json")
         journal = cls(dict(target=plan["target"], sha=plan["sha"], status=str(status),
-                           backup=str(backup), awg=awg, receipt=str(receipt), files={},
+                           backup=str(backup), bot=bot, awg=awg, receipt=str(receipt), files={},
                            step="backup", managed=False))
         journal.save()
         return journal
@@ -221,7 +221,7 @@ def restore_files(data):
     if data["managed"]:
         run("nginx", "-t")
         run("systemctl", "reload", "nginx")
-    if data.get("standalone"):
+    if data.get("standalone") and data.get("bot", True):
         run("systemctl", "restart", "awg-bot")
 
 
@@ -277,7 +277,8 @@ def recover(automatic):
             run("/usr/local/bin/az-vless", "doctor", stdout=sp.DEVNULL, timeout=120)
         if data.get("page"):
             run("systemctl", "is-active", "--quiet", SOCKET)
-        run("systemctl", "is-active", "--quiet", "awg-bot")
+        if data.get("bot", True):
+            run("systemctl", "is-active", "--quiet", "awg-bot")
         journal.report("ok" if done else "rolled_back")
     except Exception:
         atomic(ROOT / "manual", b"1")

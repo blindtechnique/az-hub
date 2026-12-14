@@ -143,18 +143,7 @@ def sync_dir(folder):
         os.close(fd)
 
 
-def arm(target, before, protected):
-    # Freeze the *local* recovery code. Never execute scripts supplied by an imported archive.
-    for directory in (BIN, BIN.parent / "obfuscation"):
-        out = JOURNAL / directory.name
-        out.mkdir(exist_ok=True)
-        sources = {p.name: p for p in directory.iterdir() if p.suffix in (".py", ".sh")}
-        for old in out.iterdir():
-            if old.suffix in (".py", ".sh") and old.name not in sources:
-                old.unlink()
-        for name, src in sources.items():
-            archive.atomic(out / name, src.read_bytes())
-        sync_dir(out)
+def recovery_units():
     service = f"""[Unit]
 Description=Recover interrupted {PROJECT_ID} update
 After=network-online.target
@@ -178,6 +167,22 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 """
+    return service, timer
+
+
+def arm(target, before, protected):
+    # Freeze the *local* recovery code. Never execute scripts supplied by an imported archive.
+    for directory in (BIN, BIN.parent / "obfuscation"):
+        out = JOURNAL / directory.name
+        out.mkdir(exist_ok=True)
+        sources = {p.name: p for p in directory.iterdir() if p.suffix in (".py", ".sh")}
+        for old in out.iterdir():
+            if old.suffix in (".py", ".sh") and old.name not in sources:
+                old.unlink()
+        for name, src in sources.items():
+            archive.atomic(out / name, src.read_bytes())
+        sync_dir(out)
+    service, timer = recovery_units()
     for suffix, content in ((".service", service), (".timer", timer)):
         path = rollback.SYSTEM / (WATCH + suffix)
         check(not path.is_symlink() and (not path.exists() or

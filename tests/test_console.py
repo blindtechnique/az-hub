@@ -45,6 +45,74 @@ class Console(unittest.TestCase):
     def card(self):
         return hub.request(self.root, "show", self.key)
 
+    def test_delivery_vless_hwid_and_files(self):
+        import az_console_files as files
+        import az_console_delivery as delivery
+        (self.root / "root").mkdir()
+        card = self.card()
+        row, = card["profiles"]
+        args = self.root, card, row
+        state = dict(page_policy=[["happ","v2rayng","singbox"],True], hwid=True, tcp=True,
+                     enabled_modes=["az"], pages=True, file_transports=["tcp","tls"])
+        with patch.object(files, "info", return_value=state), patch.object(files, "vless") as cmd:
+            cmd.return_value = {"happ":"https://example.org/secret"}
+            with patch("builtins.input", side_effect=["1","0"]):
+                files.subscriptions(*args)
+            cmd.assert_called_once_with(self.root,"subscriptions","one","--app","happ","--access","az")
+            self.assertNotIn("v2rayNG", sys.stdout.getvalue())
+            self.assertNotIn("secret", sys.stdout.getvalue())
+            state["page_policy"] = [["happ"],False]
+            cmd.return_value = {"sample": "private"}
+            with patch("builtins.input", side_effect=["2","3","1","0"]):
+                files.vless_file(*args)
+            cmd.assert_called_with(self.root,"export","one","--xhttp-tls","--file-app","v2rayng","--mode","az")
+            path, = (self.root / "root").glob("az-hub-*/az-tls-v2rayng-one.json")
+            self.assertEqual(json.loads(path.read_bytes()), cmd.return_value)
+            self.assertNotIn("private", sys.stdout.getvalue())
+        with patch.object(delivery,"info",return_value=state), patch.object(delivery,"vless") as cmd:
+            with patch("builtins.input",side_effect=["1","2","5"]), self.assertRaises(ValueError):
+                delivery.policy(*args)
+            cmd.assert_not_called()
+
+    def test_delivery_cannot_overwrite_and_rejects_bad_addresses(self):
+        import az_console_files as files
+        (self.root/"root").mkdir()
+        path = files.save(self.root,"profile.conf",b"old")
+        second = files.save(self.root,"profile.conf",b"new")
+        self.assertNotEqual(path,second)
+        self.assertEqual(path.read_bytes(),b"old")
+        for name in ("../profile", "/path", "line\n", "a/b"):
+            with self.assertRaises(ValueError):
+                files.save(self.root,name,b"x")
+        for url in (None, "http://example.org", "https://example.org/\033[2J"):
+            with self.assertRaises(ValueError):
+                files.link(self.root,"test",url)
+
+    def test_qr_terminal_and_png(self):
+        import az_console_files as files
+        import shutil
+        import importlib.util
+        if not any(importlib.util.find_spec(m) for m in ("segno", "qrcode")):
+            self.skipTest("Нужна библиотека QR")
+        url = "https://example.org/connect/" + "a"*64
+        matrix, png = files.qr(url)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        with patch("shutil.get_terminal_size",return_value=(40,12)):
+            self.assertIn("PNG",files.display(matrix))
+        with patch("shutil.get_terminal_size",return_value=(120,48)), patch("builtins.input",return_value=""):
+            self.assertEqual(files.display(matrix),"")
+        rows = sys.stdout.getvalue().splitlines()
+        self.assertEqual(len(rows),(len(matrix)+1)//2)
+        for i,line in enumerate(rows):
+            for j,c in enumerate(line):
+                self.assertEqual(" ▀▄█".index(c) & 1, matrix[2*i][j])
+                if 2*i+1 < len(matrix):
+                    self.assertEqual(" ▀▄█".index(c) >> 1, matrix[2*i+1][j])
+        if shutil.which("zbarimg"):
+            decoded = subprocess.run(["zbarimg","-q","--raw","-"],input=png,capture_output=True,check=True)
+            self.assertEqual(decoded.stdout.strip().decode(),url)
+        self.assertIsNone(files.qr("x"*5000))
+
     def test_confirm_cancel_pause_extend_and_manual_quota(self):
         old = self.v.read_bytes()
         with patch("builtins.input", side_effect=["2", "0"]):
@@ -107,7 +175,7 @@ class Console(unittest.TestCase):
         card = hub.request(self.root, "show", key)
         self.assertTrue(card["temporary"])
         self.assertEqual(card["delete_at"],card["access"]["until"]+3*86400)
-        with patch("builtins.input", side_effect=["3","NEW","1","3","secret","1","0","0"]):
+        with patch("builtins.input", side_effect=["3","NEW","1","7","secret","1","0","0"]):
             ui.clients(self.root)
         self.assertEqual(hub.request(self.root, "show", key)["description"], "secret")
         self.assertFalse(hub.request(self.root, "show", key)["public"])
@@ -116,6 +184,359 @@ class Console(unittest.TestCase):
             ui.create(self.root)
         with patch("builtins.input", side_effect=["1","--help"]), self.assertRaises(ValueError):
             ui.create(self.root)
+
+    def test_dashboard_counts_people_and_ignores_stale_credentials(self):
+        wg = self.root / "etc/wireguard/antizapret.conf"
+        wg.parent.mkdir()
+        wg.write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
+        data = hub.inspect(self.root, with_peer_keys=True)
+        profiles = {p["source"]: p for p in data["records"]}
+        uid = profiles["vless"]["traffic_id"]
+        now = int(time.time())
+        with contextlib.closing(sqlite3.connect(self.base / "stats.db")) as db, db:
+            db.executemany("INSERT INTO totals(pubkey,last_handshake) VALUES (?,?)",
+                           [("fixture", now), ("deleted", now)])
+            db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)", (uid,"az","2026-01-01",0,1,now))
+        self.assertIn("Клиентов  2    Онлайн  2", ui.dashboard(self.root))
+        registry = self.root / hub.STORE
+        hub.save(registry, {self.key: dict(refs=[p["ref"] for p in profiles.values()],description="",public=[])})
+        self.assertIn("Клиентов  1    Онлайн  1", ui.dashboard(self.root))
+        cards = hub.cards(data, hub.load(registry))
+        self.assertEqual(ui.info.online(self.root, data, cards, now+180), 0)
+        self.assertEqual(ui.info.online(self.root, data, cards, now-1), 0)
+        (self.base / "stats.db").unlink()
+        self.assertIn("Онлайн  —", ui.dashboard(self.root))
+        self.assertFalse((self.base / "stats.db").exists())
+
+    def test_overview_openvpn_and_partial_failure(self):
+        with contextlib.closing(sqlite3.connect(self.base / "stats.db")) as db, db:
+            db.execute("INSERT INTO totals(pubkey,last_handshake) VALUES ('ov1',100)")
+            db.execute("INSERT INTO ovpn_owner VALUES ('ov1','ref1')")
+        cards = {"a": {"profiles":[dict(source="openvpn", ref="ref1")]}}
+        data = dict(sources=["openvpn"],peer_keys={})
+        self.assertEqual(ui.info.online(self.root,data,cards,110),1)
+        self.assertEqual(ui.info.online(self.root,data,cards,300),0)
+        output = "\n\n".join(f"Id={unit}\nLoadState=loaded\nActiveState={state}\nUnitFileState=enabled"
+                             for unit, state in [("antizapret.service","active"),
+                              ("wg-quick@vpn.service","inactive"),("wg-quick@antizapret.service","active"),
+                              ("wg-quick@third-party.service","active"),("awg3@az-awg31.service","failed")])
+        with patch.object(Path, "is_dir", return_value=True), patch.object(ui.info,"read",return_value=""), \
+                patch.object(ui.subprocess, "run",return_value=subprocess.CompletedProcess([],0,output)) as run:
+            groups = ui.info.units(Path("/"))
+            run.assert_called_once()
+        self.assertEqual(len(groups["WG / AWG 1.5"]), 2)
+        self.assertIn("частично",ui.service_summary(groups))
+        self.assertIn("AWG 3.1 · ошибка",ui.service_summary(groups))
+        self.assertNotIn("third-party",str(groups))
+
+    def test_local_version_matches_installed_revision_only(self):
+        import component_bundle
+        import zipfile
+        sha = "a"*40
+        git = subprocess.CompletedProcess([],0,sha+"\n0\nHEAD, tag: v1.2.3, alpha\n")
+        (self.root / ".git").mkdir()
+        with patch.object(component_bundle.subprocess,"run",return_value=git):
+            stamp = component_bundle.revision(self.root)
+        with zipfile.ZipFile(self.base / "components.pyz","w") as archive:
+            archive.writestr("revision.txt",stamp)
+        (self.base / ".hub-rev").write_text(sha[:12])
+        (self.base / ".hub-channel").write_text("alpha")
+        self.assertEqual(ui.info.version(self.root),"197001010000 UTC · alpha")
+        (self.base / ".hub-channel").write_text("main")
+        self.assertEqual(ui.info.version(self.root),"v1.2.3 · main")
+        (self.base / ".hub-rev").write_text("b"*40)
+        self.assertEqual(ui.info.version(self.root),"b"*12+" · main")
+
+    def test_navigation_without_bot(self):
+        proc = self.root / "proc"
+        proc.mkdir()
+        (proc / "uptime").write_text("90120.00 0.00")
+        (proc / "meminfo").write_text("MemTotal: 2048 kB\nMemAvailable: 1024 kB\n")
+        (self.root / "etc/hostname").write_text("lab\x1b[2J")
+        units = {"VLESS":[("az-vless.service","active")]}
+        with patch.object(ui.info,"units",return_value=units), patch.object(ui.subprocess,"run") as run, \
+                patch("builtins.input",side_effect=["2","1","2","1","0","0","0","4","0","6","0","0"]):
+            ui.console(self.tasks, self.root)
+            run.assert_not_called()
+        text = sys.stdout.getvalue()
+        self.assertNotIn("\x1b[2J",text)
+        for part in ("Аптайм   1 д 1 ч 2 мин","RAM   1 МБ / 2 МБ","az-vless.service","Информация о сервере"):
+            self.assertIn(part,text)
+
+    def test_components_inventory_and_install_review(self):
+        import az_console_components as cm
+        cm.bundle(self.root).touch()
+        page = self.root / "etc/az-hub/page.json"
+        page.parent.mkdir()
+        page.write_text(json.dumps(dict(enabled=False,base="https://example.org/connect")))
+        with patch.object(ui,"protocols",return_value={"antizapret3":"AmneziaWG 3.1 · AntiZapret","vless":"VLESS"}):
+            menus,_,_ = cm.inventory(self.root,{})
+        self.assertIn("add:awg2",menus)
+        self.assertIn("page",menus)
+        self.assertIn("add:home",menus)
+        for k in ("add:page", "add:awg31", "add:vless"):
+            self.assertNotIn(k,menus)
+        plan = dict(text="Порты проверены",kind="awg2",value="lab.test 6001 6002",digest="approval")
+        with patch.object(cm,"call",return_value=plan) as call, patch("builtins.input",side_effect=["lab.test","0"]):
+            cm.install(self.root,"awg2",False)
+            call.assert_called_once_with(self.root,"plan",kind="awg2",value="lab.test")
+        with patch.object(cm,"call",side_effect=[plan,dict(job="demo"),dict(state="ok",message="Установлено")]) as call, \
+                patch("builtins.input",side_effect=["lab.test","1","0"]):
+            cm.install(self.root,"awg2",False)
+            self.assertEqual([x.args[1] for x in call.call_args_list],["plan","start","status"])
+            submitted = call.call_args_list[1].kwargs
+            self.assertEqual(submitted["value"],plan["value"])
+            self.assertEqual(submitted["digest"],plan["digest"])
+            self.assertNotIn("text",submitted)
+            self.assertIn("Установлено",sys.stdout.getvalue())
+        with patch.object(cm,"call",return_value=plan) as call, patch("builtins.input",side_effect=["1"]), \
+                patch.object(ui.time,"monotonic",side_effect=[1,123]), self.assertRaises(ValueError):
+            cm.install(self.root,"home",True)
+        call.assert_called_once_with(self.root,"plan",kind="home",value="")
+
+    def test_component_style_draft_and_icon_path(self):
+        import az_console_components as cm
+        fields = dict(heading="",tab="",accent="",icon=False,public=False)
+        old = dict(settings=fields,revision="before")
+        new = dict(settings=dict(fields,heading="Hello"),revision="before")
+        for approve in ("0","1"):
+            with patch.object(cm,"call",side_effect=[old,new,new,new]) as call, \
+                    patch("builtins.input",side_effect=["1","Hello",approve,"0"]):
+                cm.style(self.root)
+                changes=[x.kwargs for x in call.call_args_list if x.kwargs.get("apply")]
+                self.assertEqual(changes,[dict(key="heading",value="Hello",revision="before",apply=True)] if approve=="1" else [])
+        with patch.object(cm,"call",side_effect=[old,dict(new,revision="edited"),old]) as call, \
+                patch("builtins.input",side_effect=["1","Hello","0"]):
+            cm.style(self.root)
+            self.assertFalse(any(x.kwargs.get("apply") for x in call.call_args_list))
+        (self.root/"link.png").symlink_to(self.v)
+        with patch.object(cm,"call") as call:
+            for path in ("relative.png","/../file","/link.png"):
+                with self.assertRaises(ValueError):
+                    cm.icon(self.root,path)
+            call.assert_not_called()
+
+    def test_component_vless_confirm_uses_nonce_not_replayed_flags(self):
+        import az_console_protocols as pr
+        data = dict(nonce="opaque",host="example.org",clients=2,port=443,xhttp_port=0,tls_port=0,base="",
+                    sni="example.org",primary="tcp",notes=["Проверьте порт"])
+        for accept in ("0","1"):
+            with patch.object(pr,"settings",side_effect=[data,dict(result="OK")]) as settings, \
+                    patch("builtins.input",side_effect=[accept]):
+                pr.preview(self.root,"Порт",["--port=443"])
+            self.assertEqual(settings.call_args_list[0].args[1:],("--port=443","--prepare",pr.ADMIN))
+            self.assertEqual(settings.call_count,1+int(accept))
+            if accept=="1":
+                self.assertEqual(settings.call_args.args[1:],("--confirm","opaque","--admin",pr.ADMIN))
+        self.assertNotIn("opaque",sys.stdout.getvalue())
+
+    def test_component_stock_and_openvpn_confirm(self):
+        import az_console_protocols as pr
+        stock = self.root/"root/antizapret"
+        directory = stock/"config"
+        directory.mkdir(parents=True)
+        path = directory/"include-hosts.txt"
+        path.write_text("# comment\nlab.example\n")
+        path.chmod(0o640)
+        for choice in ("0","1"):
+            with patch("builtins.input",side_effect=["1","new.example",choice]):
+                pr.edit_list(self.root,"include-hosts")
+            self.assertEqual("new.example" in path.read_text(),choice=="1")
+        self.assertEqual(path.stat().st_mode & 0o777,0o640)
+        def changed(*args):
+            path.write_text("changed.example\n")
+            return True
+        with patch("builtins.input",side_effect=["2","new.example"]), patch.object(ui,"approve",side_effect=changed), \
+                self.assertRaises(ValueError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        (stock/"openvpn-dco.sh").touch()
+        with patch("builtins.input",side_effect=["1","2","0","0"]), patch.object(pr,"job") as job:
+            pr.openvpn(self.root)
+            job.assert_not_called()
+        with patch("builtins.input",side_effect=["1","2","1","0"]), patch.object(pr,"job",return_value="OK") as job:
+            pr.openvpn(self.root)
+            job.assert_called_once_with("az-dco",["/bin/bash",str(stock/"openvpn-dco.sh"),"n"])
+
+    def test_component_awg_rejects_foreign_interface_and_stale_plan(self):
+        import az_console_protocols as pr
+        path = self.root/"etc/amnezia/amneziawg"
+        path.mkdir(parents=True)
+        services = path/"services.env"
+        services.write_text("LAYER2=1\nAZ_IFACE=antizapret\nVPN_IFACE=vpn\n")
+        with self.assertRaisesRegex(ValueError,"Нестандартные"):
+            pr.awg_plan(self.root,"awg2")
+        services.write_text("LAYER2=1\nAZ_IFACE=antizapret-awg\nVPN_IFACE=vpn-awg\n")
+        for p in ("obfuscation.meta","obfuscation.env","antizapret-awg.conf","vpn-awg.conf"):
+            (path/p).write_text("META_PRESET=medium\n")
+        digest,_,_=pr.awg_plan(self.root,"awg2")
+        with patch("builtins.input",side_effect=["3","0","0"]),patch.object(pr,"job") as job:
+            pr.awg(self.root,"awg2","AWG")
+            job.assert_not_called()
+        (path/"vpn-awg.conf").write_text("[Peer]\n")
+        self.assertNotEqual(pr.awg_plan(self.root,"awg2")[0],digest)
+
+    def test_card_totals_addresses_and_certificate(self):
+        import az_console_card as cards
+        card = self.card()
+        ref = card["profiles"][0]["ref"]
+        card["traffic"] = {ref: dict(down=10, up=40, today_down=2, today_up=3, recent=[
+            dict(ip="192.0.2.1",seen=100), dict(ip="192.0.2.2",seen=200,location="ISP · Город")])}
+        text = cards.overview(card,{ref:False})
+        self.assertIn("Всего   ↓ 10 Б   ↑ 40 Б",text)
+        self.assertIn("Сегодня   ↓ 2 Б   ↑ 3 Б",text)
+        self.assertIn("192.0.2.2 · ISP · Город",text)
+        self.assertNotIn("192.0.2.1",text)
+        row = dict(service="ovpn",certificate_record="V",expires="200101000000Z")
+        self.assertEqual(cards.profile_problem(row),"Сертификат истёк")
+        row.update(expires="20990101000000Z")
+        self.assertEqual(cards.profile_problem(row),"")
+
+    def test_card_navigation_and_both_modes(self):
+        old = self.v.read_bytes()
+        with patch("builtins.input", side_effect=["1","1","0","0","6","1","0","0","3","2","0","0","0"]):
+            ui.card_menu(self.root, self.key)
+        self.assertNotIn("access",self.card())
+        self.assertIn("К карточке",sys.stdout.getvalue())
+        with patch("builtins.input", side_effect=["3","2","1","0"]):
+            ui.card_menu(self.root, self.key)
+        self.assertEqual(self.card()["access"]["disabled_modes"],["vpn"])
+        self.assertIn("Отключено   Полный VPN", sys.stdout.getvalue())
+        self.assertIn("ещё не подтверждено",sys.stdout.getvalue())
+        self.assertIn("частично",ui.access(hub.request(self.root,"list")["clients"][0])[0])
+        with patch("builtins.input", side_effect=["3","2","1","0"]):
+            ui.card_menu(self.root, self.key)
+        self.assertNotIn("access",self.card())
+        self.assertEqual(self.v.read_bytes(),old)
+
+    def test_card_merge_detach_and_stale_target(self):
+        import az_console_card as cards
+        wg = self.root / "etc/wireguard/antizapret.conf"
+        wg.parent.mkdir()
+        wg.write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
+        original = self.v.read_bytes(),wg.read_bytes()
+        with patch("builtins.input", side_effect=["8","1","0","0"]):
+            ui.card_menu(self.root,self.key)
+        self.assertEqual(len(self.card()["profiles"]),1)
+        other = next(c for c in hub.request(self.root,"list")["clients"] if c["id"]!=self.key)
+        def change(*args):
+            plan = hub.request(self.root,"describe",other["id"],"new")
+            hub.request(self.root,"describe",other["id"],"new",plan["confirm"])
+            return True
+        with patch("builtins.input",return_value="1"),patch.object(ui,"confirm",change),self.assertRaises(ValueError):
+            cards.grouping(self.root,self.card(),"merge")
+        self.assertEqual(len(self.card()["profiles"]),1)
+        with patch("builtins.input",side_effect=["8","1","1","0"]):
+            ui.card_menu(self.root,self.key)
+        self.assertEqual(len(self.card()["profiles"]),2)
+        self.assertEqual(self.card()["description"],"new")
+        self.assertIn("★ one",sys.stdout.getvalue())
+        with patch("builtins.input",side_effect=["9","1","1","0"]):
+            ui.card_menu(self.root,self.key)
+        self.assertEqual(len(hub.request(self.root,"list")["clients"]),2)
+        self.assertEqual((self.v.read_bytes(),wg.read_bytes()),original)
+
+    def test_card_device_limit_hwid_and_revoke(self):
+        import az_console_card as cards
+        binary = self.root / "usr/local/bin/az-vless"
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o755)
+        with patch("builtins.input",side_effect=["2","1","1","1","Phone","1","0"]):
+            cards.devices(self.root,self.key)
+        card = self.card()
+        self.assertEqual(card["device_limit"],1)
+        did, = card["devices"]
+        original = json.loads(self.v.read_bytes())
+        calls = []
+        def issue(root,cmd,expected):
+            data = json.loads(self.v.read_bytes())
+            name = "azd"+did
+            calls.append(cmd)
+            if cmd[1] == "add":
+                self.assertEqual(cmd,["az-vless","add",name,"--days","7"])
+                data["users"][name] = dict(az="new",vpn="other",expires=0)
+            else:
+                self.assertEqual(expected,self.card()["devices"][did]["refs"][0])
+                if cmd[1] == "device-binding":
+                    data["users"][name]["device_binding"] = {"nonce":"f"*64}
+                else:
+                    self.assertEqual(cmd,["az-vless","delete",name])
+                    del data["users"][name]
+            self.v.write_text(json.dumps(data))
+            return next((r["ref"] for r in hub.inspect(root)["records"] if r["name"]==name),None)
+        with patch.object(hub,"device_command",issue),patch("builtins.input",side_effect=[
+                "1","1","3","1","3","1","6","0","6","1"]):
+            cards.device_menu(self.root,self.key,did)
+        self.assertIn("HWID · ожидается",sys.stdout.getvalue())
+        self.assertEqual([cmd[1] for cmd in calls],["add","device-binding","delete"])
+        self.assertFalse(self.card()["devices"])
+        self.assertEqual(json.loads(self.v.read_bytes()),original)
+
+    def test_protocol_attachment_and_recheck(self):
+        import az_console_card as cards
+        path = self.root / "etc/amnezia/amneziawg/antizapret-awg.conf"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        binary = self.root / "usr/local/bin/awg-client"
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o755)
+        old = self.v.read_bytes()
+        def issue(cmd, **kwargs):
+            self.assertEqual(cmd,[binary,"add","one","antizapret"])
+            path.write_text("[Peer]\n# one\nPublicKey = wg\n")
+        def changed(*args):
+            plan = hub.request(self.root,"describe",self.key,"other")
+            hub.request(self.root,"describe",self.key,"other",plan["confirm"])
+            return True
+        with patch.object(ui,"confirm",changed), patch.object(ui.subprocess,"run") as run, \
+                patch("builtins.input",side_effect=["1","1","1"]),self.assertRaises(ValueError):
+            cards.add_profile(self.root,self.card())
+        run.assert_not_called()
+        with patch.object(ui.subprocess,"run",issue),patch("builtins.input",side_effect=["1","2","1","1","1","1","0","0"]):
+            ui.card_menu(self.root,self.key)
+        self.assertEqual({p["service"] for p in self.card()["profiles"]},{"vless","antizapret"})
+        self.assertEqual(self.v.read_bytes(),old)
+
+    def test_uninstall_navigation_and_plan(self):
+        with patch("builtins.input", side_effect=["8", "0", "0"]), patch.object(ui.subprocess, "run") as run:
+            ui.console(self.tasks, self.root)
+            run.assert_not_called()
+        with patch("builtins.input", side_effect=["8", "1", "", "0", "0"]), patch.object(ui.subprocess, "run") as run:
+            ui.console(self.tasks, self.root)
+            run.assert_called_once_with(["/usr/bin/python3", "-IB", self.base / "az_schedule.py",
+                                         "--uninstall", "--plan"], check=True)
+        with patch("builtins.input", side_effect=["8", "2", "", "0"]), patch.object(ui.subprocess, "run") as run, \
+                patch.object(sys.stdin, "isatty", return_value=False):
+            ui.console(self.tasks, self.root)
+            run.assert_not_called()
+        self.assertIn("Удалить AZ Hub", sys.stdout.getvalue())
+        self.assertIn("интерактивный терминал", sys.stdout.getvalue())
+
+    def test_uninstall_cancel_and_exit_after_removal(self):
+        launcher = self.base / "az_schedule.py"
+        launcher.touch()
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(ui, "terminal", return_value=False):
+            with patch("builtins.input", side_effect=["8", "2", "", "0"]), \
+                    patch.object(ui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                ui.console(self.tasks, self.root)
+                run.assert_called_once_with(["/usr/bin/python3", "-IB", launcher, "--uninstall"])
+                self.assertEqual(sys.stdout.getvalue().count("Информация о сервере"), 2)
+            def remove(cmd):
+                self.assertEqual(cmd[-1], "--uninstall")
+                launcher.unlink()
+                return subprocess.CompletedProcess(cmd, 0)
+            with patch("builtins.input", side_effect=["8", "2"]), patch.object(ui.subprocess, "run", remove):
+                ui.console(self.tasks, self.root)
+            self.assertFalse(launcher.exists())
+
+    def test_narrow_card_keeps_first_row_when_returning_from_stats(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave, "r") as stream, patch.object(sys, "stdin", stream), \
+                patch.object(ui, "terminal", return_value=True), patch.object(ui, "keypress", return_value="back"), \
+                patch.object(ui.shutil, "get_terminal_size", return_value=os.terminal_size((40,24))):
+            ui.choose("lab", ["Протоколы"] + ["Пункт"] * 10, "\n".join(["Строка"]*6), default=7)
+        self.assertIn("Протоколы", sys.stdout.getvalue())
 
     def test_real_arrow_keys_and_terminal_restore(self):
         master, slave = pty.openpty()

@@ -14,39 +14,16 @@ import bot_updates
 from bot_keyboard import back, kb
 import notify_sources as sources
 
-PERSONAL = {"expiry":"До остановки · 24 ч", "deletion":"До удаления · 24 ч",
-            "warning":"Остаток трафика", "quota":"Квота исчерпана"}
-AUDIT = {"created":"Создание клиентов", "deleted":"Удаление клиентов", "ssh":"Вход по SSH"}
-SERVER = {"services":"Службы", "sync":"Сверка доступа", "boot":"Перезагрузка",
-          "disk":"Заполнение диска", "cert":"Срок сертификатов", "kernel":"Модуль AWG",
-          "geo":"Обновление геобазы"}
-CATEGORIES = {**PERSONAL, **AUDIT, **SERVER}
+from telegram_store import PERSONAL, AUDIT, SERVER, CATEGORIES, allowed, threshold
+import telegram_store
 
 
 def options(uid, kind=None, enabled=None):
-    if kind is not None and kind not in CATEGORIES:
-        raise ValueError("Категория недоступна")
-    with bot_schedule.tasks.connect() as db:
-        if kind is not None:
-            db.execute("INSERT OR REPLACE INTO notice_options VALUES (?,?,?)", (uid, kind, enabled))
-            if not enabled:
-                db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=?", (uid, kind))
-        return {r["kind"]: bool(r["enabled"]) for r in db.execute(
-            "SELECT kind,enabled FROM notice_options WHERE uid=?", (uid,))}
-
-
-def threshold(db, uid):
-    row = db.execute("SELECT remaining FROM notice_threshold WHERE uid=?", (uid,)).fetchone()
-    return row[0] if row else sources.DEFAULT_REMAINING
+    return telegram_store.options(bot_schedule.tasks, uid, kind, enabled)
 
 
 def personal_threshold(uid, value=None):
-    with bot_schedule.tasks.connect() as db:
-        if value is not None:
-            if type(value) is not int or not 1 <= value <= 99:
-                raise ValueError("Недопустимый процент")
-            db.execute("INSERT OR REPLACE INTO notice_threshold VALUES (?,?)", (uid, value))
-        return threshold(db, uid), allowed(db, uid, "warning")
+    return telegram_store.personal_threshold(bot_schedule.tasks, uid, value)
 
 
 def threshold_view(percent, enabled, saved=False):
@@ -151,11 +128,6 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
         return await show(c, body, kb(rows+[back()]))
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
         return await show(c, "Не удалось открыть уведомления. Повторите позже.", kb([back()]))
-
-
-def allowed(db, uid, kind):
-    row = db.execute("SELECT enabled FROM notice_options WHERE uid=? AND kind=?", (uid, kind)).fetchone()
-    return row is None or bool(row[0])
 
 
 def queue(db, owner, kind, stamp, body, key="", now=None):

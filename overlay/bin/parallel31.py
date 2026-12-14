@@ -193,7 +193,7 @@ def deploy(stack, dest, bindir):
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_clients.py",
+        "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_clients.py", "az_share.py",
         "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",

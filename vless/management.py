@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):
@@ -205,6 +205,9 @@ def install(args, *, setup_speed=False):
     else:
         print("Можно подключить Telegram-бота отдельно. Для нового бота могут понадобиться python3-venv и зависимости.")
     files = {DEST / name: ((ROOT / "overlay/bin" / name).read_bytes(), 0o755) for name in SCRIPTS}
+    # Stock AWG 1.5 export on a server without the optional AWG layer.
+    if not os.path.lexists(DEST / "awg-export.py"):
+        files[DEST / "awg-export.py"] = ((ROOT / "overlay/bin/awg-export.py").read_bytes(), 0o755)
     import runpy
     bundle = runpy.run_path(str(ROOT / "overlay/bin/component_bundle.py"))
     files[DEST / "components.pyz"] = (bundle["build"](ROOT), 0o600)
@@ -240,7 +243,7 @@ def install(args, *, setup_speed=False):
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
         python = bot_python(existing, files)
-        for name in ("backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py"):
+        for name in ("backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py"):
             files[DEST / "bot" / name] = ((ROOT / "bot" / name).read_bytes(), 0o644)
         files[DEST / "bot/awg_bot.py"] = ((ROOT / "bot/awg_bot.py").read_bytes(), 0o755)
         if start:

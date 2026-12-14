@@ -232,31 +232,6 @@ class Guard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 g.check_dropins()
 
-    def test_uninstall_preserves_other_overrides(self):
-        repo = Path(g.__file__).resolve().parents[2]
-        script = (repo / "install.sh").read_text()
-        start = script.index("remove_managed_dropins() {")
-        function = script[start:script.index("\n}", start)+2]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            template = "awg-quick@.service.d/override.conf"
-            data = (repo / "overlay/systemd" / template).read_bytes()
-            for name in ("", "antizapret-awg", "vpn-awg"):
-                path = root / template.replace("@", "@"+name)
-                path.parent.mkdir()
-                path.write_bytes(data)
-            custom = root / template
-            custom.write_text("custom")
-            other = path.with_name("local.conf")
-            other.write_text("keep")
-            function = function.replace("/etc/systemd/system/", tmp+"/")
-            subprocess.run(["bash", "-ec", function+"\nremove_managed_dropins"],
-                           env={"REPO_DIR": str(repo)}, check=True)
-            self.assertEqual(custom.read_text(), "custom")
-            self.assertEqual(other.read_text(), "keep")
-            self.assertFalse(path.exists())
-            self.assertFalse((root / template.replace("@", "@antizapret-awg")).exists())
-
     def test_adjacent_services(self):
         old = dict(units=["ssh.socket", "x-ui.service"], ports={"tcp *:443": "nginx"}, dns=["127.1.1.1"])
         for field, value in (("units", []), ("ports", {}), ("ports", {"tcp *:443": "other"}), ("dns", [])):

@@ -147,8 +147,8 @@ def ensure_timer(root):
     install_timer(root / "etc/systemd/system")
 
 
-def install_timer(directory):
-    units = {
+def timer_units():
+    return {
         "service": """[Unit]
 Description=AZ Hub client access
 After=local-fs.target
@@ -167,6 +167,10 @@ AccuracySec=1s
 [Install]
 WantedBy=timers.target
 """}
+
+
+def install_timer(directory):
+    units = timer_units()
     installed = True
     for ext, body in units.items():
         path = directory / (UNIT + "." + ext)

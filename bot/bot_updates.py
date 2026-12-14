@@ -16,6 +16,8 @@ from aiogram.types import InlineKeyboardButton
 from bot_keyboard import back, kb
 import bot_jobs
 import hub_update
+import telegram_store
+from telegram_store import write_json, read_json
 
 
 STATUS_FILE = os.environ.get("AWG_UPDATE_STATUS", "/opt/antizapret-awg/az-update-status.json")
@@ -53,25 +55,8 @@ STEPS = {"busy": "Другая операция с компонентами ещ
          "tools": "Проверьте журнал обновления AWG и общих инструментов."}
 
 
-def write_json(path, data):
-    with tempfile.NamedTemporaryFile("w", dir=Path(path).parent, delete=False) as f:
-        json.dump(data, f)
-    try:
-        os.replace(f.name, path)
-    finally:
-        Path(f.name).unlink(missing_ok=True)
-
-
 def save_update(data):
     write_json(UPDATE_STATUS, dict(data, time=int(time.time())))
-
-
-def read_json(path):
-    try:
-        data = json.loads(Path(path).read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def read_update():
@@ -183,15 +168,7 @@ def run_update():
 
 
 def configured_ids():
-    # The detached process cannot observe the polling process's in-memory set.
-    try:
-        text = (UPDATE_ROOT / "bot.env").read_text()
-    except (OSError, UnicodeError):
-        return None
-    ids = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
-    if len(ids) != 1:
-        return None
-    return [int(uid) for uid in ids[0][1].split(",") if uid.strip().isdigit()]
+    return telegram_store.configured_ids(UPDATE_ROOT)
 
 
 def configured_admins():
@@ -213,15 +190,11 @@ def current_manager(uid, admins):
 
 
 def alert_path(uid):
-    ids = configured_ids()
-    if not ids or uid != ids[0]:
-        return UPDATE_ROOT / f".release-alerts-{uid}.json"
-    return UPDATE_ROOT / ".release-alerts.json"
+    return telegram_store.alert_path(UPDATE_ROOT, uid)
 
 
 def alerts(owner):
-    data = read_json(alert_path(owner))
-    return data if data.get("owner") == owner else {"owner": owner, "enabled": True}
+    return telegram_store.alerts(UPDATE_ROOT, owner)
 
 
 def alert_button(owner):
@@ -391,26 +364,7 @@ def discover(run, need_refs, target=None):
     if not need_refs:
         return branch, None
     try:
-        info = hub_update.inventory(UPDATE_ROOT, branch)
-        heads, tags = hub_update.refs(run)
-        target = target or branch
-        if target == "main":
-            tag, sha, info["stable"] = hub_update.stable_target(info["rev"], switching=branch != "main")
-            heads["main"] = sha
-            tags[sha] = tag[1:]
-        sha = heads.get(target)
-        if sha:
-            current = info["rev"]
-            same = target == branch and bool(re.fullmatch("[a-f0-9]{7,40}", current)) and sha.startswith(current)
-            available = hub_update.display_version(sha, tags, target)
-            installed = available if same else hub_update.display_version(current, tags, branch)
-            if not same and installed == available and available.endswith(" UTC"):
-                installed += " · " + current[:7]
-                available += " · " + sha[:7]
-            if info.get("stable") == "newer":
-                installed = "сборка после " + available
-            info.update(installed=installed, available=available)
-        return branch, (info, heads, tags)
+        return branch, hub_update.discover(UPDATE_ROOT, branch, run, target)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, hub_update.HTTPException):
         return branch, None
 

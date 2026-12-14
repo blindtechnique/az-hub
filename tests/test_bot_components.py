@@ -38,6 +38,7 @@ class Components(unittest.TestCase):
                 c,
                 STORE=r / "jobs",
                 LOCK=r / "lock",
+                WEB_LOCK=r / "web-lock",
                 BASE=r / "base-url",
                 PAGE=r / "page",
                 STATE=r / "state",
@@ -196,6 +197,29 @@ class Components(unittest.TestCase):
             c.worker(self.bundle, job)
         install.assert_not_called()
         self.assertEqual(c.request(self.bundle, dict(op="status"))["state"], "error")
+
+    def test_existing_page_switch_checks_revision_and_preserves_every_other_field(self):
+        data = dict(enabled=True, managed=True, base="https://example.org/connect", extra=123)
+        c.PAGE.write_text(json.dumps(data))
+        def switch(**args):
+            return c.request(self.bundle,dict(op="issuance",**args))
+        old = switch()
+        with patch.object(c,"active",return_value=False), patch.object(c,"run") as run:
+            switch(enabled=False,revision=old["revision"])
+            run.assert_not_called()
+            self.assertEqual(json.loads(c.PAGE.read_bytes()),dict(data,enabled=False))
+            with self.assertRaises(c.Refused):
+                switch(enabled=True,revision=old["revision"])
+            current=switch()
+            with patch.object(c,"active",return_value=True), self.assertRaises(c.Refused):
+                switch(enabled=True,revision=current["revision"])
+            run.side_effect = c.Refused("Нет службы")
+            with self.assertRaises(c.Refused):
+                switch(enabled=True,revision=current["revision"])
+            self.assertFalse(switch()["enabled"])
+            run.side_effect = None
+            switch(enabled=True,revision=current["revision"])
+            self.assertEqual(json.loads(c.PAGE.read_bytes()),data)
 
     def test_appearance(self):
         cfg = self.root / "appearance.json"

@@ -214,6 +214,18 @@ def owner_id(base):
     return None
 
 
+def bot_installed(root):
+    """Removal can leave bot.env, schedules or the code directory behind."""
+    base = root / BASE.relative_to("/")
+    files = (root / "etc/systemd/system/awg-bot.service", base / "bot/awg_bot.py", base / "bot.env")
+    try:
+        if not all(p.is_file() and not p.is_symlink() for p in files):
+            return False
+        return bool(owner_id(base) and re.search(r"""(?m)^AWG_BOT_TOKEN=['"]?[^'"\s]+""", files[-1].read_text()))
+    except (OSError, UnicodeError):
+        return False
+
+
 def configure(tasks, base, kind, mode):
     uid = 0 if kind == "vps" else owner_id(base)
     if uid is None:
@@ -233,6 +245,12 @@ def status(tasks, base):
 def main(argv, root=Path("/")):
     cli = argparse.ArgumentParser(description="AZ Hub · консоль и расписания", allow_abbrev=False)
     options = cli.add_mutually_exclusive_group(required=True)
+    options.add_argument("--uninstall", action="store_true", help="Удаление AZ Hub. Для просмотра добавьте --plan")
+    if argv[:1] == ["--uninstall"]:
+        here = Path(__file__).resolve().parent
+        program = (["-IB", str(here / "az_uninstall.py")] if (here / "az_uninstall.py").is_file()
+                   else ["-IB", str(here / "components.pyz"), "uninstall"])
+        os.execv("/usr/bin/python3", ["python3", *program, *argv[1:]])
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
     options.add_argument("--ovpn-speed", choices=("status", "enable", "disable"),
                          help="Сопоставление адресов OpenVPN для ограничения скорости")
@@ -253,6 +271,8 @@ def main(argv, root=Path("/")):
         from az_console import console
         return console(tasks, root)
     if len(args.schedule) == 2 and args.schedule[0] in ("vps", "report"):
+        if args.schedule[0] == "report" and args.schedule[1] != "off" and not bot_installed(root):
+            raise ValueError("Для отправки отчётов нужен установленный Telegram-бот.")
         configure(tasks, base, *args.schedule)
     elif args.schedule not in ([], ["status"]):
         cli.error("Проверьте параметры расписания. Справка доступна с --schedule --help")
