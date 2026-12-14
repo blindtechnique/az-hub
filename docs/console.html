@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AZ Hub · Демо консоли</title>
+<link rel="icon" href="assets/az-hub.svg">
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;width:min(94%,900px);color:#eaf7f4;background:radial-gradient(ellipse at 10% 12%,#113437,transparent 58%),#081416;font:16px/1.5 system-ui,sans-serif;min-height:100vh}
+header,header a,.bar,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{padding:18px 0;border-bottom:1px solid #264040}a{color:#a7e7d4;text-decoration:none;font-weight:650}a:hover{text-decoration:underline}
+header a:first-child{margin-right:auto;gap:8px;color:white;font-size:21px}
+h1{font-size:clamp(28px,5vw,44px);margin:28px 0 4px;line-height:1.15;letter-spacing:-.04em}
+p{color:#b4ccc9;margin:8px 0 22px}
+#terminal{border:1px solid #335354;border-radius:18px;background:#0a151d;overflow:hidden;font:17px/1.45 Consolas,monospace;box-shadow:0 16px 54px #0004}
+.bar{background:#192d35;color:#b9d1da;padding:15px 24px;font-size:15px}
+.bar strong{margin-left:auto;color:#77e2c3;font-weight:400}
+.dots{background:#fd877c;width:11px;height:11px;border-radius:50%;box-shadow:18px 0 #f4c769,36px 0 #59d6ad;margin-right:38px}
+section{padding:clamp(12px,3vw,26px)}
+h2{font:700 22px/1.4 Consolas,monospace;color:#7ce6c5;margin:0 0 9px}
+#hint{white-space:pre-line;color:#b8d5df;padding-bottom:16px;border-bottom:1px dashed #344952;margin:0 0 12px}
+button{color:inherit;font:inherit;cursor:pointer;background:none;border:0;text-align:left}
+#items button{width:100%;border-radius:6px;min-height:41px;display:grid;grid-template-columns:24px 36px 1fr;align-items:center;padding:6px 10px}
+#items button::before{content:"";font-weight:700}
+#items button[aria-current]{background:#83e5c4;color:#082729;font-weight:bold}
+#items button[aria-current]::before{content:"›"}
+#items button:hover{box-shadow:inset 0 0 0 1px #83e5c4}
+:focus-visible{outline:2px solid #ffd984;outline-offset:2px}
+footer{padding:16px 24px;background:#13252f;color:#bfd6df;font-size:15px}
+kbd{font:inherit;color:#93edcf;font-weight:700}
+#reset{color:#93edcf;border:1px solid #3c6062;border-radius:22px;padding:8px 16px;margin:18px 0}
+@media(max-width:540px){#terminal{font-size:14px}.bar,footer{padding:12px;font-size:13px;gap:7px}h2{font-size:18px}#items button{grid-template-columns:15px 25px 1fr;padding:9px 5px}header{font-size:14px;gap:10px}.dots{display:none}}
+</style>
+</head>
+<body>
+<header><a href="index.html"><img src="assets/az-hub.svg" width="36" alt="">AZ Hub</a><a href="demo.html">Бот</a><a href="connect.html">Подключение</a></header>
+<h1>Консоль az-hub</h1>
+<p>Откройте «Клиенты» и измените квоту Анны. Используйте стрелки или нажимайте на строки. Это сокращённый пример без подключения к серверу.</p>
+<main id="terminal" tabindex="-1">
+<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>AZ Hub · 1.2.0</strong></div>
+<section>
+<div role="status"><h2 id="name">Главное меню</h2><div id="hint"></div></div>
+<div id="items"></div>
+<noscript>Включите JavaScript для демонстрации.</noscript>
+</section>
+<footer><span><kbd>↑ ↓</kbd> Выбор</span><span><kbd>Enter</kbd> Открыть</span><span><kbd>←</kbd> Назад</span><span><kbd>0–9</kbd> Пункт</span></footer>
+</main>
+<button id="reset">↺ Сбросить демо</button>
+<script>
+const $=id=>document.getElementById(id);
+let quota,days,speed,paused,active,actions,back;
+function show(title,hint,rows,parent){
+  $('name').textContent=title;
+  $('hint').textContent=hint;
+  back=parent;
+  actions=parent?[...rows,['Назад',parent]]:rows;
+  $('items').replaceChildren(...actions.map(([label,run],i)=>{
+    const el=document.createElement('button'),num=document.createElement('span');
+    num.textContent=(i===rows.length?0:i+1)+'.';
+    el.append(num,label);
+    el.onclick=run;
+    el.onfocus=()=>select(i);
+    return el;
+  }));
+  select(0);
+}
+function select(i){
+  active=(i+actions.length)%actions.length;
+  Array.from($('items').children).forEach((el,j)=>{
+    if(active===j)el.setAttribute('aria-current','true');
+    else el.removeAttribute('aria-current');
+  });
+}
+function home(){
+  show('Главное меню','● Службы работают  ·  1 клиент  ·  2 устройства\nUbuntu 24.04   CPU 6%   Память 38%   Диск 21%',[
+    ['Клиенты',clients],
+    ['Информация о сервере',()=>info('Сервер · demo','Ubuntu 24.04 amd64\n4 vCPU · 4 ГБ ОЗУ · 40 ГБ SSD\nAZ Hub 1.2.0 · канал main')],
+    ['Диагностика',()=>info('Диагностика','✓ Интерфейсы WG и AWG доступны\n✓ OpenVPN UDP работает\n✓ VLESS · проверка Fake IP пройдена\n✓ Сроки и квоты синхронизированы')],
+    ['Компоненты',()=>info('Компоненты','● AntiZapret · WireGuard и OpenVPN\n● AmneziaWG 3.1\n● VLESS · XHTTP TLS\n● Страница подключения\n● Telegram')],
+    ['Отчёты',reports],
+    ['Обновление и канал',()=>info('Обновление и канал','Канал main · AZ Hub 1.2.0\nВ демо проверка обновлений отключена.')]
+  ]);
+}
+function info(label,body){show(label,body,[],home)}
+function reports(){
+  show('Отчёты','Трафик за завершённый период по UTC',[
+    ['За вчера',()=>show('За вчера','anna   ↓ 2,1 ГБ   ↑ 120 МБ\nCPU · пик 26%   ОЗУ · пик 48%',[],reports)],
+    ['За прошлую неделю',()=>show('За прошлую неделю','anna   ↓ 14 ГБ   ↑ 1 ГБ\nCPU · пик 39%   ОЗУ · пик 51%',[],reports)]
+  ],home);
+}
+function clients(){show('Клиенты · 1','Страница 1 из 1',[['anna  ·  '+(paused?'пауза':'доступ открыт'),card]],home)}
+function change(prompt,fn){show('Подтверждение',prompt,[['Подтвердить',()=>{fn();card()}]],card)}
+function card(){
+  show('Клиенты / anna',(paused?'Пауза':'● Доступ открыт')+'  ·  '+days+' дн.\nОсталось '+(quota-38)+' из '+quota+' ГБ  ·  '+(speed?speed+' Мбит/с':'Без лимита скорости')+'\n↓ 35 ГБ    ↑ 3 ГБ    2 устройства',[
+    ['Протоколы',()=>show('Профили anna','Телефон · VLESS\nНоутбук · AmneziaWG 3.1',[],card)],
+    ['Продлить',()=>show('Продлить доступ','Срок увеличится для обоих устройств.',[7,30,90].map(n=>['На '+n+' дн.',()=>change('Добавить '+n+' дн.?',()=>days+=n)]),card)],
+    [paused?'Снять паузу':'Поставить на паузу',()=>change(paused?'Разрешить доступ?':'Остановить все подключения?',()=>paused=!paused)],
+    ['Пополнить квоту',()=>show('Пополнение','Текущий расход сохранится.',[10,50,100].map(n=>['+ '+n+' ГБ',()=>change('Новая квота · '+(quota+n)+' ГБ',()=>quota+=n)]),card)],
+    ['Скорость',()=>show('Скорость','Общий лимит для всех устройств.',[5,10,20,0].map(n=>[n?n+' Мбит/с':'Без ограничений',()=>change(n?'Ограничить до '+n+' Мбит/с?':'Снять лимит?',()=>speed=n)]),card)]
+  ],clients);
+}
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||e.shiftKey)return;
+  const k=e.key;
+  if(k==='Enter'&&e.target.closest('a, #reset'))return;
+  if(['ArrowUp','ArrowDown','Home','End'].includes(k)){
+    select(k==='Home'?0:k==='End'?actions.length-1:active+(k==='ArrowUp'?-1:1));
+    $('items').children[active].focus();
+  }else if(k==='Enter'||k==='ArrowRight')actions[active][1]();
+  else if(['ArrowLeft','Escape','0'].includes(k))back?.();
+  else if(/^[1-9]$/.test(k))actions[Number(k)-1]?.[1]();
+  else return;
+  e.preventDefault();
+});
+function reset(){quota=100;days=30;speed=10;paused=false;home()}
+$('reset').onclick=reset;
+reset();
+</script>
+</body>
+</html>

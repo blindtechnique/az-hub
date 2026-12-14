@@ -48,6 +48,12 @@ h1{font-size:29px;margin:2px 0 8px}p{font-size:14px;margin-bottom:14px}
 nav{grid-template-columns:1fr 1fr;gap:5px}nav button{padding:9px 3px;min-height:44px;justify-content:center;text-align:center;font-size:14px;border-radius:10px}
 .note{margin:10px 0 14px;font-size:13px}#screen{padding:10px;min-height:0}.phone{border-radius:19px}
 }
+.related{display:flex;flex-wrap:wrap;gap:14px;margin:12px 0}.related a{font-size:15px;letter-spacing:0;color:var(--accent)}
+#screen{background:radial-gradient(circle,#aadbeb12 1px,transparent 1.5px) 0 0/14px 14px}
+article{background:linear-gradient(130deg,#233e54,#1d3448);font-size:16px;line-height:1.36}
+article b{color:#99f5dc}.row button{background:#36536de8;border:1px solid #99b5cf20;min-width:0}
+.bar span{background:#204d50;color:#95f5d6;letter-spacing:.11em}
+@media(max-width:420px){.row button{font-size:13px}.related a{font-size:14px}article{font-size:15px}}
 </style>
 </head>
 <body>
@@ -62,8 +68,10 @@ nav{grid-template-columns:1fr 1fr;gap:5px}nav button{padding:9px 3px;min-height:
 <button data-go="term"><b>02</b><span>Срок и квота<small>Продлите доступ или добавьте 10 ГБ</small></span></button>
 <button data-go="page"><b>03</b><span>Выдача клиенту<small>Выберите, что Анна увидит по ссылке</small></span></button>
 <button data-go="modes"><b>04</b><span>Режимы доступа<small>Проверьте, какие ключи продолжат работать</small></span></button>
+<button data-go="speed"><b>05</b><span>Скорость<small>Выберите лимит и действие при исчерпании квоты</small></span></button>
+<button data-go="alerts"><b>06</b><span>Уведомления<small>Настройте предупреждение об остатке трафика</small></span></button>
 </nav>
-<p class="note">Упрощённое демо. Все данные вымышлены. Изменения хранятся до перезагрузки страницы. Бот и сервер не нужны.</p>
+<p class="note">Вымышленные данные. Обновление страницы сбросит изменения.</p><p class="related"><a href="console.html">Консоль ↗</a><a href="connect.html">Страница клиента ↗</a></p>
 </section>
 <section class="phone" aria-label="Пример диалога в Telegram">
 <div class="bar"><div class="person"><img src="assets/az-hub.svg" alt="" width="40" height="40"><strong>AZ Hub<small>бот</small></strong></div><span>ДЕМО</span></div>
@@ -72,7 +80,7 @@ nav{grid-template-columns:1fr 1fr;gap:5px}nav button{padding:9px 3px;min-height:
 </main>
 <script>
 const screenEl=document.querySelector('#screen');
-const initial=()=>({days:7,quota:100,paused:false,az:true,vpn:true,shareVPN:true});
+const initial=()=>({days:30,speed:10,slow:false,alerts:true,quota:100,paused:false,az:true,vpn:true,shareVPN:true});
 let state=initial();
 const modes={az:'AntiZapret',vpn:'Полный VPN'};
 const expiry=()=>new Date(Date.now()+state.days*86400000).toLocaleDateString('ru-RU',{timeZone:'UTC'});
@@ -82,6 +90,7 @@ const allowed=m=>!state.paused&&state[m];
 const available=()=>Object.keys(modes).filter(m=>allowed(m)&&(m==='az'||state.shareVPN));
 const used=38;
 const quota=()=>`📦 Осталось ${state.quota-used} из ${state.quota} ГБ`;
+const speed=()=>state.speed?state.speed+' Мбит/с':'Без ограничений';
 const profileNames=['WireGuard / AWG 1.5','AmneziaWG 2.0','AmneziaWG 3.1','OpenVPN','VLESS'];
 function render(page='home',announce=true,from='home'){
   const rows=[];
@@ -101,12 +110,36 @@ function render(page='home',announce=true,from='home'){
   switch(page){
     case 'home':
       text=`👤 <b>Анна</b>\n\n${status()}\n📅 До ${expiry()}\n${quota()}`;
+      text+='\n🚦 '+speed()+'\n⚪ Офлайн';
       for(const m of Object.keys(modes))if(!state[m])text+='\n⏸ '+modes[m]+' выключен';
       text+='\n\n📊 <b>Трафик</b>\nВсего     ↓ 35 ГБ    ↑ 3 ГБ\nСегодня  ↓ 1,4 ГБ   ↑ 92 МБ\n\n🌐 <b>Последний IP</b>\n192.0.2.24 · Москва · 15 мин назад';
       row(go('🔌 Протоколы','profiles'),go('📱 Устройства · 2','devices'));
       row(go('🔐 Режимы доступа','modes'),go('📅 Доступ и срок','term'));
-      row(go('📦 Квота','quota'),go('📊 Статистика','stats'));
+      row(go('📦 Квота','quota'),go('🚦 Скорость','speed'));
+      row(go('📊 Статистика','stats'),go('📝 Описание','note'));
       row(go('🔗 Протоколы страницы подключения','page'));
+      row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
+      break;
+    case 'list':
+      text='👥 <b>Клиенты</b>\n\nВ демо доступна одна карточка.';
+      row(go('Анна','home'));break;
+    case 'note':
+      text='📝 <b>Описание</b>\n\nАнна · телефон и ноутбук\n<i>Только для администратора</i>';
+      back();break;
+    case 'speed':
+      text='🚦 <b>Скорость · Анна</b>\n\n'+speed()+'\nЛимит общий для устройств и протоколов.\n\nПри исчерпании квоты '+(state.slow?'скорость снизится до 2 Мбит/с.':'доступ приостановится.');
+      row(...[5,10,20].map(v=>button(v+' Мбит/с',()=>confirm('Изменить скорость?',v+' Мбит/с для всех подключений Анны.',()=>state.speed=v,'speed'))));
+      row(button('Без ограничений',()=>confirm('Снять лимит скорости?','Квота трафика сохранится.',()=>state.speed=0,'speed')));
+      row(button(state.slow?'При исчерпании · остановить':'При исчерпании · 2 Мбит/с',()=>confirm('Когда трафик закончится',state.slow?'Доступ приостановится.':'Скорость снизится до пополнения квоты.',()=>state.slow=!state.slow,'speed')));
+      back();break;
+    case 'alerts':
+      text='🔔 <b>Личные уведомления</b>\n\n'+(state.alerts?'Когда останется 10% квоты, вы получите сообщение со ссылкой на карточку.':'Предупреждения об остатке выключены.')+'\nНастройки других администраторов сохранятся.';
+      row(button(state.alerts?'Выключить предупреждения':'Включить при остатке 10%',()=>{state.alerts=!state.alerts;render('alerts')}));
+      if(state.alerts)row(go('Пример сообщения','example'));
+      back();break;
+    case 'example':
+      text='🔔 <b>Пример уведомления</b>\n\nАнна · осталось 10% трафика. Когда квота закончится, '+(state.slow?'скорость снизится до 2 Мбит/с.':'доступ приостановится.');
+      row(go('👤 Карточка клиента','home'));back('alerts');
       break;
     case 'profiles':
       text='🔌 <b>Протоколы Анны</b>\n\nВыберите профиль, чтобы проверить доступ по старому конфигу.';
@@ -143,6 +176,9 @@ function render(page='home',announce=true,from='home'){
     case 'preview':
       text='🌐 <b>Страница Анны · VLESS</b>\n\n'+(available().length?'Доступно по ссылке\n'+available().map(m=>'✅ '+modes[m]).join('\n'):'Страница недоступна. Нет разрешённых профилей для выдачи.')+
         '\n\nСтарый ключ полного VPN '+(allowed('vpn')?'работает.':'не работает.');
+      if(available().length)row(button('Открыть страницу Анны ↗',()=>{
+        location.href='connect.html#'+new URLSearchParams({vless:1,days:state.days,quota:state.quota,az:+available().includes('az'),vpn:+available().includes('vpn')});
+      }));
       if(from!=='modes')row(go('🔐 Режимы доступа','modes'));
       back(from);break;
     case 'modes':

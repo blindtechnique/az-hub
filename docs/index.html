@@ -65,6 +65,8 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1a1b;--card:#152527;--ink:#eff8f4;--line:#314142;--accent:#97e1c4;--soft:#b0c5bf;--tint:#1d443c;--night:#091515}.stage{background:linear-gradient(140deg,#23574c,#60957d)}}
 @media(max-width:850px){.hero{grid-template-columns:1fr 1fr;gap:24px}.grid{grid-template-columns:1fr 1fr}.stage{height:410px}.stage a{width:78%}.jump{display:block;margin:16px 0 0}nav{gap:14px}button{padding:7px 10px}}
 @media(max-width:720px){.hero,.grid{grid-template-columns:1fr}header{height:66px}nav a:not(:last-child){display:none}.hero{padding:32px 0}.lead{font-size:17px;margin:18px 0}.jump{display:inline-block;margin:12px}section{padding:35px 0}.inside{padding:0 14px 14px}summary{font-size:16px;padding:15px}.shell{padding:12px}pre{font-size:13px}.stage{height:380px}.stage a{width:min(76%,248px)}.tile{padding:20px}.tile small{margin-bottom:2px}h1{font-size:clamp(34px,9vw,46px)}}
+.demos{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 16px;font-size:15px;margin-top:12px}
+nav.demos a{display:inline-block;font-weight:650;padding:5px 0}
 </style>
 </head>
 <body>
@@ -82,15 +84,15 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 </div>
 <figure>
 <div class="stage">
-<a href="assets/connect.png"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 64 ГБ" src="assets/connect.png"></a>
-<a hidden href="assets/bot.png"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
-<a hidden href="assets/console.png"><img alt="Открыть меню управления сроком и квотой по SSH" src="assets/console.png"></a>
+<a href="connect.html"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 62 ГБ" src="assets/connect.png"></a>
+<a hidden href="demo.html"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
+<a hidden href="console.html"><img alt="Открыть меню управления сроком и квотой по SSH" src="assets/console.png"></a>
 </div>
 <div class="switch" hidden role="group" aria-label="Примеры интерфейса">
 <button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
 </div>
-<figcaption aria-live="polite">Пример с вымышленными данными · нажмите для просмотра</figcaption>
-<p style="text-align:center"><a href="demo.html">Попробовать демо Telegram-бота →</a></p>
+<figcaption aria-live="polite">Нажмите на изображение, чтобы открыть демо</figcaption>
+<nav class="demos" aria-label="Интерактивные примеры"><a href="connect.html">Страница клиента ↗</a><a href="demo.html">Бот ↗</a><a href="console.html">Консоль ↗</a></nav>
 </figure>
 </div>
 <section id="start">
@@ -107,7 +109,7 @@ cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
 </details>
 <details>
 <summary>У меня чистый VPS</summary>
-<div class="inside"><p>Рекомендуем Ubuntu 24.04 amd64. Проверьте доступ по IPv4 и к консоли хостера. Базовый установщик меняет сеть и отключает IPv6. Полного автоматического отката нет.</p>
+<div class="inside"><p>Рекомендуем Ubuntu 24.04 amd64. Перед установкой проверьте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md#системные-требования">системные требования</a> и <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md#ограничения-vless">ограничения VLESS</a>. Проверьте доступ по IPv4 и к консоли хостера. Базовый установщик меняет сеть и отключает IPv6. Полного автоматического отката нет.</p>
 <div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
 git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &amp;&amp;
 cd /root/az-hub &amp;&amp; bash install.sh --install-base</code></pre></div>
@@ -151,7 +153,7 @@ gallery.hidden=false
 gallery.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{
   gallery.querySelectorAll('button').forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
   document.querySelectorAll('.stage a').forEach((link,j)=>link.hidden=i!==j)
-  document.querySelector('figcaption').textContent=['Страница клиента','Карточка бота в макете Telegram','Консоль az-hub'][i]+' · вымышленные данные'
+  document.querySelector('figcaption').textContent=['Страница клиента','Карточка бота в макете Telegram','Консоль az-hub'][i]+' · нажмите, чтобы открыть демо'
 })
 for(const box of document.querySelectorAll('.shell')){
  const btn=box.querySelector('button'),code=box.querySelector('code')
