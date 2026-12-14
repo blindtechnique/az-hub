@@ -21,6 +21,78 @@ def hello(name):
         return output.read()
 
 
+class HalfClose(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Two real TCP pairs. Only the middle endpoints belong to the relay.
+        async def pair():
+            accepted = asyncio.get_running_loop().create_future()
+            def accept(r, w):
+                accepted.set_result((r, w))
+            listener = await asyncio.start_server(accept, "127.0.0.1", 0)
+            self.addAsyncCleanup(listener.wait_closed)
+            try:
+                outside = await asyncio.open_connection(*listener.sockets[0].getsockname())
+                inside = await accepted
+            finally:
+                listener.close()
+            for _, writer in (inside, outside):
+                self.addCleanup(writer.close)
+            return outside, inside
+
+        self.front, (reader, self.client) = await pair()
+        self.back, (incoming, self.upstream) = await pair()
+        timeout = patch.object(entry, "HALF_CLOSE_IDLE", 0.3)
+        timeout.start()
+        self.addCleanup(timeout.stop)
+        self.task = asyncio.create_task(entry.forward(reader, self.client, incoming, self.upstream))
+
+    async def asyncTearDown(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+    async def test_stalled_after_client_fin(self):
+        self.front[1].write_eof()
+        self.assertEqual(await asyncio.wait_for(self.back[0].read(), 2), b"")
+        await asyncio.wait_for(self.task, 2)
+        self.assertTrue(self.client.is_closing())
+        self.assertTrue(self.upstream.is_closing())
+
+    async def test_stalled_after_upstream_fin(self):
+        self.back[1].write_eof()
+        self.assertEqual(await asyncio.wait_for(self.front[0].read(), 2), b"")
+        await asyncio.wait_for(self.task, 2)
+        self.assertTrue(self.client.is_closing())
+        self.assertTrue(self.upstream.is_closing())
+
+    async def test_live_response_and_idle_open_connection(self):
+        await asyncio.sleep(0.45)
+        self.assertFalse(self.task.done())
+        self.front[1].write(b"request")
+        self.front[1].write_eof()
+        self.assertEqual(await asyncio.wait_for(self.back[0].read(), 2), b"request")
+        # Transfer for longer than the half-close timeout while making progress.
+        for i in range(10):
+            data = bytes([i]) * 8192
+            await asyncio.sleep(0.06)
+            self.back[1].write(data)
+            await self.back[1].drain()
+            received = await asyncio.wait_for(self.front[0].readexactly(len(data)), 2)
+            self.assertEqual(received, data)
+        self.back[1].write_eof()
+        self.assertEqual(await asyncio.wait_for(self.front[0].read(), 2), b"")
+        await asyncio.wait_for(self.task, 2)
+
+    async def test_stalled_drain_after_fin(self):
+        self.client.drain = asyncio.Event().wait
+        self.front[1].write_eof()
+        await asyncio.wait_for(self.back[0].read(), 2)
+        self.back[1].write(b"data")
+        self.assertEqual(await asyncio.wait_for(self.front[0].readexactly(4), 2), b"data")
+        await asyncio.wait_for(self.task, 2)
+        self.assertTrue(self.client.is_closing())
+        self.assertTrue(self.upstream.is_closing())
+
+
 class Entry(unittest.IsolatedAsyncioTestCase):
     async def test_fragmented(self):
         raw = hello("Public.Test")

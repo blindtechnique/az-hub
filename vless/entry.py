@@ -12,6 +12,7 @@ FRONT = Path("/etc/nginx/conf.d/az-hub-public.conf")
 MARKER = b"# AZ-Hub shared 443 "
 WEB = "/run/az-hub-public.sock"
 LIMIT = 65536
+HALF_CLOSE_IDLE = 60.0
 HTTPS = FRONT.with_name("az-tls.conf")
 HTTPS_MARKER = b"# AZ-Hub HTTPS 443 "
 PRIVATE = Path("/etc/az-hub-private")
@@ -119,16 +120,48 @@ async def inspect_hello(reader, prefix):
     return None
 
 
-async def copy(reader, writer):
-    while chunk := await reader.read(65536):
-        writer.write(chunk)
-        await writer.drain()
-    writer.write_eof()
+async def forward(reader, client, incoming, upstream):
+    """Bound idle half-closes without timing out a live one-way response."""
+    loop = asyncio.get_running_loop()
+    deadline = None
+
+    async def copy(source, dest):
+        nonlocal deadline
+        while chunk := await source.read(65536):
+            dest.write(chunk)
+            await dest.drain()
+            if deadline is not None:
+                deadline = loop.time() + HALF_CLOSE_IDLE
+        dest.write_eof()
+
+    tasks = (asyncio.create_task(copy(reader, upstream)),
+             asyncio.create_task(copy(incoming, client)))
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        if pending:
+            # One FIN was forwarded. The peer may still send a long response,
+            # or never close its side. Only progress in that direction counts.
+            deadline = loop.time() + HALF_CLOSE_IDLE
+            while pending:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    # close() alone can leave a blocked write buffer attached.
+                    client.transport.abort()
+                    upstream.transport.abort()
+                    return
+                done, pending = await asyncio.wait(pending, timeout=remaining)
+                for task in done:
+                    task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def relay(reader, client, target):
     upstream = None
-    tasks = []
     try:
         src, sport = client.get_extra_info("peername")
         dst, dport = client.get_extra_info("sockname")
@@ -158,19 +191,10 @@ async def relay(reader, client, target):
         upstream.write(prefix)
         del prefix
         await upstream.drain()
-        tasks.append(asyncio.create_task(copy(reader, upstream)))
-        tasks.append(asyncio.create_task(copy(incoming, client)))
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await forward(reader, client, incoming, upstream)
     except (OSError, asyncio.TimeoutError):
         pass
     finally:
-        for task in tasks:
-            task.cancel()
         client.close()
         if upstream:
             upstream.close()
