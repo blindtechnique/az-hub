@@ -42,8 +42,7 @@ def fake_remote_head(repo, branch="main"):
 
 
 R._remote_head = fake_remote_head
-R._remote_file_sha = lambda url: "0" * 64
-R.LOCAL_SETUP = "/nonexistent"
+R.review_base = lambda: dict(state="unavailable", settings={}, reference=R.BASE_COMMIT, apply=False)
 
 
 def run(layer_branch, bot_env_line, layer_rev):
@@ -53,7 +52,6 @@ def run(layer_branch, bot_env_line, layer_rev):
         R.LAYER_BRANCH_FILE = os.path.join(d, ".layer-branch")
         R.BOT_ENV = os.path.join(d, "bot.env")
         R.LAYER_REV_FILE = os.path.join(d, ".layer-rev")
-        R.AZ_SHA_FILE = os.path.join(d, ".az-setup-sha")
         if layer_branch:
             open(R.LAYER_BRANCH_FILE, "w").write(layer_branch + "\n")
         if bot_env_line:

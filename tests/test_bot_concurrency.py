@@ -521,8 +521,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
     async def test_backup_retries_only_reservation_failures(self):
         busy = (os.EX_TEMPFAIL, "", "")
         with tempfile.TemporaryDirectory() as work, patch.object(asyncio, "sleep", AsyncMock()):
-            path = Path(work) / "hub-test.tar.gz"
-            path.touch()
+            path = Path(work) / "hub-test.tar.gz.enc"
+            path.write_bytes(backup_restore.core.MAGIC)
             ok = (0, f"SHA256 {'a'*64}\n{path}", "")
             with patch.object(backup_restore, "HUB_ARCHIVES", path.parent):
                 for replies, succeeds in [([busy, ok], True), ([busy] * 5, False), ([(1, "", "error")], False)]:
@@ -656,7 +656,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                         def backup_run(cmd, timeout):
                             self.assertEqual(cmd[-2:], ["hub-backup", "backup"])
                             path = hub.store / "hub-test.tar.gz"
-                            az_backup.execute(hub, az_backup.parser().parse_args(["backup", str(path)]))
+                            with patch.dict(os.environ, BACKUP_PASS="local-test-password"):
+                                path = az_backup.execute(hub, az_backup.parser().parse_args(["backup", str(path)]))
                             digest = hashlib.sha256(path.read_bytes()).hexdigest()
                             return 0, f"SHA256 {digest}\n{path}", ""
 
@@ -702,7 +703,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await maintenance
                     if action == "archive:send":
-                        self.assertTrue((hub.store / "hub-test.tar.gz").is_file())
+                        self.assertTrue((hub.store / "hub-test.tar.gz.enc").is_file())
 
 
 if __name__ == "__main__":

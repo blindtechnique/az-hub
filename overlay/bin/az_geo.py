@@ -26,6 +26,10 @@ FILES = ("GeoLite2-City.mmdb", "GeoLite2-ASN.mmdb")
 EMPTY = dict(city="", country="", isp="")
 
 
+class PolicyError(ValueError):
+    """Fixed explanations that may be shown in the operator interface."""
+
+
 def mode(config=None):
     config = config or CONFIG
     try:
@@ -55,7 +59,7 @@ def select(value):
     if value not in MODES:
         raise ValueError("Неизвестный режим")
     if value != "off" and ((CONFIG/"no-geo").exists() or os.environ.get("AZ_GEO_LOOKUP") == "0"):
-        raise ValueError("Действует прежний запрет геолокации. Проверьте /etc/az-hub/no-geo и AZ_GEO_LOOKUP.")
+        raise PolicyError("Действует прежний запрет геолокации. Проверьте /etc/az-hub/no-geo и AZ_GEO_LOOKUP.")
     write(CONFIG/"geo-mode", value)
 
 
@@ -319,15 +323,12 @@ def status():
     return "\n".join(lines)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=[*MODES, *("auto-"+p for p in PERIODS), "status", "update", "refresh", "setup"], nargs="?", default="status")
-    action = parser.parse_args().action
+def manage(action):
     if action in MODES:
         select(action)
     if action.startswith("auto-"):
         if mode() != "local":
-            raise ValueError("Расписание доступно только для локальной базы.")
+            raise PolicyError("Расписание доступно только для локальной базы.")
         write(CONFIG/"geo-period", action[5:])
     if action == "setup":
         try:
@@ -339,14 +340,20 @@ def main():
         update()
     elif action == "refresh":
         if mode() != "local":
-            raise ValueError("Обновление доступно только для локальной базы.")
+            raise PolicyError("Обновление доступно только для локальной базы.")
         if not schedule(force=True) and not running():
-            raise ValueError("Проверка временно недоступна во время восстановления.")
-        print(status() + "\nОткройте раздел позже для проверки результата.")
-        return
+            raise PolicyError("Проверка временно недоступна во время восстановления.")
+        return status() + "\nОткройте раздел позже для проверки результата."
     elif action in ("setup", "local"):
         schedule()
-    print(status())
+    return status()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=[*MODES, *("auto-"+p for p in PERIODS), "status", "update", "refresh", "setup"], nargs="?", default="status")
+    action = parser.parse_args().action
+    print(manage(action))
 
 
 if __name__ == "__main__":

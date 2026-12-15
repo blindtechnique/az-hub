@@ -28,6 +28,8 @@ def main():
         old = Path(sp.check_output(cmd, env=env, text=True).strip())
         assert old.is_file()
         assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
+        for script in ("test_dialog_storage.py", "reader_dispatch.py"):
+            sp.run([old, "-IB", ROOT / "tests" / script], check=True)
         original = lock.read_text()
         lock.write_text(re.sub(r"(?<=sha256:)[0-9a-f]{64}", "0"*64, original, count=1))
         failure = sp.run(cmd, env=env, capture_output=True, text=True)

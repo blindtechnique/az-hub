@@ -1,0 +1,167 @@
+"""Focused broker tests on synthetic roles, list files and command records."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"overlay/bin"))
+import az_bot_settings as service
+import aiogram_stub
+aiogram_stub.install()
+import protocol_settings as ui
+
+
+class Settings(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root/"opt/antizapret-awg"
+        self.base.mkdir(parents=True)
+        self.env = self.base/"bot.env"
+        self.env.write_text("AWG_BOT_ADMINS=42,43,44\n")
+        self.env.chmod(0o600)
+        self.roles = self.base/".bot-superadmins.json"
+        self.roles.write_text(json.dumps(dict(owner=42,ids=[44])))
+        self.roles.chmod(0o600)
+        self.config = self.root/"root/antizapret/config"
+        self.config.mkdir(parents=True)
+        self.which = "include-hosts"
+        self.path = self.config/"include-hosts.txt"
+        self.path.write_text("first\nold\n")
+        self.path.chmod(0o640)
+        self.services = self.root/service.SERVICES.relative_to("/")
+        self.services.parent.mkdir(parents=True)
+        self.services.write_text("LAYER2=1\nLAYER3=1\n")
+        self.stub(service.lists,"CONFIG",self.config)
+        self.jobs = self.stub(service,"launch",return_value={"ok":True})
+        self.stub(service,"count",return_value=3)
+
+    def stub(self,obj,name,*args,**kwargs):
+        p = patch.object(obj,name,*args,**kwargs)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def call(self,actor,op,value="",confirm=""):
+        raw = json.dumps(dict(actor=actor,op=op,value=value,confirm=confirm)).encode()
+        return service.respond(self.root,raw)
+
+    def test_denied_actors_and_request_schema(self):
+        for op,value in (("patch","1"),("dco","n"),("awg",["2","","",""]),
+                         ("vless",["--rotate-keys"]),("certificate","")):
+            with self.assertRaises(PermissionError):
+                self.call(43,op,value)
+        with self.assertRaises(PermissionError):
+            self.call(45,"read",self.which)
+        for op,value in (("read","../include-hosts"),("edit",["include-ips","a\0b"]),
+                         ("clear","other"),("dco","yes"),("patch","-1"),("exec",""),
+                         ("awg",["2","medium","auto","on"]),("awg",["3","bad","auto",""]),
+                         ("awg",["31","medium","tls",""]),("refresh","other")):
+            with self.assertRaises(ValueError):
+                self.call(42,op,value)
+        with self.assertRaises(ValueError):
+            service.decode(b'{"op":"read","actor":42,"actor":43,"value":"include-ips","confirm":""}')
+        with self.assertRaises(ValueError):
+            service.decode(b'{"op":"refresh","actor":42,"path":"x","value":"","confirm":""}')
+        client, server = socket.socketpair()
+        with client,server,patch.object(service,"respond") as responder:
+            service.serve(server,os.geteuid()+1,self.root)
+            responder.assert_not_called()
+        self.jobs.assert_not_called()
+
+    def test_admin_lists_cross_role_change_clear_replay(self):
+        self.assertIn("first",self.call(43,"read",self.which)["text"])
+        first = self.call(43,"clear",self.which)
+        self.assertEqual(first["count"],2)
+        result = self.call(44,"edit",[self.which,"first\nnew\n-old"])
+        self.assertEqual(result,dict(added=1,removed=1))
+        with self.assertRaises(PermissionError):
+            self.call(43,"clear",self.which,first["confirm"])
+        self.assertEqual(self.path.read_text(),"first\nnew\n")
+        token = self.call(43,"clear",self.which)["confirm"]
+        with self.assertRaises((ValueError,OSError)):
+            self.call(44,"clear",self.which,token)
+        with self.assertRaises(ValueError):
+            self.call(43,"clear","exclude-hosts",token)
+        self.assertTrue(self.call(43,"clear",self.which,token)["ok"])
+        self.assertEqual(self.path.read_bytes(),b"")
+        self.assertEqual(self.path.stat().st_mode & 0o777,0o640)
+        self.call(43,"edit",[self.which,"again"])
+        with self.assertRaises((ValueError,OSError)):
+            self.call(43,"clear",self.which,token)
+        self.assertEqual(self.path.read_text(),"again\n")
+        self.assertTrue(self.call(43,"refresh")["ok"])
+
+    def test_symlinks_and_revoked_before_write(self):
+        other = self.config/"exclude-hosts.txt"
+        other.symlink_to(self.path)
+        with self.assertRaises(OSError):
+            self.call(43,"read","exclude-hosts")
+        with self.assertRaises(OSError):
+            self.call(43,"edit",["exclude-hosts","new"])
+        original = service.lists.replace_list
+        def revoke(*args):
+            self.env.write_text("AWG_BOT_ADMINS=42,44\n")
+            return original(*args)
+        with patch.object(service.lists,"replace_list",side_effect=revoke), self.assertRaises(PermissionError):
+            self.call(43,"edit",[self.which,"new"])
+        self.assertEqual(self.path.read_text(),"first\nold\n")
+        self.assertFalse(list(self.config.glob(".az-list-*")))
+
+    def test_awg_plan_role_stamp_expiry_and_replay(self):
+        req = ["2","medium","auto",""]
+        ticket = self.call(44,"awg",req)["confirm"]
+        self.services.write_text("LAYER2=1\n")
+        with self.assertRaises(ValueError):
+            self.call(44,"awg",req,ticket)
+        ticket = self.call(44,"awg",req)["confirm"]
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.call(44,"awg",req,ticket)
+        ticket = self.call(42,"awg",req)["confirm"]
+        with patch("az_bot_limits.time.monotonic",return_value=float("inf")), self.assertRaises(PermissionError):
+            self.call(42,"awg",req,ticket)
+        self.jobs.assert_not_called()
+        ticket = self.call(42,"awg",req)["confirm"]
+        self.call(42,"awg",req,ticket)
+        with self.assertRaises((ValueError,OSError)):
+            self.call(42,"awg",req,ticket)
+        self.jobs.assert_called_once()
+
+    def test_vless_only_known_forms_and_no_cli_ticket(self):
+        for args in (["--yes"],["--confirm","a"*32],["--prepare","42"],["--title=name","--yes"],
+                     ["--shared-443","x"],["--primary","tls","--existing"],["--host=abc\nxyz"]):
+            with self.assertRaises(ValueError):
+                self.call(42,"vless",args)
+        self.jobs.assert_not_called()
+        for args in (["--port","443","--xhttp-port","8443","--primary","tcp"],
+                     ["--port","0","--xhttp-port","0","--xhttp-tls-port","443","--primary","tls"],
+                     ["--title="],["--happ-az-flag=🇨🇿"],["--disable-reality"],
+                     ["--sniffing","auto","--existing"],["--shared-443","keep"]):
+            service.vless_options(args)
+        args = ["--update-hours=7"]
+        self.jobs.side_effect = [{"nonce":"b"*32,"port":443},{"port":443},{"port":443}]
+        data = self.call(44,"vless",args)
+        self.assertNotIn("nonce",data)
+        with self.assertRaises(ValueError):
+            self.call(44,"vless",["--rotate-keys"],data["confirm"])
+        self.call(44,"vless",args,data["confirm"])
+        self.assertEqual(self.jobs.call_args.args[0]["nonce"],"b"*32)
+        with self.assertRaises((ValueError,OSError)):
+            self.call(44,"vless",args,data["confirm"])
+        self.assertNotIn("confirm",self.call(44,"vless",args))
+
+    def test_no_local_fallback(self):
+        with patch.object(ui.bot_admins,"request_actor",return_value=43), \
+                patch.object(ui,"SOCKET",str(self.root/"missing.sock")), \
+                patch.object(service.lists,"update",side_effect=AssertionError), self.assertRaises(PermissionError):
+            asyncio.run(ui.call("edit",[self.which,"new"]))
+
+
+if __name__=="__main__":
+    unittest.main()

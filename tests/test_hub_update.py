@@ -367,13 +367,15 @@ class Unified(unittest.TestCase):
         folder = tx.BACKUPS/"set-1"
         folder.mkdir(parents=True)
         guide = ""
-        for kind, name in (("hub", "hub-test.tar.gz"), ("stock", "stock.tar.gz")):
-            (folder/name).write_text(name)
-            guide += f"AZH1 {kind} {hashlib.sha256(name.encode()).hexdigest()} 1 {name}\n"
+        for kind, name in (("hub", "hub-test.tar.gz.enc"), ("stock", "backup-test.tar.gz.enc")):
+            data = b"AWG-ENC-1\n" + name.encode()
+            (folder/name).write_bytes(data)
+            guide += f"AZH1 {kind} {hashlib.sha256(data).hexdigest()} 1 {name}\n"
         (folder/"restore.txt").write_text(guide)
-        with patch.object(tx, "command", return_value="done\n"+str(folder)):
+        with patch.object(tx, "command", return_value="done\n"+str(folder)) as command:
             self.assertEqual(tx.backup(ROOT), folder)
-            (folder/"stock.tar.gz").write_text("broken")
+            self.assertIn("--for-update", command.call_args.args)
+            (folder/"backup-test.tar.gz.enc").write_text("broken")
             with self.assertRaises(ValueError):
                 tx.backup(ROOT)
 

@@ -182,6 +182,9 @@ n="$(grep -c 'obf_mode "\$AWG_DIR/obfuscation' patches/antizapret-awg-integratio
 
 head_ "Опции 3.1 доступны только для нового слоя"
 fresh="$WORK/first31"; mkdir -p "$fresh/etc" "$fresh/dest"
+inc "обычная установка 3.1" "$(plan "$fresh" both)" "MTU 3.1 · 1380"
+inc "установка 3.1 с заданным MTU" "$(plan "$fresh" 3 --mtu3 1280)" "MTU 3.1 · 1280"
+inc "обновление сохраняет прежний MTU" "$(plan "$D" both --update)" "MTU 3.x · 1280"
 inc "новый профиль по умолчанию 3.1" "$(plan "$fresh" both)" "RandomTrailers=on   DisableCookies=on"
 if plan "$fresh" both --random-trailers omit >/dev/null; then bad "новый 3.0" "ожидался отказ"; else ok "новая установка предлагает 3.1"; fi
 out31="$(plan "$fresh" both --awg31 --disable-cookies off)"

@@ -122,6 +122,37 @@ class Maintenance(unittest.TestCase):
                     menu.worker(dict(plan, issued=issued))
                 main.assert_not_called()
 
+    def test_base_check_returns_to_updates_without_install(self):
+        import az_setup_runner as runner
+        setup = self.d / "setup"
+        setup.write_text("ALTERNATIVE_CLIENT_IP=y\n")
+        report = dict(state="unavailable", settings={}, reference=runner.BASE_COMMIT)
+        with patch.object(menu, "STOCK_SETUP", setup), patch.object(menu, "launch") as launch, \
+                patch.object(menu, "plan_update") as plan, patch.object(runner, "review_base", return_value=report), \
+                patch.object(ui, "choose", side_effect=[4, 0, 0, 0]) as choose:
+            menu.updates()
+            self.assertEqual(choose.call_args_list[0].args[1][3], "Проверить код AntiZapret")
+            self.assertIn("Ничего не изменено", choose.call_args_list[1].args[2])
+            self.assertEqual(choose.call_args_list[2].kwargs["default"], 4)
+            setup.unlink()
+            menu.updates()
+            self.assertEqual(len(choose.call_args_list[-1].args[1]), 3)
+            plan.assert_not_called()
+            launch.assert_not_called()
+
+    def test_base_update_explicit_confirmation(self):
+        import az_base_update as base
+        setup = self.d / "setup"
+        setup.touch()
+        with (patch.object(menu, "STOCK_SETUP", setup), patch.object(base, "launch", return_value=0) as launch,
+              patch.object(base, "status", return_value="OK"), patch.object(base, "plan", return_value=("digest", ["plan"])),
+              patch.object(ui, "choose", side_effect=[5, 2, 0, 5, 2, 0, 0]),
+              patch.object(ui, "approve", side_effect=[False, True])):
+            menu.updates()
+            launch.assert_not_called()
+            menu.updates()
+            launch.assert_called_once_with("digest", wait=True)
+
     def test_update_result_with_verified_archive_path(self):
         menu.STATUS.write_text(json.dumps(dict(display="1.2.3", target="main", phase="rolled_back",
                                                time=42, sha=self.target, backup="/saved", step="tools")))

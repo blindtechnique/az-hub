@@ -1,0 +1,15 @@
+# Managed by AZ Hub Telegram
+[Unit]
+StopWhenUnneeded=yes
+Description=AZ Hub confirmed client limits socket
+
+[Socket]
+ListenStream=/run/az-hub-bot-ipc/limits.sock
+Accept=yes
+SocketUser=root
+SocketGroup=az-hub-bot
+SocketMode=0660
+DirectoryMode=0711
+MaxConnections=4
+Backlog=16
+RemoveOnStop=yes

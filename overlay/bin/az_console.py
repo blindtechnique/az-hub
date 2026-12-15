@@ -12,6 +12,7 @@ import textwrap
 import time
 import unicodedata
 
+import az_audit
 import az_clients as hub
 import az_console_info as info
 from az_reports import volume
@@ -91,17 +92,29 @@ def viewport(lines, entries, selected, width, height, page):
     return shown + entries[first:last + 1], page, pages
 
 
-def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None):
+def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None, toggles=()):
     """Numbers + Enter over pipes, arrow keys in an interactive terminal."""
-    labels = [exit_text, *rows]
-    active = default if rows and 0 <= default < len(labels) else 0
-    order = [*range(1, len(labels)), 0]
+    # Installer numbers stay stable when an optional component is absent.
+    numbered = isinstance(rows, dict)
+    labels = dict(rows) if numbered else dict(enumerate(rows, 1))
+    labels[0] = exit_text
+    active = default if default in labels else 0
+    order = list(labels)
     digits = ""
     page = 0
 
     def draw(interactive):
         nonlocal page
         width, height = shutil.get_terminal_size((80, 24))
+        # During Bash command substitution stdout is a pipe. The installer
+        # renders to stderr, whose terminal may be much smaller than 80×24.
+        if interactive and sys.stdout is sys.stderr:
+            try:
+                cols, rows_available = os.get_terminal_size(sys.stderr.fileno())
+                if cols and rows_available:
+                    width, height = cols, rows_available
+            except (OSError, ValueError, AttributeError):
+                pass
         rule = "─" * max(12, min(width - 5, 58))
         heading = "  AZ Hub   /   " + clean(title)
         if interactive and len(heading) > width:
@@ -152,6 +165,8 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
             key = keypress(fd)
             if key in ("back", "q"):
                 return 0
+            if key == " " and active in toggles:
+                return active
             if key in ("prev", "next", "[", "]"):
                 page += 1 if key in ("next", "]") else -1
                 continue
@@ -170,6 +185,9 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
                 active = order[(order.index(active) + (1 if key == "down" else -1)) % len(order)]
             elif key in ("home", "end"):
                 active = order[0 if key == "home" else -1]
+            elif numbered:
+                # A stray letter must not approve the suggested installation.
+                active = 0
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
@@ -287,7 +305,8 @@ def edit(root, card, op, arg):
         lines.append("Часть профилей отсутствует. Проверьте применение.")
     if not approve(card["name"], lines):
         return ""
-    hub.request(root, op, key, arg, plan["confirm"])
+    with az_audit.console(root, op, key, arg):
+        hub.request(root, op, key, arg, plan["confirm"])
     if op == "speed":
         return "Скорость изменена."
     return "Изменения сохранены." if op == "describe" else "Сохранено. Проверьте применение после синхронизации."
@@ -440,7 +459,8 @@ def create(root):
     if before["issues"] or any((p["name"] or "").casefold() == name.casefold() for p in before["records"]):
         raise ValueError("Проверьте состав клиентов и состояние профилей перед созданием.")
     try:
-        create_profile(root, name, service)
+        with az_audit.console(root, "profile-new"):
+            create_profile(root, name, service)
         cards = [c for c in hub.request(root, "list")["clients"] if any(p["name"] == name for p in c["profiles"])]
         expected = 2 if service == "vanilla" else 1
         if len(cards) != expected or any(len(c["profiles"]) != 1 or c["profiles"][0]["service"] != service
@@ -454,7 +474,8 @@ def create(root):
             actions.append(("access", "temporary:" + days))
         for op, arg in actions:
             plan = hub.request(root, op, key, arg)
-            hub.request(root, op, key, arg, plan["confirm"])
+            with az_audit.console(root, op, key, arg):
+                hub.request(root, op, key, arg, plan["confirm"])
         return key
     except (ValueError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
         raise ValueError("Создание не подтверждено. Профиль мог появиться без общего срока. Проверьте карточку до выдачи.") from exc
@@ -601,7 +622,8 @@ def schedule_menu(tasks, base, kind, root):
     if n:
         if kind == "report" and (not bot_installed(root) or owner_id(base) != owner):
             raise ValueError("Настройки бота изменились. Откройте меню заново.")
-        configure(tasks, base, kind, modes[n-1])
+        with az_audit.console(root, kind, value=modes[n-1]):
+            configure(tasks, base, kind, modes[n-1])
 
 
 def reports(tasks, base, root):
@@ -651,7 +673,8 @@ def console(tasks, root=Path("/")):
             elif pos == 6:
                 if not confirm("Создать оба архива и restore.txt", "Архивы содержат приватные ключи."):
                     continue
-                subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
+                with az_audit.console(root, "pair"):
+                    subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
                 input("\n  Enter  ·  Главное меню ")
             elif pos == 7:
                 schedule_menu(tasks, base, "vps", root)

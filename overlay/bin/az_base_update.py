@@ -1,0 +1,460 @@
+"""Reviewed AntiZapret transition. Recovery also runs from a private, standalone copy."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+OLD = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
+NEW = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
+HOME = Path("/opt/antizapret-awg")
+STATE = Path("var/lib/az-hub-base-update")
+WATCH = "az-hub-base-recover.service"
+WORKER = "az-hub-base-update"
+BIN = HOME / "az_base_update.py"
+AZ = "root/antizapret/"
+DNS = "etc/knot-resolver/kresd.conf"
+UNIT = "etc/systemd/system/antizapret.service"
+WATCHDOG, CLIENT, PARSE, UPDATE = (AZ+k+".sh" for k in ("watchdog", "client", "parse", "update"))
+# Old and new upstream bytes, before local DNS and WARP preservation.
+PINS = {
+    WATCHDOG: (None, "6982a197c67b39b9bea1b87ad5d73aa703f325bd731f7c3ddfd597b4d348db52"),
+    CLIENT: ("36ffa9695057a26cfab52a09499afed4c5cc9ed5308e2f8526beac960f4c8c03",
+             "b57838eef1856fd0b6124574582a24ebc95d897b57d86f2036c7541209019abf"),
+    UPDATE: ("e3f8460ee1926913308de20120dfb8e011e61594e879b6216b01dafb785d257b",
+             "e3f8460ee1926913308de20120dfb8e011e61594e879b6216b01dafb785d257b"),
+    PARSE: ("b0b2cb36facb98edfabe4c4a31a2de69dec0f9df0364f642b95b7519250345ce",
+            "f20c7c3bd2e06deca529e9e82e21e764f71e97f9053b5f1c38d6d04bb63979f3"),
+    DNS: ("114356e23388b991066c1eea9defd8930d3df26c660a8e0749d2bffaafbc8931",
+          "636c851ba046fd7caf2f92596837e8638f7296f2395c9e642426cf7c95f75d7a"),
+    UNIT: ("ce6f8b495dde6b8246e89f83793aab0f615cac38073ee2f14d5542cf3a1ba45f",
+           "7c67349fd0ff4804a9cb4d8f0efa87ed9e45754e3de8100b93f50861ca05d5d7"),
+}
+LOCAL = {UPDATE: "3939fe51c316b80107ceb9b78a197f10d88582397697cb4129bce0c02e0b8d81",
+         PARSE: "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082"}
+COMMON = {"up.sh": "03269e69693f3fe9cb233190665c81a08ad08ad9d3d7467f5f0fbe0e427df157",
+          "down.sh": "207b12d1821ffecc2b75ae9cf262e5ca8d6cacfd6cd5f8cd6f0bad8361853a18",
+          "doall.sh": "0aae03bf23ca959318eaabe58a6d656e4186e0fa9a4768286a0fea1337f85489"}
+LIMIT = 2 * 1024 * 1024
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8"}
+
+
+class Stop(ValueError):
+    """Only operator-facing messages. Never include the contents of a file."""
+
+
+def check(ok, text="Проверка обновления AntiZapret не пройдена."):
+    if not ok:
+        raise Stop(text)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def read(path):
+    check(path.resolve() == path, "Небезопасный путь к файлу.")
+    if not path.exists():
+        return None
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= LIMIT
+          and info.st_uid == os.geteuid() and not info.st_mode & 0o7022,
+          "Проверьте права файла " + path.name)
+    return path.read_bytes()
+
+
+def sync(folder):
+    fd = os.open(folder, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic(path, raw, mode=0o600, gid=None):
+    if raw is None:
+        path.unlink()
+    else:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            try:
+                tmp.write(raw)
+                tmp.flush()
+                if gid is not None:
+                    os.fchown(tmp.fileno(), -1, gid)
+                os.fchmod(tmp.fileno(), mode)
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    sync(path.parent)
+
+
+def snapshot(path):
+    raw = read(path)
+    if raw is None:
+        return None, [None, 0o755, os.getegid()]
+    info = path.stat()
+    return raw, [digest(raw), stat.S_IMODE(info.st_mode), info.st_gid]
+
+
+def protected(root):
+    paths = [AZ+"setup", "etc/amnezia/amneziawg/services.env"]
+    for directory in ("etc/wireguard", "etc/amnezia/amneziawg"):
+        paths += sorted(str(p.relative_to(root)) for p in (root/directory).glob("*.conf"))
+    return {key: snapshot(root/key)[1] for key in paths}
+
+
+def inspect(root):
+    import az_setup_runner as review
+    keep = protected(root)
+    check(keep[AZ+"setup"][0], "Файл настроек AntiZapret не найден.")
+    cfg = review._local(root)
+    check(not cfg.get("mismatch"), "Подсети AWG и AntiZapret не совпадают. Сначала проверьте настройки.")
+    flags = [cfg.get("ALTERNATIVE_"+k+"_IP") for k in ("CLIENT", "FAKE")]
+    check(all(f in ("y", "n") for f in flags), "Не удалось определить обе подсети AntiZapret.")
+    setup = read(root/AZ/"setup")
+    mtu = re.findall(rb"(?m)^WARP_MTU=([0-9]{4})[ \t]*$", setup)
+    check(len(mtu) == 1 and 1280 <= int(mtu[0]) <= 1420, "Проверьте MTU WARP в настройках базы.")
+    for name, sha in COMMON.items():
+        check(digest(read(root/AZ/name)) == sha, "Непроверенная версия " + name)
+    proxy = read(root/AZ/"proxy.py")
+    check(proxy is not None and review._proxy_blob(proxy, cfg) == "d40b6ed4d868aec49e1444448417d015aa39667c", "Проверьте proxy.py и подсеть Fake IP.")
+    raw, meta, changed = {}, {}, []
+    for name, pins in PINS.items():
+        raw[name], meta[name] = snapshot(root/name)
+        sha = meta[name][0]
+        if name == DNS:
+            check(raw[name] and b"local antizapret_dns" in raw[name] and b"view:addr(" in raw[name],
+                  "Неизвестный формат kresd.conf.")
+            if b"policy.PASS = function(state, _)\n\treturn nil\nend" not in raw[name]:
+                changed.append(name)
+        else:
+            target = LOCAL.get(name, pins[1])
+            check(sha in (*pins, target), "Неизвестная версия или локальная правка " + Path(name).name)
+            if sha != target:
+                changed.append(name)
+    stamp = digest(json.dumps([NEW, meta, keep, digest(proxy)], sort_keys=True).encode())
+    lines = ["AntiZapret · " + NEW[:12], "CLIENT IP / FAKE IP · " + " / ".join(
+        "альтернативный" if x == "y" else "стандартный" for x in flags), "MTU WARP · " + mtu[0].decode()]
+    if changed:
+        lines += ["Файлы · " + ", ".join(Path(k).name for k in changed),
+                  "Сначала проверим два зашифрованных архива. Клиенты и настройки сохранятся.",
+                  "Списки продолжат обновляться. Код скриптов будет обновляться отдельно через AZ Hub.",
+                  "Без перезапуска туннелей. DNS и сторож WARP вступят в силу при следующей перезагрузке."]
+    else:
+        lines.append("Проверенное обновление уже применено.")
+    return stamp if changed else None, lines, raw, meta, keep
+
+
+def plan(root):
+    if (root/STATE/"pending.json").exists():
+        return None, ["Обновление не завершено. Проверьте результат восстановления."]
+    try:
+        return inspect(root)[:2]
+    except Stop as exc:
+        return None, [str(exc)]
+    except OSError:
+        return None, ["Не удалось прочитать файлы установленной базы."]
+
+
+def fetch(root, name, index):
+    sha = PINS[name][index]
+    data = read(root/"var/cache/az-hub-base"/sha)
+    if data is None:
+        url = "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/" + (OLD, NEW)[index] + "/setup/" + name
+        data = sp.check_output(["curl", "-q", "-fsS", "--max-time", "25", "--max-filesize", str(LIMIT), url],
+                               env=ENV, timeout=30)
+    check(digest(data) == sha, "Контрольная сумма файла не совпала.")
+    return data
+
+
+def prepare(root, raw, directory):
+    after = {}
+    for name, before in raw.items():
+        if name != DNS and digest(before) == LOCAL.get(name, PINS[name][1]):
+            after[name] = before
+            continue
+        data = before if digest(before) == PINS[name][1] else fetch(root, name, 1)
+        if name == DNS:
+            old = fetch(root, name, 0)
+            for key, value in (("current", before), ("old", old), ("new", data)):
+                atomic(directory/key, value)
+            merged = sp.run(["git", "merge-file", "-p", "current", "old", "new"], cwd=directory,
+                            stdout=sp.PIPE, env=ENV, timeout=15)
+            # The reviewed DNS change consists solely of additions. Reject even
+            # one lost or reordered local line, including custom AWG views.
+            lines = iter(merged.stdout.splitlines())
+            check(not merged.returncode and all(line in lines for line in before.splitlines()),
+                  "Конфликт настроек DNS. Установка отменена.")
+            data = merged.stdout
+        elif name == PARSE:
+            data = re.sub(rb"(?m)^sed -i .*WARP_MTU=.*1280.*\n", b"", data)
+        elif name == UPDATE:
+            data = re.sub(rb"(?m)^download \$(UPDATE|PARSE|DOALL)_PATH .*\n", b"", data)
+        if name in LOCAL:
+            check(digest(data) == LOCAL[name])
+        if name.endswith(".sh"):
+            sp.run(["bash", "-n"], input=data, check=True, env=ENV, timeout=10)
+        after[name] = data
+    return after
+
+
+def save(directory, name, obj):
+    data = json.dumps(obj, sort_keys=True).encode()
+    check(len(data) <= LIMIT, "Журнал слишком велик.")
+    atomic(directory/name, data)
+
+
+def stage(root, directory, raw, meta, after, backup):
+    # All undo bytes and the boot guard are durable before the first replacement.
+    records = {}
+    for i, key in enumerate(PINS):
+        if raw[key] == after[key]:
+            continue
+        if raw[key] is not None:
+            atomic(directory/str(i), raw[key])
+        records[key] = [meta[key], [digest(after[key]), *meta[key][1:]]]
+    check(records, "Нет изменений для установки.")
+    save(directory, "pending.json", dict(files=records, backup=str(backup), target=NEW))
+
+
+def replace(root, key, expected, raw):
+    path = root/key
+    check(snapshot(path)[1] == expected, "Файл изменился во время обновления · " + path.name)
+    atomic(path, raw, *expected[1:])
+
+
+def rollback(root):
+    directory = root/STATE
+    pending = read(directory/"pending.json")
+    if not pending:
+        return
+    journal = json.loads(pending)
+    records = journal["files"]
+    check(journal["target"] == NEW and records and records.keys() <= PINS.keys())
+    todo = []
+    for i, key in reversed(list(enumerate(PINS))):
+        if key not in records:
+            continue
+        old, new = records[key]
+        current = snapshot(root/key)[1]
+        if current == old:
+            continue
+        check(current == new, "Обнаружена сторонняя правка · " + Path(key).name)
+        raw = read(directory/str(i)) if old[0] else None
+        check(digest(raw) == old[0] and (raw or key == WATCHDOG), "Повреждена копия для отката.")
+        todo.append((key, new, raw))
+    for key, new, raw in todo:
+        replace(root, key, new, raw)
+    check(all(snapshot(root/k)[1] == old for k, (old, _) in records.items()))
+    if root == Path("/"):
+        reload_units()
+    finish(directory, "Откат выполнен. Исходные файлы восстановлены.", journal["backup"])
+
+
+def finish(directory, message, backup):
+    report(directory, message, backup)
+    atomic(directory/"pending.json", None)
+
+
+def report(directory, message, backup=""):
+    save(directory, "status.json", dict(message=message, backup=str(backup), time=int(time.time()),
+                                        boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+
+
+def status(root):
+    directory = root/STATE
+    data = json.loads(read(directory/"status.json") or b"{}")
+    if not data:
+        if (directory/"pending.json").exists():
+            return "Обнаружен незавершённый журнал. Проверьте восстановление."
+        return "Обновление базы ещё не запускалось."
+    message = data["message"]
+    if data.get("boot") != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+        if message.endswith("…") and not (directory/"pending.json").exists():
+            message = "Подготовка прервана до изменения базы."
+        elif " · установлено." in message:
+            message = message.partition(" · установлено.")[0] + " · установлено. Сервер перезагружен."
+    lines = [message, time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(data["time"]))]
+    if data["backup"]:
+        lines.append("Резервная копия · " + data["backup"])
+    if (directory/"pending.json").exists():
+        lines.append("Есть незавершённый журнал. При ошибке проверьте journalctl -u az-hub-base-update.")
+    return "\n".join(lines)
+
+
+def reload_units():
+    sp.run(["systemctl", "daemon-reload"], check=True, timeout=45, env=ENV)
+
+
+def guard(root, enable):
+    units = root/"etc/systemd/system"
+    unit = units/WATCH
+    link = units/"sysinit.target.wants"/WATCH
+    definition = f"""[Unit]
+Description=AZ Hub - restore interrupted AntiZapret update
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target antizapret.service
+ConditionPathExists=/{STATE}/pending.json
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /{STATE}/recover.py --recover
+""".encode()
+    check(read(unit) in (None, definition), "Найден чужой файл службы восстановления.")
+    check(not os.path.lexists(link) or (link.is_symlink() and link.readlink() == unit))
+    if enable:
+        atomic(root/STATE/"recover.py", Path(__file__).read_bytes())
+        atomic(unit, definition, 0o644)
+        link.parent.mkdir(exist_ok=True)
+        if not link.is_symlink():
+            link.symlink_to(unit)
+        sync(link.parent)
+        sync(units)
+        reload_units()
+    else:
+        if link.is_symlink():
+            atomic(link, None)
+        if unit.exists():
+            atomic(unit, None)
+            reload_units()
+
+
+def epoch(root, actor):
+    if not actor:
+        return "cli"
+    from az_bot_components import manager
+    return digest(json.dumps(manager(root, actor)).encode())
+
+
+def launch(stamp, actor=0, grant="cli", *, wait=False):
+    check(re.fullmatch("[0-9a-f]{64}", stamp))
+    check((not actor and grant == "cli") or (actor > 0 and re.fullmatch("[0-9a-f]{64}", grant)))
+    cmd = ["systemd-run", "--quiet", "--collect", "--unit="+WORKER,
+           "-p", "Type=exec", "-p", "UMask=0077", "-p", "TimeoutStopSec=150",
+           "-p", f"ExecStopPost=/usr/bin/python3 -IB {BIN} --recover",
+           *(["--wait"] if wait else []), "--", "/usr/bin/python3", "-IB", str(BIN),
+           "--run", stamp, str(actor), grant, str(int(time.time()))]
+    return sp.run(cmd, env=ENV, stdin=sp.DEVNULL, timeout=1200 if wait else 30).returncode
+
+
+def idle():
+    for unit in ("antizapret-update", "az-doall", "az-awg-update"):
+        answer = sp.check_output(["systemctl", "show", "-p", "ActiveState", "--value", unit],
+                                 env=ENV, timeout=10).strip()
+        check(answer in (b"inactive", b"failed"), "Проверьте состояние службы " + unit + ".")
+    check(not Path("/var/lib/az-hub/update/pending.json").exists(), "Завершите восстановление AZ Hub.")
+    # Stock proxy.py uses python3 with the root user site enabled. -P excludes
+    # the current directory while retaining the stock --user installation.
+    check(not sp.run(["/usr/bin/python3", "-PB", "-c", "import dnslib"],
+                     timeout=10, env=ENV).returncode, "AntiZapret не видит dnslib.")
+
+
+def backup(lock):
+    # Use the same encrypted pair and restore.txt verifier as the AZ Hub updater.
+    path = sp.check_output(["/usr/bin/python3", "-IB", HOME/"components.pyz", "maintenance", "base-backup"],
+                           env=ENV, timeout=600, pass_fds=(lock.fileno(),), text=True).strip()
+    folder = Path(path)
+    check(folder.parent == Path("/var/backups/az-hub") and folder.name.startswith("set-")
+          and folder.is_dir() and not folder.is_symlink(), "Проверка комплекта резервных копий не прошла.")
+    return folder
+
+
+def run(root, lock, stamp, uid, grant, started):
+    directory = root/STATE
+    actor = int(uid)
+    check(0 <= time.time()-int(started) <= 90 and epoch(root, actor) == grant, "Права или план устарели.")
+    idle()
+    token, _, raw, meta, keep = inspect(root)
+    check(token and token == stamp, "Настройки изменились. Откройте план заново.")
+    report(directory, "Проверка файлов AntiZapret…")
+    after = prepare(root, raw, directory)
+    report(directory, "Создание резервных копий…")
+    folder = backup(lock)
+    report(directory, "Проверка настроек перед применением…", folder)
+    with (root/"run/antizapret-client.lock").open("a") as clients:
+        fcntl.flock(clients, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        idle()
+        check(inspect(root)[0] == stamp, "Настройки изменились. Откройте план заново.")
+        guard(root, True)
+        idle()
+        check(epoch(root, actor) == grant, "Права изменились.")
+        stage(root, directory, raw, meta, after, folder)
+        report(directory, "Установка обновления AntiZapret…", folder)
+        for key in PINS:
+            if after[key] != raw[key]:
+                replace(root, key, meta[key], after[key])
+        reload_units()
+        check(all(snapshot(root/k) == (v, [digest(v), *meta[k][1:]]) for k, v in after.items()))
+        check(protected(root) == keep and inspect(root)[0] is None, "Изменились настройки или конфиги.")
+        finish(directory, "AntiZapret · " + NEW[:12] + " · установлено. DNS и сторож WARP активируются при перезагрузке.", folder)
+
+
+def worker(root, args):
+    directory = root/STATE
+    directory.mkdir(mode=0o700, exist_ok=True)
+    check(directory.resolve() == directory and directory.stat().st_uid == os.geteuid()
+          and not directory.stat().st_mode & 0o077)
+    sync(directory.parent)
+    pending = directory/"pending.json"
+    with (root/"run/az-hub-components.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args == ["--recover"]:
+            if pending.exists():
+                rollback(root)
+            else:
+                previous = json.loads(read(directory/"status.json") or b"{}")
+                if previous.get("message", "").endswith("…"):
+                    report(directory, "Операция прервана до изменения базы.", previous["backup"])
+            guard(root, False)
+            return
+        check(len(args) == 5 and args[0] == "--run" and not pending.exists())
+        report(directory, "Подготовка обновления…")
+        try:
+            run(root, lock, *args[1:])
+        except Exception as exc:
+            if pending.exists():
+                rollback(root)
+            else:
+                previous = json.loads(read(directory/"status.json"))
+                reason = str(exc) if isinstance(exc, Stop) else "Проверьте журнал az-hub-base-update."
+                report(directory, "База не изменена. " + reason, previous["backup"])
+            raise
+        finally:
+            if not pending.exists():
+                guard(root, False)
+
+
+def cli(root, action):
+    if action == "status":
+        print(status(root))
+        return
+    if action == "recover":
+        worker(root, ["--recover"])
+        print(status(root))
+        return
+    check(not (root/STATE/"pending.json").exists(), "Проверьте az-hub --base-update status.")
+    stamp, lines = inspect(root)[:2]
+    print("\n".join(lines))
+    if action == "apply" and stamp:
+        started = time.monotonic()
+        if not sys.stdin.isatty() or input("Введите ОБНОВИТЬ для продолжения · ").strip() != "ОБНОВИТЬ":
+            raise SystemExit("Отменено.")
+        check(time.monotonic()-started <= 120, "План устарел.")
+        rc = launch(stamp, wait=True)
+        print(status(root))
+        raise SystemExit(rc)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    worker(Path("/"), sys.argv[1:])

@@ -371,6 +371,9 @@ class UpdateUI(unittest.TestCase):
         text = (ROOT / "install.sh").read_text()
         fn = text[text.index(name + "() {"):].split("\n}", 1)[0] + "\n}"
         (self.root / "update.sh").write_text('[[ $1 == beta ]] && exit 2\nexit 99\n')
+        if AZ:
+            fn = "\n".join(text[text.index(helper + "() {"):].split("\n}", 1)[0] + "\n}"
+                           for helper in ("read_choice", "installer_menu")) + "\n" + fn
         master, slave = pty.openpty()
         try:
             os.write(master, b"4\n")

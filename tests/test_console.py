@@ -677,6 +677,10 @@ class Console(unittest.TestCase):
         report = az_reports.report(self.tasks,"daily",now,self.root)
         for label in ("+50%", "OpenVPN · сессии   3.0 / 4","RAM","Диск","one · 150 Б  ↓ 130 Б  ↑ 20 Б"):
             self.assertIn(label,report)
+        import message_format
+        telegram = az_reports.report(self.tasks, "daily", now, self.root, view=message_format)
+        for label in ("+50%", "OpenVPN · сессии · 3 / 4", "Последний замер · ", "one · 150 Б  ↓ 130 Б  ↑ 20 Б"):
+            self.assertIn(label, telegram)
         with contextlib.closing(sqlite3.connect(self.base / "stats.db")) as db, db:
             db.execute("DELETE FROM vless_daily WHERE day=?", (today,))
         self.assertNotIn("-100%", az_reports.report(self.tasks,"daily",now,self.root))

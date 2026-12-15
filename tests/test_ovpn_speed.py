@@ -53,6 +53,56 @@ management /run/openvpn-server/vpn-udp.sock unix
             self.client["certificate_record"] = "R"
             self.assertIn("сертификата", speed.details(Path("/"), card, None)["speed_unavailable"])
 
+    def test_listener_upgrade_and_rollback(self):
+        unit = ov.UNIT + ".socket"
+        listener = ov.SYSTEM / unit
+        listener.parent.mkdir()
+        hook = self.root / "hook"
+        command = f"openvpn --config {self.dev}.conf --learn-address {hook} ;"
+        with (patch.object(ov, "HOOK", hook), patch.object(ov.os, "geteuid", return_value=0),
+              patch.object(ov, "program", return_value="openvpn"),
+              patch.object(ov.subprocess, "check_output", return_value=command),
+              patch.object(ov.subprocess, "run") as query,
+              patch.object(ov, "systemctl") as ctl):
+            listener.write_text(ov.OLD_LISTENER + "# custom")
+            with self.assertRaisesRegex(ValueError, "Чужая настройка"):
+                ov.configure("enable", quiet=True)
+            ctl.assert_not_called()
+            self.assertFalse(hook.exists())
+            listener.write_text(ov.OLD_LISTENER)
+            # Fake ownership only on runners without root.
+            import os
+            stat = Path.stat
+            def owned(path, *args, **kwargs):
+                info = stat(path, *args, **kwargs)
+                if path.is_relative_to(self.root) and info.st_uid != 0:
+                    return os.stat_result((*info[:4], 0, *info[5:]))
+                return info
+            with patch.object(Path, "stat", owned):
+                for code, action in ((0, "restart"), (1, "stop")):
+                    query.return_value.returncode = code
+                    def fail_acl(op, *args):
+                        if op == "enable":
+                            raise ValueError("ACL")
+                    ctl.reset_mock()
+                    ctl.side_effect = fail_acl
+                    with self.assertRaisesRegex(ValueError, "ACL"):
+                        ov.configure("enable", quiet=True)
+                    self.assertEqual(listener.read_text(), ov.OLD_LISTENER)
+                    ctl.assert_any_call(action, unit)
+                    if code:
+                        ctl.assert_any_call("disable", unit)
+                    self.assertFalse(hook.exists())
+                ctl.side_effect = None
+                ov.configure("enable", quiet=True)
+                self.assertEqual(listener.read_text(), ov.LISTENER)
+                self.assertIn("SocketUser=root", ov.LISTENER)
+                self.assertIn("u:nobody:-w-", ov.LISTENER)
+                ctl.reset_mock()
+                # A second installation must not interrupt the running listener.
+                ov.configure("enable", quiet=True)
+                self.assertNotIn("try-restart", [c.args[0] for c in ctl.call_args_list])
+
     def test_setup_only_restarts_running_instances_without_hook(self):
         state = {self.dev: (15, False), "antizapret-tcp": (0, False), "vpn-tcp": (16, True)}
         for dev in state:

@@ -13,6 +13,7 @@ import time
 
 from aiogram.exceptions import TelegramAPIError
 from bot_keyboard import back, kb
+from message_format import heading
 import bot_schedule
 import bot_updates
 from telegram_store import persist as _persist
@@ -32,6 +33,12 @@ def current(uid):
     return request is None or request[0] != uid or _grants.get(uid) is request[1]
 
 
+def request_actor():
+    """Only a live grant from the private-chat middleware may initiate a change."""
+    request = _request.get()
+    return request[0] if request and current(request[0]) else None
+
+
 def private_admin(event, is_admin):
     message = getattr(event, "message", None) or event
     chat = getattr(message, "chat", None)
@@ -45,9 +52,11 @@ def install_guards(dp, bot, is_admin):
         if not private_admin(event, is_admin):
             return
         uid = event.from_user.id
+        from registry_reader import reading_as
         token = _request.set((uid, _grants.setdefault(uid, object())))
         try:
-            return await handler(event, data)
+            with reading_as(uid):
+                return await handler(event, data)
         except Revoked:
             return
         finally:
@@ -66,9 +75,80 @@ def install_guards(dp, bot, is_admin):
     bot.session.middleware(outbound)
 
 
-async def change(root, owner, admins, actor, target, add, *, dp, bot, archives, edits):
+def isolated():
+    return os.environ.get("AZ_HUB_BOT_ISOLATED") == "1"
+
+
+def exchange(actor, op, value=None, token=""):
+    import registry_reader
+    return registry_reader.exchange("/run/az-hub-bot-ipc/admin.sock",
+                                    dict(actor=actor, op=op, value=value, token=token),
+                                    100 if op in ("server", "clients") else 20)
+
+
+def personal(actor, op, value=None, token=""):
+    if not actor or request_actor() != actor:
+        raise PermissionError
+    try:
+        result = exchange(actor, op, value, token)
+    except (ValueError, OSError):
+        raise ValueError("Права или данные изменились. Откройте меню заново.") from None
+    if request_actor() != actor:
+        raise Revoked()
+    return result
+
+
+def operation(add):
+    if type(add) is bool:
+        return "add" if add else "remove"
+    if add in ("promote", "demote"):
+        return add
+    raise ValueError
+
+
+def publish(roster, owner, admins):
+    if roster["owner"] != owner or not roster["admins"] or roster["admins"][0] != owner:
+        raise PermissionError
+    admins.intersection_update(roster["admins"])
+    admins.update(roster["admins"])
+    os.environ["AWG_BOT_ADMINS"] = ",".join(map(str, roster["admins"]))
+
+
+async def startup(owner, admins):
+    # The launch environment may predate a role change. Never poll on stale IDs.
+    roster = await asyncio.to_thread(exchange, owner, "roster")
+    publish(roster, owner, admins)
+    return roster.get("generation")
+
+
+async def remote_change(owner, admins, actor, target, add, ticket, *, dp, bot, archives, edits):
+    try:
+        result = await asyncio.to_thread(personal, actor, operation(add), target, ticket)
+    except ValueError:
+        # A lost reply can follow an atomic write. Never replay a mutation.
+        # Read back the authoritative membership and invalidate old callbacks.
+        result = await asyncio.to_thread(exchange, owner, "roster")
+        result["reloaded"] = True
+    publish(result, owner, admins)
+    from dialog_storage import DialogStorage
+    if isinstance(getattr(dp.fsm, "storage", None), DialogStorage):
+        await dp.fsm.storage.activate(bot.id, admins, result.get("generation"))
+    _grants.pop(target, None)
+    bot_updates._plans.pop(target, None)
+    edits.pop(target, None)
+    archives.drop_restore(target)
+    await dp.fsm.get_context(bot=bot, chat_id=target, user_id=target).clear()
+    return result
+
+
+async def change(root, owner, admins, actor, target, add, *, dp, bot, archives, edits, ticket=""):
     """Serialize writes and publish in place so the scheduler sees the same set."""
     async def commit():
+        if isolated():
+            if not ticket:
+                raise ValueError("Откройте подтверждение заново.")
+            return await remote_change(owner, admins, actor, target, add, ticket,
+                                       dp=dp, bot=bot, archives=archives, edits=edits)
         value = await asyncio.to_thread(_persist, root, owner, admins.copy(), actor, target, add)
         _grants.pop(target, None)
         bot_updates._plans.pop(target, None)
@@ -93,7 +173,12 @@ async def change(root, owner, admins, actor, target, add, *, dp, bot, archives, 
         # A cancelled Telegram handler must not leave the files ahead of the live set.
         task = asyncio.create_task(commit())
         try:
-            await asyncio.shield(task)
+            result = await asyncio.shield(task)
+            if isolated():
+                import registry_reader
+                registry_reader.refresh_roles(result)
+                if result.get("reloaded"):
+                    raise ValueError("Изменение не подтверждено. Показан актуальный список.")
         except asyncio.CancelledError:
             await task
             raise
@@ -126,7 +211,14 @@ class AdminMenu:
     async def confirmation(self, state, target, add):
         nonce = secrets.token_hex(8)
         await state.clear()
-        await state.update_data(admin_change=(nonce, target, add, time.monotonic() + 120))
+        pending = (nonce, target, add, time.monotonic() + 120)
+        if isolated():
+            try:
+                reply = await asyncio.to_thread(personal, request_actor(), operation(add), target)
+                pending += (reply["confirm"],)
+            except (OSError, ValueError, KeyError):
+                return "Проверьте права и откройте список заново.", kb([back("admins:list")])
+        await state.update_data(admin_change=pending)
         verb = "Дать права администратора" if add else "Отозвать права администратора"
         warning = "\nАдминистратор сможет управлять клиентами, получать резервные копии с ключами и редактировать списки AntiZapret." if add else "\nУже выданные VPN-ключи останутся действительными."
         if add == "promote":
@@ -151,6 +243,27 @@ class AdminMenu:
         if not self.private_admin(c) or c.from_user.id not in self.managers():
             return
         note = ""
+        if action.startswith("admins:history:") and isolated():
+            offset = action.rsplit(":", 1)[-1]
+            if not re.fullmatch(r"[0-9]{1,4}", offset) or int(offset) >= 2000:
+                return
+            offset = int(offset)
+            result = await asyncio.to_thread(personal, c.from_user.id, "history", offset)
+            entries = result["rows"]
+            ids = {row[1] for row in entries if row[1]}
+            labels = dict(zip(ids, await asyncio.gather(*(self.label(uid) for uid in ids))))
+            lines = ["📋 <b>Действия администраторов · UTC</b>"]
+            for when, uid, name, target, status in entries:
+                who = html.escape(labels[uid]) if uid else "Консоль"
+                lines.append(f"\n{when} · {who}\n{name}" + (" · " + target if target else "") + " · " + status)
+            if not entries:
+                lines.append("Пока нет записей.")
+            arrows = []
+            if offset:
+                arrows.append(("← Новее", f"admins:history:{max(0,offset-7)}"))
+            if result["more"]:
+                arrows.append(("Старее →", f"admins:history:{offset+len(entries)}"))
+            return await self.show(c, "\n".join(lines), kb(([arrows] if arrows else []) + [back("admins:list")]))
         if action == "admins:add":
             await state.clear()
             await state.set_state(self.input_state)
@@ -171,7 +284,12 @@ class AdminMenu:
             await state.clear()
             if change and action == "admins:apply:" + change[0] and time.monotonic() <= change[3]:
                 try:
-                    await self.save(c.from_user.id, change[1], change[2])
+                    if isolated():
+                        if len(change) != 5:
+                            raise ValueError("Подтверждение устарело.")
+                        await self.save(c.from_user.id, change[1], change[2], ticket=change[4])
+                    else:
+                        await self.save(c.from_user.id, change[1], change[2])
                     note = "Список обновлён.\n"
                 except ValueError as exc:
                     note = html.escape(str(exc)) + "\n"
@@ -192,9 +310,12 @@ class AdminMenu:
                 continue
             role = ("Понизить", f"admins:demote:{uid}") if uid in elevated else ("Повысить", f"admins:promote:{uid}")
             rows.append([("Убрать " + label, f"admins:remove:{uid}"), role])
-        rows.extend([[("➕ Добавить администратора", "admins:add")], back("info:server")])
+        rows.append([("➕ Добавить администратора", "admins:add")])
+        if isolated():
+            rows.append([("📋 Журнал действий", "admins:history:0")])
+        rows.append(back("info:server"))
         owner = html.escape(await self.label(self.owner, c.from_user if c.from_user.id == self.owner else None))
         extra = [html.escape(label) for uid,label in zip(ids,labels) if uid in elevated]
         if extra:
             owner += "\nСуперадмины · " + ", ".join(extra)
-        return await self.show(c, note + f"<b>Администраторы</b>\nВладелец · {owner}\nСменить владельца можно через SSH.", kb(rows))
+        return await self.show(c, note + heading("👥", "Администраторы") + f"\n\nВладелец · {owner}\nСменить владельца можно через SSH.", kb(rows))

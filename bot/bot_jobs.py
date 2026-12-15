@@ -25,10 +25,10 @@ _indicators = WeakKeyDictionary()
 PRESENCE_TTL = 4.0
 
 
-async def shared_read(reader, *args, presence_ref=None):
+async def shared_read(reader, *args, presence_ref=None, actor=None):
     """Share overlapping reads. Only live indicators may outlast a request."""
     loop = asyncio.get_running_loop()
-    scope = (reader, args, presence_ref)
+    scope = (reader, args, presence_ref, actor)
     if presence_ref:
         recent = _indicators.setdefault(loop, {})
         if scope in recent:

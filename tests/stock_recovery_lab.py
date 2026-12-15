@@ -41,7 +41,7 @@ def lab(root, script):
 
     def invoke(*args, fail=False):
         result = sp.run(["chroot",root,"/usr/bin/python3","-IB","/components.pyz","stock-backup",*args],
-                        capture_output=True,text=True,env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin"})
+                        capture_output=True,text=True,env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin", "BACKUP_PASS":"native-lab-password"})
         assert bool(result.returncode)==fail, (result.stderr,result.stdout)
         return result.stdout.strip()
 
@@ -59,8 +59,14 @@ def lab(root, script):
         checksum,path = invoke().splitlines()
         sys.path.insert(0,str(ROOT/"overlay/bin"))
         import az_recover
-        assert az_recover.stock_keys(root/path.lstrip("/")) == az_recover.info.hashes(root)
-        digest = checksum.split()[1]
+        import az_stock
+        assert path.endswith(".tar.gz.enc")
+        sealed = root/path.lstrip("/")
+        assert checksum.split()[1] == az_stock.checksum(sealed)
+        with tempfile.TemporaryDirectory() as private:
+            plain = az_stock.open_stock(sealed, Path(private), "native-lab-password")
+            assert az_recover.stock_keys(plain) == az_recover.info.hashes(root)
+            digest = az_stock.checksum(plain)
         assert invoke("check",path)==digest
         assert invoke("stage",path)==digest
         put(root,"tmp/foreign","invalid")
@@ -84,14 +90,18 @@ def lab(root, script):
             for name in fixtures:
                 (stage/name).parent.mkdir(parents=True,exist_ok=True)
             received = root/"root/backup-lab.tar.gz"
-            az_recover.private_copy(root/path.lstrip("/"),received)
+            with tempfile.TemporaryDirectory() as private:
+                plain = az_stock.open_stock(sealed, Path(private), "native-lab-password")
+                az_recover.private_copy(plain,received)
             script_part = lines[start:end+1]+lines[perms:lines.index("unset stage_etc")+1]
             sp.run(["chroot",root,"/bin/bash","-ec","cd /root\nAZ_BASE_SOURCE=/tmp/source\n"+
                     "\n".join(script_part)],check=True)
             assert not received.exists()
             assert all((stage/name).read_text()=="original" for name in fixtures)
-            assert az_recover.info.hashes(stage)==az_recover.stock_keys(root/path.lstrip("/"))
-            az_recover.verify_peers(stage,root/path.lstrip("/"))
+            with tempfile.TemporaryDirectory() as private:
+                plain = az_stock.open_stock(sealed, Path(private), "native-lab-password")
+                assert az_recover.info.hashes(stage)==az_recover.stock_keys(plain)
+                az_recover.verify_peers(stage,plain)
             for name in fixtures:
                 if "/wireguard/" in name or "/private/" in name:
                     assert (stage/name).stat().st_mode & 0o077 == 0
@@ -108,7 +118,7 @@ def lab(root, script):
         invoke("restore",digest)
         assert (root/"events").read_text().split()==["doall",*commands]
         assert all((root/name).read_text()=="original" for name in fixtures+protected)
-        assert len(list((root/"var/backups/az-hub").glob("backup-*.tar.gz")))==2
+        assert len(list((root/"var/backups/az-hub").glob("backup-*.tar.gz.enc")))==2
         print("Stock export, trust check, collision refusal, safety copy and restore OK")
     finally:
         for target in reversed(mounts):

@@ -1,5 +1,6 @@
 """Read-only observations for the notification worker. No Telegram or server changes."""
 import ipaddress
+import time
 import json
 import os
 from pathlib import Path
@@ -7,18 +8,14 @@ import re
 import shutil
 import ssl
 import subprocess
-import time
 from urllib.parse import urlsplit
 
-from client_card import card_bytes, remaining_text
+from client_card import remaining_text
+from message_format import number, utc, volume as card_bytes
 
-from telegram_store import DEFAULT_REMAINING
+from telegram_store import DEFAULT_REMAINING, allowed, threshold
 
 DAY = 86400
-
-
-def utc(when):
-    return time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(when))
 
 
 def card_events(card, now, remaining=DEFAULT_REMAINING):
@@ -168,28 +165,156 @@ def modules():
     if not (Path("/sys/module/amneziawg").is_dir()
             or any(Path("/etc/amnezia/amneziawg").glob("*-awg.conf"))):
         return found
+    running = os.uname().release
     for target in {Path("/vmlinuz").resolve().name, Path("/boot/vmlinuz").resolve().name,
-                   "vmlinuz-"+os.uname().release}:
+                   "vmlinuz-"+running}:
         if not target.startswith("vmlinuz-"):
             continue
         version = target.removeprefix("vmlinuz-")
         if not re.fullmatch(r"[\w.+-]+",version):
             continue
         try:
-            run("modinfo", "-k", version, "amneziawg")
+            view = "/run/az-hub-bot-ipc/kmod"
+            isolated = os.environ.get("AZ_HUB_MODINFO_VIEW") == "1"
+            if isolated and not Path(view, "lib/modules").is_dir():
+                continue  # No readable index. Do not report the module as missing.
+            run("modinfo", *(("-b", view) if isolated else ()), "-k", version, "amneziawg")
             missing = False
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as exc:
+            # The command runs in the C locale. Permission and I/O errors are
+            # inconclusive, and must not close a previous missing-module alert.
+            if "module amneziawg not found" not in (exc.stderr or "").lower():
+                continue
             missing = True
-        found["kernel",version] = (missing, "Модуль AmneziaWG для ядра "+version)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        label = "Модуль AmneziaWG для ядра " + version
+        if missing:
+            if version == running:
+                label += " не найден на диске. Проверьте DKMS и заголовки текущего ядра."
+            else:
+                label += (" не найден. Перед перезагрузкой проверьте заголовки и сборку DKMS "
+                          "для этого ядра. После смены ядра AWG может не запуститься.")
+        found["kernel",version] = (missing, label)
     return found
 
 
 def health(now):
     disk = shutil.disk_usage("/")
-    found = {("disk","root"): (disk.used*10 >= disk.total*9, f"Диск / · занято {100*disk.used/disk.total:.1f}%")}
+    found = {("disk","root"): (disk.used*10 >= disk.total*9, f"Диск / · занято {number(100*disk.used/disk.total)}%")}
     for probe in (lambda: units(now), lambda: certificates(now), modules):
         try:
             found.update(probe())
         except (OSError, ValueError, TypeError, IndexError, subprocess.SubprocessError):
             continue  # An unreadable source does not prove a recovery.
     return found
+
+
+def queue(db, owner, kind, stamp, body, key="", now=None):
+    if allowed(db, owner, kind):
+        db.execute("INSERT OR IGNORE INTO notice_queue VALUES (?,?,?,?,?,?)",
+                   (owner, kind, stamp, body, key, int(time.time() if now is None else now)))
+
+
+def minimum_threshold(card):
+    q = card["budget"]
+    # Round up so an actual balance of 10.01% cannot trigger a 10% alert.
+    return ((q["limit"]-q["used"])*100 + q["limit"]-1)//q["limit"]
+
+
+def pending_cards(tasks, cards, admins, now):
+    candidates = []
+    with tasks.connect() as db:
+        # Only clear a long-lived quota marker on a real reset. A partial
+        # inventory (e.g. unavailable VLESS) need not mean a client was removed.
+        prior = {row["entity"] for row in db.execute(
+            "SELECT DISTINCT entity FROM notice_seen WHERE kind IN ('quota','warning')")}
+        levels = {uid: threshold(db, uid) for uid in admins}
+        highest = max(levels.values(), default=DEFAULT_REMAINING)
+        for card in cards:
+            current = card_events(card, now, highest)
+            key = card["id"]
+            q = card.get("budget", {})
+            if key in prior:
+                prior.discard(key)
+                if not q.get("limit") or not q["used"]:
+                    db.execute("DELETE FROM notice_seen WHERE entity=? AND kind IN ('quota','warning')", (key,))
+            for (kind, key), (stamp, _) in current.items():
+                for uid in admins:
+                    if kind == "warning" and minimum_threshold(card) > levels[uid]:
+                        continue
+                    if allowed(db, uid, kind) and not seen(db, uid, kind, key, stamp):
+                        candidates.append((uid,kind,key,stamp))
+        db.executemany("DELETE FROM notice_seen WHERE entity=? AND kind IN ('quota','warning') AND created<?",
+                       [(key, now-30*DAY) for key in prior])
+    return candidates
+
+
+def seen(db, uid, kind, key, stamp):
+    return db.execute("SELECT 1 FROM notice_seen WHERE uid=? AND kind=? AND entity=? AND stamp=?",
+                      (uid,kind,key,stamp)).fetchone()
+
+
+def claim_event(tasks, uid, kind, key, stamp, queued, minimum=None):
+    with tasks.connect() as db:
+        if not allowed(db, uid, kind):
+            return False
+        if kind == "warning" and (minimum is None or minimum > threshold(db, uid)):
+            return False
+        if queued and not db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=? AND stamp=?",
+                                     (uid,kind,stamp)).rowcount:
+            return False
+        if queued:
+            key = stamp
+        if seen(db,uid,kind,key,stamp):
+            return False
+        db.execute("INSERT OR REPLACE INTO notice_seen VALUES (?,?,?,?,?)",
+                   (uid,kind,key,stamp,int(time.time())))
+        return True
+
+
+def server_events(tasks, owner, now, managers=None):
+    recipients = {owner} if managers is None else managers
+    with tasks.connect() as db:
+        state = {r["name"]:r["value"] for r in db.execute("SELECT * FROM notice_state")}
+        ssh_on = any(allowed(db, uid, "ssh") for uid in recipients)
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    start = max(int(state.get("ssh",now)),now-DAY)
+    ssh = []
+    if ssh_on and start < now:
+        try:
+            ssh = ssh_events(start,now)
+        except (OSError, subprocess.SubprocessError):
+            now_ssh = start
+        else:
+            now_ssh = now
+    else:
+        now_ssh = now
+    status = health(now)
+    with tasks.connect() as db:
+        def save(key, val):
+            db.execute("INSERT OR REPLACE INTO notice_state VALUES (?,?)", (key,str(val)))
+        def broadcast(kind, stamp, body):
+            for uid in recipients:
+                queue(db, uid, kind, stamp, body, now=now)
+
+        db.execute("DELETE FROM notice_queue WHERE created<?", (now-DAY,))
+        db.execute("DELETE FROM notice_seen WHERE created<? AND kind NOT IN ('quota','warning')",
+                   (now-7*DAY,))
+        if state.get("boot",boot) != boot:
+            broadcast("boot",boot,"🔄 Сервер перезагружен · " + utc(now))
+        save("boot",boot)
+        save("ssh",now_ssh)
+        for cursor, body in ssh:
+            broadcast("ssh",cursor,body)
+        for (kind,unit),(failed,label) in status.items():
+            name = kind+":"+unit
+            value = "bad" if failed else "ok"
+            if state.get(name,"ok") != value:
+                prefix = "⚠️ Проверьте" if failed else "✅ Снова в норме"
+                text = f"⚠️ {label}" if kind == "kernel" and failed else f"{prefix} · {label}"
+                broadcast(kind,f"{name}:{now}:{value}",f"{text}\n{utc(now)}")
+            if state.get(name) != value:
+                save(name,value)
+        return [dict(row) for row in db.execute("SELECT * FROM notice_queue ORDER BY created")
+                if row["uid"] in recipients]

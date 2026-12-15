@@ -28,7 +28,10 @@ FORMAT = "AZ-Hub backup format=1"
 ROOTS = {"hub", "awgstate", "amneziawg"}
 ROOT = Path("/")
 VLESS_CODE = Path("/opt/antizapret-vless/current")
-sys.path.append(str(Path(__file__).resolve().parents[2] / "vless"))
+# Load the recovery kit's renderer with its matching static templates before
+# preferring the installed VLESS modules. Xray only ships the renderer.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vless"))
+import page_style
 sys.path.insert(0, str(VLESS_CODE))
 
 
@@ -195,15 +198,13 @@ class Hub:
         require(len(files) < 100000 and sum(f.stat().st_size for f in files) <= awg.LIMIT,
                 "Архив превышает лимит распаковки")
 
-    def publish(self, stage, target=None, encrypt=False):
+    def publish(self, stage, target=None):
         if target is None:
             self.store.mkdir(mode=0o700, parents=True, exist_ok=True)
             require(not self.store.is_symlink() and not self.store.stat().st_mode & 0o077,
                     "Каталог копий должен быть закрыт для других пользователей")
             target = self.store / (time.strftime("hub-%Y%m%d-%H%M%S-") + secrets.token_hex(4) + ".tar.gz")
-        final = Path(str(target) + ".enc") if encrypt else target
-        require(not final.exists() and not final.is_symlink(), "Выберите новое имя архива")
-        result = awg.publish(stage, target, encrypt)
+        result = awg.publish(stage, target, True)
         print("SHA256", digest(result), flush=True)
         print(result, flush=True)
         return result
@@ -287,7 +288,7 @@ class Hub:
         require(saved.exists() == self.page.exists(), "Сначала подготовьте страницу подключения")
         if not saved.exists() and not (data / self.style.name).exists():
             return None
-        import page_style as style
+        style = page_style
         policy = read(self.page) if self.page.exists() else {}
         if saved.exists():
             for key in ("enabled", "managed", "base"):
@@ -302,6 +303,8 @@ class Hub:
         require(not new["public"] or new["site"], "Проверьте шаблон главной страницы")
         if new == old:
             return None
+        if new["public"] and (new["public"], new["site"]) != (old["public"], old["site"]):
+            style.landing(new)  # Reject a missing template during the plan, before any changes.
         log("Оформление изменится. Публичная главная " + ("включена" if new["public"] else "выключена"))
         return policy, urlsplit(policy.get("base", "")).hostname or "", old, new
 
@@ -430,7 +433,12 @@ class Hub:
         before = stage.parent / "before"
         self.snapshot(before)
         log("Страховочная копия на сервере")
-        rescue = self.publish(before)
+        from az_schedule import server_password
+        os.environ["BACKUP_PASS"] = server_password(self.root / "var/lib/az-hub-schedules")
+        try:
+            rescue = self.publish(before)
+        finally:
+            os.environ.pop("BACKUP_PASS", None)
         try:
             with contextlib.ExitStack() as undo:
                 if saved_period:
@@ -449,7 +457,6 @@ class Hub:
                     atomic(privacy, b"")
                     undo.callback(privacy.unlink)
                 if style_plan:
-                    import page_style
                     policy, host, old, new = style_plan
                     page_style.publish(policy, host, old, new)
                     undo.callback(page_style.publish, policy, host, new, old)
@@ -509,7 +516,8 @@ def scheduled_bundle(hub, keep=7):
     with tempfile.TemporaryDirectory(dir=dest) as work:
         try:
             hub.store = Path(work)
-            kit = bundle(hub)
+            from az_schedule import server_password
+            kit = bundle(hub, server_password(hub.root / "var/lib/az-hub-schedules"))
             for receipt in (hub.store / ".stock-issued").iterdir():
                 (receipts / receipt.name).touch(mode=0o600)
             target = dest / kit.name
@@ -524,16 +532,38 @@ def scheduled_bundle(hub, keep=7):
     return target
 
 
-def bundle(hub):
+def old_update_context(lock=Path("/run/az-hub-components.lock")):
+    """1.2 update_install passes its existing components lock but no --for-update."""
+    if sys.stdin.isatty() or os.environ.get("BACKUP_PASS"):
+        return False
+    project = Path(__file__).resolve().parents[2]
+    if project.name != "repo" or not project.parent.name.startswith("az-hub-update-"):
+        return False
+    for fd in Path("/proc/self/fd").iterdir():
+        with contextlib.suppress(OSError):
+            if fd.samefile(lock) and re.search(r"\bFLOCK\s+ADVISORY\s+WRITE\b", Path("/proc/self/fdinfo", fd.name).read_text()):
+                return True
+    return False
+
+
+def bundle(hub, password=None, *, old_update=False):
     import az_stock
     import restore_guide
     az_stock.private_directory(hub.store)
     lock = Path(os.environ.get("AWG_CLIENT_SH_LOCK", str(hub.root / "run/antizapret-client.lock")))
-    stock, stock_hash = az_stock.export(hub.root / "root/antizapret", hub.store, lock)
+    password = password or az_stock.password()
+    stock, stock_hash = az_stock.export(hub.root / "root/antizapret", hub.store, lock, password)
     print("Копия AntiZapret", stock, flush=True)
     # Keep both originals available independently, including after a partial failure.
-    archive = execute(hub, parser().parse_args(["backup"]))
-    records = {"stock": (stock.name, stock_hash, 1), "hub": (archive.name, digest(archive), 1)}
+    os.environ["BACKUP_PASS"] = password
+    archive = execute(hub, parser().parse_args(["backup", "--encrypt"]))
+    names = {"stock": stock.name, "hub": archive.name}
+    if old_update:
+        # Only the transition set uses this order of suffixes. The old validator
+        # enumerates *.tar.gz. Never give the native installer an encrypted backup-*.
+        names = {k: v.removesuffix(".tar.gz.enc").replace("backup-", "stock-", 1) + ".enc.tar.gz"
+                 for k, v in names.items()}
+    records = {"stock": (names["stock"], stock_hash, 1), "hub": (names["hub"], digest(archive), 1)}
     versions = []
     rev = hub.dest / ".layer-rev"
     if rev.is_file():
@@ -545,12 +575,12 @@ def bundle(hub):
             if match := re.match(r"Xray ([\w.-]+)", output):
                 versions.append("Xray · " + match[1])
     guide = restore_guide.render(records, [], "\n".join(versions))
-    target = hub.store / ("set-" + archive.name[4:-7])
+    target = hub.store / ("set-" + archive.name[4:].removesuffix(".tar.gz.enc"))
     with tempfile.TemporaryDirectory(dir=hub.store) as tmp:
         folder = Path(tmp) / "complete"
         folder.mkdir(mode=0o700)
-        for src in (stock, archive):
-            os.link(src, folder / src.name)
+        for kind, src in (("stock",stock), ("hub",archive)):
+            os.link(src, folder / names[kind])
         with (folder / "restore.txt").open("x", encoding="utf-8") as out:
             os.fchmod(out.fileno(), 0o600)
             out.write(guide)
@@ -564,11 +594,13 @@ def parser():
     cli = argparse.ArgumentParser(description="Резервная копия данных AZ-Hub")
     sub = cli.add_subparsers(dest="action", required=True)
     kit = sub.add_parser("bundle", help="AntiZapret, AZ Hub и restore.txt в отдельном каталоге")
-    kit.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
+    mode = kit.add_mutually_exclusive_group()
+    mode.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--for-update", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("guide", help="Подготовить инструкцию для Telegram")
     save = sub.add_parser("backup")
     save.add_argument("file", nargs="?", type=Path)
-    save.add_argument("--encrypt", action="store_true", help="Добавить .enc и запросить пароль")
+    save.add_argument("--encrypt", action="store_true", help="Совместимость со старыми командами. Новые копии всегда зашифрованы")
     save.add_argument("--include-bot", action="store_true", help="Сохранить bot.env только в зашифрованной копии")
     restore = sub.add_parser("restore", description="Без --apply выполняется только проверка")
     restore.add_argument("file", type=Path)
@@ -589,25 +621,29 @@ def parser():
 
 def execute(hub, args):
     if args.action == "bundle":
+        old = not args.scheduled and not args.for_update and old_update_context()
+        if args.for_update or old:
+            from az_schedule import server_password
+            return bundle(hub, server_password(hub.root / "var/lib/az-hub-schedules"), old_update=old)
         return scheduled_bundle(hub) if args.scheduled else bundle(hub)
     if args.action == "guide":
         import restore_guide
         sys.stdout.buffer.write(restore_guide.render(**json.load(sys.stdin.buffer)).encode())
         return
     saving = args.action == "backup"
-    if saving:
-        require(not args.include_bot or args.encrypt, "Для bot.env требуется --encrypt")
-    else:
+    if not saving:
         require(not (args.keep_links or args.accept_clients or args.sha256) or args.migrate,
                 "Эти параметры доступны только с --migrate")
         require(not args.migrate or re.fullmatch("[0-9a-f]{64}", args.sha256 or ""),
                 "При переносе нужен доверенный --sha256 исходного архива")
-    encrypted = args.encrypt if saving else args.file.suffix == ".enc"
+    encrypted = saving or awg.encrypted_name(args.file)
     password = os.environ.pop("BACKUP_PASS", "")
     if encrypted and not password:
         require(sys.stdin.isatty(), "Нужен пароль архива")
         password = getpass.getpass("Пароль архива: ")
         require(password and (not saving or password == getpass.getpass("Повторите пароль: ")), "Проверьте пароль")
+    if saving:
+        require(password.strip() and not any(c in password for c in "\r\n\0"), "Проверьте пароль")
     with tempfile.TemporaryDirectory(prefix="az-hub-") as tmp:
         stage = Path(tmp) / "snapshot"
         if saving:
@@ -616,13 +652,13 @@ def execute(hub, args):
             try:
                 if encrypted:
                     os.environ["BACKUP_PASS"] = password
-                return hub.publish(stage, args.file, encrypted)
+                return hub.publish(stage, args.file)
             finally:
                 os.environ.pop("BACKUP_PASS", None)
         source = args.file
         if args.migrate:
             # Hash and unpack the same private copy even if the input is replaced.
-            source = Path(tmp) / ("input" + args.file.suffix)
+            source = Path(tmp) / ("input.tar.gz.enc" if encrypted else "input.tar.gz")
             copy(args.file, source)
             require(secrets.compare_digest(digest(source), args.sha256), "Не совпадает SHA256 исходного архива")
         try:

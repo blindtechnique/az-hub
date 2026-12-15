@@ -104,8 +104,8 @@ class Cases(unittest.TestCase):
         admins = {42, 99}
 
         async def make(kind):
-            path = self.root / (("backup" if kind == "stock" else kind) + "-demo.tar.gz")
-            path.write_bytes(kind.encode())
+            path = self.root / (("backup" if kind == "stock" else kind) + "-demo.tar.gz.enc")
+            path.write_bytes(backup_restore.core.MAGIC + kind.encode())
             return path, hashlib.sha256(path.read_bytes()).hexdigest()
 
         async def send(uid, file, **kwargs):
@@ -122,17 +122,17 @@ class Cases(unittest.TestCase):
         job, = self.tasks.due(False, self.monday)
         for _ in range(2):
             asyncio.run(bot_schedule.dispatch(job, bot.archives, admins, 42))
-        self.assertEqual([name for name, _ in sent], ["backup-demo.tar.gz", "hub-demo.tar.gz", "restore.txt"])
+        self.assertEqual([name for name, _ in sent], ["backup-demo.tar.gz.enc", "hub-demo.tar.gz.enc", "restore.txt"])
         for _, body in sent[:2]:
             self.assertIn(hashlib.sha256(body).hexdigest(), sent[-1][1].decode())
-        self.assertFalse(list(self.root.glob("*.tar.gz")))
+        self.assertFalse(list(self.root.glob("*.tar.gz*")))
         self.assertIn("готово", self.tasks.describe("personal", 99))
         second, = self.tasks.due(False, self.monday + 86400)
         with patch.object(backup_restore, "ARCHIVE_PART", 2), patch.object(asyncio, "sleep", AsyncMock()):
             asyncio.run(bot_schedule.dispatch(second, bot.archives, admins, 42))
         self.assertEqual(len(sent), 4)
         self.assertTrue(sent[-1][0].endswith(".part001"))
-        self.assertFalse(list(self.root.glob("*.tar.gz")))
+        self.assertFalse(list(self.root.glob("*.tar.gz*")))
         bot.bot.send_message.assert_not_awaited()
         self.tasks.revoke(99)
         self.assertFalse(self.tasks.current(second))
@@ -140,12 +140,14 @@ class Cases(unittest.TestCase):
     def test_owner_only_and_switch(self):
         self.tasks.change("report", 42, "both", self.start)
         jobs = self.tasks.due(False, self.monday)
-        with patch.object(az_reports, "report", return_value="private") as render, \
+        with patch.object(az_reports, "report", return_value="👤 A&B\n<private>") as render, \
              patch.object(bot.bot, "send_message", AsyncMock()) as send:
             for job in jobs:
                 asyncio.run(bot_schedule.dispatch(job, bot.archives, {42,99}, 42))
             self.assertEqual(send.await_count, 2)
-            self.assertTrue(all(call.args[0] == 42 for call in send.await_args_list))
+            for call in send.await_args_list:
+                self.assertEqual(call.args, (42, "👤 <b>A&amp;B</b>\n&lt;private&gt;"))
+                self.assertEqual(call.kwargs["parse_mode"], "HTML")
             self.assertEqual({call.args[1] for call in render.call_args_list}, {"daily", "weekly"})
             for job in self.tasks.due(False, self.monday + 86400):
                 asyncio.run(bot_schedule.dispatch(job, bot.archives, {42,99}, 99))

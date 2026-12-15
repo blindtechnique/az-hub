@@ -1,0 +1,215 @@
+"""Exercise the isolated component broker without running real systemd jobs."""
+import asyncio
+import json
+import os
+import socket
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import test_bot_components as fixture
+import az_bot_components as worker
+import registry_reader
+
+
+class ComponentsService(unittest.TestCase):
+    command = fixture.Components.command
+
+    def setUp(self):
+        fixture.Components.setUp(self)
+        self.base = self.root / worker.BASE
+        self.base.mkdir(parents=True)
+        self.env = self.base / "bot.env"
+        self.env.write_text("AWG_BOT_ADMINS=42,43,44\n")
+        self.env.chmod(0o600)
+        self.roles = self.base / ".bot-superadmins.json"
+        self.roles.write_text(json.dumps(dict(owner=42,ids=[44])))
+        self.roles.chmod(0o600)
+        self.started = []
+        self.previews = []
+
+        def bundle(root, op, **args):
+            self.assertEqual(root, self.root)
+            if op == "start":
+                self.started.append(args)
+                return dict(job="0"*20)
+            # Exercise the actual planner, including automatic UDP port allocation.
+            result = fixture.c.request(self.bundle,dict(op=op,**args))
+            if op == "plan":
+                self.previews.append(dict(result))
+            return result
+        stub = patch.object(worker,"invoke",side_effect=bundle)
+        self.invoke = stub.start()
+        self.addCleanup(stub.stop)
+
+    def call(self, actor, op, **params):
+        return worker.respond(self.root,json.dumps(dict(actor=actor,op=op,**params)).encode())
+
+    def plan(self, actor=42, kind="awg2", value="entry.example.org"):
+        return self.call(actor,"plan",kind=kind,value=value)
+
+    def test_exact_schema_and_peer(self):
+        valid = dict(actor=42,op="plan",kind="awg31",value="site.example.org")
+        for extra in (dict(op="worker"),dict(value="line\nline"),dict(value="a"*301),
+                      dict(actor=True),dict(kind="other"),dict(bundle="/tmp/file"),
+                      dict(issued=123),dict(digest="0"*64),dict(command="unknown")):
+            with self.assertRaises(ValueError):
+                worker.decode(json.dumps({**valid,**extra}).encode())
+        for data in (b'{"op":"status","actor":42,"actor":44}',
+                     b'{"op":"home","actor":42,"enabled":1,"confirm":""}',
+                     b'{"op":"start","actor":42,"confirm":""}'):
+            with self.assertRaises(ValueError):
+                worker.decode(data)
+        client, server = socket.socketpair()
+        with client,server,patch.object(worker,"reply") as reply:
+            worker.serve(server, os.geteuid()+1, self.root)
+            reply.assert_not_called()
+        self.invoke.assert_not_called()
+
+    def test_no_direct_fallback(self):
+        with patch.object(registry_reader,"COMPONENT_SOCKET",str(self.root/"missing")), \
+                patch.object(fixture.bot.bot_components,"call_installer",side_effect=AssertionError), \
+                patch.object(fixture.bot.bot_admins,"request_actor",return_value=42), \
+                patch.object(fixture.bot,"manager",return_value=True), \
+                patch.object(registry_reader,"isolated",return_value=True):
+            with self.assertRaisesRegex(ValueError,"Служба компонентов"):
+                asyncio.run(fixture.bot.component_call("status"))
+
+    def test_ordinary_or_revoked_admin_cannot_operate(self):
+        for uid in (43,45):
+            for op, args in (("plan",dict(kind="page",value="")), ("status",{}),
+                             ("start",dict(confirm="a"*64)), ("home",dict(enabled=False,confirm=""))):
+                with self.assertRaises(PermissionError):
+                    self.call(uid,op,**args)
+        self.invoke.assert_not_called()
+        self.assertEqual(self.call(44,"status")["state"], "idle")
+        token = self.plan(44)["confirm"]
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.call(44,"start",confirm=token)
+        self.assertFalse(self.started)
+
+    def test_delegation_changes_during_authorization(self):
+        lookup = worker.hub_update.managers
+
+        def demote(*args):
+            result = lookup(*args)
+            changed = self.roles.with_suffix(".new")
+            changed.write_text("{}")
+            changed.chmod(0o600)
+            changed.replace(self.roles)
+            return result
+        with patch.object(worker.hub_update, "managers", side_effect=demote):
+            with self.assertRaises(PermissionError):
+                self.call(44, "status")
+        self.invoke.assert_not_called()
+        self.assertEqual(self.call(42, "status")["state"], "idle")
+
+    def test_canonical_awg_ports_and_single_use(self):
+        for actor, kind in ((42,"awg2"),(44,"awg31")):
+            info = self.plan(actor,kind)
+            self.assertEqual(set(info),{"text","confirm"})
+            expected = self.previews[-1]
+            self.assertEqual(len(expected["value"].split()),3)
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                self.call(86-actor,"start",confirm=info["confirm"])
+            self.assertTrue(self.call(actor,"start",confirm=info["confirm"])["started"])
+            self.assertEqual(expected,self.previews[-1])
+            self.assertEqual(self.started[-1]["digest"],expected["digest"])
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                self.call(actor,"start",confirm=info["confirm"])
+        self.assertEqual(len(self.started),2)
+
+    def test_vless_page_home_and_stale_bundle(self):
+        c = fixture.c
+        c.BASE.write_text("https://example.org:8443/az")
+        with (patch.object(c, "run",return_value='{"az":"a","vpn":"b","transit":"c","fake":"d"}'),
+              patch.object(c, "free_tcp"), patch.object(c.shutil,"which",return_value=None),
+              patch.object(c.platform,"machine",return_value="x86_64")):
+            for kind,value in (("vless","entry.example.org 443"),("page",""),("home","")):
+                token = self.plan(42,kind,value)["confirm"]
+                self.call(42,"start",confirm=token)
+                self.assertEqual(self.started[-1]["kind"],kind)
+            token = self.plan(42,"page","")["confirm"]
+            self.bundle.write_bytes(b"changed")
+            with self.assertRaises(worker.Refused):
+                self.call(42,"start",confirm=token)
+            self.assertEqual(len(self.started),3)
+
+    def test_expired_superseded_or_changed_during_validation(self):
+        old = self.plan()["confirm"]
+        latest = self.plan()["confirm"]
+        with self.assertRaises(ValueError):
+            self.call(42,"start",confirm=old)
+        with patch("az_bot_limits.time.monotonic",return_value=float("inf")), self.assertRaises(PermissionError):
+            self.call(42,"start",confirm=latest)
+        token = self.plan(44)["confirm"]
+        original = self.invoke.side_effect
+
+        def revoke(*args, **kw):
+            result = original(*args, **kw)
+            self.roles.write_text("{}")
+            return result
+        self.invoke.side_effect = revoke
+        with self.assertRaises(PermissionError):
+            self.call(44,"start",confirm=token)
+        self.assertFalse(self.started)
+
+    def test_home_requires_existing_site_boolean_and_matching_preview(self):
+        with self.assertRaises(worker.Refused):
+            self.call(42,"home",enabled=True,confirm="")
+        with patch.object(worker,"present",return_value=True):
+            self.invoke.side_effect = None
+            self.invoke.return_value = dict(revision="first", managed=False, root="https://example.org/",
+                                            settings=dict(public=False,icon="private"))
+            plan = self.call(44,"home",enabled=False,confirm="")
+            self.assertEqual(plan["settings"],{"public":False})
+            with self.assertRaises(ValueError):
+                self.call(44,"home",enabled=True,confirm=plan["confirm"])
+            self.invoke.return_value["root"] = "https://changed.example.org/"
+            with self.assertRaises(worker.Refused):
+                self.call(44,"home",enabled=False,confirm=plan["confirm"])
+            self.assertFalse(any(c.kwargs.get("apply") for c in self.invoke.call_args_list))
+
+    def test_settings_views_are_scoped_and_do_not_return_keys(self):
+        state = dict(vless=True, awg2=True, third_version="3.1", parallel31=True)
+        data = dict(port=443, private="secret", users=["secret"], sid="secret",
+                    titles=dict(az="example", extra="secret"), happ_flags=dict(az="DE", other="secret"))
+        with patch.object(worker, "features", return_value=state), patch.object(worker.subprocess, "run") as call:
+            call.return_value.stdout = json.dumps(data).encode()
+            with self.assertRaises(PermissionError):
+                self.call(43,"view",kind="vless")
+            call.assert_not_called()
+            info = self.call(42,"view",kind="vless")
+            self.assertEqual(call.call_args.args[0],["/usr/local/bin/az-vless","settings"])
+            self.assertEqual(info["port"],443)
+            self.assertNotIn("secret",json.dumps(info))
+            call.return_value.stdout = b"profile"
+            for kind,flags in (("2",[]), ("3",["--v3"]), ("31",["--v31"])):
+                self.assertEqual(self.call(44,"view",kind=kind),{"text":"profile"})
+                self.assertEqual(call.call_args.args[0],["/usr/local/bin/awg-obfuscation",*flags,"--show"])
+            with self.assertRaises(ValueError):
+                self.call(44,"view",kind="3",args=["--regenerate"])
+        for action in ("azcfg:openvpn","azcfg:menu","azcfg:dco","obf:show:3"):
+            self.assertFalse(registry_reader.needs_worker(action))
+        for action in ("azcfg:dcoset:y","azcfg:clear:include-hosts","obf:regen:3","parallel31:apply:keep"):
+            self.assertTrue(registry_reader.needs_worker(action))
+
+    def test_back_during_preview_keeps_next_screen(self):
+        async def test():
+            state, message = AsyncMock(), AsyncMock()
+            data = {}
+            state.clear.side_effect = data.clear
+            state.get_data.side_effect = lambda: dict(data)
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            async def slow(*args,**kw):
+                await state.clear()
+                await state.update_data(next_screen=True)
+                return dict(text="late",confirm="stale")
+            await fixture.bot.bot_components.preview(message,state,"home","",call=slow)
+            message.answer.assert_not_awaited()
+            self.assertEqual(data,dict(next_screen=True))
+        asyncio.run(test())
+
+
+if __name__ == "__main__":
+    unittest.main()

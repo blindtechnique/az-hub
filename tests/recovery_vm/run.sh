@@ -66,7 +66,7 @@ for node in source destination; do
     reboot_vm
     if [[ $node == destination ]]; then
         upload bundle.tar /root/bundle.tar
-        remote 'tar xf /root/bundle.tar -C /root && bash /root/project/install.sh --recover --plan >/root/plan.log'
+        remote 'tar xf /root/bundle.tar -C /root && BACKUP_PASS=local-fixture-150 bash /root/project/install.sh --recover --plan >/root/plan.log'
     fi
     guest base
     reboot_vm

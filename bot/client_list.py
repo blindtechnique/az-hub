@@ -54,6 +54,7 @@ def hub_list(data, page=0, query="", parent=""):
 async def menu(op, key, arg, *, data, state, input_state, call):
     if op == "search":
         await state.set_state(input_state)
+        await state.update_data(search_prompt=True)
         return "Введите часть имени или описания.", kb([back("clients:menu")])
     if op == "pick":
         return hub_list(await call("list"), int(arg), parent=key)

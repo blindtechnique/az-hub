@@ -82,6 +82,9 @@ preflight_base() { :; }
 apt-get() { echo packages >>"$TRACE"; exit 91; }
 main
 """)
+        for ref in ("main", "b" * 40, "--help"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.launch("да\ny\n", "--install-base", rc=2, ANTIZAPRET_REF=ref), [])
         for answers in ("\n", "no\n", "typo\nn\n", "y\n\n"):
             with self.subTest(answers=answers):
                 self.assertEqual(self.launch(answers, "--install-base", rc=2), [])
@@ -103,6 +106,8 @@ main
 
     def test_invalid_args_stop_before_plan_or_install(self):
         for args in (("--awg", "3.2"), ("--awg", "3.2", "--plan"),
+                     ("--awg3-mtu", "1279"), ("--awg3-mtu", "1421"), ("--awg3-mtu", "13x0"),
+                     ("--awg", "2", "--awg3-mtu", "1280"), ("--awg3-mtu",),
                      ("--awg-ports", "1234,5555,2345"), ("--awg3-ports", ""),
                      ("--awg3-ports", "1234,65536", "--plan"),
                      ("--awg-ports", "1234,2345", "--awg3-ports", "3456,2345"),

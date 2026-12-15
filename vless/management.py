@@ -22,7 +22,7 @@ LOCK = Path("/run/antizapret-awg.lock")
 BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
-SCRIPTS = ("az_setup_runner.py", "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
+SCRIPTS = ("az_setup_runner.py", "az_base_update.py", "awg_state.py", "awg_archive.py", "awg_stats.py", "az_geo.py", "az_audit.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg2-verify-profile.py")
 
 
 def require(ok, message):
@@ -38,16 +38,22 @@ def state(unit):
     return (ctl("is-enabled", unit, check=False), ctl("is-active", unit, check=False))
 
 
-def confirm(prompt, default=False):
-    sys.path.insert(0, str(ROOT / "overlay/bin"))
+def wizard_ui():
+    path = str(ROOT / "overlay/bin")
+    if path not in sys.path:
+        sys.path.insert(0, path)
     import az_prompt
-    return az_prompt.confirm(prompt, default)
+    return az_prompt
+
+
+def confirm(prompt, default=False):
+    return wizard_ui().confirm(prompt, default)
 
 
 def credentials():
     require(sys.stdin.isatty(), "Для создания бота нужен терминал")
     token = getpass.getpass("Токен Telegram-бота (ввод скрыт): ").strip()
-    admins = input("Telegram ID администраторов через запятую: ").replace(" ", "")
+    admins = wizard_ui().field("Telegram ID администраторов через запятую").replace(" ", "")
     require(re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token), "Неверный формат токена")
     require(re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", admins), "Неверные ID")
     return f"AWG_BOT_TOKEN={token}\nAWG_BOT_ADMINS={admins}\n".encode()
@@ -65,22 +71,28 @@ def prepare_bot():
         sys.path.pop(0)
 
 
-def bot_python(existing, files):
-    if not existing:
-        return prepare_bot()
-    path = UNITS / BOT
-    unit = path.read_text()
-    match = re.search(r"^ExecStart=(\S+) " + re.escape(str(DEST / "bot/awg_bot.py")) + r"$", unit, re.M)
-    require(match, "Нестандартная служба бота. Проверьте ExecStart")
-    current = Path(match[1])
-    require(current in (DEST / "venv/bin/python", DEST / "vless-bot-venv/bin/python") or re.fullmatch(
-        re.escape(str(DEST / "bot-envs")) + r"/cpython-\d+-[0-9a-f]{64}/bin/python", str(current)),
-        "Нестандартная служба бота. Проверьте ExecStart")
-    python = prepare_bot()
-    if current != python:
-        files[path] = (unit.replace(f"ExecStart={current} ", f"ExecStart={python} ").encode(),
-                       path.stat().st_mode & 0o777)
-    return python
+def bot_payload(files, existing):
+    # Use the same frontend, worker set and unit as the AWG installer.
+    sys.path.insert(0, str(ROOT / "overlay/bin"))
+    try:
+        import bot_upgrade
+        edits = bot_upgrade.bot_files(ROOT, DEST)
+        if existing:
+            unit = (UNITS / BOT).read_text()
+            env = DEST / "bot.env"
+            inline = bot_upgrade.field(unit, "Environment=AWG_BOT_TOKEN")
+            if inline:
+                require(not env.exists() and "EnvironmentFile=" not in unit, "Проверьте настройки бота")
+                admins = bot_upgrade.field(unit, "Environment=AWG_BOT_ADMINS")
+                bot_upgrade.ids(admins)
+                files[env] = (f"AWG_BOT_TOKEN={inline}\nAWG_BOT_ADMINS={admins}\n".encode(), 0o600)
+            else:
+                require(env.is_file() and re.search(r"(?m)^EnvironmentFile=-?" + re.escape(str(env)) + r"$", unit),
+                        "Проверьте EnvironmentFile бота")
+        edits += bot_upgrade.isolated_files(DEST, UNITS, edits, prepare_bot())
+        files.update({path: (data, mode) for path, data, mode in edits})
+    finally:
+        sys.path.pop(0)
 
 
 def snapshot(db, target):
@@ -148,7 +160,7 @@ def deploy(files, start_bot, existing):
             touched.append(TIMER)
             ctl("enable", "--now", TIMER)
         ctl("is-active", "--quiet", TIMER)
-        if start_bot or (restart and any((p.parent == DEST / "bot" or p == UNITS / BOT) for p, _ in changed)):
+        if start_bot or (restart and any((p.parent in (DEST / "bot", UNITS) or p.name.startswith("az_bot_")) for p, _ in changed)):
             touched.append(BOT)
             if start_bot:
                 ctl("enable", "--now", BOT)
@@ -229,21 +241,24 @@ def install(args, *, setup_speed=False):
     if args.plan:
         print("Бот", "обновить" if existing else ("подключить" if args.bot else "по выбору"))
         return
-    if not args.yes and not confirm("Установить или обновить инструменты?", True):
+    visual = not args.yes and wizard_ui().interactive()
+    if not visual and not args.yes and not confirm("Установить или обновить инструменты?", True):
         return
     start = not existing and (args.bot or (not args.yes and confirm(
         "Запустить бота с сохранённым bot.env?" if env.exists() else "Добавить Telegram-бота?", not env.exists())))
+    if visual:
+        preview = ["Статистика · сбор каждую минуту", "Диагностика · Доктор", f"Резервная копия · {BACKUPS}",
+                   "Бот · " + ("обновить с сохранением настроек" if existing else
+                                "запустить" if start else "не устанавливать"),
+                   "Действующие профили и ключи сохраняются."]
+        if setup_speed:
+            preview.append("При настройке учёта OpenVPN подключения могут ненадолго прерваться.")
+        if not wizard_ui().review("Проверка инструментов", preview, "Установить инструменты"):
+            return
     if start or existing:
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
-        python = bot_python(existing, files)
-        for name in ("backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py"):
-            files[DEST / "bot" / name] = ((ROOT / "bot" / name).read_bytes(), 0o644)
-        files[DEST / "bot/awg_bot.py"] = ((ROOT / "bot/awg_bot.py").read_bytes(), 0o755)
-        if start:
-            unit = (ROOT / "bot" / BOT).read_text().replace("/opt/antizapret-awg", str(DEST))
-            unit = unit.replace(str(DEST / "venv/bin/python"), str(python))
-            files[UNITS / BOT] = (unit.encode(), 0o644)
+        bot_payload(files, existing)
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = bot_unit.read_bytes() if bot_unit.is_file() else None

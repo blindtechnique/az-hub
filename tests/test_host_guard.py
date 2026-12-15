@@ -149,6 +149,68 @@ class BaseNetwork(unittest.TestCase):
         self.assertEqual(self.path.read_text(), self.v4 + self.v6)
 
 
+class StockChanges(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for key, path in (("ETC", self.root), ("WG", self.root), ("STOCK_SETUP", self.root / "setup")):
+            ctx = patch.object(g, key, path)
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.plan = g.ETC / "services.env"
+        self.plan.write_text("MODE=parallel\nAZ_DNS=172.29.8.1\nAZ_SUBNET=172.29.9\nVPN3_SUBNET=172.28.10\n")
+        g.STOCK_SETUP.write_text("ALTERNATIVE_CLIENT_IP=y\nALTERNATIVE_FAKE_IP=n\nTOKEN=hidden\n")
+        self.az = g.WG / "antizapret.conf"
+        self.vpn = g.WG / "vpn.conf"
+        self.az.write_text("Address = 172.29.8.1/24\n")
+        self.vpn.write_text("Address = 172.28.8.1/24\n")
+
+    def test_existing_plan_detects_move_and_missing_config(self):
+        original = self.plan.read_bytes()
+        self.assertEqual(g.check_awg_base()["BASE_AZ_IP"], "172.29.8.1")
+        self.vpn.write_text("Address = 10.28.8.1/24\n")
+        with self.assertRaisesRegex(ValueError, "CLIENT IP"):
+            g.check_awg_base()
+        self.az.write_text("Address = 10.29.8.1/24\n")
+        with self.assertRaisesRegex(ValueError, "172.29.8.1"):
+            g.check_awg_base()
+        self.az.unlink()
+        with self.assertRaisesRegex(ValueError, "antizapret.conf"):
+            g.check_awg_base()
+        self.assertEqual(self.plan.read_bytes(), original)
+
+    def test_new_plan_keeps_exact_network_choices_without_secrets(self):
+        values = g.check_awg_base()
+        self.assertEqual(values, {"BASE_AZ_IP": "172.29.8.1", "BASE_VPN_IP": "172.28.8.1",
+                                  "BASE_ALTERNATIVE_CLIENT_IP": "y", "BASE_ALTERNATIVE_FAKE_IP": "n"})
+        with self.plan.open("a") as out:
+            for k, v in values.items():
+                print(k, v, sep="=", file=out)
+        self.assertEqual(g.check_awg_base(), values)
+        self.vpn.write_text("Address = 172.28.7.1/24\n")
+        with self.assertRaisesRegex(ValueError, "172.28.8.1"):
+            g.check_awg_base()
+        self.vpn.write_text("Address = 172.28.8.1/24\n")
+        for field in ("ALTERNATIVE_FAKE_IP", "ALTERNATIVE_CLIENT_IP"):
+            old = g.STOCK_SETUP.read_text()
+            g.STOCK_SETUP.write_text(old.replace(field + "=", field + "=x"))
+            with self.assertRaisesRegex(ValueError, field):
+                g.check_awg_base()
+            g.STOCK_SETUP.write_text(old)
+
+    def test_read_only_preflight(self):
+        with patch.dict(os.environ, SSH_CONNECTION="2001:db8::2 3355 2001:db8::1 22"):
+            with self.assertRaisesRegex(ValueError, "IPv4"):
+                g.check_base_access()
+        with patch.dict(os.environ, SSH_CONNECTION="192.0.2.3 50000 192.0.2.2 22"):
+            with patch.object(g, "run", return_value="[]"):
+                with self.assertRaisesRegex(ValueError, "маршрут"):
+                    g.check_base_access()
+            with patch.object(g, "run", return_value='[{"dev":"ens3"}]'):
+                g.check_base_access()
+
+
 class Guard(unittest.TestCase):
     def test_base_refuses_dual_stack_before_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,184 @@
+"""Read-only live indicators for the registry socket. No bot or Telegram imports."""
+from concurrent.futures import ThreadPoolExecutor, wait
+import importlib.util
+import ipaddress
+import json
+from pathlib import Path
+import re
+import time
+
+import az_clients
+
+
+PROBE_BUDGET = 0.65
+MAX_SESSIONS = 8
+
+
+def public_ip(value):
+    ip = ipaddress.ip_address(value)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if ip.is_global and not ip.is_multicast and "%" not in str(ip):
+        return str(ip)
+    return ""
+
+
+def vless_current(name):
+    # Reuse the installed parser, but never call online.client(): that path
+    # updates last-seen and can initiate external geolocation requests.
+    current = Path("/opt/antizapret-vless/current")
+    policy = json.loads(Path("/etc/antizapret-vless/server.json").read_bytes())["policy"]
+    if policy["levels"]["0"].get("statsUserOnline") is not True:
+        raise ValueError("VLESS activity unavailable")
+    online = online_module(current / "online.py")
+    return online.current(lambda email: online.query("az-vless", str(current / "xray"), email), name)
+
+
+def online_module(path):
+    spec = importlib.util.spec_from_file_location("az_vless_online", path)
+    online = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(online)
+    return online
+
+
+def openvpn_current():
+    import awg_stats
+    readable, missing = [], []
+    rows = awg_stats.parse_openvpn_status(missing, readable=readable)
+    return rows, bool(readable and not missing)
+
+
+def vless_result(data):
+    if type(data["online"]) is not bool:
+        raise ValueError
+    live = []
+    if data["online"]:
+        for row in data["addresses"][:5]:
+            ip = public_ip(row["ip"])
+            if ip:
+                modes = [m for m in ("az", "vpn") if m in row["modes"]]
+                live.append(dict(ip=ip, live=True, modes=modes))
+    return dict(online=data["online"], live=live, address_count=max(len(live), int(data["total"])))
+
+
+def openvpn_result(result, name):
+    rows, complete = result
+    sessions = [r for r in rows if r["cn"] == name]
+    if not sessions:
+        return dict(online=False if complete else None, live=[])
+    visible, live = [], []
+    for row in sessions[:MAX_SESSIONS]:
+        ip = str(ipaddress.ip_address(row["ip"]))
+        tunnel, since = str(row["tunnel"]), str(row["since"])
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,45}", tunnel):
+            tunnel = "OpenVPN"
+        if not re.fullmatch(r"[0-9]{1,10}|[A-Za-z0-9: -]{1,32}", since):
+            since = "—"
+        visible.append([tunnel, ip, since, int(row["tx"]), int(row["rx"])])
+        if not any(item["ip"] == ip for item in live):
+            live.append(dict(ip=ip, live=True))
+    return dict(online=True, live=live, sessions=visible, session_count=len(sessions),
+                session_down=sum(int(r["tx"]) for r in sessions), session_up=sum(int(r["rx"]) for r in sessions))
+
+
+def check_bindings(root, profiles):
+    """Do not attach a reused common name to an archived or replaced credential."""
+    current = {}
+    for row in az_clients.inspect(root)["records"]:
+        if row["source"] in ("vless", "openvpn") and row.get("certificate_record", "V") == "V":
+            current.setdefault((row["source"], row["name"]), []).append(row["ref"])
+    return {p["ref"] for p in profiles if current.get((p["source"], p["name"])) == [p["ref"]]}
+
+
+def live_sources(root):
+    # Non-system inventories must never contact host management sockets or Xray.
+    return (openvpn_current, vless_current) if root == Path("/") else None
+
+
+def probe(root, profiles):
+    sources = live_sources(root)
+    if not sources or not profiles:
+        return {}
+    results = {}
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        queries = {}
+        if any(p["service"] == "ovpn" for p in profiles):
+            queries["ovpn"] = pool.submit(sources[0])
+        for row in profiles:
+            if row["service"] == "vless":
+                queries[row["ref"]] = pool.submit(sources[1], row["name"])
+        done, _ = wait(queries.values(), timeout=PROBE_BUDGET)
+        if not done:
+            return {}
+        bound = check_bindings(root, profiles)
+        for row in profiles:
+            ref = row["ref"]
+            ovpn = row["service"] == "ovpn"
+            future = queries["ovpn" if ovpn else ref]
+            if ref not in bound or future not in done:
+                continue
+            try:
+                raw = future.result()
+                results[ref] = openvpn_result(raw, row["name"]) if ovpn else vless_result(raw)
+            except Exception:
+                # One unavailable backend must not hide another protocol or the card.
+                continue
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return results
+
+
+def locations(root, ips):
+    # Only local files and existing cache entries. Never trigger an HTTPS query.
+    if not ips or root != Path("/"):
+        return {}
+    import contextlib
+    import sqlite3
+    try:
+        import az_geo
+        path = root / az_clients.STORE.parent / "stats.db"
+        with contextlib.ExitStack() as stack:
+            db = None
+            if path.is_file():
+                db = stack.enter_context(az_clients.stats_reader(path))
+            result = {}
+            for ip in ips:
+                geo = az_geo.lookup(ip, db, cached_only=True, config=root / "etc/az-hub")
+                result[ip] = " · ".join(filter(None, (geo["isp"], geo["city"])))
+            return result
+    except (ImportError, OSError, ValueError, sqlite3.Error):
+        return {}
+
+
+def attach(root, card, view):
+    profiles = [p for p in card["profiles"] if p["service"] in ("ovpn", "vless") and p["name"]
+                and p.get("certificate_record", "V") == "V"]
+    try:
+        observed = probe(root, profiles)
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+        observed = {}
+    geo = locations(root, {item["ip"] for r in observed.values() for item in r["live"]})
+    now = time.time()
+    for profile in card["profiles"]:
+        ref = profile["ref"]
+        info = view["traffic"][ref[:20]]
+        recent = info["recent"]
+        if profile["service"] not in ("vless", "ovpn"):
+            # Only the current public key's counters are selected by az_clients.traffic.
+            hs = card.get("traffic", {}).get(ref, {}).get("handshake")
+            info["online"] = (0 < hs <= now and now - hs < 180) if type(hs) is int else None
+            if info["online"] and recent and recent[0].get("seen") == hs:
+                recent[0]["live"] = True
+            continue
+        result = observed.get(ref, {})
+        info["online"] = result.get("online")
+        live = result.get("live", [])
+        for item in live:
+            old = next((a for a in recent if a.get("ip") == item["ip"]), {})
+            item["location"] = geo.get(item["ip"]) or old.get("location", "")
+            item["seen"] = int(now)
+        info["recent"] = (live + [a for a in recent if not any(a["ip"] == i["ip"] for i in live)])[:5]
+        for field in ("address_count", "sessions", "session_count", "session_down", "session_up"):
+            if field in result:
+                info[field] = result[field]
+    return view

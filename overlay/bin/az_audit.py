@@ -1,0 +1,115 @@
+"""Bounded local history of administrative operations. Never persist raw requests or replies."""
+from contextlib import closing, contextmanager
+import os
+import re
+import sqlite3
+import time
+
+LIMIT = 2000
+PAGE = 7
+LABELS = {
+    "attach": "Добавление профиля", "pair": "Комплект архивов", "profiles": "Изменение профиля",
+    "access": "Доступ и срок", "speed": "Скорость", "budget": "Квота",
+    "profile-new": "Создание профиля", "profile-attach": "Добавление протокола",
+    "profile-delete": "Удаление профиля", "merge": "Объединение", "detach": "Отделение профиля",
+    "forget": "Исключение профиля", "device-add": "Добавление устройства", "device-limit": "Лимит устройств",
+    "device-rename": "Имя устройства", "device-revoke": "Отзыв устройства", "device-hwid": "HWID",
+    "device-issue": "Выдача устройства", "device-recover": "Восстановление устройства",
+    "device-clean": "Очистка устройств", "admin-roles": "Права администратора",
+    "add": "Добавление администратора", "remove": "Удаление администратора",
+    "promote": "Повышение администратора", "demote": "Понижение администратора",
+    "share": "Создание ссылки", "share-keep": "Сохранение ссылки", "unshare": "Отзыв ссылки",
+    "publish": "Публикация описания", "hide": "Скрытие описания", "describe": "Описание",
+    "wg-policy": "Приложения WG", "rotate": "Смена ссылок", "page-policy": "Приложения VLESS",
+    "renew": "Срок VLESS", "quota": "Лимит VLESS", "reset-quota": "Сброс расхода VLESS",
+    "transport": "Транспорт VLESS", "delivery": "Страница подключения", "appearance": "Оформление",
+    "components": "Компоненты", "home": "Публичная главная", "update-plans": "Запуск обновления", "base-plans": "Обновление AntiZapret",
+    "settings-awg": "Настройки AWG", "settings-vless": "Настройки VLESS",
+    "settings-clear": "Очистка списка", "edit": "Изменение списка", "refresh": "Обновление списков",
+    "settings": "Настройки AntiZapret", "geo": "Геолокация", "geo-https": "Внешнее гео",
+    "archives": "Восстановление", "stock": "Бэкап AntiZapret", "hub": "Бэкап AZ Hub",
+    "scheduled": "Бэкап по расписанию", "password": "Сохранение пароля", "erase": "Сброс пароля",
+    "notifications": "Уведомления", "personal": "Расписание Telegram", "vps": "Расписание VPS",
+    "report": "Расписание отчётов", "export": "Выдача конфигурации", "link": "Выдача ссылки",
+}
+STATUS = {"start": "начато", "ok": "принято", "error": "ошибка", "denied": "отказ"}
+
+
+@contextmanager
+def database(root):
+    folder = root / "var/lib/az-hub-audit"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = folder / "actions.db"
+    if (folder.is_symlink() or folder.stat().st_uid != os.geteuid()
+            or folder.stat().st_mode & 0o077 or file.is_symlink()):
+        raise PermissionError
+    with closing(sqlite3.connect(file, timeout=3)) as db, db:
+        file.chmod(0o600)
+        db.execute("""CREATE TABLE IF NOT EXISTS actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor INTEGER,
+            action TEXT, target TEXT, status TEXT)""")
+        yield db
+
+
+@contextmanager
+def action(root, actor, name, target=None, *, value=None):
+    if type(actor) is not int or not 0 < actor < 2**52:
+        raise ValueError
+    with _record(root, actor, name, target, value):
+        yield
+
+
+def console(root, name, target=None, value=None):
+    # Actor zero is reserved for local administration. Never accepted on IPC.
+    return _record(root, 0, name, target, value)
+
+
+@contextmanager
+def _record(root, actor, name, target, value):
+    if name not in LABELS:
+        raise ValueError
+    subject = ""
+    if type(target) is int and 0 < target < 2**52:
+        subject = str(target)
+    elif isinstance(target, str) and re.fullmatch("[0-9a-f]{20}", target):
+        subject = target[:8]
+    # Only strictly enumerated, non-secret policy arguments may reach the journal.
+    formats = {
+        "access": r"(?:mode-(?:az|vpn)-(?:on|off)|pause|resume|unlimited|retain|temporary:\d{1,5}|\+?\d{1,5}[mh]?|\d{4}-\d\d-\d\d)",
+        "speed": r"\d{1,6}(?:/\d{1,6})?",
+        "budget": r"(?:\+?\d{1,9}|reset|period-(?:day|week|month|off)|slow-\d{1,6}|block)",
+        "personal": r"daily|weekly|monthly|off", "vps": r"daily|weekly|monthly|off",
+        "report": r"daily|weekly|both|off",
+    }
+    if name in formats and isinstance(value, str) and re.fullmatch(formats[name], value, re.ASCII):
+        subject = (subject + " · " if subject else "") + value
+    with database(root) as db:
+        row = db.execute("INSERT INTO actions(at,actor,action,target,status) VALUES(?,?,?,?,'start')",
+                         (int(time.time()), actor, name, subject)).lastrowid
+        db.execute("DELETE FROM actions WHERE id<=?", (row - LIMIT,))
+    status = "error"
+    try:
+        yield
+        status = "ok"
+    except PermissionError:
+        status = "denied"
+        raise
+    finally:
+        try:
+            with database(root) as db:
+                db.execute("UPDATE actions SET status=? WHERE id=?", (status, row))
+        except (OSError, sqlite3.Error):
+            # An operation may already have committed. Never request a retry for an audit error.
+            import sys
+            print("Не удалось обновить статус в журнале действий", file=sys.stderr)
+
+
+def page(root, offset):
+    if type(offset) is not int or not 0 <= offset < LIMIT:
+        raise ValueError
+    with database(root) as db:
+        rows = db.execute("SELECT at,actor,action,target,status FROM actions ORDER BY id DESC LIMIT ? OFFSET ?",
+                          (PAGE + 1, offset)).fetchall()
+    return dict(more=len(rows) > PAGE, rows=[
+        [time.strftime("%d.%m.%Y %H:%M", time.gmtime(at)), actor, LABELS[op], subject, STATUS[status]]
+        for at, actor, op, subject, status in rows[:PAGE]])

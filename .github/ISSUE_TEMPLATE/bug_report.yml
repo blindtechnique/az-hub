@@ -1,0 +1,32 @@
+name: Ошибка
+description: Что произошло и как повторить проблему
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Для уязвимостей используйте [закрытую форму](https://github.com/blindtechnique/az-hub/security/advisories/new).
+        Уберите персональные данные, токены, ключи, ссылки и QR. Не прикладывайте архивы и конфиги.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Версия AZ Hub, канал, ОС, архитектура и компоненты
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги для воспроизведения
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Что ожидали
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что произошло
+    validations:
+      required: true

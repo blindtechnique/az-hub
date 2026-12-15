@@ -3,12 +3,11 @@ import asyncio
 import html
 import re
 import subprocess
-import time
 from dataclasses import dataclass
 from typing import Callable
 
 import bot_jobs
-import profile_status
+from message_format import presence, utc, volume
 import vless_delivery
 from bot_keyboard import back, kb
 from client_list import CLIENTS_PER_PAGE
@@ -21,19 +20,19 @@ async def addresses(name, call):
         data = await asyncio.wait_for(bot_jobs.shared_read(call, "online", name), timeout=8)
         rows = data["addresses"]
         if not data["online"]:
-            text = "\n⚪ Офлайн · Xray не видит активных подключений"
+            text = "\n" + presence(data["online"])
             last = data.get("last_seen")
             if last:
-                stamp = time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(last["seen"]))
-                text += f"\nПоследний замеченный IP · {stamp}\n<code>{html.escape(last['ip'])}</code>"
+                stamp = utc(last["seen"])
+                text += f"\n\n🌐 <b>Последний IP</b>\n<code>{html.escape(last['ip'])}</code>"
                 text += "\n" + html.escape(last["provider"][:60] or "Провайдер неизвестен")
-                text += " · " + html.escape(last["city"][:45] or "Город неизвестен")
+                text += " · " + html.escape(last["city"][:45] or "Город неизвестен") + " · " + stamp
             return text
-        lines = ["\n🟢 Онлайн · есть подключения в Xray", heading]
+        lines = ["\n" + presence(True), "", heading]
         if not rows:
             lines.append("Публичный IP недоступен")
         for row in rows:
-            modes = " + ".join("AntiZapret" if mode == "az" else "VPN" for mode in row["modes"])
+            modes = " + ".join("AntiZapret" if mode == "az" else "Полный VPN" for mode in row["modes"])
             provider = html.escape(row["provider"][:60] or "Провайдер неизвестен")
             city = html.escape(row["city"][:45] or "Город неизвестен")
             lines.extend([f"<code>{html.escape(row['ip'])}</code> · {modes}", f"{provider} · {city}"])
@@ -115,9 +114,9 @@ async def access_input(m, state, call):
     value = m.text.strip()
     nav = back("vl:user:" + name)
     if op == "renew" and re.fullmatch(r"[0-9]{1,5}", value) and int(value) <= 36500:
-        label = f"Продлить на {int(value)} дн." if int(value) else "Снять ограничение срока"
+        label = f"Продлить VLESS на {int(value)} дн." if int(value) else "Снять ограничение срока VLESS"
     elif op == "quota" and re.fullmatch(r"[0-9]{1,10}([.,][0-9]{1,3})?", value):
-        label = f"Установить общий лимит {value} ГБ" if float(value.replace(",", ".")) else "Снять лимит трафика"
+        label = f"Установить лимит VLESS {value} ГБ" if float(value.replace(",", ".")) else "Снять лимит трафика VLESS"
     else:
         return await m.answer("Проверьте число и повторите ввод.", reply_markup=kb([nav]))
     try:
@@ -234,20 +233,22 @@ class Clients:
             if op in ("renew", "quota"):
                 await state.set_state(self.access_state)
                 await state.update_data(client=name, operation=op)
-                prompt = ("Введите число дней. Срок продлевается от даты окончания, а для истёкшего или бессрочного "
+                prompt = ("Введите число дней для VLESS. Срок продлевается от даты окончания, а для истёкшего или бессрочного "
                           "клиента отсчитывается от сегодняшнего дня. 0 снимает ограничение. Расход сохраняется."
                           if op == "renew" else
-                          "Введите общий лимит в ГБ для обоих режимов, например 10 или 0,5. "
+                          "Введите лимит VLESS в ГБ для обоих режимов, например 10 или 0,5. "
                           "Учитываются оба направления с момента включения лимита. Изменение объёма сохраняет расход. "
                           "0 снимает лимит. Проверка примерно каждые 15 секунд. При исчерпании доступ закрывается. "
                           "Завершение открытых соединений зависит от сборки Xray.")
+                if hub:
+                    prompt += "\n\nОбщий срок и квота карточки останутся в силе."
                 return await self.show(c, prompt, kb([back("vl:user:" + name)]))
             if vless_delivery.handles(op):
                 return await self.downloads.menu(c, op, name, info, modern=modern, nav=nav)
             if op in ("delete", "rotate", "reset-quota"):
                 nonce = await self.call("prepare", op, name, str(c.from_user.id))
                 label = {"delete": "Удалить оба профиля", "rotate": "Заменить все ссылки подписок",
-                         "reset-quota": "Обнулить расход лимита, сохранив общую статистику"}[op]
+                         "reset-quota": "Обнулить только расход по лимиту VLESS, сохранив общую статистику"}[op]
                 return await self.show(c, f"{label} для {name}?", kb([
                     [("Подтвердить в течение 2 минут", "vl:confirm:" + ("delete-" if op == "delete" else "") + nonce)],
                     back("vl:user:" + name)]))
@@ -271,8 +272,7 @@ class Clients:
             partial = len(info.get("enabled_modes", ("az", "vpn"))) == 1
             lines.append("\n⏸ Доступ приостановлен · " + reason if reason else
                          "\n🟡 Доступ открыт частично" if partial else "\n🟢 Доступ открыт")
-            lines.append(time.strftime("До %Y-%m-%d %H:%M UTC", time.gmtime(info["expires"]))
-                         if info["expires"] else "Без ограничения срока")
+            lines.append("📅 До " + utc(info["expires"]) if info["expires"] else "📅 Без ограничения срока")
             rows = [] if vl_status(info, include_modes=False) else [[("📥 Скачать конфиг", "vl:download:" + name)]]
             if modern:
                 if "enabled_modes" in info:
@@ -284,10 +284,10 @@ class Clients:
                 rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
                 if info.get("limit"):
                     used = info["up"] + info["down"]
-                    lines.append(f"Расход лимита · {profile_status.human_bytes(used)} из {profile_status.human_bytes(info['limit'])}")
+                    lines.append(f"📦 Расход лимита · {volume(used)} из {volume(info['limit'])}")
                     rows.append([("Обнулить расход лимита", "vl:reset-quota:" + name)])
                 else:
-                    lines.append("Без лимита трафика")
+                    lines.append("📦 Без лимита трафика")
             if not target:
                 page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
                 target = f"vl:page:{page}" if page else "vl:menu"

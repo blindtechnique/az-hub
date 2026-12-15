@@ -59,13 +59,14 @@ SRC=/opt/src
 # системы, а доктор на боевом сервере не нашёл бы её и сказал «поколение
 # неизвестно». Проверяется разделом 1 в tests/test_kmod_stamp.sh.
 AWG_KMOD_STAMP="$SRC/.amneziawg-kmod.ref"
-CLI_TRAILERS=""; CLI_COOKIES=""
+CLI_TRAILERS=""; CLI_COOKIES=""; REQUEST_MTU3=1380
 while [ $# -gt 0 ]; do
     case "$1" in
         --awg) AWG_VER="$2"; shift 2 ;;
         --preset) PRESET="$2"; shift 2 ;;
         --template) TEMPLATE="$2"; shift 2 ;;
         --fp) FP="$2"; shift 2 ;;
+        --mtu3) REQUEST_MTU3="$2"; shift 2 ;;
         --mtu) MTU="$2"; shift 2 ;;
         --host) HOST="$2"; shift 2 ;;
         --az-port) CLI_AZ_PORT="$2"; shift 2 ;;
@@ -91,6 +92,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 [[ "$MTU" =~ ^[0-9]+$ ]] || MTU=1320
+[[ "$REQUEST_MTU3" =~ ^1[0-9]{3}$ ]] && (( REQUEST_MTU3 >= 1280 && REQUEST_MTU3 <= 1420 )) || exit 2
 
 [ "$(id -u)" = 0 ] || { echo "Запускать под root"; exit 1; }
 AWG_DIR="/etc/amnezia/amneziawg"
@@ -356,6 +358,14 @@ record_kmod_version() {
     fi
 }
 
+install_qr() {
+    # Use the signed distribution packages for the system CLI, including AWG 3.1 alone.
+    if /usr/bin/python3 -I -c 'import segno' 2>/dev/null; then return 0; fi
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove --no-upgrade python3-segno; then
+        err "Для QR в консоли нужен пакет python3-segno. Выдача файлов доступна."
+    fi
+}
+
 install_awg() {
     python3 "$SIGPATCH" --install-dkms || return 1
     if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
@@ -366,7 +376,7 @@ install_awg() {
     [ -r /etc/os-release ] && os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
     apt-get update -y
     apt-get install -y ca-certificates curl gnupg2 dkms build-essential \
-        python3-pip python3-venv || true
+        python3-venv || true
     # kernel headers: имена различаются (Debian cloud vs обычные ядра)
     ensure_headers "$os_id"
 
@@ -401,8 +411,6 @@ EOF
         apt-get update -y
         apt-get install -y amneziawg amneziawg-tools
     fi
-    pip3 install --break-system-packages segno >/dev/null 2>&1 || \
-        pip3 install --break-system-packages "qrcode[pil]" >/dev/null 2>&1 || true
 
     # Патч накладываем ДО проверки загрузки и независимо от её исхода: он нужен
     # не сегодняшней сборке, а завтрашней — той, которую DKMS сделает сам после
@@ -561,8 +569,8 @@ deploy_overlay() {
     cp "$OVERLAY/obfuscation/awg_obfuscate.py" "$OVERLAY/bin/awg-obfuscation.sh" "$OVERLAY/bin/az_prompt.py" \
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
-       "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
+       "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" "$OVERLAY/bin/az_base_update.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/awg-selftest.py" \
@@ -711,8 +719,16 @@ plan_services() {
     AZ3_SUBNET="${pin_az3:-${az_base%.*}.$(( ${az_base##*.} + 2 ))}"
     VPN3_IFACE=vpn-awg3
     VPN3_SUBNET="${pin_vpn3:-${vpn_base%.*}.$(( ${vpn_base##*.} + 2 ))}"
-    # у 3.0 транспортный паддинг S4 отъедает место — MTU ниже, чем у 2.0
-    MTU3=1380
+    # Preserve the interface MTU on updates, reconfiguration and interrupted installs.
+    MTU3="${REQUEST_MTU3:-1380}"
+    if [ -f "$SERVICES" ]; then
+        local saved_mtu3
+        saved_mtu3="$(sed -n 's/^MTU3=//p' "$SERVICES")"
+        if [ -n "$saved_mtu3" ]; then
+            [[ "$saved_mtu3" =~ ^[1-9][0-9]{2,3}$ ]] || { err "Проверьте MTU3 в services.env"; return 1; }
+            MTU3="$saved_mtu3"
+        fi
+    fi
 
     # порты: закреплённые (services.env) > CLI > рандом. Один раз выбранный порт
     # больше НИКОГДА не меняется молча — от него зависят все клиентские конфиги.
@@ -783,8 +799,13 @@ plan_services() {
     esac
     # Запись вынесена к вызывающему: без этого --plan писал бы services.env,
     # то есть «показать, ничего не делая» было бы неправдой.
-    log "Режим: parallel · подсети antizapret=$AZ_SUBNET.0/24 vpn=$VPN_SUBNET.0/24"
-    log "Порты AmneziaWG: antizapret=$AZ_PORT vpn=$VPN_PORT (закреплены) · DNS AntiZapret=$SERVER_DNS"
+    if [ "$LAYER2" = 1 ]; then
+        log "Режим: parallel · подсети antizapret=$AZ_SUBNET.0/24 vpn=$VPN_SUBNET.0/24"
+        log "Порты AmneziaWG: antizapret=$AZ_PORT vpn=$VPN_PORT (закреплены) · DNS AntiZapret=$SERVER_DNS"
+    fi
+    if [ "$LAYER3" = 1 ]; then
+        log "AmneziaWG 3.x · antizapret3=$AZ3_PORT ($AZ3_SUBNET.0/24) · vpn3=$VPN3_PORT ($VPN3_SUBNET.0/24)"
+    fi
 }
 
 write_services() {
@@ -793,6 +814,14 @@ write_services() {
     if [ "$PLAN" = 1 ]; then
         err "внутренняя ошибка: запись services.env в режиме --plan"
         exit 1
+    fi
+    local checked=""
+    if [ "$MODE" = parallel ]; then
+        checked="$(python3 -B "$OVERLAY/bin/host_guard.py" awg-base)" || return 1
+        if [ -n "${base_settings:-}" ] && [ "$base_settings" != "$checked" ]; then
+            err "Сеть AntiZapret изменилась во время установки. Проверьте подсети."
+            return 1
+        fi
     fi
     mkdir -p "$AWG_DIR"; umask 077
     local preserved=""
@@ -828,7 +857,12 @@ VPN3_DNS=$SERVER_DNS
 VPN3_SPLIT=0
 MTU3=$MTU3
 EOF
+    if [ -n "$checked" ]; then printf '%s\n' "$checked" >> "$SERVICES.new"; fi
     if [ -n "$preserved" ]; then printf '%s\n' "$preserved" >> "$SERVICES.new"; fi
+    if [[ ${AZ_EXPECT_FRESH:-0} == 1 && -n ${AZ_FIRST_DRAFT:-} && ! -f $SERVICES ]]; then
+        python3 -B "$OVERLAY/bin/az_first_install.py" save "$AZ_FIRST_DRAFT" "$SERVICES.new" \
+            "$CLI_COOKIES" "${AZ_FOLLOW:-}" <<<"$before" || return 1
+    fi
     python3 "$OVERLAY/bin/awg-export.py" --sync-dns "$SERVICES" "$DEST/clients" \
         /root/antizapret "$WG_DIR" "$SERVICES.new" || return 1
     rm -f "$SERVICES.new"
@@ -1270,6 +1304,7 @@ guard_new_interfaces() {
 plan_report() {
     if [ ! -f "$SERVICES" ]; then
         log "План: ПЕРВАЯ УСТАНОВКА"
+        if [ "$AWG_VER" != 2 ]; then log "  MTU 3.1 · $REQUEST_MTU3"; fi
         log "  Будет создано: интерфейсы слоя, случайные UDP-порты, ключи сервера,"
         log "  новый профиль обфускации."
         if [ "${AZ_HUB_WIZARD:-0}" = 1 ]; then
@@ -1297,6 +1332,7 @@ plan_report() {
     else                              op="ПОВТОРНЫЙ ПРОГОН"
     fi
     log "План: $op"
+    if [ "${LAYER3:-0}" = 1 ]; then log "  MTU 3.x · ${MTU3:-1380}"; fi
     echo
 
     local n2 n3 m2 m3
@@ -1406,7 +1442,10 @@ main() {
         finish_engine 0
         return
     fi
-    if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
+    if [[ ${AZ_RESUMING:-0} == 1 ]]; then
+        python3 -B "$OVERLAY/bin/az_first_install.py" check || return 1
+        if [ -e "$AWG_DIR/obfuscation3.env" ]; then CLI_COOKIES=""; fi
+    elif [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
         if [ "$UPDATE$MIGRATE" != 00 ] || { [ "$AWG_VER" != 3 ] && [ "$AWG_VER" != both ]; } ||
            [ -e "$SERVICES" ] || [ -e "$AWG_DIR/obfuscation3.env" ] ||
            [ -e "$AWG_DIR/obfuscation3.meta" ] || compgen -G "$DEST/clients/*3/*-am.conf" >/dev/null; then
@@ -1417,7 +1456,7 @@ main() {
     # По умолчанию создаём только 3.1. Старый профиль без полей 3.1
     # остаётся таким и при обновлении, и при перевыпуске его сигнатур.
     if [ "$UPDATE$MIGRATE" = 00 ] && [ "$AWG_VER" != 2 ] && [ ! -e "$AWG_DIR/obfuscation3.env" ]; then
-        if [ -f "$AWG_DIR/antizapret-awg3.conf" ] || [ -f "$AWG_DIR/vpn-awg3.conf" ] ||
+        if { [[ ${AZ_RESUMING:-0} != 1 ]] && { [ -f "$AWG_DIR/antizapret-awg3.conf" ] || [ -f "$AWG_DIR/vpn-awg3.conf" ]; }; } ||
            compgen -G "$DEST/clients/*3/*-am.conf" >/dev/null; then
             err "Есть файлы 3.x без профиля. Восстановите obfuscation3.env перед продолжением."
             return 1
@@ -1434,6 +1473,10 @@ main() {
     if [ "$PLAN" = 1 ]; then
         plan_report
         return 0
+    fi
+    local base_settings=""
+    if [ "$MIGRATE" = 0 ] && [ -f "$SERVICES" ]; then
+        base_settings="$(python3 -B "$OVERLAY/bin/host_guard.py" awg-base)" || return 1
     fi
     python3 -B "$OVERLAY/bin/host_guard.py" dropins || return 1
     # ── МИГРАЦИЯ старых режимов
@@ -1518,9 +1561,25 @@ main() {
         first=1
         plan_services
         if [ -t 0 ] && [ "${AZ_HUB_WIZARD:-0}" = 1 ]; then
-            guard_new_interfaces
-            answer="$(python3 -B "$OVERLAY/bin/az_prompt.py" confirm "Установить указанные компоненты AWG?" y)" || return 2
-            case "$answer" in да|Да|ДА|д|Д|y|Y|yes|YES) ;; *) log "Отменено без установки AWG"; return 2 ;; esac
+            if [ -t 2 ] && [ "${TERM:-}" != dumb ] && [ -f "$OVERLAY/bin/az_console.py" ]; then
+                local report
+                report="$(guard_new_interfaces)" || return 1
+                local -a lines=()
+                mapfile -t lines <<<"${report##*Новые интерфейсы}"
+                answer="$(python3 -B "$OVERLAY/bin/az_prompt.py" review "План установки AWG" "Установить AWG" \
+                    "Проверка сервера пройдена. Новые интерфейсы" "${lines[@]}" \
+                    "Проверьте внешний firewall. Остальные службы и порты проверим после установки.")" || return 2
+            else
+                guard_new_interfaces
+                answer="$(python3 -B "$OVERLAY/bin/az_prompt.py" confirm "Установить указанные компоненты AWG?" y)" || return 2
+            fi
+            case "$answer" in да|Да|ДА|д|Д|y|Y|yes|YES) ;; *)
+                if [[ -n ${AZ_HUB_INSTALL_LOG:-} ]]; then
+                    local stage=both
+                    if [[ $AWG_VER != both ]]; then stage="awg$AWG_VER"; fi
+                    python3 -B "$OVERLAY/bin/az_install_report.py" mark "$stage" cancel || true
+                fi
+                log "Отменено без установки AWG"; return 2 ;; esac
         fi
         [ ! -e "$SERVICES" ] || { err "План изменился. Запустите мастер повторно."; return 1; }
         guard_new_interfaces
@@ -1531,6 +1590,7 @@ main() {
         2|both) install_awg ;;
         3)      apt-get install -y -qq amneziawg-tools >/dev/null 2>&1 || install_awg ;;
     esac
+    install_qr
     case "$AWG_VER" in 2|both) audit_kernel ;; esac
     case "$AWG_VER" in 3|both) install_awg3 ;; esac
     if [ "$first" = 1 ]; then

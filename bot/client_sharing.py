@@ -9,6 +9,7 @@ from typing import Callable
 import bot_jobs
 import vless_delivery
 from bot_keyboard import back, kb
+from message_format import heading
 
 
 PAGE_ACTIONS = {"sharing", "choose", "toggle", "more", "issue", "link", "unshare", "awgapps"}
@@ -77,7 +78,7 @@ class Sharing:
         row, = matches
         ref = row["ref"]
         info = await bot_jobs.shared_read(self.call, "wg-policy", key, ref)
-        origin = [key, ref, card["revision"], info]
+        origin = [key, ref, card.get("revision", info.get("draft")), info]
         current = [a for a in WG_CLIENT_APPS if a in info["apps"] and a in info["supported"]]
         apps, conf = current.copy(), info["conf"]
         nav = back(f"hub:open:{key}:{short}")
@@ -90,7 +91,7 @@ class Sharing:
                 value = ref + ":" + ",".join(apps) + (":on" if conf else ":off")
                 plan = await self.call("wg-policy", key, value)
                 apply = await confirmation(state, "wg-policy", key, value, plan["confirm"])
-                text = (f"Применить настройки выдачи · {html.escape(row['name'])}?\n"
+                text = (heading("📱", "Применить настройки выдачи?", row["name"]) + "\n\n"
                         f"Приложения: {app_names(apps)}\n.conf и QR: {'разрешены' if conf else 'запрещены'}\n"
                         f"По действующей странице: {app_names(plan['before'])} → {app_names(plan['after'])}.\n"
                         "Адрес страницы сохраняется. Ранее скачанные ключи продолжают работать.")
@@ -101,7 +102,7 @@ class Sharing:
                 apps = [a for a in WG_CLIENT_APPS if (a in apps) != (a == action)]
             else:
                 raise ValueError("Выберите доступное приложение")
-        text = (f"<b>Выбор приложений для клиента · {html.escape(row['name'])}</b>\n{html.escape(row['label'])}\n"
+        text = (heading("📱", "Выбор приложений для клиента", row["name"]) + f"\n\n{html.escape(row['label'])}\n"
                 f"Сейчас по общей странице: {app_names(info['published'])}.")
         rows = [[(("✅ " if a in apps else "▫️ ") + label, callback + a)]
                 for a, label in WG_CLIENT_APPS.items() if a in info["supported"]]
@@ -120,7 +121,7 @@ class Sharing:
     async def deliver(self, message, key, result):
         # Older CLI versions returned just the URL.
         name = result.get("name") or (await bot_jobs.shared_read(self.call, "show", key))["name"]
-        await vless_delivery.send_link(message, "page", "Страница подключения · " + name[:180], result["url"])
+        await vless_delivery.send_result(message, "page", "Страница подключения · " + name[:180], result, "url")
         await vless_delivery.finish_delivery(message, self.home)
 
     async def menu(self, c, state, data, op, key, arg):
@@ -136,9 +137,9 @@ class Sharing:
             rows = []
             if visible is None:
                 # A legacy registry can only report the original selection.
-                text = "Сохранённый выбор\n" + "\n".join(map(html.escape, options["current"]))
+                text = heading("🔗", "Сохранённый выбор") + "\n\n" + "\n".join(map(html.escape, options["current"]))
             elif visible:
-                text = "Сейчас на странице\n" + "\n".join(map(html.escape, visible))
+                text = heading("🔗", "Сейчас на странице") + "\n\n" + "\n".join(map(html.escape, visible))
             else:
                 text = "Сейчас на странице нет доступных подключений."
             if visible is None or visible:

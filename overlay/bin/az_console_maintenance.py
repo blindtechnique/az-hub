@@ -103,14 +103,39 @@ def launch(plan):
     return 10
 
 
+STOCK_SETUP = Path("/root/antizapret/setup")
+
+
 def updates():
     pos = 1
     while True:
         branch = hub.channel(hub.DEST, "")
-        pos = ui.choose("Обновление AZ Hub", ["Проверить обновления", "Выбрать канал", "Результат обновления"],
+        rows = ["Проверить обновления", "Выбрать канал", "Результат обновления"]
+        if STOCK_SETUP.is_file():
+            rows.extend(["Проверить код AntiZapret", "Обновление AntiZapret"])
+        pos = ui.choose("Обновление AZ Hub", rows,
                         info.version(Path("/")), default=pos)
         if not pos:
             return
+        if pos == 5 and len(rows) == 5:
+            import az_base_update as base
+            stamp, lines = base.plan(Path("/"))
+            action = ui.choose("Обновление AntiZapret", ["Результат обновления"] +
+                               (["Установить с резервной копией"] if stamp else []), "\n".join(lines))
+            if action == 2 and stamp and ui.approve("Обновить AntiZapret?", lines):
+                print("  Выполняется обновление. При обрыве SSH откройте результат повторно.", flush=True)
+                if base.launch(stamp, wait=True):
+                    print("  Проверьте журнал az-hub-base-update.")
+                action = 1
+            if action == 1:
+                ui.choose("Результат AntiZapret", [], base.status(Path("/")))
+            continue
+        if pos == 4 and len(rows) >= 4:
+            import az_setup_runner
+            print("  Проверяю код AntiZapret…", flush=True)
+            data = az_setup_runner.review_base()
+            ui.choose("Код AntiZapret", [], "\n".join(az_setup_runner.review_lines(data)))
+            continue
         if pos == 3:
             print(result(), "\n  Журнал · journalctl -u az-awg-update")
             input("  Enter  ·  Назад ")
@@ -136,6 +161,9 @@ def main(args):
     if os.geteuid():
         raise SystemExit("Нужен root")
     try:
+        if args == ["base-backup"]:
+            print(installer.backup(Path(__file__).resolve().parents[2]))
+            return 0
         if args == ["update"]:
             return updates()
         if args == ["restore"]:
@@ -148,6 +176,6 @@ def main(args):
         return 1 if args[:1] == ["apply"] else 0
     except ui.ERRORS as exc:
         print(ui.paint(ui.message(exc), "31"))
-        if args[:1] == ["apply"]:
+        if args[:1] in (["apply"], ["base-backup"]):
             return 1
         input("  Enter  ·  Назад ")

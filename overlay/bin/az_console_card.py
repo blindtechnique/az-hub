@@ -4,6 +4,7 @@ import json
 import re
 import time
 
+import az_audit
 import az_clients as hub
 import az_console as ui
 from az_reports import volume
@@ -132,7 +133,8 @@ def apply(root, card, op, arg, title, lines=None, plan=None):
     fresh(root, card)
     if not ui.approve(title, lines):
         return None
-    return hub.request(root, op, card["id"], arg, plan["confirm"])
+    with az_audit.console(root, op, card["id"], arg):
+        return hub.request(root, op, card["id"], arg, plan["confirm"])
 
 
 def result_note(result):
@@ -286,8 +288,9 @@ def add_profile(root, card, did=""):
             or ui.protocols(root).get(service) != label):
         raise ValueError("План изменился. Выберите протокол заново.")
     try:
-        ui.create_profile(root, name, service, duration, preset)
-        result = hub.request(root, "attach", key, arg, plan["confirm"])
+        with az_audit.console(root, "attach", key):
+            ui.create_profile(root, name, service, duration, preset)
+            result = hub.request(root, "attach", key, arg, plan["confirm"])
     except ui.ERRORS as exc:
         raise ValueError("Проверьте список клиентов. Если профиль создан отдельно, используйте «Объединить».") from exc
     return result_note(result)

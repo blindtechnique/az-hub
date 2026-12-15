@@ -36,7 +36,37 @@ def reserve_backup(handle):
         raise BackupBusy from exc
 
 
-def export(source, store, lock):
+def password():
+    import getpass
+    value = os.environ.pop("BACKUP_PASS", "")
+    if not value and sys.stdin.isatty():
+        value = getpass.getpass("Пароль для обоих архивов · ")
+        if value != getpass.getpass("Повторите пароль · "):
+            raise ValueError("Пароли не совпали")
+    if not value.strip() or any(c in value for c in "\r\n\0"):
+        raise ValueError("Нужен пароль архива. Для автоматизации используйте BACKUP_PASS.")
+    return value
+
+
+def open_stock(path, directory, secret):
+    import awg_archive
+    if not awg_archive.encrypted_name(path):
+        return path
+    if not secret:
+        raise ValueError("Нужен пароль AntiZapret")
+    with path.open("rb") as src:
+        if src.read(len(awg_archive.MAGIC)) != awg_archive.MAGIC:
+            raise ValueError("Неверный формат архива AntiZapret")
+    os.environ["BACKUP_PASS"] = secret
+    try:
+        return awg_archive.decrypt(path, directory)
+    finally:
+        os.environ.pop("BACKUP_PASS", None)
+
+
+def export(source, store, lock, secret=None):
+    import awg_archive
+    secret = secret or password()
     # client.sh 8 removes its scratch directory and overwrites backup-<ip>.
     # Hide both paths in this process only. Never fall back to running in place.
     private_directory(store)
@@ -65,11 +95,17 @@ def export(source, store, lock):
         with archive.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         dest = store / (time.strftime("backup-%Y%m%d-%H%M%S-") + secrets.token_hex(4) + ".tar.gz")
-        os.link(archive, dest)
+        dest = dest.with_name(dest.name + ".enc")
+        os.environ["BACKUP_PASS"] = secret
+        try:
+            sealed = awg_archive.encrypt_file(archive, work)
+        finally:
+            os.environ.pop("BACKUP_PASS", None)
+        os.link(sealed, dest)
         receipts = store / ".stock-issued"
         private_directory(receipts)
         (receipts/digest).touch(mode=0o600)
-        return dest, digest
+        return dest, checksum(dest)
 
 
 def checksum(path):
@@ -104,14 +140,20 @@ def stage(home, store, file, *, plan=False):
     check_target(home)
     if plan:
         return digest
-    dest = store / ("stock-restore-" + digest + ".tar.gz")
+    import awg_archive
+    from az_schedule import server_password
+    dest = store / ("stock-restore-" + digest + ".tar.gz.enc")
     with tempfile.TemporaryDirectory(dir=store) as tmp:
         copy = Path(tmp)/"input"
         shutil.copyfile(file, copy)
         copy.chmod(0o600)
         if checksum(copy) != digest:
             raise ValueError("Архив изменился")
-        os.replace(copy, dest)
+        os.environ["BACKUP_PASS"] = server_password(home.parent / "var/lib/az-hub-schedules")
+        try:
+            os.replace(awg_archive.encrypt_file(copy, Path(tmp)), dest)
+        finally:
+            os.environ.pop("BACKUP_PASS", None)
     return digest
 
 
@@ -148,11 +190,23 @@ def check_profiles(archive, root=Path("/")):
 def restore(home, store, lock, digest, *, preserve=False):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Неверная сумма")
-    src = store / ("stock-restore-" + digest + ".tar.gz")
-    if not issued(store, digest) or src.is_symlink() or checksum(src) != digest:
+    from az_schedule import server_password
+    legacy = store / ("stock-restore-" + digest + ".tar.gz")
+    encrypted = legacy.with_suffix(".gz.enc")
+    secret = server_password(home.parent / "var/lib/az-hub-schedules", create=not encrypted.exists())
+    src = encrypted if encrypted.exists() else legacy
+    if not issued(store, digest) or src.is_symlink() or not src.is_file():
         raise ValueError("Архив не подтверждён")
-    check_target(home)
-    export(home/"antizapret", store, lock)
+    with tempfile.TemporaryDirectory(dir=store) as tmp:
+        plain = open_stock(src, Path(tmp), secret)
+        if checksum(plain) != digest:
+            raise ValueError("Архив не подтверждён")
+        check_target(home)
+        export(home/"antizapret", store, lock, secret)
+        apply_stock(home, lock, digest, plain, preserve)
+
+
+def apply_stock(home, lock, digest, src, preserve):
     with lock.open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check_target(home)
@@ -175,7 +229,11 @@ if __name__ == "__main__":
     lock = Path(os.environ.get("AWG_CLIENT_SH_LOCK", "/run/antizapret-client.lock"))
     try:
         if len(sys.argv) == 3 and sys.argv[1] in ("stage", "check"):
-            print(stage(home, store, Path(sys.argv[2]), plan=sys.argv[1] == "check"))
+            import awg_archive
+            path = Path(sys.argv[2])
+            with tempfile.TemporaryDirectory() as temp:
+                plain = open_stock(path, Path(temp), password() if awg_archive.encrypted_name(path) else "")
+                print(stage(home, store, plain, plan=sys.argv[1] == "check"))
             sys.exit(0)
         if len(sys.argv) == 3 and sys.argv[1] == "restore":
             restore(home, store, lock, sys.argv[2])

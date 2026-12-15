@@ -1,5 +1,6 @@
 """AZ Hub client metadata and read-only protocol inventory."""
 import argparse
+import contextlib
 import hashlib
 import json
 import re
@@ -443,6 +444,8 @@ def change(groups, view, op, key, arg="", confirm=""):
         refs.remove(arg)
     elif op not in ("hide", "forget"):
         raise ValueError("Неизвестное действие")
+    if op == "forget" and not card["missing"]:
+        raise ValueError("Отсутствующих профилей больше нет. Обновите карточку")
     if op == "forget" and card.get("access"):
         raise ValueError("Нельзя отвязать отсутствующие профили с общим ограничением")
     owners = [x for x in (card, target) if x and (x.get("devices") or x.get("device_limit"))]
@@ -550,17 +553,49 @@ def missing_peer_labels(root, card, group):
     return sorted(labels)
 
 
+@contextlib.contextmanager
+def stats_reader(path):
+    """Read live WAL first. A sealed mount cannot create SQLite sidecars on idle databases."""
+    import sqlite3
+    path = Path(path).resolve()
+    uri = path.as_uri() + "?mode=ro"
+    def idle_version():
+        stamp = path.stat()
+        if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-journal", "-shm")):
+            raise sqlite3.OperationalError("Active SQLite sidecars")
+        return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
+
+    with contextlib.ExitStack() as stack:
+        def connect(url):
+            return stack.enter_context(contextlib.closing(sqlite3.connect(url, uri=True, timeout=.5)))
+        live = connect(uri)
+        try:
+            live.execute("BEGIN")
+            live.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 255
+            if code not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY):
+                raise
+            live.close()
+            # Never ignore a WAL, even if it appeared during the read.
+            version = idle_version()
+            yield connect(uri + "&immutable=1")
+            if idle_version() != version:
+                raise sqlite3.OperationalError("Statistics changed during snapshot")
+        else:
+            yield live
+
+
 def traffic(root, card, peer_keys=None):
     """Match counters by credential, even after reissuing the same technical name."""
     import sqlite3
     import time
-    import contextlib
     path = Path(root) / STORE.parent / "stats.db"
     result = {}
     if not path.is_file():
         return result
     try:
-        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        with stats_reader(path) as db:
             today = time.strftime("%Y-%m-%d", time.gmtime())
             tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
@@ -643,8 +678,8 @@ def traffic(root, card, peer_keys=None):
                 info.update(recent=recent, ip=recent[0]["ip"] if recent else "",
                             location=recent[0]["location"] if recent else "")
                 result[ref] = info
-    except sqlite3.Error:
-        pass
+    except (OSError, sqlite3.Error):
+        return {}
     return result
 
 
@@ -717,7 +752,7 @@ def device_command(root, argv, expected=""):
         raise ValueError("Команда протокола не завершилась успешно. Проверьте Доктор и карточку перед повтором.") from None
 
 
-def device_action(root, path, groups, view, op, key, arg, confirm, lock):
+def device_action(root, path, groups, view, op, key, arg, confirm, lock, authorize=None):
     """The outer action lock serializes registry writers, including backup.
     Release the inner registry lock before taking any protocol lock.
     """
@@ -739,6 +774,8 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
     if pending and op not in ("device-recover", "device-limit", "device-add"):
         raise ValueError("Сначала проверьте незавершённый выпуск в карточке устройства")
     recovered = None
+    if op in ("device-clean", "device-revoke") and not set(group["refs"]) - set(device["refs"]):
+        raise ValueError("Сначала добавьте основной профиль")
     if op == "device-recover":
         if not pending:
             raise ValueError("Нет незавершённого выпуска")
@@ -823,12 +860,21 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
     if confirm != token:
         raise ValueError("План изменился. Откройте карточку заново")
 
+    if authorize:
+        authorize()
+
     def commit():
+        if not group["refs"]:
+            raise ValueError("Нельзя оставить карточку без основного профиля")
         group["generation"] = secrets.token_hex(12)
         validate_devices(group)
         save(path, groups)
 
     def invoke(cmd, expected=""):
+        # Check before each irreversible step. Finish recording a completed
+        # step even if permission is withdrawn while its helper is running.
+        if authorize:
+            authorize()
         fcntl.flock(lock, fcntl.LOCK_UN)
         try:
             receipt = device_command(root, cmd, expected)
@@ -851,6 +897,8 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
     elif op == "device-clean":
         for refs in (device["refs"], group["refs"], group["public"]):
             refs[:] = [ref for ref in refs if ref not in missing]
+        for ref in missing:
+            group.get("wg_delivery", {}).pop(ref, None)
     elif op == "device-recover":
         if recovered:
             group["refs"].append(recovered)
@@ -878,6 +926,7 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock):
             for refs in (device["refs"], group["refs"], group["public"]):
                 if row["ref"] in refs:
                     refs.remove(row["ref"])
+            group.get("wg_delivery", {}).pop(row["ref"], None)
             commit()
         del devices[did]
         did = ""
@@ -918,7 +967,7 @@ def speed_sync(root):
         return ["Скорость не подтверждена для карточек: " + ", ".join(failed)] if failed else []
 
 
-def request(root, op, key="", arg="", confirm=""):
+def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, short_ref=False):
     import fcntl
     path = Path(root) / STORE
     root = Path(root).resolve()
@@ -940,6 +989,9 @@ def request(root, op, key="", arg="", confirm=""):
         inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
                             with_peer_keys=(op == "show" or bool(confirm)))
         groups = load(path)
+        # Recheck after quota sampling, inventory and waiting for both registry locks.
+        if authorize:
+            authorize()
         if confirm and op in ("budget","merge","detach","forget","device-clean","device-revoke"):
             affected = {k:g for k,g in groups.items() if k==key or (op=="merge" and k==arg)}
             try:
@@ -969,6 +1021,12 @@ def request(root, op, key="", arg="", confirm=""):
             return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
+        def save_policy():
+            # The speed backend uses this callback inside its rollback guard.
+            if authorize:
+                authorize()
+            save(path, groups)
+
         if op == "speed":
             if key not in view:
                 raise ValueError("Откройте карточку заново")
@@ -977,10 +1035,12 @@ def request(root, op, key="", arg="", confirm=""):
                 import az_queues
                 with az_queues.network_lock():
                     import az_ovpn_speed
-                    result = module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
+                    if authorize:
+                        authorize()
+                    result = module.change(root, view[key], arg, confirm, groups, interfaces, save_policy)
                     az_ovpn_speed.refresh_limits(groups, view)
                     return result
-            return module.change(root, view[key], arg, confirm, groups, interfaces, lambda: save(path, groups))
+            return module.change(root, view[key], arg, confirm, groups, interfaces, save_policy)
         if op == "budget":
             if key not in view:
                 raise ValueError("Откройте карточку заново")
@@ -991,10 +1051,12 @@ def request(root, op, key="", arg="", confirm=""):
                 az_queues.selectors(view[key], interfaces, {}, preview=True)
                 if confirm:
                     with az_queues.network_lock():
+                        if authorize:
+                            authorize()
                         if az_queues.sync(groups, view, interfaces, only={key}):
                             raise ValueError("Не удалось подготовить ограничение скорости. Проверьте подключения и свободную память.")
                         try:
-                            save(path,groups)
+                            save_policy()
                         except (OSError,ValueError,TypeError):
                             az_queues.sync(load(path), view, interfaces, only={key})
                             raise
@@ -1002,19 +1064,19 @@ def request(root, op, key="", arg="", confirm=""):
                         az_ovpn_speed.refresh_limits(groups, view)
                         return result
             if confirm:
-                save(path,groups)
+                save_policy()
             return result
         if op == "access":
             if key not in view:
                 raise ValueError("Откройте карточку заново")
             result = access_module().change(Path(root).resolve(), groups, view[key], arg, confirm)
             if confirm:
-                save(path, groups)
+                save_policy()
             return result
         if op in ("attach", "device-issue", "share", "share-keep", "link") and closed(groups.get(key, {})):
             raise ValueError("Сначала возобновите доступ в карточке")
         if op in DEVICE_OPS:
-            return device_action(root, path, groups, view, op, key, arg, confirm, lock)
+            return device_action(root, path, groups, view, op, key, arg, confirm, lock, authorize)
         if op == "attach":
             result = attach(groups, view, key, arg, confirm)
             if confirm:
@@ -1060,10 +1122,22 @@ def request(root, op, key="", arg="", confirm=""):
                 for item in (view[key],view[arg]):
                     if not item.get("budget",{}).get("limit"):
                         baseline.update(r["ref"] for r in item["profiles"])
-            plan = change(groups, view, op, key, arg, confirm)
+            # Resolve the isolated reader's display ID in the same inventory
+            # that supplies the plan and its revision. CLI uses full references.
+            value = arg
+            if short_ref:
+                if op != "detach" or not re.fullmatch("[0-9a-f]{20}", arg):
+                    raise ValueError("Профиль изменился")
+                matches = [r["ref"] for r in view.get(key, {}).get("profiles", []) if r["ref"].startswith(arg)]
+                if len(matches) != 1:
+                    raise ValueError("Профиль изменился")
+                value = matches[0]
+            plan = change(groups, view, op, key, value, confirm)
             if baseline and groups[key].get("budget",{}).get("limit"):
                 quota_module().account(root,{key:groups[key]},inventory,baseline=baseline)
         if confirm:
+            if authorize:
+                authorize()
             save(path, groups)
         return plan
     if op=="merge" and confirm and any(g.get("budget",{}).get("limit") for k,g in load(path).items() if k in (key,arg)):
@@ -1082,7 +1156,7 @@ def request(root, op, key="", arg="", confirm=""):
         if warnings:
             result["speed_warnings"] = warnings
     if op in ("access","budget") and root == Path("/"):
-        access_module().wake()
+        (wake or access_module().wake)()
     return result
 
 
@@ -1098,7 +1172,12 @@ def main():
     try:
         data = (json.load(sys.stdin) if args.action == "request" else
                 dict(op=args.action, key=args.id, arg=args.value, confirm=args.confirm))
-        result = request(args.root, **data)
+        if args.action != "request" and args.confirm:
+            import az_audit
+            with az_audit.console(args.root, args.action, args.id, args.value):
+                result = request(args.root, **data)
+        else:
+            result = request(args.root, **data)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("errors"):
             return 1

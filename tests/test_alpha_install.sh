@@ -6,9 +6,26 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 log() { :; }
 err() { :; }
-eval "$(sed -n '/^check_base_script()/,/^}$/p' install.sh)"
+eval "$(sed -n '/^check_base_script()/,/^}$/p; /^verify_base_checkout()/,/^}$/p' install.sh)"
+(
+    set -eu
+    cd "$tmp"
+    git init --quiet
+    printf 'exit 1\n' >setup.sh
+    git add setup.sh
+    git -c user.name=Lab -c user.email=lab@example.org -c commit.gpgsign=false commit --quiet -m initial
+    commit=$(git rev-parse HEAD)
+    tree=$(git rev-parse 'HEAD^{tree}')
+    printf '%s\n' "$commit" > .git/FETCH_HEAD
+    verify_base_checkout "$tmp" "$commit" "$tree"
+    if verify_base_checkout "$tmp" "$tree" "$tree"; then exit 1; fi
+    if verify_base_checkout "$tmp" "$commit" "$commit"; then exit 1; fi
+)
 printf 'echo "Please reboot manually"\n' >"$tmp/setup.sh"
 check_base_script "$tmp/setup.sh"
+grep -Fq '+apt-get -o Acquire::Retries=3 install -y $INSTALL git openvpn ' patches/base-install.patch
+grep -Fq 'deb [signed-by=/etc/apt/keyrings/openvpn-repo-public.gpg]' patches/base-install.patch
+if grep -E '^\+.*trusted=yes' patches/base-install.patch; then exit 1; fi
 for cmd in reboot '  /sbin/reboot' 'systemctl reboot' 'shutdown -r now'; do
     printf '%s' "$cmd" >"$tmp/setup.sh"
     if check_base_script "$tmp/setup.sh"; then exit 1; fi

@@ -36,6 +36,7 @@ class Update(unittest.TestCase):
             self.addCleanup(az.stop)
         self.fault = ""
         for mock in (patch.object(su.host_guard, "UNITS", self.system),
+                     patch.multiple(su.host_guard, ETC=self.root / "etc", WG=self.root / "wg", STOCK_SETUP=self.root / "setup"),
                      patch.object(su.host_guard, "snapshot", return_value={"units": [], "ports": {}}),
                      patch.multiple(su, JOURNAL=self.root / "journal", ETC=self.root / "etc", DEST=self.root / "opt",
                                     UNIT=self.system / "awg-bot.service", LOCK=self.root / "lock",
@@ -236,7 +237,7 @@ class Update(unittest.TestCase):
 
     def test_resume_rejects_changed_archive(self):
         self.interrupt()
-        backup, = self.root.glob("*/backup.tar.gz")
+        backup, = self.root.glob("*/backup.tar.gz.enc")
         backup.write_bytes(b"wrong")
         with self.assertRaises(su.UpdateFailure) as result:
             su.main("--recover")
@@ -271,7 +272,7 @@ class Update(unittest.TestCase):
     def test_success(self):
         su.main(ROOT)
         self.assertEqual(self.calls, ["backup", "update", "doctor", "live"])
-        backup, = self.root.glob("*/backup.tar.gz")
+        backup, = self.root.glob("*/backup.tar.gz.enc")
         outcome = json.loads((self.root / "result.json").read_text())
         self.assertEqual(outcome["phase"], "ok")
         self.assertEqual(outcome["backup"], str(backup))
@@ -324,6 +325,16 @@ class Update(unittest.TestCase):
         self.assertEqual(self.enabled, {"awg-stats.timer"})
         self.assertIn("awg-stats.timer", self.running)
         self.assertNotIn("awg-expire.timer", self.running)
+
+    def test_changed_stock_range_stops_before_backup_or_restart(self):
+        plan = su.ETC / "services.env"
+        plan.write_text("MODE=parallel\nAZ_DNS=10.29.8.1\n")
+        su.host_guard.WG.mkdir()
+        (su.host_guard.WG / "antizapret.conf").write_text("Address = 172.29.8.1/24\n")
+        with self.assertRaisesRegex(ValueError, "10.29.8.1"):
+            su.main(ROOT)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(plan.read_text(), "MODE=parallel\nAZ_DNS=10.29.8.1\n")
 
     def test_foreign_override_blocks_update_before_backup(self):
         path = self.system / "awg-quick@.service.d/override.conf"

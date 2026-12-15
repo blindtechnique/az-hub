@@ -170,6 +170,12 @@ class Independent(unittest.TestCase):
         self.state = self.dest / "install-state.env"
         self.state.write_text("AWG_PRESET='low'\nAWG_BOT_ADMINS='99'\nAWG_BOT_INSTALL='1'\n")
         self.envfile = self.dest / "bot.env"
+        import az_bot_runtime
+        for name, result in (("prepare", self.dest / "venv/bin/python"), ("account", None),
+                             ("frontend", "frontend-" + "0"*64)):
+            mocked = patch.object(az_bot_runtime, name, return_value=result)
+            mocked.start()
+            self.addCleanup(mocked.stop)
         self.unit = self.units / "awg-bot.service"
         self.bot = self.dest / "bot/awg_bot.py"
         self.bot.parent.mkdir()
@@ -182,6 +188,27 @@ class Independent(unittest.TestCase):
             self.envfile.write_text("AWG_BOT_TOKEN=123:fake\nAWG_BOT_ADMINS=11,22\nCUSTOM=kept\n")
             self.unit.write_text("[Service]\nEnvironmentFile=" + str(self.envfile) + "\n")
 
+        with self.unit.open("a") as out:
+            out.write(f"ExecStart={self.dest}/venv/bin/python {self.bot}\n")
+
+    def test_decline_parallel_review_keeps_existing_layer(self):
+        self.legacy()
+        before = self.snapshot()
+        self.args.defaults = False
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+             patch.object(p.az_prompt, "interactive", return_value=True), \
+             patch.object(p.az_prompt, "select_value", side_effect=lambda title, values, default, hint="", **kw: default), \
+             patch.object(p.az_prompt, "field", side_effect=lambda label, default="", **kw: default), \
+             patch.object(p.bot_upgrade, "yes", side_effect=lambda text, default=False: default), \
+             patch.object(p.az_prompt, "review", return_value=False) as review, \
+             patch.object(p, "deploy") as deploy:
+            self.install()
+        review.assert_called_once()
+        self.assertIn("UDP", " ".join(review.call_args.args[1]))
+        self.assertNotIn("123:fake", str(review.call_args))
+        deploy.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
     def test_upgrade_from_awg2(self):
         self.legacy()
         original = self.services.read_bytes()
@@ -192,7 +219,7 @@ class Independent(unittest.TestCase):
         with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answers):
             self.install()
         for f, data in old.items():
-            if f not in (self.services, self.state, self.envfile, self.bot, self.d / "knot"):
+            if f not in (self.services, self.state, self.envfile, self.bot, self.unit, self.d / "knot"):
                 self.assertEqual(f.read_bytes(), data, str(f))
         self.assertTrue(self.services.read_bytes().startswith(original))
         self.assertEqual(p.read_state(self.services)["LAYER3"], "1")
@@ -276,7 +303,7 @@ class Independent(unittest.TestCase):
         (repo / "patches").mkdir()
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
-        for name in ("awg_bot.py", "client_card.py", "client_creation.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py",
+        for name in ("awg_bot.py", "client_card.py", "client_creation.py", "archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py",
                      "awg-expire.service", "awg-expire.timer"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
@@ -290,6 +317,11 @@ class Independent(unittest.TestCase):
                              .replace("/etc/systemd/system", str(self.units))
                              .replace("/opt/antizapret-awg", str(self.dest))
                              .replace('$(id -u)', '0'))
+        shutil.copy(ROOT.parent / "bot/awg-bot.service", repo / "bot")
+        # No user creation or pip access in the PTY fixture.
+        with (repo / "overlay/bin/az_bot_runtime.py").open("a") as out:
+            out.write("\ndef account(): pass\ndef prepare(dest): return dest / 'venv/bin/python'\n"
+                      "def frontend(dest, edits): return 'frontend-' + '0'*64\n")
         helper = repo / "overlay/bin/parallel31.py"
         data = helper.read_text().replace("if os.geteuid():", "if False:")
         for key, path in {"ETC": self.d, "DEST": self.dest, "UNITS": self.units,

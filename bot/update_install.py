@@ -105,16 +105,26 @@ def checkout(repo, plan):
 
 
 def backup(repo):
-    result = command("/usr/bin/python3", "-B", repo / "overlay/bin/az_backup.py", "bundle", capture=True)
+    # Prefer the installed writer when switching to an older channel.
+    writer = repo / "overlay/bin/az_backup.py"
+    if "--for-update" in writer.read_text():
+        cmd = ("-B", writer)
+    else:
+        cmd = ("-IB", hub.DEST / "components.pyz", "hub-backup")
+    result = command("/usr/bin/python3", *cmd, "bundle", "--for-update", capture=True)
     folder = Path(result.splitlines()[-1])
     require(folder.parent == BACKUPS and folder.name.startswith("set-") and not folder.is_symlink(),
             "Не найден комплект")
     guide = (folder / "restore.txt").read_text()
-    archives = list(folder.glob("*.tar.gz"))
+    archives = list(folder.glob("*.tar.gz.enc"))
+    require(not any(folder.glob("*.tar.gz")), "Обнаружена незашифрованная копия")
     require(len(archives) == 2, "Ожидаются два архива")
     require(sum(path.name.startswith("hub-") for path in archives) == 1, "Проверьте состав копии")
     for path in archives:
+        require(not path.is_symlink() and path.is_file(), "Проверьте файл архива")
         with path.open("rb") as stream:
+            require(stream.read(10) == b"AWG-ENC-1\n", "Неизвестный формат копии")
+            stream.seek(0)
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         kind = "hub" if path.name.startswith("hub-") else "stock"
         require(f"AZH1 {kind} {digest} 1 {path.name}" in guide.splitlines(), "Проверка комплекта не прошла")
@@ -368,7 +378,8 @@ def main(plan, status):
         with LOCK.open("a") as lock, tempfile.TemporaryDirectory(prefix="az-hub-update-") as tmp:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lock_fd = lock.fileno()
-            if recovery.pending() or (recovery.AWG / "pending.json").exists():
+            if (recovery.pending() or (recovery.AWG / "pending.json").exists()
+                    or Path("/var/lib/az-hub-base-update/pending.json").exists()):
                 report("recovery_failed")
                 return 3
             if sp.run(["systemctl", "is-active", "--quiet", "az-hub-component"]).returncode == 0:

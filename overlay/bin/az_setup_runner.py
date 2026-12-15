@@ -1,21 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-az_setup_runner.py — проверка обновлений кода для Telegram-бота.
-
-Полное обновление AntiZapret из бота НЕ выполняется: надёжно проехать
-интерактивную анкету setup.sh (промпты `read -e -i`) автоматически не удаётся —
-ответы рассинхронизируются и ломают маршрутизацию/DNS. Обновление AntiZapret
-делается штатной командой в терминале сервера. Здесь остаётся только проверка,
-есть ли смысл обновляться.
-
-Действия:
-  check-updates   сравнить код setup.sh AntiZapret и HEAD ветки слоя на GitHub
-                  с зафиксированными версиями. JSON в stdout. При первом запуске,
-                  если базовой версии ещё нет, — записать текущую как базовую
-                  (тогда «изменений нет», а следующий релиз апстрима уже покажется).
-"""
-
+"""Read-only comparison of AntiZapret with the AZ Hub installation reference."""
+import base64
 import argparse
 from pathlib import Path
 import hashlib
@@ -24,14 +10,10 @@ import json
 import subprocess
 import sys
 
-AZ_SETUP_URL = ("https://raw.githubusercontent.com/GubernievS/"
-                "AntiZapret-VPN/main/setup.sh")
 LAYER_REPO = "https://github.com/blindtechnique/az-hub.git"
-AZ_SHA_FILE = "/opt/antizapret-awg/.az-setup-sha"
 LAYER_REV_FILE = "/opt/antizapret-awg/.layer-rev"
 LAYER_BRANCH_FILE = "/opt/antizapret-awg/.layer-branch"
 BOT_ENV = "/opt/antizapret-awg/bot.env"
-LOCAL_SETUP = "/root/antizapret/setup.sh"
 
 
 def sh(cmd, timeout=60):
@@ -55,11 +37,262 @@ def _write(path, data):
         pass
 
 
-def _remote_file_sha(url):
-    r = sh(["curl", "-fsSL", "--retry", "3", url], timeout=90)
-    if r.returncode != 0 or not r.stdout:
-        return ""
-    return hashlib.sha256(r.stdout.encode()).hexdigest()
+# Reviewed *installation* source. A match does not authorize an in-place upgrade.
+BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
+BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
+API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
+OID = re.compile("[0-9a-f]{40}")
+WATCHDOG = "setup/root/antizapret/watchdog.sh"
+UNIT = "setup/etc/systemd/system/antizapret.service"
+SAMPLES = ("setup/root/antizapret/client.sh", "setup/root/antizapret/parse.sh",
+           "setup/root/antizapret/proxy.py", UNIT, WATCHDOG)
+LIMIT = 2 * 1024 * 1024
+
+
+def _github(endpoint):
+    """Fixed HTTPS origin, no redirects, credentials, git checkout or shell."""
+    proc = subprocess.run(
+        ["curl", "-q", "-fsS", "--proto", "=https", "--max-time", "9", "--connect-timeout", "4",
+         "--max-filesize", str(LIMIT), API + endpoint],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=11, check=True)
+    if len(proc.stdout) > LIMIT:
+        raise ValueError("Слишком большой ответ")
+    doc = json.loads(proc.stdout)
+    if not isinstance(doc, dict):
+        raise ValueError("Ошибка формата")
+    return doc
+
+
+def _oid(value):
+    if not isinstance(value, str) or not OID.fullmatch(value):
+        raise ValueError("Нет ревизии")
+    return value
+
+
+def _tree(oid):
+    data = _github("git/trees/" + _oid(oid) + "?recursive=1")
+    if data["sha"] != oid or data["truncated"] is not False or not isinstance(data["tree"], list):
+        raise ValueError("Неполное дерево")
+    files = {}
+    for item in data["tree"]:
+        path = item["path"]
+        if not isinstance(path, str) or not path or path in files or not isinstance(item["mode"], str):
+            raise ValueError("Ошибка дерева")
+        # Never use an upstream path as a local filename or a URL.
+        if item["type"] != "tree":
+            files[path] = (_oid(item["sha"]), item["mode"], item["type"])
+    if "setup.sh" not in files or files["setup.sh"][2] != "blob" or files["setup.sh"][1] not in ("100644", "100755"):
+        raise ValueError("Нет установщика")
+    return files
+
+
+def _blob_id(raw):
+    return hashlib.sha1(b"blob %d\0" % len(raw) + raw, usedforsecurity=False).hexdigest()
+
+
+def _questions(blob):
+    doc = _github("git/blobs/" + _oid(blob))
+    if doc["encoding"] != "base64" or doc["sha"] != blob or not isinstance(doc["content"], str):
+        raise ValueError("Неизвестный формат")
+    raw = base64.b64decode("".join(doc["content"].split()), validate=True)
+    if _blob_id(raw) != blob:
+        raise ValueError("Содержимое setup.sh изменилось")
+    # Hints only. The gate is the exact revision and tree, never these heuristics.
+    return [line.strip() for line in raw.decode().splitlines() if re.match(r"^\s*read\s", line)]
+
+
+def _section(path):
+    if path == "setup.sh":
+        return "установщик"
+    if path == WATCHDOG:
+        return "сторож WARP"
+    if path.startswith("setup/etc/systemd/"):
+        return "службы"
+    if path.startswith("setup/etc/knot-resolver/"):
+        return "DNS"
+    if path.startswith("setup/etc/openvpn/"):
+        return "OpenVPN"
+    if path.startswith("setup/etc/wireguard/"):
+        return "WireGuard"
+    if path.endswith("/client.sh"):
+        return "клиенты"
+    if "/download/" in path or path.endswith("/parse.sh"):
+        return "списки"
+    if path.endswith(".md"):
+        return "документация"
+    return "прочие файлы"
+
+
+def _compare(reference, target):
+    paths = sorted(p for p in reference.keys() | target.keys() if reference.get(p) != target.get(p))
+    changes = {"count": len(paths), "sections": sorted({_section(p) for p in paths})}
+    if "setup.sh" in paths:
+        before, after = (_questions(t["setup.sh"][0]) for t in (reference, target))
+        if before != after:
+            old = {line.split()[-1] for line in before}
+            new = {line.split()[-1] for line in after}
+            changes["questions"] = dict(added=len(new - old), removed=len(old - new),
+                                        warp_mtu=any(line.endswith(" WARP_MTU") and line not in before for line in after))
+    return changes
+
+
+def _local(root):
+    """Read only fixed paths. Neither setup nor services.env are executable input."""
+    settings = root / "root/antizapret/setup"
+    result = {}
+    if not settings.is_file():
+        return result
+    text = settings.read_text(errors="replace")
+    plan = root / "etc/amnezia/amneziawg/services.env"
+    saved = plan.read_text(errors="replace") if plan.is_file() else ""
+    for key in ("ALTERNATIVE_CLIENT_IP", "ALTERNATIVE_FAKE_IP"):
+        flags = re.findall(rf"(?m)^{key}=['\"]?([yn])['\"]?[ \t]*$", text)
+        if len(flags) == 1:
+            result[key] = flags[0]
+        old = re.findall(rf"(?m)^BASE_{key}=([yn])$", saved)
+        if len(old) == 1 and old != flags:
+            result["mismatch"] = True
+    mtu = re.findall(r"(?m)^WARP_MTU=([0-9]{4})[ \t]*$", text)
+    if len(mtu) == 1 and mtu[0] != "1280":
+        result["warp_mtu"] = int(mtu[0])
+    unit = root / UNIT.removeprefix("setup/")
+    script = root / WATCHDOG.removeprefix("setup/")
+    parser = settings.parent/"parse.sh"
+    if parser.is_file() and not parser.is_symlink() and parser.stat().st_size <= LIMIT:
+        result["protected_mtu"] = hashlib.sha256(parser.read_bytes()).hexdigest() == (
+            "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082")
+    result["watchdog"] = (script.is_file() and unit.is_file() and
+                          "ExecStartPost=/root/antizapret/watchdog.sh" in unit.read_text(errors="replace").splitlines())
+    return result
+
+
+def _proxy_blob(raw, settings):
+    # Stock setup.sh substitutes the Fake IP prefix twice on the --fake-cidr line.
+    # Only reverse that exact substitution for comparison with the Git blob.
+    client = settings.get("ALTERNATIVE_CLIENT_IP")
+    if settings.get("ALTERNATIVE_FAKE_IP") == "n" and client in ("y", "n"):
+        prefix = b"172.30.0.0/15" if client == "y" else b"10.30.0.0/15"
+        lines = raw.splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if b'add_argument("--fake-cidr"' in line and line.count(prefix) == 2:
+                lines[i] = line.replace(prefix, b"198.18.0.0/15")
+                return _blob_id(b"".join(lines))
+    return _blob_id(raw)
+
+
+def _sample(root, reference, target, settings=None):
+    """Classify a small fixed sample, including code refreshed by doall.sh."""
+    versions = set()
+    examined = 0
+    for name in SAMPLES:
+        path = root / name.removeprefix("setup/")
+        if not path.exists() and not path.is_symlink():
+            local = None
+        elif not path.is_file() or path.is_symlink() or path.stat().st_size > LIMIT:
+            versions.add("other")
+            continue
+        else:
+            raw = path.read_bytes()
+            if name == "setup/root/antizapret/proxy.py":
+                local = _proxy_blob(raw, settings if settings is not None else _local(root))
+            else:
+                local = _blob_id(raw)
+            examined += 1
+        old = reference[name][0] if name in reference else None
+        new = target[name][0] if name in target else None
+        if local not in (old, new):
+            versions.add("other")
+        elif old != new:
+            # An absent new file alone does not prove that the old version is installed.
+            if local is not None:
+                versions.add("reference" if old == local else "target")
+            else:
+                versions.add("missing")
+    if {"target", "reference"} <= versions:
+        return "mixed"
+    if examined < 3 or "other" in versions or ("target" in versions and "missing" in versions):
+        return "other"
+    if "reference" in versions:
+        return "reference"
+    return "target" if "missing" not in versions else "other"
+
+
+def review_base(root=Path("/")):
+    review = dict(state="unavailable", reference=BASE_COMMIT, apply=False)
+    try:
+        review["settings"] = _local(root)
+    except OSError:
+        review["settings"] = {}
+    try:
+        main = _github("commits/main")
+        sha = _oid(main["sha"])
+        tree = _oid(main["commit"]["tree"]["sha"])
+        review["commit"] = sha
+        if sha == BASE_COMMIT and tree != BASE_TREE:
+            raise ValueError("Ошибка дерева исходной ревизии")
+        reference = _tree(BASE_TREE)
+        target = reference if tree == BASE_TREE else _tree(tree)
+        review["changes"] = _compare(reference, target)
+        review["state"] = "reference" if sha == BASE_COMMIT else "unverified"
+        if review["settings"]:
+            sample = _sample(root, reference, target, review["settings"])
+            review["matches"] = sample == "target"
+            review["matches_base"] = sample == "reference"
+            review["mixed"] = sample == "mixed"
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.SubprocessError):
+        # No fallback to a mutable main URL or a stale success.
+        pass
+    return review
+
+
+def review_lines(review):
+    lines = ["Проверенная база для установки · " + review["reference"][:12]]
+    if "commit" in review:
+        lines.append("GitHub main · " + review["commit"][:12])
+    if review["state"] == "unavailable":
+        lines.append("Не удалось проверить все файлы. Повторите позже.")
+    elif review["state"] == "reference":
+        lines.append("Код совпадает с версией для первой установки.")
+    else:
+        if review["commit"] == "f85b39f23fccbe03b1cbe18770a20479a466b49f":
+            lines.append("Для этой ревизии есть проверенный переход. Совместимость проверяется при составлении плана.")
+        else:
+            lines.append("Совместимость этой ревизии не подтверждена.")
+        changes = review["changes"]
+        if changes["count"]:
+            lines.append("Изменения · " + ", ".join(changes["sections"]))
+        else:
+            lines.append("Состав файлов совпадает, но ревизия другая.")
+        if "questions" in changes:
+            q = changes["questions"]
+            lines.append("Изменились вопросы setup.sh" + (" · MTU WARP" if q["warp_mtu"] else ""))
+            if q["added"] or q["removed"]:
+                lines.append(f"Новые поля · {q['added']}   Убраны · {q['removed']}")
+    lines.append("")
+    settings = review["settings"]
+    if settings:
+        lines.append("Точная ревизия на сервере неизвестна.")
+        if review.get("mixed"):
+            lines.append("Обнаружены файлы из обеих ревизий. Обновление списков могло заменить часть скриптов.")
+        elif review.get("matches_base"):
+            lines.append("Проверенные файлы совпадают с базой для установки.")
+        elif "matches" in review:
+            lines.append("Проверенные файлы соответствуют main с учётом настроек базы." if review["matches"] else
+                         "Основные файлы отличаются от main.")
+        for key, name in (("ALTERNATIVE_CLIENT_IP", "CLIENT IP"), ("ALTERNATIVE_FAKE_IP", "FAKE IP")):
+            value = {"y": "альтернативный", "n": "стандартный"}.get(settings.get(key), "не определён")
+            lines.append(f"{name} · {value}")
+        if settings.get("protected_mtu"):
+            lines.append("Установлен вариант parse.sh от AZ Hub с сохранением MTU WARP.")
+        elif "warp_mtu" in settings:
+            lines.append(f"MTU WARP · {settings['warp_mtu']}. Перед обновлением проверьте, сохранится ли значение.")
+        if settings.get("mismatch"):
+            lines.append("⚠️ Выбор подсетей отличается от сохранённого плана AWG. Проверьте настройки базы.")
+        lines.append("Сторож WARP · " + ("есть в службе" if settings["watchdog"] else "не найден в службе"))
+    else:
+        lines.append("Настройки установленной базы не найдены.")
+    lines.extend(["", "Проверка завершена. Ничего не изменено. Для установки откройте «Обновление AntiZapret»."])
+    return lines
 
 
 def _remote_head(repo, branch="main"):
@@ -104,24 +337,11 @@ def check_updates(*, antizapret_only=False):
     """Есть ли на GitHub изменения КОДА (не списков) — AntiZapret и слоя."""
     res = {}
 
-    # AntiZapret: хэш кода setup.sh. Локальный setup.sh не сохраняется после
-    # установки, поэтому базой служит зафиксированный хэш (.az-setup-sha).
-    up_sha = _remote_file_sha(AZ_SETUP_URL)
-    loc_sha = _read(LOCAL_SETUP)
-    if loc_sha:
-        loc_sha = hashlib.sha256(loc_sha.encode()).hexdigest()
-    else:
-        loc_sha = _read(AZ_SHA_FILE)
-    known = bool(loc_sha)
-    if not known and up_sha:
-        # первый запуск — зафиксировать текущую версию как базовую
-        _write(AZ_SHA_FILE, up_sha)
-        loc_sha = up_sha
-    res["antizapret"] = {
-        "remote": up_sha[:12], "local": loc_sha[:12],
-        "changed": known and bool(up_sha) and up_sha != loc_sha,
-        "known": known,
-    }
+    review = review_base()
+    # .az-setup-sha was seeded from a remote file on first check. It cannot
+    # identify an installed commit, even if the cached digest still matches.
+    res["antizapret"] = dict(remote=review.get("commit", "")[:12], local="", changed=False,
+                             known=False, review=review, lines=review_lines(review))
 
     if antizapret_only:
         return res
@@ -140,11 +360,19 @@ def check_updates(*, antizapret_only=False):
     return res
 
 
+def show_review(root=Path("/")):
+    review = review_base(root)
+    print("AntiZapret · Проверка кода", *review_lines(review), sep="\n")
+    return 2 if review["state"] == "unavailable" else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["check-updates"])
+    ap.add_argument("action", choices=["check-updates", "review-base"])
     ap.add_argument("--antizapret-only", action="store_true", help="Проверить только код AntiZapret")
     args = ap.parse_args()
+    if args.action == "review-base":
+        return show_review()
     print(json.dumps(check_updates(antizapret_only=args.antizapret_only), ensure_ascii=False))
     return 0
 

@@ -367,23 +367,82 @@ def check_dropins():
             raise ValueError(f"Чужая настройка systemd {path}. Проверьте её перед установкой.")
 
 
+STOCK_SETUP = Path("/root/antizapret/setup")
+
+
+def stock_gateway(mode):
+    path = WG / (mode + ".conf")
+    raw = path.read_text().split("[Peer]", 1)[0] if path.is_file() else ""
+    addresses = re.findall(r"(?m)^Address[ \t]*=[ \t]*([0-9.]+/24)\b", raw)
+    if len(addresses) != 1:
+        raise ValueError(f"Проверьте штатную подсеть /24 в {path}")
+    addr = ip.IPv4Interface(addresses[0])
+    if not addr.is_private or addr.ip != addr.network[1]:
+        raise ValueError(f"Ожидается частная подсеть со шлюзом .1 в {path}")
+    return addr
+
+
+def check_awg_base():
+    """Compare only network settings. Never source setup or echo its contents."""
+    path = ETC / "services.env"
+    saved = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            key, _, value = line.partition("=")
+            saved[key] = value.strip().strip("\"'")
+        if saved.get("MODE") != "parallel":
+            return {}
+    current = {}
+    for mode, prefix in (("antizapret", "AZ"), ("vpn", "VPN")):
+        addr = stock_gateway(mode)
+        field = "BASE_" + prefix + "_IP"
+        current[field] = str(addr.ip)
+        # Older installations already recorded the stock DNS gateway.
+        old = saved.get(field) or (saved.get("AZ_DNS") if prefix == "AZ" else None)
+        if old and old != current[field]:
+            raise ValueError(f"Изменился адрес шлюза {mode} ({old} → {addr.ip}). "
+                             "Сверьте подсети базы с резервной копией до обновления AWG.")
+        for suffix in ("", "3", "31"):
+            if saved.get("LAYER" + (suffix or "2")) == "0":
+                continue
+            subnet = saved.get(prefix + suffix + "_SUBNET")
+            if subnet:
+                net = ip.IPv4Network(subnet + ".0/24")
+                if net == addr.network or net.supernet(new_prefix=16) != addr.network.supernet(new_prefix=16):
+                    raise ValueError(f"Подсеть AWG {net} несовместима с {mode} {addr.network}. "
+                                     "Проверьте выбор CLIENT IP при обновлении AntiZapret.")
+    setup = STOCK_SETUP.read_text(errors="replace") if STOCK_SETUP.is_file() else ""
+    for key in ("ALTERNATIVE_CLIENT_IP", "ALTERNATIVE_FAKE_IP"):
+        field = "BASE_" + key
+        values = re.findall(rf"(?m)^{key}=['\"]?([yn])['\"]?[ \t]*$", setup)
+        if len(values) == 1:
+            current[field] = values[0]
+        if field in saved and saved[field] != current.get(field):
+            raise ValueError(f"В настройках AntiZapret изменился или отсутствует {key}. "
+                             f"Прежний выбор {saved[field]}. Сверьте /root/antizapret/setup с копией.")
+    return current
+
+
+def check_base_access():
+    ssh = os.environ.get("SSH_CONNECTION", "").split()
+    if ssh and (len(ssh) != 4 or ip.ip_address(ssh[2]).version != 4):
+        raise ValueError("Откройте SSH по IPv4. AntiZapret отключает IPv6.")
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "default"))
+    if not any(r.get("dev") and r.get("type", "unicast") == "unicast" for r in routes):
+        raise ValueError("Не найден основной маршрут IPv4. Проверьте сеть с хостером.")
+    return ssh, routes
+
+
 def check_fresh(rows):
     if not rows:
         raise ValueError("Нет интерфейсов для проверки")
     if Path("/root/antizapret/custom-up.sh").is_symlink():
         raise ValueError("Проверьте ссылку custom-up.sh перед установкой")
     for mode in ("antizapret", "vpn"):
-        path = WG / (mode+".conf")
-        raw = path.read_text().split("[Peer]", 1)[0] if path.is_file() else ""
-        addresses = re.findall(r"(?m)^Address\s*=\s*([0-9.]+/24)\b", raw)
-        if len(addresses) != 1:
-            raise ValueError(f"Проверьте штатную подсеть /24 в {path}")
-        addr = ip.IPv4Interface(addresses[0])
-        if not addr.is_private or addr.ip != addr.network[1]:
-            raise ValueError(f"Ожидается частная подсеть со шлюзом .1 в {path}")
+        addr = stock_gateway(mode)
         for iface, _, subnet in rows:
             if iface.startswith(mode+"-") and ip.IPv4Network(subnet+".0/24").supernet(new_prefix=16) != addr.network.supernet(new_prefix=16):
-                raise ValueError(f"Подсеть {iface} не соответствует {path}")
+                raise ValueError(f"Подсеть {iface} не соответствует {mode} {addr.network}")
     for name, script in (("awg-client", "client-awg.sh"), ("awg-backup", "awg-backup.sh"),
                          ("awg-obfuscation", "awg-obfuscation.sh"), ("awg-doctor", "awg-doctor.sh")):
         link = Path("/usr/local/bin", name)
@@ -409,10 +468,13 @@ def check_fresh(rows):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("inventory", "base", "fresh", "dropins", "snapshot", "verify"))
+    parser.add_argument("action", choices=("inventory", "awg-base", "base", "fresh", "dropins", "snapshot", "verify"))
     parser.add_argument("--target", nargs=3, action="append", default=[])
     args = parser.parse_args()
-    if args.action == "dropins":
+    if args.action == "awg-base":
+        for key, value in check_awg_base().items():
+            print(f"{key}={value}")
+    elif args.action == "dropins":
         check_dropins()
     elif args.action == "snapshot":
         print(json.dumps(snapshot()))
@@ -420,6 +482,16 @@ def main():
         verify(json.load(sys.stdin))
     else:
         inventory(args.action == "base", inspect_base=args.action != "fresh")
+        if args.action == "base":
+            check_base_access()
+            print("Явных конфликтов не найдено. Проверьте SSH по IPv4 и доступ к консоли хостера. "
+                  "Штатный setup.sh может сам перезагрузить VPS.")
+        elif args.action == "inventory" and (ETC / "services.env").is_file():
+            settings = check_awg_base()
+            if settings:
+                print("Сохраните при обновлении AntiZapret")
+                for key, value in settings.items():
+                    print(f"  {key.removeprefix('BASE_')}={value}")
         if args.action == "fresh":
             check_fresh(args.target)
 

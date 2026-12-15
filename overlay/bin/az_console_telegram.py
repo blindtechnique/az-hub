@@ -1,6 +1,7 @@
 """Local root management of an installed Telegram bot. No service is needed for offline edits."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import az_audit
 import hashlib
 import http.client
 import json
@@ -104,7 +105,8 @@ def change_role(root, tasks, plan):
         owner = next(iter(ids))
         if action == "add":
             tasks.revoke(uid)
-        store.persist(base, owner, set(ids), owner, uid, ACTIONS[action])
+        with az_audit.console(root, action, uid):
+            store.persist(base, owner, set(ids), owner, uid, ACTIONS[action])
         if action == "remove":
             tasks.revoke(uid)
         elif action != "add":
@@ -175,10 +177,11 @@ def delivery(root, tasks, uid, expected, kind, name):
         if mode != "off":
             lines.append(f"Время отправки · {schedule.HOURS[kind]:02}:00 UTC")
             if not report:
-                lines.append("Оба архива с приватными ключами без пароля и restore.txt.")
+                lines.append("Для обоих архивов нужен личный пароль, сохранённый в меню «Бэкап» этого аккаунта.")
         if ui.approve(title + " · сохранить?", lines):
             require_role(root, uid, expected, report)
-            tasks.change(kind, uid, mode)
+            with az_audit.console(root, kind, uid, mode):
+                tasks.change(kind, uid, mode)
 
 
 def notifications(root, tasks, uid, expected, name):
@@ -211,14 +214,17 @@ def notifications(root, tasks, uid, expected, name):
                 if not re.fullmatch("[1-9][0-9]?", value):
                     raise ValueError("Введите целое число от 1 до 99.")
                 require_role(root, uid, expected)
-                store.personal_threshold(tasks, uid, int(value))
+                with az_audit.console(root, "notifications", uid):
+                    store.personal_threshold(tasks, uid, int(value))
             continue
         require_role(root, uid, expected, key not in store.PERSONAL)
         enabled = not settings.get(key, True)
         if key == "release":
-            store.write_json(store.alert_path(base, uid), dict(store.alerts(base, uid), enabled=enabled))
+            with az_audit.console(root, "notifications", uid):
+                store.write_json(store.alert_path(base, uid), dict(store.alerts(base, uid), enabled=enabled))
         else:
-            store.options(tasks, uid, key, enabled)
+            with az_audit.console(root, "notifications", uid):
+                store.options(tasks, uid, key, enabled)
 
 
 def account(root, tasks, uid, expected, name):

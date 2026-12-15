@@ -1,0 +1,253 @@
+"""Local-only coverage for the isolated Doctor and update services."""
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"overlay/bin"))
+import az_bot_doctor as doctor
+import az_bot_updates as service
+import aiogram_stub
+aiogram_stub.install()
+import bot_updates as ui
+import bot_admins
+import registry_reader
+
+
+class Maintenance(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root/service.BASE
+        self.base.mkdir(parents=True)
+        (self.root/"run/az-hub").mkdir(parents=True)
+        (self.root/"var/log").mkdir(parents=True)
+        self.env = self.base/"bot.env"
+        self.env.write_text("AWG_BOT_ADMINS=42,43,44\n")
+        self.env.chmod(0o600)
+        self.roles = self.base/".bot-superadmins.json"
+        self.roles.write_text(json.dumps(dict(owner=42, ids=[44])))
+        self.roles.chmod(0o600)
+        (self.base/".layer-branch").write_text("main")
+        self.stub(service.updates, "legacy_update_source", return_value=False)
+        self.stub(service.hub, "inventory", return_value=dict(fingerprint="initial"))
+        self.info = dict(branch="main", stable="update", fingerprint="initial", available="1.5.0")
+        self.discover = self.stub(service.hub, "discover", return_value=(self.info, {"main":"a"*40,"alpha":"b"*40}, {}))
+        self.start = self.stub(service, "run", return_value=(0,"",""))
+
+    def stub(self, obj, key, **options):
+        ctx = patch.object(obj, key, **options)
+        self.addCleanup(ctx.stop)
+        return ctx.start()
+
+    def call(self, op, uid=42, value="", token=""):
+        return service.respond(self.root, json.dumps(dict(actor=uid,op=op,value=value,token=token)).encode())
+
+    def report(self, op, domain="", uid=43):
+        return doctor.respond(self.root,json.dumps(dict(actor=uid,op=op,domain=domain)).encode())
+
+    def test_base_update_ticket_and_actor(self):
+        import az_base_update as base
+        self.stub(service, "features", return_value={"standalone": False})
+        launch = self.stub(base, "launch", return_value=0)
+        plan = self.stub(base, "plan", return_value=("b"*64, ["Проверенная версия"]))
+        for op in ("base-plan", "base-status", "base-apply"):
+            with self.assertRaises(PermissionError):
+                self.call(op, 43, token="a"*64 if op == "base-apply" else "")
+        with self.assertRaises(ValueError):
+            self.call("base-plan", value="main")
+        ticket = self.call("base-plan", 44)["confirm"]
+        with self.assertRaises((OSError, ValueError)):
+            self.call("base-apply", 42, token=ticket)
+        plan.return_value = ("c"*64, ["Новый план"])
+        with self.assertRaises(ValueError):
+            self.call("base-apply", 44, token=ticket)
+        ticket = self.call("base-plan", 44)["confirm"]
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.call("base-apply", 44, token=ticket)
+        launch.assert_not_called()
+        ticket = self.call("base-plan")["confirm"]
+        self.call("base-apply", token=ticket)
+        launch.assert_called_once_with("c"*64, 42, base.epoch(self.root, 42))
+        with self.assertRaises(FileNotFoundError):
+            self.call("base-apply", token=ticket)
+        plan.return_value = (None, ["Нет обновлений"])
+        self.assertNotIn("confirm", self.call("base-plan"))
+
+    def test_base_keyboard_and_status(self):
+        user = SimpleNamespace(id=42)
+        callback = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user)
+        show = AsyncMock()
+        async def open_menu(action):
+            await ui.isolated_menu(callback, action, show=show, is_admin=lambda _: True, standalone=False)
+            return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+        rpc = self.stub(ui, "remote_call", return_value={"text":"план", "confirm":"ff"*32})
+        keys = asyncio.run(open_menu("upd:base"))
+        self.assertTrue(keys[0].startswith("upd:base-go:"))
+        self.assertLessEqual(len(keys[0].encode()), 64)
+        self.assertEqual(keys[-1], "upd:menu")
+        self.assertIn("upd:base-status", asyncio.run(open_menu(keys[0])))
+        rpc.assert_awaited_with(42, "base-apply", token="ff"*32)
+        self.assertEqual(asyncio.run(open_menu("upd:base-status"))[-1], "upd:base")
+
+    def test_strict_schema_no_cli_arguments(self):
+        for raw in (b'{}', b'{"actor":42,"op":"menu","op":"apply","value":"main","token":""}',
+                    b'{"actor":42,"op":"menu","value":"main","token":"","sha":"HEAD"}', b'[]', b'a'*1025):
+            with self.assertRaises(ValueError):
+                service.decode(raw)
+        for args in (("apply",42,"main",""),("menu",True),("menu",42,"main/next"),("result",42,"/tmp/log"),
+                     ("alerts",42,"other"),("apply",42,"main","G"*64),("channels",42,"","a"*64)):
+            with self.assertRaises(ValueError):
+                self.call(*args)
+        self.start.assert_not_called()
+        self.discover.assert_not_called()
+
+    def test_probe_filter_and_revocation(self):
+        self.stub(doctor,"features",return_value=dict(vless=True,standalone=False,selftest=True))
+        proc = SimpleNamespace(returncode=1,stdout=json.dumps(dict(checks=[
+            dict(status="FAIL",text="unavailable",secret="hidden")],private="key",problems=1)))
+        run = self.stub(doctor.subprocess,"run",return_value=proc)
+        for op,domain in (("probe","--deep"),("run","example.org"),("probe","127.0.0.1"),
+                          ("probe","a.com\n"),("probe","a"*254),("exec",""),("probe","")):
+            with self.assertRaises(ValueError):
+                self.report(op,domain)
+        with self.assertRaises(PermissionError):
+            self.report("deep",uid=100)
+        run.assert_not_called()
+        self.assertEqual(self.report("probe","example.org"),dict(checks=[dict(status="FAIL",text="unavailable")],problems=1))
+        self.assertEqual(run.call_args.args[0],[doctor.DOCTOR,"--vless-only","--json","--vless-domain","example.org"])
+        def revoke(*args, **kwargs):
+            self.env.write_text("AWG_BOT_ADMINS=42,44\n")
+            return proc
+        run.side_effect = revoke
+        with self.assertRaises(PermissionError):
+            self.report("deep")
+
+    def test_standalone(self):
+        self.stub(doctor,"features",return_value=dict(vless=False,standalone=True,selftest=True))
+        self.stub(service,"features",return_value=dict(standalone=True))
+        for op in ("deep","selftest","vless"):
+            with self.assertRaises((PermissionError, ValueError)):
+                self.report(op)
+        with self.assertRaises(ValueError):
+            self.call("upstream")
+        self.start.assert_not_called()
+
+    def test_reject_regular_admin_and_revoked_delegate(self):
+        for op in ("menu","result","upstream","alerts","pending","channels","release"):
+            with self.assertRaises(PermissionError):
+                self.call(op,43)
+        key = self.call("menu",44)["confirm"]
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.call("apply",44,"main",key)
+        self.start.assert_not_called()
+
+    def test_base_review_management_and_revocation(self):
+        self.stub(service, "features", return_value=dict(standalone=False))
+        data = dict(antizapret=dict(lines=["не подтверждено", "<input>"]))
+        def read(*args, **kwargs):
+            return 0, json.dumps(data), ""
+        self.start.side_effect = read
+        for uid in (42, 44):
+            text = self.call("upstream", uid)["text"]
+            self.assertIn("не подтверждено", text)
+            self.assertIn("&lt;input&gt;", text)
+            self.assertNotIn("wget", text)
+            self.assertEqual(self.start.call_args.args[0][-2:], ["check-updates", "--antizapret-only"])
+        def revoke(*args, **kwargs):
+            self.roles.write_text("{}")
+            return read()
+        self.start.side_effect = revoke
+        with self.assertRaises(PermissionError):
+            self.call("upstream", 44)
+
+    def test_only_published_main_and_one_shot(self):
+        for state in ("newer","same","unknown"):
+            self.info["stable"]=state
+            self.assertNotIn("confirm",self.call("menu"))
+        self.info["stable"]="update"
+        self.info["blocker"]="old release"
+        self.assertNotIn("confirm",self.call("menu"))
+        del self.info["blocker"]
+        ticket=self.call("menu")["confirm"]
+        for uid, channel in ((42,"alpha"),(44,"main")):
+            with self.assertRaises((ValueError,OSError)):
+                self.call("apply",uid,channel,ticket)
+        self.start.assert_not_called()
+        self.assertIn("запущено",self.call("apply",42,"main",ticket)["text"])
+        cmd = self.start.call_args.args[0]
+        self.assertEqual(cmd[0],"systemd-run")
+        self.assertNotIn("bot.env",str(cmd))
+        job=service.store.read_json(self.root/"run/az-hub/update-jobs"/cmd[-1])
+        self.assertEqual(job["plan"]["sha"],"a"*40)
+        with self.assertRaises((ValueError,OSError)):
+            self.call("apply",42,"main",ticket)
+
+    def test_expired_or_changed_installation(self):
+        ticket=self.call("menu",44,"alpha")["confirm"]
+        with patch("az_bot_limits.time.monotonic",return_value=float("inf")),self.assertRaises(PermissionError):
+            self.call("apply",44,"alpha",ticket)
+        ticket=self.call("menu",44,"alpha")["confirm"]
+        service.hub.inventory.return_value=dict(fingerprint="changed")
+        with self.assertRaises(ValueError):
+            self.call("apply",44,"alpha",ticket)
+        self.assertNotIn("systemd-run",str(self.start.call_args_list))
+
+    def test_release_opt_out_during_delivery(self):
+        latest=self.stub(service.hub,"latest_main_release",return_value=("v1.4.0","a"*40))
+        self.assertFalse(self.call("release",44))
+        latest.return_value=("v1.5.0","b"*40)
+        msg=self.call("release",44)
+        self.call("alerts",44,"off")
+        self.assertTrue(self.call("alerts",42)["enabled"])
+        self.assertFalse(self.call("release",44))
+        with self.assertRaises((ValueError, KeyError)):
+            self.call("seen",44,token=msg["token"])
+        self.call("alerts",44,"on")
+        self.call("seen",44,token=self.call("release",44)["token"])
+        self.assertFalse(self.call("release",44))
+
+    def test_pending_manager_removal_and_ack(self):
+        path = self.base/service.PENDING
+        items = {str(uid): dict(token=str(uid)*32, epoch=service.manager(self.root, uid),
+                                data=dict(phase="ok")) for uid in (42,44)}
+        service.store.write_json(path, items)
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.call("pending",44)
+        self.assertIn("Проверка пройдена", self.call("pending")["text"])
+        with self.assertRaises(ValueError):
+            self.call("ack",token="44"*32)
+        self.call("ack",token="42"*32)
+        self.assertFalse(path.exists())
+
+    def test_delivery_ack_only_after_success(self):
+        bot=SimpleNamespace(send_message=AsyncMock(side_effect=OSError))
+        key="f"*64
+        with patch.object(ui,"exchange",return_value=dict(text="done",token=key)) as rpc:
+            with self.assertRaises(OSError):
+                asyncio.run(ui.deliver_remote(bot,{42},42))
+            rpc.assert_called_once_with(42,"pending")
+            bot.send_message.side_effect=None
+            asyncio.run(ui.deliver_remote(bot,{42},42))
+            rpc.assert_called_with(42,"ack","",key)
+
+    def test_missing_service_does_not_run_locally(self):
+        with patch.object(bot_admins,"request_actor",return_value=44), \
+                patch.object(registry_reader,"exchange",side_effect=OSError), \
+                patch.object(ui,"start_update",side_effect=AssertionError), \
+                self.assertRaises(OSError):
+            asyncio.run(ui.remote_call(44,"menu"))
+        with self.assertRaises(PermissionError):
+            asyncio.run(ui.remote_call(44,"alerts","off"))
+
+
+if __name__=="__main__":
+    unittest.main()

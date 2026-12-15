@@ -1,0 +1,27 @@
+# Managed by AZ Hub Telegram
+[Unit]
+ConditionPathExists=/opt/antizapret-awg/bot.env
+Description=AZ Hub registry and activity reader
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_reader.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+RuntimeMaxSec=15s
+TimeoutStopSec=2s
+TasksMax=32
+MemoryMax=192M
+LimitCORE=0
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelLogs=yes
+ProtectClock=yes

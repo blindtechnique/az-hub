@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -482,6 +483,32 @@ class Budget(unittest.TestCase):
         self.apply("budget","reset")
         self.assertEqual(self.show()["budget"]["used"],0)
         self.assertEqual(sum(r["total"] for r in self.show()["traffic"].values()),2400)
+
+    def test_isolated_grouping_quota_and_pause(self):
+        import az_bot_profiles as worker
+        env = self.path.parent/"bot.env"
+        env.write_text("AWG_BOT_ADMINS=42,43\n")
+        env.chmod(0o600)
+        def call(op, arg, confirm=""):
+            request = dict(actor=43, op=op, key=self.key, arg=arg, confirm=confirm)
+            return worker.change(self.root, json.dumps(request).encode())
+        self.apply("budget", "1")
+        self.poll(self.session(1,30,40))
+        self.apply("budget", "2", self.ids["wire"])
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',4,5)")
+        self.refresh()
+        plan = call("merge", self.ids["wire"])
+        self.assertEqual(plan["budget_merge"]["used"], 79)
+        self.assertNotIn("marks", plan["budget_merge"])
+        call("merge", self.ids["wire"], plan["confirm"])
+        wire = next(r["ref"][:20] for r in self.show()["profiles"] if r["source"]=="wg/vpn")
+        plan = call("detach", wire)
+        self.assertTrue(plan["pause_detached"])
+        call("detach", wire, plan["confirm"])
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 79)
+        self.assertTrue(hub.closed(next(c for c in self.call("list")["clients"] if c["name"]=="wire")))
 
     def test_merge_and_split(self):
         self.apply("budget","1")

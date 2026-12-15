@@ -527,6 +527,88 @@ class Grants(unittest.TestCase):
         self.server.write_bytes(saved)
         self.assertIsNone(self.get(token))
 
+    def legacy_awg_page(self):
+        self.put("etc/az-hub/page.json",json.dumps(dict(enabled=True,base="https://example.org/connect")))
+        self.put("etc/amnezia/amneziawg/obfuscation3.env","AWG_RandomTrailers=on\n")
+        self.put("etc/amnezia/amneziawg/antizapret-awg3.conf","[Peer]\n# alex\nPublicKey = "+self.pub+"\n")
+        raw = self.raw.replace("[Peer]", "S3 = 15\nS4 = 20\nRandomTrailers = true\n[Peer]\nEndpoint = vpn.example:444\nPublicKey = "+self.pub)
+        conf = self.put("opt/antizapret-awg/clients/antizapret3/antizapret3-alex-am.conf",raw)
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        ref = self.call("show")["profiles"][0]["ref"]
+        self.apply("wg-policy",ref+":amnezia:off")
+        with patch("client_testa.new_initial",return_value=b"old"):
+            token = self.issue()
+        # Even if the current policy is later relaxed, this URL remains capped.
+        self.apply("wg-policy",ref+":awg,amnezia:on")
+        path = self.root/hub.STORE
+        groups = hub.load(path)
+        item, = groups[self.id]["share"]["items"]
+        del item["variants"]["testa"]
+        hub.save(path, groups)
+        return token, path, conf
+
+    def test_isolated_startup_repairs_only_quic(self):
+        import configparser
+        repo = Path(__file__).resolve().parents[1]
+        name = "az-hub-quic-repair.service"
+        bot = configparser.ConfigParser()
+        bot.read(repo/"bot/az-hub-bot-isolated.service")
+        self.assertIn(name,bot["Unit"]["Wants"].split())
+        for field in ("Requires","After"):
+            self.assertNotIn(name,bot["Unit"].get(field,"").split())
+        service = configparser.ConfigParser(strict=False)
+        service.read(repo/"overlay/systemd"/name)
+        unit = service["Service"]
+        self.assertEqual(unit["Type"],"oneshot")
+        self.assertTrue(unit.getboolean("PrivateNetwork"))
+        self.assertEqual(unit["StandardInput"],"data")
+        request = json.loads(unit["StandardInputText"])
+        self.assertEqual(request,{"op":"repair-quic"})
+        token, path, conf = self.legacy_awg_page()
+        original = conf.read_bytes()
+        before = hub.load(path)
+        def get(key):
+            return share.resolve(self.root,key,standalone=True)
+        old, = json.loads(get(token)[1])["bundles"]
+        old_files = {k:get(k) for k in old["amnezia"].values()}
+        with patch("client_testa.new_initial",return_value=b"new"):
+            self.assertEqual(hub.request(self.root,**request),{"repaired":1})
+            saved = path.stat().st_ino, path.read_bytes()
+            self.assertEqual(hub.request(self.root,**request),{"repaired":0})
+            self.assertEqual(saved,(path.stat().st_ino, path.read_bytes()))
+        page, = json.loads(get(token)[1])["bundles"]
+        self.assertFalse(page["qr"])
+        self.assertNotIn("file",page)
+        self.assertTrue(get(page["amnezia"]["testa"])[1].startswith(b"vpn://"))
+        self.assertEqual(old_files,{k:get(k) for k in old_files})
+        self.assertIsNone(self.get(token))
+        after = hub.load(path)
+        item, = after[self.id]["share"]["items"]
+        raw = item["variants"].pop("testa")["token"]
+        self.assertIsNone(get(raw))
+        self.assertEqual(after,before)
+        self.assertEqual(conf.read_bytes(),original)
+
+    def test_quic_repair_skips_changed_source_incomplete_or_revoked_grant(self):
+        token, path, conf = self.legacy_awg_page()
+        def unchanged():
+            before = path.read_bytes()
+            with patch.object(share,"alternatives",side_effect=AssertionError):
+                self.assertEqual(hub.request(self.root,"repair-quic")["repaired"],0)
+            self.assertEqual(path.read_bytes(),before)
+        original = conf.read_bytes()
+        conf.write_bytes(original+b"# updated\n")
+        unchanged()
+        conf.write_bytes(original)
+        for missing in ("variants","file","digest","ref"):
+            groups = hub.load(path)
+            item, = groups[self.id]["share"]["items"]
+            del item[missing]
+            self.assertEqual(share.repair_quic(self.root, groups, hub.inspect(self.root)),0)
+        self.apply("unshare")
+        unchanged()
+        self.assertIsNone(share.resolve(self.root,token,standalone=True))
+
     def test_awg_presets_and_expiry(self):
         self.put("etc/amnezia/amneziawg/obfuscation3.env","AWG_RandomTrailers=on\n")
         self.put("etc/amnezia/amneziawg/antizapret-awg3.conf","[Peer]\n# alex\nPublicKey = "+self.pub+"\n")

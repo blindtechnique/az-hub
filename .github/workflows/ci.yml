@@ -69,13 +69,22 @@ jobs:
       - name: Подготовить зависимости тестов
         run: |
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y python3-cryptography python3-venv python3-segno python3-qrcode python3-pil zbar-tools qrencode
+          sudo apt-get install -y mypy python3-coverage python3-cryptography python3-venv python3-segno python3-qrcode python3-pil zbar-tools qrencode
+
+      - name: Проверить ссылки и разделы руководства
+        run: python3 tests/check_manual_links.py
 
       - name: Проверить импорты и имена Python
         run: |
           python3 -m venv "$RUNNER_TEMP/az-lint"
           "$RUNNER_TEMP/az-lint/bin/python" -m pip install --only-binary=:all: --require-hashes -r tests/ruff.txt
-          "$RUNNER_TEMP/az-lint/bin/ruff" check --select F401,F821 bot overlay vless tests patches
+          "$RUNNER_TEMP/az-lint/bin/ruff" check --select F401,F821,F811,F601,F602,F631,F632,F704,F706,E9 bot overlay vless tests patches
+
+      - name: Проверить типы и покрытие административных операций
+        run: |
+          /usr/bin/python3 -m mypy --follow-imports=skip --check-untyped-defs --ignore-missing-imports bot/message_format.py overlay/bin/restore_guide.py vless/access_policy.py bot/dialog_storage.py overlay/bin/az_audit.py
+          /usr/bin/python3 -m coverage run --branch tests/test_bot_admin_service.py
+          /usr/bin/python3 -m coverage report --include='*/az_bot_admin.py,*/az_audit.py,*/bot_admins.py' --fail-under=60
 
       - name: Проверить окружение бота без сети после загрузки пакетов
         run: |

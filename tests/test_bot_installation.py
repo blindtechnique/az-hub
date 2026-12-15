@@ -1,0 +1,147 @@
+"""Installation contract. No system users, services or network are needed."""
+import os
+from pathlib import Path
+import sys
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "overlay/bin"))
+import az_bot_runtime as runtime
+import awg_rollback
+import bot_upgrade
+
+
+class IsolatedInstall(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dest = Path(tmp.name) / "opt"
+        self.units = Path(tmp.name) / "units"
+        self.units.mkdir()
+        (self.dest / "bot-envs").mkdir(parents=True, mode=0o700)
+        self.python = runtime.directory(self.dest) / "bin/python"
+        self.edits = bot_upgrade.bot_files(ROOT, self.dest)
+
+    def deploy(self):
+        with patch.object(runtime, "account"):
+            return {p: data for p, data, _ in bot_upgrade.isolated_files(
+                self.dest, self.units, self.edits, self.python)}
+
+    def test_system_qr_uses_only_apt(self):
+        script = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
+        self.assertNotIn("--break-system-packages", script)
+        self.assertNotIn("pip3 install", script)
+        qr = script[script.index("install_qr() {"):script.index("install_awg() {")]
+        for available, result in ((True, 0), (False, 0), (False, 1)):
+            stub = ("set -eu\nerr(){ echo warning; }\n"
+                    'apt-get(){ echo "$@"; return ' + str(result) + "; }\n")
+            output = subprocess.check_output(["bash", "-c", stub + qr.replace(
+                "/usr/bin/python3", "true" if available else "false") + "install_qr"], text=True)
+            self.assertEqual("python3-segno" in output, not available)
+            self.assertEqual("warning" in output, bool(result))
+
+    def test_sandbox_and_rollback_inventory(self):
+        deployed = self.deploy()
+        unit = deployed[self.units / "awg-bot.service"].decode()
+        template = (ROOT / "bot/awg-bot.service").read_text()
+        self.assertTrue(runtime.matches(template, unit.replace(str(self.dest), "/opt/antizapret-awg")))
+        self.assertFalse(runtime.matches(template, template + "\nUser=root"))
+        for key in ("User=az-hub-bot", "Group=az-hub-bot", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
+                    "Type=notify", "ProtectSystem=strict", "Environment=AZ_HUB_BOT_ISOLATED=1"):
+            self.assertIn(key, unit.splitlines())
+        self.assertIn("ExecStart=/usr/bin/env AZ_HUB_BOT_ISOLATED=1 ", unit)
+        self.assertNotIn("AWG_BOT_TOKEN=", unit)
+        self.assertNotIn("isolated-lab", unit)
+        self.assertIn(str(self.python.parents[1]), unit)
+        sockets = {n for n in runtime.UNITS if n.endswith(".socket")}
+        self.assertEqual(set(unit.split("Requires=")[1].splitlines()[0].split()), sockets)
+        with patch.object(awg_rollback, "SYSTEM", self.units):
+            self.assertFalse(set(deployed) - set(awg_rollback.targets(self.dest)))
+        # Speed accounting can create /run/az-hub as root:root 0700 before the bot.
+        clients = b"\n".join(data for path, data, _ in self.edits if path.parent == self.dest / "bot")
+        self.assertNotIn(b"/run/az-hub/", clients)
+        for name in sockets:
+            body = deployed[self.units / name].decode()
+            endpoint = body.split("ListenStream=")[1].splitlines()[0]
+            self.assertEqual(Path(endpoint).parent, Path("/run/az-hub-bot-ipc"))
+            self.assertIn(endpoint.encode(), clients)
+            self.assertIn("DirectoryMode=0711", body)
+            self.assertIn("SocketGroup=az-hub-bot", body)
+            self.assertIn("SocketMode=0660", body)
+            self.assertIn("StopWhenUnneeded=yes", body)
+            service = deployed[self.units / name.replace(".socket", "@.service")].decode()
+            self.assertNotIn("isolated-lab", service)
+            for item in ("Accept=yes", "SocketUser=root", "SocketMode=0660"):
+                self.assertIn(item, body.splitlines(), name)
+            for item in ("NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes",
+                         "LimitCORE=0", "RestrictSUIDSGID=yes", "LockPersonality=yes",
+                         "ProtectKernelLogs=yes", "ProtectClock=yes", "UMask=0077", "StandardInput=socket"):
+                self.assertIn(item, service.splitlines(), name)
+            for limit in ("RuntimeMaxSec", "MemoryMax", "TasksMax"):
+                self.assertRegex(service, rf"(?m)^{limit}=[1-9]", name)
+            self.assertNotIn("EnvironmentFile=", service)
+            self.assertIn("ConditionPathExists=/opt/antizapret-awg/bot.env", service)
+            self.assertIn(self.dest / Path(service.split("ExecStart=")[1].splitlines()[0].split()[-1]).name, deployed)
+
+    def test_frontend_has_no_private_files_and_old_code_stays(self):
+        self.edits.append((self.dest / "bot.env", b"secret", 0o600))
+        current = self.deploy()
+        self.assertEqual(self.deploy(), current)
+        path, data, mode = self.edits[0]
+        self.edits[0] = path, data + b"\n# test", mode
+        self.assertNotEqual(self.deploy(), current)
+        trees = list((self.dest / "bot-envs").glob("frontend-*"))
+        self.assertEqual(len(trees), 2)
+        self.assertIn(data, [(t / path.relative_to(self.dest)).read_bytes() for t in trees])
+        for tree in trees:
+            self.assertEqual({f.name for f in tree.iterdir()}, {"bot", "venv", "az_schedule.py", "az_reports.py"})
+            self.assertTrue(all(not p.stat().st_mode & 0o022 for p in tree.rglob("*")))
+
+    def test_access_units_are_staged_before_the_first_limit(self):
+        staged = self.deploy()
+        for ext in ("boot.service", "service", "timer"):
+            path = self.units / ("az-hub-access." + ext)
+            path.write_bytes(staged[path])
+        self.assertNotIn(path, self.deploy())
+        path.write_text("external")
+        with self.assertRaisesRegex(ValueError, "Конфликт"):
+            self.deploy()
+
+    def test_foreign_units_and_no_bot(self):
+        with patch.object(runtime, "account", side_effect=AssertionError):
+            self.assertEqual(bot_upgrade.prepare(self.dest, self.units, False, "alpha"), [])
+        other = self.units / "az-hub-limits.socket"
+        other.write_text("external")
+        with self.assertRaises(ValueError):
+            self.deploy()
+        self.assertEqual(other.read_text(), "external")
+        (self.units / "awg-bot.service").write_text("ExecStart=/bin/false\n")
+        with self.assertRaisesRegex(ValueError, "ExecStart"):
+            self.deploy()
+
+    def test_dedicated_account(self):
+        user = SimpleNamespace(pw_uid=990, pw_gid=990, pw_name=runtime.USER, pw_dir="/nonexistent",
+                               pw_shell="/usr/sbin/nologin")
+        group = SimpleNamespace(gr_gid=990, gr_mem=[])
+        with patch.object(runtime.pwd, "getpwnam", side_effect=[KeyError(), user, user, user]), \
+                patch.object(runtime.pwd, "getpwall", return_value=[user]), \
+                patch.object(runtime.grp, "getgrnam", return_value=group), \
+                patch.object(os, "getgrouplist", return_value=[990]), patch.object(runtime.sp, "run") as create:
+            runtime.account()
+            self.assertIn("--system", create.call_args.args[0])
+            group.gr_mem.append("unrelated")
+            with self.assertRaises(ValueError):
+                runtime.account()
+            group.gr_mem.clear()
+            user.pw_uid = 0
+            with self.assertRaises(ValueError):
+                runtime.account()
+            create.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

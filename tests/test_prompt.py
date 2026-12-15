@@ -39,6 +39,36 @@ class Prompt(unittest.TestCase):
                     os.write(master, b"\x04\n")
                     proc.kill()
 
+    def test_component_menu_keeps_numbers_and_terminal(self):
+        text = (ROOT / "install.sh").read_text()
+        menu = text[text.index("installer_menu() {"):].split("\n}", 1)[0] + "\n}"
+        script = ('REPO_DIR=$PWD\n' + menu +
+                  '\ninstaller_menu answer_id 3 "Установка" "Тест" 1:AWG 3:Оба 4:VLESS 6:HTTPS 12:Страница || exit 2\n'
+                  'echo "$answer_id"')
+        for keys, expected in ((b"\r", 3), (b"\x1b[A\r", 1), (b"\x1b[B\x1b[B\r", 6),
+                               (b"12\r", 12), (b"\x1b[D", 0), (b"5\r\r", 0), ("н\r".encode(), 0)):
+            with self.subTest(keys=keys):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                saved = termios.tcgetattr(slave)
+                with subprocess.Popen(["bash", "-c", script], cwd=ROOT, stdin=slave, stderr=slave,
+                                      stdout=subprocess.PIPE, start_new_session=True,
+                                      env=dict(os.environ, TERM="xterm")) as proc:
+                    try:
+                        self.assertTrue(select.select([master], [], [], 5)[0])
+                        frame = os.read(master, 8192)
+                        self.assertIn(b"AZ Hub", frame)
+                        self.assertIn(b"VLESS", frame)
+                        os.write(master, keys)
+                        output = proc.communicate(timeout=5)[0]
+                        self.assertEqual(proc.returncode, 0)
+                        self.assertEqual(output.decode().strip(), str(expected))
+                        self.assertEqual(termios.tcgetattr(slave), saved)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
     def test_russian_no_cancels_before_profile_writes(self):
         with tempfile.TemporaryDirectory() as d:
             result = subprocess.run(["bash", "overlay/bin/awg-obfuscation.sh"], cwd=ROOT,

@@ -1,0 +1,15 @@
+# Managed by AZ Hub Telegram
+[Unit]
+StopWhenUnneeded=yes
+Description=AZ Hub read-only registry and activity socket
+
+[Socket]
+ListenStream=/run/az-hub-bot-ipc/registry.sock
+Accept=yes
+SocketUser=root
+SocketGroup=az-hub-bot
+SocketMode=0660
+DirectoryMode=0711
+MaxConnections=8
+Backlog=16
+RemoveOnStop=yes

@@ -302,15 +302,17 @@ def repair_quic(root, groups, inventory):
     count = 0
     for group in groups.values():
         for item in group.get("share", {}).get("items", []):
-            ref = item["ref"]
-            if (item["fmt"] != "awg" or ref not in rows or ref not in group["refs"]
-                    or "variants" not in item or "testa" in item["variants"]):
+            if (not isinstance(item, dict) or item.get("fmt") != "awg" or not item.get("file")
+                    or not isinstance(item.get("variants"), dict) or "testa" in item["variants"]):
+                continue
+            ref = item.get("ref")
+            if not isinstance(ref, str) or ref not in rows or ref not in group["refs"]:
                 continue
             try:
                 digest, raw, _ = source(root, rows[ref], "awg", item["mode"], {})
             except ERRORS:
                 continue
-            if digest != item["digest"]:
+            if digest != item.get("digest"):
                 continue
             extra = alternatives(root, rows[ref], raw, only="testa")
             if extra:
@@ -524,6 +526,11 @@ def downloads(item, standalone, rule=None):
     if apps.intersection({"wg", "awg"}):
         keys.update(files)
     return keys
+
+
+def mobile_copy(raw):
+    import importlib
+    return importlib.import_module("awg-export").mobile_copy(raw)
 
 
 def amnezia(content, name, stock):

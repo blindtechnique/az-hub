@@ -12,9 +12,7 @@ import sys
 import tempfile
 import time
 
-from aiogram.types import InlineKeyboardButton
-from bot_keyboard import back, kb
-import bot_jobs
+from message_format import utc
 import hub_update
 import telegram_store
 from telegram_store import write_json, read_json
@@ -82,7 +80,7 @@ def update_text(data, unit_active):
         lines.append(f'{data["target"]} · <code>{html.escape(str(display)[:48])}</code>')
     stamp = data.get("time")
     if type(stamp) is int and 0 < stamp < 253402300800:
-        lines.append(time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(stamp)))
+        lines.append(utc(stamp))
     if data.get("backup"):
         lines.append("Резервная копия на VPS\n<code>" + html.escape(str(data["backup"])) + "</code>")
     lines.append("Журнал на VPS\n<code>" + UPDATE_LOG + "</code>")
@@ -172,6 +170,11 @@ def configured_ids():
 
 
 def managers(owner, admins):
+    if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
+        import registry_reader
+        ctx = registry_reader.features()
+        delegated = ctx.get("delegates", []) if owner and ctx.get("role_owner") == owner else []
+        return {owner, *delegated}.intersection(admins)
     return hub_update.managers(UPDATE_ROOT, owner, admins)
 
 
@@ -192,8 +195,10 @@ def alerts(owner):
     return telegram_store.alerts(UPDATE_ROOT, owner)
 
 
-def alert_button(owner):
-    if alerts(owner).get("enabled"):
+def alert_button(owner, enabled=None):
+    if enabled is None:
+        enabled = alerts(owner).get("enabled")
+    if enabled:
         return [("🔔 Релизы main · уведомления включены", "upd:alerts:off")]
     return [("🔕 Релизы main · уведомления выключены", "upd:alerts:on")]
 
@@ -203,6 +208,8 @@ def current_owner(owner, admins):
 
 
 async def check_release(bot, admins, owner):
+    from aiogram.types import InlineKeyboardButton
+    from bot_keyboard import kb
     initial = alerts(owner)
     if not initial.get("enabled") or not current_manager(owner, admins):
         return
@@ -317,6 +324,7 @@ async def worker_main(bot, admins, unit_active):
 
 
 def upd_menu(owner=None):
+    from bot_keyboard import back, kb
     return kb([
         [("🔎 Проверить обновления", "upd:check")],
         *([alert_button(owner)] if owner else []),
@@ -327,7 +335,7 @@ def upd_menu(owner=None):
     ])
 
 
-ACTIONS = {"azcfg:doall", "upd:menu", "upd:check", "upd:doall", "upd:result", "upd:awg", "updawg:go", "updawg:safe",
+ACTIONS = {"upd:base", "upd:base-status", "azcfg:doall", "upd:menu", "upd:check", "upd:doall", "upd:result", "upd:awg", "updawg:go", "updawg:safe",
            "upd:channels", "upd:upstream", "upd:alerts:on", "upd:alerts:off"}
 
 
@@ -364,7 +372,9 @@ def discover(run, need_refs, target=None):
         return branch, None
 
 
-async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, show, is_admin):
+async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, show, is_admin, remote=None):
+    from aiogram.types import InlineKeyboardButton
+    from bot_keyboard import back, kb
     actor = c.message.chat.id
     nav = kb([back("upd:menu")])
     if d == "upd:channels":
@@ -389,7 +399,10 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
                               "Бот перезапустится, возможен краткий перерыв связи.",
                               kb([[("✅ Подтвердить обновление", apply)], back("upd:menu")]))
-        message = await asyncio.to_thread(start_update, run, unit_active, plan)
+        if remote is not None:
+            message = (await remote_call(actor, "apply", plan["target"], plan["ticket"]))["text"]
+        else:
+            message = await asyncio.to_thread(start_update, run, unit_active, plan)
         return await show(c, message, kb([[("📋 Результат обновления", "upd:result")], back("upd:menu")]))
 
     target = d.split(":")[-1] if d.startswith("upd:plan:") else branch
@@ -425,11 +438,14 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         lines.append("База AntiZapret останется без изменений.")
         if info.get("blocker"):
             lines.append("⛔ Переход недоступен. " + info["blocker"])
-        elif target != "main" or info.get("stable") in ("update", "switch"):
+        elif (bool(remote.get("confirm")) if remote is not None else
+              target != "main" or info.get("stable") in ("update", "switch")):
             token = "upd:review:" + secrets.token_hex(10)
-            _plans[actor] = (token, time.monotonic() + 180,
-                             dict(actor=actor, branch=branch, target=target, sha=sha,
-                                  fingerprint=info["fingerprint"], display=info["available"]))
+            plan = dict(actor=actor, branch=branch, target=target, sha=sha,
+                        fingerprint=info["fingerprint"], display=info["available"])
+            if remote is not None:
+                plan["ticket"] = remote["confirm"]
+            _plans[actor] = (token, time.monotonic() + 180, plan)
             label = "Переустановить текущую версию" if same else "Обновить с резервной копией"
             rows.append([("🛡 " + label, token)])
         rows.append([InlineKeyboardButton(text="📋 Что нового", url=url)])
@@ -439,9 +455,11 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
     rows.append([("🔎 Проверить обновления", "upd:check")])
     if actor == owner:
         rows.append([("⚙️ Канал обновлений · " + branch, "upd:channels")])
-        rows.append(alert_button(owner))
+        rows.append(alert_button(owner, remote["alerts"] if remote is not None else None))
     rows.append([("📋 Результат обновления", "upd:result")])
     if not standalone:
+        if remote is not None:
+            rows.append([("Обновление AntiZapret", "upd:base")])
         rows.extend([[("Проверить код AntiZapret", "upd:upstream")],
                      [("📋 Обновить списки АнтиЗапрета", "upd:doall")]])
     rows.append(back() if d == "upd:menu" else back("upd:menu"))
@@ -450,7 +468,11 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
 
 async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, python, runner, doall, is_admin,
                owner=None, standalone=False):
+    import bot_jobs
+    from bot_keyboard import back, kb
     actor = c.message.chat.id
+    if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
+        return await isolated_menu(c, d, show=show, is_admin=is_admin, standalone=standalone)
     if d != "azcfg:doall":
         if actor not in managers(owner, {owner, actor}) or not is_admin(actor):
             return await show(c, "Обновление доступно владельцу и суперадминам.", kb([back()]))
@@ -498,36 +520,14 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
         except Exception:  # noqa: BLE001
             return await show(c, f"❌ Не удалось проверить: {html.escape((err or out)[:300])}",
                               kb([back("upd:menu")]))
-        az, lay = ch.get("antizapret", {}), ch.get("layer", {})
-
-        def _line(name, info, action):
-            if not info.get("remote"):
-                return f"• {name} — не удалось получить версию с GitHub"
-            if not info.get("known"):
-                reason = "локальная сборка" if info.get("local", "").startswith("local-") else "исходная версия неизвестна"
-                return f"• {name} — {reason}, сравнение недоступно"
-            if info.get("changed"):
-                return f"• {name}: 🟢 версия отличается → {action}"
-            return f"• {name}: ✅ актуально, обновлять не обязательно"
-
-        heading = "Код AntiZapret" if base_only else "Проверка обновлений (код, не списки)"
-        lines = [_line("AntiZapret", az, "обнови из терминала (см. ниже)")]
-        if not base_only:
-            lines.append(_line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»"))
-        txt = (f"🔎 <b>{heading}</b>\n\n" + "\n".join(lines) + "\n\n"
-               "Полное обновление AntiZapret делается штатной командой в терминале "
-               "сервера:\n<code>bash &lt;(wget -qO- --no-hsts --inet4-only "
-               "https://raw.githubusercontent.com/GubernievS/AntiZapret-VPN/main/"
-               "setup.sh)</code>\n\n"
-               "Списки блокировок — отдельной кнопкой «Обновить списки».")
-        return await show(c, txt, kb([back("upd:menu")]))
+        return await show(c, versions_text(ch, base_only), kb([back("upd:menu")]))
 
     # ── списки АнтиЗапрета (doall.sh) — быстро и безопасно
     if d == "upd:doall":
         logf = "/var/log/az-doall.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-doall", ["bash", doall], logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back(lists_back)]))
+            return await show(c, f"❌ {html.escape(err[:400])}", kb([back(lists_back)]))
         return await watch_unit(c, "az-doall", logf, "📋 <b>Обновление списков…</b>",
                                 "✅ Списки обновлены (custom-хук обновил и правила слоя AmneziaWG).",
                                 back_cb=lists_back)
@@ -554,3 +554,154 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
             return
         message = await asyncio.to_thread(start_update, run, unit_active)
         return await show(c, message, kb([[("📋 Результат обновления", "upd:result")], back("upd:menu")]))
+
+
+def versions_text(ch, base_only):
+    az, lay = ch.get("antizapret", {}), ch.get("layer", {})
+
+    if base_only:
+        lines = az.get("lines") or ["Не удалось сверить ревизию. Повторите проверку позже."]
+        return "🔎 <b>Код AntiZapret</b>\n\n" + html.escape("\n".join(lines))
+
+    def _line(name, info, action):
+        if not info.get("remote"):
+            return f"• {name} — не удалось получить версию с GitHub"
+        if not info.get("known"):
+            reason = "локальная сборка" if info.get("local", "").startswith("local-") else "исходная версия неизвестна"
+            return f"• {name} — {reason}, сравнение недоступно"
+        if info.get("changed"):
+            return f"• {name}: 🟢 версия отличается → {action}"
+        return f"• {name}: ✅ актуально, обновлять не обязательно"
+
+    lines = [_line("AZ-Hub · " + html.escape(lay.get("branch", "alpha")), lay, "«Безопасное обновление AZ-Hub»")]
+    lines.extend(["", "<b>Код AntiZapret</b>", html.escape("\n".join(az.get("lines") or ["Проверка недоступна."]))])
+    return "🔎 <b>Проверка обновлений</b>\n\n" + "\n".join(lines)
+
+
+def exchange(uid, op, value="", token=""):
+    import registry_reader
+    return registry_reader.exchange("/run/az-hub-bot-ipc/updates.sock",
+                                    dict(actor=uid, op=op, value=value, token=token), 135)
+
+
+async def remote_call(uid, op, value="", token=""):
+    import bot_admins
+    if bot_admins.request_actor() != uid:
+        raise PermissionError
+    result = await asyncio.to_thread(exchange, uid, op, value, token)
+    if bot_admins.request_actor() != uid:
+        raise PermissionError
+    return result
+
+
+async def isolated_menu(c, d, *, show, is_admin, standalone):
+    from bot_keyboard import back, kb
+    uid = c.message.chat.id
+    if uid != c.from_user.id or not is_admin(uid):
+        return
+    nav = kb([back("upd:menu")])
+    args = dict(owner=uid, standalone=standalone, unit_active=None, run=None, show=show, is_admin=is_admin)
+    try:
+        if d in ("upd:base", "upd:base-status") or d.startswith("upd:base-go:"):
+            if standalone:
+                return await show(c, "База AntiZapret не установлена.", nav)
+            rows = []
+            if d == "upd:base":
+                result = await remote_call(uid, "base-plan")
+                if result.get("confirm"):
+                    token = base64.urlsafe_b64encode(bytes.fromhex(result["confirm"])).decode().rstrip("=")
+                    rows.append([("Подтвердить обновление с копией", "upd:base-go:" + token)])
+            elif d == "upd:base-status":
+                result = await remote_call(uid, "base-status")
+            else:
+                token = base64.b64decode(d.split(":")[-1]+"=", altchars=b"-_", validate=True).hex()
+                result = await remote_call(uid, "base-apply", token=token)
+            rows.extend([[("Результат AntiZapret", "upd:base-status")],
+                         back("upd:menu" if d == "upd:base" else "upd:base")])
+            return await show(c, html.escape(result["text"]), kb(rows))
+        if d == "upd:result":
+            result = await remote_call(uid, "result")
+            return await show(c, result["text"], kb([[("🔄 Обновить статус", d)], back("upd:menu")]))
+        if d == "upd:upstream":
+            await show(c, "🔎 Проверяю код AntiZapret…", nav)
+            result = await remote_call(uid, "upstream")
+            return await show(c, result["text"], nav)
+        if d in ("upd:alerts:on", "upd:alerts:off"):
+            result = await remote_call(uid, "alerts", d.split(":")[-1])
+            text = ("Буду сообщать о новых стабильных релизах main. Установка только по подтверждению."
+                    if result["enabled"] else "Уведомления о релизах main выключены.")
+            return await show(c, text, kb([alert_button(uid, result["enabled"]), back("upd:menu")]))
+        if d == "upd:channels":
+            remote = await remote_call(uid, "channels")
+            return await preview(c, d, remote["branch"], None, remote=remote, **args)
+        if d.startswith(("upd:review:", "upd:apply:")):
+            current = _plans.get(uid)
+            if not current or not current[2].get("ticket"):
+                return await show(c, "Это подтверждение устарело. Откройте обновление заново.", nav)
+            return await preview(c, d, current[2]["branch"], None, remote={}, **args)
+        # Old one-click confirmations reopen a fresh plan, never install blindly.
+        target = d.split(":")[-1] if d.startswith("upd:plan:") else ""
+        _plans.pop(uid, None)
+        await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", nav)
+        remote = await remote_call(uid, "menu", target)
+        branch = remote["branch"]
+        if remote.get("mirror"):
+            key = "upd:review:" + secrets.token_hex(10)
+            _plans[uid] = (key, time.monotonic()+180, dict(target=branch, branch=branch, ticket=remote["confirm"],
+                                                           sha="", display="зеркало установки"))
+            return await show(c, "🔄 <b>Обновление AZ Hub</b>\nИспользуется настроенное зеркало установки.",
+                              kb([[("🛡 Безопасное обновление AZ-Hub", key)], alert_button(uid, remote["alerts"]),
+                                  [("📋 Результат обновления", "upd:result")],
+                                  *([] if standalone else [[("Обновление AntiZapret", "upd:base")],
+                                                            [("Проверить код AntiZapret", "upd:upstream")],
+                                                            [("📋 Обновить списки АнтиЗапрета", "upd:doall")]]),
+                                  back()]))
+        return await preview(c, d, branch, remote.get("data"), remote=remote, **args)
+    except (OSError, ValueError, KeyError):
+        return await show(c, "Действие не подтверждено. Проверьте права и результат обновления.",
+                          kb([[("📋 Результат обновления", "upd:result")], back("upd:menu" if d != "upd:menu" else "menu:main")]))
+
+
+async def deliver_remote(bot, admins, uid, release=False):
+    from aiogram.types import InlineKeyboardButton
+    from bot_keyboard import kb
+    if uid not in admins:
+        return
+    result = await asyncio.to_thread(exchange, uid, "release" if release else "pending")
+    if not result or uid not in admins:
+        return
+    if release:
+        tag = result["tag"]
+        url = f"https://github.com/blindtechnique/az-hub/releases/tag/{tag}"
+        await bot.send_message(uid, f"🔔 Вышла стабильная версия AZ Hub {tag} · main",
+                               reply_markup=kb([[InlineKeyboardButton(text="Что нового", url=url)],
+                                                [("🔄 Обновление", "upd:menu")]]))
+    else:
+        await bot.send_message(uid, result["text"], parse_mode="HTML")
+    await asyncio.to_thread(exchange, uid, "seen" if release else "ack", "", result["token"])
+
+
+async def isolated_reports(bot, admins, owner):
+    import registry_reader
+    next_release = time.monotonic()+45
+    while True:
+        try:
+            with registry_reader.reading_as(owner):
+                meta = await registry_reader.snapshot("features")
+            managers_now = {owner}
+            if meta.get("role_owner") == owner:
+                managers_now.update(meta.get("delegates", []))
+            check = time.monotonic() >= next_release
+            if check:
+                next_release = time.monotonic()+6*3600
+            for uid in sorted(managers_now.intersection(admins)):
+                for release in ([False, True] if check else [False]):
+                    if not release and not meta.get("update_pending"):
+                        continue
+                    try:
+                        await deliver_remote(bot, admins, uid, release)
+                    except Exception as exc:
+                        print("Отчёт об обновлении", type(exc).__name__, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+        await asyncio.sleep(15)

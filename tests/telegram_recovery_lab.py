@@ -50,6 +50,7 @@ async def main(root):
     b.archives.component_bundle = lambda: Path(__file__)
     bot_schedule.tasks = bot_schedule.schedule.Schedules(root / "schedules")
     applied = []
+    legacy = {}
 
     def run(cmd, timeout=0):
         if cmd[-1] in ("backup","stock-backup"):
@@ -58,6 +59,10 @@ async def main(root):
             with tarfile.open(path,"w:gz") as archive:
                 for name in (("wireguard/key","easyrsa3/pki/ca.crt") if stock else ("hub/page.json","MANIFEST")):
                     archive.addfile(tarfile.TarInfo(name))
+            legacy[path.name] = path.read_bytes()
+            # The legacy upload check below uses the original pre-encryption fixture.
+            path = Path(str(path)+".enc")
+            path.write_bytes(backup_restore.core.MAGIC + b"encrypted-fixture")
             return 0,"SHA256 "+hashlib.sha256(path.read_bytes()).hexdigest()+"\n"+str(path),""
         assert "hub-backup" in cmd and "restore" in cmd
         assert Path(cmd[-2]).read_bytes()==transport.files["hub-test.tar.gz"]
@@ -85,7 +90,8 @@ async def main(root):
         await feed("archive:save")
         assert "archive:both" in buttons()
         await feed("archive:both")
-        assert set(transport.files)=={"backup-test.tar.gz","hub-test.tar.gz","restore.txt"}
+        assert set(transport.files)=={"backup-test.tar.gz.enc","hub-test.tar.gz.enc","restore.txt"}
+        transport.files.update(legacy)
         await feed("menu:main")
         assert "archive:save" in buttons() and not {"archive:restore","upd:menu"}.intersection(buttons())
         first = len(transport.calls)
@@ -153,7 +159,7 @@ async def main(root):
         docs = [m.chat_id for m in transport.calls[first:] if m.__api_method__ == "sendDocument"]
         reports = [m.chat_id for m in transport.calls[first:] if m.__api_method__ == "sendMessage"]
         assert docs == [43, 43, 43] and reports == [42, 42]
-        assert set(transport.files)=={"backup-test.tar.gz","hub-test.tar.gz","restore.txt"}
+        assert set(transport.files)=={"backup-test.tar.gz.enc","hub-test.tar.gz.enc","restore.txt"}
         print("Scheduled personal delivery and owner-only reports OK")
     print("aiogram",aiogram.__version__,"private dispatch, three documents, download, preview and single confirmation OK")
 

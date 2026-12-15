@@ -13,7 +13,6 @@ import time
 from pathlib import Path
 import threading
 
-from bot_keyboard import back, kb
 
 
 CONFIG = Path("/root/antizapret/config")
@@ -26,7 +25,7 @@ _locks = {name: threading.Lock() for name in TITLES}
 @dataclass(frozen=True)
 class Clear:
     which: str
-    digest: bytes
+    digest: bytes | str
     nonce: str
     expires: float
 
@@ -42,11 +41,22 @@ def writing(which):
             os.close(fd)
 
 
+def list_path(which):
+    if which not in TITLES:
+        raise ValueError
+    path = CONFIG / (which + ".txt")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("Проверьте тип файла списка.")
+    return path
+
+
 def snapshot(which):
     with _locks[which]:
-        path = CONFIG / (which + ".txt")
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise OSError("Ожидался обычный файл списка.")
+        path = list_path(which)
         data = path.read_bytes()
         return hashlib.sha256(data).digest(), len(data.splitlines())
 
@@ -76,7 +86,7 @@ def replace_list(path, data, allowed):
 
 def clear(request, is_admin, uid):
     with writing(request.which):
-        path = CONFIG / (request.which + ".txt")
+        path = list_path(request.which)
 
         def allowed():
             return (hashlib.sha256(path.read_bytes()).digest() == request.digest
@@ -88,7 +98,7 @@ def clear(request, is_admin, uid):
 def preview(which):
     with _locks[which]:
         try:
-            with (CONFIG / (which + ".txt")).open(encoding="utf-8") as src:
+            with list_path(which).open(encoding="utf-8") as src:
                 return src.read(1501).strip()
         except FileNotFoundError:
             return ""
@@ -97,7 +107,7 @@ def preview(which):
 def update(which, text, allowed):
     # Serialize read-modify-write for this file, including a concurrent clear.
     with writing(which):
-        path = CONFIG / (which + ".txt")
+        path = list_path(which)
         try:
             existing = path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
@@ -119,13 +129,18 @@ def update(which, text, allowed):
         return added, removed
 
 
-async def input_lines(m, state, *, edits, header, main_menu, is_admin):
+async def input_lines(m, state, *, edits, header, main_menu, is_admin, remote=None):
+    from bot_keyboard import back, kb
     which = edits.pop(m.chat.id, None)
     await state.clear()
     if which not in TITLES:
         return await m.answer(header(), parse_mode="HTML", reply_markup=main_menu())
     try:
-        added, removed = await asyncio.to_thread(update, which, m.text, lambda: is_admin(m.chat.id))
+        if remote:
+            result = await remote("edit", [which, m.text])
+            added, removed = result["added"], result["removed"]
+        else:
+            added, removed = await asyncio.to_thread(update, which, m.text, lambda: is_admin(m.chat.id))
     except (OSError, UnicodeError) as exc:
         return await m.answer(f"❌ Не удалось записать: {exc}", reply_markup=kb([back("azcfg:menu")]))
     await m.answer(f"✅ <b>{which}.txt</b>: добавлено {added}, удалено {removed}.\n"
@@ -135,7 +150,8 @@ async def input_lines(m, state, *, edits, header, main_menu, is_admin):
                                     [("⚙️ К настройкам", "azcfg:menu")]]))
 
 
-async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir, is_admin):
+async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir, is_admin, remote=None):
+    from bot_keyboard import back, kb
     uid = c.from_user.id
     request = edits.pop(uid, None)
     await state.clear()
@@ -178,7 +194,7 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-patch-openvpn",
                                    ["bash", "/root/antizapret/patch-openvpn.sh", val], logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:openvpn")]))
+            return await show(c, f"❌ {html.escape(err[:300])}", kb([back("azcfg:openvpn")]))
         return await watch_unit(c, "az-patch-openvpn", logf,
                                 f"🩹 <b>Патч OpenVPN → {val}…</b>",
                                 "✅ Готово (клиентам может понадобиться переподключение).",
@@ -195,14 +211,14 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-dco",
                                    ["bash", "/root/antizapret/openvpn-dco.sh", val], logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:300]}", kb([back("azcfg:openvpn")]))
+            return await show(c, f"❌ {html.escape(err[:300])}", kb([back("azcfg:openvpn")]))
         return await watch_unit(c, "az-dco", logf,
                                 f"⚡ <b>DCO → {'вкл' if val=='y' else 'выкл'}…</b>",
                                 "✅ Готово.", back_cb="azcfg:openvpn")
 
     if d.startswith("azcfg:edit:"):
         try:
-            cur = await asyncio.to_thread(preview, which)
+            cur = (await remote("read", which))["text"] if remote else await asyncio.to_thread(preview, which)
         except (OSError, UnicodeError) as exc:
             return await show(c, html.escape(str(exc)), kb([back("azcfg:menu")]))
         shown = cur if cur else "(пусто)"
@@ -224,7 +240,11 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
 
     if d.startswith("azcfg:clear:"):
         try:
-            digest, count = await asyncio.to_thread(snapshot, which)
+            if remote:
+                plan = await remote("clear", which)
+                digest, count = plan.get("confirm"), plan["count"]
+            else:
+                digest, count = await asyncio.to_thread(snapshot, which)
         except FileNotFoundError:
             count = 0
         except OSError as exc:
@@ -246,7 +266,12 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
             return await show(c, "Откройте список и подтвердите очистку заново.", kb([back("azcfg:menu")]))
         which = request.which
         try:
-            await asyncio.to_thread(clear, request, is_admin, uid)
+            if remote:
+                if time.monotonic() >= request.expires or not is_admin(uid):
+                    raise PermissionError
+                await remote("clear", which, request.digest)
+            else:
+                await asyncio.to_thread(clear, request, is_admin, uid)
         except PermissionError:
             return await show(c, "Очистка отменена. Проверьте права и содержимое файла.",
                               kb([back(f"azcfg:edit:{which}")]))

@@ -37,19 +37,21 @@ cd /root/az-hub && bash install.sh
 
 ### 2. Чистый VPS
 
-Рекомендуем Ubuntu 24.04 amd64. Сначала установите AntiZapret. База меняет сетевые настройки и отключает IPv6. Полного автоматического отката нет. Заранее проверьте доступ по IPv4 и к консоли хостера.
+Используйте отдельный VPS. Штатный установщик AntiZapret меняет пакеты и правила сети, отключает IPv6 и может автоматически перезагрузить VPS. Убедитесь, что доступны SSH по IPv4 и консоль хостера. Команда установит Git и Python, скачает AZ Hub и проверит сервер без изменения сетевых настроек.
 
 ```bash
-apt-get update && apt-get install -y git &&
+apt-get update && apt-get install -y git python3 &&
 git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
-cd /root/az-hub && bash install.sh --install-base
+cd /root/az-hub && bash install.sh --check-base
 ```
 
-После установки базы проверьте вход по SSH во второй сессии и перезагрузите VPS. Подключитесь снова и запустите мастер AZ Hub.
+Если проверка обнаружила конфликт, остановитесь и [проверьте сеть](docs/coexistence.md#ipv6-и-ifupdown). Иначе установите базу по [штатной инструкции AntiZapret](https://github.com/GubernievS/AntiZapret-VPN#readme). Для AWG включите WireGuard. После перезагрузки проверьте SSH и работу базы, затем запустите мастер AZ Hub.
 
 ```bash
 cd /root/az-hub && bash install.sh
 ```
+
+[Установка закреплённой версии базы через `--install-base` и проверка подсетей](docs/installation.md#установите-antizapret-на-чистом-vps).
 
 ### 3. Восстановление из бэкапа на новом VPS
 
@@ -90,7 +92,7 @@ cd /root/az-hub-migration && bash install.sh --safe-update && awg-doctor
 
 Подключитесь по SSH от root и выполните `az-hub`. В разделе **Клиенты** откройте карточку, чтобы продлить доступ, задать квоту или ограничить скорость всех устройств. Локальные отчёты доступны и без Telegram.
 
-[Консоль](docs/console.md) · [Роли и уведомления](docs/clients.md#администраторы-и-права) · [Скорость и нагрузка](hub/README.md#нагрузка-на-сервер) · [Обновление и удаление](docs/update.md)
+[Консоль](docs/console.md) · [Роли и уведомления](docs/clients.md#администраторы-и-права) · [Скорость и нагрузка](docs/clients-reference.md#нагрузка-на-сервер) · [Обновление и удаление](docs/update.md)
 
 ## Первое подключение
 
@@ -98,9 +100,9 @@ cd /root/az-hub-migration && bash install.sh --safe-update && awg-doctor
 2. Выберите постоянный или временный доступ, введите имя и выберите установленный протокол. Для выборочного доступа используйте **AntiZapret**. Чтобы направить весь трафик через сервер, выберите **Полный VPN**.
 3. Откройте карточку в боте и передайте клиенту его **страницу подключения**. Если страница выключена, выдайте конфиг из карточки. Храните ссылки и QR как пароли.
 
-Если планируете [ограничивать скорость](hub/README.md#нагрузка-на-сервер), оставьте запас оперативной памяти и процессора. Чем больше клиентов с лимитами и одновременных передач, тем выше нагрузка на VPS.
+Если планируете [ограничивать скорость](docs/clients-reference.md#нагрузка-на-сервер), оставьте запас оперативной памяти и процессора. Чем больше клиентов с лимитами и одновременных передач, тем выше нагрузка на VPS.
 
-Бот работает от root. Назначайте администраторами только тех, кому доверяете ключи всех клиентов и резервные копии. [Безопасность и сообщение о проблеме](SECURITY.md).
+Установщик запускает бота от отдельного пользователя `az-hub-bot`. Операции с правами root выполняют локальные службы. Назначайте администраторами только тех, кому доверяете ключи всех клиентов и резервные копии. [Безопасность и сообщение о проблеме](SECURITY.md).
 
 ## Страница подключения, Telegram и консоль
 
@@ -125,12 +127,12 @@ cd /root/az-hub-migration && bash install.sh --safe-update && awg-doctor
 | Установить AZ Hub рядом с другими службами | [Установка и порты](docs/installation.md) · [Совместимость](docs/coexistence.md) |
 | Удалить AZ Hub и сохранить AntiZapret | [План, резервная копия и удаление](docs/update.md#удаление-az-hub) |
 | Выбрать протокол | [Сравнение и схемы](docs/how-it-works.md) · [VLESS на своём домене](docs/vless.md#только-свой-домен) |
-| Выдать доступ и управлять устройствами | [Telegram и клиенты](docs/clients.md) · [Страница подключения](hub/README.md) |
+| Выдать доступ и управлять устройствами | [Telegram и клиенты](docs/clients.md) · [Страница подключения](docs/clients-reference.md) |
 | Изменить срок или лимит по SSH | [Меню az-hub](docs/console.md) · [Справочник команд](docs/commands.md) |
 | Найти причину сбоя | [Статистика и Доктор](docs/operations.md) |
 | Перенести или обновить сервер | [Копии и восстановление](docs/hub-backup.md) · [Обновление и переход с AZ-AWG2](docs/update.md) |
 
-[Вся документация](docs/README.md) · [История версий](CHANGELOG.md) · [Авторы](AUTHORS.md)
+[English quick start](docs/quick-start-en.md) · [Участие в проекте](CONTRIBUTING.md) · [Вся документация](docs/README.md) · [История версий](CHANGELOG.md) · [Авторы](AUTHORS.md)
 
 Проект использует [AntiZapret VPN](https://github.com/GubernievS/AntiZapret-VPN), [AmneziaWG](https://github.com/amnezia-vpn) и [Xray-core](https://github.com/XTLS/Xray-core). Идеи для установки и обфускации заимствованы у [amneziawg-installer](https://github.com/bivlked/amneziawg-installer) и [AmneziaWG-Architect](https://github.com/Vadim-Khristenko/AmneziaWG-Architect).
 

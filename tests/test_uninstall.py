@@ -166,6 +166,7 @@ class Uninstall(unittest.TestCase):
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(patch.object(u.os, "geteuid", return_value=0))
             stack.enter_context(patch("az_stock.private_directory"))
+            stack.enter_context(patch("az_stock.password", return_value="demo-passphrase"))
             stack.enter_context(patch.object(u, "STORE", self.root))
             stack.enter_context(patch.object(u, "PENDING", self.root / ".pending"))
             tty = stack.enter_context(patch.object(sys.stdin, "isatty", return_value=True))

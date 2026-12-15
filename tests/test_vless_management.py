@@ -18,6 +18,13 @@ class Tools(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         r = self.r = Path(tmp.name)
+        sys.path.insert(0, str(m.ROOT / "overlay/bin"))
+        import az_bot_runtime
+        sys.path.pop(0)
+        for name, result in (("account", None), ("frontend", "frontend-" + "0"*64)):
+            mocked = patch.object(az_bot_runtime, name, return_value=result)
+            mocked.start()
+            self.addCleanup(mocked.stop)
         self.calls = []
         self.fail = False
         self.states = {}
@@ -94,7 +101,7 @@ class Tools(unittest.TestCase):
     def test_main_live_and_repeat(self):
         self.legacy("main")
         protected = [m.AWG, m.DEST/".layer-branch", m.DEST/"install-state.env",
-                     m.UNITS/m.BOT, m.UNITS/"awg-expire.timer"]
+                     m.UNITS/"awg-expire.timer"]
         before = [p.read_bytes() for p in protected]
         self.apply()
         self.apply()
@@ -107,6 +114,10 @@ class Tools(unittest.TestCase):
         help_text = subprocess.check_output([console, "--help"], cwd=self.r, text=True)
         self.assertIn("--schedule", help_text)
         self.assertIn("--menu", help_text)
+        self.assertIn("User=az-hub-bot", (m.UNITS/m.BOT).read_text())
+        self.assertIn("AWG_BOT_ADMINS=42", (m.DEST/"bot.env").read_text())
+        self.assertNotIn("secret", (m.UNITS/m.BOT).read_text())
+        self.assertTrue((m.UNITS/"az-hub-admin.socket").is_file())
         self.assertIn("vl:menu", (m.DEST/"bot/awg_bot.py").read_text())
         for module in (m.ROOT / "bot").glob("*.py"):
             installed = m.DEST / "bot" / module.name
@@ -163,6 +174,8 @@ class Tools(unittest.TestCase):
             self.apply(bot=True)
         self.assertFalse((m.DEST/"bot.env").exists())
         self.assertFalse((m.UNITS/m.BOT).exists())
+        self.assertFalse(list(m.UNITS.glob("az-hub-*")))
+        self.assertFalse(list(m.DEST.glob("az_bot_*.py")))
         self.assertEqual(self.states[m.BOT], ("disabled", "inactive"))
         self.assertEqual(self.states[m.TIMER], ("disabled", "inactive"))
 
@@ -203,8 +216,8 @@ class Tools(unittest.TestCase):
         with patch.object(m, "prepare_bot", return_value=runtime):
             self.apply()
             self.apply()
-        self.assertEqual(unit.read_bytes(), original.replace(
-            str(m.DEST / "venv/bin/python").encode(), str(runtime).encode()))
+        self.assertIn(str(runtime.parents[1]), unit.read_text())
+        self.assertIn("User=az-hub-bot", unit.read_text())
         self.assertEqual(self.calls.count(("restart", m.BOT)), 1)
 
 

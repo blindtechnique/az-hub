@@ -1,0 +1,374 @@
+"""Only disposable state, mocked restore commands and local sockets. No system changes."""
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch, AsyncMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
+import az_bot_archive as worker
+import aiogram_stub
+aiogram_stub.install()
+import archive_bridge as bridge
+import archive_core as core
+
+
+class ArchiveService(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root / "opt/antizapret-awg"
+        self.store = self.root / "var/backups/az-hub"
+        self.boot = self.root / "proc/sys/kernel/random/boot_id"
+        for path in (self.base, self.store, self.boot.parent, self.root / "run/az-hub"):
+            path.mkdir(parents=True)
+        self.boot.write_text("first")
+        self.env = self.base / "bot.env"
+        self.env.write_text("AWG_BOT_ADMINS=42,43,44\n")
+        self.env.chmod(0o600)
+        self.roles = self.base / ".bot-superadmins.json"
+        self.roles.write_text(json.dumps(dict(owner=42, ids=[44])))
+        self.roles.chmod(0o600)
+        self.commands = []
+        self.description = "preview"
+        mock = patch.object(worker, "run", self.run_command)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+        cipher = patch.object(worker, "credential", side_effect=lambda uid, raw, encrypt: raw[::-1])
+        cipher.start()
+        self.addCleanup(cipher.stop)
+        for uid in (42,43,44):
+            self.exchange(uid, "key-save", password=f"dummy-personal-{uid}")
+
+    def run_command(self, cmd, timeout=300, password=None):
+        self.commands.append(cmd)
+        if "stage" in cmd:
+            return 0, worker.checksum(Path(cmd[-1])), ""
+        if "restore" in cmd or "check" in cmd or cmd[0] == "systemd-run":
+            return 0, self.description, ""
+        name = "backup" if "stock-backup" in cmd else "hub"
+        self.assertTrue(password)
+        dest = self.store / (name+"-example.tar.gz.enc")
+        dest.write_bytes(core.MAGIC + name.encode())
+        return 0, f"SHA256 {worker.checksum(dest)}\n{dest}", ""
+
+    def make(self, actor, op, kind="", arg="", **kwargs):
+        req = dict(actor=actor, op=op, kind=kind, arg=arg, token="", job="", stamp="", sizes={})
+        req.update(kwargs)
+        return worker.Worker(self.root, req)
+
+    def exchange(self, actor, op, kind="", arg="", *, blobs=None, **kw):
+        blobs = blobs or {}
+        obj = self.make(actor, op, kind, arg, sizes={k:len(b) for k,b in blobs.items()}, **kw)
+        client, server = socket.socketpair()
+        with client, server:
+            for data in blobs.values():
+                client.sendall(data)
+            client.shutdown(socket.SHUT_WR)
+            obj.execute(server)
+            server.shutdown(socket.SHUT_WR)
+            res = core.header(client)
+            if op == "make" and arg != "store":
+                data = core.read_exact(client, res["size"])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), res["digest"])
+            self.assertFalse(client.recv(1))
+            return res
+
+    def test_personal_password_schedule_and_revocation(self):
+        task = self.make(43, "key-status").tasks
+        task.change("personal", 43, "daily", now=86400)
+        due = task.due(False)
+        self.exchange(43, "key-remove")
+        self.assertFalse(self.exchange(43, "key-status")["saved"])
+        with self.assertRaises(core.RecoveryNotice):
+            self.exchange(43, "make", "hub")
+        with self.assertRaises(ValueError):
+            self.exchange(43, "key-save", password="too short")
+        self.assertFalse(self.commands)
+        self.exchange(43, "make", "hub", password="use-once-demo")
+        self.assertFalse(self.exchange(43, "key-status")["saved"])
+        self.assertTrue(self.exchange(42, "key-status")["saved"])
+        self.exchange(43, "key-save", password="new-demo-passphrase")
+        self.assertEqual(task.due(False), due)
+        self.assertEqual(self.make(43,"make","hub").password(), "new-demo-passphrase")
+        self.assertNotIn(b"new-demo-passphrase", task.path.read_bytes())
+        task.revoke(43)
+        self.assertFalse(self.exchange(43, "key-status")["saved"])
+        self.assertTrue(self.exchange(44, "key-status")["saved"])
+
+    def test_missing_personal_password_skips_slot_and_does_not_send_files(self):
+        task = self.make(43, "key-status").tasks
+        task.change("personal",43,"daily",now=86400)
+        self.exchange(43, "key-remove")
+        bot = AsyncMock()
+        archives = bridge.IsolatedArchives(bot=bot, run=None, show=None, component_bundle=None,
+                       versions=None, private_admin=None, standalone_vless=None, client_lock=None)
+        with patch.object(bridge, "call", self.exchange):
+            for _ in range(2):
+                asyncio.run(bridge.tick(archives,{42,43,44},42))
+        bot.send_document.assert_not_called()
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.args[0], 43)
+        self.assertIn("пароль", bot.send_message.await_args.args[1])
+        self.assertFalse(self.commands)
+        with task.connect() as db:
+            self.assertEqual(db.execute("SELECT period FROM jobs WHERE uid=43").fetchone()[0], "daily")
+
+    def test_old_output_is_never_delivered_and_encrypted_input_is_verified(self):
+        import awg_archive
+        import os
+        import tarfile
+        for ext in (".tar.gz", ".tar.gz.enc"):
+            output = self.store/("hub-bad"+ext)
+            output.write_bytes(b"plaintext")
+            with self.assertRaises(ValueError):
+                core.backup_info("hub",0,str(output),self.store)
+        with tarfile.open(output,"w:gz") as archive:
+            for name in ("hub/file","MANIFEST"):
+                archive.addfile(tarfile.TarInfo(name))
+        with patch.dict(os.environ, BACKUP_PASS="dummy-personal-42"):
+            protected = awg_archive.encrypt_file(output, self.root).read_bytes()
+        with self.assertRaises(core.RecoveryNotice):
+            self.exchange(44,"plan","hub",blobs=dict(hub=protected))
+        with self.assertRaises(core.RecoveryNotice):
+            self.exchange(42,"plan","hub",blobs=dict(hub=protected[:-1]+bytes([protected[-1]^1])))
+        self.assertFalse(self.commands)
+        token = self.exchange(42,"plan","hub",blobs=dict(hub=protected))["confirm"]
+        self.exchange(42,"apply","hub",blobs=dict(hub=protected),token=token)
+        self.assertEqual(sum("--apply" in cmd for cmd in self.commands), 1)
+        self.assertNotIn("dummy-personal", str(self.commands))
+
+    def test_password_message_removed_and_state_contains_no_secret(self):
+        from types import SimpleNamespace
+        import time
+        secret = "demo-unsaved-passphrase"
+        message = SimpleNamespace(from_user=SimpleNamespace(id=43), text=secret,
+                                  delete=AsyncMock(), answer=AsyncMock())
+        state = AsyncMock()
+        status = self.exchange(43, "key-status")
+        state.get_data.return_value = dict(archive_action="archive:key:save", stamp=status["stamp"],
+                                           until=time.monotonic()+120)
+        archives = bridge.IsolatedArchives(bot=AsyncMock(), run=None, show=None, component_bundle=None,
+                       versions=None, private_admin=lambda _: True, standalone_vless=None, client_lock=None)
+        with patch.object(bridge.bot_admins,"request_actor",return_value=43), patch.object(bridge,"call",self.exchange):
+            message.delete.side_effect = PermissionError
+            asyncio.run(archives.password_input(message, state))
+            self.assertNotEqual(self.make(43,"make","hub").password(), secret)
+            message.delete.side_effect = None
+            asyncio.run(archives.password_input(message, state))
+            self.assertEqual(self.make(43,"make","hub").password(), secret)
+            state.get_data.return_value["archive_action"] = "archive:both"
+            with patch.object(archives, "transfer", new=AsyncMock()) as transfer:
+                asyncio.run(archives.password_input(message, state))
+                self.assertEqual(transfer.await_args.kwargs["password"], secret)
+        self.assertEqual(state.clear.await_count, 3)
+        self.assertNotIn(secret, str(state.mock_calls))
+        self.assertNotIn(secret, str(message.answer.mock_calls))
+        self.assertNotIn(secret.encode(), (self.root/"var/lib/az-hub-audit/actions.db").read_bytes())
+
+    def test_strict_requests_and_truncated_stream(self):
+        for extra in (dict(path="/tmp/file"), dict(op="run"), dict(kind="../hub"),
+                      dict(actor=True), dict(job="42"), dict(arg="--apply")):
+            req = self.make(42, "make", "hub").req
+            with self.assertRaises(ValueError):
+                worker.validate({**req, **extra})
+        for sizes in ({"stock":1}, {"hub":True}, {"hub":core.MAX_ARCHIVE+1}):
+            with self.assertRaises(ValueError):
+                self.make(42, "plan", "hub", sizes=sizes)
+        client, server = socket.socketpair()
+        with client, server:
+            client.sendall(b"bad")
+            client.shutdown(socket.SHUT_WR)
+            with self.assertRaises(EOFError):
+                self.make(42, "plan", "hub", sizes={"hub":4}).execute(server)
+        self.assertFalse(self.commands)
+
+    def test_roles_and_schedules(self):
+        for uid in (42,43,44):
+            for kind in ("stock","hub"):
+                res = self.exchange(uid, "make", kind)
+                self.assertTrue((self.store / res["name"]).is_file())
+            self.exchange(uid, "schedule", "personal", "weekly")
+        self.exchange(43, "make", "hub", "store")
+        for uid in (42,44):
+            self.exchange(uid, "schedule", "vps", "monthly")
+            self.exchange(uid, "schedule", "report", "both")
+        for args in (("schedule","vps"), ("schedule","report"), ("preview","report","weekly"),
+                     ("due",), ("forget",), ("plan","resume")):
+            with self.assertRaises(PermissionError):
+                self.make(43, *args)
+        with self.assertRaises(PermissionError):
+            self.make(45, "make", "hub")
+        with self.make(42,"due").tasks.connect() as db:
+            rows = db.execute("SELECT kind,uid FROM jobs").fetchall()
+            self.assertCountEqual([tuple(r) for r in rows], [("personal",i) for i in (42,43,44)] +
+                                  [("vps",0)] + [("report",i) for i in (42,44)]*2)
+
+    def test_job_ownership_cancel_and_no_replay(self):
+        tasks = self.make(42,"due").tasks
+        tasks.change("personal",43,"daily",now=86400)
+        key = self.exchange(42, "due")["jobs"][0]["job"]
+        self.assertFalse(self.exchange(44,"claim",job=key)["claimed"])
+        claim = self.exchange(43,"claim",job=key)
+        self.assertTrue(claim["claimed"])
+        self.assertFalse(self.exchange(43,"claim",job=key)["claimed"])
+        auth = dict(job=key,stamp=claim["stamp"])
+        res = self.exchange(43,"make","stock",**auth)
+        self.assertFalse((self.store / res["name"]).exists())
+        self.exchange(43,"finish",arg="ok",**auth)
+        self.assertIn("готово", tasks.describe("personal",43))
+        self.assertFalse(self.exchange(42,"due")["jobs"])
+        with self.assertRaises(ValueError):
+            self.exchange(43,"current",**auth)
+        tasks.change("personal",43,"weekly",now=86400)
+        key = self.exchange(42,"due")["jobs"][0]["job"]
+        self.assertTrue(self.exchange(43,"claim",job=key)["claimed"])
+        tasks.change("personal",43,"off")
+        with self.assertRaises(ValueError):
+            self.exchange(43,"make","hub",job=key)
+
+    def test_manual_and_scheduled_pair_are_personal(self):
+        from types import SimpleNamespace
+        bot = AsyncMock()
+        archives = bridge.IsolatedArchives(bot=bot, run=None, show=AsyncMock(), component_bundle=lambda:self.env,
+                       versions=None, private_admin=lambda _:True, standalone_vless=None, client_lock=None)
+        sent = []
+        passwords = []
+        def run(cmd, timeout=300, password=None):
+            passwords.append(password)
+            return self.run_command(cmd, timeout, password)
+        def local(*args, directory=None, **kw):
+            result = self.exchange(*args, **kw)
+            if directory:
+                filename = result["name"]
+                (directory / filename).write_bytes(core.MAGIC + filename.split("-")[0].encode())
+            return result
+        async def send(uid, file, **kw):
+            sent.append((uid, file.name, file.read_bytes()))
+        bot.send_document.side_effect = send
+        event = SimpleNamespace(from_user=SimpleNamespace(id=42), message=AsyncMock())
+        task = self.make(43, "key-status").tasks
+        task.change("personal",43,"daily",now=86400)
+        with (patch.object(bridge,"call",local), patch.object(worker,"run",run),
+              patch.object(bridge.bot_admins,"request_actor",return_value=42),
+              patch.object(worker, "versions", return_value={"text":"fixture"}),
+              patch.object(bridge.backup_restore,"FSInputFile",side_effect=lambda path, **kw:path)):
+            asyncio.run(archives.archive_menu(event,"archive:both"))
+            asyncio.run(bridge.tick(archives,{42,43,44},42))
+        self.assertEqual(passwords, ["dummy-personal-42"]*2 + ["dummy-personal-43"]*2)
+        for i,uid in ((0,42),(3,43)):
+            self.assertEqual([(actor,name) for actor,name,_ in sent[i:i+3]], [
+                (uid,"backup-example.tar.gz.enc"),(uid,"hub-example.tar.gz.enc"),(uid,"restore.txt")])
+            for _,_,data in sent[i:i+2]:
+                self.assertTrue(data.startswith(core.MAGIC))
+                self.assertIn(hashlib.sha256(data).hexdigest().encode(), sent[i+2][2])
+            self.assertNotIn(b"dummy-personal", sent[i+2][2])
+
+    def test_change_during_scheduled_upload(self):
+        self.make(42,"due").tasks.change("personal",43,"daily",now=86400)
+        sent = []
+
+        async def send(uid, file, **kw):
+            sent.append(uid)
+            self.env.write_text("AWG_BOT_ADMINS=42,44\n")
+
+        bot = AsyncMock()
+        bot.send_document.side_effect = send
+        archives = bridge.IsolatedArchives(bot=bot, run=None, show=None, component_bundle=None,
+                       versions=None, private_admin=None, standalone_vless=None, client_lock=None)
+
+        def call(*args, directory=None, **kw):
+            res = self.exchange(*args, **kw)
+            if directory:
+                (directory / res["name"]).write_bytes(core.MAGIC + b"local")
+            return res
+
+        with patch.object(bridge,"call",call):
+            asyncio.run(bridge.tick(archives,{42,43,44},42))
+        self.assertEqual(sent,[43])
+        self.assertFalse(bot.send_message.called)
+
+    def test_approval_scope_change_and_replay(self):
+        blobs = dict(hub=b"first")
+        token = self.exchange(44,"plan","hub",blobs=blobs)["confirm"]
+        with self.assertRaises((ValueError,OSError)):
+            self.exchange(42,"apply","hub",token=token,blobs=blobs)
+        with self.assertRaises(ValueError):
+            self.exchange(44,"apply","hub",token=token,blobs=dict(hub=b"other"))
+        self.description = "changed"
+        with self.assertRaises(core.RecoveryNotice):
+            self.exchange(44,"apply","hub",token=token,blobs=blobs)
+        token = self.exchange(44,"plan","hub",blobs=blobs)["confirm"]
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.exchange(44,"apply","hub",token=token,blobs=blobs)
+        self.assertFalse(any("--apply" in cmd for cmd in self.commands))
+        token = self.exchange(42,"plan","hub",blobs=blobs)["confirm"]
+        self.exchange(42,"apply","hub",token=token,blobs=blobs)
+        with self.assertRaises((ValueError,OSError)):
+            self.exchange(42,"apply","hub",token=token,blobs=blobs)
+        self.assertEqual(sum("--apply" in cmd for cmd in self.commands),1)
+
+    def test_restored_manager_needs_new_plan(self):
+        blobs = dict(hub=b"first")
+        token = self.exchange(44, "plan", "hub", blobs=blobs)["confirm"]
+        previous = self.roles.with_suffix(".previous")
+        self.roles.replace(previous)
+        self.roles.write_bytes(previous.read_bytes())
+        self.roles.chmod(0o600)
+        with self.assertRaises((ValueError, PermissionError)):
+            self.exchange(44, "apply", "hub", token=token, blobs=blobs)
+        self.assertFalse(any("--apply" in cmd for cmd in self.commands))
+        token = self.exchange(44, "plan", "hub", blobs=blobs)["confirm"]
+        self.exchange(44, "apply", "hub", token=token, blobs=blobs)
+        self.assertTrue(any("--apply" in cmd for cmd in self.commands))
+
+    def test_expired_ticket_never_applies(self):
+        blobs = dict(hub=b"backup")
+        token = self.exchange(42, "plan", "hub", blobs=blobs)["confirm"]
+        with patch("az_bot_limits.time.monotonic", return_value=float("inf")), self.assertRaises(PermissionError):
+            self.exchange(42, "apply", "hub", blobs=blobs, token=token)
+        self.assertFalse(any("--apply" in cmd for cmd in self.commands))
+
+    def test_missing_socket_and_wrong_peer_fail_closed(self):
+        with patch.object(bridge,"SOCKET",str(self.root / "missing.sock")), self.assertRaises(OSError):
+            bridge.call(42, "make", "hub", directory=self.root)
+        client, server = socket.socketpair()
+        with client, server, patch.object(worker,"Worker") as handler:
+            worker.serve(server, worker.os.geteuid()+1, self.root)
+            handler.assert_not_called()
+        self.assertFalse(self.commands)
+
+    def test_pair_resume_and_legacy(self):
+        pair = dict(stock=b"native",hub=b"overlay")
+        self.assertNotIn("confirm",self.exchange(42,"plan","first",blobs={"stock":b"native"}))
+        token = self.exchange(42,"plan","both",blobs=pair)["confirm"]
+        self.exchange(42,"apply","both",blobs=pair,token=token)
+        self.assertEqual(self.commands[-1][0],"systemd-run")
+        self.assertEqual(self.commands[-1][-1],hashlib.sha256(b"native").hexdigest())
+        saved = self.store / ".resume-42.tar.gz"
+        self.assertEqual(saved.read_bytes(),b"overlay")
+        self.assertFalse(saved.stat().st_mode & 0o077)
+        with self.assertRaises(core.RecoveryNotice):
+            self.exchange(42,"plan","resume")
+        self.boot.write_text("second")
+        with self.assertRaises(OSError):
+            self.exchange(44,"plan","resume")
+        ticket = self.exchange(42,"plan","resume")["confirm"]
+        self.exchange(42,"apply","resume",token=ticket)
+        self.assertFalse(saved.exists())
+        legacy = dict(awg=b"old")
+        token = self.exchange(44,"plan","awg",blobs=legacy)["confirm"]
+        self.exchange(44,"apply","awg",blobs=legacy,token=token)
+        self.assertEqual(self.commands[-1][0],worker.LEGACY)
+        self.assertEqual(self.commands[-1][-1],"--telegram")
+
+
+if __name__ == "__main__":
+    unittest.main()

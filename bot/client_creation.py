@@ -10,6 +10,7 @@ import subprocess
 import time
 
 from bot_keyboard import back, kb
+from message_format import heading
 from client_card import access_reason, deletion_date
 import client_devices
 
@@ -32,6 +33,7 @@ class CreationFlow:
     services: dict
     version: Callable
     created: Callable | None = None
+    isolated: bool = False
 
     async def menu(self, c, state, op, key, arg, data):
         if op == "dissue":
@@ -97,7 +99,7 @@ class CreationFlow:
             token = secrets.token_hex(8)
             actions[token] = dict(draft, **values)
             rows.append([(label,"hub:create:"+token)])
-        title = ("⏳ Временный" if temporary else "♾ Постоянный")+" · <b>"+html.escape(name)+"</b>\n\n"
+        title = (heading("⏳", name, "Временный") if temporary else heading("♾", name, "Постоянный")) + "\n\n"
         if not svc:
             text = "Выберите протокол." if installed else "Нет установленных протоколов."
             for key,label in installed.items():
@@ -133,36 +135,49 @@ class CreationFlow:
                          "его, AZ Hub удалит всю карточку, включая устройства и добавленные позже профили.")
             if svc=="ovpn":
                 text += "\nСертификат OpenVPN на " + draft.get("cert","3650") + " дней."
-            option("✅ Создать", confirmed=True)
+            if self.isolated:
+                arg = json.dumps([name, svc, draft.get("cert", "3650") if svc == "ovpn" else
+                                  "0" if svc == "vless" else "", draft.get("preset", "default"),
+                                  draft.get("term", "") if temporary else ""])
+                plan = await self.call("profile-new", "", arg)
+                option("✅ Создать", confirmed=True, request=arg, ticket=plan["confirm"])
+            else:
+                option("✅ Создать", confirmed=True)
         else:
             await state.clear()
             await render("Создаю подключение…",[back("clients:menu")])
             try:
-                await self.create(name,svc,draft.get("preset","default"),
-                                    draft.get("cert","3650") if svc=="ovpn" else "0" if svc=="vless" else "")
-                found = [c for c in (await self.call("list"))["clients"] if any(
-                    r["name"]==name and r["service"]==svc and r.get("certificate_record","V")=="V"
-                    for r in c["profiles"])]
-                profiles = [r for c in found for r in c["profiles"]]
-                if (not found or any(c.get("access") or c["missing"] or c.get("devices") for c in found)
-                        or any(r["name"]!=name or r["service"]!=svc for r in profiles)
-                        or (sorted(r["source"] for r in profiles)!=["wg/antizapret","wg/vpn"]
-                            if svc=="vanilla" else len(profiles)!=1)):
-                    raise ValueError("Проверьте состав карточки")
-                key = found[0]["id"]
-                async def apply(op,arg):
-                    plan = await self.call(op,key,arg)
-                    await self.call(op,key,arg,plan["confirm"])
-                if len(found)==2:
-                    await apply("merge",found[1]["id"])
-                if temporary:
-                    await apply("access","temporary:"+draft["term"])
+                if self.isolated:
+                    saved = await self.call("profile-new", "", draft["request"], draft["ticket"])
+                    key = saved["id"]
+                else:
+                    await self.create(name,svc,draft.get("preset","default"),
+                                        draft.get("cert","3650") if svc=="ovpn" else "0" if svc=="vless" else "")
+                    found = [c for c in (await self.call("list"))["clients"] if any(
+                        r["name"]==name and r["service"]==svc and r.get("certificate_record","V")=="V"
+                        for r in c["profiles"])]
+                    profiles = [r for c in found for r in c["profiles"]]
+                    if (not found or any(c.get("access") or c["missing"] or c.get("devices") for c in found)
+                            or any(r["name"]!=name or r["service"]!=svc for r in profiles)
+                            or (sorted(r["source"] for r in profiles)!=["wg/antizapret","wg/vpn"]
+                                if svc=="vanilla" else len(profiles)!=1)):
+                        raise ValueError("Проверьте состав карточки")
+                    key = found[0]["id"]
+                    async def apply(op,arg):
+                        plan = await self.call(op,key,arg)
+                        await self.call(op,key,arg,plan["confirm"])
+                    if len(found)==2:
+                        await apply("merge",found[1]["id"])
+                    if temporary:
+                        await apply("access","temporary:"+draft["term"])
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                 return await render("Создание не подтверждено. Профиль мог появиться без общего срока. "
                                     "Проверьте карточку до выдачи.",[back("clients:menu")])
             if self.created:
                 await self.created(event, "created", name, key)
             await render("✅ Клиент создан.",[[("Открыть карточку","hub:card:"+key)]])
+            if self.isolated:
+                return await self.deliver(message, name, svc, saved.get("delivery", {}))
             return await self.deliver(message, name, svc)
         await state.update_data(creation=dict(until=time.monotonic()+120,actions=actions))
         return await render(title+text,rows+[back(start)])
@@ -215,7 +230,7 @@ class CreationFlow:
             for n in names:
                 option(n, name=n)
         elif not svc:
-            text = f"Добавить протокол · <b>{html.escape(display)}</b>\n\n"
+            text = heading("➕", "Добавить протокол", display) + "\n\n"
             text += "Выберите подключение." if available else "Свободных протоколов нет."
             for k, label in available.items():
                 option(label, service=k)
@@ -225,7 +240,7 @@ class CreationFlow:
         elif svc not in available:
             return await self.show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
         else:
-            text = f"<b>{html.escape(display)}</b> · {installed[svc]}\n\n"
+            text = heading("👤", display, installed[svc]) + "\n\n"
             presets = {"default": "Стандартный", **self.presets}
             needs_preset = svc in self.services and not (svc.endswith("3") and (await asyncio.to_thread(self.version)) == "3.0")
             durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
@@ -257,15 +272,21 @@ class CreationFlow:
                 if device:
                     return await self.show(c, *await client_devices.issue_plan(
                         state, card, device, svc, duration, preset, self.call))
-                arg = json.dumps([name, svc])
-                plan = await self.call("attach", key, arg)
+                arg = json.dumps([name, svc, duration, preset, ""] if self.isolated else [name, svc])
+                if self.isolated:
+                    plan = choice if "confirm" in choice else await self.call("profile-attach", key, arg)
+                else:
+                    plan = await self.call("attach", key, arg)
                 if "confirm" in choice:
                     if plan["confirm"] != choice["confirm"]:
                         raise ValueError("Карточка изменилась. Выберите протокол заново.")
                     await self.show(c, text + "Добавляю подключение…", kb([nav]))
                     try:
-                        await self.create(name, svc, preset, duration)
-                        await self.call("attach", key, arg, plan["confirm"])
+                        if self.isolated:
+                            await self.call("profile-attach", key, arg, plan["confirm"])
+                        else:
+                            await self.create(name, svc, preset, duration)
+                            await self.call("attach", key, arg, plan["confirm"])
                     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                         return await self.show(c, "Не удалось подтвердить добавление. Проверьте список клиентов. "
                                           "Если профиль создан отдельно, выберите «Объединить».", kb([nav]))

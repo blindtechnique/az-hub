@@ -167,7 +167,9 @@ def vless_file(root, card, row):
         output(root, filename, filename, (json.dumps(data, ensure_ascii=False, indent=2)+"\n").encode())
 
 
-def local_file(root, card, row):
+def local_file(root, card, row, *, mobile=False):
+    if mobile and row.get("version") not in ("2.0", "3.1"):
+        raise ValueError("Мобильная копия доступна для AWG 2.0 и 3.1.")
     if not share.allowed(row, hub.inspect(root)["issues"]):
         raise ValueError("Профиль неоднозначен или его срок недоступен. Проверьте конфигурацию.")
     formats, modes = share.formats(row)
@@ -186,15 +188,17 @@ def local_file(root, card, row):
                 items.append((label + " · AmneziaVPN .vpn", fmt, mode, "vpn", raw))
     if not items:
         raise ValueError("Нет проверенных файлов для профиля. Проверьте ключ и срок действия.")
-    pos = ui.choose("Все конфиги · " + row["name"], [i[0] for i in items],
-                    "Только для администратора. Доступ клиента не изменится.")
+    title = "Мобильный профиль" if mobile else "Все конфиги"
+    hint = ("MTU до 1280. Ключ общий с исходным профилем. Включайте только один."
+            if mobile else "Только для администратора. Доступ клиента не изменится.")
+    pos = ui.choose(title + " · " + row["name"], [i[0] for i in items], hint)
     if not pos:
         return
     label, fmt, mode, ext, raw = items[pos-1]
     kind = row["source"].partition("/")[0] if fmt == "awg" else fmt
     name = f'{mode}-{kind}-{row["name"]}'
     preset = None
-    if row.get("version") == "3.1":
+    if not mobile and row.get("version") == "3.1":
         presets = [None, *PRESETS]
         n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
                       "Варианты используют один ключ. Подключайте только один.")
@@ -216,6 +220,11 @@ def local_file(root, card, row):
                 raise ValueError("Вариант недоступен. Проверьте настройки AWG.")
             raw = share.variant(raw, preset, variant["params"])
         name += "-" + share.PRESET_FILES[preset]
+    if mobile:
+        original = raw
+        raw = share.mobile_copy(original)
+        name += "-mobile"
+        label += " · MTU уже 1280 или ниже" if raw == original else " · Мобильный · MTU 1280"
     if ext == "vpn":
         try:
             _, raw = share.amnezia(raw, name, fmt == "am")
@@ -230,6 +239,8 @@ def profile(root, card, row, title, hint):
         ui.choose(title, [], hint + "\nПроверьте имя профиля.")
         return
     options = {"files": "Все конфиги"}
+    if row.get("version") in ("2.0", "3.1"):
+        options["mobile"] = "Мобильный профиль · MTU до 1280"
     if row["source"] == "vless":
         options["link"] = "Подписки и QR"
     if row.get("wg_delivery") or row["source"] == "vless":
@@ -255,6 +266,6 @@ def profile(root, card, row, title, hint):
             elif row["source"] == "vless":
                 vless_file(root, card, row)
             else:
-                local_file(root, card, row)
+                local_file(root, card, row, mobile=action == "mobile")
         except ui.ERRORS as exc:
             note = ui.paint(ui.message(exc), "31")

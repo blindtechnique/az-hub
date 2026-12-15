@@ -1,0 +1,29 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub backup, schedules and confirmed recovery
+ConditionPathExists=/opt/antizapret-awg/bot.env
+
+[Service]
+StateDirectory=az-hub-audit
+Type=exec
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_archive.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+StateDirectory=az-hub-schedules
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/opt/antizapret-awg /run /var/backups -/etc/az-hub -/etc/antizapret-vless -/etc/amnezia/amneziawg -/etc/openvpn -/root/antizapret/client -/var/lib/az-hub-hwid
+ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+RuntimeMaxSec=1800s
+TasksMax=96
+MemoryMax=512M
+LimitCORE=0

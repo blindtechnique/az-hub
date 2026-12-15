@@ -1,6 +1,7 @@
 """Telegram delivery of VLESS profiles, subscriptions and connection pages."""
 import asyncio
 import html
+import base64
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 from aiogram.types import FSInputFile
 from aiogram.exceptions import TelegramAPIError
 from bot_keyboard import back, kb
+from message_format import heading
 
 
 VL_PAGES = {"az": "AntiZapret", "both": "AntiZapret + полный VPN", "vpn": "Только полный VPN"}
@@ -54,7 +56,15 @@ def qr_png(value):
     return image.getvalue()
 
 
-async def send_link(message, field, label, value):
+async def send_result(message, field, label, result, key=None):
+    value = result[key or field]
+    png = result.get("qr") if field == "page" else result.get("_qr", {}).get(field)
+    if png:
+        return await send_link(message, field, label, value, png=png)
+    return await send_link(message, field, label, value)
+
+
+async def send_link(message, field, label, value, *, png=None):
     # Telegram keeps the copyable code span when the admin forwards the link.
     text = f"{html.escape(label)}\n<code>{html.escape(value)}</code>"
     if field == "page":
@@ -67,7 +77,7 @@ async def send_link(message, field, label, value):
     with tempfile.TemporaryDirectory() as td:
         path = Path(td, field + ".png")
         try:
-            path.write_bytes(await asyncio.to_thread(qr_png, value))
+            path.write_bytes(base64.b64decode(png, validate=True) if png else await asyncio.to_thread(qr_png, value))
         except (ImportError, OSError, ValueError):
             await message.answer("QR недоступен. Ссылка отправлена выше.")
         else:
@@ -112,7 +122,8 @@ class Downloads:
                 selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
                 value = ",".join(selected) + (":on" if mask & 8 else ":off")
                 nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
-                text = (name + " · " + ", ".join(VL_APPS[a] for a in selected)
+                text = (heading("📱", "Применить настройки выдачи?", name)
+                        + "\n\nПриложения · " + ", ".join(VL_APPS[a] for a in selected)
                         + "\nСкачивание JSON: " + ("разрешено" if mask & 8 else "запрещено")
                         + "\nПрежние ссылки на исключённые форматы перестанут работать.")
                 return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
@@ -120,7 +131,7 @@ class Downloads:
         for i, label in enumerate([*VL_APPS.values(), "Скачивание JSON"]):
             bit = 1 << i
             rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{current}-{mask ^ bit}:{name}")])
-        text = f"Выдача клиенту · {name}\nВыберите приложения, доступные по ссылке клиента."
+        text = heading("📱", "Приложения и JSON", name) + "\n\nВыберите приложения, доступные по ссылке клиента."
         if info.get("hwid"):
             text += "\nПривязка HWID допускает только Happ и закрывает скачивание JSON."
         if not mask & 7:
@@ -180,13 +191,13 @@ class Downloads:
         await send_document(message, f"{mode}-{name}.json", data[mode], f"{name} · {VL_PAGES[mode]}")
         field, label = ("link", "Полный VLESS") if mode == "vpn" else ("subscription", "Подписка AZ")
         if data.get(field):
-            await send_link(message, field, f"{name} · {label}", data[field])
+            await send_result(message, field, f"{name} · {label}", data)
 
     async def app_link(self, message, name, app, scope="az"):
         links = await self.call("subscriptions", name, "--app", app, "--access", scope)
         if not links.get(app):
             return False
-        await send_link(message, app, f"{name} · {VL_APPS[app]} · {VL_PAGES[scope]}", links[app])
+        await send_result(message, app, f"{name} · {VL_APPS[app]} · {VL_PAGES[scope]}", links)
         return True
 
     async def default(self, message, name):
@@ -202,7 +213,7 @@ class Downloads:
         if not links.get("happ"):
             return False
         label = "Happ · AntiZapret и полный VPN" if both else "Happ · только AntiZapret"
-        await send_link(message, "happ", f"{name} · {label}", links["happ"])
+        await send_result(message, "happ", f"{name} · {label}", links)
         return True
 
     async def xhttp(self, c, op, name, info=None, *, tls=False, parent=None):
@@ -217,7 +228,7 @@ class Downloads:
                 rows.extend([(label, f"vl:{key}:{name}")] for key, (label, _, _) in VL_XHTTP_LINKS.items())
             rows.extend([(label, f"vl:{key}:{name}")] for key, (label, _) in VL_XHTTP_FILES.items())
             rows = [[(label, action.replace("vl:", "vl:" + prefix, 1)) for label, action in row] for row in rows]
-            text = f"{title} · {name}"
+            text = heading("🔐", title, name)
             if not info.get("base"):
                 text += "\nДля подписок настройте HTTPS. Сейчас доступны файлы JSON."
             parent = parent or "vl:download:" + name
@@ -228,7 +239,7 @@ class Downloads:
             links = await self.call("subscriptions", name, flag, option, scope)
             if not links.get(target):
                 return await self.show(c, "Подписка XHTTP недоступна. Проверьте HTTPS и пул FakeDNS.", nav)
-            await send_link(c.message, target, f"{name} · {label} · {title}", links[target])
+            await send_result(c.message, target, f"{name} · {label} · {title}", links)
         else:
             _, target = VL_XHTTP_FILES[op]
             if target == "vpn":
@@ -315,11 +326,11 @@ class Downloads:
             links = await self.call("subscriptions", name, "--vpn-only")
             if not links.get("vpn"):
                 return await self.show(c, "Подписка недоступна. Проверьте HTTPS-адрес подписок.", nav)
-            await send_link(c.message, "vpn", f"{name} · Подписка · полный VPN", links["vpn"])
+            await send_result(c.message, "vpn", f"{name} · Подписка · полный VPN", links)
             return await finish_delivery(c.message, self.home)
         if op == "vpnlink":
             data = await self.call("export", name, *tcp_flags)
-            await send_link(c.message, "link", "Полный VPN · vless://", data["link"])
+            await send_result(c.message, "link", "Полный VPN · vless://", data)
             return await finish_delivery(c.message, self.home)
         if op in ("send", "sendvpn"):
             await self.export(c.message, name, "vpn" if op == "sendvpn" else "az", flags=tcp_flags)
@@ -335,5 +346,5 @@ class Downloads:
             label = {"v2rayng": "v2rayNG · AntiZapret",
                      "singbox": "sing-box · AntiZapret",
                      "v2rayng-tun": "v2rayNG · AntiZapret с TUN Xray"}[op]
-            await send_link(c.message, op, f"{name} · {label}", links[op])
+            await send_result(c.message, op, f"{name} · {label}", links)
             return await finish_delivery(c.message, self.home)

@@ -72,20 +72,30 @@ if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile �
 
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
+run "AZ Hub: установка изолированного бота" "$PY" tests/test_bot_installation.py
 run "Безопасная установка бота и DKMS" "$PY" tests/test_security122.py
 run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py
 run "Безопасное удаление AZ Hub" "$PY" tests/test_uninstall.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
+run "Мастер установки AZ Hub и проверка перед применением" "$PY" tests/test_install_wizard.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
+run "AZ Hub: настройки протоколов и списки через отдельную службу" "$PY" tests/test_bot_settings_service.py
+run "AZ Hub: проверка ревизии AntiZapret без установки" "$PY" tests/test_base_review.py
+run "AZ Hub: Доктор и обновления без root у бота" "$PY" tests/test_bot_maintenance.py
+run "AZ Hub: администраторы и персональные уведомления через отдельную службу" "$PY" tests/test_bot_admin_service.py
+run "AZ Hub: геолокация через отдельную службу" "$PY" tests/test_bot_geo_service.py
+run "AZ Hub: привилегированная служба компонентов" "$PY" tests/test_bot_component_service.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
 run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
 run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
+run "AZ Hub: формат сообщений и направления трафика" "$PY" tests/test_message_format.py
+run "AZ Hub: создание и отзыв профилей в Telegram" "$PY" tests/test_profile_actions.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
 run "AZ Hub: отдельная установка страницы и откат" "$PY" -u tests/test_page_setup.py
 run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_backup.py
@@ -209,6 +219,11 @@ run "AWG — выбор маскировки в боте" "$PY" tests/test_bot_t
 
 head_ "Бот"
 run "меню обфускации: предупреждение, фон, исход" "$PY" tests/test_bot_obfuscation.py
+run "AZ Hub: чтение реестра без прав root" "$PY" tests/test_registry_reader.py
+run "AZ Hub: подтверждение изменений через службу ограничений" "$PY" tests/test_bot_limits_service.py
+run "AZ Hub: архивы и расписания через отдельную службу" "$PY" tests/test_bot_archive_service.py
+run "AZ Hub: выдача конфигов и страницы через отдельную службу" "$PY" tests/test_bot_delivery_service.py
+run "AZ Hub: профили и устройства через отдельную службу" "$PY" tests/test_bot_profiles_service.py
 run "постраничный список клиентов"                "$PY" tests/test_bot_paging.py
 run "пояснение про «version 3.1» у слоя 3.0"      "$PY" tests/test_bot_v3_note.py
 

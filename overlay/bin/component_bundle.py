@@ -75,6 +75,7 @@ def build(root):
         "overlay/bin/*.sh",
         "overlay/obfuscation/*.py",
         "overlay/systemd/*.service",
+        "overlay/systemd/*.socket",
         "overlay/systemd/*.service.d/*.conf",
         "bot/hub_update.py",
         "bot/telegram_store.py",

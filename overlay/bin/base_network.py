@@ -62,9 +62,7 @@ def candidate(raw):
 
 
 def inspect():
-    ssh = os.environ.get("SSH_CONNECTION", "").split()
-    if ssh and (len(ssh) != 4 or ipaddress.ip_address(ssh[2]).version != 4):
-        raise ValueError("AntiZapret отключает IPv6. Войдите по IPv4 перед установкой базы.")
+    ssh, routes = guard.check_base_access()
     path = guard.INTERFACES
     conflicts = list(guard.inet6_stanzas(path))
     if not conflicts:
@@ -75,7 +73,6 @@ def inspect():
         raise ValueError(MANUAL)
     raw = path.read_bytes()
     name, address, fixed = candidate(raw)
-    routes = json.loads(guard.run("ip", "-j", "-4", "route", "show", "default"))
     links = json.loads(guard.run("ip", "-j", "-4", "addr", "show", "dev", name))
     if (len(routes) != 1 or routes[0].get("dev") != name or
             not any(a.get("local") == address for link in links for a in link.get("addr_info", [])) or

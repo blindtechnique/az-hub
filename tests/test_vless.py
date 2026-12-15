@@ -653,6 +653,28 @@ class Profiles(unittest.TestCase):
             m.FEED.write_text(json.dumps(data))
             self.assertEqual(m.subscriptions(c, "alice", vpn_only=True), {})
 
+    def test_pre_split_subscription_paths(self):
+        # Fixed vectors from the previous manager, using only fixture identifiers.
+        self.assertIn("subscription_links.py", m.FILES)
+        config = {"private": "fixture-key"}
+        user = {"token": "abc", "az": "id1", "vpn": "id2"}
+        az = "/happ-20eb2c7acca9b8a1803ecf69476f49eceb07f81f6aa700b8430f64d798e7f52b"
+        both = "/happ-a12d9bf39e91df3db76835d303c9821b028b4fd003cf8c5d6ade86d6d56cab2a"
+        self.assertEqual(m.happ_az_path(config, user), az)
+        self.assertEqual(m.mobile_path(config, user, "happ"), both)
+        self.assertEqual(m.mobile_path(config, user, "page-az"),
+                         "/138a48f3bb1b026297d6355723805a02a91e80b6732661a50488cd2c8a096145")
+        config["subscription_key"] = "new-key"
+        user["legacy_links"] = {"happ-az": az.removeprefix("/happ-")}
+        self.assertEqual(m.happ_az_path(config, user), az)
+        self.assertNotIn(m.mobile_path(config, user, "happ"), (az, both))
+
+    def test_access_policy_ships_with_manager(self):
+        self.assertIn("access_policy.py", m.FILES)
+        self.assertEqual(m.parse_limit("1,5"), 1536 * 1024**2)
+        with self.assertRaises(ValueError):
+            m.parse_limit("5MB extra")
+
     def test_quota_baseline_restart_and_renewal(self):
         c, u = self.c, self.u
         self.assertEqual(m.parse_limit("0,5"), 512 * 1024**2)
@@ -1943,7 +1965,7 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(call.await_args_list[2].args, ("confirm", nonce, "42"))
                 text, menu = show.await_args.args[1:]
                 self.assertIn("Изменения сохранены", text)
-                self.assertIn("2030-01-01", text)
+                self.assertIn("📅 До 01.01.2030 00:00 UTC", text)
                 self.assertIn("Расход лимита", text)
                 self.assertEqual(menu.inline_keyboard[-1][0].callback_data, "hub:card:merged")
                 self.assertIn("vl:download:alice", [b.callback_data for r in menu.inline_keyboard for b in r])

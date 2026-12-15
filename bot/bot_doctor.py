@@ -1,5 +1,6 @@
 """Telegram reports and navigation for the general Doctor and VLESS Fake IP probe."""
 import bot_jobs
+import os
 import html
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import secrets
 import time
 
 from bot_keyboard import back, kb
+from message_format import heading, utc
 
 DOCTOR = "/usr/local/bin/awg-doctor"
 SELFTEST = "/opt/antizapret-awg/awg-selftest.py"
@@ -27,28 +29,35 @@ def render_doctor(out: str, err: str = "") -> str:
         msg = (err or out or "").strip() or "не удалось получить результат"
         return f"🩺 <b>Диагностика</b>\n\n{html.escape(msg[:1500])}"
 
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+        return heading("🩺", "Диагностика") + "\n\nНе удалось прочитать отчёт."
     icon = {"OK": "🟢", "FAIL": "🔴", "WARN": "🟡", "INFO": "ℹ️"}
-    lines, first = [], True
-    for ch in data.get("checks", []):
-        st, text = ch.get("status", ""), html.escape(ch.get("text", ""))
+    lines = []
+    counts = dict.fromkeys(("OK", "FAIL", "WARN"), 0)
+    for ch in data["checks"]:
+        if not isinstance(ch, dict):
+            continue
+        st, text = str(ch.get("status", "")), str(ch.get("text", ""))
+        if st in counts:
+            counts[st] += 1
         if st == "SECTION":
-            lines.append(("" if first else "\n") + f"<b>{text}</b>")
-            first = False
+            lines.append(("\n" if lines else "") + "<b>" + html.escape(text) + "</b>")
         else:
-            lines.append(f"{icon.get(st, '•')} {text}")
+            lines.append(f"{icon.get(st, '•')} {html.escape(text)}")
 
-    problems = data.get("problems", 0)
-    total = sum(1 for ch in data.get("checks", []) if ch.get("status") in ("OK", "FAIL", "WARN"))
-    warns = sum(1 for ch in data.get("checks", []) if ch.get("status") == "WARN")
+    problems = data.get("problems")
+    problems = max(counts["FAIL"], problems if type(problems) is int else 0)
+    total = sum(counts.values())
+    warns = counts["WARN"]
     if problems:
-        tail = f"🔴 <b>Проблем: {problems}</b> из {total} проверок"
+        tail = f"🔴 <b>Проблемы</b> · {problems}" + (f" из {total}" if total >= problems else "")
     elif warns:
         tail = f"🟡 <b>Есть замечания</b> · {warns}"
     elif not total:
-        tail = "Нет активных проверок."
+        tail = "⚪ Нет активных проверок."
     else:
         tail = f"🟢 <b>Всё в порядке</b> · пройдено проверок {total}"
-    return "🩺 <b>Диагностика</b>\n" + tail + "\n\n" + "\n".join(lines)
+    return heading("🩺", "Диагностика") + "\n" + tail + "\n\n" + "\n".join(lines)
 
 
 # Paging must never repeat a deep probe. Keep only recent reports in memory.
@@ -112,7 +121,7 @@ def doctor_view(token, index):
 
 def doctor_report(chat, body, rows):
     pages = doctor_pages(body)
-    stamp = time.strftime("%H:%M:%S")
+    stamp = utc(time.time())
     if len(pages) == 1 and not any(action == "vl:probe:report" for row in rows for _, action in row):
         return pages[0] + f"\n\n<i>проверено {stamp}</i>", kb(rows)
     now = time.monotonic()
@@ -153,14 +162,39 @@ def render_selftest(out: str) -> str:
             body.append("   <i>" + html.escape(s) + "</i>")
     if not body:
         body = ["клиентских конфигов не найдено"]
-    return "📄 <b>Проверка выдаваемых конфигов</b>\n\n" + "\n".join(body)
+    return heading("📄", "Проверка выдаваемых конфигов") + "\n\n" + "\n".join(body)
+
+
+def available(key, path):
+    if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
+        import registry_reader
+        return registry_reader.features().get(key, False)
+    return Path(path).is_file()
+
+
+async def diagnose(run, op, command, timeout=180, domain=""):
+    if os.environ.get("AZ_HUB_BOT_ISOLATED") != "1":
+        return await bot_jobs.diagnose(run, command, **({} if timeout == 180 else {"timeout": timeout}))
+    import bot_admins
+    import registry_reader
+    actor = bot_admins.request_actor()
+    if actor:
+        try:
+            result = await bot_jobs.diagnose(
+                registry_reader.exchange, "/run/az-hub-bot-ipc/doctor.sock",
+                dict(actor=actor, op=op, domain=domain), 255)
+            if actor == bot_admins.request_actor():
+                return 0, result["text"] if op == "selftest" else json.dumps(result), ""
+        except (OSError, ValueError, KeyError):
+            pass
+    return 1, "", "Не удалось получить отчёт. Проверьте права и службу диагностики."
 
 
 async def overview(c, action, *, run, show, standalone, python, vless_path):
     deep = action == "doctor:deep"
     if action == "doctor:selftest":
         await show(c, "🩺 Проверяю выдаваемые конфиги…", kb([back()]))
-        _, out, err = await bot_jobs.diagnose(run, [python, SELFTEST, "--all"], timeout=120)
+        _, out, err = await diagnose(run, "selftest", [python, SELFTEST, "--all"], timeout=120)
         body = render_selftest(out or err)
     else:
         await show(c, "🩺 Проверяю связность…" +
@@ -169,14 +203,14 @@ async def overview(c, action, *, run, show, standalone, python, vless_path):
         command = [DOCTOR, "--json"]
         if deep:
             command.append("--deep")
-        _, out, err = await bot_jobs.diagnose(run, command, timeout=240)
+        _, out, err = await diagnose(run, "deep" if deep else "run", command, timeout=240)
         body = render_doctor(out, err)
     rows = [[("🔄 Ещё раз", action)]]
     if action != "doctor:deep" and not standalone:
         rows.append([("🔬 Глубокая проверка", "doctor:deep")])
-    if action != "doctor:selftest" and not standalone and Path(SELFTEST).is_file():
+    if action != "doctor:selftest" and not standalone and available("selftest", SELFTEST):
         rows.append([("📄 Проверить конфиги клиентов", "doctor:selftest")])
-    if Path(vless_path).is_file():
+    if available("vless", vless_path):
         rows.append([("Проверить Fake IP VLESS", "vl:probe:report")])
     rows.append(back())
     return await show(c, *doctor_report(c.message.chat.id, body, rows))
@@ -192,7 +226,7 @@ async def vless_menu(c, state, op, *, probe_state, run, show, target="vl:menu", 
             await state.update_data(probe_back=destination)
         return await show(c, "Введите домен из своего списка AntiZapret. Проверим выдачу Fake IP и соединение по TCP 443.",
                           kb([back(destination)]))
-    _, out, err = await bot_jobs.diagnose(run, [DOCTOR, "--vless-only", "--json"])
+    _, out, err = await diagnose(run, "vless", [DOCTOR, "--vless-only", "--json"])
     rows = [[("Проверить Fake IP", "vl:probe")], back(target)]
     return await show(c, *doctor_report(c.message.chat.id, render_doctor(out, err), rows))
 
@@ -206,7 +240,7 @@ async def probe_input(m, state, *, run):
         return await m.answer("Введите только домен, например youtube.com", reply_markup=nav)
     await state.clear()
     command = [DOCTOR, "--vless-only", "--json", "--vless-domain", domain]
-    _, out, err = await bot_jobs.diagnose(run, command)
-    text, nav = doctor_report(m.chat.id, f"<b>{domain}</b> · TCP 443\n" + render_doctor(out, err),
+    _, out, err = await diagnose(run, "probe", command, domain=domain)
+    text, nav = doctor_report(m.chat.id, heading("🌐", domain, "TCP 443") + "\n" + render_doctor(out, err),
                               [back(destination)])
     await m.answer(text, parse_mode="HTML", reply_markup=nav)

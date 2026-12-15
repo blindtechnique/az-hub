@@ -107,11 +107,11 @@ cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
 </details>
 <details>
 <summary>У меня чистый VPS</summary>
-<div class="inside"><p>Рекомендуем Ubuntu 24.04 amd64. Проверьте доступ по IPv4 и к консоли хостера. Базовый установщик меняет сеть и отключает IPv6. Полного автоматического отката нет.</p>
-<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
+<div class="inside"><p>Сначала проверьте SSH по IPv4 и доступ к консоли хостера. AntiZapret отключает IPv6 и может автоматически перезагрузить VPS. Команда ниже скачивает AZ Hub и проверяет сервер до установки базы.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git python3 &amp;&amp;
 git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &amp;&amp;
-cd /root/az-hub &amp;&amp; bash install.sh --install-base</code></pre></div>
-<p>Проверьте вход по SSH во второй сессии, перезагрузите сервер и подключитесь заново. Затем запустите мастер AZ Hub.</p>
+cd /root/az-hub &amp;&amp; bash install.sh --check-base</code></pre></div>
+<p>При ошибке остановитесь и проверьте сеть. Если конфликтов нет, следуйте <a href="https://github.com/GubernievS/AntiZapret-VPN#readme">штатной инструкции AntiZapret</a>. Для AWG включите WireGuard. После перезагрузки проверьте SSH и работу базы, затем запустите мастер AZ Hub.</p>
 <div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
 </div>
 </details>
@@ -132,19 +132,19 @@ cd /root/az-hub &amp;&amp; bash install.sh --recover</code></pre></div>
 <div class="grid">
 <article class="tile"><small>01 / Клиент</small><h3>Создайте карточку</h3><p>В боте или в меню <code>az-hub</code> откройте «Клиенты». Выберите постоянный или временный доступ и задайте имя.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md">Клиенты и устройства →</a></article>
 <article class="tile"><small>02 / Профиль</small><h3>Выберите протокол</h3><p>Для выбранных сайтов используйте AntiZapret. Для всего трафика выберите полный VPN. Укажите срок и общую квоту при необходимости.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/how-it-works.md">Сравнение режимов →</a></article>
-<article class="tile"><small>03 / Ссылка</small><h3>Передайте настройки</h3><p>Если включена страница подключения, проверьте доступные приложения и отправьте личную ссылку. Без страницы передайте конфиг через бота.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/hub/README.md">Права на файлы и QR →</a></article>
+<article class="tile"><small>03 / Ссылка</small><h3>Передайте настройки</h3><p>Если включена страница подключения, проверьте доступные приложения и отправьте личную ссылку. Без страницы передайте конфиг через бота.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients-reference.md">Права на файлы и QR →</a></article>
 </div>
 </section>
 <section id="guides">
 <p class="kicker">Справочник</p><h2>Работа с сервером</h2>
 <div class="grid">
 <article class="tile"><h3>Настройка</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md">Установка и порты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/awg.md">AmneziaWG</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md">VLESS и домен</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/adminpanel.md">Совместимость с AdminPanelAZ</a></article>
-<article class="tile"><h3>Управление</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/console.md">Консоль az-hub</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/commands.md">Команды CLI</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/operations.md">Статистика и диагностика</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md">Бэкапы по расписанию</a><a href="https://github.com/blindtechnique/az-hub/blob/main/hub/README.md#нагрузка-на-сервер">Скорость и нагрузка</a></article>
+<article class="tile"><h3>Управление</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/console.md">Консоль az-hub</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/commands.md">Команды CLI</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/operations.md">Статистика и диагностика</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md">Бэкапы по расписанию</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients-reference.md#нагрузка-на-сервер">Скорость и нагрузка</a></article>
 <article class="tile"><h3>Обслуживание</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md">Безопасное обновление</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md#если-исходный-vps-потерян">Восстановление на новом VPS</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/development.md">Разработка и тесты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/README.md">Все руководства</a></article>
 </div>
 </section>
 </main>
-<footer><span>AZ Hub · GPLv3</span><a href="#top">Наверх ↑</a></footer>
+<footer><span>AZ Hub · GPLv3</span><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/quick-start-en.md" lang="en">English quick start</a><a href="#top">Наверх ↑</a></footer>
 <script>
 const gallery=document.querySelector('.switch')
 gallery.hidden=false

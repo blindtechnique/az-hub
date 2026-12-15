@@ -110,32 +110,43 @@ def stream(src, dst, digest, size):
         size -= len(block)
 
 
+def encrypt_file(packed, tmp):
+    """Seal the original tar bytes, preserving native AntiZapret compatibility."""
+    secret = os.environ.get("BACKUP_PASS", "")
+    require(secret.strip() and not any(c in secret for c in "\r\n\0"), "Проверьте пароль")
+    salt = os.urandom(32)
+    digest = mac(salt)
+    body = Path(tmp) / "body"
+    cipher(packed, body, False)
+    ready = Path(tmp) / "sealed"
+    with body.open("rb") as src, ready.open("wb") as dst:
+        dst.write(MAGIC + salt)
+        stream(src, dst, digest, body.stat().st_size)
+        dst.write(digest.digest())
+    ready.chmod(0o600)
+    return ready
+
+
 def publish(stage, output, encrypt):
     """Publish only a complete file, on the destination filesystem."""
-    target = Path(str(output) + ".enc") if encrypt else output
-    require(encrypt or target.suffix != ".enc", "Для .enc укажите --encrypt")
-    if encrypt:
-        require(not output.exists(), "По этому пути уже есть открытый архив. Выберите другое имя.")
+    require(encrypt and os.environ.get("BACKUP_PASS"), "Нужен пароль архива")
+    target = output if output.suffix == ".enc" else Path(str(output) + ".enc")
+    require(not output.exists() and not output.is_symlink() and not target.exists() and not target.is_symlink(),
+            "Выберите новое имя архива")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         packed = Path(tmp) / "packed"
         run("tar", "-czf", packed, "-C", stage, ".")
         run("tar", "-tzf", packed, stdout=subprocess.DEVNULL)
-        ready = packed
-        if encrypt:
-            salt = os.urandom(32)
-            digest = mac(salt)
-            body = Path(tmp) / "body"
-            cipher(packed, body, False)
-            ready = Path(tmp) / "sealed"
-            with body.open("rb") as src, ready.open("wb") as dst:
-                dst.write(MAGIC + salt)
-                stream(src, dst, digest, body.stat().st_size)
-                dst.write(digest.digest())
+        ready = encrypt_file(packed, tmp)
         ready.chmod(0o600)
         with ready.open("rb") as f:
             os.fsync(f.fileno())
         os.replace(ready, target)
     return target
+
+
+def encrypted_name(file):
+    return file.name.endswith((".enc", ".enc.tar.gz"))
 
 
 def decrypt(file, tmp):
@@ -194,7 +205,7 @@ def unpack(file, folder, trusted_key=None, *, project=PROJECT, roots=ROOTS):
     seen = set()
     total = 0
     with tempfile.TemporaryDirectory() as work:
-        if file.suffix == ".enc":
+        if encrypted_name(file):
             try:
                 file = decrypt(file, Path(work))
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -819,6 +830,7 @@ def main():
             require(not (args.etc / ".restore-in-progress").exists(),
                     "Сначала завершите прерванное восстановление")
             snapshot(folder, args.etc, args.dest)
+            require(os.environ.get("BACKUP_PASS"), "Нужен пароль архива")
             if args.for_update:
                 require(not args.telegram, "Копия для отката доступна только локально")
                 import awg_rollback
@@ -841,7 +853,7 @@ def main():
             clients(probe, services)
             exports(probe / CLIENTS, args.dest, "--check-profiles" if args.for_update else "--check-tree")
             seal(folder, key)
-            print(publish(folder, output, args.encrypt or bool(os.environ.get("BACKUP_PASS"))))
+            print(publish(folder, output, True))
         else:
             unpack(args.file, folder, key if args.telegram else None)
             os.environ.pop("BACKUP_PASS", None)

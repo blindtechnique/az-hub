@@ -150,9 +150,18 @@ class Plan:
                 self.units[name] = str(path)
 
     def common(self):
+        import az_bot_runtime
+        for name in az_bot_runtime.UNITS:
+            self.unit(name, (SRC / "overlay/systemd" / name).read_bytes())
         for path in sorted((SRC / "bot").glob("awg-*.*")):
             if path.suffix in (".service", ".timer"):
-                self.unit(path.name, path.read_bytes())
+                current = SYSTEM / path.name
+                if path.name == "awg-bot.service" and current.is_file():
+                    require(az_bot_runtime.matches(path.read_text(), current.read_text()),
+                            f"Проверьте изменённую службу {current}")
+                    self.unit(path.name, current.read_bytes())
+                else:
+                    self.unit(path.name, path.read_bytes())
         for ext, text in az_access.timer_units().items():
             self.unit(az_access.UNIT + "." + ext, text)
         for ext, text in zip((".service", ".timer"), safe_update.recovery_units()):
@@ -166,7 +175,7 @@ class Plan:
             self.add(speed.HOOK, speed.CLIENT)
         else:
             self.add(speed.HOOK)
-        self.unit(speed.UNIT + ".socket", speed.LISTENER)
+        self.unit(speed.UNIT + ".socket", speed.LISTENER, speed.OLD_LISTENER)
         self.unit(speed.UNIT + "@.service", speed.WORKER)
 
     def exports(self, folder, service, server):
@@ -440,15 +449,18 @@ HOOK = ("\n# AntiZapret-AWG: самовосстановление слоя Amnez
 CUSTOM = Path("/root/antizapret/custom-up.sh")
 
 
-def verify(folder):
+def verify(folder, password=""):
+    import az_stock
     import restore_guide
     receipt = folder / "restore.txt"
     hashes = [stamp(receipt)]
     for name, digest, count in restore_guide.read(receipt).values():
         path = folder / name
         require(count == 1 and stamp(path) == digest, f"Не совпала SHA256 {name}")
-        with tarfile.open(path, "r:gz") as archive:
-            require(archive.next() is not None, "Пустой архив " + name)
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = az_stock.open_stock(path, Path(tmp), password)
+            with tarfile.open(plain, "r:gz") as archive:
+                require(archive.next() is not None, "Пустой архив " + name)
         hashes.append(digest)
     return hashes
 
@@ -702,15 +714,16 @@ def main(args):
     az_stock.private_directory(STORE)
     check_filesystem(plan)
     try:
-        folder = backup.bundle(hub)
+        password = az_stock.password()
+        folder = backup.bundle(hub, password)
     except backup.BackupBusy as exc:
         raise ValueError("Штатная копия занята. Повторите после завершения операции AntiZapret.") from exc
-    hashes = verify(folder)
+    hashes = verify(folder, password)
     print("Оба архива проверены. Скопируйте комплект за пределы сервера до подтверждения.")
     if not confirm(CONFIRM):
         print("Удаление отменено. Резервные копии сохранены.")
         return
-    require(verify(folder) == hashes, "Изменились архивы или инструкция")
+    require(verify(folder, password) == hashes, "Изменились архивы или инструкция")
     require(vars(discover(hub)) == vars(plan), "План изменился. Просмотрите его заново")
     stage = Path(tempfile.mkdtemp(prefix=".uninstall-", dir=STORE))
     apply(plan, stage, hub)

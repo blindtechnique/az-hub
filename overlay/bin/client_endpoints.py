@@ -29,6 +29,22 @@ def validate(value):
 
 
 def ask(version, current, shared):
+    import az_prompt
+    if az_prompt.interactive():
+        choices = {"keep": "Оставить · " + (current or "из AntiZapret"),
+                   "base": "Брать адрес из AntiZapret", "custom": "Указать домен или IPv4"}
+        if shared:
+            choices["shared"] = "Как у AWG 2.0 · " + shared
+        selected = az_prompt.select_value(f"Адрес подключения AWG {version}", choices, "keep",
+                                          "Для новых конфигов обоих режимов.", labels=choices.values())
+        if selected != "custom":
+            return {"keep": current, "base": "", "shared": shared}[selected]
+        while True:
+            try:
+                return validate(az_prompt.field("Домен или IPv4 без порта") or current)
+            except ValueError as exc:
+                print(exc)
+
     print(f"\nAWG {version}. Адрес подключения для новых конфигов (оба режима).")
     print("  Enter   оставить текущий выбор — " + (current or "из AntiZapret"))
     print("  1       всегда брать адрес из AntiZapret")
