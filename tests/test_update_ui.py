@@ -151,8 +151,8 @@ class UpdateUI(unittest.TestCase):
             b.archives._pending_restore[22] = dict(tmp=tmp, timer=asyncio.get_running_loop().call_later(90, lambda: None))
 
             async def make(kind):
-                path = self.root / (kind + ".tar.gz")
-                path.write_bytes(b"fixture")
+                path = self.root / (kind + ".tar.gz.enc")
+                path.write_bytes(b"AWG-ENC-1\nfixture")
                 return path, "a" * 64
 
             async def send(uid, file, **kwargs):

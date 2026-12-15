@@ -1189,4 +1189,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+    # -I omits the script directory. Load the installed audit module before dispatch.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     raise SystemExit(main())

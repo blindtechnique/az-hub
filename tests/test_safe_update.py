@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import subprocess
 import sys
@@ -47,7 +48,7 @@ class Update(unittest.TestCase):
                                     verify_live=lambda *args: self.calls.append("live")),
                      patch.dict(os.environ, AWG_REPO_BRANCH="beta", BACKUP_PASS="", AWG_LOCK=str(self.root / "lock"),
                                 AWG_UPDATE_RESULT=str(self.root / "result.json"),
-                                AWG_BACKUP_DIR=str(self.root)), patch.object(os, "geteuid", return_value=0)):
+                                AWG_BACKUP_DIR=str(self.root)), patch.object(su, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0}))):
             mock.start()
             self.addCleanup(mock.stop)
         su.ETC.mkdir()

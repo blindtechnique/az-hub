@@ -65,6 +65,8 @@ cp -a "$W/etc-orig/." /etc/ 2>/dev/null || true
 mkdir -p /etc/amnezia/amneziawg /etc/systemd/system /etc/wireguard          /root/antizapret /opt/antizapret-awg /usr/local/bin
 
 AWG=/etc/amnezia/amneziawg
+printf '[Interface]\nAddress = 10.29.8.1/24\n' > /etc/wireguard/antizapret.conf
+printf '[Interface]\nAddress = 10.28.8.1/24\n' > /etc/wireguard/vpn.conf
 export AWG_DIR="$AWG"
 mkdir -p "$AWG" /opt/antizapret-awg/clients/antizapret /opt/antizapret-awg/clients/vpn
 

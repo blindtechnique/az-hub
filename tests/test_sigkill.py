@@ -6,6 +6,7 @@ Run the systemd variant on a disposable Linux runner as root.
 """
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import signal
 import subprocess
@@ -39,7 +40,7 @@ def resume(root):
     try:
         # Mirror the non-root fixture only in the isolated unit test.
         from unittest.mock import patch
-        with patch.object(os, "geteuid", return_value=0):
+        with patch.object(su, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})):
             su.main("--automatic")
     except su.UpdateFailure as exc:
         if exc.code != 2:

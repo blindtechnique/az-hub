@@ -1123,7 +1123,7 @@ awg_layer() {
     [ -z "${CLI_MTU3:-}" ] || options3+=(--mtu3 "$CLI_MTU3")
     local expect_fresh=0
     if [ "$PLAN" = 0 ] && [ "$RESUMING" = 0 ] && { [ -n "${PENDING_STATE:-}" ] || ! layer_installed; }; then
-        exec 9>/run/az-hub-first-awg.lock
+        { exec 9>/run/az-hub-first-awg.lock; } || return 2
         flock -n 9 || { log "Установка AWG ещё выполняется."; return 2; }
         expect_fresh=1
     fi
@@ -1161,7 +1161,7 @@ awg_layer() {
     report_stage save ok
     if [ "$expect_fresh" = 1 ] || [ "$RESUMING" = 1 ]; then
         rm -f -- "$FIRST_RECORD"
-        exec 9>&-
+        { exec 9>&-; } || return 2
     fi
     if [ -t 0 ]; then
         report_stage address
@@ -1466,7 +1466,7 @@ resume_first_awg() {
         return 2
     }
     # Keep a second invocation out until the pending state has been published.
-    exec 9>/run/az-hub-first-awg.lock
+    { exec 9>/run/az-hub-first-awg.lock; } || return 2
     flock -n 9 || { log "Установка AWG ещё выполняется."; return 2; }
     [ -f "$FIRST_RECORD" ] || return 2
     FINAL_STATE="$STATE"
@@ -1478,7 +1478,7 @@ resume_first_awg() {
     [ "$rc" = 0 ] || return 2
     CLI_COOKIES="${opts%%:*}"; vless="${opts#*:}"
     RESUMING=1
-    if grep -qx "AWG_BOT_INSTALL='1'" "$STATE" && [ -z "$(bot_prev AWG_BOT_TOKEN)" ]; then
+    if grep -q "^AWG_BOT_INSTALL='1'$" "$STATE" && [ -z "$(bot_prev AWG_BOT_TOKEN)" ]; then
         ask_valid CLI_BOT_TOKEN "  › Токен @BotFather · ввод скрыт  " '^[0-9]+:[A-Za-z0-9_-]+$' "Проверьте токен Telegram."
     fi
     awg_layer

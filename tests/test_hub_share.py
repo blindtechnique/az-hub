@@ -57,6 +57,28 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_page_only_cli_confirms_share_and_records_audit(self):
+        import sqlite3
+        from contextlib import closing
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "vless"), *sys.path]):
+            import page_setup
+        tools = self.root / "opt/antizapret-awg"
+        tools.mkdir(parents=True, exist_ok=True)
+        for path, (data, _) in page_setup.files({"managed": False}).items():
+            if path.parent == page_setup.TOOLS:
+                (tools / path.name).write_bytes(data)
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        cli = [sys.executable, "-IB", tools / "az_clients.py", "--root", self.root]
+        options = json.loads(subprocess.check_output([*cli, "options", self.id]))["options"]
+        self.assertTrue(options)
+        cmd = [*cli, "share", self.id, ",".join(options)]
+        token = json.loads(subprocess.check_output(cmd))["confirm"]
+        result = json.loads(subprocess.check_output([*cmd, "--confirm", token]))
+        self.assertEqual(result["url"], self.call("link")["url"])
+        with closing(sqlite3.connect(self.root / "var/lib/az-hub-audit/actions.db")) as db:
+            self.assertEqual(db.execute("SELECT actor,action,status FROM actions").fetchall(),
+                             [(0, "share", "ok")])
+
     def test_console_page_address_and_export_policy(self):
         import az_console as ui
         import az_console_delivery as delivery

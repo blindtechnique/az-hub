@@ -188,7 +188,7 @@ def deploy(stack, dest, bindir):
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
+        "awg_archive.py", "awg_rollback.py", "az_bot_runtime.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
         "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
