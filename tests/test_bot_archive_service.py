@@ -54,7 +54,9 @@ class ArchiveService(unittest.TestCase):
             return 0, self.description, ""
         name = "backup" if "stock-backup" in cmd else "hub"
         self.assertTrue(password)
-        dest = self.store / (name+"-example.tar.gz.enc")
+        store = (Path(cmd[-1]) if "--outgoing" in cmd else
+                 Path(cmd[-1]).parent if cmd[-1].endswith(".tar.gz") else self.store)
+        dest = store / (name+"-example.tar.gz.enc")
         dest.write_bytes(core.MAGIC + name.encode())
         return 0, f"SHA256 {worker.checksum(dest)}\n{dest}", ""
 
@@ -189,13 +191,55 @@ class ArchiveService(unittest.TestCase):
                 self.make(42, "plan", "hub", sizes={"hub":4}).execute(server)
         self.assertFalse(self.commands)
 
+    def test_explicit_vps_buttons_in_isolated_menu(self):
+        from types import SimpleNamespace
+        def rpc(actor, op, kind="", arg="", **kwargs):
+            kwargs.pop("directory", None)
+            return self.exchange(actor, op, kind, arg, **kwargs)
+        for uid in (43,42,44):
+            event = SimpleNamespace(from_user=SimpleNamespace(id=uid))
+            archives = bridge.IsolatedArchives(bot=AsyncMock(), run=None, show=AsyncMock(), component_bundle=None,
+                versions=None, private_admin=lambda _: True, standalone_vless=None, client_lock=None,
+                manager=lambda actor: actor in (42,44), available=lambda: True)
+            with (patch.object(bridge.bot_admins,"request_actor",return_value=uid),
+                  patch.object(bridge,"call",rpc), patch.object(bridge.backup_restore,"kb",lambda rows: rows)):
+                asyncio.run(archives.archive_menu(event,"archive:save"))
+                menu = str(archives.show.await_args.args[2])
+                self.assertIn("archive:both",menu)
+                for action, prefix in (("archive:store-stock","backup"),("archive:create","hub")):
+                    self.assertEqual(action in menu, uid != 43)
+                    asyncio.run(archives.archive_menu(event, action))
+                    result = archives.show.await_args.args[1]
+                    self.assertEqual(prefix+"-example.tar.gz.enc" in result, uid != 43)
+                    if uid == 43:
+                        self.assertFalse(self.commands)
+
+    def test_disconnected_telegram_and_revoked_store(self):
+        for kind in ("stock","hub"):
+            with patch.object(core, "send_header", side_effect=BrokenPipeError), self.assertRaises(BrokenPipeError):
+                self.exchange(43, "make", kind)
+            arg = Path(self.commands[-1][-1])
+            self.assertFalse((arg if kind == "stock" else arg.parent).exists())
+        job = self.make(44,"make","hub","store")
+        self.roles.unlink()
+        with self.assertRaises(PermissionError):
+            job.authorize()
+        self.assertFalse(list(self.store.glob("*.enc")))
+
     def test_roles_and_schedules(self):
         for uid in (42,43,44):
             for kind in ("stock","hub"):
                 res = self.exchange(uid, "make", kind)
-                self.assertTrue((self.store / res["name"]).is_file())
+                self.assertFalse((self.store / res["name"]).exists())
+                arg = Path(self.commands[-1][-1])
+                self.assertFalse((arg if kind == "stock" else arg.parent).exists())
             self.exchange(uid, "schedule", "personal", "weekly")
-        self.exchange(43, "make", "hub", "store")
+        for kind in ("stock","hub"):
+            with self.assertRaises(PermissionError):
+                self.exchange(43, "make", kind, "store")
+            for uid in (42,44):
+                res = self.exchange(uid, "make", kind, "store")
+                self.assertTrue((self.store / res["name"]).is_file())
         for uid in (42,44):
             self.exchange(uid, "schedule", "vps", "monthly")
             self.exchange(uid, "schedule", "report", "both")

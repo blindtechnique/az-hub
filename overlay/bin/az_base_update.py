@@ -13,6 +13,8 @@ import time
 
 OLD = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 NEW = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
+ROUTE_WARNING = ("⚠️ Ручное обновление AntiZapret может нарушить маршрутизацию. "
+                 "Сохраните прежние подсети CLIENT IP и FAKE IP и настройки WARP.")
 HOME = Path("/opt/antizapret-awg")
 STATE = Path("var/lib/az-hub-base-update")
 WATCH = "az-hub-base-recover.service"
@@ -153,6 +155,11 @@ def inspect(root):
 
 
 def plan(root):
+    stamp, lines = _plan(root)
+    return stamp, [*lines, ROUTE_WARNING]
+
+
+def _plan(root):
     if (root/STATE/"pending.json").exists():
         return None, ["Обновление не завершено. Проверьте результат восстановления."]
     try:
@@ -442,6 +449,7 @@ def cli(root, action):
         print(status(root))
         return
     check(not (root/STATE/"pending.json").exists(), "Проверьте az-hub --base-update status.")
+    print(ROUTE_WARNING)
     stamp, lines = inspect(root)[:2]
     print("\n".join(lines))
     if action == "apply" and stamp:

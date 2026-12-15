@@ -91,12 +91,19 @@ kmod() {  # kmod <ядро> <modinfo ок: 0|1> <собранные ядра ч�
       export STUB_KERNEL="$1" STUB_MODINFO_OK="$2" STUB_BUILT="${3:-}"
       ok()  { printf 'OK %s\n' "$*"; }
       bad() { printf 'BAD %s | %s\n' "$1" "${2:-}"; }
+      warn() { printf 'WARN %s\n' "$*"; }
       eval "$GEN"
       eval "$FN"
       check_kmod )
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
+mkdir -p "$S/sys/amneziawg"
+OUT="$(AZ_DOCTOR_ISOLATED=1 AWG_SYS_MODULE="$S/sys" kmod hidden-test-kernel 0)"
+[[ "$OUT" == "OK "*"загружен"* ]] || { echo "$OUT"; exit 1; }
+OUT="$(AZ_DOCTOR_ISOLATED=1 AWG_SYS_MODULE="$S/empty" kmod hidden-test-kernel 0)"
+[[ "$OUT" == "WARN "* ]] || { echo "$OUT"; exit 1; }
+
 head_ "1. Модуль под текущее ядро есть — ни слова о беде"
 OUT="$(kmod 7.0.0-38-generic 1 "7.0.0-38-generic")"
 case "$OUT" in

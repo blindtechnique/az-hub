@@ -312,7 +312,7 @@ check_next_kernel() {
         if [ ! -f "/lib/modules/$next/build/Makefile" ]; then
             apt-get install -y "linux-headers-$next" || err "Не установлены заголовки $next"
         fi
-        if [ ! -f "/lib/modules/$next/build/Makefile" ] || ! modinfo -k "$next" amneziawg >/dev/null 2>&1; then
+        if [ ! -f "/lib/modules/$next/build/Makefile" ] || ! python3 -IB "$OVERLAY/bin/az_kmod.py" --prepare "$next"; then
             err "Не перезагружай сервер в $next до проверки заголовков и сборки amneziawg (dkms status)."
             kernel_warning=1
         fi
@@ -324,6 +324,7 @@ audit_kernel() {
     local os_id
     os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
     export NEEDRESTART_MODE=l
+    python3 -IB "$OVERLAY/bin/az_kmod.py" --install || return 1
     ensure_headers "$os_id"
     check_next_kernel
     if [ "$kernel_warning" = 1 ]; then
@@ -570,10 +571,10 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" "$OVERLAY/bin/az_base_update.py" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
-       "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/awg-selftest.py" \
+       "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/az_kmod.py" "$OVERLAY/bin/awg-selftest.py" \
        "$OVERLAY/bin/awg2-verify-profile.py" "$OVERLAY/bin/awg-doctor-deep.py" \
        "$OVERLAY/bin/awg-upstream-check.sh" "$DEST/" || {
         err "Не удалось скопировать исполняемые файлы слоя — установка/обновление остановлены"
@@ -1419,6 +1420,8 @@ main() {
             2)
                 if ! command -v awg >/dev/null || ! modinfo amneziawg >/dev/null 2>&1; then
                     install_awg
+                else
+                    python3 "$SIGPATCH" --install-dkms || return 1
                 fi
                 modprobe amneziawg ;;
             31) command -v awg >/dev/null || apt-get install -y amneziawg-tools || install_awg ;;
@@ -1482,6 +1485,7 @@ main() {
     # ── МИГРАЦИЯ старых режимов
     if [ "$MIGRATE" = 1 ]; then
         install_awg
+        python3 -IB "$OVERLAY/bin/az_kmod.py" --install || return 1
         deploy_overlay
         do_migrate
         return

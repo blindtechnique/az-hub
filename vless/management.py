@@ -168,6 +168,9 @@ def deploy(files, start_bot, existing):
                 ctl("restart", BOT)
             time.sleep(2)
             ctl("is-active", "--quiet", BOT)
+        if start_bot or restart:
+            import az_bot_runtime
+            az_bot_runtime.verify_frontend(DEST, [(p, data, mode) for p, (data, mode) in files.items()])
     except BaseException:
         # Undo unit changes while newly installed unit files still exist.
         # Schema changes are additive. Never roll live counters back to the snapshot.
@@ -265,6 +268,9 @@ def install(args, *, setup_speed=False):
         require(original == current and not (env in files and env.exists()),
                 "Настройки бота изменились. Повторите запуск")
         deploy(files, start, existing)
+        if start or existing:
+            import az_bot_envs
+            az_bot_envs.collect(DEST, bot_unit, BACKUPS)
     if DEST == Path("/opt/antizapret-awg"):
         if setup_speed and sp.run(["/usr/bin/python3", "-IB", DEST / "az_ovpn_speed.py", "--install"]).returncode:
             print("Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status.")

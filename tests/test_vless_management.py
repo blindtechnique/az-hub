@@ -21,7 +21,7 @@ class Tools(unittest.TestCase):
         sys.path.insert(0, str(m.ROOT / "overlay/bin"))
         import az_bot_runtime
         sys.path.pop(0)
-        for name, result in (("account", None), ("frontend", "frontend-" + "0"*64)):
+        for name, result in (("account", None), ("frontend", "frontend-" + "0"*64), ("verify_frontend", None)):
             mocked = patch.object(az_bot_runtime, name, return_value=result)
             mocked.start()
             self.addCleanup(mocked.stop)

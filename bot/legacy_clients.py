@@ -46,10 +46,15 @@ def clients_menu(versions, wg, ovpn, vless):
     return kb(rows)
 
 
-def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), mobile=False):
+def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), mobile=False, keenetic=False):
     rows = [
         [("ℹ️ Информация", detail or f"clinfo:{svc}:{name}")],
         [("📥 Скачать конфиг", f"cldl:{svc}:{name}")]]
+    if svc == "ovpn" and keenetic:
+        rows.append([("📡 Keenetic / Netcraze · AntiZapret UDP", f"clkn:{svc}:{name}")])
+    elif keenetic and (svc in SVC_TAG or svc == "vanilla"):
+        action = "clkv" if svc == "vanilla" and keenetic == "vpn" else "clkn"
+        rows.append([("📡 Keenetic / Netcraze · .conf", f"{action}:{svc}:{name}")])
     if mobile:
         rows.append([("📱 Мобильный профиль · MTU до 1280", f"clmob:{svc}:{name}")])
     rows.extend([button] for button in delivery)
@@ -115,11 +120,13 @@ async def menu(c, state, data, *, show, menu_buttons, read_list, titles, name_re
         return await show(c, heading("👤", name, services[svc]), client_menu(svc, name, delivery=delivery))
     if op == "clinfo":
         return await info(c, svc, name, data, f"cli:{svc}:{name}")
-    if op in ("cldl", "clmob"):
+    if op in ("cldl", "clmob", "clkn", "clkv"):
+        if op == "clkv" and svc != "vanilla":
+            return await show(c, "Откройте профиль WireGuard заново.", kb([back("clients:menu")]))
         if op == "clmob" and svc not in SVC_TAG:
             return await show(c, "Откройте профиль AWG заново.", kb([back("clients:menu")]))
         async with bot_jobs.activity(bot, c.message.chat.id):
-            options = {"mobile": True} if op == "clmob" else {}
+            options = {"clmob": {"mobile": True}, "clkn": {"keenetic": True}, "clkv": {"keenetic": "vpn"}}.get(op, {})
             if await send(c.message.chat.id, svc, name, **options) is False:
                 return
         return await vless_delivery.finish_delivery(c.message, home)

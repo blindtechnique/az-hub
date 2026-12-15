@@ -225,6 +225,62 @@ class Profiles(unittest.TestCase):
         self.assertEqual(self.apply("device-revoke",did)["device"], "")
         self.assertFalse(hub.load(self.path)[self.key]["devices"])
 
+    def test_router_certificate_uses_one_device_and_revokes_exact_serial(self):
+        access = hub.access_module()
+        pki = self.root/"etc/openvpn/easyrsa3/pki"
+        server = self.root/"etc/openvpn/server"
+        server.mkdir(parents=True)
+        (server/"antizapret-udp.conf").touch()
+        for rel in ("private/ca.key", "issued/antizapret-server.crt", "private/antizapret-server.key", "serial"):
+            (pki/rel).parent.mkdir(parents=True, exist_ok=True)
+            (pki/rel).write_text("fixture")
+        index = pki/"index.txt"
+        original = "V\t20990101000000Z\t\t01\tunknown\t/CN=antizapret-server\n"
+        index.write_text(original)
+        self.apply("device-limit", "1")
+        did = self.apply("device-add", "Keenetic")["device"]
+        name = "azd"+did
+        arg = did+" ovpn 3650 default"
+        record = "V\t20990101000000Z\t\t02\tunknown\t/CN="+name+"\n"
+
+        def stock(root, cn, expected, authorize):
+            self.assertEqual(cn, name)
+            if expected:
+                self.assertEqual(access.router_certificate(root, cn)["ref"], expected)
+                index.write_text(original+"R"+record[1:])
+            else:
+                access.router_certificate(root, cn, new=True)
+                index.write_text(original+record)
+                return access.router_certificate(root, cn)["ref"]
+
+        with patch.object(az_console, "protocols", return_value={"ovpn":"OpenVPN"}), \
+                patch.object(access, "router_command", side_effect=stock) as run:
+            with self.assertRaises(ValueError):
+                self.call("device-issue",arg)
+            (pki/"ca.crt").write_text("fixture")
+            conflict = pki/"private"/(name+".key")
+            conflict.touch()
+            with self.assertRaises(ValueError):
+                self.call("device-issue",arg)
+            conflict.unlink()
+            with self.assertRaises(ValueError):
+                self.call("device-issue",did+" ovpn 1 default")
+            self.apply("device-issue",arg)
+            with self.assertRaises(ValueError):
+                self.call("device-issue",arg)
+            with self.assertRaises(ValueError):
+                self.call("device-add","Other")
+            group = hub.load(self.path)[self.key]
+            self.assertEqual(len(group["refs"]),2)
+            ref, = group["devices"][did]["refs"]
+            self.assertNotIn(ref,group["public"])
+            self.apply("device-revoke",did)
+            self.assertEqual(run.call_count,2)
+            self.assertEqual(index.read_text(), original+"R"+record[1:])
+            self.assertEqual([r["name"] for c in hub.request(self.root,"list")["clients"]
+                              for r in c["profiles"]], ["alex"])
+            self.assertFalse(hub.load(self.path)[self.key]["devices"])
+
     def test_device_recovery_and_cleanup(self):
         did = self.apply("device-add", "Телефон")["device"]
 

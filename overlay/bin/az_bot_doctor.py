@@ -62,7 +62,7 @@ def respond(root, raw):
     proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=120 if op == "selftest" else 240,
                           text=True, env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                                          "HOME": "/root"})
+                                          "HOME": "/root", "AZ_DOCTOR_ISOLATED": "1"})
     if grant(root, actor) != epoch:
         raise PermissionError
     # Failed checks still produce a valid report. Never forward a traceback or raw stderr.

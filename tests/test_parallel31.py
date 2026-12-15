@@ -172,7 +172,7 @@ class Independent(unittest.TestCase):
         self.envfile = self.dest / "bot.env"
         import az_bot_runtime
         for name, result in (("prepare", self.dest / "venv/bin/python"), ("account", None),
-                             ("frontend", "frontend-" + "0"*64)):
+                             ("frontend", "frontend-" + "0"*64), ("verify_frontend", None)):
             mocked = patch.object(az_bot_runtime, name, return_value=result)
             mocked.start()
             self.addCleanup(mocked.stop)
@@ -321,7 +321,8 @@ class Independent(unittest.TestCase):
         # No user creation or pip access in the PTY fixture.
         with (repo / "overlay/bin/az_bot_runtime.py").open("a") as out:
             out.write("\ndef account(): pass\ndef prepare(dest): return dest / 'venv/bin/python'\n"
-                      "def frontend(dest, edits): return 'frontend-' + '0'*64\n")
+                      "def frontend(dest, edits): return 'frontend-' + '0'*64\n"
+                      "def verify_frontend(dest, edits): pass\n")
         helper = repo / "overlay/bin/parallel31.py"
         data = helper.read_text().replace("if os.geteuid():", "if False:")
         for key, path in {"ETC": self.d, "DEST": self.dest, "UNITS": self.units,

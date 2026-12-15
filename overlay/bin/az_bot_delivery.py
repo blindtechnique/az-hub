@@ -18,6 +18,8 @@ from az_bot_limits import confirmed, grant
 from az_bot_reader import fields, serve_request, unique_fields
 
 
+NO_ROUTER_WG = "Нет совместимого файла для Keenetic / Netcraze. Проверьте версию AWG, DNS и маршруты. Обычная выдача доступна отдельно."
+NO_KEENETIC = "Проверьте штатный UDP-файл AntiZapret для этого профиля OpenVPN. Обычная выдача доступна отдельно."
 MAX_REQUEST = 7 * 1024 * 1024  # only for a base64-encoded icon, up to 5 MiB
 NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}"
 KEY = "[0-9a-f]{20}"
@@ -98,14 +100,15 @@ def decode(raw):
     elif op == "first":
         require(re.fullmatch(NAME, key))
         svc, *refs = arg.split(":")
-        require(svc in ("vanilla", "ovpn", *hub.DEVICE_SERVICES))
+        require(svc in ("vanilla", *hub.DEVICE_SERVICES))
         require(len(refs) == (2 if svc == "vanilla" else 1) and all(re.fullmatch(KEY, r) for r in refs))
     elif op in VLESS_CHANGES or op in ("files", "export", "subscriptions"):
         require(re.fullmatch(NAME, key))
         if op == "files":
-            svc = arg.removesuffix(":mobile")
-            require(svc in ("vanilla", "ovpn", *hub.DEVICE_SERVICES) and svc != "vless")
-            require(arg == svc or svc not in ("vanilla", "ovpn"))
+            svc, sep, variant = arg.partition(":")
+            require(svc in ("vanilla", *hub.DEVICE_SERVICES) and svc != "vless")
+            require(not sep or variant == "keenetic" or arg == "vanilla:keenetic-vpn"
+                    or (variant == "mobile" and svc not in ("ovpn","vanilla")))
         elif op in VLESS_CHANGES:
             validate_change(op, arg)
         else:
@@ -167,7 +170,13 @@ def export(root, op, key, arg):
     if op == "first":
         require(sorted(r["ref"][:20] for r in rows) == refs)
     if svc != "vless":
-        result = files(root, key, svc, rows, mobile=op == "files" and refs == ["mobile"])
+        result = files(root, key, svc, rows, mobile=op == "files" and refs == ["mobile"],
+                       keenetic=op == "files" and refs in (["keenetic"], ["keenetic-vpn"]),
+                       full=refs == ["keenetic-vpn"] or svc.startswith("vpn"))
+        if not result["files"] and arg == "ovpn:keenetic":
+            raise ValueError(NO_KEENETIC)
+        if not result["files"] and op == "files" and refs in (["keenetic"], ["keenetic-vpn"]):
+            raise ValueError(NO_ROUTER_WG)
         require(result["files"])
     elif op == "first":
         result = initial_vless(key)
@@ -233,14 +242,23 @@ def vless_change(root, actor, request, token):
     return confirmed(root, "delivery", actor, request, token, perform)
 
 
-def files(root, name, svc, rows, *, mobile=False):
+def files(root, name, svc, rows, *, mobile=False, keenetic=False, full=False):
     files = []
     for row in rows:
         formats, modes = az_share.formats(row)
         for mode in modes:
+            if keenetic and mode != ("vpn" if full else "az"):
+                continue
             for fmt in formats:
                 try:
                     _, raw, _ = az_share.source(root, row, fmt, mode, {})
+                    if keenetic and fmt in az_share.WG_FORMATS:
+                        version, router = az_share.router_wg(row, fmt, mode, raw)
+                        files.append(dict(mode=mode, fmt=fmt, text=router.decode(), routerWG=version,
+                                          firmware=az_share.ROUTER_OS[version]))
+                        continue
+                    if keenetic:
+                        raw = az_share.keenetic_copy(root, row, raw)
                 except az_share.ERRORS:
                     continue
                 if mobile:
@@ -248,6 +266,8 @@ def files(root, name, svc, rows, *, mobile=False):
                     original = raw
                     raw = az_share.mobile_copy(original)
                 item = dict(mode=mode, fmt=fmt, text=raw.decode("utf-8"))
+                if keenetic:
+                    item["keenetic"] = True
                 if mobile:
                     item.update(mobile=True, unchanged=raw == original)
                 if fmt in ("awg", "am"):
@@ -335,6 +355,7 @@ def public_reply(root, raw):
     except ValueError as exc:
         # Keep actionable validation errors, never CLI output, paths or secret URLs.
         if str(exc) in {
+            NO_KEENETIC, NO_ROUTER_WG,
             "Введите цвет в формате #2563EB.", "Нужна одна строка до 80 символов.",
             "Нужен обычный PNG, JPEG или WebP без анимации, до 16 мегапикселей.",
             "Для иконок установите python3-pil на сервере и повторите загрузку.",

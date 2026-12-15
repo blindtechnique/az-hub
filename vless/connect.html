@@ -39,6 +39,11 @@ summary{cursor:pointer;font-weight:600;padding:12px 0}
 #files a:hover{background:var(--soft)}
 #picker{margin-bottom:12px;padding-block:12px}
 #picker label{margin-top:0}
+#routerPage h2{margin:0 0 8px;font-size:20px}
+.router-profile{padding:16px;border:1px solid var(--line);border-radius:16px;margin-top:12px;overflow-wrap:anywhere}
+.router-profile p{margin:6px 0 12px}
+#keenetic{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0 18px}
+#keenetic summary{cursor:pointer;font-weight:600}
 #native h2{margin:0;font-size:20px}
 #nativeApp .open{margin-bottom:9px}
 #nativeApp:not([hidden])+#nativeFiles .open{margin-top:9px;background:var(--paper);color:inherit;border:1px solid var(--line)}
@@ -121,7 +126,37 @@ header h1{min-width:0}
 <p id="quotaNotice" hidden></p>
 <progress id="totalMeter" aria-label="Расход квоты" hidden></progress>
 </section>
-<section class="connection"><div class="setup"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
+<section class="connection"><div class="setup" id="platformRow"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
+<section id="routerPage" hidden>
+<div id="vendorRow" hidden><label for="vendor" data-en="Router manufacturer">Производитель роутера</label><select id="vendor"></select></div>
+<h2 id="routerHeading"></h2>
+<div id="firmwareRow" hidden>
+<label for="firmware" data-en="Router firmware and WireGuard support">Прошивка и возможности WireGuard</label>
+<select id="firmware"></select>
+<p id="firmwareHint" role="status"></p>
+</div>
+<div id="routerProfiles"></div>
+<div id="routerWGGuide" hidden>
+<ol class="guide">
+<li><h3 class="step" data-en="Import into WireGuard">Импортируйте в WireGuard</h3>
+<p data-en="Install the WireGuard component and import the .conf as a new connection. For AWG, verify that the ASC parameters were accepted.">Установите компонент WireGuard и импортируйте .conf как новое подключение. Для AWG убедитесь, что параметры ASC приняты.</p></li>
+<li><h3 class="step" data-en="Check DNS and routes">Проверьте DNS и маршруты</h3>
+<p id="routerSplit" data-en="For AntiZapret, use DNS from the file and verify routes to the resolver and the AllowedIPs networks. Keep the existing default route.">Для AntiZapret используйте DNS из файла и проверьте маршруты к нему и сетям AllowedIPs. Сохраните прежний маршрут по умолчанию.</p>
+<p id="routerFull" data-en="For full VPN, assign the connection only to devices that should use it as their Internet connection.">Для полного VPN назначьте подключение только тем устройствам, которые должны выходить через него в интернет.</p>
+<p data-en="AntiZapret recommends disabling IPv6 on the router and clients. Check for overlapping LAN networks.">AntiZapret рекомендует отключить IPv6 на роутере и клиентах. Проверьте, что подсети не пересекаются с домашней сетью.</p></li>
+</ol>
+</div>
+<div id="keeneticGuide" hidden>
+<ol class="guide">
+<li><h3 class="step" data-en="Enable OpenVPN">Включите OpenVPN</h3>
+<p data-en="In KeeneticOS / NDMS, install the OpenVPN client and server component.">В компонентах KeeneticOS / NDMS установите «Клиент и сервер OpenVPN».</p></li>
+<li><h3 class="step" data-en="Import the profile">Добавьте профиль</h3>
+<p data-en="Paste the file contents into the OpenVPN configuration. Enable receiving routes from the remote side.">Вставьте содержимое файла в «Конфигурация OpenVPN». Включите «Получать маршруты от удалённой стороны».</p></li>
+<li><h3 class="step" data-en="Check DNS">Проверьте DNS</h3>
+<p data-en="Use 1.1.1.1 and 8.8.8.8 on any interface. Check ISP DNS, DNS forwarding and IPv6 settings before connecting.">Задайте 1.1.1.1 и 8.8.8.8 на любом интерфейсе. Проверьте DNS провайдера, транзит запросов и IPv6 перед подключением.</p></li>
+</ol>
+</div>
+</section>
 <section id="picker" hidden>
 <label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle"></select>
 </section>
@@ -129,6 +164,13 @@ header h1{min-width:0}
 <h2 id="nativeTitle"></h2>
 <p id="nativeMode"></p>
 <p id="nativeExpiry"></p>
+<details id="keenetic" hidden>
+<summary data-en="Set up Keenetic / Netcraze">Настроить Keenetic / Netcraze</summary>
+<p data-en="Enable the OpenVPN component. Paste the file contents into the OpenVPN configuration and enable receiving routes from the remote side.">Включите компонент OpenVPN. Скопируйте содержимое файла в «Конфигурация OpenVPN» и включите «Получать маршруты от удалённой стороны».</p>
+<p data-en="Use 1.1.1.1 and 8.8.8.8 as DNS servers on any interface. Check ISP DNS, DNS forwarding and IPv6 settings before connecting.">Укажите DNS 1.1.1.1 и 8.8.8.8 на любом интерфейсе. Проверьте DNS провайдера, транзит запросов и IPv6 перед подключением.</p>
+<p data-en="This copy shares your existing key. Use one device at a time.">У копии тот же ключ. Используйте его только на одном устройстве одновременно.</p>
+<a id="keeneticFile" class="open" download data-en="Keenetic / Netcraze · Download UDP .ovpn">Keenetic / Netcraze · Скачать UDP .ovpn</a>
+</details>
 <div class="label" id="nativeLabel" data-en="Application">Приложение</div>
 <div class="row" id="nativeChoices" role="group" aria-labelledby="nativeLabel"></div>
 <ol class="guide"><li><h3 class="step" data-en="Install the app">Установите приложение</h3>
@@ -204,7 +246,16 @@ const qrLibrary=(()=>{
   el('client').textContent=page.client
   el('client').hidden=false
  }
- const bundles=page.bundles||[page]
+ const allBundles=page.bundles||[page]
+ const bundles=allBundles.filter(b=>b.format!=='keenetic')
+ // Derive the catalogue exclusively from downloads granted to this page.
+ const routerLevels=new Map([['wg',0],['1.5',1],['2.0',1],['3.1',2]])
+ const vendors=[{name:'Keenetic / Netcraze',profiles:allBundles.filter(b=>{
+  if(!/^[a-f0-9]{64}$/.test(b.keenetic))return false
+  if(b.routerWG)return routerLevels.has(b.routerWG)&&['az','vpn'].includes(b.mode)&&
+   (b.format==='keenetic'||(['wg','am','awg'].includes(b.format)&&b.file&&b.qr!==false))
+  return b.mode==='az'&&(b.format==='keenetic'||(b.format==='ovpn'&&b.file))
+ }).sort((a,b)=>Number(b.format==='keenetic')-Number(a.format==='keenetic'))}].filter(v=>v.profiles.length)
  const accountInfo=page.account
  const displayedUntil=accountInfo?.until??(bundles.length===1&&bundles[0].format!=='ovpn'?bundles[0].expires:null)
  const picker=el('bundle')
@@ -241,7 +292,7 @@ const qrLibrary=(()=>{
  const deadline=n=>n?tr('До ','Until ')+new Date(n*1000).toLocaleString((lang==='en'?'en-US':'ru-RU'),{dateStyle:'medium',timeStyle:'short'}):tr('Бессрочно','No expiry')
  function showAccount(){
   const individual=!page.account&&bundles.length===1
-  const profile=bundles[0],q=profile.usage
+  const profile=allBundles[0],q=profile.usage
   const account=page.account||(individual?{until:displayedUntil,limit:q?.limit,used:q?q.up+q.down:null}:{})
   const {until,limit,used}=account
   el('deadline').textContent=until==null?'':deadline(until)
@@ -306,6 +357,52 @@ const qrLibrary=(()=>{
   el('code').alt=tr('QR-код выбранной подписки','QR code for the selected subscription')
   el('nativeCode').alt=tr('QR-код конфигурации','Configuration QR code')
  }
+ function platformOptions(value){
+  const options=bundles.length?systems.map(s=>new Option(s,s)):[]
+  if(vendors.length)options.push(new Option(tr('Роутер','Router'),'router'))
+  device.replaceChildren(...options)
+  device.value=bundles.length?value:'router'
+  el('platformRow').hidden=!bundles.length
+ }
+ function showRouter(){
+  const vendor=vendors.find(v=>v.name===el('vendor').value)||vendors[0]
+  el('routerPage').hidden=false
+  el('vendorRow').hidden=vendors.length<2
+  el('routerHeading').textContent=tr('Роутер · ','Router · ')+vendor.name
+  const fw=el('firmware'), level=Number(fw.value)||0
+  const restricted=vendor.profiles.filter(b=>routerLevels.get(b.routerWG)>0)
+  el('firmwareRow').hidden=!restricted.length
+  if(restricted.length){
+   fw.replaceChildren(new Option(tr('Только WireGuard или не знаю','WireGuard only or unknown'),'0'),
+    new Option(tr('С 5.1.1 · расширенный ASC','5.1.1+ · extended ASC'),'1'),
+    new Option('5.2 Beta 1+ · ASC 3.1','2'))
+   fw.value=String(level)
+   const hidden=restricted.filter(b=>routerLevels.get(b.routerWG)>level)
+   el('firmwareHint').textContent=hidden.length
+    ?tr('Укажите прошивку. Для AWG 1.5 и 2.0 нужен расширенный ASC, для 3.1 — ASC 3.1.','Select your firmware. AWG 1.5 and 2.0 need extended ASC, and 3.1 needs ASC 3.1.')
+    :tr('Сверьте поддержку ASC в описании вашей сборки.','Check ASC support in the release notes for your build.')
+  }
+  const available=vendor.profiles.filter(b=>!b.routerWG||routerLevels.get(b.routerWG)<=level)
+  el('keeneticGuide').hidden=!available.some(b=>!b.routerWG)
+  el('routerWGGuide').hidden=!available.some(b=>b.routerWG)
+  el('routerSplit').hidden=!available.some(b=>b.routerWG&&b.mode==='az')
+  el('routerFull').hidden=!available.some(b=>b.routerWG&&b.mode==='vpn')
+  el('routerProfiles').replaceChildren(...available.map(profile=>{
+   const box=document.createElement('div'),name=document.createElement('strong')
+   const note=document.createElement('p'),link=document.createElement('a')
+   box.className='router-profile'
+   name.textContent=profile.format==='keenetic'||profile.routerWG?profile.label:'OpenVPN UDP · '+profile.label
+   note.textContent=profile.format==='keenetic'
+    ?tr('Отдельный ключ устройства','Dedicated device key')
+    :tr('Ключ совпадает с обычным профилем. Используйте один экземпляр за раз.','Shared with the regular profile. Use one copy at a time.')
+   if(profile.routerWG==='wg')note.textContent+=tr(' AntiZapret не рекомендует обычный WireGuard.',' AntiZapret advises against plain WireGuard.')
+   link.className='open';link.download=''
+   link.href=new URL(profile.keenetic,location.href).href
+   link.textContent=tr('Скачать ','Download ')+(profile.routerWG?'.conf':'.ovpn')
+   box.append(name,note,link)
+   return box
+  }))
+ }
  function init(){
   for(const node of document.querySelectorAll('[data-en]'))staticLabels.set(node,node.textContent)
   translate()
@@ -319,18 +416,21 @@ const qrLibrary=(()=>{
   document.addEventListener('click',event=>{
    if(event.target.closest('#apps button,#nativeChoices button,#toggle,#nativeToggle,#open,#nativeOpen'))tap()
   })
-  device.replaceChildren(...systems.map(s=>new Option(s,s)))
   const saved=preference('os')
-  device.value=detectOS()||(systems.includes(saved)?saved:systems[0])
+  platformOptions(detectOS()||(systems.includes(saved)?saved:systems[0]))
+  el('vendor').replaceChildren(...vendors.map(v=>new Option(v.name,v.name)))
+  el('vendor').onchange=showRouter
+  el('firmware').onchange=showRouter
   el('language').onclick=()=>{
    const selected={scope:mode.value,transport:entry.value,variant:el('variant').value}
    lang=lang==='ru'?'en':'ru'
    remember('language',lang);tap();translate()
+   platformOptions(device.value)
    showAccount()
    select(bundles[Number(picker.value)||0],selected)
   }
   device.onchange=()=>{
-   remember('os',device.value)
+   if(device.value!=='router')remember('os',device.value)
    select(bundles[Number(picker.value)||0])
   }
   showAccount()
@@ -426,6 +526,9 @@ const qrLibrary=(()=>{
   revision++
   el('panel').hidden=true
   el('native').hidden=true
+  el('keenetic').open=false
+  el('keenetic').hidden=true
+  el('keeneticFile').removeAttribute('href')
   el('nativeToggle').setAttribute('aria-expanded','false')
   el('nativeQR').hidden=true
   el('nativeCode').removeAttribute('src')
@@ -436,12 +539,20 @@ const qrLibrary=(()=>{
   el('files').replaceChildren()
   el('apps').replaceChildren()
   el('empty').hidden=true
+  el('routerPage').hidden=true
+  el('routerProfiles').replaceChildren()
+  el('picker').hidden=device.value==='router'||bundles.length<2
+  if(device.value==='router'&&vendors.length)return showRouter()
   if(page.file||page.amnezia?.['']){
    el('native').hidden=false
    el('nativeTitle').hidden=bundles.length>1
    el('nativeTitle').textContent=page.label
    el('nativeMode').textContent=hints()[page.mode]
    const openvpn=page.format==='ovpn'
+   if(openvpn&&page.mode==='az'&&page.file&&/^[a-f0-9]{64}$/.test(page.keenetic)){
+    el('keeneticFile').href=new URL(page.keenetic,location.href).href
+    el('keenetic').hidden=false
+   }
    el('nativeExpiry').textContent=!openvpn&&page.expires&&(!displayedUntil||page.expires<displayedUntil)?tr('Срок подключения · ','Connection expiry · ')+deadline(page.expires):''
    const help=openvpn?tr('Импортируйте файл .ovpn в приложение OpenVPN.','Import the .ovpn file into OpenVPN.'):tr('Импортируйте файл .conf в ','Import the .conf file into ')+(page.format==='wg'?'WireGuard.':'AmneziaWG.')
    el('nativeHelp').textContent=help

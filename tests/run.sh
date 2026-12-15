@@ -72,8 +72,10 @@ if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile �
 
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
+run "AZ Hub: очистка окружений бота" "$PY" tests/test_bot_envs.py
 run "AZ Hub: установка изолированного бота" "$PY" tests/test_bot_installation.py
 run "Безопасная установка бота и DKMS" "$PY" tests/test_security122.py
+run "AWG 2.0 при смене ядра" "$PY" tests/test_kmod_guard.py
 run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py
 run "Безопасное удаление AZ Hub" "$PY" tests/test_uninstall.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py

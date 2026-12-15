@@ -142,7 +142,11 @@ def installer_menu(default, title, hint, *entries):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "review":
+        if sys.argv[1] == "base-info":
+            from pathlib import Path
+            from az_console_protocols import base_summary
+            menu("Параметры AntiZapret", [], base_summary(Path("/")))
+        elif sys.argv[1] == "review":
             print("y" if review(sys.argv[2], sys.argv[4:], sys.argv[3]) else "n")
         elif sys.argv[1] == "menu":
             print(installer_menu(*sys.argv[2:]))

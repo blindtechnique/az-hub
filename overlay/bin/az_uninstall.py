@@ -21,6 +21,7 @@ sys.path[:0] = [str(SRC / "overlay/bin"), str(SRC / "vless")]
 import az_access
 import az_backup as backup
 import az_clients as clients
+import az_kmod
 import az_ovpn_events as events
 import az_ovpn_speed as speed
 import safe_update
@@ -328,6 +329,12 @@ class Plan:
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or hub.page.exists()
                 or str(SYSTEM / "awg-bot.service") in self.files or (DEST / ".layer-rev").is_file()):
             return
+        for hook in az_kmod.hooks(SYSTEM.parent.parent):
+            if exists(hook):
+                if not hook.is_symlink() and hook.is_file() and hook.read_bytes() == az_kmod.HOOK:
+                    self.add(hook, az_kmod.HOOK)
+                else:
+                    self.notes.append(f"Сохранить сторонний файл {hook}")
         updater = BIN / "az-awg2-update"
         if exists(updater):
             if stamp(updater) in (backup.digest(SRC / "update.sh"),

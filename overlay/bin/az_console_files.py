@@ -184,6 +184,21 @@ def local_file(root, card, row, *, mobile=False):
             ext = "ovpn" if fmt == "ovpn" else "conf"
             label = title + " · " + share.MODES[mode]
             items.append((f"{label} · .{ext}", fmt, mode, ext, raw))
+            if fmt == "ovpn" and mode == "az":
+                try:
+                    router = share.keenetic_copy(root, row, raw)
+                except share.ERRORS:
+                    pass
+                else:
+                    items.append(("Keenetic / Netcraze · AntiZapret · OpenVPN UDP", "keenetic", mode, "ovpn", router))
+            if not mobile and fmt in share.WG_FORMATS:
+                try:
+                    version, router = share.router_wg(row, fmt, mode, raw)
+                except share.ERRORS:
+                    pass
+                else:
+                    items.append((f"Keenetic / Netcraze · {label} · {share.ROUTER_OS[version]}",
+                                  "router-" + fmt, mode, "conf", router))
             if fmt in share.AWG_FORMATS:
                 items.append((label + " · AmneziaVPN .vpn", fmt, mode, "vpn", raw))
     if not items:
@@ -195,10 +210,18 @@ def local_file(root, card, row, *, mobile=False):
     if not pos:
         return
     label, fmt, mode, ext, raw = items[pos-1]
+    router_wg = fmt.startswith("router-")
+    fmt = fmt.removeprefix("router-")
     kind = row["source"].partition("/")[0] if fmt == "awg" else fmt
     name = f'{mode}-{kind}-{row["name"]}'
+    if fmt == "keenetic":
+        name = f'az-ovpn-{row["name"]}-keenetic-udp'
+        label += " · тот же ключ · DNS 1.1.1.1 и 8.8.8.8 · включите получение маршрутов"
+    if router_wg:
+        name += "-keenetic"
+        label += " · тот же ключ · проверьте DNS и маршруты из AllowedIPs"
     preset = None
-    if not mobile and row.get("version") == "3.1":
+    if not mobile and not router_wg and row.get("version") == "3.1":
         presets = [None, *PRESETS]
         n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
                       "Варианты используют один ключ. Подключайте только один.")
@@ -206,7 +229,12 @@ def local_file(root, card, row, *, mobile=False):
             return
         preset = presets[n-1]
     fresh(root, card)
-    if raw != share.source(root, row, fmt, mode, {})[1]:
+    current_raw = share.source(root, row, "ovpn" if fmt == "keenetic" else fmt, mode, {})[1]
+    if fmt == "keenetic":
+        current_raw = share.keenetic_copy(root, row, current_raw)
+    if router_wg:
+        current_raw = share.router_wg(row, fmt, mode, current_raw)[1]
+    if raw != current_raw:
         raise ValueError("Файл изменился. Откройте профиль заново.")
     if preset:
         try:

@@ -683,22 +683,26 @@ def traffic(root, card, peer_keys=None):
     return result
 
 
+def check_profile_speed(group, svc):
+    if needs_speed(group) and svc == "ovpn":
+        speed_module()
+        import az_ovpn_speed
+        if not az_ovpn_speed.configured():
+            raise ValueError("Сначала настройте ограничитель скорости OpenVPN")
+    if needs_speed(group) and svc == "vless":
+        speed_module()
+        import az_vless_speed
+        if not az_vless_speed.configured():
+            raise ValueError("Сначала обновите модуль VLESS")
+
+
 def attach(groups, view, key, arg, confirm):
     """Bind only the newly created service. Existing grants retain their exact scope."""
     card = view.get(key)
     name, svc = json.loads(arg)
     if not card or card["missing"] or name not in card["names"]:
         raise ValueError("Карточка изменилась. Выберите клиента заново.")
-    if needs_speed(groups.get(key, {})) and svc == "ovpn":
-        speed_module()
-        import az_ovpn_speed
-        if not az_ovpn_speed.configured():
-            raise ValueError("Сначала настройте ограничитель скорости OpenVPN")
-    if needs_speed(groups.get(key, {})) and svc == "vless":
-        speed_module()
-        import az_vless_speed
-        if not az_vless_speed.configured():
-            raise ValueError("Сначала обновите модуль VLESS")
+    check_profile_speed(groups.get(key, {}), svc)
     matches = [(owner, r) for owner, other in view.items() for r in other["profiles"]
                if r["service"] == svc and r["name"] == name and r.get("certificate_record", "V") == "V"]
     token = fingerprint("attach", card["revision"], name, svc)[:24]
@@ -719,7 +723,7 @@ def attach(groups, view, key, arg, confirm):
 
 
 DEVICE_OPS = ("device-add", "device-limit", "device-rename", "device-issue", "device-revoke", "device-hwid", "device-clean", "device-recover")
-DEVICE_SERVICES = ("antizapret", "vpn", "antizapret31", "vpn31", "antizapret3", "vpn3", "vless")
+DEVICE_SERVICES = ("antizapret", "vpn", "antizapret31", "vpn31", "antizapret3", "vpn3", "vless", "ovpn")
 
 
 def validate_devices(group):
@@ -784,7 +788,10 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
         if len(matches) > 1 or (matches and matches[0][0] in groups):
             raise ValueError("Профиль уже привязан. Проверьте карточки вручную")
         if matches:
+            check_profile_speed(group, pending)
             recovered = matches[0][1]["ref"]
+            if pending == "ovpn" and access_module().router_certificate(root, "azd"+did)["ref"] != recovered:
+                raise ValueError("Сертификат роутера изменился")
             title = (f"После прерванного выпуска найден {pending} · azd{did} · {recovered[:16]}. "
                      "Привязать этот ключ? Подтвердите только если это нужный профиль.")
         else:
@@ -814,16 +821,17 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
         if len(parts) != 3:
             raise ValueError("Укажите протокол, срок и вариант")
         svc, ttl, preset = parts
-        if svc == "vless" and needs_speed(group):
-            speed_module()
-            import az_vless_speed
-            if not az_vless_speed.configured():
-                raise ValueError("Сначала обновите модуль VLESS")
+        check_profile_speed(group, svc)
         name = "azd" + did
         if svc not in DEVICE_SERVICES or card["missing"] or any(
                 r["name"] == name and r["service"] == svc for other in view.values() for r in other["profiles"]):
             raise ValueError("Профиль занят или недоступен")
-        if svc == "vless":
+        if svc == "ovpn":
+            if ttl != "3650" or preset != "default":
+                raise ValueError("Для роутера используется общий срок карточки")
+            access_module().router_certificate(root, name, new=True)
+            cmd = ["ovpn", "add", name]
+        elif svc == "vless":
             if not re.fullmatch("[0-9]{1,4}", ttl) or preset != "default":
                 raise ValueError("Укажите срок VLESS в днях")
             cmd = ["az-vless", "add", name, "--days", ttl]
@@ -835,11 +843,16 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
                 cmd.extend(["--ttl", ttl])
             if preset != "default":
                 cmd.extend(["--client-preset", preset])
-        protocol = "VLESS" if svc == "vless" else "AmneziaWG · " + ("AntiZapret" if svc.startswith("anti") else "Полный VPN")
-        title = (f"Новый ключ · {device['label']} · {protocol} ({svc}) · " +
-                 ("бессрочно" if ttl == "0" else ttl + (" дн." if svc == "vless" else "")) +
-                 "\nОбщий срок, пауза и лимит трафика действуют и на это устройство.")
-        if svc != "vless":
+        if svc == "ovpn":
+            title = (f"Отдельный ключ OpenVPN UDP · {device['label']}\n"
+                     "Сертификат на 3650 дней. Срок доступа, режимы, квота и скорость общие с карточкой. "
+                     "Состав выданных ссылок не изменится.")
+        else:
+            protocol = "VLESS" if svc == "vless" else "AmneziaWG · " + ("AntiZapret" if svc.startswith("anti") else "Полный VPN")
+            title = (f"Новый ключ · {device['label']} · {protocol} ({svc}) · " +
+                     ("бессрочно" if ttl == "0" else ttl + (" дн." if svc == "vless" else "")) +
+                     "\nОбщий срок, пауза и лимит трафика действуют и на это устройство.")
+        if svc not in ("vless", "ovpn"):
             title += "\n" + {"default":"Стандартный", "testa":"Имитация QUIC", "testb":"Имитация DNS",
                              "testc":"Случайный пакет"}[preset]
     elif op == "device-hwid":
@@ -870,6 +883,17 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
         validate_devices(group)
         save(path, groups)
 
+    def forget_key(ref):
+        for refs in (device["refs"], group["refs"], group["public"]):
+            if ref in refs:
+                refs.remove(ref)
+        group.get("wg_delivery", {}).pop(ref, None)
+        grant = group.get("share")
+        if grant:
+            grant["items"] = [item for item in grant["items"] if item["ref"] != ref]
+            if not grant["items"]:
+                del group["share"]
+
     def invoke(cmd, expected=""):
         # Check before each irreversible step. Finish recording a completed
         # step even if permission is withdrawn while its helper is running.
@@ -877,7 +901,14 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
             authorize()
         fcntl.flock(lock, fcntl.LOCK_UN)
         try:
-            receipt = device_command(root, cmd, expected)
+            if cmd[0] == "ovpn":
+                import subprocess
+                try:
+                    receipt = access_module().router_command(root, cmd[2], expected, authorize)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise ValueError("Проверьте сертификат и незавершённый выпуск OpenVPN") from exc
+            else:
+                receipt = device_command(root, cmd, expected)
         finally:
             fcntl.flock(lock, fcntl.LOCK_EX)
         return inspect(root)["records"], receipt
@@ -895,10 +926,8 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
     elif op == "device-rename":
         device["label"] = value
     elif op == "device-clean":
-        for refs in (device["refs"], group["refs"], group["public"]):
-            refs[:] = [ref for ref in refs if ref not in missing]
         for ref in missing:
-            group.get("wg_delivery", {}).pop(ref, None)
+            forget_key(ref)
     elif op == "device-recover":
         if recovered:
             group["refs"].append(recovered)
@@ -919,14 +948,19 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
     else:
         for row in rows:
             cmd = (["az-vless", "delete", row["name"]] if row["service"] == "vless" else
+                   ["ovpn", "del", row["name"]] if row["service"] == "ovpn" else
                    ["awg-client", "del", row["name"], row["service"]])
-            records, _ = invoke(cmd, row["ref"])
-            if any(r["ref"] == row["ref"] for r in records):
+            if row.get("certificate_record") in ("R","E"):
+                records = inspect(root)["records"]
+            else:
+                records, _ = invoke(cmd, row["ref"])
+            retained = next((r for r in records if r["ref"] == row["ref"]), None)
+            if retained and retained.get("certificate_record") in ("R","E"):
+                # EasyRSA keeps the revoked serial. Hide that exact record only.
+                groups[secrets.token_hex(10)] = dict(refs=[row["ref"]], description="", public=[], retired=True)
+            elif retained:
                 raise ValueError("Ключ остался в реестре протокола. Проверьте Доктор")
-            for refs in (device["refs"], group["refs"], group["public"]):
-                if row["ref"] in refs:
-                    refs.remove(row["ref"])
-            group.get("wg_delivery", {}).pop(row["ref"], None)
+            forget_key(row["ref"])
             commit()
         del devices[did]
         did = ""
@@ -983,12 +1017,18 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         return dict(protected=az_queues.boot_start(load(path)))
     if op == "speed-sync":
         return dict(errors=speed_sync(root))
+    sync_access = op in ("access", "budget")
+
     def execute(lock=None):
+        nonlocal sync_access
         quotas = {}
         interfaces = {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None
         inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
                             with_peer_keys=(op == "show" or bool(confirm)))
         groups = load(path)
+        if confirm and op in ("device-issue", "device-recover", "device-revoke", "device-clean"):
+            group = groups.get(key, {})
+            sync_access = bool(group.get("access") or group.get("budget", {}).get("limit"))
         # Recheck after quota sampling, inventory and waiting for both registry locks.
         if authorize:
             authorize()
@@ -1155,7 +1195,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         warnings = speed_sync(root)
         if warnings:
             result["speed_warnings"] = warnings
-    if op in ("access","budget") and root == Path("/"):
+    if root == Path("/") and sync_access:
         (wake or access_module().wake)()
     return result
 

@@ -16,6 +16,7 @@ sys.path[:0] = [str(TOOLS), str(ROOT / "overlay/obfuscation")]
 import awg_obfuscate as gen2
 import parallel31 as aw
 import host_guard
+import az_kmod
 
 WG = Path("/etc/wireguard")
 BASE = Path("/root/antizapret")
@@ -143,7 +144,9 @@ def deploy_tools(stack, two):
     for name in ("awg-expire.service", "awg-expire.timer"):
         if not (aw.UNITS / name).exists():
             aw.replace(stack, aw.UNITS / name, (ROOT / "bot" / name).read_bytes(), 0o644)
-    if not two:
+    if two:
+        az_kmod.install(az_kmod.hooks(), lambda *args: aw.replace(stack, *args))
+    else:
         aw.prepare_runtime(stack, dest, aw.UNITS, aw.BIN)
     aw.run("systemctl", "daemon-reload")
 

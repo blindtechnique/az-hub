@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import time
 import struct
 import tarfile
 import tempfile
@@ -89,6 +91,17 @@ def archive_type(path):
 
 class RecoveryNotice(ValueError):
     pass
+
+
+def backup_command(bundle, kind, outgoing=None):
+    """Only explicit VPS jobs and recovery snapshots use the persistent default."""
+    if kind == "stock":
+        return bundle("stock-backup", *(("--outgoing", outgoing) if outgoing else ()))
+    cmd = bundle("hub-backup", "backup")
+    if outgoing:
+        name = time.strftime("hub-%Y%m%d-%H%M%S-") + secrets.token_hex(4) + ".tar.gz"
+        cmd.append(str(outgoing / name))
+    return cmd
 
 
 def backup_info(kind, rc, out, store):

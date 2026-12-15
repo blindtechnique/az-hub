@@ -220,6 +220,15 @@ class Wizard(unittest.TestCase):
                 proc.wait()
         return text, trace.read_text().splitlines()
 
+    def test_view_base_then_return_without_installing(self):
+        out, trace = self.terminal("8\n0\n0\n")
+        self.assertIn("Параметры AntiZapret",out)
+        self.assertIn("Fake IP",out)
+        self.assertIn("WARP · AntiZapret",out)
+        self.assertIn("Установка поверх AntiZapret",out.split("Fake IP")[-1])
+        self.assertEqual(trace,[])
+        self.assertFalse(self.state.exists())
+
     def test_edit_after_review_and_apply_once(self):
         # Arrow up from both → 3.1. Deselect bot and VLESS, return to edit preset.
         out, trace = self.terminal("\033[A\n8 9 10\n0\n1\n4\n10\n1\n")

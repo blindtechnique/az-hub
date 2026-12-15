@@ -48,6 +48,7 @@ def validate_device(op, arg):
         parts = value.split(" ")
         require(len(parts) == 3 and parts[0] in hub.DEVICE_SERVICES)
         validate_options(*parts)
+        require(parts[0] != "ovpn" or parts[1] == "3650")
     else:
         require(did == arg)
 

@@ -651,6 +651,54 @@ def removal_jobs(group, inventory):
     return jobs
 
 
+def router_certificate(root, name, *, new=False):
+    """Check stock identities before calling client.sh, which also supports renewal."""
+    if not re.fullmatch("azd[0-9a-f]{12}", name):
+        raise ValueError("Недопустимое имя устройства OpenVPN")
+    pki = root / "etc/openvpn/easyrsa3/pki"
+    # Missing server files cause initOpenVPN to recreate the entire PKI.
+    for rel in ("ca.crt", "private/ca.key", "issued/antizapret-server.crt",
+                "private/antizapret-server.key", "index.txt", "serial"):
+        path = pki / rel
+        if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+            raise ValueError("Проверьте центр сертификации OpenVPN. Выпуск остановлен.")
+    inventory = registry.inspect(root)
+    if any("openvpn" in i or "index.txt" in i for i in inventory["issues"]):
+        raise ValueError("Проверьте реестр сертификатов OpenVPN")
+    rows = [r for r in inventory["records"] if r["source"] == "openvpn" and r["name"] and
+            r["name"].removeprefix("antizapret-").removeprefix("vpn-") == name]
+    if new:
+        paths = [pki/"issued"/(name+".crt"), pki/"private"/(name+".key"), pki/"reqs"/(name+".req")]
+        folder = root/"root/antizapret/client/openvpn"
+        if (rows or any(os.path.lexists(p) for p in paths) or
+                any(folder.glob("*/*-"+name+"*.ovpn"))):
+            raise ValueError("Устройство уже имеет файлы OpenVPN. Перевыпуск запрещён.")
+        if not (root/"etc/openvpn/server/antizapret-udp.conf").is_file():
+            raise ValueError("Не настроен OpenVPN UDP для AntiZapret")
+        return
+    if len(rows) != 1 or rows[0]["name"] != name or rows[0]["certificate_record"] != "V":
+        raise ValueError("Не найден однозначный действующий сертификат роутера")
+    return rows[0]
+
+
+def router_command(root, name, expected, authorize):
+    if root != Path("/"):
+        raise ValueError("Выпуск и отзыв доступны только в установленной системе")
+    with (root/"run/antizapret-client.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        row = router_certificate(root, name, new=not expected)
+        if authorize:
+            authorize()
+        if expected:
+            if row["ref"] != expected:
+                raise ValueError("Сертификат роутера изменился")
+            remove_one(root, "ovpn", name, row)
+            return
+        subprocess.run(["/root/antizapret/client.sh", "1", name, "3650"], timeout=300, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return router_certificate(root, name)["ref"]
+
+
 def remove_one(root, svc, name, row):
     if root != Path("/"):
         raise ValueError("Отзыв доступен только на установленной системе")

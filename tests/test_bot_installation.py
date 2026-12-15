@@ -60,7 +60,13 @@ class IsolatedInstall(unittest.TestCase):
         sockets = {n for n in runtime.UNITS if n.endswith(".socket")}
         self.assertEqual(set(unit.split("Requires=")[1].splitlines()[0].split()), sockets)
         with patch.object(awg_rollback, "SYSTEM", self.units):
-            self.assertFalse(set(deployed) - set(awg_rollback.targets(self.dest)))
+            targets = set(awg_rollback.targets(self.dest))
+            self.assertFalse(set(deployed) - targets)
+            for part in ("postinst.d", "header_postinst.d"):
+                self.assertIn(self.units.parent.parent / "kernel" / part / "zz-az-hub-awg", targets)
+        doctor = deployed[self.units / "az-hub-doctor@.service"].decode()
+        self.assertIn("ProtectKernelModules=yes", doctor)
+        self.assertIn("BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules", doctor)
         # Speed accounting can create /run/az-hub as root:root 0700 before the bot.
         clients = b"\n".join(data for path, data, _ in self.edits if path.parent == self.dest / "bot")
         self.assertNotIn(b"/run/az-hub/", clients)
@@ -110,6 +116,38 @@ class IsolatedInstall(unittest.TestCase):
         path.write_text("external")
         with self.assertRaisesRegex(ValueError, "Конфликт"):
             self.deploy()
+
+    def test_running_frontend_must_match_in_same_pid(self):
+        tree = self.dest/"42/root/run/az-hub-frontend"
+        files = runtime.frontend_files(self.dest, self.edits)
+        for name, data in files.items():
+            (tree/name).parent.mkdir(parents=True,exist_ok=True)
+            (tree/name).write_bytes(data)
+        with patch.object(runtime.sp, "check_output", return_value="42"):
+            runtime.verify_frontend(self.dest,self.edits,self.dest)
+            module = tree/"bot/antizapret_settings.py"
+            module.write_bytes(b"old")
+            with self.assertRaisesRegex(ValueError,"antizapret_settings"):
+                runtime.verify_frontend(self.dest,self.edits,self.dest)
+            module.write_bytes(files[module.relative_to(tree)])
+        with patch.object(runtime.sp, "check_output", side_effect=["42","43"]), self.assertRaises(ValueError):
+            runtime.verify_frontend(self.dest,self.edits,self.dest)
+
+    def test_active_stale_bot_triggers_rollback(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        edits = [*self.edits, (self.units/"awg-bot.service", b"new", 0o644)]
+        run = Mock(return_value=SimpleNamespace(returncode=0))
+        rolled_back = []
+        def replace(stack,path,content,mode):
+            stack.callback(rolled_back.append,path)
+        with patch.object(runtime,"verify_frontend", side_effect=ValueError("old")) as check:
+            with self.assertRaisesRegex(ValueError,"old"), ExitStack() as stack:
+                bot_upgrade.apply(edits,stack,replace,run)
+                stack.pop_all()
+            check.assert_called_once_with(self.dest,edits)
+        self.assertEqual(len(rolled_back),len(edits))
+        self.assertEqual(sum(call.args[1] == "restart" for call in run.call_args_list),2)
 
     def test_foreign_units_and_no_bot(self):
         with patch.object(runtime, "account", side_effect=AssertionError):

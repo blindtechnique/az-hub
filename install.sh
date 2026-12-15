@@ -1295,7 +1295,12 @@ menu_existing() {
         fi
     fi
     items+=("12:Страница подключения по HTTPS" "13:Заглушка на HTTPS 443")
-    installer_menu m 4 "Обслуживание" "AZ Hub уже установлен. Для обновления выберите пункт 4." "${items[@]}" || exit 2
+    items+=("14:Параметры AntiZapret · только просмотр")
+    while :; do
+        installer_menu m 4 "Обслуживание" "AZ Hub уже установлен. Для обновления выберите пункт 4." "${items[@]}" || exit 2
+        [ "$m" = 14 ] || break
+        python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" base-info || exit 2
+    done
     case "${m:-4}" in
         1)
             log "⚠️ Будет сгенерирован НОВЫЙ профиль обфускации: все розданные"
@@ -1409,7 +1414,7 @@ install_components() {
         hint="К AWG можно добавить VLESS, бота и статистику."
     fi
     hint+=$'\nСтраница подключения работает со всеми установленными протоколами.'
-    items+=("6:Страница подключения" "7:Заглушка на HTTPS 443")
+    items+=("6:Страница подключения" "7:Заглушка на HTTPS 443" "8:Параметры AntiZapret · только просмотр")
     while :; do
         installer_menu choice "$default" "Установка поверх AntiZapret" "$hint" "${items[@]}" || return 1
         case "${choice:-$default}" in
@@ -1436,6 +1441,7 @@ install_components() {
                 ;;
             6) exec bash "$REPO_DIR/install.sh" --page ;;
             7) exec bash "$REPO_DIR/install.sh" --home ;;
+            8) python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" base-info || return 2 ;;
             5) if [ "$installed" = 1 ]; then
                    exec bash "$REPO_DIR/install.sh" --vless-tools
                fi

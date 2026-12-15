@@ -28,6 +28,20 @@ def smoke(python):
                    ROOT / "bot/awg_bot.py"], env=env, capture_output=True, timeout=30).returncode == 0
 
 
+_staged = {}
+_plans = {}
+
+
+def stage(parent: Path, python: Path) -> Path:
+    # Bridge the gap between prepare() releasing .install.lock and the
+    # service actually adopting its mounts. Process exit also drops the lock.
+    if parent not in _staged:
+        with_lock = (parent / ".stage.lock").open("a")
+        fcntl.flock(with_lock, fcntl.LOCK_SH)
+        _staged[parent] = with_lock
+    return python
+
+
 def prepare(dest):
     target = directory(dest)
     parent = target.parent
@@ -42,7 +56,7 @@ def prepare(dest):
         if target.exists():
             if not smoke(python):
                 raise ValueError("Повреждено окружение бота. Проверьте " + str(target))
-            return python
+            return stage(parent, python)
         # The final path is persisted in the unit only after all checks pass.
         # Build at that path so pip entry point shebangs remain valid.
         target.mkdir(mode=0o755)
@@ -61,7 +75,7 @@ def prepare(dest):
             sp.run([python, "-Im", "pip", "check"], check=True, stdout=sys.stderr, timeout=30)
             if not smoke(python):
                 raise ValueError("Проверка модулей бота не пройдена")
-            return python
+            return stage(parent, python)
         except BaseException:
             shutil.rmtree(target)
             raise
@@ -92,11 +106,49 @@ def account():
         raise ValueError(f"Занят системный пользователь или группа {USER}")
 
 
+def frontend_files(dest, edits):
+    return {path.relative_to(dest): data for path, data, _ in edits
+            if path.parent == dest / "bot" or path in (dest / "az_reports.py", dest / "az_schedule.py")}
+
+
+def verify_frontend(dest: Path, edits, proc: Path = Path("/proc")) -> None:
+    """Compare the planned payload with the read-only mount seen by the running bot."""
+    def main_pid() -> str:
+        value = sp.check_output(["systemctl", "show", "awg-bot.service", "-p", "MainPID", "--value"],
+                                text=True, timeout=10).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            raise ValueError("Нет запущенного процесса Telegram-бота")
+        return value
+
+    expected = frontend_files(dest, edits)
+    if Path("bot/awg_bot.py") not in expected:
+        raise ValueError("В плане обновления отсутствует код Telegram-бота")
+    pid = main_pid()
+    tree = proc / pid / "root/run/az-hub-frontend"
+    for name, data in expected.items():
+        path = tree / name
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+            raise ValueError(f"Запущенный Telegram-бот использует другую версию файла {name}")
+    if main_pid() != pid:
+        raise ValueError("Во время проверки Telegram-бот перезапустился")
+    parent = dest / "bot-envs"
+    plan = _plans.pop(parent, None)
+    if plan:
+        import az_bot_envs
+        try:
+            az_bot_envs.verified(parent, *plan, pid)
+        except OSError:
+            print("Не удалось записать результат проверки bot-envs", file=sys.stderr)
+        finally:
+            guard = _staged.pop(parent, None)
+            if guard:
+                guard.close()
+
+
 def frontend(dest, edits):
     # Publish a complete read-only tree. Old units keep their original code
     # until restart, and a rollback only needs to restore the previous unit.
-    files = {path.relative_to(dest): data for path, data, _ in edits
-             if path.parent == dest / "bot" or path in (dest / "az_reports.py", dest / "az_schedule.py")}
+    files = frontend_files(dest, edits)
     digest = hashlib.sha256()
     for path in sorted(files):
         digest.update(str(path).encode() + b"\0" + hashlib.sha256(files[path]).digest())
@@ -145,7 +197,13 @@ def deployment(dest, units, edits, python):
     source = frontend(dest, edits)
     template = (ROOT / "bot/awg-bot.service").read_text()
     unit = template.replace("@RUNTIME@", python.parents[1].name).replace("@SOURCE@", source)
-    result.append((units / "awg-bot.service", unit.replace("/opt/antizapret-awg", str(dest)).encode(), 0o644))
+    import az_bot_envs
+    path = units / "awg-bot.service"
+    parent = dest / "bot-envs"
+    previous = az_bot_envs.references(parent, path.read_text()) if path.exists() else set()
+    service = unit.replace("/opt/antizapret-awg", str(dest)).encode()
+    _plans[parent] = (service, previous)
+    result.append((path, service, 0o644))
     return result
 
 

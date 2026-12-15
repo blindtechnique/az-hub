@@ -96,6 +96,8 @@ def card_view(card):
     profiles, traffic = [], {}
     for row in card["profiles"]:
         view = fields(row, "name label service version device expires certificate_record limit_bytes exhausted wg_delivery")
+        if row.get("source") in ("wg/antizapret", "wg/vpn"):
+            view["router_mode"] = "vpn" if row["source"] == "wg/vpn" else "az"
         if row.get("hwid") in ("bound", "waiting"):
             view["hwid"] = row["hwid"]
         ref = row["ref"][:20]

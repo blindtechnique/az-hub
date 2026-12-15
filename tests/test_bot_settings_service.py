@@ -97,6 +97,35 @@ class Settings(unittest.TestCase):
         self.assertEqual(self.path.read_text(),"again\n")
         self.assertTrue(self.call(43,"refresh")["ok"])
 
+    def test_warp_lists_are_independent_and_protected(self):
+        for which in ("include-warp-hosts","exclude-warp-hosts"):
+            path = self.config/(which+".txt")
+            path.write_text("# preserved\nold.test\n")
+            path.chmod(0o640)
+            self.call(43,"edit",[which,"-old.test\nExample.org\nсайт.рф"])
+            self.assertEqual(self.call(44,"read",which)["text"],"# preserved\nexample.org\nxn--80aswg.xn--p1ai")
+            for bad in ("ok.test\nhttps://bad", "foo..bar", "a/path"):
+                with self.assertRaises(ValueError):
+                    self.call(43,"edit",[which,bad])
+            self.assertNotIn("ok.test",path.read_text())
+            plan = self.call(43,"clear",which)
+            self.assertEqual(plan["count"],3)
+            self.call(42,"edit",[which,"new.test"])
+            with self.assertRaises((ValueError,OSError)):
+                self.call(43,"clear",which,plan["confirm"])
+            with self.assertRaises(PermissionError):
+                self.call(45,"edit",[which,"unauthorized.test"])
+            self.assertIn("new.test",path.read_text())
+            self.call(43,"clear",which,self.call(43,"clear",which)["confirm"])
+            self.assertEqual(path.read_bytes(),b"")
+            self.assertEqual(path.stat().st_mode & 0o777,0o640)
+        self.assertEqual(self.path.read_text(),"first\nold\n")
+        with self.assertRaises(ValueError):
+            self.call(42,"edit",["exclude-warp-hosts","."])
+        self.call(42,"edit",["include-warp-hosts","."])
+        self.assertEqual(self.call(43,"read","include-warp-hosts")["text"],".")
+        self.jobs.assert_not_called()
+
     def test_symlinks_and_revoked_before_write(self):
         other = self.config/"exclude-hosts.txt"
         other.symlink_to(self.path)

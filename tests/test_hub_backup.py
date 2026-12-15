@@ -866,15 +866,20 @@ for name in backup.page_style.SITES:
             for uid in (42, 99):
                 event = callback(uid, uid)
                 asyncio.run(bot.archives.archive_menu(event, "archive:save"))
-                self.assertIn("archive:create", str(bot.archives.show.await_args.args[2]))
+                for action in ("archive:create", "archive:store-stock"):
+                    self.assertTrue(bot.requires_manager(action))
+                    self.assertEqual(action in str(bot.archives.show.await_args.args[2]), uid == 99)
                 self.assertIn("archive:send", str(bot.archives.show.await_args.args[2]))
                 with patch.object(Path, "is_file", return_value=True), patch.object(backup_restore.core, "sealed", return_value=True):
                     asyncio.run(bot.archives.archive_menu(event, "archive:create"))
+                if uid == 42:
+                    bot.archives.run.assert_not_called()
+                    continue
                 self.assertIn(path, bot.archives.show.await_args.args[1])
                 self.assertEqual(bot.archives.run.call_args.args[0][-2:], ["hub-backup", "backup"])
-            self.assertEqual(bot.archives.run.call_count, 2)
+            self.assertEqual(bot.archives.run.call_count, 1)
             bot.archives.run.return_value = (1, "", "private")
-            asyncio.run(bot.archives.archive_menu(callback(42, 42), "archive:create"))
+            asyncio.run(bot.archives.archive_menu(callback(99, 99), "archive:create"))
             self.assertNotIn("private", bot.archives.show.await_args.args[1])
             bot.archives.run.reset_mock()
             bot.archives.show.reset_mock()
@@ -910,7 +915,13 @@ for name in backup.page_style.SITES:
             self.assertIn(digest.split()[1], kw["caption"])
             sent.append((file.name, file.read_bytes()))
 
-        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, output.getvalue(), "")),
+        def outgoing(cmd, timeout):
+            target = Path(cmd[-1]).parent / path.name
+            self.assertNotEqual(target.parent, path.parent)
+            target.write_bytes(path.read_bytes())
+            return 0, f"{digest}\n{target}", ""
+
+        with patch.multiple(bot.archives, show=AsyncMock(), run=outgoing,
                             component_bundle=lambda: Path(__file__)), \
                 patch.multiple(backup_restore, HUB_ARCHIVES=path.parent, FSInputFile=lambda p, **kw: p), \
                 patch.multiple(bot, ADMINS={42, 99}, OWNER=99), \

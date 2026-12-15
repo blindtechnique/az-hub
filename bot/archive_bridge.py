@@ -79,7 +79,9 @@ class IsolatedArchives(backup_restore.BackupRestore):
         uid = c.from_user.id
         if uid != bot_admins.request_actor() or not self.private_admin(c):
             return
-        downloads = {"archive:both", "archive:send", "archive:stock", "archive:create"}
+        if action in backup_restore.VPS_COPIES and not self.manager(uid):
+            return await super().archive_menu(c, action)
+        downloads = backup_restore.BACKUP_ACTIONS
         if action in downloads or action.startswith("archive:key"):
             nav = kb([back("archive:save")])
             try:
@@ -114,7 +116,7 @@ class IsolatedArchives(backup_restore.BackupRestore):
                     return
             except backup_restore.RESTORE_ERRORS:
                 return await self.show(c, "Не удалось проверить пароль. Повторите позже.", nav)
-        return await self.transfer(uid, "", action == "archive:create", super().archive_menu, c, action, **kwargs)
+        return await self.transfer(uid, "", action in backup_restore.VPS_COPIES, super().archive_menu, c, action, **kwargs)
 
     async def password_input(self, message, state):
         uid = message.from_user.id
@@ -137,12 +139,12 @@ class IsolatedArchives(backup_restore.BackupRestore):
             if action == "archive:key:save":
                 await asyncio.to_thread(call, uid, "key-save", stamp=data["stamp"], password=secret)
                 return await message.answer("✅ Личный пароль сохранён. Сохраните его также вне Telegram и VPS.", reply_markup=nav)
-            if action not in ("archive:both", "archive:send", "archive:stock", "archive:create"):
+            if action not in backup_restore.BACKUP_ACTIONS:
                 return
             progress = await message.answer("🔐 Подготовка зашифрованной копии…")
             event = SimpleNamespace(message=progress, from_user=message.from_user)
             async with bot_jobs.activity(self.bot, uid):
-                await self.transfer(uid, "", action == "archive:create", super().archive_menu, event, action,
+                await self.transfer(uid, "", action in backup_restore.VPS_COPIES, super().archive_menu, event, action,
                                     stamp=data["stamp"], password=secret)
         except backup_restore.RESTORE_ERRORS:
             return await message.answer("Не удалось завершить операцию. Проверьте права и повторите из меню.", reply_markup=nav)

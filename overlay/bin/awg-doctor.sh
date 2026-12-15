@@ -231,6 +231,9 @@ import sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import az_access
+if not hasattr(az_access, "doctor"):
+    print("Обновите модуль проверки доступа и квот.")
+    sys.exit(1)
 result = az_access.doctor(Path("/"), time.time())
 if result:
     print(result[1])
@@ -746,6 +749,16 @@ check_kmod() {
         ok "модуль amneziawg собран — $(kmod_generation)"
         return 0
     fi
+    # ProtectKernelModules hides the module tree from the diagnostics service.
+    # A running module proves availability now, not a successful build for the next boot.
+    if [ "${AZ_DOCTOR_ISOLATED:-}" = 1 ] && [ ! -d "/lib/modules/$cur" ]; then
+        if [ -d "${AWG_SYS_MODULE:-/sys/module}/amneziawg" ]; then
+            ok "модуль amneziawg загружен · ядро $cur"
+        else
+            warn "модуль amneziawg не загружен" "Каталог модулей скрыт от бота. Проверьте сборку через awg-doctor по SSH."
+        fi
+        return 0
+    fi
     # `|| true` обязателен: без единого файла find отдаёт ненулевой код, и под
     # pipefail подстановка унесла бы его наружу — а «модуля нет нигде» это
     # законное состояние, ради которого ветка ниже и написана.
@@ -835,6 +848,15 @@ check_plan "$LAYER3" "${VPN3_IFACE:-vpn-awg3}" "$DEST/clients/vpn3" "${VPN3_IFAC
 if [ "$LAYER2" = 1 ]; then
     head_ "Слой AmneziaWG 2.0 (kernel-модуль)"
     check_kmod
+    if [ -f "$DEST/az_kmod.py" ]; then
+        if pending="$(python3 -IB "$DEST/az_kmod.py" --check 2>&1)"; then
+            while IFS= read -r issue; do
+                [ -z "$issue" ] || warn "AWG 2.0 · $issue" "До перезагрузки проверьте заголовки и dkms status по SSH."
+            done <<< "$pending"
+        else
+            warn "Не удалось проверить AWG 2.0 для следующей загрузки" "Проверьте dkms status по SSH."
+        fi
+    fi
     check_iface "${AZ_IFACE:-antizapret-awg}" "${AZ_PORT:-0}" 2
     check_iface "${VPN_IFACE:-vpn-awg}" "${VPN_PORT:-0}" 2
     check_live "${AZ_IFACE:-antizapret-awg}" "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf"

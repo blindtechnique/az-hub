@@ -26,7 +26,7 @@ from client_card import card_access as card_access, hub_profile, render_card
 from bot_keyboard import back, kb
 import client_groups
 import legacy_clients
-from backup_restore import BackupRestore
+from backup_restore import BACKUP_ACTIONS, CHAT_COPIES, BackupRestore
 import bot_schedule
 import bot_notifications
 import bot_updates
@@ -908,18 +908,21 @@ def installed_profiles():
     return options
 
 
-async def send_profile(chat, svc, name, *, mobile=False):
+async def send_profile(chat, svc, name, *, mobile=False, keenetic=False):
     if registry_reader.isolated():
         if chat != bot_admins.request_actor() or not is_admin(chat):
             raise registry_reader.Restricted()
         try:
             async with bot_jobs.wg_export((svc, name)):
-                arg = svc + ":mobile" if mobile else svc
+                arg = svc + (":keenetic-vpn" if keenetic == "vpn" else ":keenetic" if keenetic else ":mobile" if mobile else "")
                 payload = await bot_jobs.finish_in_thread(registry_reader.deliver, chat, "files", name, arg)
                 return await profile_delivery().send_created_files(chat, svc, name, payload["files"])
         except ValueError as exc:
             await bot.send_message(chat, str(exc))
             return False
+    if keenetic:
+        await bot.send_message(chat, "Для Keenetic / Netcraze нужна служба выдачи AZ Hub. Обновите бота или используйте консоль.")
+        return False
     if mobile:
         if svc not in legacy_clients.SVC_TAG or (svc.endswith("3") and primary_version() != "3.1"):
             await bot.send_message(chat, "Мобильный профиль доступен для AWG 2.0 и 3.1.")
@@ -1111,7 +1114,8 @@ async def hub_menu(c, state, action):
         delivery = client_sharing.profile_buttons([(key, row)])
         mobile = row.get("version") in ("2.0", "3.1") and svc in legacy_clients.SVC_TAG
         return await show(c, text, legacy_clients.client_menu(
-            svc, name, target=target, detail=detail, delivery=delivery, mobile=mobile))
+            svc, name, target=target, detail=detail, delivery=delivery, mobile=mobile,
+            keenetic=registry_reader.isolated() and (row.get("router_mode") or svc == "ovpn" or mobile)))
     return await show(c, *await hub_card(card))
 
 
@@ -1125,7 +1129,7 @@ async def after_creation(name, service, uid=None):
 def requires_manager(data):
     # Old keyboards remain clickable after demotion or a restart.
     if data.startswith("archive:"):
-        return not data.startswith("archive:key") and data not in {"archive:save", "archive:send", "archive:stock", "archive:both", "archive:create"}
+        return not data.startswith("archive:key") and data != "archive:save" and data not in CHAT_COPIES
     if data.startswith("azcfg:"):
         return data not in {"azcfg:menu", "azcfg:doall"} and not data.startswith(
             ("azcfg:edit:", "azcfg:add:", "azcfg:clear:", "azcfg:confirm:"))
@@ -1215,10 +1219,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d == "menu:main" or d.startswith("archive:"):
         await state.clear()
     if d.startswith("archive:"):
-        if registry_reader.isolated() and (d.startswith("archive:key") or d in ("archive:create", "archive:send", "archive:stock", "archive:both")):
+        if registry_reader.isolated() and (d.startswith("archive:key") or d in BACKUP_ACTIONS):
             async with bot_jobs.activity(bot, c.message.chat.id):
                 return await archives.archive_menu(c, d, state=state, key_state=Flow.archive_password)
-        if d in ("archive:create", "archive:send", "archive:stock", "archive:both"):
+        if d in BACKUP_ACTIONS:
             async with bot_jobs.activity(bot, c.message.chat.id):
                 return await archives.archive_menu(c, d)
         if registry_reader.isolated():
@@ -1255,7 +1259,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await registry_screen(c, state, action)
 
     if standalone_vless() and d not in ("menu:main", "info:server", "doctor:run") and not (
-            has_registry() and d.startswith(("cli:", "clinfo:", "cldl:", "clmob:", "cldel:", "clconfirm:", "vanilla:", "ovpn:",
+            has_registry() and d.startswith(("cli:", "clinfo:", "cldl:", "clmob:", "clkn:", "clkv:", "cldel:", "clconfirm:", "vanilla:", "ovpn:",
                                                     "ovpndays:", "temp:", "temptype:", "tempod:"))):
         await state.clear()
         return await show(c, menu_header(), main_menu(c.message.chat.id))
@@ -1267,7 +1271,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await bot_info.server(c, stats=stats, versions=versions, manager=manager,
                                      show=show, stats_py=STATS_PY, geo=registry_reader.features().get("geo"))
 
-    if legacy_clients.is_list(d) or d.startswith(("cli:", "clinfo:", "cldl:", "clmob:")):
+    if legacy_clients.is_list(d) or d.startswith(("cli:", "clinfo:", "cldl:", "clmob:", "clkn:", "clkv:")):
         return await legacy_clients.menu(
             c, state, d, show=show, menu_buttons=clients_menu, read_list=legacy_client_list, titles=SVC_TITLE,
             name_re=NAME_RE, has_registry=has_registry(), browse=browse_list, info=profile_info,
@@ -1320,7 +1324,7 @@ else:
 
 archives = ArchiveHandler(bot=bot, run=run, show=show, component_bundle=component_bundle,
                         versions=versions, private_admin=private_admin, standalone_vless=standalone_vless,
-                        client_lock=CLIENT_SH_LOCK, available=bundle_available if registry_reader.isolated() else None)
+                        client_lock=CLIENT_SH_LOCK, manager=manager, available=bundle_available if registry_reader.isolated() else None)
 
 
 async def main():

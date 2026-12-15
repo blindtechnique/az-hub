@@ -1,5 +1,6 @@
 """Telegram backup delivery and confirmed, two-stage recovery."""
 import asyncio
+from contextvars import ContextVar
 import html
 import json
 import os
@@ -27,7 +28,11 @@ BACKUP_SH = os.environ.get("AWG_BACKUP_SH", "/usr/local/bin/awg-backup")
 HUB_ARCHIVES = Path("/var/backups/az-hub")
 ARCHIVE_PART = 18 * 1024 * 1024  # Each part must also fit Telegram getFile.
 RESTORE_ERRORS = (OSError, ValueError, EOFError, zlib.error, tarfile.TarError, TelegramAPIError, asyncio.TimeoutError, subprocess.TimeoutExpired)
+_outgoing = ContextVar("outgoing", default=None)
 RESTORE_BACK = "archive:restore"
+CHAT_COPIES = {"archive:send": ("hub",), "archive:stock": ("stock",), "archive:both": ("stock", "hub")}
+VPS_COPIES = {"archive:create": "hub", "archive:store-stock": "stock"}
+BACKUP_ACTIONS = CHAT_COPIES.keys() | VPS_COPIES.keys()
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
@@ -43,12 +48,13 @@ def write_backup_part(source, target, size):
 
 class BackupRestore:
     def __init__(self, *, bot, run, show, component_bundle, versions, private_admin,
-                 standalone_vless, client_lock, available=None):
+                 standalone_vless, client_lock, available=None, manager=None):
         self.bot = bot
         self.run = run
         self.show = show
         self.component_bundle = component_bundle
         self.available = available
+        self.manager = manager or (lambda uid: False)
         self.versions = versions
         self.private_admin = private_admin
         self.standalone_vless = standalone_vless
@@ -117,16 +123,19 @@ class BackupRestore:
                                              if path.name == "restore.txt" else "Инструкция для ручного восстановления."))
 
     async def make_archive(self, kind):
-        cmd = self.bundle_cmd("stock-backup") if kind == "stock" else self.bundle_cmd("hub-backup", "backup")
+        cmd = core.backup_command(self.bundle_cmd, kind, _outgoing.get())
         for delay in (0, 0.25, 0.5, 1, 2):
             if delay:
                 await asyncio.sleep(delay)
             rc, out, _ = await bot_jobs.finish_in_thread(self.run, cmd, timeout=300)
             if rc != os.EX_TEMPFAIL:
                 break
-        return core.backup_info(kind, rc, out, HUB_ARCHIVES)
+        return core.backup_info(kind, rc, out, _outgoing.get() or HUB_ARCHIVES)
 
     async def scheduled(self, uid, permitted):
+        return await self.outgoing(self._scheduled, uid, permitted)
+
+    async def _scheduled(self, uid, permitted):
         records = {}
         try:
             async with bot_jobs.maintenance:
@@ -143,7 +152,18 @@ class BackupRestore:
             for path, _ in records.values():
                 path.unlink(missing_ok=True)
 
+    async def outgoing(self, action, *args):
+        with tempfile.TemporaryDirectory(prefix="az-outgoing-") as tmp:
+            scope = _outgoing.set(Path(tmp))
+            try:
+                return await action(*args)
+            finally:
+                _outgoing.reset(scope)
+
     async def deliver(self, c, kinds):
+        return await self.outgoing(self._deliver, c, kinds)
+
+    async def _deliver(self, c, kinds):
         await self.show(c, "Готовлю копии. Дождитесь отчёта о доставке.", kb([back()]))
         records, missing, report = {}, [], []
         # Both backends publish uniquely named archives. Once prepared, they can
@@ -173,8 +193,7 @@ class BackupRestore:
                 report.append(f"✅ {LABEL[kind]} · отправлено файлов {count}")
             except RESTORE_ERRORS:
                 missing.append(kind)
-                report.append(f"⚠️ {LABEL[kind]} · доставка не подтверждена. Проверьте копию на VPS.")
-            report.append("<code>" + html.escape(str(self.saved_path(path))) + "</code>")
+                report.append(f"⚠️ {LABEL[kind]} · доставка не подтверждена. Повторите отправку.")
         if not self.private_admin(c):
             return
         try:
@@ -188,6 +207,8 @@ class BackupRestore:
     async def archive_menu(self, c, action, *, resumable=None):
         if not self.private_admin(c):
             return
+        if action in VPS_COPIES and not self.manager(c.from_user.id):
+            return await self.show(c, "Сохранять на VPS может владелец или суперадминистратор.", kb([back("archive:save")]))
         available = self.available() if self.available is not None else self.component_bundle().is_file()
         rows = []
         if action.startswith(("archive:load:", "archive:apply:", "archive:check:")):
@@ -199,32 +220,33 @@ class BackupRestore:
             except RESTORE_ERRORS:
                 text = "Не удалось отправить инструкцию. Повторите позже."
             return await self.show(c, text, kb([back("archive:restore")]))
-        if action in ("archive:create", "archive:send", "archive:stock", "archive:both"):
+        if action in BACKUP_ACTIONS:
             if not available:
                 return await self.show(c, "Обновите инструменты AZ-Hub.", kb([back()]))
-            if action != "archive:create":
-                return await self.deliver(c, {"archive:send": ["hub"], "archive:stock": ["stock"],
-                                         "archive:both": ["stock", "hub"]}[action])
+            if action in CHAT_COPIES:
+                return await self.deliver(c, CHAT_COPIES[action])
+            kind = VPS_COPIES[action]
             try:
                 async with bot_jobs.maintenance:
-                    if not self.private_admin(c):
+                    if not self.private_admin(c) or not self.manager(c.from_user.id):
                         return
-                    path, _ = await self.make_archive("hub")
+                    path, _ = await self.make_archive(kind)
             except RESTORE_ERRORS:
                 return await self.show(c, "Не удалось создать копию. Проверьте сервер.", kb([back()]))
             if self.private_admin(c):
-                return await self.show(c, "✅ Копия AZ-Hub на сервере\n<code>" + html.escape(str(self.saved_path(path))) + "</code>", kb([back()]))
+                return await self.show(c, f"✅ Копия {LABEL[kind]} на сервере\n<code>" + html.escape(str(self.saved_path(path))) + "</code>", kb([back()]))
             return
         if action == "archive:save":
             text = (heading("💾", "Резервная копия") + "\n\nПолная копия включает два архива и restore.txt для переноса на новый VPS. "
-                    "Мастер сам проверит оба архива по restore.txt. Архивы также остаются на сервере.\n\n"
+                    "Мастер сам проверит оба архива по restore.txt. При отправке в Telegram копии на VPS не сохраняются.\n\n"
                     "🔐 Оба архива шифруются. Введите пароль при выдаче или сохраните его для своего аккаунта. "
                     "Для личного расписания нужен сохранённый пароль. Токен бота сохраните отдельно.")
             if available:
                 rows.extend([[("📦 Оба архива и инструкция", "archive:both")],
-                             [("Только AntiZapret", "archive:stock"), ("Только AZ-Hub", "archive:send")],
-                             [("Сохранить AZ-Hub только на VPS", "archive:create")],
-                             [("🔐 Пароль бэкапов", "archive:key")],
+                             [("Только AntiZapret", "archive:stock"), ("Только AZ-Hub", "archive:send")]])
+                if self.manager(c.from_user.id):
+                    rows.append([("На VPS · AntiZapret", "archive:store-stock"), ("На VPS · AZ Hub", "archive:create")])
+                rows.extend([[("🔐 Пароль бэкапов", "archive:key")],
                              [("🕒 Расписание копий", "schedule:menu")]])
         else:
             text = (heading("♻️", "Восстановление") + "\n\nВыберите копию этого сервера. Сначала проверю файлы и покажу план. "

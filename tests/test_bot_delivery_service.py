@@ -36,6 +36,239 @@ class Delivery(unittest.TestCase):
         result = worker.respond(self.root, json.dumps(data).encode())
         return result.get("payload", result)
 
+    def test_keenetic_udp_copies_only_the_authorized_antizapret_profile(self):
+        import az_console_files as console
+        index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t20990101000000Z\t\t01\tunknown\t/CN=alex\n")
+        ca = index.with_name("ca.crt")
+        cakey, key = self.root/"cakey", self.root/"key"
+        req = ["req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=alex"]
+        fixture.ssl(*req[:-1],"/CN=Test CA","-x509","-keyout",cakey,"-out",ca,"-days","1")
+        csr = fixture.ssl(*req,"-keyout",key)
+        cert = fixture.ssl("x509","-req","-CA",ca,"-CAkey",cakey,"-set_serial","1","-days","1",data=csr)
+        config = ("client\ndev tun\nremote example.test 50443 udp4\nremote example.test 504 udp4\n"
+                  'setenv FRIENDLY_NAME "AntiZapret example.test UDP [alex]"\n'
+                  f"<ca>\n{ca.read_text()}</ca>\n<cert>\n{cert.decode()}</cert>\n<key>\n{key.read_text()}</key>\n")
+        mixed = config.replace(" UDP [", " [").replace("setenv", "remote example.test 504 tcp4\nsetenv")
+        folder = "root/antizapret/client/openvpn/"
+        source = self.put(folder+"antizapret/antizapret-alex-(example.test).ovpn", mixed)
+        self.put(folder+"vpn/vpn-alex.ovpn", mixed.replace("example.test", "vpn.test"))
+        self.id = next(c["id"] for c in self.cards() if c["profiles"][0]["service"] == "ovpn")
+        token = self.issue()
+        initial = self.page(token)["bundles"]
+        self.assertTrue(all("keenetic" not in b for b in initial))
+        udp = self.put(folder+"antizapret-udp/antizapret-alex-(example.test)-udp.ovpn",config)
+        items = {b["mode"]:b for b in self.page(token)["bundles"]}
+        self.assertNotIn("keenetic", items["vpn"])
+        self.assertEqual(self.get(items["vpn"]["file"])[1],mixed.replace("example.test", "vpn.test").encode())
+        link = items["az"]["keenetic"]
+        expected = "pull-filter ignore block-outside-dns\nroute 1.1.1.1\nroute 8.8.8.8\n"+config
+        self.assertEqual(self.get(link),("az-ovpn-alex-keenetic-udp.ovpn",expected.encode()))
+        item, = self.rpc("files","ovpn:keenetic",key="alex")["files"]
+        self.assertEqual(item,dict(mode="az",fmt="ovpn",keenetic=True,text=expected))
+        self.assertEqual(len(self.rpc("files","ovpn",key="alex")["files"]),2)
+        card = self.call("show")
+        with patch.object(console.ui,"choose",return_value=2), patch.object(console,"output") as send:
+            console.local_file(self.root,card,card["profiles"][0])
+            self.assertEqual(send.call_args.args[2:], self.get(link))
+        self.assertEqual(source.read_text(),mixed)
+        self.assertEqual(udp.read_text(),config)
+        for wrong in (mixed, config.replace("50443", "443"), config.replace("udp4", "tcp4"),
+                      config.replace("PRIVATE KEY", "ANOTHER KEY"), "route-nopull\n"+config):
+            udp.write_text(wrong)
+            self.assertIsNone(self.get(link))
+            self.assertEqual(self.page(token)["bundles"], initial)
+            self.assertEqual(self.get(items["az"]["file"])[1],mixed.encode())
+        with self.assertRaisesRegex(ValueError, "UDP"):
+            self.rpc("files","ovpn:keenetic",key="alex")
+        udp.write_text(config)
+        groups = worker.hub.load(self.root / worker.hub.STORE)
+        card = next(g for g in groups.values() if g.get("share",{}).get("token") == token)
+        card["access"] = dict(until=0, paused=False, disabled_modes=["az"])
+        self.assertIsNone(worker.az_share.resolve(self.root,link,groups=groups))
+        self.assertIsNotNone(worker.az_share.resolve(self.root,items["vpn"]["file"],groups=groups))
+        card["access"] = dict(until=0, paused=True)
+        with self.assertRaises(ValueError):
+            worker.az_share.resolve(self.root,link,groups=groups)
+        with self.assertRaises(ValueError):
+            self.rpc("files","vanilla:keenetic",key="alex")
+        self.apply("unshare")
+        self.assertIsNone(self.get(link))
+        self.assertIsNone(self.get(items["az"]["file"]))
+
+    def test_router_only_after_explicit_grant_and_never_full(self):
+        token = self.issue()
+        before = self.page(token)["bundles"]
+        did = self.apply("device-add","Дом")["device"]
+        name = "azd"+did
+        index = self.put("etc/openvpn/easyrsa3/pki/index.txt",
+                         "V\t20990101000000Z\t\t01\tunknown\t/CN="+name+"\n")
+        ca = index.with_name("ca.crt")
+        cakey, private = self.root/"cakey", self.root/"private"
+        req = ["req","-new","-newkey","rsa:2048","-nodes","-subj"]
+        fixture.ssl(*req,"/CN=Test CA","-x509","-keyout",cakey,"-out",ca,"-days","1")
+        csr = fixture.ssl(*req,"/CN="+name,"-keyout",private)
+        cert = fixture.ssl("x509","-req","-CA",ca,"-CAkey",cakey,"-set_serial","1","-days","1",data=csr)
+        config = ("client\ndev tun\nremote example.test 50443 udp4\n"
+                  f"<ca>\n{ca.read_text()}</ca>\n<cert>\n{cert.decode()}</cert>\n<key>\n{private.read_text()}</key>\n")
+        for mode, suffix in (("antizapret",""), ("antizapret","-udp"), ("vpn","")):
+            self.put(f"root/antizapret/client/openvpn/{mode}{suffix}/{mode}-{name}{suffix}.ovpn",config)
+        ref, = [r["ref"] for c in self.cards() for r in c["profiles"] if r["name"] == name]
+        path = self.root/worker.hub.STORE
+        groups = worker.hub.load(path)
+        group = groups[self.id]
+        group["devices"][did]["refs"].append(ref)
+        group["refs"].append(ref)
+        worker.hub.save(path, groups)
+        self.assertEqual(self.page(token)["bundles"], before)
+        options = self.rpc("options")["options"]
+        choice, = [k for k,label in options.items() if "Дом" in label]
+        self.assertNotIn(name, options[choice])
+        self.assertIn("AntiZapret", options[choice])
+        self.apply("share-keep", ",".join(options))
+        bundles = self.page(token)["bundles"]
+        item, = [b for b in bundles if b["format"] == "keenetic"]
+        self.assertNotIn("file", item)
+        self.assertEqual(item["mode"],"az")
+        self.assertEqual(len(bundles),len(before)+1)
+        self.assertTrue(self.get(item["keenetic"])[1].endswith(config.encode()))
+        groups = worker.hub.load(path)
+        groups[self.id]["access"] = dict(until=0, paused=False, disabled_modes=["az"])
+        self.assertIsNone(worker.az_share.resolve(self.root,item["keenetic"],groups=groups))
+        self.apply("share-keep", ",".join(k for k in options if k != choice))
+        self.assertIsNone(self.get(item["keenetic"]))
+        self.assertEqual(self.page(token)["bundles"], before)
+
+    def router_fixture(self, version="wg", full=False):
+        fields = "Address = 10.77.0.2/32\nDNS = 10.77.0.1, 10.77.0.1\nMTU = 1372\n"
+        if version != "wg":
+            fields += "Jc = 5\nJmin = 15\nJmax = 90\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\nI1 = <b 0xbeef>\n"
+        if version in ("2.0", "3.1"):
+            fields += "S3 = 0\nS4 = 5\n"
+        if version == "3.1":
+            fields += "RandomTrailers = on\nDisableCookies = on\n"
+        routes = "0.0.0.0/0, ::/0" if full else "10.77.0.0/24, 10.77.0.1/32, 198.18.0.0/15"
+        return self.raw.replace("[Peer]", fields+"\n[Peer]\nEndpoint = example.org:443\nPublicKey = "+self.pub
+                                +"\nPresharedKey = "+self.pub).replace("10.29.0.0/16",routes)
+
+    def test_keenetic_wg_and_stock_awg_permissions(self):
+        wg, am = self.router_fixture(), self.router_fixture("1.5")
+        self.wg.write_text(wg)
+        stock = self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", am)
+        token = self.issue()
+        grants = self.page(token)["bundles"]
+        self.assertEqual({b["routerWG"] for b in grants}, {"wg","1.5"})
+        files = self.rpc("files","vanilla:keenetic", key="alex")["files"]
+        for bundle in grants:
+            kind = bundle["routerWG"]
+            expected = wg if kind=="wg" else am
+            self.assertEqual(self.get(bundle["file"])[1],expected.encode())
+            fn, config = self.get(bundle["keenetic"])
+            self.assertTrue(fn.endswith("-keenetic.conf"))
+            self.assertEqual(config,expected.replace("10.77.0.1, 10.77.0.1","10.77.0.1").encode())
+            self.assertIn(config.decode(), [f["text"] for f in files])
+        ref = self.call("show")["profiles"][0]["ref"]
+        self.apply("wg-policy",ref+":wg:on")
+        wg_item, = self.page(token)["bundles"]
+        self.assertEqual(wg_item["routerWG"],"wg")
+        self.apply("wg-policy",ref+"::off")
+        self.assertTrue(all(self.get(b["keenetic"]) is None for b in grants))
+        self.assertEqual(self.rpc("files","vanilla:keenetic",key="alex")["files"], files)
+        self.assertEqual((self.wg.read_text(),stock.read_text()),(wg,am))
+
+    def test_router_layer_and_cli_preserve_server_config(self):
+        import az_console_files as console
+        for svc, iface, version in (("antizapret","antizapret-awg","2.0"), ("vpn31","vpn-awg31","3.1")):
+            full = svc.startswith("vpn")
+            raw = self.router_fixture(version, full)
+            self.put(f"etc/amnezia/amneziawg/{iface}.conf", "[Peer]\n# alex\nPublicKey = "+self.pub+"\n")
+            path = self.put(f"opt/antizapret-awg/clients/{svc}/{svc}-alex-am.conf", raw)
+            self.id = next(c["id"] for c in self.cards() if c["profiles"][0]["service"] == svc)
+            result, = self.rpc("files",svc+":keenetic",key="alex")["files"]
+            self.assertEqual(result["routerWG"],version)
+            self.assertEqual(result["mode"],"vpn" if full else "az")
+            self.assertNotIn("qr", result)
+            token = self.issue()
+            card = self.call("show")
+            grant, = self.page(token)["bundles"]
+            self.assertEqual(self.get(grant["keenetic"])[1],result["text"].encode())
+            self.assertEqual(self.get(grant["file"])[1],raw.encode())
+            def pick(_, options, *args):
+                return next(i for i,v in enumerate(options,1) if "Netcraze" in v)
+            with patch.object(console.ui,"choose",side_effect=pick), patch.object(console,"output") as send:
+                console.local_file(self.root, card, card["profiles"][0])
+                self.assertEqual(send.call_args.args[3],result["text"].encode())
+            self.assertEqual(path.read_bytes(),raw.encode())
+            path.write_text(raw + "# new\n")
+            self.assertIsNone(self.get(grant["keenetic"]))
+
+    def test_router_awg_device_explicit_grant_and_revoke(self):
+        token = self.issue()
+        before = self.page(token)["bundles"]
+        did = self.apply("device-add","Дом")["device"]
+        name = "azd"+did
+        self.put("etc/amnezia/amneziawg/antizapret-awg.conf", "[Peer]\n# "+name+"\nPublicKey = "+self.pub+"\n")
+        raw = self.router_fixture("2.0")
+        conf = self.put(f"opt/antizapret-awg/clients/antizapret/antizapret-{name}-am.conf",raw)
+        ref, = [r["ref"] for c in self.cards() for r in c["profiles"] if r["name"] == name]
+        path = self.root/worker.hub.STORE
+        groups = worker.hub.load(path)
+        group = groups[self.id]
+        group["devices"][did]["refs"].append(ref)
+        group["refs"].append(ref)
+        worker.hub.save(path, groups)
+        self.assertEqual(self.page(token)["bundles"], before)
+        options = self.rpc("options")["options"]
+        choice, = [k for k,label in options.items() if "Дом" in label]
+        self.apply("share-keep", ",".join(options))
+        item, = [b for b in self.page(token)["bundles"] if b["format"]=="keenetic"]
+        self.assertEqual(item["routerWG"],"2.0")
+        self.assertNotIn("file", item)
+        self.assertIn(b"10.77.0.1/32", self.get(item["keenetic"])[1])
+        self.apply("share-keep", ",".join(k for k in options if k != choice))
+        self.assertIsNone(self.get(item["keenetic"]))
+        self.assertEqual(self.page(token)["bundles"],before)
+        self.assertEqual(conf.read_text(),raw)
+
+    def test_router_admin_document_and_caption(self):
+        from types import SimpleNamespace
+        import profile_files
+        docs = []
+        async def send(chat, path, *, caption):
+            docs.append((chat, path.name, path.read_bytes(), caption))
+        delivery = SimpleNamespace(is_admin=lambda uid: uid == 43, bot=SimpleNamespace(send_document=send))
+        self.wg.write_text(self.router_fixture())
+        files = self.rpc("files", "vanilla:keenetic", key="alex")["files"]
+        with patch.object(profile_files, "FSInputFile", Path):
+            asyncio.run(profile_files.ProfileDelivery.send_created_files(delivery, 43, "vanilla", "alex", files))
+        doc, = docs
+        self.assertEqual(doc[:3], (43, "az-alex-keenetic-wg.conf", files[0]["text"].encode()))
+        self.assertIn("alex", doc[3])
+        self.assertIn("Keenetic / Netcraze", doc[3])
+        self.assertNotIn("PrivateKey", doc[3])
+
+    def test_router_generated_awg_parameters_round_trip(self):
+        import importlib
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "overlay/obfuscation"), *sys.path]):
+            import awg_obfuscate, awg3_obfuscate
+        parse = importlib.import_module("awg-export").parse_conf
+        for mod, version, settings in ((awg_obfuscate, "2.0", {}),
+                                       (awg3_obfuscate, "3.1", dict(random_trailers="on", disable_cookies="on"))):
+            with self.subTest(version=version):
+                block = mod.to_interface_block(mod.generate(**settings))
+                raw = self.router_fixture().replace("[Peer]", block+"\n[Peer]")
+                result, out = worker.az_share.router_wg({"version":version}, "awg", "az", raw.encode())
+                self.assertEqual(result,version)
+                self.assertEqual(parse(raw)["peer"],parse(out.decode())["peer"])
+                self.assertIn(block, out.decode())
+
+    def test_router_invalid_input_preserves_original(self):
+        for raw in (self.router_fixture().replace("10.77.0.1,", "10.78.0.1,"),
+                    self.router_fixture()+"PostUp = something\n",self.router_fixture("2.0")):
+            self.wg.write_text(raw)
+            grant, = self.page(self.issue())["bundles"]
+            self.assertNotIn("keenetic", grant)
+            self.assertEqual(self.get(grant["file"])[1],raw.encode())
+
     def test_mobile_copy_export_and_original_grant(self):
         import az_console_files as console
         import az_bot_reader as reader

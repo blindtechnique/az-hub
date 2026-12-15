@@ -164,6 +164,10 @@ def apply(edits, stack, replace, run, *, enable=False):
                 stack.callback(run, "systemctl", "stop", "awg-bot", check=False)
             run("systemctl", "restart", "awg-bot")
             run("systemctl", "is-active", "--quiet", "awg-bot")
+            if install and reload_unit:
+                import az_bot_runtime
+                dest = next(p.parent.parent for p, _, _ in edits if p.name == "awg_bot.py")
+                az_bot_runtime.verify_frontend(dest, edits)
 
     stack.callback(restart)
     for path, content, mode in edits:
@@ -195,6 +199,8 @@ def install(dest, units, branch):
     with ExitStack() as stack:
         apply(edits, stack, replace, run, enable=True)
         stack.pop_all()
+    import az_bot_envs
+    az_bot_envs.collect(dest, units / "awg-bot.service")
 
 
 def remove(dest, units):

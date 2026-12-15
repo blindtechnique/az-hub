@@ -188,7 +188,7 @@ def deploy(stack, dest, bindir):
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg_archive.py", "awg_rollback.py", "az_bot_runtime.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
+        "awg_archive.py", "awg_rollback.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
         "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
@@ -801,6 +801,8 @@ def main():
                         stack.pop_all()
                 else:
                     operation(args)
+                import az_bot_envs
+                az_bot_envs.collect(DEST, UNITS / "awg-bot.service")
     except az_prompt.Cancelled:
         print("Действие отменено.")
     except (EOFError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:

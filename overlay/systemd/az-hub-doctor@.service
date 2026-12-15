@@ -18,6 +18,8 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 ProtectKernelLogs=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+# Verify installed modules for the next boot without permitting module loading.
+BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules
 ProtectClock=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes

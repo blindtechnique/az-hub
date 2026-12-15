@@ -32,6 +32,8 @@ def targets(dest):
     paths = {dest / name for name in names} | {LOCAL / name for name in commands}
     if AZ:
         from az_bot_runtime import UNITS
+        from az_kmod import hooks
+        paths.update(hooks(SYSTEM.parent.parent))
         units.update(UNITS)
         units.update(("az-hub-access.timer", "az-hub-access.service", "az-hub-access.boot.service"))
         if not os.path.lexists(LOCAL / "az-hub") or (LOCAL / "az-hub").is_symlink():

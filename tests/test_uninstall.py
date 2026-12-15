@@ -44,6 +44,19 @@ class Uninstall(unittest.TestCase):
             path.write_text("MODE=parallel\n")
             u.check_awg_mode(hub)
 
+    def test_kernel_hooks_only_owned_scripts(self):
+        etc = self.root / "etc"
+        own, foreign = u.az_kmod.hooks(etc)
+        u.az_kmod.install([own, foreign])
+        foreign.write_text("# local changes")
+        hub = SimpleNamespace(awg=True, reg=self.root/"registry", db=self.root/"stats.db")
+        with patch.multiple(u, SYSTEM=etc/"systemd/system", DEST=self.root/"opt", BIN=self.root/"bin"), \
+                patch.object(u.safe_update.rollback, "targets", return_value=[]):
+            self.plan.tools(hub)
+        self.assertIn(str(own), self.plan.files)
+        self.assertNotIn(str(foreign), self.plan.files)
+        self.assertEqual(foreign.read_text(), "# local changes")
+
     def test_move_only_confirmed_files_and_restore(self):
         template = "awg-quick@.service.d/override.conf"
         data = (ROOT / "overlay/systemd" / template).read_bytes()

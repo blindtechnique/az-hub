@@ -85,6 +85,45 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             send.assert_awaited_once_with(42, "vpn31", "demo", mobile=True)
             finish.assert_awaited_once()
 
+    async def test_keenetic_openvpn_delivery_and_back(self):
+        row = dict(name="demo", ref="a"*20, service="ovpn", label="OpenVPN", certificate_record="V")
+        with (patch.object(bot.bot_jobs, "shared_read", AsyncMock(return_value={"profiles":[row]})),
+              patch.object(bot.registry_reader, "isolated", return_value=True),
+              patch.object(bot, "show", AsyncMock()) as show):
+            await bot.hub_menu(self.cb, self.state, "open:card:"+row["ref"])
+            keys = buttons(show.await_args.args[2])
+            self.assertIn("clkn:ovpn:demo", keys)
+            self.assertIn("cldl:ovpn:demo", keys)
+            self.assertEqual(keys[-1], "hub:protocols:card")
+        with (patch.object(bot, "is_admin", return_value=True),
+              patch.object(bot, "standalone_vless", return_value=False),
+              patch.object(bot, "send_profile", AsyncMock()) as send,
+              patch.object(legacy_clients.vless_delivery, "finish_delivery", AsyncMock()) as finish):
+            self.cb.data = "clkn:ovpn:demo"
+            await bot.on_cb(self.cb, self.state)
+            send.assert_awaited_once_with(42, "ovpn", "demo", keenetic=True)
+            finish.assert_awaited_once()
+
+    async def test_router_buttons_keep_wg_mode(self):
+        for svc, mode, action, flag in (("vanilla","vpn","clkv","vpn"), ("vanilla","az","clkn",True),
+                                         ("antizapret31","","clkn",True)):
+            row = dict(name="demo", ref="a"*20, service=svc, label="VPN", router_mode=mode, version="3.1")
+            with (patch.object(bot.bot_jobs, "shared_read", AsyncMock(return_value={"profiles":[row]})),
+                  patch.object(bot.registry_reader, "isolated", return_value=True),
+                  patch.object(bot, "show", AsyncMock()) as show):
+                await bot.hub_menu(self.cb, self.state, "open:card:"+row["ref"])
+                keys = buttons(show.await_args.args[2])
+                self.cb.data = f"{action}:{svc}:demo"
+                self.assertIn(self.cb.data, keys)
+                self.assertEqual(keys[-1], "hub:protocols:card")
+            with (patch.object(bot, "is_admin", return_value=True),
+                  patch.object(bot, "standalone_vless", return_value=False),
+                  patch.object(bot, "send_profile", AsyncMock()) as send,
+                  patch.object(legacy_clients.vless_delivery, "finish_delivery", AsyncMock()) as finish):
+                await bot.on_cb(self.cb, self.state)
+                send.assert_awaited_once_with(42, svc, "demo", keenetic=flag)
+                finish.assert_awaited_once()
+
     async def test_old_page_number_reaches_registry(self):
         with (patch.object(bot,"is_admin",return_value=True),
               patch.object(bot,"hub_script",return_value=Path(__file__)),

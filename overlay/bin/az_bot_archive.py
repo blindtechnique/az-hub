@@ -71,7 +71,7 @@ def validate(req):
     elif op in ("key-save", "key-status", "key-remove"):
         require(not (job or kind or arg) and ("password" in req) == (op == "key-save"))
     elif op == "make":
-        require(kind in ARCHIVES and (not arg or (arg == "store" and kind == "hub" and not job)))
+        require(kind in ARCHIVES and (not arg or (arg == "store" and not job)))
     elif op == "guide":
         require(not kind and len(arg) <= 4096)
     else:
@@ -110,7 +110,8 @@ class Worker:
         self.resume = self.store/f".resume-{self.uid}.tar.gz"
         self.tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
         self.epoch = grant(root, self.uid)
-        privileged = (self.op in RECOVERY or self.op in ("preview", "report")
+        privileged = ((self.op == "make" and req["arg"] == "store")
+                      or self.op in RECOVERY or self.op in ("preview", "report")
                       or (self.op == "schedule" and self.kind != "personal"))
         self.delegation = manager(root, self.uid) if privileged else None
         self.stamp = hashlib.sha256(json.dumps([self.uid, self.epoch]).encode()).hexdigest()
@@ -164,8 +165,8 @@ class Worker:
         require(core.valid_password(secret))
         return secret
 
-    def make(self, kind):
-        cmd = self.bundle("stock-backup") if kind == "stock" else self.bundle("hub-backup","backup")
+    def make(self, kind, outgoing=None):
+        cmd = core.backup_command(self.bundle, kind, outgoing)
         password = (az_schedule.server_password(self.tasks.directory)
                     if self.op == "apply" else self.password())
         for delay in (0, .25, .5, 1, 2):
@@ -175,27 +176,30 @@ class Worker:
             rc, out, _ = run(cmd, password=password)
             if rc != os.EX_TEMPFAIL:
                 break
-        path, digest = core.backup_info(kind, rc, out, self.store)
+        path, digest = core.backup_info(kind, rc, out, outgoing or self.store)
         require(digest and checksum(path) == digest)
         return path, digest
 
     def send(self, conn):
-        path, digest = self.make(self.kind)
-        try:
-            self.authorize()
-            size = path.stat().st_size
-            store_only = self.req["arg"] == "store"
-            require(store_only or 0 < size <= core.MAX_ARCHIVE)
-            with path.open("rb") as stream:
-                core.send_header(conn, dict(name=path.name, digest=digest, stamp=self.stamp, size=size))
-                if not store_only:
-                    conn.settimeout(30)
-                    while block := stream.read(256 * 1024):
-                        conn.sendall(block)
-        finally:
-            # Scheduled copies are transient. Manual copies stay available on the VPS.
-            if self.req["job"]:
+        if self.req["arg"] == "store":
+            path, digest = self.make(self.kind)
+            try:
+                self.authorize()
+            except PermissionError:
                 path.unlink(missing_ok=True)
+                raise
+            core.send_header(conn, dict(name=path.name, digest=digest, stamp=self.stamp, size=path.stat().st_size))
+            return
+        # Both scheduled and manual Telegram transfers are temporary, even on failure.
+        path, digest = self.make(self.kind, self.tmp)
+        self.authorize()
+        size = path.stat().st_size
+        require(0 < size <= core.MAX_ARCHIVE)
+        with path.open("rb") as stream:
+            core.send_header(conn, dict(name=path.name, digest=digest, stamp=self.stamp, size=size))
+            conn.settimeout(30)
+            while block := stream.read(256 * 1024):
+                conn.sendall(block)
 
     def job(self):
         generation, stamp = self.req["job"].split(":")

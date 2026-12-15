@@ -246,6 +246,8 @@ def add_profile(root, card, did=""):
             if p["name"] == name and p.get("certificate_record", "V") == "V"}
     options = {k: v for k, v in ui.protocols(root).items()
                if k not in used and (not did or k in hub.DEVICE_SERVICES)}
+    if did and "ovpn" in options:
+        options["ovpn"] = "OpenVPN UDP · роутер Keenetic / Netcraze"
     n = ui.choose("Добавить протокол · " + display, list(options.values()),
                   "" if options else "Свободных установленных протоколов нет.")
     if not n:
@@ -261,6 +263,8 @@ def add_profile(root, card, did=""):
         preset = list(PRESETS)[n-1]
         lines.append(PRESETS[preset])
     duration = "3650" if service == "ovpn" else "0"
+    if did and service == "ovpn":
+        lines.append("Отдельный сертификат на 3650 дней. Общая скорость и срок доступа задаются в карточке.")
     if service not in ("ovpn", "vanilla") and not card.get("temporary"):
         durations = {"0": "По сроку карточки", "1": "1 день", "7": "7 дней", "30": "30 дней"}
         n = ui.choose("Срок профиля", list(durations.values()),

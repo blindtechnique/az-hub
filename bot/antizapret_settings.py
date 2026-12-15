@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import html
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -18,7 +19,10 @@ import threading
 CONFIG = Path("/root/antizapret/config")
 TITLES = {"include-hosts": "домены В туннель",
           "exclude-hosts": "домены МИМО туннеля",
-          "include-ips": "IP/подсети В туннель"}
+          "include-ips": "IP/подсети В туннель",
+          "include-warp-hosts": "домены через WARP",
+          "exclude-warp-hosts": "исключения из WARP"}
+WARP_LISTS = {"include-warp-hosts", "exclude-warp-hosts"}
 _locks = {name: threading.Lock() for name in TITLES}
 
 
@@ -104,7 +108,31 @@ def preview(which):
             return ""
 
 
+def normalize(which, text):
+    if which not in WARP_LISTS:
+        return text
+    lines = []
+    for raw in text.splitlines():
+        value = raw.strip()
+        if not value:
+            continue
+        if value.startswith("-"):
+            # Keep exact spelling for removals from hand-edited files.
+            lines.append(value)
+            continue
+        if which == "include-warp-hosts" and value == ".":
+            lines.append(value)
+            continue
+        domain = value.removesuffix(".").encode("idna").decode().lower()
+        if len(domain) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s)
+                                        for s in domain.split(".")):
+            raise ValueError("Укажите домен без протокола и пути.")
+        lines.append(domain)
+    return "\n".join(lines)
+
+
 def update(which, text, allowed):
+    text = normalize(which, text)
     # Serialize read-modify-write for this file, including a concurrent clear.
     with writing(which):
         path = list_path(which)
@@ -136,11 +164,16 @@ async def input_lines(m, state, *, edits, header, main_menu, is_admin, remote=No
     if which not in TITLES:
         return await m.answer(header(), parse_mode="HTML", reply_markup=main_menu())
     try:
+        text = normalize(which, m.text)
+    except ValueError:
+        return await m.answer("Проверьте домены. Введите по одному в строке, без протокола и пути.",
+                              reply_markup=kb([back(f"azcfg:edit:{which}")]))
+    try:
         if remote:
-            result = await remote("edit", [which, m.text])
+            result = await remote("edit", [which, text])
             added, removed = result["added"], result["removed"]
         else:
-            added, removed = await asyncio.to_thread(update, which, m.text, lambda: is_admin(m.chat.id))
+            added, removed = await asyncio.to_thread(update, which, text, lambda: is_admin(m.chat.id))
     except (OSError, UnicodeError) as exc:
         return await m.answer(f"❌ Не удалось записать: {exc}", reply_markup=kb([back("azcfg:menu")]))
     await m.answer(f"✅ <b>{which}.txt</b>: добавлено {added}, удалено {removed}.\n"
@@ -164,6 +197,8 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
             [("📝 include-hosts (в туннель)", "azcfg:edit:include-hosts")],
             [("📝 exclude-hosts (мимо туннеля)", "azcfg:edit:exclude-hosts")],
             [("📝 include-ips (IP в туннель)", "azcfg:edit:include-ips")],
+            [("📝 Домены через WARP", "azcfg:edit:include-warp-hosts")],
+            [("📝 Исключения из WARP", "azcfg:edit:exclude-warp-hosts")],
             [("📋 Обновить списки", "azcfg:doall")],
             back("component:list"),
         ]
@@ -221,11 +256,13 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
             cur = (await remote("read", which))["text"] if remote else await asyncio.to_thread(preview, which)
         except (OSError, UnicodeError) as exc:
             return await show(c, html.escape(str(exc)), kb([back("azcfg:menu")]))
+        hint = ("Списки общие для AntiZapret и полного VPN. Действуют при маршрутизации WARP по доменам.\n\n"
+                if which in WARP_LISTS else "")
         shown = cur if cur else "(пусто)"
         if len(shown) > 1500:
             shown = shown[:1500] + "\n…(первые 1500 символов)"
         return await show(c, f"📝 <b>{which}.txt</b> — {TITLES[which]}\n\n"
-                          f"<pre>{html.escape(shown)}</pre>\n\n"
+                          f"{hint}<pre>{html.escape(shown)}</pre>\n\n"
                           "После правок нужно «📋 Обновить списки».",
                           kb([[("➕ Добавить строки", f"azcfg:add:{which}")],
                               [("🗑 Очистить файл", f"azcfg:clear:{which}")],
@@ -234,8 +271,13 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
     if d.startswith("azcfg:add:"):
         edits[c.from_user.id] = which
         await state.set_state(input_state)
+        note = ""
+        if which in WARP_LISTS:
+            note = "\nНапример, example.org или -example.org. Поддомены учитываются."
+            if which == "include-warp-hosts":
+                note += "\nОдна точка в строке направит через WARP все домены, кроме исключений."
         return await show(c, f"✏️ Пришли строки для добавления в <b>{which}.txt</b> "
-                          "(каждая с новой строки). Строка вида «-значение» — удалить её.",
+                          "(каждая с новой строки). Строка вида «-значение» — удалить её." + note,
                           kb([back("azcfg:menu")]))
 
     if d.startswith("azcfg:clear:"):

@@ -64,7 +64,7 @@ def open_stock(path, directory, secret):
         os.environ.pop("BACKUP_PASS", None)
 
 
-def export(source, store, lock, secret=None):
+def export(source, store, lock, secret=None, *, receipt_store=None):
     import awg_archive
     secret = secret or password()
     # client.sh 8 removes its scratch directory and overwrites backup-<ip>.
@@ -102,7 +102,8 @@ def export(source, store, lock, secret=None):
         finally:
             os.environ.pop("BACKUP_PASS", None)
         os.link(sealed, dest)
-        receipts = store / ".stock-issued"
+        # Restoration on the issuing host needs only the digest, never the outgoing file.
+        receipts = (receipt_store or store) / ".stock-issued"
         private_directory(receipts)
         (receipts/digest).touch(mode=0o600)
         return dest, checksum(dest)
@@ -250,9 +251,13 @@ if __name__ == "__main__":
                         done.flush()
                         os.fsync(done.fileno())
             sys.exit(0)
-        if len(sys.argv) != 1:
+        if len(sys.argv) == 3 and sys.argv[1] == "--outgoing":
+            private_directory(store)
+            path, digest = export(home/"antizapret", Path(sys.argv[2]), lock, receipt_store=store)
+        elif len(sys.argv) == 1:
+            path, digest = export(home/"antizapret", store, lock)
+        else:
             raise ValueError("Неизвестная операция")
-        path, digest = export(home/"antizapret", store, lock)
     except BackupBusy:
         print("Идёт другая операция. Повторите позже.", file=sys.stderr)
         sys.exit(os.EX_TEMPFAIL)

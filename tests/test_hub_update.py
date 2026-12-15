@@ -379,7 +379,7 @@ class Unified(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tx.backup(ROOT)
 
-    def exercise(self, fail=None):
+    def exercise(self, fail=None, status=None):
         events = []
         def vless(mod, undo):
             events.append("apply vless")
@@ -392,7 +392,7 @@ class Unified(unittest.TestCase):
                 raise fail("fixture")
         with patch.object(tx, "command"), patch.object(tx, "backup", return_value=self.root), \
                 patch.object(tx, "update_vless", side_effect=vless), patch.object(tx, "management", side_effect=tools):
-            rc = tx.transaction(ROOT, self.root, self.plan(), lambda phase,*a:events.append(phase), manage, page)
+            rc = tx.transaction(ROOT, self.root, self.plan(), lambda phase,*a:events.append(phase), manage, page, status)
         return rc, events
 
     def test_management_failure_reverts_real_page_and_vless_in_reverse(self):
@@ -432,6 +432,29 @@ class Unified(unittest.TestCase):
             receipt.write_text('{"phase":"recovering"}')
             with self.assertRaises(tx.RecoveryError):
                 tx.management(ROOT, self.plan(), self.root)
+
+    def test_cleanup_only_after_outer_commit(self):
+        marker = self.dest / "bot-envs/.verified.json"
+        marker.parent.mkdir()
+        marker.touch()
+        journal = Mock(data={"awg": False})
+        calls = []
+
+        def cleaner(args, **kwargs):
+            self.assertEqual(args[-1], ROOT / "overlay/bin/az_bot_envs.py")
+            self.assertTrue(journal.finish.called)
+            journal.save.assert_called_with(committed=True)
+            calls.append("clean")
+            raise OSError("collector unavailable")
+
+        with patch.object(recovery.Journal, "arm", return_value=journal), patch.object(tx.sp, "run", cleaner):
+            rc, _ = self.exercise(ValueError, self.root / "status")
+            self.assertEqual(rc, 2)
+            self.assertFalse(calls)
+            journal.reset_mock()
+            rc, _ = self.exercise(status=self.root / "status")
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, ["clean"])
 
     def test_success_and_disabled_issuer(self):
         rc, events = self.exercise()

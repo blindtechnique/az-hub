@@ -44,6 +44,7 @@ class Components(unittest.TestCase):
                 STATE=r / "state",
             ),
             patch.multiple(a, WG=r / "wg", BASE=r / "base"),
+            patch.object(a.az_kmod, "hooks", return_value=a.az_kmod.hooks(r / "etc")),
             patch.multiple(
                 a.aw,
                 ETC=r / "etc",
@@ -116,6 +117,8 @@ class Components(unittest.TestCase):
             self.assertIn("1.1.1.1,1.0.0.1", one["text"])
             self.assertIn("10.60.8.1", one["text"])
             a.install(one["awg"])
+            for hook in a.az_kmod.hooks():
+                self.assertEqual(hook.is_file(), first == "awg2")
             for p in a.aw.ETC.glob("*.conf"):
                 with p.open("a") as f:
                     f.write("[Peer]\nPublicKey = retained\n")
@@ -123,6 +126,8 @@ class Components(unittest.TestCase):
             two = c.plan(self.bundle, second, "other.example.org")
             self.assertEqual(two["digest"], c.plan(self.bundle, second, two["value"])["digest"])
             a.install(two["awg"])
+            for hook in a.az_kmod.hooks():
+                self.assertEqual(hook.read_bytes(), a.az_kmod.HOOK)
             self.assertTrue(all(p.read_bytes() == v for p, v in before.items()))
             state = a.aw.read_state(a.aw.ETC / "services.env")
             self.assertEqual((state["LAYER2"], state["LAYER3"]), ("1", "1"))
@@ -148,6 +153,7 @@ class Components(unittest.TestCase):
         with patch.object(a.sp, "run"), self.assertRaisesRegex(RuntimeError, "second unit"):
             a.install(c.plan(self.bundle, "awg2", "vpn.example.org")["awg"])
         self.assertEqual(path.read_text(), original)
+        self.assertFalse(any(hook.exists() for hook in a.az_kmod.hooks()))
         self.assertFalse(self.active)
         self.assertFalse(list(a.aw.ETC.glob("*.conf")))
         self.assertFalse((a.aw.ETC / "obfuscation.env").exists())
@@ -500,6 +506,10 @@ class Components(unittest.TestCase):
                   patch.object(bot, "unit_active", return_value=False),
                   patch.object(bot, "log_tail", return_value="")):
                 self.assertEqual(await click("component:list"), ["azcfg:menu","menu:main"])
+                for key in ("include-warp-hosts", "exclude-warp-hosts"):
+                    with patch("antizapret_settings.CONFIG", self.root):
+                        self.assertEqual(await click("azcfg:edit:"+key),
+                                         ["azcfg:add:"+key,"azcfg:clear:"+key,"azcfg:menu"])
                 self.assertEqual(await click("azcfg:doall"), ["azcfg:menu"])
                 start.reset_mock()
                 for action in ("azcfg:openvpn", "azcfg:patchset:0", "azcfg:dcoset:y", "upd:doall"):
@@ -512,7 +522,8 @@ class Components(unittest.TestCase):
                 self.assertIn("azcfg:openvpn", await click("component:list"))
                 self.assertEqual(await click("azcfg:menu"), [
                     "azcfg:edit:include-hosts", "azcfg:edit:exclude-hosts",
-                    "azcfg:edit:include-ips", "azcfg:doall", "component:list"])
+                    "azcfg:edit:include-ips", "azcfg:edit:include-warp-hosts",
+                    "azcfg:edit:exclude-warp-hosts", "azcfg:doall", "component:list"])
                 self.assertEqual(await click("azcfg:openvpn"), [
                     "azcfg:patch", "azcfg:dco", "component:list"])
                 for action, parent in (("azcfg:doall", "azcfg:menu"), ("upd:doall", "upd:menu")):

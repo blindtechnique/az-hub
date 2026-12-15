@@ -1431,6 +1431,13 @@ class Inventory(unittest.TestCase):
             self.assertNotIn("➕ Добавить устройство", buttons)
             await click(buttons["Личный"])
             await click(buttons["➕ Добавить протокол"])
+            with patch.object(hub.access_module(), "router_certificate"):
+                text = await click(buttons["OpenVPN UDP · роутер Keenetic"])
+            self.assertIn("Отдельный ключ OpenVPN UDP", text)
+            self.assertTrue(data["hub_pending"][4].endswith(" ovpn 3650 default"))
+            await click(buttons["⬅️ Назад"])
+            await click(buttons["Личный"])
+            await click(buttons["➕ Добавить протокол"])
             await click(buttons["VLESS"])
             await click(buttons["1 день"])
             self.assertFalse(calls)
@@ -1470,7 +1477,7 @@ class Inventory(unittest.TestCase):
 
         with patch.object(bot, "hub_script", return_value=Path(__file__)), \
                 patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)), \
-                patch.object(bot, "installed_profiles", return_value={"vless": "VLESS"}), \
+                patch.object(bot, "installed_profiles", return_value={"vless": "VLESS", "ovpn": "OpenVPN"}), \
                 patch.object(bot, "vl_call", AsyncMock(return_value={"online": False})), \
                 patch.object(hub, "device_command", side_effect=protocol), patch.object(bot, "show", AsyncMock()) as show:
             asyncio.run(exercise(show))

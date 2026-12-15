@@ -356,6 +356,13 @@ def transaction(repo, work, plan, report, module, page, status=None):
     report("ok", folder)
     if undo.journal:
         undo.journal.finish()
+    # The native installers defer collection while our rollback is armed.
+    cleaner = repo / "overlay/bin/az_bot_envs.py"
+    if undo.journal and cleaner.is_file() and (hub.DEST / "bot-envs/.verified.json").is_file():
+        try:
+            sp.run([sys.executable, "-IB", cleaner], timeout=30, check=True)
+        except (OSError, sp.SubprocessError):
+            print("Очистка bot-envs отложена", file=sys.stderr)
     return 0
 
 

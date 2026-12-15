@@ -409,6 +409,8 @@ def update(repo, folder):
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc, protected)
     finish(committed=True)
+    import az_bot_envs
+    az_bot_envs.collect(DEST, UNIT)
     report("ok", target)
     print(f"Обновление и проверка прошли успешно. Резервная копия — {target}")
 

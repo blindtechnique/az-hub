@@ -1,5 +1,5 @@
 """Interactive SSH console. Existing noninteractive commands never enter the TUI."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import re
@@ -21,6 +21,22 @@ from az_schedule import BASE, HOURS, LABELS, MODES, bot_installed, configure, ow
 
 def terminal():
     return sys.stdout.isatty() and sys.stdin.isatty() and os.environ.get("TERM") != "dumb"
+
+
+@contextmanager
+def menu_screen(*, scroll=False):
+    """One alternate buffer per SSH session. Keep long command output scrollable."""
+    if not terminal():
+        yield
+        return
+    enter, leave = "\033[?1049h", "\033[?1049l"
+    if scroll:
+        enter, leave = leave, enter
+    try:
+        print(enter, end="", flush=True)
+        yield
+    finally:
+        print(leave, end="", flush=True)
 
 
 def clean(text):
@@ -144,7 +160,13 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
             lines += [footer[:width], paint((nav + digits)[:width], "2")]
         else:
             lines += entries
-        print(("\033[2J\033[H" if interactive else "\n") + "\n".join(lines), flush=True)
+        # Some SSH clients push the entire viewport into history on ED 2.
+        # Overwrite in place, clearing only stale line tails and unused rows.
+        if interactive:
+            frame = "\n".join(lines).replace("\n", "\033[K\n")
+            print("\033[H" + frame + "\033[J", flush=True)
+        else:
+            print("\n" + "\n".join(lines), flush=True)
 
     if not terminal():
         draw(False)
@@ -545,21 +567,23 @@ def uninstall_menu(base):
         if not action:
             return False
         if action == 1:
-            subprocess.run([*command, "--plan"], check=True)
-            input("\n  Enter  ·  К выбору действия ")
+            with menu_screen(scroll=True):
+                subprocess.run([*command, "--plan"], check=True)
+                input("\n  Enter  ·  К выбору действия ")
             continue
         if not sys.stdin.isatty():
             raise ValueError("Для удаления откройте интерактивный терминал.")
         installed = base / "az_schedule.py"
         was_installed = installed.is_file()
-        result = subprocess.run(command)
-        # Do not redraw a console that has just been uninstalled.
-        if was_installed and not installed.exists():
-            return True
-        if result.returncode:
-            raise ValueError("Удаление остановлено. Проверьте сообщение выше.")
-        input("\n  Enter  ·  Главное меню ")
-        return False
+        with menu_screen(scroll=True):
+            result = subprocess.run(command)
+            # Do not redraw a console that has just been uninstalled.
+            if was_installed and not installed.exists():
+                return True
+            if result.returncode:
+                raise ValueError("Удаление остановлено. Проверьте сообщение выше.")
+            input("\n  Enter  ·  Главное меню ")
+            return False
 
 
 def service_summary(groups):
@@ -642,10 +666,12 @@ def reports(tasks, base, root):
         else:
             period = "daily" if pos == 1 else "weekly"
             stamp = slot("report", period, time.time() + HOURS["report"] * 3600)
-            print(report(tasks, period, stamp, root))
-            input("\n  Enter  ·  К отчётам ")
+            with menu_screen(scroll=True):
+                print(report(tasks, period, stamp, root))
+                input("\n  Enter  ·  К отчётам ")
 
 
+@menu_screen()
 def console(tasks, root=Path("/")):
     base = root / BASE.relative_to("/")
     pos = 1
@@ -664,8 +690,9 @@ def console(tasks, root=Path("/")):
             elif pos == 2:
                 information(root)
             elif pos == 3:
-                subprocess.run([root / "usr/local/bin/awg-doctor"], check=True)
-                input("\n  Enter  ·  Главное меню ")
+                with menu_screen(scroll=True):
+                    subprocess.run([root / "usr/local/bin/awg-doctor"], check=True)
+                    input("\n  Enter  ·  Главное меню ")
             elif pos == 4:
                 components(root)
             elif pos == 5:
@@ -673,9 +700,10 @@ def console(tasks, root=Path("/")):
             elif pos == 6:
                 if not confirm("Создать оба архива и restore.txt", "Архивы содержат приватные ключи."):
                     continue
-                with az_audit.console(root, "pair"):
-                    subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
-                input("\n  Enter  ·  Главное меню ")
+                with menu_screen(scroll=True):
+                    with az_audit.console(root, "pair"):
+                        subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
+                    input("\n  Enter  ·  Главное меню ")
             elif pos == 7:
                 schedule_menu(tasks, base, "vps", root)
             elif pos == 8 and uninstall_menu(base):
@@ -694,6 +722,8 @@ def console(tasks, root=Path("/")):
                     action = "update" if pos == 9 else "restore"
                     import az_console_maintenance
                     if az_console_maintenance.main([action]) == 10:
+                        if terminal():
+                            input("\n  Enter  ·  Выход ")
                         return
                 except ImportError as exc:
                     raise ValueError("Проверьте установку компонентов AZ Hub.") from exc

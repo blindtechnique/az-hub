@@ -127,12 +127,24 @@ class ProfileDelivery:
             label = {"az":"AntiZapret", "vpn":"Полный VPN"}[mode]
             with tempfile.TemporaryDirectory() as tmp:
                 mobile = bool(item.get("mobile"))
-                suffix = "-mobile" if mobile else ""
+                suffix = ("-keenetic" if item.get("routerWG") else "-keenetic-udp" if item.get("keenetic")
+                          else "-mobile" if mobile else "")
                 path = Path(tmp, f"{mode}-{name}{suffix}" + (".ovpn" if fmt == "ovpn" else f"-{fmt}.conf"))
                 path.write_bytes(item["text"].encode())
+                if item.get("routerWG"):
+                    proto = "WireGuard" if fmt == "wg" else "AWG " + item["routerWG"]
+                    caption = (f"📡 {name} · {proto} · {label}\nKeenetic / Netcraze · {item['firmware']}"
+                               "\nИмпортируйте в WireGuard. Проверьте DNS и маршруты из AllowedIPs."
+                               "\nКлюч общий с исходным профилем. Используйте один экземпляр за раз.")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=caption)
+                    continue
                 if fmt in ("wg", "ovpn"):
                     proto = "WireGuard" if fmt == "wg" else "OpenVPN"
-                    await self.bot.send_document(chat, FSInputFile(path), caption=f"📄 {name} · {proto} · {label}")
+                    caption = f"📄 {name} · {proto} · {label}"
+                    if item.get("keenetic"):
+                        caption += (" · Keenetic / Netcraze UDP\nВключите получение маршрутов. DNS на роутере — 1.1.1.1 и 8.8.8.8."
+                                    "\nКлюч общий с исходным профилем. Используйте один экземпляр за раз.")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=caption)
                     continue
                 qr, vpn = Path(tmp, "profile.png"), Path(tmp, "profile.vpn")
                 if item.get("uri"):

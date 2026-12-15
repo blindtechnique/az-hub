@@ -221,7 +221,9 @@ class CreationFlow:
         svc = choice.get("service")
         installed = await asyncio.to_thread(self.installed)
         if device:
-            installed = {k:v for k,v in installed.items() if k == "vless" or k in self.services}
+            installed = {k:v for k,v in installed.items() if k in ("vless","ovpn") or k in self.services}
+            if "ovpn" in installed:
+                installed["ovpn"] = "OpenVPN UDP · роутер Keenetic / Netcraze"
         used = {r["service"] for other in data["clients"] for r in other["profiles"]
                 if r["name"] == name and r.get("certificate_record", "V") == "V"}
         available = {k:v for k,v in installed.items() if k not in used}
@@ -247,7 +249,7 @@ class CreationFlow:
                          {"0":"Бессрочно", "1":"1 день", "7":"7 дней", "30":"30 дней", "365":"1 год"} if svc == "vless" else
                          {"":"Бессрочно"} if svc == "vanilla" else
                          {"":"Бессрочно", "1h":"1 час", "6h":"6 часов", "1d":"1 день", "7d":"7 дней", "30d":"30 дней"})
-            if card.get("temporary"):
+            if card.get("temporary") or (device and svc == "ovpn"):
                 # Keep credentials renewable through the full grace period.
                 duration = {"ovpn":"3650", "vless":"0"}.get(svc, "")
                 choice["duration"] = duration

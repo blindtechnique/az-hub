@@ -59,6 +59,7 @@ class Review(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=AssertionError):
             data, output = self.check_review()
         self.assertFalse(marker.exists())
+        self.assertIn("может нарушить маршрутизацию", output)
         self.assertEqual(data["changes"]["questions"], {"added": 1, "removed": 0, "warp_mtu": True})
         self.assertIn("MTU WARP", output)
         self.assertNotIn("touch", output)
@@ -161,6 +162,12 @@ class Review(unittest.TestCase):
 
 
 class Transaction(unittest.TestCase):
+    def test_plan_warns_even_when_transition_is_unavailable(self):
+        stamp, lines = self.base.plan(self.root)
+        self.assertIsNone(stamp)
+        self.assertIn("может нарушить маршрутизацию", "\n".join(lines))
+        self.assertIn("FAKE IP", lines[-1])
+
     def setUp(self):
         import az_base_update as base
         self.base = base
