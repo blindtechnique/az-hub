@@ -40,12 +40,12 @@ with tempfile.TemporaryDirectory(prefix="az-components-") as tmp:
 """
 
 
-def revision(root):
+def revision(root, ref="HEAD"):
     """Keep local version display independent of GitHub. Never copy arbitrary ref names."""
-    if not (root / ".git").exists():
+    if not (root / ".git").exists() or (ref != "HEAD" and not re.fullmatch("[0-9a-f]{7,40}", ref)):
         return None
     try:
-        log = subprocess.run(["git", "log", "-1", "--decorate=short", "--format=%H%n%ct%n%D"],
+        log = subprocess.run(["git", "log", "-1", "--decorate=short", "--format=%H%n%ct%n%D", ref, "--"],
                              cwd=root, capture_output=True, check=True, timeout=3, text=True)
         sha, ts, refs = log.stdout.split("\n", 2)
         if re.fullmatch("[a-f0-9]{40}", sha):
@@ -58,7 +58,7 @@ def revision(root):
     return None
 
 
-def build(root):
+def build(root, installed=""):
     paths = [
         root / name
         for name in (
@@ -105,6 +105,11 @@ def build(root):
     label = revision(root)
     if label:
         files["revision.txt"] = label
+    # A bot-only update can ship a newer CLI while the installed layer stays put.
+    if installed and not (label or b"").startswith(installed.encode()):
+        previous = revision(root, installed)
+        if previous:
+            files["installed-revision.txt"] = previous
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         for name in sorted(files):

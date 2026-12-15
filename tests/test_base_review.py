@@ -243,6 +243,40 @@ class Transaction(unittest.TestCase):
         self.assertNotEqual(before, self.base.protected(self.root))
         self.assertEqual(setup.read_text().splitlines()[0], "WARP_MTU=1360")
 
+    def test_resolver_bindings_cannot_be_shadowed(self):
+        old = b"one\nnet.listen('127.1.1.1', 53)\n"
+        new = b"one\nnet.listen('127.2.2.2', 53)\nnet.listen('127.1.1.1', 53)\n"
+        with patch.object(self.base, "fetch", side_effect=[new, old]):
+            with self.assertRaisesRegex(ValueError, "правила DNS"):
+                self.base.prepare(self.root, {self.base.DNS:old}, self.state)
+
+    def test_client_dns_pins_routes_profiles_and_openvpn_push(self):
+        def put(name, data):
+            path = self.root/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data)
+            return path
+        put("etc/wireguard/antizapret.conf","Address = 10.29.8.1/24\n")
+        profile = put("opt/antizapret-awg/clients/antizapret3/a.conf",
+                      "DNS = 10.29.8.1, 10.29.8.1\nAllowedIPs = 10.29.8.1/32\n")
+        server = put("etc/openvpn/server/antizapret-udp.conf",
+                     'server 10.29.0.0 255.255.248.0\npush "dhcp-option DNS 10.29.0.1"\n')
+        resolver = (b"view:addr('10.29.8.0/21', kres.str2ip('10.29.8.1'))\n"
+                    b"view:addr('10.29.0.0/21', kres.str2ip('10.29.0.1'))\n")
+        keep = self.base.protected(self.root)
+        self.assertIn("внутренних адресов 2", self.base.client_dns(self.root,resolver,keep))
+        with self.assertRaisesRegex(ValueError, "Knot"):
+            self.base.client_dns(self.root, resolver.splitlines()[1], self.base.protected(self.root))
+        server.write_text('push "dhcp-option DNS 1.1.1.1"\n')
+        copy = self.base.protected(self.root)
+        self.base.client_dns(self.root, resolver, copy)
+        self.assertNotEqual(keep,copy)
+        profile.write_text("DNS = 10.29.8.1\nAllowedIPs = 198.18.0.0/15\n")
+        with self.assertRaisesRegex(ValueError, "AllowedIPs"):
+            self.base.client_dns(self.root, resolver, copy)
+        profile.write_text("DNS = 10.29.8.1\nAllowedIPs = 0.0.0.0/0\n")
+        self.base.client_dns(self.root, resolver, copy)
+
     def test_setup_mismatch_stops_before_download(self):
         setup = self.root/self.base.AZ/"setup"
         setup.write_text("ALTERNATIVE_CLIENT_IP=y\nALTERNATIVE_FAKE_IP=n\nWARP_MTU=1320\n")

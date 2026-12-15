@@ -112,7 +112,9 @@ def prepare(dest, units, interactive, branch):
     builder = REPO / "overlay/bin/component_bundle.py"
     if builder.is_file():
         import runpy
-        edits.append((dest / "components.pyz", runpy.run_path(str(builder))["build"](REPO), 0o600))
+        marker = dest / (".layer-rev" if (dest / ".layer-rev").is_file() else ".hub-rev")
+        installed = marker.read_text().strip() if marker.is_file() else ""
+        edits.append((dest / "components.pyz", runpy.run_path(str(builder))["build"](REPO, installed), 0o600))
     env = dest / "bot.env"
     state = dest / "install-state.env"
     service = unit.read_text()

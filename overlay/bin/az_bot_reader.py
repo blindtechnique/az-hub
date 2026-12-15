@@ -204,7 +204,8 @@ def versions(root):
     if marker.is_file():
         rev = marker.read_text().strip()
         if re.fullmatch("[0-9a-f]{7,40}", rev):
-            version = rev[:12]
+            import az_console_info
+            version = az_console_info.version(root)
         else:
             version = datetime.fromtimestamp(marker.stat().st_mtime, timezone.utc).strftime("%Y%m%d%H%M UTC")
     rows = ["AZ-Hub · " + version]

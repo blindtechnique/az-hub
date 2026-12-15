@@ -141,8 +141,17 @@ def commit_stamp(rev):
     return stamp.astimezone(timezone.utc).strftime("%Y%m%d%H%M") + " UTC"
 
 
-def display_version(rev, tags, branch):
+def display_version(rev, tags, branch, dest=None):
     if branch == "alpha":
+        if dest is not None:
+            try:
+                from az_console_info import build_label
+            except ImportError:
+                pass  # Legacy or standalone bot without the console.
+            else:
+                local = build_label(dest, rev, branch)
+                if local:
+                    return local
         try:
             return commit_stamp(rev)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, HTTPException):
@@ -170,7 +179,7 @@ def installed_version(dest, run):
                 return main_version(run, rev)
             except (OSError, ValueError):
                 return version(rev, {})
-        return display_version(rev, {}, branch)
+        return display_version(rev, {}, branch, dest)
     # Legacy installations may have only the layer's install time.
     if not marker.is_file():
         marker = dest / ".layer-rev"
@@ -254,8 +263,8 @@ def discover(dest, branch, run, target=None):
     if sha:
         current = info["rev"]
         same = target == branch and bool(re.fullmatch("[a-f0-9]{7,40}", current)) and sha.startswith(current)
-        available = display_version(sha, tags, target)
-        installed = available if same else display_version(current, tags, branch)
+        available = display_version(sha, tags, target, dest)
+        installed = available if same else display_version(current, tags, branch, dest)
         if not same and installed == available and available.endswith(" UTC"):
             installed += " · " + current[:7]
             available += " · " + sha[:7]

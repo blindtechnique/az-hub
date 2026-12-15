@@ -248,6 +248,21 @@ class Console(unittest.TestCase):
         (self.base / ".hub-rev").write_text("b"*40)
         self.assertEqual(ui.info.version(self.root),"b"*12+" · main")
 
+    def test_alpha_bot_and_console_after_partial_upgrade(self):
+        import az_bot_reader
+        import zipfile
+        (self.base / ".hub-rev").write_text("a"*12)
+        (self.base / ".hub-channel").write_text("alpha")
+        with zipfile.ZipFile(self.base / "components.pyz","w") as archive:
+            archive.writestr("revision.txt","b"*40+"\n202612151234\n-\n")
+            archive.writestr("installed-revision.txt","a"*40+"\n202612121926\n-\n")
+        label = "202612121926 UTC · alpha"
+        self.assertEqual(ui.info.version(self.root),label)
+        self.assertIn(label,az_bot_reader.versions(self.root)["text"])
+        (self.base / ".hub-rev").write_text("c"*12)
+        self.assertIn("установка",ui.info.version(self.root))
+        self.assertNotIn("c"*12,az_bot_reader.versions(self.root)["text"])
+
     def test_navigation_without_bot(self):
         proc = self.root / "proc"
         proc.mkdir()

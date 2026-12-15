@@ -1,6 +1,7 @@
 """Reviewed AntiZapret transition. Recovery also runs from a private, standalone copy."""
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import time
 OLD = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 NEW = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
 ROUTE_WARNING = ("⚠️ Ручное обновление AntiZapret может нарушить маршрутизацию. "
-                 "Сохраните прежние подсети CLIENT IP и FAKE IP и настройки WARP.")
+                 "Сохраните прежние подсети CLIENT IP и FAKE IP, DNS клиентов и настройки WARP.")
 HOME = Path("/opt/antizapret-awg")
 STATE = Path("var/lib/az-hub-base-update")
 WATCH = "az-hub-base-recover.service"
@@ -105,6 +106,71 @@ def snapshot(path):
     return raw, [digest(raw), stat.S_IMODE(info.st_mode), info.st_gid]
 
 
+def dns_bindings(raw):
+    """Preserve resolver selectors, listeners and client views, including their order."""
+    return [line.strip() for line in raw.splitlines() if re.match(
+        rb"^\s*(?:local\s+\w*dns\w*\s*=|net\.listen\s*\(|view:addr\s*\()", line, re.I)]
+
+
+def client_dns(root, resolver, keep):
+    """Check stored profiles against the local gateways before issuing an update ticket."""
+    gateways = set()
+    for path in keep:
+        if path.startswith(("etc/wireguard/", "etc/amnezia/amneziawg/")) and path.endswith(".conf"):
+            data = read(root/path) or b""
+            for addr in re.findall(rb"(?im)^[ \t]*Address[ \t]*=[ \t]*([0-9.]+)", data):
+                gateways.add(addr.decode())
+    views = {v.decode() for v in re.findall(
+        rb"""(?m)^[ \t]*view:addr\([^\n]*?kres\.str2ip\(['"]([0-9.]+)['"]\)""", resolver)}
+    local, external = set(), set()
+    count = 0
+
+    def verify(value, routes=None):
+        try:
+            ip = ipaddress.ip_address(value.strip().decode("ascii"))
+        except ValueError:
+            raise Stop("Не удалось проверить адрес DNS в конфигурации клиента.") from None
+        if not ip.is_private:
+            external.add(str(ip))
+            return
+        check(str(ip) in gateways and str(ip) in views,
+              "DNS клиента не совпадает с адресами серверных интерфейсов и правилами Knot Resolver.")
+        if routes is not None:
+            try:
+                routed = any(ip in ipaddress.ip_network(cidr.strip().decode("ascii"), strict=False)
+                             for line in routes for cidr in line.split(b",") if cidr.strip())
+            except ValueError:
+                routed = False
+            check(routed, "В профиле WG/AWG нет маршрута к внутреннему DNS. Проверьте AllowedIPs.")
+        local.add(str(ip))
+
+    for path in sorted((root/"etc/openvpn/server").glob("*.conf")):
+        if not re.fullmatch(r"(antizapret|vpn)-(tcp|udp)\.conf", path.name):
+            continue
+        data, meta = snapshot(path)
+        keep[str(path.relative_to(root))] = meta
+        for address, mask in re.findall(rb"(?m)^[ \t]*server[ \t]+([\d.]+)[ \t]+([\d.]+)", data or b""):
+            try:
+                gateways.add(str(ipaddress.ip_network((address.decode(), mask.decode()))[1]))
+            except (ValueError, IndexError):
+                raise Stop("Не удалось сверить подсеть OpenVPN для DNS.") from None
+        for value in re.findall(rb"""(?im)^[ \t]*push\s+["']dhcp-option\s+DNS\s+([^"'\s]+)""", data or b""):
+            verify(value)
+    for folder in (AZ+"client/wireguard", AZ+"client/amneziawg", "opt/antizapret-awg/clients"):
+        for path in sorted((root/folder).glob("*/*.conf")):
+            data, meta = snapshot(path)
+            check(data, "Не удалось прочитать профиль WG/AWG для сверки DNS.")
+            keep[str(path.relative_to(root))] = meta
+            addresses = re.findall(rb"(?im)^[ \t]*DNS[ \t]*=[ \t]*([^#;\r\n]+)", data)
+            routes = re.findall(rb"(?im)^[ \t]*AllowedIPs[ \t]*=[ \t]*([^#;\r\n]+)", data)
+            check(addresses, "В выданном профиле WG/AWG не указан DNS. Проверьте настройки вручную.")
+            for line in addresses:
+                for value in set(line.split(b",")):
+                    verify(value, routes)
+            count += 1
+    return f"DNS · профилей WG/AWG {count} · внутренних адресов {len(local)} · внешних {len(external)}"
+
+
 def protected(root):
     paths = [AZ+"setup", "etc/amnezia/amneziawg/services.env"]
     for directory in ("etc/wireguard", "etc/amnezia/amneziawg"):
@@ -141,9 +207,10 @@ def inspect(root):
             check(sha in (*pins, target), "Неизвестная версия или локальная правка " + Path(name).name)
             if sha != target:
                 changed.append(name)
+    dns_line = client_dns(root, raw[DNS], keep)
     stamp = digest(json.dumps([NEW, meta, keep, digest(proxy)], sort_keys=True).encode())
     lines = ["AntiZapret · " + NEW[:12], "CLIENT IP / FAKE IP · " + " / ".join(
-        "альтернативный" if x == "y" else "стандартный" for x in flags), "MTU WARP · " + mtu[0].decode()]
+        "альтернативный" if x == "y" else "стандартный" for x in flags), "MTU WARP · " + mtu[0].decode(), dns_line]
     if changed:
         lines += ["Файлы · " + ", ".join(Path(k).name for k in changed),
                   "Сначала проверим два зашифрованных архива. Клиенты и настройки сохранятся.",
@@ -199,6 +266,8 @@ def prepare(root, raw, directory):
             lines = iter(merged.stdout.splitlines())
             check(not merged.returncode and all(line in lines for line in before.splitlines()),
                   "Конфликт настроек DNS. Установка отменена.")
+            check(dns_bindings(before) == dns_bindings(merged.stdout),
+                  "При обновлении изменятся адреса или правила DNS. Установка отменена.")
             data = merged.stdout
         elif name == PARSE:
             data = re.sub(rb"(?m)^sed -i .*WARP_MTU=.*1280.*\n", b"", data)
@@ -401,7 +470,8 @@ def run(root, lock, stamp, uid, grant, started):
                 replace(root, key, meta[key], after[key])
         reload_units()
         check(all(snapshot(root/k) == (v, [digest(v), *meta[k][1:]]) for k, v in after.items()))
-        check(protected(root) == keep and inspect(root)[0] is None, "Изменились настройки или конфиги.")
+        final = inspect(root)
+        check(final[4] == keep and final[0] is None, "Изменились настройки или конфиги.")
         finish(directory, "AntiZapret · " + NEW[:12] + " · установлено. DNS и сторож WARP активируются при перезагрузке.", folder)
 
 
