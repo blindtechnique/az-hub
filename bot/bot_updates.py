@@ -681,6 +681,17 @@ async def deliver_remote(bot, admins, uid, release=False):
     await asyncio.to_thread(exchange, uid, "seen" if release else "ack", "", result["token"])
 
 
+async def deliver_base_release(bot, admins, uid):
+    from bot_keyboard import kb
+    if uid not in admins:
+        return
+    result = await asyncio.to_thread(exchange, uid, "base-release")
+    if result and uid in admins:
+        action = ("Обновление AntiZapret", "upd:base") if result["ready"] else ("Проверить код AntiZapret", "upd:upstream")
+        await bot.send_message(uid, result["text"], reply_markup=kb([[action]]))
+        await asyncio.to_thread(exchange, uid, "base-seen", "", result["token"])
+
+
 async def isolated_reports(bot, admins, owner):
     import registry_reader
     next_release = time.monotonic()+45
@@ -702,6 +713,11 @@ async def isolated_reports(bot, admins, owner):
                         await deliver_remote(bot, admins, uid, release)
                     except Exception as exc:
                         print("Отчёт об обновлении", type(exc).__name__, file=sys.stderr)
+                if check and not meta.get("standalone"):
+                    try:
+                        await deliver_base_release(bot, admins, uid)
+                    except Exception as exc:
+                        print("Версия AntiZapret", type(exc).__name__, file=sys.stderr)
         except (OSError, ValueError):
             pass
         await asyncio.sleep(15)

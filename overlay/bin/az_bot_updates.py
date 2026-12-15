@@ -23,7 +23,7 @@ import telegram_store as store
 
 MAX_REQUEST = 1024
 PENDING = ".isolated-update-results.json"
-OPS = {"base-plan", "base-apply", "base-status", "menu", "apply", "result", "upstream", "alerts", "pending", "ack", "release", "seen", "channels"}
+OPS = {"base-release", "base-seen", "base-alerts", "base-plan", "base-apply", "base-status", "menu", "apply", "result", "upstream", "alerts", "pending", "ack", "release", "seen", "channels"}
 ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root",
        "GIT_TERMINAL_PROMPT": "0"}
 
@@ -37,11 +37,11 @@ def decode(raw):
     require(type(value) is str and type(token) is str)
     if op in ("menu", "apply"):
         require(value in hub.CHANNELS or (op == "menu" and not value))
-    elif op == "alerts":
+    elif op in ("alerts", "base-alerts"):
         require(value in ("on", "off", ""))
     else:
         require(not value)
-    if op in ("apply", "base-apply", "ack", "seen"):
+    if op in ("apply", "base-apply", "ack", "seen", "base-seen"):
         require(re.fullmatch("[0-9a-f]{64}", token))
     else:
         require(not token)
@@ -185,6 +185,56 @@ def lock(root):
     return handle
 
 
+def base_notices(root, uid, op, value, token, epoch):
+    """Observe upstream separately from AZ Hub's locally reviewed transition."""
+    import az_base_update as upgrade
+    import az_setup_runner as upstream
+    require(not features(root)["standalone"])
+    base = root/BASE
+    path = store.alert_path(base, uid)
+    if op == "base-release":
+        initial = store.alerts(base, uid)
+        if not initial.get("base_enabled", True):
+            return {}
+        ready = upgrade.NEW if upgrade.plan(root)[0] else ""
+        try:
+            head = upstream._oid(upstream._github("commits/main")["sha"])
+        except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.SubprocessError):
+            head = initial.get("base_head", "")
+    with lock(root):
+        require(manager(root, uid) == epoch)
+        prefs = store.alerts(base, uid)
+        if op == "base-alerts":
+            if value:
+                prefs["base_enabled"] = value == "on"
+                prefs.pop("base_delivery", None)
+                store.write_json(path, prefs)
+            return dict(enabled=prefs.get("base_enabled", True))
+        if op == "base-seen":
+            item = prefs.pop("base_delivery", {})
+            require(bool(item) and item["epoch"] == epoch and item["token"] == token
+                    and prefs.get("base_enabled", True))
+            store.write_json(path, dict(prefs, base_head=item["head"], base_ready=item["ready"]))
+            return {}
+        if prefs != initial:
+            return {}
+        # Baseline the first successful upstream check. A reviewed update
+        # can become applicable even while upstream is unreachable or unchanged.
+        lines = []
+        if head and head != prefs.get("base_head") and prefs.get("base_head") and head != upgrade.NEW:
+            lines.append(f"Изменилась версия AntiZapret на GitHub · {head[:12]}. "
+                         "Эта ревизия не проверена для установки через AZ Hub.")
+        if ready and ready != prefs.get("base_ready"):
+            lines.append(f"Доступно проверенное обновление AntiZapret · {ready[:12]}.")
+        if not lines:
+            if (prefs.get("base_head"), prefs.get("base_ready")) != (head, ready):
+                store.write_json(path, dict(prefs, base_head=head, base_ready=ready))
+            return {}
+        item = dict(head=head, ready=ready, epoch=epoch, token=secrets.token_hex(32))
+        store.write_json(path, dict(prefs, base_delivery=item))
+        return dict(text="🔔 " + "\n".join(lines), ready=bool(ready), token=item["token"])
+
+
 def notices(root, uid, op, value, token, epoch):
     base = root/BASE
     if op == "release":
@@ -303,8 +353,9 @@ def respond(root, raw):
     else:
         from contextlib import nullcontext
         import az_audit
-        with az_audit.action(root, uid, "notifications") if op == "alerts" and value else nullcontext():
-            result = notices(root, uid, op, value, token, epoch)
+        with az_audit.action(root, uid, "notifications") if op in ("alerts", "base-alerts") and value else nullcontext():
+            handler = base_notices if op.startswith("base-") else notices
+            result = handler(root, uid, op, value, token, epoch)
     require(manager(root, uid) == epoch)
     return result
 

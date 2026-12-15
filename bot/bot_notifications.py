@@ -99,6 +99,11 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
             if private_admin(c):
                 return await show(c, *content)
             return
+        if data in ("notify:base:0", "notify:base:1"):
+            if not mine or not registry_reader.isolated():
+                return
+            await bot_updates.remote_call(uid, "base-alerts", "on" if parts[2]=="1" else "off")
+            data = "notify:server"
         if data in ("notify:release:0", "notify:release:1"):
             if not mine:
                 return
@@ -127,6 +132,9 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
             enabled = ((await bot_updates.remote_call(uid, "alerts"))["enabled"]
                        if registry_reader.isolated() else bot_updates.alerts(uid).get("enabled", True))
             rows.append([(("🔔 " if enabled else "🔕 ")+"Релизы main", f"notify:release:{int(not enabled)}")])
+            if registry_reader.isolated() and not registry_reader.features().get("standalone"):
+                enabled = (await bot_updates.remote_call(uid, "base-alerts"))["enabled"]
+                rows.append([(("🔔 " if enabled else "🔕 ")+"Версии AntiZapret", f"notify:base:{int(not enabled)}")])
             return await show(c, message_format.heading("🖥", "Сервер") + "\n\nВаши уведомления о событиях на этом VPS.",
                               kb(rows+[back("notify:menu")]))
         percent, _ = await asyncio.to_thread(personal_threshold, uid)

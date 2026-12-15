@@ -195,13 +195,17 @@ def notifications(root, tasks, uid, expected, name):
         cats.update(store.AUDIT)
         cats.update(store.SERVER)
         cats["release"] = "Релизы main"
+        if (root/"root/antizapret").is_dir():
+            cats["base"] = "Версии AntiZapret"
     pos = 1
     while True:
         require_role(root, uid, expected)
         settings = store.options(tasks, uid)
         pct, _ = store.personal_threshold(tasks, uid)
         if "release" in cats:
-            settings["release"] = store.alerts(base, uid).get("enabled", True)
+            prefs = store.alerts(base, uid)
+            settings["release"] = prefs.get("enabled", True)
+            settings["base"] = prefs.get("base_enabled", True)
         rows = [f"{label} · {pct}%" if key == "threshold" else
                 ("✓  " if settings.get(key, True) else "○  ") + label for key, label in cats.items()]
         pos = ui.choose("Уведомления", rows, name + "\n✓ включено   ○ выключено", default=pos)
@@ -219,9 +223,13 @@ def notifications(root, tasks, uid, expected, name):
             continue
         require_role(root, uid, expected, key not in store.PERSONAL)
         enabled = not settings.get(key, True)
-        if key == "release":
+        if key in ("release", "base"):
             with az_audit.console(root, "notifications", uid):
-                store.write_json(store.alert_path(base, uid), dict(store.alerts(base, uid), enabled=enabled))
+                prefs = store.alerts(base, uid)
+                prefix = "base_" if key == "base" else ""
+                prefs[prefix+"enabled"] = enabled
+                prefs.pop(prefix+"delivery", None)
+                store.write_json(store.alert_path(base, uid), prefs)
         else:
             with az_audit.console(root, "notifications", uid):
                 store.options(tasks, uid, key, enabled)

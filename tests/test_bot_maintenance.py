@@ -200,6 +200,48 @@ class Maintenance(unittest.TestCase):
             self.call("apply",44,"alpha",ticket)
         self.assertNotIn("systemd-run",str(self.start.call_args_list))
 
+    def test_base_notifications(self):
+        import az_base_update as base
+        import az_setup_runner as upstream
+        features = self.stub(service, "features", return_value={"standalone": False})
+        remote = self.stub(upstream, "_github", return_value={"sha": "a"*40})
+        plan = self.stub(base, "plan", return_value=(None, []))
+        for op in ("base-release", "base-alerts", "base-seen"):
+            with self.assertRaises(PermissionError):
+                self.call(op, 43, token="a"*64 if op == "base-seen" else "")
+        self.assertTrue(self.call("base-alerts", 44)["enabled"])
+        self.assertFalse(self.call("base-release", 44))
+        self.assertFalse(self.call("base-release"))
+        remote.return_value = {"sha": "b"*40}
+        first = self.call("base-release", 44)
+        self.assertIn("не проверена", first["text"])
+        self.assertFalse(first["ready"])
+        self.call("base-alerts", 44, "off")
+        with self.assertRaises(ValueError):
+            self.call("base-seen", 44, token=first["token"])
+        self.assertFalse(self.call("base-release", 44))
+        self.assertTrue(self.call("alerts", 44)["enabled"])
+        self.call("alerts", 42, "off")
+        self.assertTrue(self.call("base-alerts")["enabled"])
+        self.stub(ui, "exchange", side_effect=lambda uid, op, value="", token="": self.call(op,uid,value,token))
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=OSError))
+        with self.assertRaises(OSError):
+            asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+        bot.send_message = AsyncMock()
+        asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+        bot.send_message.assert_awaited_once()
+        self.assertFalse(self.call("base-release"))
+        remote.side_effect = OSError
+        plan.return_value = ("stamp", [])
+        msg = self.call("base-release")
+        self.assertIn(base.NEW[:12], msg["text"])
+        self.assertTrue(msg["ready"])
+        self.call("base-seen", token=msg["token"])
+        self.assertFalse(self.call("base-release"))
+        features.return_value = {"standalone": True}
+        with self.assertRaises(ValueError):
+            self.call("base-release")
+
     def test_release_opt_out_during_delivery(self):
         latest=self.stub(service.hub,"latest_main_release",return_value=("v1.4.0","a"*40))
         self.assertFalse(self.call("release",44))
