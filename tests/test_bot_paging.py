@@ -73,9 +73,15 @@ class Lists(unittest.IsolatedAsyncioTestCase):
                     patch.object(bot, "show", AsyncMock()) as show:
                 await bot.hub_menu(self.cb, self.state, "open:card:"+row["ref"])
                 keys = buttons(show.await_args.args[2])
+                self.assertEqual(keys[-1], "hub:protocols:card")
+                self.assertNotIn(f"clmob:{svc}:demo", keys)
+                if version in ("2.0", "3.1"):
+                    self.assertIn("hub:files:card:"+row["ref"], keys)
+                    await bot.hub_menu(self.cb, self.state, "files:card:"+row["ref"])
+                    keys = buttons(show.await_args.args[2])
+                    self.assertEqual(keys[-1], "hub:open:card:"+row["ref"])
                 self.assertIn(f"cldl:{svc}:demo", keys)
                 self.assertEqual(f"clmob:{svc}:demo" in keys, version in ("2.0", "3.1"))
-                self.assertEqual(keys[-1], "hub:protocols:card")
         with (patch.object(bot, "is_admin", return_value=True),
               patch.object(bot, "standalone_vless", return_value=False),
               patch.object(bot, "send_profile", AsyncMock()) as send,
@@ -92,9 +98,17 @@ class Lists(unittest.IsolatedAsyncioTestCase):
               patch.object(bot, "show", AsyncMock()) as show):
             await bot.hub_menu(self.cb, self.state, "open:card:"+row["ref"])
             keys = buttons(show.await_args.args[2])
-            self.assertIn("clkn:ovpn:demo", keys)
-            self.assertIn("cldl:ovpn:demo", keys)
+            self.assertNotIn("clkn:ovpn:demo", keys)
+            self.assertIn("hub:files:card:"+row["ref"], keys)
             self.assertEqual(keys[-1], "hub:protocols:card")
+            await bot.hub_menu(self.cb, self.state, "files:card:"+row["ref"])
+            keys = buttons(show.await_args.args[2])
+            self.assertEqual(keys, ["cldl:ovpn:demo", "clkn:ovpn:demo", "hub:open:card:"+row["ref"]])
+            row["device"] = "phone"
+            await bot.hub_menu(self.cb, self.state, "dopen:card:"+row["ref"])
+            self.assertIn("hub:dfiles:card:"+row["ref"], buttons(show.await_args.args[2]))
+            await bot.hub_menu(self.cb, self.state, "dfiles:card:"+row["ref"])
+            self.assertEqual(buttons(show.await_args.args[2])[-1], "hub:dopen:card:"+row["ref"])
         with (patch.object(bot, "is_admin", return_value=True),
               patch.object(bot, "standalone_vless", return_value=False),
               patch.object(bot, "send_profile", AsyncMock()) as send,
@@ -114,8 +128,13 @@ class Lists(unittest.IsolatedAsyncioTestCase):
                 await bot.hub_menu(self.cb, self.state, "open:card:"+row["ref"])
                 keys = buttons(show.await_args.args[2])
                 self.cb.data = f"{action}:{svc}:demo"
-                self.assertIn(self.cb.data, keys)
+                self.assertNotIn(self.cb.data, keys)
                 self.assertEqual(keys[-1], "hub:protocols:card")
+                self.assertIn("hub:files:card:"+row["ref"], keys)
+                await bot.hub_menu(self.cb, self.state, "files:card:"+row["ref"])
+                keys = buttons(show.await_args.args[2])
+                self.assertIn(self.cb.data, keys)
+                self.assertEqual(keys[-1], "hub:open:card:"+row["ref"])
             with (patch.object(bot, "is_admin", return_value=True),
                   patch.object(bot, "standalone_vless", return_value=False),
                   patch.object(bot, "send_profile", AsyncMock()) as send,

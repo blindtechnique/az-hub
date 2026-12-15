@@ -1089,7 +1089,7 @@ async def hub_menu(c, state, action):
     if op in client_devices.MENU_OPS:
         return await show(c, *await client_devices.menu(
             op, arg, card, state=state, input_state=Flow.hub_input, call=hub_call, presence=card_presence))
-    if op in ("open", "dopen", "info", "dinfo"):
+    if op in ("open", "dopen", "info", "dinfo", "files", "dfiles"):
         matches = [r for r in card["profiles"] if r["ref"].startswith(arg)]
         if len(matches) != 1:
             raise ValueError("Профиль изменился")
@@ -1098,7 +1098,7 @@ async def hub_menu(c, state, action):
         if not name or not NAME_RE.fullmatch(name):
             raise ValueError("Для этого имени используйте прежний CLI")
         # The same profile can be opened from both Protocols and Devices.
-        device = row.get("device") if op in ("dopen", "dinfo") else None
+        device = row.get("device") if op in ("dopen", "dinfo", "dfiles") else None
         target = f"hub:phone:{key}:{device}" if device else "hub:protocols:" + key
         if svc == "vless":
             return await vl_menu(c, state, "user:" + name, parent=key, device=device)
@@ -1113,9 +1113,14 @@ async def hub_menu(c, state, action):
             text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
         delivery = client_sharing.profile_buttons([(key, row)])
         mobile = row.get("version") in ("2.0", "3.1") and svc in legacy_clients.SVC_TAG
+        keenetic = registry_reader.isolated() and (row.get("router_mode") or svc == "ovpn" or mobile)
+        if op in ("files", "dfiles"):
+            return await show(c, "📥 <b>Скачать конфиг</b>\n" + text.split("\n", 1)[0],
+                              legacy_clients.download_menu(svc, name, f"{prefix}open:{key}:{arg}",
+                                                           mobile=mobile, keenetic=keenetic))
+        download = f"{prefix}files:{key}:{arg}" if mobile or keenetic else None
         return await show(c, text, legacy_clients.client_menu(
-            svc, name, target=target, detail=detail, delivery=delivery, mobile=mobile,
-            keenetic=registry_reader.isolated() and (row.get("router_mode") or svc == "ovpn" or mobile)))
+            svc, name, target=target, detail=detail, delivery=delivery, download=download))
     return await show(c, *await hub_card(card))
 
 

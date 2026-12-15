@@ -454,13 +454,17 @@ class Walk:
                     await self.visit(next(k for k in self.buttons if k.endswith(":conf")))
                     await self.visit(next(k for k in self.buttons if k.endswith(":save")))
                     await hit("hub:apply:")
-                    assert self.button("cldl:")
+                    assert any(k.startswith(("hub:files:", "cldl:")) for k in self.buttons)
                 await conf()
+                if any(k.startswith("hub:files:") for k in self.buttons):
+                    await hit("hub:files:")
                 await sent(self.button("cldl:"), "sendDocument")
                 await self.visit("hub:protocols:" + key(name, svc))
                 await hit("hub:open:")
                 await conf()
                 print("PASS client conf off, admin file, restore", flush=True)
+            if any(k.startswith("hub:files:") for k in self.buttons):
+                await hit("hub:files:")
             await sent(self.button("cldl:"), "sendDocument")
             if svc != "ovpn":
                 assert ("sendPhoto", 42) in self.session.files

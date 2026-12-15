@@ -459,8 +459,8 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
     rows.append([("📋 Результат обновления", "upd:result")])
     if not standalone:
         if remote is not None:
-            rows.append([("Обновление AntiZapret", "upd:base")])
-        rows.extend([[("Проверить код AntiZapret", "upd:upstream")],
+            rows.append([("🔄 Обновление AntiZapret", "upd:base")])
+        rows.extend([[("🔎 Проверить код AntiZapret", "upd:upstream")],
                      [("📋 Обновить списки АнтиЗапрета", "upd:doall")]])
     rows.append(back() if d == "upd:menu" else back("upd:menu"))
     return await show(c, "\n".join(lines), kb(rows))
@@ -652,8 +652,8 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
             return await show(c, "🔄 <b>Обновление AZ Hub</b>\nИспользуется настроенное зеркало установки.",
                               kb([[("🛡 Безопасное обновление AZ-Hub", key)], alert_button(uid, remote["alerts"]),
                                   [("📋 Результат обновления", "upd:result")],
-                                  *([] if standalone else [[("Обновление AntiZapret", "upd:base")],
-                                                            [("Проверить код AntiZapret", "upd:upstream")],
+                                  *([] if standalone else [[("🔄 Обновление AntiZapret", "upd:base")],
+                                                            [("🔎 Проверить код AntiZapret", "upd:upstream")],
                                                             [("📋 Обновить списки АнтиЗапрета", "upd:doall")]]),
                                   back()]))
         return await preview(c, d, branch, remote.get("data"), remote=remote, **args)
@@ -687,7 +687,7 @@ async def deliver_base_release(bot, admins, uid):
         return
     result = await asyncio.to_thread(exchange, uid, "base-release")
     if result and uid in admins:
-        action = ("Обновление AntiZapret", "upd:base") if result["ready"] else ("Проверить код AntiZapret", "upd:upstream")
+        action = ("🔄 Обновление AntiZapret", "upd:base") if result["ready"] else ("🔎 Проверить код AntiZapret", "upd:upstream")
         await bot.send_message(uid, result["text"], reply_markup=kb([[action]]))
         await asyncio.to_thread(exchange, uid, "base-seen", "", result["token"])
 

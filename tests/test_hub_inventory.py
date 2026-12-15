@@ -1432,7 +1432,7 @@ class Inventory(unittest.TestCase):
             await click(buttons["Личный"])
             await click(buttons["➕ Добавить протокол"])
             with patch.object(hub.access_module(), "router_certificate"):
-                text = await click(buttons["OpenVPN UDP · роутер Keenetic"])
+                text = await click(buttons["OpenVPN UDP · роутер Keenetic / Netcraze"])
             self.assertIn("Отдельный ключ OpenVPN UDP", text)
             self.assertTrue(data["hub_pending"][4].endswith(" ovpn 3650 default"))
             await click(buttons["⬅️ Назад"])

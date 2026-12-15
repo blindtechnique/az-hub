@@ -46,10 +46,8 @@ def clients_menu(versions, wg, ovpn, vless):
     return kb(rows)
 
 
-def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), mobile=False, keenetic=False):
-    rows = [
-        [("ℹ️ Информация", detail or f"clinfo:{svc}:{name}")],
-        [("📥 Скачать конфиг", f"cldl:{svc}:{name}")]]
+def download_menu(svc, name, target, *, mobile, keenetic):
+    rows = [[("📄 Обычный конфиг", f"cldl:{svc}:{name}")]]
     if svc == "ovpn" and keenetic:
         rows.append([("📡 Keenetic / Netcraze · AntiZapret UDP", f"clkn:{svc}:{name}")])
     elif keenetic and (svc in SVC_TAG or svc == "vanilla"):
@@ -57,6 +55,13 @@ def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), m
         rows.append([("📡 Keenetic / Netcraze · .conf", f"{action}:{svc}:{name}")])
     if mobile:
         rows.append([("📱 Мобильный профиль · MTU до 1280", f"clmob:{svc}:{name}")])
+    return kb(rows + [back(target)])
+
+
+def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), download=None):
+    rows = [
+        [("ℹ️ Информация", detail or f"clinfo:{svc}:{name}")],
+        [("📥 Скачать конфиг", download or f"cldl:{svc}:{name}")]]
     rows.extend([button] for button in delivery)
     return kb(rows + [
         [("🗑 Удалить", f"cldel:{svc}:{name}")],
