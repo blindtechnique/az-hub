@@ -451,8 +451,14 @@ def idle():
 
 def backup(lock):
     # Use the same encrypted pair and restore.txt verifier as the AZ Hub updater.
-    path = sp.check_output(["/usr/bin/python3", "-IB", HOME/"components.pyz", "maintenance", "base-backup"],
-                           env=ENV, timeout=600, pass_fds=(lock.fileno(),), text=True).strip()
+    try:
+        path = sp.check_output(["/usr/bin/python3", "-IB", HOME/"components.pyz", "maintenance", "base-backup"],
+                               env=ENV, timeout=600, pass_fds=(lock.fileno(),), text=True).strip()
+    except sp.CalledProcessError as exc:
+        if exc.returncode == os.EX_TEMPFAIL:
+            raise Stop("Не удалось создать резервную копию. Другая операция удерживает блокировку. "
+                       "Дождитесь её завершения, откройте план заново и повторите обновление AntiZapret.") from exc
+        raise
     folder = Path(path)
     check(folder.parent == Path("/var/backups/az-hub") and folder.name.startswith("set-")
           and folder.is_dir() and not folder.is_symlink(), "Проверка комплекта резервных копий не прошла.")
@@ -473,7 +479,11 @@ def run(root, lock, stamp, uid, grant, started):
     folder = backup(lock)
     report(directory, "Проверка настроек перед применением…", folder)
     with (root/"run/antizapret-client.lock").open("a") as clients:
-        fcntl.flock(clients, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(clients, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Stop("Резервная копия готова. Файлы клиентов AntiZapret заняты другой операцией. "
+                       "Дождитесь её завершения, откройте план заново и повторите обновление.") from exc
         idle()
         check(inspect(root)[0] == stamp, "Настройки изменились. Откройте план заново.")
         guard(root, True)

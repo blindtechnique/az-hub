@@ -142,6 +142,45 @@ out="$(plan "$D2" 2 --update)"
 inc "обновление считает конфиги 2.0" "$out" "конфиги клиентов: 2.0 — 8"
 noinc "и не выдумывает нулевой 3.0"  "$out" "3.x — 0"
 
+# Legacy az-awg2 has no AWG_VER and may predate LAYER2/LAYER3. Run the
+# public entry point against a copy, so both --plan and --update must arrive.
+for branch in main alpha; do
+    lab="$WORK/upgrade-$branch"
+    mk_stand "$lab" 2 1 >/dev/null
+    mkdir -p "$lab/patches" "$lab/root/antizapret"
+    ln -s "$PWD/overlay" "$lab/overlay"
+    cp "$(integ "$lab")" "$lab/patches/antizapret-awg-integration.sh"
+    sed -i 's/10\.29\.9/172.22.9/g;s/10\.29\.8\.1/172.22.8.9/g' "$lab/etc/services.env"
+    if [ "$branch" = main ]; then
+        sed -i '/^LAYER/d;/^AZ3_/d;/^VPN3_/d' "$lab/etc/services.env"
+    else
+        echo "AWG_VER='2'" > "$lab/dest/install-state.env"
+    fi
+    sed -e 's/$(id -u)/0/g' -e "s|/etc/amnezia/amneziawg|$lab/etc|g" \
+        -e "s|/opt/antizapret-awg|$lab/dest|g" -e '$d' install.sh > "$lab/install.sh"
+    cat >> "$lab/install.sh" <<'STUB'
+base_installed() { return 0; }
+update_layer() { exit 111; }
+main
+STUB
+    before="$(snapshot "$lab")"
+    out="$(AWG_NO_BOOTSTRAP=1 bash "$lab/install.sh" --update --plan 2>&1)"
+    inc "$branch — операция обновления" "$out" "ОБНОВЛЕНИЕ КОДА"
+    inc "$branch — сохранены подсети" "$out" "172.22.9.0/24"
+    inc "$branch — сохранены порты" "$out" "41234/42345"
+    noinc "$branch — лишние слои не добавляются" "$out" "3.x"
+    [ "$before" = "$(snapshot "$lab")" ] && ok "$branch — файлы не изменились" || bad "$branch — изменены файлы"
+done
+
+only3="$WORK/only3"
+mk_stand "$only3" 23 0 >/dev/null
+sed -i 's/^LAYER2=1/LAYER2=0/' "$only3/etc/services.env"
+out="$(plan "$only3" both --update)"
+inc "3.1 без 2.0 — видны интерфейсы" "$out" "antizapret-awg3 / vpn-awg3"
+inc "3.1 без 2.0 — видны порты" "$out" "43456/44567"
+noinc "3.1 без 2.0 — нет лишних портов" "$out" "41234/42345"
+noinc "3.1 без 2.0 — нет лишней статистики" "$out" "конфиги клиентов: 2.0"
+
 head_ "5б. Добавление 3.0 к работающему 2.0"
 # тот же сервер, но прогон просит оба слоя: 3.0 появится, 2.0 останется цел
 out="$(plan "$D2" both)"
@@ -210,19 +249,13 @@ fi
 
 # --awg идёт мимо диалога collect_choices, и без отдельной строки план
 # показывал бы слои из install-state.env вместо запрошенных.
-AV="$(grep -F 'case "$CLI_AWG_VER" in 2|3|both)' install.sh | head -1)"
-if [ -z "$AV" ]; then
-    bad "план не учитывает --awg с командной строки"
-else
-    # shellcheck disable=SC2034  # CLI_AWG_VER читает вырезанная строка
-    v() { ( CLI_AWG_VER="$1"; V="${2:-both}"; eval "$AV"; echo "$V" ); }
-    [ "$(v 3 both)" = 3 ]    && ok "--awg 3 перебивает состояние" \
-        || bad "--awg 3 потерян" "вышло $(v 3 both)"
-    [ "$(v "" 2)" = 2 ]      && ok "без --awg берётся состояние" \
-        || bad "состояние потеряно" "вышло $(v "" 2)"
-    [ "$(v мусор both)" = both ] && ok "мусор в --awg не уезжает вниз" \
-        || bad "мусор в --awg уехал вниз" "вышло $(v мусор both)"
-fi
+v() {
+    printf "AWG_VER='%s'\n" "$2" > "$WORK/old.env"
+    python3 -EBs overlay/bin/az_install_plan.py layer "$WORK/old.env" "$1" "" "" "" "" "" | sed -n '1p'
+}
+[ "$(v 3 both)" = 3 ] && ok "--awg 3 перебивает состояние" || bad "--awg 3 потерян"
+[ "$(v "" 2)" = 2 ] && ok "без --awg берётся состояние" || bad "состояние потеряно"
+[ -z "$(v мусор both 2>/dev/null)" ] && ok "мусор в --awg не уезжает вниз" || bad "мусор в --awg"
 
 head_ "10. План стоит раньше любых действий"
 # Тут и была настоящая дыра: --update уходил своей дорогой ДО проверки плана,
@@ -267,7 +300,7 @@ if [ -z "$PE" ]; then
 else
     run_pe() {  # run_pe <переменная|""> <base: 0|1> → вывод и rc
         # shellcheck disable=SC2034  # их читает сама plan_entry под eval
-        ( UNINSTALL=0; INSTALL_BASE=0; INSTALL_BOT=0; REMOVE_BOT=0
+        ( UPDATE=0; UNINSTALL=0; INSTALL_BASE=0; INSTALL_BOT=0; REMOVE_BOT=0
           [ -n "$1" ] && eval "$1=1"
           err() { printf 'ERR %s\n' "$*"; }
           log() { printf 'LOG %s\n' "$*"; }

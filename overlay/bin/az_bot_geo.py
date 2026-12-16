@@ -2,6 +2,7 @@
 import fcntl
 import json
 from pathlib import Path
+from typing import Any
 import pwd
 import re
 import socket
@@ -10,8 +11,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_geo
 from az_bot_components import manager, require
-from az_bot_limits import confirmed
-from az_bot_reader import serve_request, unique_fields
+from az_bot_limits import Authorize, Outcome, confirmed
+from az_bot_reader import Payload, serve_request, unique_fields
 
 MAX_REQUEST = 256
 # setup and update are CLI-only. refresh asks systemd to start the fixed downloader.
@@ -19,7 +20,7 @@ ACTIONS = ("status", "off", "local", "https", "refresh",
            "auto-daily", "auto-weekly", "auto-monthly", "auto-off")
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, str, str]:
     require(0 < len(raw) <= MAX_REQUEST)
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     require(type(data) is dict and data.keys() == {"actor", "op", "confirm"})
@@ -29,7 +30,7 @@ def decode(raw):
     return actor, op, token
 
 
-def external(root, request, saved, authorize, directory):
+def external(root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
     path = az_geo.CONFIG / "geo-mode"
     try:
         info = path.lstat()
@@ -40,12 +41,14 @@ def external(root, request, saved, authorize, directory):
     if not saved:
         return {}, snapshot
     require(saved == snapshot)
+    if authorize is None:
+        raise PermissionError
     authorize()
     require(manager(root, request["actor"]) == request["epoch"])
     return dict(text=az_geo.manage("https"))
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     actor, op, token = decode(raw)
     epoch = manager(root, actor)
     # Serialize settings and confirmations between managers. The actual download

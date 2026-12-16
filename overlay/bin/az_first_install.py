@@ -7,37 +7,16 @@ from pathlib import Path
 import re
 import stat
 import sys
-import tempfile
 
 import az_prompt
 import host_guard
+from az_install_state import FIELDS as FIELDS, answers, atomic_write, require
 
 ETC = Path("/etc/amnezia/amneziawg")
 DEST = Path("/opt/antizapret-awg")
 CHECKPOINT = ETC / ".az-hub-first.json"
 SERVICES = ETC / "services.env"
-FIELDS = ("PRESET", "TEMPLATE", "PRESET3", "TEMPLATE3", "FP", "BOT_INSTALL",
-          "BOT_TOKEN", "BOT_ADMINS", "MTU", "HOST", "VER")
 VERSIONS = {"2": "2.0", "3": "3.1", "both": "2.0 и 3.1"}
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def answers(text):
-    # This file will be sourced by install.sh. Only accept its literal assignments.
-    rows = text.splitlines()
-    values = {}
-    require(len(rows) == len(FIELDS), "Неполный набор параметров AWG")
-    for field, row in zip(FIELDS, rows):
-        m = re.fullmatch("AWG_" + field + r"='([a-zA-Z0-9.,_-]*)'", row)
-        require(m, "Проверьте сохранённые параметры AWG")
-        values[field] = m[1]
-    require(not values["BOT_TOKEN"] and values["VER"] in VERSIONS and
-            values["BOT_INSTALL"] in ("0", "1") and values["MTU"].isdigit(), "Ошибка параметров AWG")
-    return values
 
 
 def allocation(text):
@@ -52,16 +31,7 @@ def save(draft, candidate, cookies, follow, before):
     require(not SERVICES.exists(), "AWG уже установлен")
     data = dict(state=text, allocation=allocation(candidate.read_text()), cookies=cookies,
                 follow=follow, before=before)
-    with tempfile.NamedTemporaryFile(dir=ETC, mode="w", delete=False) as f:
-        json.dump(data, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, CHECKPOINT)
-    directory = os.open(ETC, os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    atomic_write(CHECKPOINT, json.dumps(data))
 
 
 def read():
@@ -109,13 +79,14 @@ def check(data):
     return details
 
 
-def resume(target):
+def resume(target, token_available=None):
     data = read()
     state = answers(data["state"])
     details = [f"AmneziaWG {VERSIONS[state['VER']]} · первая установка прервана", *check(data),
                "Порты и созданные ключи сохранятся. Службы AWG могут перезапуститься.",
                "Возможен короткий перерыв связи при настройке DNS и OpenVPN."]
-    if state["BOT_INSTALL"] == "1":
+    need_token = state["BOT_INSTALL"] == "1" and not token_available
+    if need_token:
         details.append("Telegram-бот · без сохранённого токена понадобится повторный ввод.")
     if data["follow"] == "1":
         details.append("После AWG откроется мастер VLESS.")
@@ -126,8 +97,11 @@ def resume(target):
         approved = az_prompt.confirm("Продолжить установку AWG?")
     if not approved:
         return 3
-    target.write_text(data["state"])
-    print(data["cookies"] + ":" + data["follow"])
+    atomic_write(target, data["state"])
+    if token_available is None:  # Older launchers expect cookies:follow.
+        print(data["cookies"] + ":" + data["follow"])
+    else:
+        print(data["cookies"], data["follow"], "token" if need_token else "ready", sep=":")
     return 0
 
 
@@ -136,6 +110,8 @@ if __name__ == "__main__":
         action, *args = sys.argv[1:]
         if action == "save":
             save(Path(args[0]), Path(args[1]), args[2], args[3], json.load(sys.stdin))
+        elif action == "resume-plan":
+            sys.exit(resume(Path(args[0]), args[1] == "1"))
         elif action == "resume":
             sys.exit(resume(Path(args[0])))
         elif action == "check":

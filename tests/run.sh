@@ -100,7 +100,9 @@ run "AZ Hub: формат сообщений и направления траф�
 run "AZ Hub: создание и отзыв профилей в Telegram" "$PY" tests/test_profile_actions.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
 run "AZ Hub: отдельная установка страницы и откат" "$PY" -u tests/test_page_setup.py
+run "Страница 404 и служебные ответы nginx" "$PY" tests/test_home_http.py
 run "AZ Hub: архив, откат и перенос" "$PY" tests/test_hub_backup.py
+run "AZ Hub: обрыв восстановления AWG и OpenVPN" "$PY" tests/test_restore_guard.py
 run "AZ Hub: расписания, отчёты и консоль" "$PY" tests/test_schedules.py
 run "AZ Hub: личные уведомления и права" "$PY" tests/test_notifications.py
 run "AZ Hub: управление клиентами через SSH и навигация в терминале" "$PY" tests/test_console.py

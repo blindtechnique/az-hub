@@ -222,7 +222,11 @@ def install(plan):
         "MTU" + suffix: mtu,
         "AWG_ENDPOINT" + (suffix or "2"): plan["host"],
     }
+    from az_job_limits import check_manager
+    check_manager()
     sp.run(["bash", DEPS, "--component-deps", "2" if two else "31"], check=True)
+    # Let dpkg finish. Never publish interfaces for a stale delegation.
+    check_manager()
     host_guard.check_targets(plan["services"])
     with ExitStack() as undo:
         deploy_tools(undo, two)
@@ -230,7 +234,7 @@ def install(plan):
         stem = aw.ETC / ("obfuscation" + suffix)
         envfile = stem.with_suffix(".env")
         aw.replace(undo, envfile, (env + "\n").encode())
-        meta = f"META_PRESET=medium\nMETA_TEMPLATE=auto\nMETA_FP=chrome\nMETA_HOST=\nMETA_MTU={mtu}\n"
+        meta = f"META_PRESET=medium\nMETA_TEMPLATE=\nMETA_FP=chrome\nMETA_HOST=\nMETA_MTU={mtu}\n"
         aw.replace(undo, stem.with_suffix(".meta"), meta.encode())
         if not (aw.ETC / "server_host").exists():
             aw.replace(undo, aw.ETC / "server_host", (plan["host"] + "\n").encode())
@@ -268,6 +272,7 @@ def install(plan):
             undo.callback(aw.run, "systemctl", "disable", "--now", timer, check=False)
             aw.run("systemctl", "enable", "--now", timer)
         host_guard.verify(protected)
+        check_manager()
         undo.pop_all()
 
 

@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from collections import namedtuple
+from contextlib import closing
 from datetime import datetime, timezone
 
 DB_PATH = os.environ.get("AWG_STATS_DB", "/opt/antizapret-awg/stats.db")
@@ -123,7 +124,9 @@ def _ifaces():
     layer31 = False
     layer3 = None
     try:
-        for line in open(env, encoding="utf-8"):
+        with open(env, encoding="utf-8") as settings:
+            lines = settings.readlines()
+        for line in lines:
             line = line.strip()
             if line.startswith("LAYER31="):
                 layer31 = line.split("=", 1)[1].strip().strip("'\"") == "1"
@@ -222,19 +225,19 @@ CREATE TABLE IF NOT EXISTS vless_daily (
 """
 
 
-def db(*, readonly=False):
+def db(*, readonly=False, path=None):
     if readonly:
         from az_clients import stats_reader
-        return stats_reader(DB_PATH)
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+        return stats_reader(path or DB_PATH)
+    conn = sqlite3.connect(path or DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    with db() as c:
+def init_db(*, path=None):
+    os.makedirs(os.path.dirname(path or DB_PATH), exist_ok=True)
+    with closing(db(path=path)) as c, c:
         c.executescript(SCHEMA)
         # миграция БД прошлых версий: добавить peers.origin, если её нет
         cols = [r[1] for r in c.execute("PRAGMA table_info(peers)").fetchall()]
@@ -242,7 +245,7 @@ def init_db():
             c.execute("ALTER TABLE peers ADD COLUMN origin TEXT DEFAULT 'awg2'")
 
 
-def ingest_vless(snapshot):
+def ingest_vless(snapshot, *, staging=None):
     """One atomic checkpoint. Xray counters belong to an invocation and email,
     historical traffic belongs to the credential pair. Never modify AWG rows."""
     generation = snapshot["invocation"]
@@ -253,8 +256,8 @@ def ingest_vless(snapshot):
         raise ValueError("invalid snapshot")
     now = int(time.time())
     day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
-    init_db()
-    with db() as c:
+    init_db(path=staging)
+    with closing(db(path=staging)) as c, c:
         c.execute("UPDATE vless_clients SET active=0 WHERE active=1")
         owners = {}
         for name, user in users.items():
@@ -451,9 +454,11 @@ def parse_dump(text: str) -> list:
 
 # ── опрос ────────────────────────────────────────────────────────────────────
 
-def poll(dump_override: dict = None, *, fast=False, activity=None):
-    """Один цикл сбора. dump_override={iface: dumptext} — для тестов."""
-    init_db()
+def poll(dump_override: dict = None, *, fast=False, activity=None, staging=None):
+    """Do not acknowledge live disconnects or prune history in a restore preview."""
+    if staging is not None and not fast:
+        raise ValueError("Для восстановления нужен быстрый снимок")
+    init_db(path=staging)
     names = load_names()
     now = int(time.time())
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -464,10 +469,12 @@ def poll(dump_override: dict = None, *, fast=False, activity=None):
     if activity is not None and readable and not missing:
         activity["ovpn"] = len(sessions)
     recent = set()
-    with db() as c:
+    with closing(db(path=staging)) as c, c:
         for iface, binary, origin in IFACES:
             text = (dump_override[iface] if dump_override and iface in dump_override
                     else dump_iface(iface, binary))
+            if staging is not None and not text and os.path.exists(os.path.join("/sys/class/net", iface)):
+                raise ValueError("Не удалось сверить текущие счётчики " + iface)
             if activity is not None and text:
                 activity.setdefault("wg", 0)
             for p in parse_dump(text):
@@ -546,7 +553,7 @@ def poll(dump_override: dict = None, *, fast=False, activity=None):
                     c.execute("""INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start)
                                  VALUES(?,?,?,?,?)""", (pk, now, entry["ip"], rx, tx))
                     new_ips.add(entry["ip"])
-    if DB_PATH == OVPN_EVENTS_DB:
+    if staging is None and DB_PATH == OVPN_EVENTS_DB:
         collect_ovpn_finals()
     if fast:
         return missing
@@ -796,7 +803,7 @@ def apply_ovpn_final(c, event, owners):
 
 def ingest_ovpn_final(event):
     init_db()
-    with db() as c:
+    with closing(db()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         owners = ovpn_owners()
         adopt_ovpn_owners(c, owners)
@@ -823,7 +830,7 @@ def collect_ovpn_finals(*, checkpoint=False):
             raise
         print("AZ Hub: OpenVPN certificate inventory unavailable, retrying later", file=sys.stderr)
         return 0
-    with db() as c:
+    with closing(db()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         adopt_ovpn_owners(c, owners)
         for path, event in batch:

@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiogram_stub
 
@@ -46,6 +46,159 @@ class Lists(unittest.IsolatedAsyncioTestCase):
         for total in (0,10,11):
             _, markup = legacy_clients.page(self.items[:total], 0, bot.SVC_TITLE)
             self.assertEqual("clients:list:1" in buttons(markup), total > 10)
+
+    async def test_contract_profile_paths_and_access(self):
+        routes = bot.client_routes
+        self.assertEqual(routes.registry_action("clients:list:2"), "page:2")
+        self.assertEqual(routes.registry_action("clients:menu"), "page:")
+        self.assertEqual(routes.registry_action("hub:stats:x"), "stats:x")
+        self.assertTrue(routes.standalone_action("cldl:test", lambda: True))
+        self.assertFalse(routes.standalone_action("cldl:test", lambda: False))
+        self.assertTrue(routes.standalone_action("menu:main", self.fail))
+        for button in ("vl:download:alice","hub:protocols:1","menu:main"):
+            self.assertTrue(bot.late_navigation(button))
+        for button in ("hub:apply:id","archive:apply:yes","cldel:alice"):
+            self.assertFalse(bot.late_navigation(button))
+        for button in ("archive:load:awg","component:add","azcfg:edit-system","upd:plan"):
+            self.assertTrue(bot.requires_manager(button))
+        for button in ("archive:save","component:list","azcfg:edit:hosts","vl:download:alice"):
+            self.assertFalse(bot.requires_manager(button))
+        pending = ["nonce",0,"access","id","mode-vpn"]
+        self.assertEqual(routes.after_save({}, pending), ("modes",""))
+        self.assertEqual(routes.after_save({"wg_ref":"a"*64},pending), ("open","a"*20))
+        self.assertEqual(routes.after_save({"device":"abc"},pending), ("phone","abc"))
+        self.assertEqual(routes.after_save({"device":""},pending), ("devices",""))
+        self.assertEqual(routes.after_save({}, ["nonce",0,"note"]), ("card",""))
+
+        vl, info, show = AsyncMock(), AsyncMock(), AsyncMock()
+        async def open_profile(op, *rows):
+            await routes.profile(None, None, op, "x", "abc", dict(profiles=rows), isolated=True,
+                name_re=bot.NAME_RE, label=lambda row: "Test", vl_menu=vl, profile_info=info, show=show)
+        row = dict(name="test", service="vless", ref="abc123", device="xyz")
+        await open_profile("dopen", row)
+        vl.assert_awaited_once_with(None, None, "user:test", parent="x", device="xyz")
+        with self.assertRaises(ValueError):
+            await open_profile("open", row, row)
+        with self.assertRaises(ValueError):
+            await open_profile("open", dict(row, name="bad/name"))
+        await open_profile("dopen", dict(row, service="ovpn", certificate_record="R"))
+        self.assertIn("hub:phone:x:xyz", buttons(show.await_args.args[-1]))
+        await open_profile("info", dict(row, service="vanilla"))
+        self.assertEqual(info.await_args.args[-1], "hub:open:x:abc")
+        await open_profile("dfiles", dict(row, service="ovpn", certificate_record="V"))
+        self.assertIn("hub:dopen:x:abc", buttons(show.await_args.args[-1]))
+        await open_profile("open", dict(row, service="vanilla", router_mode="az"))
+        self.assertIn("hub:files:x:abc", buttons(show.await_args.args[-1]))
+
+    async def test_contract_callback_guard(self):
+        with (patch.object(bot, "_dispatch_callback", AsyncMock()) as dispatch,
+              patch.object(bot.registry_reader, "isolated", return_value=False),
+              patch.object(bot, "manager", return_value=False),
+              patch.object(bot, "show", AsyncMock()),
+              patch.object(bot, "main_menu", return_value=None)):
+            self.cb.data = "archive:restore"
+            with patch.object(bot, "is_admin", return_value=True):
+                await bot.on_cb(self.cb, self.state)
+            self.cb.data = "clients:menu"
+            with patch.object(bot, "is_admin", side_effect=[True, False]):
+                await bot.on_cb(self.cb, self.state)
+            expired = bot.TelegramBadRequest()
+            expired.args = ("query is too old",)
+            self.cb.answer.side_effect = expired
+            with patch.object(bot, "is_admin", return_value=True):
+                self.cb.data = "cldel:test"
+                await bot.on_cb(self.cb, self.state)
+                dispatch.assert_not_awaited()
+                self.cb.data = "hub:stats:x"
+                await bot.on_cb(self.cb, self.state)
+                dispatch.assert_awaited_once_with(self.cb, self.state, "hub:stats:x")
+
+    async def test_lost_edit_reply_never_replays_action(self):
+        message = self.cb.message
+        unchanged = bot.TelegramBadRequest()
+        unchanged.args = ("message is not modified",)
+        message.edit_text = AsyncMock(side_effect=[bot.TelegramNetworkError("lost"), unchanged])
+        message.answer = AsyncMock()
+        self.cb.data = "admins:apply:nonce"
+        markup = bot.kb([bot.back()])
+        async def change(c, state, data):
+            return await bot.show(c, "Список обновлён.", markup, stamp=True)
+        with (patch.object(bot, "_dispatch_callback", AsyncMock(side_effect=change)) as dispatch,
+              patch.object(bot.registry_reader, "isolated", return_value=False),
+              patch.object(bot.bot_jobs.asyncio, "sleep", AsyncMock())):
+            self.assertIs(await bot.on_cb(self.cb, self.state), message)
+            dispatch.assert_awaited_once()
+        first, second = message.edit_text.await_args_list
+        self.assertEqual(first, second)
+        message.answer.assert_not_awaited()
+
+    async def test_uncertain_edit_no_fallback_send(self):
+        m = self.cb.message
+        m.answer = AsyncMock()
+        for error in (TimeoutError(), bot.TelegramNetworkError("lost"), bot.TelegramBadRequest()):
+            m.edit_text = AsyncMock(side_effect=[TimeoutError(), error])
+            with (patch.object(bot.bot_jobs.asyncio, "sleep", AsyncMock()),
+                  self.assertLogs("bot_jobs", "WARNING")):
+                self.assertIsNone(await bot.show(self.cb, "Result", None))
+            self.assertEqual(m.edit_text.await_count, 2)
+            m.answer.assert_not_awaited()
+        m.edit_text = AsyncMock(side_effect=bot.TelegramBadRequest())
+        await bot.show(self.cb, "Result", None)
+        m.answer.assert_awaited_once()
+
+    async def test_stale_edit_after_navigation_or_revocation(self):
+        m = self.cb.message
+        m.answer = AsyncMock()
+        async def navigate(_):
+            async with bot.bot_jobs.navigation(42):
+                pass
+        for switch in (True, False):
+            m.edit_text = AsyncMock(side_effect=TimeoutError())
+            async with bot.bot_jobs.navigation(42):
+                with (patch.object(bot.bot_jobs.asyncio, "sleep", AsyncMock(side_effect=navigate if switch else None)),
+                      patch.object(bot, "is_admin", return_value=switch)):
+                    self.assertIsNone(await bot.show(self.cb, "Result", None))
+            m.edit_text.assert_awaited_once()
+            m.answer.assert_not_awaited()
+
+    async def test_lost_ack_read_only_and_duplicate_update(self):
+        self.cb.answer.side_effect = bot.TelegramNetworkError("timeout")
+        with (patch.object(bot, "_dispatch_callback", AsyncMock()) as dispatch,
+              patch.object(bot.registry_reader, "isolated", return_value=False),
+              patch.object(bot, "show", AsyncMock()),
+              patch.object(bot, "main_menu", return_value=None)):
+            for action in ("admins:apply:nonce", "archive:apply:test", "hub:apply:id", "backup:run"):
+                self.cb.data = action
+                await bot.on_cb(self.cb, self.state)
+            dispatch.assert_not_awaited()
+            self.cb.data = "clients:menu"
+            await bot.on_cb(self.cb, self.state)
+            dispatch.assert_awaited_once()
+        dp = MagicMock()
+        bot.bot_admins.install_guards(dp, MagicMock(), bot.is_admin)
+        receive = dp.callback_query.middleware.call_args.args[0]
+        data = {"event_update": SimpleNamespace(update_id=103)}
+        action = AsyncMock()
+        await bot.asyncio.gather(*(receive(action, self.cb, data) for _ in range(2)))
+        action.assert_awaited_once()
+        data["event_update"].update_id += 1
+        await receive(action, self.cb, data)
+        self.assertEqual(action.await_count, 2)
+
+    async def test_contract_archive_navigation(self):
+        with (patch.object(bot.bot_jobs, "activity") as activity,
+              patch.object(bot.archives, "archive_menu", AsyncMock()) as menu,
+              patch.object(bot.registry_reader, "features", return_value={"resumable": [42]}) as features):
+            for isolated in (False, True):
+                with patch.object(bot.registry_reader, "isolated", return_value=isolated):
+                    await bot._dispatch_callback(self.cb, self.state, "archive:both")
+                    expected = dict(state=self.state, key_state=bot.Flow.archive_password) if isolated else {}
+                    menu.assert_awaited_with(self.cb, "archive:both", **expected)
+                    await bot._dispatch_callback(self.cb, self.state, "archive:save")
+                    menu.assert_awaited_with(self.cb, "archive:save", **({"resumable": True} if isolated else {}))
+            self.assertEqual(activity.call_count, 2)
+            self.assertEqual(self.state.clear.await_count, 4)
+            features.assert_called_once_with()
 
     async def test_old_buttons_and_wrapping(self):
         with (patch.object(bot, "is_admin", return_value=True),
@@ -103,7 +256,8 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(keys[-1], "hub:protocols:card")
             await bot.hub_menu(self.cb, self.state, "files:card:"+row["ref"])
             keys = buttons(show.await_args.args[2])
-            self.assertEqual(keys, ["cldl:ovpn:demo", "clkn:ovpn:demo", "hub:open:card:"+row["ref"]])
+            self.assertEqual(keys, ["cldl:ovpn:demo", "clkn:ovpn:demo", "clrt:mikrotik:ovpn:demo",
+                                    "clrt:openwrt:ovpn:demo", "clrt:tplink:ovpn:demo", "hub:open:card:"+row["ref"]])
             row["device"] = "phone"
             await bot.hub_menu(self.cb, self.state, "dopen:card:"+row["ref"])
             self.assertIn("hub:dfiles:card:"+row["ref"], buttons(show.await_args.args[2]))
@@ -117,6 +271,11 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             await bot.on_cb(self.cb, self.state)
             send.assert_awaited_once_with(42, "ovpn", "demo", keenetic=True)
             finish.assert_awaited_once()
+            for vendor in ("mikrotik", "openwrt", "tplink"):
+                send.reset_mock()
+                self.cb.data = f"clrt:{vendor}:ovpn:demo"
+                await bot.on_cb(self.cb, self.state)
+                send.assert_awaited_once_with(42, "ovpn", "demo", router=vendor)
 
     async def test_router_buttons_keep_wg_mode(self):
         for svc, mode, action, flag in (("vanilla","vpn","clkv","vpn"), ("vanilla","az","clkn",True),
@@ -142,6 +301,17 @@ class Lists(unittest.IsolatedAsyncioTestCase):
                 await bot.on_cb(self.cb, self.state)
                 send.assert_awaited_once_with(42, svc, "demo", keenetic=flag)
                 finish.assert_awaited_once()
+                prefix = "clrv" if mode == "vpn" else "clrt"
+                for vendor in ("mikrotik", "openwrt", "tplink"):
+                    self.cb.data = f"{prefix}:{vendor}:{svc}:demo"
+                    if svc != "vanilla" and vendor != "openwrt":
+                        self.assertNotIn(self.cb.data, keys)
+                        continue
+                    self.assertIn(self.cb.data, keys)
+                    send.reset_mock()
+                    await bot.on_cb(self.cb, self.state)
+                    expected = vendor + ("-vpn" if mode == "vpn" else "")
+                    send.assert_awaited_once_with(42, svc, "demo", router=expected)
 
     async def test_old_page_number_reaches_registry(self):
         with (patch.object(bot,"is_admin",return_value=True),

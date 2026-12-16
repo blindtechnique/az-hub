@@ -101,7 +101,7 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
         wg.write_text("# Client = hub\n[Peer]\nPublicKey = "+base64.b64encode(pub[-32:]).decode()+"\n")
         export.write_text("[Interface]\nPrivateKey = "+base64.b64encode(priv[-32:]).decode()+
                           "\n[Peer]\nAllowedIPs = 10.29.0.0/16\n")
-        for script in ("az_clients.py", "az_share.py"):
+        for script in ("az_clients.py", "az_share.py", "az_router.py"):
             shutil.copyfile(Path(cli[-1]).with_name(script), registry.parent/script)
         other, = [c for c in json.loads(run(*cli,"list"))["clients"] if c["name"]=="hub"]
         edit("merge", other["id"])

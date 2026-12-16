@@ -70,13 +70,52 @@ class Delivery(unittest.TestCase):
         with patch.object(console.ui,"choose",return_value=2), patch.object(console,"output") as send:
             console.local_file(self.root,card,card["profiles"][0])
             self.assertEqual(send.call_args.args[2:], self.get(link))
+        self.assertEqual(set(items["az"]["routers"]), {"mikrotik", "openwrt"})
+        self.put("root/antizapret/setup", "ALTERNATIVE_CLIENT_IP=y\nALTERNATIVE_FAKE_IP=y\n")
+        routes = ("route 0.0.0.0 128.0.0.0 net_gateway\nroute 128.0.0.0 128.0.0.0 net_gateway\n"
+                  "route 172.29.0.1 255.255.255.255\nroute 172.29.16.1 255.255.255.255\n"
+                  "route 198.18.0.0 255.254.0.0\nroute 198.51.100.0 255.255.255.0\n")
+        table = self.put("root/antizapret/result/tp-link-openvpn-routes.txt", routes)
+        self.put(folder+"vpn-udp/vpn-alex-udp.ovpn",config.replace("example.test", "vpn.test"))
+        by_mode = {b["mode"]:b for b in self.page(token)["bundles"]}
+        for vendor, title in worker.az_router.VENDORS.items():
+            reply = self.rpc("files","ovpn:"+vendor,key="alex")["files"]
+            self.assertEqual(len(reply), 2)
+            for record in reply:
+                mode = record["mode"]
+                name, raw = self.get(by_mode[mode]["routers"][vendor])
+                self.assertEqual(record["text"].encode(), raw)
+                self.assertTrue(name.endswith(f"-{vendor}-udp.ovpn"))
+                self.assertNotIn(b"tcp4", raw)
+                self.assertEqual(raw.split(b"<ca>")[1],config.encode().split(b"<ca>")[1])
+                self.assertEqual(b"net_gateway" in raw, vendor=="tplink" and mode=="az")
+                if vendor == "mikrotik":
+                    self.assertEqual(raw.count(b"remote "), 1)
+                    self.assertTrue(raw.startswith(b"proto udp\nremote "))
+                if vendor == "openwrt":
+                    self.assertTrue(raw.startswith(b"pull-filter ignore block-outside-dns"))
+                def pick_router(_, options, *args):
+                    return next(i for i,v in enumerate(options,1)
+                                if title in v and worker.az_share.MODES[mode] in v)
+                with patch.object(console.ui,"choose",side_effect=pick_router), patch.object(console,"output") as send:
+                    console.local_file(self.root,card,card["profiles"][0])
+                    self.assertEqual(send.call_args.args[2:],(name,raw))
+        tp = by_mode["az"]["routers"]["tplink"]
+        self.assertTrue(self.get(tp)[1].startswith(routes.encode()))
+        for invalid in (routes+"up /bin/false\n",routes.replace("172.29.","10.29."),routes+"route 0.0.0.0 0.0.0.0\n"):
+            table.write_text(invalid)
+            self.assertIsNone(self.get(tp))
+            self.assertIsNotNone(self.get(link))
+        table.write_text(routes)
         self.assertEqual(source.read_text(),mixed)
         self.assertEqual(udp.read_text(),config)
         for wrong in (mixed, config.replace("50443", "443"), config.replace("udp4", "tcp4"),
                       config.replace("PRIVATE KEY", "ANOTHER KEY"), "route-nopull\n"+config):
             udp.write_text(wrong)
             self.assertIsNone(self.get(link))
-            self.assertEqual(self.page(token)["bundles"], initial)
+            self.assertTrue(all(self.get(t) is None for t in by_mode["az"]["routers"].values()))
+            self.assertEqual(next(b for b in self.page(token)["bundles"] if b["mode"]=="az"),
+                             next(b for b in initial if b["mode"]=="az"))
             self.assertEqual(self.get(items["az"]["file"])[1],mixed.encode())
         with self.assertRaisesRegex(ValueError, "UDP"):
             self.rpc("files","ovpn:keenetic",key="alex")
@@ -131,11 +170,15 @@ class Delivery(unittest.TestCase):
         self.assertEqual(item["mode"],"az")
         self.assertEqual(len(bundles),len(before)+1)
         self.assertTrue(self.get(item["keenetic"])[1].endswith(config.encode()))
+        self.assertEqual(set(item["routers"]), {"mikrotik", "openwrt"})
+        for value in item["routers"].values():
+            self.assertIn(b"remote ",self.get(value)[1])
         groups = worker.hub.load(path)
         groups[self.id]["access"] = dict(until=0, paused=False, disabled_modes=["az"])
         self.assertIsNone(worker.az_share.resolve(self.root,item["keenetic"],groups=groups))
         self.apply("share-keep", ",".join(k for k in options if k != choice))
         self.assertIsNone(self.get(item["keenetic"]))
+        self.assertTrue(all(self.get(value) is None for value in item["routers"].values()))
         self.assertEqual(self.page(token)["bundles"], before)
 
     def router_fixture(self, version="wg", full=False):
@@ -175,6 +218,98 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.rpc("files","vanilla:keenetic",key="alex")["files"], files)
         self.assertEqual((self.wg.read_text(),stock.read_text()),(wg,am))
 
+    def test_tplink_routes_match_server_dns_and_network(self):
+        for client, first in (("n","10"), ("y","172")):
+            for fake,prefix in (("n",first+".30"),("y","198.18")):
+                setup = f"ALTERNATIVE_CLIENT_IP={client}\nALTERNATIVE_FAKE_IP={fake}\nCLIENT_IP=\nFAKE_IP=\n"
+                self.put("root/antizapret/setup", setup)
+                server = self.put("etc/openvpn/server/antizapret-udp.conf",
+                                  f'server {first}.29.0.0 255.255.248.0\npush "dhcp-option DNS {first}.29.0.1"\n')
+                routes = worker.az_router.tplink_routes(self.root,worker.az_share.read)
+                self.assertEqual(routes[2:], [f"route {first}.29.0.0 255.255.0.0",
+                                              f"route {prefix}.0.0 255.254.0.0"])
+                server.write_text(server.read_text().replace(".29.0.1", ".29.0.2"))
+                with self.assertRaises(ValueError):
+                    worker.az_router.tplink_routes(self.root,worker.az_share.read)
+
+    def test_router_services_read_only_required_route_files(self):
+        repo = Path(__file__).resolve().parents[1]
+        for service in ("vless/page_setup.py","vless/units.py","overlay/systemd/az-hub-delivery@.service"):
+            text = (repo/service).read_text()
+            self.assertIn("ProtectHome=tmpfs",text)
+            self.assertIn("BindReadOnlyPaths=-/root/antizapret/setup -/root/antizapret/result/mikrotik-wireguard-routes.txt -/root/antizapret/result/tp-link-openvpn-routes.txt",text.splitlines())
+            self.assertNotRegex(text,r"(?m)^BindReadOnlyPaths=.*?/root/antizapret/result/?(?: |$)")
+
+    def test_router_mikrotik_table_bound_to_split_profile(self):
+        import az_console_files as console
+        self.wg.write_text(self.router_fixture())
+        token = self.issue()
+        text = '/ip route add dst-address=198.18.0.0/15 gateway=10.77.0.1 distance=1 comment="antizapret-wireguard"\n'
+        table = self.put("root/antizapret/result/mikrotik-wireguard-routes.txt", text)
+        bundle, = self.page(token)["bundles"]
+        link = bundle["routers"]["mikrotik-routes"]
+        expected = ("az-wg-alex-mikrotik-routes.txt", text.encode())
+        self.assertEqual(self.get(link), expected)
+        self.assertEqual(fixture.Grants.http_status(self,link,"GET"),200)
+        wg, routes = self.rpc("files","vanilla:mikrotik",key="alex")["files"]
+        self.assertEqual(routes,dict(fmt="routes",mode="az",text=text))
+        from types import SimpleNamespace
+        import profile_files
+        docs = []
+        async def send(chat, path, *, caption):
+            docs.append((path.name,path.read_bytes()))
+        delivery = SimpleNamespace(is_admin=lambda uid: uid == 43, bot=SimpleNamespace(send_document=send))
+        with patch.object(profile_files,"FSInputFile",Path):
+            asyncio.run(profile_files.ProfileDelivery.send_created_files(delivery,43,"vanilla","alex",[wg,routes]))
+        self.assertEqual(docs[1],expected)
+        card = self.call("show")
+        def select(_, choices, *args):
+            return next(i for i,v in enumerate(choices,1) if "маршруты .txt" in v)
+        with patch.object(console.ui,"choose",side_effect=select), patch.object(console,"output") as send:
+            console.local_file(self.root,card,card["profiles"][0])
+            self.assertEqual(send.call_args.args[2:],expected)
+        for bad in (text+"# extra\n",text.replace("198.18","198.20"),text.replace(".0.1 ", ".0.3 "),text*2):
+            table.write_text(bad)
+            self.assertIsNone(self.get(link))
+            self.assertEqual(self.get(bundle["routers"]["mikrotik"])[1],wg["text"].encode())
+        table.write_text(text)
+        self.apply("wg-policy",card["profiles"][0]["ref"]+"::off")
+        self.assertIsNone(self.get(link))
+        self.assertEqual(fixture.Grants.http_status(self,link,"GET"),404)
+
+    def test_vendor_wg_permissions_and_original_files(self):
+        import az_console_files as console
+        self.wg.write_text(self.router_fixture())
+        am = self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.router_fixture("1.5"))
+        originals = self.wg.read_bytes(), am.read_bytes()
+        token = self.issue()
+        grants = {b["format"]:b for b in self.page(token)["bundles"]}
+        self.assertEqual(set(grants["wg"]["routers"]), {"openwrt","mikrotik","tplink"})
+        self.assertEqual(set(grants["am"]["routers"]), {"openwrt"})
+        card = self.call("show")
+        for vendor,title in worker.az_router.VENDORS.items():
+            reply = self.rpc("files","vanilla:"+vendor,key="alex")["files"]
+            self.assertEqual(len(reply),2 if vendor=="openwrt" else 1)
+            for record in reply:
+                fmt = record["fmt"]
+                name, raw = self.get(grants[fmt]["routers"][vendor])
+                self.assertEqual(raw,record["text"].encode())
+                self.assertEqual(b"MTU =" in raw,vendor!="tplink")
+                self.assertIn(b"PresharedKey =",raw)
+                self.assertEqual(b"Jc =" in raw, fmt=="am")
+                def select(_, choices, *args):
+                    proto = "WireGuard" if fmt=="wg" else "AmneziaWG"
+                    return next(i for i,v in enumerate(choices,1) if title in v and proto in v)
+                with patch.object(console.ui,"choose",side_effect=select), patch.object(console,"output") as send:
+                    console.local_file(self.root,card,card["profiles"][0])
+                    self.assertEqual(send.call_args.args[2:],(name,raw))
+        self.assertEqual((self.wg.read_bytes(),am.read_bytes()),originals)
+        forged = worker.hub.fingerprint("mikrotik", grants["am"]["file"])
+        self.assertIsNone(self.get(forged))
+        self.apply("wg-policy",card["profiles"][0]["ref"]+"::off")
+        self.assertTrue(all(self.get(t) is None for b in grants.values() for t in b["routers"].values()))
+        self.assertEqual(len(self.rpc("files","vanilla:openwrt",key="alex")["files"]),2)
+
     def test_router_layer_and_cli_preserve_server_config(self):
         import az_console_files as console
         for svc, iface, version in (("antizapret","antizapret-awg","2.0"), ("vpn31","vpn-awg31","3.1")):
@@ -192,6 +327,11 @@ class Delivery(unittest.TestCase):
             grant, = self.page(token)["bundles"]
             self.assertEqual(self.get(grant["keenetic"])[1],result["text"].encode())
             self.assertEqual(self.get(grant["file"])[1],raw.encode())
+            self.assertEqual(set(grant["routers"]), {"openwrt"})
+            wrt, = self.rpc("files",svc+":openwrt",key="alex")["files"]
+            self.assertEqual((wrt["version"],wrt["mode"],wrt["text"]), (version,result["mode"],result["text"]))
+            self.assertIn(version,wrt["firmware"])
+            self.assertEqual(self.get(grant["routers"]["openwrt"])[1],wrt["text"].encode())
             def pick(_, options, *args):
                 return next(i for i,v in enumerate(options,1) if "Netcraze" in v)
             with patch.object(console.ui,"choose",side_effect=pick), patch.object(console,"output") as send:
@@ -226,6 +366,8 @@ class Delivery(unittest.TestCase):
         self.assertIn(b"10.77.0.1/32", self.get(item["keenetic"])[1])
         self.apply("share-keep", ",".join(k for k in options if k != choice))
         self.assertIsNone(self.get(item["keenetic"]))
+        self.assertEqual(set(item["routers"]), {"openwrt"})
+        self.assertIsNone(self.get(item["routers"]["openwrt"]))
         self.assertEqual(self.page(token)["bundles"],before)
         self.assertEqual(conf.read_text(),raw)
 
@@ -245,6 +387,16 @@ class Delivery(unittest.TestCase):
         self.assertIn("alex", doc[3])
         self.assertIn("Keenetic / Netcraze", doc[3])
         self.assertNotIn("PrivateKey", doc[3])
+
+        for vendor, title in worker.az_router.VENDORS.items():
+            docs.clear()
+            files = self.rpc("files", "vanilla:"+vendor, key="alex")["files"]
+            with patch.object(profile_files, "FSInputFile", Path):
+                asyncio.run(profile_files.ProfileDelivery.send_created_files(delivery, 43, "vanilla", "alex", files))
+            doc, = docs
+            self.assertEqual(doc[:3], (43, f"az-alex-{vendor}-wg.conf", files[0]["text"].encode()))
+            self.assertIn(title,doc[3])
+            self.assertNotIn("PrivateKey",doc[3])
 
     def test_router_generated_awg_parameters_round_trip(self):
         import importlib
@@ -476,6 +628,19 @@ class Delivery(unittest.TestCase):
             self.assertNotIn("secret", str(error.exception))
             exchange.assert_called_once()
             process.assert_not_called()
+
+    def test_invalid_export_and_confirmation_payloads_fail_closed(self):
+        for result in (None, [], "wrong-shape", True):
+            with patch.object(worker, "vless", return_value=result) as cli:
+                with self.assertRaises(ValueError):
+                    worker.initial_vless("alex")
+                cli.assert_called_once()
+        for result in (None, {"ticket":"a"*32}, 22):
+            with patch.object(worker, "vless", return_value=result) as cli:
+                with self.assertRaises(ValueError):
+                    worker.vless_change(self.root, 42, dict(op="rotate", key="alex", arg=""), "")
+                self.assertEqual(cli.call_count, 1)
+                self.assertEqual(cli.call_args.args[0], "prepare")
 
     def test_vless_admin_file_and_subscription_are_separate(self):
         name = "test"

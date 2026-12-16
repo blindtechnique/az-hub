@@ -250,30 +250,9 @@ kernel_flavour() {
 header_packages() {
     local os="$1" kernel="$2" flavour arch
     flavour="$(kernel_flavour "$kernel")"
-    local packages
-    packages="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Depends}\n' 'linux-image-*' 2>/dev/null \
-        | awk -v suffix="-$flavour" '
-            $1=="ii" && $2 ~ /^linux-image-[a-z]/ {
-                for (i=3; i<=NF; i++) {
-                    dep=$i; sub(/,$/,"",dep)
-                    if (dep ~ /^linux-image-(unsigned-)?[0-9]/ && substr(dep,length(dep)-length(suffix)+1)==suffix) {
-                        sub(/^linux-image-/,"linux-headers-",$2); print $2; break
-                    }
-                }
-            }' | sort -u || true)"
-    if [ -n "$packages" ]; then
-        printf '%s\n' "$packages"
-    elif [ "$os" = ubuntu ]; then
-        printf 'linux-headers-%s\n' "$flavour"
-    else
-        arch="$(dpkg --print-architecture)"
-        case "$kernel" in
-            *-cloud-"$arch") echo "linux-headers-cloud-$arch" ;;
-            *-rt-"$arch") echo "linux-headers-rt-$arch" ;;
-            *-"$arch") echo "linux-headers-$arch" ;;
-            *) return 1 ;;
-        esac
-    fi
+    arch="$(dpkg --print-architecture)"
+    { dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Depends}\n' 'linux-image-*' 2>/dev/null || true; } |
+        python3 -IB "$OVERLAY/bin/az_install_checks.py" headers "$os" "$kernel" "$flavour" "$arch"
 }
 
 ensure_headers() {
@@ -571,11 +550,11 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" "$OVERLAY/bin/az_base_update.py" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" "$OVERLAY/bin/az_router.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/az_kmod.py" "$OVERLAY/bin/awg-selftest.py" \
-       "$OVERLAY/bin/awg2-verify-profile.py" "$OVERLAY/bin/awg-doctor-deep.py" \
+       "$OVERLAY/bin/awg2-verify-profile.py" "$OVERLAY/bin/awg-doctor-deep.py" "$OVERLAY/bin/awg-doctor-vless.py" \
        "$OVERLAY/bin/awg-upstream-check.sh" "$DEST/" || {
         err "Не удалось скопировать исполняемые файлы слоя — установка/обновление остановлены"
         return 1
@@ -1320,7 +1299,8 @@ plan_report() {
     . "$SERVICES"
     # пересчитать порты и подсети ровно так же, как это сделает прогон;
     # plan_services только вычисляет, на диск не пишет
-    if ! plan_services >/dev/null 2>&1; then
+    # An update reuses services.env as-is. Replanning would invent a missing 3.x layer.
+    if [ "$UPDATE" != 1 ] && ! plan_services >/dev/null 2>&1; then
         # молча показать старые значения значило бы соврать именно там,
         # где план и нужен
         log "⚠️ пересчитать порты и подсети не удалось — ниже текущие значения"
@@ -1343,23 +1323,25 @@ plan_report() {
     m3="$(obf_mode "$AWG_DIR/obfuscation3.env")"
 
     echo "  Не изменится:"
-    printf '    ✓ порты          2.0 %s/%s' "${AZ_PORT:-?}" "${VPN_PORT:-?}"
-    [ "${LAYER3:-0}" = 1 ] && printf '   3.x %s/%s' "${AZ3_PORT:-?}" "${VPN3_PORT:-?}"
-    printf '\n'
-    printf '    ✓ подсети        %s.0/24, %s.0/24' "${AZ_SUBNET:-?}" "${VPN_SUBNET:-?}"
-    [ "${LAYER3:-0}" = 1 ] && printf ', %s.0/24, %s.0/24' "${AZ3_SUBNET:-?}" "${VPN3_SUBNET:-?}"
-    printf '\n'
+    if [ "${LAYER2:-1}" = 1 ]; then
+        printf '    ✓ 2.0  %s / %s · порты %s/%s · подсети %s.0/24, %s.0/24\n' \
+            "${AZ_IFACE:-?}" "${VPN_IFACE:-?}" "${AZ_PORT:-?}" "${VPN_PORT:-?}" "${AZ_SUBNET:-?}" "${VPN_SUBNET:-?}"
+    fi
+    if [ "${LAYER3:-0}" = 1 ]; then
+        printf '    ✓ 3.x  %s / %s · порты %s/%s · подсети %s.0/24, %s.0/24\n' \
+            "${AZ3_IFACE:-?}" "${VPN3_IFACE:-?}" "${AZ3_PORT:-?}" "${VPN3_PORT:-?}" "${AZ3_SUBNET:-?}" "${VPN3_SUBNET:-?}"
+    fi
+    if [ "${LAYER31:-0}" = 1 ]; then
+        printf '    ✓ 3.1  %s / %s · порты %s/%s · подсети %s.0/24, %s.0/24\n' \
+            "${AZ31_IFACE:-?}" "${VPN31_IFACE:-?}" "${AZ31_PORT:-?}" "${VPN31_PORT:-?}" "${AZ31_SUBNET:-?}" "${VPN31_SUBNET:-?}"
+    fi
     echo "    ✓ ключи сервера и клиентов"
     if [ "$UPDATE" = 1 ]; then
         [ "${LAYER2:-1}" = 1 ] && echo "    ✓ профиль обфускации 2.0"
         [ "${LAYER3:-0}" = 1 ] && echo "    ✓ профиль обфускации 3.x"
-        # не ${LAYER3:+…}: «0» тоже непустое, и на сервере без слоя 3.0
-        # отчёт дописывал бы «3.0 — 0»
-        if [ "${LAYER3:-0}" = 1 ]; then
-            echo "    ✓ конфиги клиентов: 2.0 — $n2, 3.x — $n3"
-        else
-            echo "    ✓ конфиги клиентов: 2.0 — $n2"
-        fi
+        [ "${LAYER2:-1}" = 1 ] && echo "    ✓ конфиги клиентов: 2.0 — $n2"
+        [ "${LAYER3:-0}" = 1 ] && echo "    ✓ конфиги клиентов: 3.x — $n3"
+        [ "${LAYER31:-0}" = 1 ] && echo "    ✓ конфиги клиентов: 3.1 — $(plan_clients antizapret31 vpn31)"
     else
         [ "${LAYER2:-1}" = 1 ] && [ "$m2" = --reapply ] && \
             echo "    ✓ профиль обфускации 2.0 (применяется существующий)"

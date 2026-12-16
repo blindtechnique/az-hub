@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 import pwd
 import re
 import socket
@@ -12,8 +13,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from az_bot_components import BASE, manager, require
-from az_bot_limits import confirmed, grant
-from az_bot_reader import serve_request, unique_fields
+from az_bot_limits import Authorize, Outcome, confirmed, grant
+from az_bot_reader import Payload, serve_request, unique_fields
 import az_clients
 import az_schedule
 import hub_update
@@ -24,11 +25,11 @@ MAX_REQUEST = 4096
 ACTIONS = {"add": True, "remove": False, "promote": "promote", "demote": "demote"}
 
 
-def valid_id(uid):
+def valid_id(uid: object) -> bool:
     return type(uid) is int and 0 < uid < 2**52
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, str, Any, str]:
     require(0 < len(raw) <= MAX_REQUEST)
     data = json.loads(raw.decode(), object_pairs_hook=unique_fields)
     require(type(data) is dict and data.keys() == {"actor", "op", "value", "token"})
@@ -52,11 +53,11 @@ def decode(raw):
             require(re.fullmatch("[a-f0-9]{64}", epoch) and 0 < len(stamp) <= 1024)
             require(re.fullmatch("[a-f0-9]{20}", key) if kind in store.PERSONAL else not key)
         else:
-            require(op in ("roster", "options", "server", "clients", "geo") and value is None)
+            require(op in ("roster", "options", "server", "clients", "geo", "monitor") and value is None)
     return uid, op, value, token
 
 
-def roster(root):
+def roster(root: Path) -> Payload:
     base = root/BASE
     ids = store.configured_ids(base)
     require(ids and len(ids) == len(set(ids)) and all(valid_id(x) for x in ids))
@@ -68,7 +69,7 @@ def roster(root):
     return dict(owner=ids[0], admins=ids, managers=sorted(managers), generation=fingerprint)
 
 
-def generation(base):
+def generation(base: Path) -> list[list[int] | None]:
     # Replacing a role file and later restoring identical roles also invalidates a preview.
     result: list[list[int] | None] = []
     for name in ("bot.env", "install-state.env", ".bot-superadmins.json"):
@@ -83,11 +84,11 @@ def generation(base):
     return result
 
 
-def roles(root, tasks, actor, op, target, ticket):
+def roles(root: Path, tasks: az_schedule.Schedules, actor: int, op: str, target: int, ticket: str) -> Payload:
     base = root/BASE
     manager(root, actor)
 
-    def commit(root, request, saved, authorize, directory):
+    def commit(root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         revision = generation(base)
         current = roster(root)
         owner = current["owner"]
@@ -109,6 +110,8 @@ def roles(root, tasks, actor, op, target, ticket):
             else:
                 db.execute("DELETE FROM jobs WHERE uid=? AND kind='report'", (target,))
                 tasks.clear_server_notices(db, target)
+            if authorize is None:
+                raise PermissionError
             authorize()
             manager(root, actor)
             require(generation(base) == saved)
@@ -124,12 +127,12 @@ def roles(root, tasks, actor, op, target, ticket):
         return confirmed(root, "admin-roles", actor, dict(op=op, target=target), ticket, commit)
 
 
-def epoch(root, uid, kind):
+def epoch(root: Path, uid: int, kind: str) -> str:
     current = grant(root, uid) if kind in store.PERSONAL else manager(root, uid)
     return hashlib.sha256(json.dumps(current).encode()).hexdigest()
 
 
-def scan(root, tasks, uid, op):
+def scan(root: Path, tasks: az_schedule.Schedules, uid: int, op: str) -> Payload:
     current = roster(root)
     require(uid == current["owner"])
     now = int(time.time())
@@ -148,7 +151,7 @@ def scan(root, tasks, uid, op):
                                       "⚠️ Не удалось обновить локальную геобазу. "
                                       "Если база уже была установлена, она продолжает использоваться.")
                 az_geo.write(az_geo.DATA/"alerted", incident)
-        rows = sources.server_events(tasks, uid, now, recipients)
+        rows = sources.server_events(tasks, uid, now, recipients, root=root)
         pending = [(r["uid"], r["kind"], "", r["stamp"]) for r in rows[:30]]
     # Queue entries carry no names, addresses or bodies before the last rights check.
     epochs = {}
@@ -162,7 +165,7 @@ def scan(root, tasks, uid, op):
     return dict(events=batch)
 
 
-def take(root, tasks, uid, value):
+def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -> Payload:
     kind, key, stamp, expected = value
     require(epoch(root, uid, kind) == expected)
     minimum = None
@@ -189,7 +192,7 @@ def take(root, tasks, uid, value):
     return dict(body=body, key=key)
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     uid, op, value, token = decode(raw)
     import az_audit
     tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
@@ -204,15 +207,17 @@ def respond(root, raw):
         return take(root, tasks, uid, value)
     if op in ("clients", "server"):
         return scan(root, tasks, uid, op)
-    if op == "roster":
+    if op in ("roster", "monitor"):
         data = roster(root)
         require(data["owner"] == uid)
+        if op == "monitor":
+            return dict(enabled=sources.doctor_enabled(tasks, data["managers"]))
         return data
     elevated = op == "geo" or (op == "set" and value[0] not in store.PERSONAL)
     check = manager if elevated else grant
     access = check(root, uid)
 
-    def authorize():
+    def authorize() -> None:
         # A concurrent role change can commit while SQLite waits for BEGIN IMMEDIATE.
         require(check(root, uid) == access)
 

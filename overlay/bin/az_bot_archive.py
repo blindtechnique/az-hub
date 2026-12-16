@@ -25,8 +25,8 @@ import message_format
 import restore_guide
 import telegram_store
 from az_bot_components import manager
-from az_bot_limits import confirmed, grant
-from az_bot_reader import unique_fields, versions
+from az_bot_limits import Authorize, Outcome, confirmed, grant
+from az_bot_reader import Payload, unique_fields, versions
 
 LEGACY = "/usr/local/bin/awg-backup"
 LOCK = "/run/antizapret-client.lock"
@@ -37,12 +37,12 @@ JOBS = {"claim", "current", "finish", "report"}
 ARCHIVES = {"hub", "stock"}
 
 
-def require(ok):
+def require(ok: object) -> None:
     if not ok:
         raise ValueError
 
 
-def validate(req):
+def validate(req: Payload) -> None:
     require(type(req) is dict)
     if "password" in req:
         require(req.get("op") in ("key-save","make") and not req.get("job") and core.valid_password(req["password"]))
@@ -78,12 +78,12 @@ def validate(req):
         require(op in ("due","permit","forget") and not arg and not kind and (op == "permit" or not job))
 
 
-def checksum(path):
+def checksum(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def credential(uid, value, encrypt):
+def credential(uid: int, value: bytes, encrypt: bool) -> bytes:
     # Bind the machine-protected blob to its intended Telegram recipient.
     cmd = ["/usr/bin/systemd-creds", "--name=az-backup-" + str(uid)]
     cmd += ["--with-key=host", "encrypt"] if encrypt else ["decrypt"]
@@ -91,16 +91,19 @@ def credential(uid, value, encrypt):
                           timeout=12, check=True).stdout
 
 
-def run(args, timeout=300, *, password=None):
+def run(
+    args: list[str], timeout: int = 300, *, password: str | None = None, role: str | None = None,
+) -> tuple[int, str, str]:
     proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                           text=True, env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                                           "HOME":"/root", "AWG_CLIENT_SH_LOCK":LOCK,
+                                          **({"AZ_HUB_JOB_ROLE":role} if role is not None else {}),
                                           **({"BACKUP_PASS":password} if password else {})})
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
 class Worker:
-    def __init__(self, root, req):
+    def __init__(self, root: Path, req: Payload) -> None:
         validate(req)
         self.root, self.req = root, req
         self.uid, self.op, self.kind = req["actor"], req["op"], req["kind"]
@@ -117,7 +120,7 @@ class Worker:
         self.stamp = hashlib.sha256(json.dumps([self.uid, self.epoch]).encode()).hexdigest()
         self.authorize()
 
-    def authorize(self):
+    def authorize(self) -> None:
         if (self.req["stamp"] and self.req["stamp"] != self.stamp) or grant(self.root, self.uid) != self.epoch:
             raise PermissionError
         ids = telegram_store.configured_ids(self.base)
@@ -130,15 +133,15 @@ class Worker:
         if self.req["job"] and self.op not in ("claim","finish"):
             self.job()
 
-    def bundle(self, *args):
+    def bundle(self, *args: object) -> list[str]:
         return ["/usr/bin/python3", "-IB", str(self.base/"components.pyz"), *map(str, args)]
 
-    def key(self):
+    def key(self) -> bytes | None:
         with self.tasks.connect() as db:
             row = db.execute("SELECT credential FROM archive_keys WHERE uid=?", (self.uid,)).fetchone()
         return row[0] if row else None
 
-    def change_key(self):
+    def change_key(self) -> Payload:
         if self.op == "key-status":
             return dict(saved=bool(self.key()))
         save = self.op == "key-save"
@@ -155,7 +158,7 @@ class Worker:
                     db.execute("DELETE FROM archive_keys WHERE uid=?", (self.uid,))
         return dict(saved=save)
 
-    def password(self):
+    def password(self) -> str:
         if "password" in self.req:
             return self.req["password"]
         blob = self.key()
@@ -165,7 +168,7 @@ class Worker:
         require(core.valid_password(secret))
         return secret
 
-    def make(self, kind, outgoing=None):
+    def make(self, kind: str, outgoing: Path | None = None) -> tuple[Path, str]:
         cmd = core.backup_command(self.bundle, kind, outgoing)
         password = (az_schedule.server_password(self.tasks.directory)
                     if self.op == "apply" else self.password())
@@ -180,7 +183,7 @@ class Worker:
         require(digest and checksum(path) == digest)
         return path, digest
 
-    def send(self, conn):
+    def send(self, conn: socket.socket) -> None:
         if self.req["arg"] == "store":
             path, digest = self.make(self.kind)
             try:
@@ -209,7 +212,7 @@ class Worker:
                     raise
                 conn.sendall(block)
 
-    def job(self):
+    def job(self) -> Payload:
         generation, stamp = self.req["job"].split(":")
         with self.tasks.connect() as db:
             row = db.execute("SELECT * FROM jobs WHERE generation=? AND stamp=? AND uid=?",
@@ -226,10 +229,10 @@ class Worker:
         return dict(row)
 
     @staticmethod
-    def job_id(job):
+    def job_id(job: Payload) -> str:
         return job["generation"] + ":" + str(job["stamp"])
 
-    def schedule(self):
+    def schedule(self) -> Payload:
         op, kind, arg = self.op, self.kind, self.req["arg"]
         if op == "due":
             ids = telegram_store.configured_ids(self.base)
@@ -270,7 +273,7 @@ class Worker:
             period, stamp = j["period"], j["stamp"]
         return dict(text=az_reports.report(self.tasks, period, stamp, root=self.root, view=message_format))
 
-    def guide(self):
+    def guide(self) -> Payload:
         records, missing = json.loads(self.req["arg"], object_pairs_hook=unique_fields)
         require(type(records) is dict and records.keys() <= ARCHIVES and type(missing) is list)
         require(len(missing) <= 2 and set(missing) <= ARCHIVES)
@@ -279,11 +282,11 @@ class Worker:
             restore_guide.validate(k, *item)
         return dict(text=restore_guide.render(records, missing, versions(self.root)["text"]))
 
-    def clear_resume(self):
+    def clear_resume(self) -> None:
         self.resume.unlink(missing_ok=True)
         self.resume.with_suffix(".boot").unlink(missing_ok=True)
 
-    def restore(self, paths):
+    def restore(self, paths: dict[str, Path]) -> Payload:
         # The bot holds the Telegram upload. Every attempt gets a new root-owned
         # snapshot, and confirmation is bound to the exact bytes and preview.
         if self.kind == "resume":
@@ -309,7 +312,10 @@ class Worker:
         request = dict(kind=self.kind, delegation=self.delegation,
                        hashes={k:checksum(p) for k,p in originals.items()})
 
-        def prepare(root, intent, previous, authorize, directory):
+        def prepare(
+            root: Path, intent: Payload, previous: dict[str, str] | None, authorize: Authorize | None,
+            directory: Path | None,
+        ) -> Outcome:
             plans = {}
             for kind, path in paths.items():
                 cmd = core.plan_command(kind, path, self.bundle, LEGACY)
@@ -333,11 +339,17 @@ class Worker:
             if previous != plans:
                 raise core.RecoveryNotice("План изменился. Откройте восстановление заново.")
 
-            def check():
+            def check() -> None:
+                if authorize is None:
+                    raise PermissionError
                 authorize()
                 self.authorize()
 
+            from az_job_limits import delegation
             check()
+            if self.delegation is None:
+                raise PermissionError
+            role = delegation(self.uid, self.delegation)
             if "stock" in paths:
                 if self.kind == "both":
                     if self.resume.exists():
@@ -350,13 +362,14 @@ class Worker:
                 if self.kind == "both":
                     core.remember(self.resume, originals["hub"], self.boot)
                 check()
-                rc, _, _ = run(core.stock_command(self.bundle, digest, LOCK), timeout=30)
+                rc, _, _ = run(core.stock_command(self.bundle, digest, LOCK, role=role), timeout=30)
                 if rc:
                     raise core.RecoveryNotice("Запуск не подтверждён. Проверьте az-hub-stock-restore.timer перед повтором.")
             else:
                 cmd = (self.bundle("hub-backup","restore",paths["hub"],"--apply") if "hub" in paths else
                        [LEGACY, "restore", str(paths["awg"]), "--telegram"])
-                rc, _, _ = run(cmd, timeout=900)
+                check()
+                rc, _, _ = run(cmd, timeout=900, role=role)
                 if rc:
                     raise core.RecoveryNotice("Завершение не подтверждено. Проверьте Доктор и журнал до повтора.")
                 if self.kind == "resume":
@@ -364,10 +377,13 @@ class Worker:
             return dict(saved=True)
 
         if self.kind == "first":
-            return prepare(self.root, request, None, None, None)[0]
+            preview = prepare(self.root, request, None, None, None)
+            if not isinstance(preview, tuple):
+                raise ValueError
+            return preview[0]
         return confirmed(self.root, "archives", self.uid, request, self.req["token"], prepare)
 
-    def execute(self, conn):
+    def execute(self, conn: socket.socket) -> None:
         paths = {}
         with tempfile.TemporaryDirectory(prefix="az-recovery-") as tmp:
             self.tmp = Path(tmp)
@@ -402,7 +418,7 @@ class Worker:
             core.send_header(conn, dict(result, stamp=self.stamp))
 
 
-def serve(conn, uid, root=Path("/")):
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
     if conn.family != socket.AF_UNIX or uid <= 0:
         return
     _, peer, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))

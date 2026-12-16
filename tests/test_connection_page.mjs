@@ -312,3 +312,40 @@ routes.language.onclick()
 assert.equal(routes.firmware.value,'2')
 assert.equal(routes.routerProfiles.children[3].children[2].textContent,'Download .conf')
 console.log('Keenetic / Netcraze firmware and router grants OK')
+
+const matrix=render({bundles:[
+ {...wgRouter('wg','wg','1'),routers:{mikrotik:'d'.repeat(64),'mikrotik-routes':'7'.repeat(64),openwrt:'e'.repeat(64),tplink:'f'.repeat(64)}},
+ {...wgRouter('awg','3.1','2'),routers:{openwrt:'a'.repeat(64),tplink:'a'.repeat(64)}},
+ {...wgRouter('awg','2.0','3'),mode:'vpn',routers:{openwrt:'b'.repeat(64)}},
+ {...wgRouter('am','1.5','4'),qr:false,routers:{openwrt:'c'.repeat(64)}},
+ {format:'ovpn',mode:'vpn',file:'normal',label:'VPN',routers:{tplink:'9'.repeat(64),mikrotik:'8'.repeat(64)}}
+]})
+matrix.device.value='router'
+matrix.device.onchange()
+assert.deepEqual(Array.from(matrix.vendor.children,o=>o.value),['Keenetic / Netcraze','MikroTik / RouterOS','OpenWrt','TP-Link'])
+const switchVendor=name=>{matrix.vendor.value=name;matrix.vendor.onchange()}
+const files=()=>Array.from(matrix.routerProfiles.children,c=>c.children[2].href.slice(base.length))
+switchVendor('OpenWrt')
+assert.deepEqual(files(),['e'.repeat(64)])
+assert.deepEqual(Array.from(matrix.firmware.children,o=>o.value),['0','2.0','3.1'])
+for(const [v,id] of [['2.0','b'],['3.1','a']]){
+ matrix.firmware.value=v
+ matrix.firmware.onchange()
+ assert.deepEqual(files(),['e'.repeat(64),id.repeat(64)])
+}
+matrix.language.onclick()
+assert.equal(matrix.firmware.value,'3.1')
+switchVendor('TP-Link')
+assert.equal(matrix.firmwareRow.hidden,true)
+assert.deepEqual(files(),['f'.repeat(64),'9'.repeat(64)])
+assert.equal(matrix.vendorOVPN.hidden,false)
+assert.equal(matrix.vendorFull.hidden,false)
+switchVendor('MikroTik / RouterOS')
+assert.deepEqual(files(),['d'.repeat(64),'8'.repeat(64)])
+assert.equal(matrix.routerProfiles.children[0].children[3].href,base+'7'.repeat(64))
+assert.equal(matrix.routerProfiles.children[1].children.length,3)
+switchVendor('OpenWrt')
+assert.equal(matrix.firmware.value,'0')
+assert.equal(matrix.vendorOVPN.hidden,true)
+assert.deepEqual(files(),['e'.repeat(64)])
+console.log('Router platform, firmware, authorization and download routing OK')

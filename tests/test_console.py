@@ -450,7 +450,8 @@ class Console(unittest.TestCase):
                 patch.object(pr,"job",return_value="OK") as launch:
             pr.stock(self.root)
             launch.assert_called_once()
-            self.assertEqual(launch.call_args.args[1][-1],str(base/"doall.sh"))
+            self.assertEqual(launch.call_args.args[1][-1],"--refresh-lists")
+            self.assertTrue(launch.call_args.args[1][-2].endswith("az_job_limits.py"))
         self.assertEqual((directory/"include-warp-hosts.txt").read_text(),"example.org\n")
         self.assertFalse((directory/"exclude-warp-hosts.txt").read_bytes())
 
@@ -630,7 +631,7 @@ class Console(unittest.TestCase):
                 patch.object(cards,"apply",return_value=None) as apply:
             cards.add_profile(self.root,card,did)
         choose.assert_called_once()
-        self.assertIn("OpenVPN UDP · роутер Keenetic / Netcraze",choose.call_args.args[1])
+        self.assertIn("OpenVPN UDP · роутер",choose.call_args.args[1])
         self.assertEqual(apply.call_args.args[2:4],("device-issue",did+" ovpn 3650 default"))
 
     def test_protocol_attachment_and_recheck(self):

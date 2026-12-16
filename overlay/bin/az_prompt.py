@@ -49,7 +49,7 @@ def field(label, default="", *, hint=""):
     return choice(label, default)
 
 
-def choice(label, default, *, toggle=False):
+def choice(label: str, default: str | int, *, toggle: bool = False) -> str:
     default = str(default)
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         return input(f"{label} [{default}] ").strip() or default

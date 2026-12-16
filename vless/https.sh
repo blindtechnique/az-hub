@@ -72,6 +72,9 @@ if ! command -v nginx >/dev/null || ! command -v certbot >/dev/null; then
     systemctl unmask --runtime nginx.service
     trap - EXIT
 fi
+if [[ -v AZ_HUB_JOB_ROLE ]]; then
+    python3 -IB "$(dirname "$0")/../overlay/bin/az_job_limits.py"
+fi
 if [[ -L $default && $(readlink "$default") == /etc/nginx/sites-available/default ]]; then
     mv "$default" "$state/default.original"
 fi
@@ -91,7 +94,10 @@ if ((page)); then
     install -d -m 700 "$state/guard"
     echo 'if (!-f /etc/systemd/system/az-vless-feed.socket) { return 404; }' | put "$state/guard/standalone.conf" 644
 fi
-render http | put "$http" 644
+# Leave the exact pre-guide site for page_setup's transactional migration.
+if [[ ! -f $http || -L $http ]] || ! render http | grep -vF '    include /opt/az-hub-page/[r]eading.conf;' | cmp -s - "$http"; then
+    render http | put "$http" 644
+fi
 nginx -t
 systemctl enable --now nginx
 systemctl reload nginx

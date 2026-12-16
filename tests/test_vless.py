@@ -73,6 +73,101 @@ class Profiles(unittest.TestCase):
         self.c = fixture()
         self.u = self.c["users"]["alice"]
 
+    def test_contract_missing_value_keeps_access(self):
+        before = json.dumps(self.c, sort_keys=True)
+        for action in ("renew", "quota", "transport", "page-policy"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                m.change_access(self.c, "alice", action, None, 0)
+        self.assertEqual(json.dumps(self.c, sort_keys=True), before)
+
+    def test_contract_installation_and_restore_plan(self):
+        plan = m.management_plan
+        args = m.parser().parse_args(["install", "--host", "edge.example", "--download",
+            "--base", "https://sub.example/az/", "--primary", "tcp", "--update-hours", "12",
+            "--xhttp-port", "23456", "--xhttp-tls-port", "9443", "--plan"])
+        target = plan.installation(args)
+        self.assertEqual((target["port"], target["base"]), (443, "https://sub.example/az"))
+        report = {}
+        plan.describe(dict(self.c, **target), args, report)
+        self.assertEqual((report["update_hours"], report["tls_port"], report["xhttp_port"]), (12, 9443, 23456))
+        self.assertNotIn("users", report)
+        args.update_hours = 0
+        with self.assertRaises(ValueError):
+            plan.installation(args)
+        with tempfile.TemporaryDirectory() as td:
+            saved = Path(td)/"snapshot"
+            saved.write_bytes(m.encode(self.c))
+            args = m.parser().parse_args(["install", "--restore", str(saved), "--plan"])
+            self.assertEqual(plan.installation(args), self.c)
+            args.port = 12345
+            with self.assertRaises(ValueError):
+                plan.installation(args)
+
+    def test_contract_restore_keeps_usage_and_rejects_access_expansion(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stderr(io.StringIO()) as notices:
+            path = Path(td)/"backup"
+            args = m.parser().parse_args(["restore", str(path), "--active-only"])
+            saved = copy.deepcopy(self.c)
+            saved["users"]["bob"] = p.new_user()
+            user = self.c["users"]["alice"]
+            user["quota"] = m.meter("alice", 100, ("a"*32, {}))
+            saved["users"]["alice"]["quota"] = dict(user["quota"])
+            user["quota"]["up"] = 70
+            path.write_bytes(m.encode(saved))
+            filtered = m.prepare_snapshot(self.c, args)
+            self.assertEqual(list(filtered["users"]), ["alice"])
+            self.assertEqual(filtered["users"]["alice"]["quota"]["up"], 70)
+            self.assertNotIn("warning", m.review_restore(self.c, filtered, args))
+            args.active_only = False
+            restored = m.prepare_snapshot(self.c, args)
+            with self.assertRaisesRegex(ValueError, "plan"):
+                m.review_restore(self.c, restored, args)
+            args.plan = True
+            self.assertEqual(m.review_restore(self.c, restored, args)["grant_or_restore"], ["bob"])
+            self.assertNotIn(user["token"], notices.getvalue())
+            self.assertNotIn(user["vpn"], notices.getvalue())
+
+    def test_contract_settings_plan_keeps_previous_ports(self):
+        plan = m.management_plan
+        with (patch.object(plan.page_style, "check_shared"), patch.object(n, "discover", return_value=[]),
+              patch.object(https, "plan", return_value=("https://sub.example:9443/az", None, None, [443,9443])),
+              patch.object(options, "certificate", return_value="OK")):
+            before = copy.deepcopy(self.c)
+            build = Mock()
+            def settings(*args):
+                return plan.settings(self.c, m.parser().parse_args(["settings", *args]), m.XR, build)
+            self.assertFalse(settings()[3])
+            self.assertEqual(settings("--certificate","status")[2]["certificate"], "OK")
+            target, port, report, changed = settings("--subscription-port","9443","--plan")
+            self.assertTrue(changed)
+            self.assertEqual(port, 9443)
+            self.assertEqual(target["base"], "https://sub.example:9443/az")
+            self.assertIn("443, 9443", report["notes"][0])
+            self.assertEqual(self.c, before)
+            build.assert_called_once()
+            with self.assertRaises(ValueError):
+                settings("--subscription-port", "9443", "--rotate-keys")
+
+    def test_contract_registry_rejects_conflicting_rules(self):
+        import hashlib
+        u = self.c["users"]["alice"]
+        ref = hashlib.sha256(json.dumps(["vless", [u["az"], u["vpn"]]], separators=(",", ":")).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            file = Path(td)/"registry"
+            def sync(*groups):
+                file.write_text(json.dumps(dict(version=1, groups=dict(enumerate(groups)))))
+                m.project_access(self.c, file)
+            group = dict(refs=[ref], budget=dict(limit=10, used=11))
+            sync(group)
+            self.assertTrue(u["hub_access"]["paused"])
+            sync(dict(refs=[ref]), dict(refs=[ref]))
+            self.assertTrue(u["hub_access"]["paused"])
+            sync(dict(refs=[ref], access=dict(paused=False,until=-1)))
+            self.assertTrue(u["hub_access"]["paused"])
+            group["budget"]["throttle"] = 2
+            sync(group)
+            self.assertNotIn("hub_access", u)
+
     def test_card_access_projection(self):
         import hashlib
         import tempfile
@@ -668,6 +763,25 @@ class Profiles(unittest.TestCase):
         user["legacy_links"] = {"happ-az": az.removeprefix("/happ-")}
         self.assertEqual(m.happ_az_path(config, user), az)
         self.assertNotIn(m.mobile_path(config, user, "happ"), (az, both))
+
+    def test_staged_manager_runs_without_source_checkout(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "stub"
+            binary.write_bytes(b"offline")
+            with patch.object(m, "CURRENT", Path(temp) / "tools/current"), \
+                    patch.object(m, "prepare_dns"), patch.object(m, "check_install_role"), \
+                    patch.object(m.net, "run") as run:
+                release = m.stage(binary, hashlib.sha256(binary.read_bytes()).hexdigest())
+                run.assert_called_once_with(release / "xray", "version")
+            subprocess.run([sys.executable, "-IB", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+import manage
+assert manage.parser().parse_args(["list", "--all"]).all
+assert manage.withdrawn({"users": {}}, {"users": {}}) == []
+assert callable(manage.review_restore) and callable(manage.restore_report)
+""", release], cwd=temp, check=True)
 
     def test_access_policy_ships_with_manager(self):
         self.assertIn("access_policy.py", m.FILES)
@@ -2172,6 +2286,113 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(m.CURRENT.readlink(), root/"release")
                 self.assertEqual(before, {f: f.read_bytes() for f in root.rglob("*") if f.is_file()})
                 self.assertNotIn("awg", str(system.call_args_list))
+
+    @contextlib.contextmanager
+    def request_unit_fixture(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = dict(ETC=root, STATE=root/"state", SERVER=root/"server", FEED=root/"feed",
+                         UNIT=root/"units", CURRENT=root/"current", CTL=root/"ctl")
+            paths["CURRENT"].symlink_to(root/"release")
+            paths["CTL"].symlink_to(paths["CURRENT"]/"manage.py")
+            paths["UNIT"].mkdir()
+            with (patch.multiple(m, **paths), patch.object(m, "system") as system,
+                  patch.object(n, "discover", return_value=[self.c["fake"]]),
+                  patch.object(n, "recover_speed"), patch.object(n, "healthy", return_value=True),
+                  patch.object(m, "hot_generation", return_value={"invocation":"current"}),
+                  patch.object(m, "path_check"), patch.object(m, "reconcile") as reconcile,
+                  patch.object(m, "reserve", side_effect=AssertionError("unexpected cold apply")),
+                  patch.object(m, "build", return_value={m.SERVER:b"{}", m.FEED:b"feed",m.STATE:b"state"})):
+                for name, text in units.units(self.c).items():
+                    (m.UNIT/name).write_text(text)
+                m.SERVER.write_bytes(b"{}")
+                m.FEED.write_bytes(b"feed")
+                m.STATE.write_bytes(b"state")
+                # Avoid touching any reserved network even in the hot path.
+                (root/"reserved.json").write_bytes(m.encode([self.c["az"], self.c["vpn"]]))
+                def apply(revoking=False):
+                    m._apply(self.c,self.c,None,False,False,True,revoking,root/"pending.json")
+                yield apply, system, reconcile
+
+    def test_request_unit_drift_and_retry_without_restarting_xray(self):
+        with self.request_unit_fixture() as (apply, system, reconcile):
+            marker = m.ETC/".request-units-reload"
+            names = ("az-vless-feed@.service","az-vless-sync.service")
+            for name in names:
+                (m.UNIT/name).write_bytes(b"outdated")
+            system.side_effect = [ValueError("reload"), None]
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                apply()
+            self.assertIn("следующей синхронизации",log.getvalue())
+            self.assertTrue(marker.exists())
+            for name in names:
+                self.assertEqual((m.UNIT/name).read_text(),units.units(self.c)[name])
+            apply()
+            self.assertFalse(marker.exists())
+            apply()
+            self.assertEqual(reconcile.call_count,3)
+            self.assertEqual([x.args for x in system.call_args_list],[("daemon-reload",)]*2)
+
+    def test_request_unit_partial_write_retries_without_restart(self):
+        with self.request_unit_fixture() as (apply, system, _):
+            names = ("az-vless-feed@.service", "az-vless-sync.service")
+            for name in names:
+                (m.UNIT/name).write_bytes(b"old")
+            write = m.write
+            touched = []
+            def fail_second(path, *args):
+                if path.parent == m.UNIT:
+                    touched.append(path)
+                    if len(touched) == 2:
+                        raise OSError("disk full")
+                write(path, *args)
+            with patch.object(m, "write", side_effect=fail_second), contextlib.redirect_stderr(io.StringIO()):
+                apply()
+            system.assert_not_called()
+            self.assertEqual(len(touched), 2)
+            self.assertEqual(touched[1].read_bytes(), b"old")
+            apply()
+            for name in names:
+                self.assertEqual((m.UNIT/name).read_text(), units.units(self.c)[name])
+            system.assert_called_once_with("daemon-reload")
+
+    def test_request_unit_with_membership_change_publishes_first(self):
+        for fail in (True, False):
+            with self.subTest(fail=fail), self.request_unit_fixture() as (apply, system, reconcile):
+                path = m.UNIT/"az-vless-feed@.service"
+                path.write_bytes(b"old")
+                m.SERVER.write_bytes(b'{"changed":true}')
+                def verify_order(server):
+                    system.assert_not_called()
+                    self.assertEqual(path.read_bytes(), b"old")
+                    if fail:
+                        raise ValueError("ACL failed")
+                reconcile.side_effect = verify_order
+                with (patch.object(m, "check") as check, patch.object(m, "checkpoint_traffic"),
+                      patch.object(m, "generation", return_value={"invocation":"current"}),
+                      patch.object(m, "serving", return_value=True)):
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "ACL failed"):
+                            apply(revoking=True)
+                        system.assert_not_called()
+                    else:
+                        apply(revoking=True)
+                        system.assert_called_once_with("daemon-reload")
+                    check.assert_called_once()
+                    reconcile.assert_called_once_with({})
+                    self.assertEqual((m.ETC/"pending.json").exists(), fail)
+
+    def test_request_unit_never_masks_core_or_network_changes(self):
+        with self.request_unit_fixture() as (apply, system, _):
+            (m.UNIT/"az-vless-feed@.service").write_bytes(b"old")
+            for name in ("az-vless.service","az-vless-net.service",units.DNS,"az-vless-feed.socket"):
+                path = m.UNIT/name
+                old = path.read_bytes()
+                path.write_bytes(old+b"\n# changed\n")
+                with self.subTest(name=name), self.assertRaisesRegex(AssertionError,"cold apply"):
+                    apply()
+                path.write_bytes(old)
+            system.assert_not_called()
 
     def test_failed_sync_stops_only_module(self):
         with (patch.object(m, "read", side_effect=ValueError("drift")), patch.object(m, "system") as system,

@@ -41,6 +41,21 @@ class Limits(unittest.TestCase):
         db.execute("CREATE TABLE totals(pubkey TEXT,rx_life INT,tx_life INT)")
         db.close()
 
+    def test_preview_and_commit_replies_are_not_interchangeable(self):
+        def confirm(token, handler):
+            return writer.confirmed(self.root, "limits", 43, dict(op="access", key=self.key),
+                                    token, handler)
+        with self.assertRaises(ValueError):
+            confirm("", lambda *args: {"saved": True})
+        channel = self.root/"run/az-hub/limits/43"
+        self.assertFalse(channel.exists())
+        ticket = confirm("", lambda *args: ({"preview": True}, "private"))["confirm"]
+        with self.assertRaises(ValueError):
+            confirm(ticket, lambda *args: ({"preview": True}, "private"))
+        self.assertFalse(channel.exists())
+        with self.assertRaises(FileNotFoundError):
+            confirm(ticket, lambda *args: {"saved": True})
+
     def acl(self, ids):
         temp = self.env.with_suffix(".new")
         temp.write_text(f'AWG_BOT_TOKEN=secret-test\nAWG_BOT_ADMINS="{ids}"\n')

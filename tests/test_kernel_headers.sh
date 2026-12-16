@@ -14,8 +14,12 @@ uname() { echo 6.8.0-90-generic; }
 dpkg() { echo amd64; }
 dpkg-query() { [[ $* == *linux-image-* ]] && echo "${images:-}"; }
 apt-get() { echo "$*" >>"$work/packages"; [[ $* != *"${fail:-NO_MATCH}"* ]]; }
-OVERLAY="$work/overlay"
+OVERLAY="$PWD/overlay"
 python3() {
+    if [[ "$2" == "$OVERLAY/bin/az_install_checks.py" ]]; then
+        command python3 "$@"
+        return
+    fi
     [[ "$1" == -IB && "$2" == "$OVERLAY/bin/az_kmod.py" && "$3" == --prepare && "$4" == "$next" ]] || exit 1
     [[ -f "$work/built" ]]
 }

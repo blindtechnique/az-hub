@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from typing import Any, Callable
 import pwd
 import re
 import secrets
@@ -15,8 +16,14 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients
 import az_approval
-from az_bot_reader import fields, grant, serve_request, unique_fields
+from az_bot_reader import Payload, fields, grant, serve_request, unique_fields
 
+
+Authorize = Callable[[], None]
+# A preview returns a public reply and private state for the one-use ticket.
+# Applying the ticket returns only the public reply.
+Outcome = Payload | tuple[Payload, object]
+Handler = Callable[[Path, Payload, Any, Authorize | None, Path], Outcome]
 
 MAX_REQUEST = 512
 ARGUMENTS = {
@@ -26,7 +33,7 @@ ARGUMENTS = {
 }
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, dict[str, str], str]:
     if not 0 < len(raw) <= MAX_REQUEST:
         raise ValueError
     req = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
@@ -42,7 +49,7 @@ def decode(raw):
     return actor, req, token
 
 
-def preview(op, plan):
+def preview(op: str, plan: Payload) -> Payload:
     if op == "budget":
         return fields(plan, "limit used exhausted slowed throttle period base_limit next_reset remaining")
     if op == "speed":
@@ -56,7 +63,7 @@ def preview(op, plan):
     return out
 
 
-def wake_limited(directory):
+def wake_limited(directory: Path) -> None:
     # The access timer also starts the oneshot every 10s. Leave room in
     # systemd's start window for that tick and independent CLI operations.
     with (directory / "wake").open("a+") as stream:
@@ -72,12 +79,14 @@ def wake_limited(directory):
         stream.write(" ".join(map(str, recent + [now])))
 
 
-def change(root, raw):
+def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
     return confirmed(root, "limits", actor, request, token, limits_request)
 
 
-def limits_request(root, request, confirm, authorize, directory):
+def limits_request(
+    root: Path, request: Payload, confirm: str, authorize: Authorize | None, directory: Path,
+) -> Outcome:
     if not confirm:
         plan = az_clients.request(root, **request)
         return preview(request["op"], plan), plan["confirm"]
@@ -88,7 +97,10 @@ def limits_request(root, request, confirm, authorize, directory):
     return dict(saved=True, id=request["key"])
 
 
-def confirmed(root, namespace, actor, request, token, handler, *, alternative=None, ttl=120):
+def confirmed(
+    root: Path, namespace: str, actor: int, request: Payload, token: str, handler: Handler, *,
+    alternative: tuple[str, str] | None = None, ttl: int = 120,
+) -> Payload:
     """The endpoint chooses the namespace and handler, never the caller."""
     epoch = grant(root, actor)
     directory = root / "run/az-hub" / namespace
@@ -104,11 +116,14 @@ def confirmed(root, namespace, actor, request, token, handler, *, alternative=No
         if grant(root, actor) != epoch:
             raise PermissionError
         if not token:
-            result, digest = handler(root, request, "", None, directory)
+            preview_result = handler(root, request, "", None, directory)
+            if not isinstance(preview_result, tuple):
+                raise ValueError
+            result, digest = preview_result
             if grant(root, actor) != epoch:
                 raise PermissionError
             ticket = secrets.token_hex(32)
-            record = dict(ticket=ticket, request=request, epoch=epoch, deadline=time.monotonic() + ttl,
+            record: Payload = dict(ticket=ticket, request=request, epoch=epoch, deadline=time.monotonic() + ttl,
                           confirm=digest)
             # A single preview can offer two mutually exclusive actions. The
             # first approval consumes both tickets, including across processes.
@@ -133,7 +148,7 @@ def confirmed(root, namespace, actor, request, token, handler, *, alternative=No
             az_approval.check(root, record)
         path.unlink()
 
-        def authorize():
+        def authorize() -> None:
             if time.monotonic() >= record["deadline"] or grant(root, actor) != record["epoch"]:
                 raise PermissionError
 
@@ -144,7 +159,10 @@ def confirmed(root, namespace, actor, request, token, handler, *, alternative=No
         target = request.get("target") if namespace == "admin-roles" else request.get("key")
         with az_audit.action(root, actor, name, target, value=request.get("arg")):
             authorize()
-            return handler(root, request, choice["confirm"], authorize, directory)
+            applied = handler(root, request, choice["confirm"], authorize, directory)
+            if not isinstance(applied, dict):
+                raise ValueError
+            return applied
 
 
 # Only known operator-facing validation messages may cross the socket.
@@ -162,7 +180,7 @@ VALIDATION = frozenset({
 })
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     try:
         return change(root, raw)
     except ValueError as exc:
@@ -171,7 +189,7 @@ def respond(root, raw):
         raise
 
 
-def serve(conn, uid, root=Path("/")):
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
     serve_request(conn, uid, root, respond, MAX_REQUEST)
 
 

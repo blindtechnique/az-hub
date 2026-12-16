@@ -227,7 +227,8 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
         val = d.split(":")[2]
         logf = f"{log_dir}/az-patch-openvpn.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, "az-patch-openvpn",
-                                   ["bash", "/root/antizapret/patch-openvpn.sh", val], logf)
+                                   ["/usr/bin/python3", "-IB", "/opt/antizapret-awg/az_job_limits.py",
+                                    "--openvpn-patch", val], logf)
         if rc != 0:
             return await show(c, f"❌ {html.escape(err[:300])}", kb([back("azcfg:openvpn")]))
         return await watch_unit(c, "az-patch-openvpn", logf,

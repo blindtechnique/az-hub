@@ -188,6 +188,19 @@ class PageSetup(unittest.TestCase):
             deploy.assert_not_called()
             self.assertEqual(action.call_count, 1)
 
+    def test_acme_site_migration_requires_exact_legacy_template(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(p.https, "SITE", Path(td)/"az-tls.conf"):
+            path = Path(td)/"az-http.conf"
+            base = "https://test.example:443/connect"
+            new, old = p.http_sites("test.example")
+            self.assertNotEqual(new, old)
+            for data in (old + b"# custom", new, old.replace(b"test.example", b"other.example")):
+                path.write_bytes(data)
+                self.assertEqual(p.managed_http(base), {})
+            path.write_bytes(old)
+            self.assertEqual(p.managed_http(base), {path: new})
+            self.assertEqual(path.read_bytes(), old)
+
     def test_managed_upgrade_preserves_xhttp_and_custom_sites(self):
         for tls in (0,8443,9443):
             current = p.https.render("test.example",[8443,7443],tls,"10.20.0.2:14445")

@@ -10,7 +10,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from az_bot_limits import grant
-from az_bot_reader import features, serve_request, unique_fields
+from az_bot_reader import Payload, features, serve_request, unique_fields
 
 MAX_REQUEST = 1024
 DOCTOR = "/usr/local/bin/awg-doctor"
@@ -18,7 +18,7 @@ SELFTEST = "/opt/antizapret-awg/awg-selftest.py"
 DOMAIN = re.compile(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}")
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, str, str]:
     if not 0 < len(raw) <= MAX_REQUEST:
         raise ValueError
     req = json.loads(raw.decode(), object_pairs_hook=unique_fields)
@@ -37,7 +37,7 @@ def decode(raw):
     return actor, op, domain
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     actor, op, domain = decode(raw)
     epoch = grant(root, actor)
     meta = features(root)
@@ -78,6 +78,15 @@ def respond(root, raw):
               and c.get("status") in ("SECTION", "OK", "INFO", "WARN", "FAIL")]
     if not checks:
         raise ValueError
+    if op == "run" and proc.returncode == 0:
+        # Keep the interactive report available even if the notification
+        # snapshot cannot be written. Never publish a partial/deep report.
+        try:
+            sys.path.insert(0, str(HERE/"bot" if (HERE/"bot").is_dir() else HERE.parents[1]/"bot"))
+            import notify_sources
+            notify_sources.publish_doctor(root, data)
+        except (ImportError, OSError, ValueError):
+            print("Не удалось сохранить результат для уведомлений Доктора", file=sys.stderr)
     return dict(checks=checks, problems=data.get("problems") if type(data.get("problems")) is int else 0)
 
 

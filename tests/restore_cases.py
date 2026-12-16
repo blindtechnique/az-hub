@@ -20,8 +20,8 @@ class Restore(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.r = Path(tmp.name)
-        self.d = self.r / "dest"
-        self.e = self.r / "etc"
+        self.d = getattr(self, "hub_dest", self.r / "dest")
+        self.e = getattr(self, "hub_etc", self.r / "etc")
         self.s = self.e / "services.env"
         self.marker = self.e / ".restore-in-progress"
         self.file = self.r / "snapshot.tar.gz"
@@ -33,7 +33,7 @@ class Restore(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.r) + ":" + os.environ["PATH"],
                         AWG_LOCK=str(self.lock), LOG=str(self.log), ETC=str(self.e))
         for d in (self.d, self.e, self.az, self.knot, self.r / "obfuscation"):
-            d.mkdir()
+            d.mkdir(parents=True, exist_ok=True)
         for name in ("awg_archive.py", "awg_rollback.py", "az_bot_runtime.py", "awg_state.py", "awg-backup.sh", CLI):
             text = (BIN / name).read_text()
             if name == "awg_rollback.py":
@@ -45,6 +45,8 @@ class Restore(unittest.TestCase):
                              ("/etc/wireguard/ips", self.r / "ips")]:
                 text = text.replace(old, str(new))
             (self.d / name).write_text(text)
+        if AZ:
+            shutil.copyfile(BIN / "az_kmod.py", self.d / "az_kmod.py")
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
         (self.d / "awg-knot-view.sh").write_text("exit 0\n")

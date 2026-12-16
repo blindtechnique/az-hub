@@ -140,6 +140,12 @@ class Maintenance(unittest.TestCase):
             plan.assert_not_called()
             launch.assert_not_called()
 
+    def test_base_backup_preserves_only_contention_code(self):
+        for rc, expected in ((menu.os.EX_TEMPFAIL, menu.os.EX_TEMPFAIL), (1, 1), (2, 1)):
+            with self.subTest(rc=rc), patch.object(menu.os,"geteuid",return_value=0), \
+                    patch.object(tx, "backup", side_effect=menu.sp.CalledProcessError(rc,["backup"])):
+                self.assertEqual(menu.main(["base-backup"]),expected)
+
     def test_base_update_explicit_confirmation(self):
         import az_base_update as base
         setup = self.d / "setup"

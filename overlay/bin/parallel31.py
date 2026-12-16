@@ -188,18 +188,18 @@ def deploy(stack, dest, bindir):
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg_archive.py", "awg_rollback.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
+        "awg_archive.py", "awg_rollback.py", "az_kmod.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
         "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_clients.py", "az_share.py",
+        "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_clients.py", "az_share.py", "az_router.py",
         "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
         "client_testa.py",
-        "awg-doctor-deep.py",
+        "awg-doctor-deep.py", "awg-doctor-vless.py",
         "awg-knot-view.sh",
         "awg-reintegrate.sh",
         "awg2-verify-profile.py",
@@ -446,7 +446,7 @@ def refresh_client_tools(dest, stack):
             protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
     for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
-                 "awg-doctor-deep.py", "awg3-uapi.py", "client_testa.py"):
+                 "awg-doctor-deep.py", "awg-doctor-vless.py", "awg3-uapi.py", "client_testa.py"):
         source = ROOT / "bin" / name
         target = dest / name
         if not target.exists() or target.read_bytes() != source.read_bytes():

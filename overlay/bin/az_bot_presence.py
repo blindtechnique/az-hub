@@ -1,21 +1,26 @@
 """Read-only live indicators for the registry socket. No bot or Telegram imports."""
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import importlib.util
 import ipaddress
 import json
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable
 import re
 import subprocess
 import time
 
 import az_clients
 
+Payload = dict[str, Any]
+OpenVPN = tuple[list[Payload], bool]
+
 
 PROBE_BUDGET = 0.65
 MAX_SESSIONS = 8
 
 
-def public_ip(value):
+def public_ip(value: str) -> str:
     ip = ipaddress.ip_address(value)
     ip = getattr(ip, "ipv4_mapped", None) or ip
     if ip.is_global and not ip.is_multicast and "%" not in str(ip):
@@ -23,7 +28,7 @@ def public_ip(value):
     return ""
 
 
-def xray_online(email):
+def xray_online(email: str) -> Payload:
     # PID 1 joins the namespace before dropping privileges. Xray's loopback
     # firewall requires UID 0, but the query needs no capabilities or secrets.
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}@(az|vpn)", email):
@@ -52,12 +57,12 @@ def xray_online(email):
             return {}
         raise ValueError("Xray activity unavailable")
     data = json.loads(result.stdout)
-    if data.get("name") != f"user>>>{email}>>>online" or not isinstance(data.get("ips", {}), dict):
+    if not isinstance(data, dict) or data.get("name") != f"user>>>{email}>>>online" or not isinstance(data.get("ips", {}), dict):
         raise ValueError("Invalid activity response")
     return data.get("ips", {})
 
 
-def vless_current(name):
+def vless_current(name: str) -> Payload:
     # Reuse the installed parser, but never call online.client(): that path
     # updates last-seen and can initiate external geolocation requests.
     current = Path("/opt/antizapret-vless/current")
@@ -68,21 +73,24 @@ def vless_current(name):
     return online.current(xray_online, name)
 
 
-def online_module(path):
+def online_module(path: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location("az_vless_online", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("VLESS activity module unavailable")
     online = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(online)
     return online
 
 
-def openvpn_current():
+def openvpn_current() -> OpenVPN:
     import awg_stats
-    readable, missing = [], []
+    readable: list[str] = []
+    missing: list[str] = []
     rows = awg_stats.parse_openvpn_status(missing, readable=readable)
     return rows, bool(readable and not missing)
 
 
-def vless_result(data):
+def vless_result(data: Payload) -> Payload:
     if type(data["online"]) is not bool:
         raise ValueError
     live = []
@@ -95,12 +103,13 @@ def vless_result(data):
     return dict(online=data["online"], live=live, address_count=max(len(live), int(data["total"])))
 
 
-def openvpn_result(result, name):
+def openvpn_result(result: OpenVPN, name: str) -> Payload:
     rows, complete = result
     sessions = [r for r in rows if r["cn"] == name]
     if not sessions:
         return dict(online=False if complete else None, live=[])
-    visible, live = [], []
+    visible: list[list[str | int]] = []
+    live: list[Payload] = []
     for row in sessions[:MAX_SESSIONS]:
         ip = str(ipaddress.ip_address(row["ip"]))
         tunnel, since = str(row["tunnel"]), str(row["since"])
@@ -115,28 +124,28 @@ def openvpn_result(result, name):
                 session_down=sum(int(r["tx"]) for r in sessions), session_up=sum(int(r["rx"]) for r in sessions))
 
 
-def check_bindings(root, profiles):
+def check_bindings(root: Path, profiles: list[Payload]) -> set[str]:
     """Do not attach a reused common name to an archived or replaced credential."""
-    current = {}
+    current: dict[tuple[str, str], list[str]] = {}
     for row in az_clients.inspect(root)["records"]:
         if row["source"] in ("vless", "openvpn") and row.get("certificate_record", "V") == "V":
             current.setdefault((row["source"], row["name"]), []).append(row["ref"])
     return {p["ref"] for p in profiles if current.get((p["source"], p["name"])) == [p["ref"]]}
 
 
-def live_sources(root):
+def live_sources(root: Path) -> tuple[Callable[[], OpenVPN], Callable[[str], Payload]] | None:
     # Non-system inventories must never contact host management sockets or Xray.
     return (openvpn_current, vless_current) if root == Path("/") else None
 
 
-def probe(root, profiles):
+def probe(root: Path, profiles: list[Payload]) -> dict[str, Payload]:
     sources = live_sources(root)
     if not sources or not profiles:
         return {}
     results = {}
     pool = ThreadPoolExecutor(max_workers=3)
     try:
-        queries = {}
+        queries: dict[str, Future[Any]] = {}
         if any(p["service"] == "ovpn" for p in profiles):
             queries["ovpn"] = pool.submit(sources[0])
         for row in profiles:
@@ -163,7 +172,7 @@ def probe(root, profiles):
     return results
 
 
-def locations(root, ips):
+def locations(root: Path, ips: set[str]) -> dict[str, str]:
     # Only local files and existing cache entries. Never trigger an HTTPS query.
     if not ips or root != Path("/"):
         return {}
@@ -185,7 +194,7 @@ def locations(root, ips):
         return {}
 
 
-def attach(root, card, view):
+def attach(root: Path, card: Payload, view: Payload) -> Payload:
     profiles = [p for p in card["profiles"] if p["service"] in ("ovpn", "vless") and p["name"]
                 and p.get("certificate_record", "V") == "V"]
     try:
@@ -209,7 +218,7 @@ def attach(root, card, view):
         info["online"] = result.get("online")
         live = result.get("live", [])
         for item in live:
-            old = next((a for a in recent if a.get("ip") == item["ip"]), {})
+            old: Payload = next((a for a in recent if a.get("ip") == item["ip"]), {})
             item["location"] = geo.get(item["ip"]) or old.get("location", "")
             item["seen"] = int(now)
         info["recent"] = (live + [a for a in recent if not any(a["ip"] == i["ip"] for i in live)])[:5]

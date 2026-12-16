@@ -1,6 +1,8 @@
 """Telegram backup delivery and confirmed, two-stage recovery."""
 import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
+from typing import Any
 import html
 import json
 import os
@@ -44,6 +46,21 @@ def write_backup_part(source, target, size):
                 raise OSError("Incomplete archive")
             dst.write(block)
             size -= len(block)
+
+
+async def route_archive(c: Any, action: str, state: Any, *, bot: Any,
+                        menu: Callable[..., Awaitable[Any]], key_state: Any, isolated: bool,
+                        features: Callable[[], Mapping[str, Any]]) -> Any:
+    """Only isolated handlers accept password state and resumable recovery."""
+    await state.clear()
+    if action in BACKUP_ACTIONS or (isolated and action.startswith("archive:key")):
+        async with bot_jobs.activity(bot, c.message.chat.id):
+            if isolated:
+                return await menu(c, action, state=state, key_state=key_state)
+            return await menu(c, action)
+    if isolated:
+        return await menu(c, action, resumable=c.from_user.id in features()["resumable"])
+    return await menu(c, action)
 
 
 class BackupRestore:

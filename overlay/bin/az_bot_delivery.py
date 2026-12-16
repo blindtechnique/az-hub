@@ -3,6 +3,7 @@ import base64
 import io
 import json
 from pathlib import Path
+from typing import Any
 import pwd
 import re
 import socket
@@ -13,11 +14,13 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients as hub
 import az_share
+import az_router
 from az_bot_components import manager
-from az_bot_limits import confirmed, grant
-from az_bot_reader import fields, serve_request, unique_fields
+from az_bot_limits import Authorize, Outcome, confirmed, grant
+from az_bot_reader import Payload, fields, serve_request, unique_fields
 
 
+NO_VENDOR = "Нет совместимого файла. Проверьте протокол, UDP-профиль, DNS и маршруты сервера."
 NO_ROUTER_WG = "Нет совместимого файла для Keenetic / Netcraze. Проверьте версию AWG, DNS и маршруты. Обычная выдача доступна отдельно."
 NO_KEENETIC = "Проверьте штатный UDP-файл AntiZapret для этого профиля OpenVPN. Обычная выдача доступна отдельно."
 MAX_REQUEST = 7 * 1024 * 1024  # only for a base64-encoded icon, up to 5 MiB
@@ -35,7 +38,7 @@ TRANSPORTS = ("--tcp", "--xhttp", "--xhttp-tls")
 ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
 
 
-def require(ok):
+def require(ok: object) -> None:
     if not ok:
         raise ValueError
 
@@ -43,7 +46,7 @@ def require(ok):
 VLESS_CHANGES = {"rotate", "page-policy", "renew", "quota", "reset-quota", "transport"}
 
 
-def validate_change(op, arg):
+def validate_change(op: str, arg: str) -> None:
     if op in ("rotate", "reset-quota"):
         require(not arg)
     elif op == "page-policy":
@@ -60,7 +63,7 @@ def validate_change(op, arg):
         require(not (arg.startswith("vpn:") and arg.endswith(":on")))
 
 
-def flags(op, arg):
+def flags(op: str, arg: str) -> list[str]:
     # Match the entire invocation, including legacy buttons. No generic CLI proxy.
     args = json.loads(arg)
     require(type(args) is list and all(type(v) is str for v in args))
@@ -82,7 +85,7 @@ def flags(op, arg):
     return ([transport] if transport else []) + args
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, Payload, str]:
     require(0 < len(raw) <= MAX_REQUEST)
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     require(type(data) is dict and data.keys() == {"actor", "op", "key", "arg", "confirm"})
@@ -107,8 +110,12 @@ def decode(raw):
         if op == "files":
             svc, sep, variant = arg.partition(":")
             require(svc in ("vanilla", *hub.DEVICE_SERVICES) and svc != "vless")
-            require(not sep or variant == "keenetic" or arg == "vanilla:keenetic-vpn"
-                    or (variant == "mobile" and svc not in ("ovpn","vanilla")))
+            if variant.removesuffix("-vpn") in az_router.VENDORS:
+                require(not variant.endswith("-vpn") or svc == "vanilla")
+                require(svc in ("vanilla", "ovpn") or variant == "openwrt")
+            else:
+                require(not sep or variant == "keenetic" or arg == "vanilla:keenetic-vpn"
+                        or (variant == "mobile" and svc not in ("ovpn","vanilla")))
         elif op in VLESS_CHANGES:
             validate_change(op, arg)
         else:
@@ -125,7 +132,7 @@ def decode(raw):
     return actor, data, token
 
 
-def qr(text):
+def qr(text: str) -> str | None:
     try:
         import segno
         image = io.BytesIO()
@@ -135,13 +142,20 @@ def qr(text):
         return None  # The frontend can still render the approved payload.
 
 
-def vless(*args):
+def vless(*args: str) -> Payload | str | None:
     proc = subprocess.run(["/usr/local/bin/az-vless", *args], check=True, timeout=60, env=ENV,
                           stdin=subprocess.DEVNULL, capture_output=True)
     return json.loads(proc.stdout) if proc.stdout.strip() else None
 
 
-def current(root, name, svc):
+def vless_data(*args: str) -> Payload:
+    result = vless(*args)
+    if not isinstance(result, dict):
+        raise ValueError
+    return result
+
+
+def current(root: Path, name: str, svc: str) -> list[Payload]:
     inventory = hub.inspect(root)
     rows = [dict(r, service=svc) for r in inventory["records"] if r["name"] == name and hub.service(r) == svc
             and r.get("certificate_record", "V") == "V"]
@@ -150,29 +164,33 @@ def current(root, name, svc):
     return sorted(rows, key=lambda r: r["source"])
 
 
-def initial_vless(name):
+def initial_vless(name: str) -> Payload:
     for args in (("--app", "happ", "--access", "az"), ("--happ", "az")):
         try:
-            link = vless("subscriptions", name, *args).get("happ")
+            link = vless_data("subscriptions", name, *args).get("happ")
         except subprocess.CalledProcessError:
             continue
         if link:
             return dict(happ=link, qr=qr(link))
         break
-    data = vless("export", name)
+    data = vless_data("export", name)
     link = data.get("subscription")
     return dict(az=data["az"], subscription=link, qr=qr(link) if link else None)
 
 
-def export(root, op, key, arg):
+def export(root: Path, op: str, key: str, arg: str) -> Payload:
     svc, *refs = arg.split(":") if op in ("files", "first") else ["vless"]
     rows = current(root, key, svc)
     if op == "first":
         require(sorted(r["ref"][:20] for r in rows) == refs)
     if svc != "vless":
-        result = files(root, key, svc, rows, mobile=op == "files" and refs == ["mobile"],
+        variant = refs[0] if op == "files" and refs else ""
+        vendor = variant.removesuffix("-vpn")
+        result = files(root, key, svc, rows, vendor=vendor if vendor in az_router.VENDORS else "", mobile=op == "files" and refs == ["mobile"],
                        keenetic=op == "files" and refs in (["keenetic"], ["keenetic-vpn"]),
-                       full=refs == ["keenetic-vpn"] or svc.startswith("vpn"))
+                       full=variant.endswith("-vpn") or svc.startswith("vpn"))
+        if not result["files"] and vendor in az_router.VENDORS:
+            raise ValueError(NO_VENDOR)
         if not result["files"] and arg == "ovpn:keenetic":
             raise ValueError(NO_KEENETIC)
         if not result["files"] and op == "files" and refs in (["keenetic"], ["keenetic-vpn"]):
@@ -182,8 +200,7 @@ def export(root, op, key, arg):
         result = initial_vless(key)
     else:
         args = flags(op, arg)
-        result = vless(op, key, *args)
-        require(type(result) is dict)
+        result = vless_data(op, key, *args)
         if op == "subscriptions":
             names = (args[1],) if args[:1] == ["--app"] else (*APPS, "v2rayng-tun", "vpn")
             result = {k:result[k] for k in names if isinstance(result.get(k), str)}
@@ -195,7 +212,7 @@ def export(root, op, key, arg):
     return result
 
 
-def page(root, request, token, actor):
+def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
     op, key, arg = request["op"], request["key"], request["arg"]
     if op == "wg-policy":
         short, sep, policy = arg.partition(":")
@@ -211,7 +228,7 @@ def page(root, request, token, actor):
         require(not token)
         return hub.request(root, **request)
 
-    def perform(root, intent, digest, authorize, directory):
+    def perform(root: Path, intent: Payload, digest: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         result = hub.request(root, **intent, confirm=digest, authorize=authorize)
         if digest:
             require(result.get("saved") is True and result["id"] == key)
@@ -228,13 +245,15 @@ def page(root, request, token, actor):
                      alternative=("share-keep", "keep_confirm") if op == "share" else None)
 
 
-def vless_change(root, actor, request, token):
-    def perform(root, intent, digest, authorize, directory):
+def vless_change(root: Path, actor: int, request: Payload, token: str) -> Payload:
+    def perform(root: Path, intent: Payload, digest: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         if not digest:
             args = [intent["arg"]] if intent["arg"] else []
             nonce = vless("prepare", intent["op"], intent["key"], str(actor), *args)
-            require(re.fullmatch("[0-9a-f]{32}", nonce))
+            require(isinstance(nonce, str) and re.fullmatch("[0-9a-f]{32}", nonce))
             return {}, nonce
+        if authorize is None:
+            raise PermissionError
         authorize()
         vless("confirm", digest, str(actor))
         return {"saved": True}
@@ -242,16 +261,32 @@ def vless_change(root, actor, request, token):
     return confirmed(root, "delivery", actor, request, token, perform)
 
 
-def files(root, name, svc, rows, *, mobile=False, keenetic=False, full=False):
+def files(
+    root: Path, name: str, svc: str, rows: list[Payload], *, mobile: bool = False,
+    keenetic: bool = False, full: bool = False, vendor: str = "",
+) -> Payload:
     files = []
     for row in rows:
         formats, modes = az_share.formats(row)
         for mode in modes:
-            if keenetic and mode != ("vpn" if full else "az"):
+            if (keenetic or (vendor and svc != "ovpn")) and mode != ("vpn" if full else "az"):
                 continue
             for fmt in formats:
                 try:
                     _, raw, _ = az_share.source(root, row, fmt, mode, {})
+                    if vendor:
+                        version = {"wg": "wg", "am": "1.5", "ovpn": "ovpn"}.get(fmt, row.get("version", ""))
+                        if not az_router.compatible(vendor, version):
+                            continue
+                        config = az_share.router_files(root, row, fmt, mode, raw, only=vendor)[vendor]
+                        files.append(dict(mode=mode, fmt=fmt, text=config.decode(), vendor=vendor,
+                                          routerName=az_router.VENDORS[vendor], version=version,
+                                          firmware=az_router.hint(vendor, version, mode)))
+                        if vendor == "mikrotik" and fmt == "wg" and mode == "az":
+                            routes = az_router.mikrotik_routes(root, az_share.read, config)
+                            if routes:
+                                files.append(dict(mode=mode, fmt="routes", text=routes.decode()))
+                        continue
                     if keenetic and fmt in az_share.WG_FORMATS:
                         version, router = az_share.router_wg(row, fmt, mode, raw)
                         files.append(dict(mode=mode, fmt=fmt, text=router.decode(), routerWG=version,
@@ -281,14 +316,14 @@ def files(root, name, svc, rows, *, mobile=False, keenetic=False, full=False):
     return dict(files=files)
 
 
-def appearance(root, actor, request, token):
+def appearance(root: Path, actor: int, request: Payload, token: str) -> Payload:
     epoch = manager(root, actor)
 
-    def check():
+    def check() -> None:
         if manager(root, actor) != epoch:
             raise PermissionError
 
-    def call(**params):
+    def call(**params: object) -> Payload:
         check()
         bundle = root / hub.STORE.parent / "components.pyz"
         proc = subprocess.run(["/usr/bin/python3", "-IB", str(bundle)], env=ENV, check=True, timeout=40,
@@ -305,12 +340,14 @@ def appearance(root, actor, request, token):
         require(not token)
         return call(value=value) if request["op"] == "icon" else call()
 
-    def perform(root, intent, digest, authorize, directory):
+    def perform(root: Path, intent: Payload, digest: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         params = dict(key=key, value=json.loads(value) if key == "reset" else value)
         if not digest:
             data = call(**params)
             revision = data.pop("revision")
             return data, revision
+        if authorize is None:
+            raise PermissionError
         authorize()
         return call(**params, apply=True, revision=digest)
 
@@ -320,7 +357,7 @@ def appearance(root, actor, request, token):
     return result
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
     epoch = grant(root, actor)
     op = request["op"]
@@ -349,13 +386,13 @@ def respond(root, raw):
     return result
 
 
-def public_reply(root, raw):
+def public_reply(root: Path, raw: bytes) -> Payload:
     try:
         return respond(root, raw)
     except ValueError as exc:
         # Keep actionable validation errors, never CLI output, paths or secret URLs.
         if str(exc) in {
-            NO_KEENETIC, NO_ROUTER_WG,
+            NO_KEENETIC, NO_ROUTER_WG, NO_VENDOR,
             "Введите цвет в формате #2563EB.", "Нужна одна строка до 80 символов.",
             "Нужен обычный PNG, JPEG или WebP без анимации, до 16 мегапикселей.",
             "Для иконок установите python3-pil на сервере и повторите загрузку.",
@@ -370,7 +407,7 @@ def public_reply(root, raw):
         raise
 
 
-def serve(conn, uid, root=Path("/")):
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
     serve_request(conn, uid, root, public_reply, MAX_REQUEST)
 
 

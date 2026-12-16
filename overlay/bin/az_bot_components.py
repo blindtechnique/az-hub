@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from typing import Any, Callable
 import pwd
 import re
 import socket
@@ -15,8 +16,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE/"bot" if (HERE/"bot").is_dir() else HERE.parents[1]/"bot"))
 import hub_update
 import telegram_store
-from az_bot_limits import confirmed, grant
-from az_bot_reader import features, fields, serve_request, unique_fields
+from az_bot_limits import Authorize, Outcome, confirmed, grant
+from az_bot_reader import Payload, features, fields, serve_request, unique_fields
 
 MAX_REQUEST = 4096
 KINDS = {"awg2", "awg31", "vless", "page", "home"}
@@ -28,12 +29,12 @@ class Refused(ValueError):
     """Fixed operator-facing messages. Never return arbitrary subprocess output."""
 
 
-def require(ok):
+def require(ok: object) -> None:
     if not ok:
         raise ValueError
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, Payload]:
     require(0 < len(raw) <= MAX_REQUEST)
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     require(type(data) is dict)
@@ -56,7 +57,7 @@ def decode(raw):
     return actor, data
 
 
-def manager(root, actor):
+def manager(root: Path, actor: int) -> list[int]:
     """Check both the permanent owner and the exact generation of a delegation."""
     base = root/BASE
     epoch = grant(root, actor)
@@ -85,11 +86,29 @@ def manager(root, actor):
     return epoch
 
 
-def invoke(root, op, **args):
+def invoke(root: Path, op: str, **args: object) -> Payload:
     bundle = root/BASE/"components.pyz"
     require(bundle.is_file() and not bundle.is_symlink())
+    command = ["/usr/bin/python3", "-IB", str(bundle)]
+    if op == "plan" and args.get("kind") in ("awg2", "awg31", "vless"):
+        # nft list ruleset requires NET_ADMIN even for read-only NAT checks.
+        # Keep the broker and every other preview capability-free. The bundle
+        # only receives the validated plan on stdin and checks NAT again at apply.
+        command = [
+            "/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+            "--property=CapabilityBoundingSet=CAP_NET_ADMIN",
+            "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+            "--property=ProtectSystem=strict", "--property=ProtectHome=read-only",
+            "--property=InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow",
+            "--property=RestrictNamespaces=yes", "--property=PrivateDevices=yes",
+            "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
+            "--property=ProtectControlGroups=yes", "--property=ProtectKernelLogs=yes",
+            "--property=RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            "--property=UMask=0077", "--property=LimitCORE=0", "--property=RuntimeMaxSec=180",
+            "--property=TasksMax=48", "--property=MemoryMax=384M", "--", *command,
+        ]
     proc = subprocess.run(
-        ["/usr/bin/python3", "-IB", str(bundle)],
+        command,
         input=json.dumps(dict(op=op, **args)).encode(), check=True, capture_output=True,
         env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
         timeout=195 if op == "plan" else 45)
@@ -117,14 +136,14 @@ def invoke(root, op, **args):
     return result
 
 
-def present(root, kind):
+def present(root: Path, kind: str) -> bool:
     state = features(root)
     if kind == "awg31":
         return state["parallel31"] or state["third_version"] == "3.1"
     return state[kind]
 
 
-def home(root, enabled, saved, check):
+def home(root: Path, enabled: bool, saved: Any, check: Callable[[], None]) -> tuple[Payload, list[object]]:
     if not present(root, "home"):
         raise Refused("Сначала установите заглушку в разделе «Компоненты».")
     args = dict(key="public", value=enabled)
@@ -139,7 +158,7 @@ def home(root, enabled, saved, check):
     return result, stamp
 
 
-def view(root, kind):
+def view(root: Path, kind: str) -> Payload:
     state = features(root)
     if kind == "vless":
         require(state["vless"])
@@ -157,7 +176,7 @@ def view(root, kind):
     return vless_summary(json.loads(proc.stdout, object_pairs_hook=unique_fields))
 
 
-def vless_summary(data):
+def vless_summary(data: Payload) -> Payload:
     result = fields(data, "host port sni base xhttp_port primary tls_port shared_443 advertised_base "
                     "advertised_tls_port automatic_title sid_label old_ids reserve update_hours "
                     "public_key key_days next_keys sid_days next_rotation clients fingerprint "
@@ -171,12 +190,12 @@ def vless_summary(data):
     return result
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     actor, data = decode(raw)
     epoch = manager(root, actor)
     op = data["op"]
 
-    def check():
+    def check() -> None:
         if manager(root, actor) != epoch:
             raise PermissionError
 
@@ -197,8 +216,10 @@ def respond(root, raw):
     if op == "home":
         request["enabled"] = data["enabled"]
 
-    def perform(root, intent, saved, authorize, directory):
-        def approve():
+    def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
+        def approve() -> None:
+            if authorize is None:
+                raise PermissionError
             authorize()
             check()
 
@@ -219,7 +240,8 @@ def respond(root, raw):
         if any(saved[k] != v for k,v in canonical.items()):
             raise Refused("План изменился. Откройте его заново.")
         approve()
-        result = invoke(root, "start", issued=saved["issued"], **canonical)
+        from az_job_limits import delegation
+        result = invoke(root, "start", issued=saved["issued"], role=delegation(actor, epoch), **canonical)
         require(re.fullmatch("[a-f0-9]{20}",result["job"]))
         return dict(started=True)
 
@@ -228,14 +250,14 @@ def respond(root, raw):
     return result
 
 
-def reply(root, raw):
+def reply(root: Path, raw: bytes) -> Payload:
     try:
         return respond(root, raw)
     except Refused as exc:
         return dict(error="validation", message=str(exc))
 
 
-def serve(conn, uid, root=Path("/")):
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
     serve_request(conn, uid, root, reply, MAX_REQUEST)
 
 

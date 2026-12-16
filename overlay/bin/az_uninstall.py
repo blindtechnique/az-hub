@@ -177,7 +177,7 @@ class Plan:
         else:
             self.add(speed.HOOK)
         self.unit(speed.UNIT + ".socket", speed.LISTENER, speed.OLD_LISTENER)
-        self.unit(speed.UNIT + "@.service", speed.WORKER)
+        self.unit(speed.UNIT + "@.service", speed.WORKER, speed.OLD_WORKER)
 
     def exports(self, folder, service, server):
         """Retire only exports belonging to this server and one of its peers."""
@@ -307,7 +307,7 @@ class Plan:
                 self.add(page.page_style.FRONT, front)
             self.add(page.BASE)
             self.add(page.https.SITE.with_name("az-http.conf"),
-                     (SRC / "vless/subscription-http.conf.in").read_text().replace("HOST_NAME", host))
+                     *page.http_sites(host))
             self.add(page.LOCATION, (SRC / "vless/page-nginx.conf").read_bytes() + b"\n" +
                      (SRC / "vless/home-nginx.conf").read_bytes())
             self.add(page.BASE.parent / "guard/standalone.conf",
@@ -346,7 +346,7 @@ class Plan:
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or (DEST / ".layer-rev").is_file()
                 or str(SYSTEM / "awg-bot.service") in self.files):
             for name in ("az_clients", "az_access", "az_quota", "az_speed", "az_queues",
-                         "az_ovpn_speed", "az_vless_speed", "az_share"):
+                         "az_ovpn_speed", "az_vless_speed", "az_share", "az_router"):
                 path = DEST / (name + ".py")
                 source = SRC / "overlay/bin" / path.name
                 if path.is_file() and path.read_bytes() == source.read_bytes():

@@ -726,16 +726,27 @@ def apply(folder, etc, dest, args, *, finish=None):
         previous_pki.rename(PKI)
     marker = etc / ".restore-in-progress"
     vault = Path(tempfile.mkdtemp(prefix=".before-restore-", dir=dest))
+    guard = getattr(args, "restore_guard", None)
     undo = []
     for i, (_, dst) in enumerate(items):
         saved = None
         if dst.exists():
             saved = vault / str(i)
-            copy(dst, saved)
+            if guard:
+                from az_restore_guard import clone
+                clone(dst, saved)
+            else:
+                copy(dst, saved)
         undo.append((saved, dst))
     atomic(vault / "paths.json", json.dumps([[p.name if p else None, str(d)] for p, d in undo]).encode())
     log(f"Предыдущее состояние и исключённые файлы сохранены в {vault}")
-    atomic(marker, f"MARK_STARTED={int(time.time())}\nMARK_ARCHIVE={shlex.quote(str(args.file))}\n".encode())
+    note = f"MARK_STARTED={int(time.time())}\nMARK_ARCHIVE={shlex.quote(str(args.file))}\n".encode()
+    if guard:
+        from az_restore_guard import write
+        guard.arm_awg(vault, undo, note)
+        write(marker, note)
+    else:
+        atomic(marker, note)
     applied = 0
     touched = []
     def status(unit, query):
@@ -743,10 +754,18 @@ def apply(folder, etc, dest, args, *, finish=None):
     def remember(unit):
         touched.append((unit, status(unit, "is-enabled"), status(unit, "is-active")))
     try:
+        # Legacy CLI installations may contain only the standalone archive tools.
+        def check_manager():
+            if "AZ_HUB_JOB_ROLE" in os.environ:
+                import az_job_limits
+                az_job_limits.check_manager()
+
+        check_manager()
         for unit in retired:
             remember(unit)
             run("systemctl", "disable", "--now", unit)
         for src, dst in items:
+            check_manager()
             applied += 1
             replace(src, dst)
         for unit, _, _, _ in services.values():
@@ -758,6 +777,7 @@ def apply(folder, etc, dest, args, *, finish=None):
             restart_extra(plan)
         for iface, (_, port, _, _) in services.items():
             verify_live(etc, iface, port)
+        check_manager()
         if finish is not None:
             finish()
     except BaseException:
@@ -776,14 +796,20 @@ def apply(folder, etc, dest, args, *, finish=None):
             for iface, (unit, port, _, _) in services.items():
                 if status(unit, "is-active"):
                     verify_live(etc, iface, port)
-            marker.unlink()
+            if guard:
+                guard.commit_awg(undo)
+            else:
+                marker.unlink()
         if touched and not getattr(args, "hub_only", False):
             try:
                 restart_extra(local)
             except (ValueError, OSError, subprocess.CalledProcessError):
                 log("Проверьте восстановление OpenVPN, DNS и маршрутов вручную.")
         raise
-    marker.unlink()
+    if guard:
+        guard.commit_awg(items)
+    else:
+        marker.unlink()
     if args.restore_bot:
         log("bot.env восстановлен. Проверьте токен и администраторов, затем перезапустите awg-bot.")
     log("Восстановление завершено. Проверьте awg-doctor.")

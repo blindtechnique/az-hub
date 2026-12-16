@@ -1,11 +1,12 @@
 """Scheduling for operations that share server locks or export files."""
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError
 
 
 maintenance = asyncio.Lock()
@@ -14,7 +15,7 @@ ACTIVITY_DELAY = 1.0
 ACTIVITY_INTERVAL = 4.0
 
 
-CARD_INTERVAL = 5.0
+CARD_INTERVAL = 3.0
 CARD_WINDOW = 60.0
 
 
@@ -51,6 +52,30 @@ def current_visit(allowed=None):
     return visit is None or (_visits.get(visit.uid) is visit and (allowed is None or allowed(visit.uid)))
 
 
+async def edit_screen(message, text, markup, allowed):
+    """Retry the exact same edit once. Never rerun the handler or resend a message."""
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(0.5)
+            if not current_visit(allowed) or not allowed(message.chat.id):
+                return False
+        try:
+            await message.edit_text(text, parse_mode="HTML", reply_markup=markup,
+                                    disable_web_page_preview=True, request_timeout=8)
+            return True
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            if not attempt:
+                raise
+            # The first edit might already be visible. No fallback send.
+            break
+        except (TelegramNetworkError, TimeoutError):
+            continue
+    logging.getLogger(__name__).warning("Telegram не подтвердил обновление экрана")
+    return False
+
+
 def watch_card(message, text, read, allowed):
     """Keep the original grant and reader actor. Never send a replacement message."""
     visit = _visit.get()
@@ -68,12 +93,12 @@ def watch_card(message, text, read, allowed):
                     if not current_visit(allowed):
                         return
                     if body != previous:
-                        await message.edit_text(body, parse_mode="HTML", reply_markup=markup,
-                                                disable_web_page_preview=True)
+                        if not await edit_screen(message, body, markup, allowed):
+                            return
                         previous = body
         except Exception:  # noqa: BLE001
             # A timeout, revoked grant, missing card or Telegram error ends this visit.
-            # Do not retry an edit or expose private card data in error logs.
+            # Do not expose private card data in error logs.
             return
         finally:
             if current_visit():

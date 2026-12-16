@@ -197,17 +197,21 @@ def changes(home, content):
     return {**targets, home: content}
 
 
-def routes(*, private=False):
+def routes(*, private: bool = False) -> bytes:
     """Public pages only. A private entry socket terminates TLS for port 443."""
     guard = "" if private else "        if ($server_port != 443) { return 404; }\n"
     slugs = "|".join(STORIES)
-    blocks = []
+    # Named handling keeps the HTTP status, does not re-run the server's
+    # query/host guard and never embeds a request URI or a token in the page.
+    blocks = ["""    error_page 404 =404 @az_public_missing;
+    proxy_intercept_errors on;
+"""]
 
-    def location(match, action, *, icon=False):
+    def location(match: str, action: str, *, icon: bool = False, error: bool = False) -> None:
+        checks = "" if error else guard + "        if ($https != on) { return 404; }\n"
         mime = "image/svg+xml" if icon else "text/html"
         blocks.append(f"""    location {match} {{
-{guard}        if ($https != on) {{ return 404; }}
-        root /opt/az-hub-page;
+{checks}        root /opt/az-hub-page;
         limit_except GET {{ deny all; }}
         open_file_cache off;
         etag off;
@@ -223,9 +227,12 @@ def routes(*, private=False):
 """)
 
     location("= /favicon.svg", "try_files /public-icon.svg =404;", icon=True)
-    location("= /404.html", "internal; try_files /public-404.html =404;")
+    # Preserve the page handler's negative health probe, including when
+    # the landing page is disabled and try_files falls back to native 404.
+    location("@az_public_missing", """add_header X-AZ-Page $upstream_http_x_az_page always;
+        try_files /public-404.html =404;""", error=True)
     location(f'~ "^/read/(?<guide_slug>{slugs})/?$"',
-             "error_page 404 /404.html; try_files /public-$guide_slug.html =404;")
-    location("/read/", "error_page 404 /404.html; return 404;")
-    location("= /read", "error_page 404 /404.html; return 404;")
+             "try_files /public-$guide_slug.html =404;")
+    location("/read/", "return 404;")
+    location("= /read", "return 404;")
     return "".join(blocks).encode()

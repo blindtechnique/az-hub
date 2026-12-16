@@ -1,4 +1,5 @@
 """Local-only Telegram, SQLite, journal and client registry fixtures."""
+import asyncio
 import json
 from pathlib import Path
 import tempfile
@@ -83,6 +84,44 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertEqual(actions, {"azcfg:menu", "menu:main"})
                         self.assertFalse(any(bot.requires_manager(a) for a in home | actions))
+
+    async def test_doctor_toggle_and_navigation(self):
+        bot_updates.write_json(self.root/".bot-superadmins.json", dict(owner=42, ids=[77]))
+        for uid in (42,77):
+            self.assertIn("notify:set:doctor:0", await self.click(uid, "notify:server"))
+        self.assertIn("notify:set:doctor:1", await self.click(77, "notify:set:doctor:0"))
+        self.assertIn("notify:set:doctor:0", await self.click(42, "notify:server"))
+        self.assertFalse(await self.click(99, "notify:set:doctor:0"))
+        await notices.send_notice(self.api, 42, 42, "doctor", "", "Ошибка")
+        self.assertEqual(self.api.send_message.await_args.kwargs["reply_markup"][0][0][1], "doctor:run")
+
+    async def test_doctor_background_no_fallback_or_deep_checks(self):
+        import bot_admins
+        import registry_reader
+        with patch.object(registry_reader, "isolated", return_value=True), \
+                patch.object(bot_admins, "exchange", return_value={"enabled":False}) as admin, \
+                patch.object(registry_reader, "exchange") as run, \
+                patch.object(notices.subprocess, "run") as local:
+            notices.monitor_once(42, self.admins)
+            run.assert_not_called()
+            admin.return_value = {"enabled":True}
+            notices.monitor_once(42, self.admins)
+            run.assert_called_once_with("/run/az-hub-bot-ipc/doctor.sock",
+                                        dict(actor=42, op="run", domain=""), 255)
+            run.side_effect = OSError
+            with self.assertRaises(OSError):
+                notices.monitor_once(42, self.admins)
+            local.assert_not_called()
+
+    async def test_doctor_loop_skips_busy_cycle_then_resumes(self):
+        import bot_jobs
+        with patch.object(notices.asyncio, "sleep", side_effect=[None, None, asyncio.CancelledError]) as wait, \
+                patch.object(bot_jobs.maintenance, "locked", side_effect=[True, False]), \
+                patch.object(bot_jobs, "diagnose", new_callable=AsyncMock) as run:
+            with self.assertRaises(asyncio.CancelledError):
+                await notices.doctor_loop(42, self.admins)
+            self.assertEqual([a.args[0] for a in wait.await_args_list], [60, 300, 300])
+            run.assert_awaited_once_with(notices.monitor_once, 42, self.admins)
 
     async def test_roles_and_revocation(self):
         owner = await self.click(42, "notify:menu")

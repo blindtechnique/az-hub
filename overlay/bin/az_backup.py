@@ -246,6 +246,8 @@ class Hub:
             log("AWG совпадает. Перезапуск не нужен.")
             return None
         log("При применении интерфейсы AWG переподключатся.")
+        from az_restore_guard import Guard
+        opts.restore_guard = Guard(self.root, "awg")
         return opts
 
     def vless_plan(self, data, args):
@@ -363,6 +365,19 @@ class Hub:
         if restricted and self.root == Path("/"):
             registry.access_module().wake()
 
+    def sample_restored_stats(self, database):
+        # We already own both the AWG and VLESS locks. Running quota-poll
+        # as a subprocess would deadlock and could write to the real DB.
+        if self.root != Path("/"):
+            return
+        import awg_stats
+        require(not awg_stats.poll(fast=True, staging=database),
+                "Не удалось сверить текущие счётчики OpenVPN")
+        if self.v.exists():
+            import manage
+            snapshot = manage.traffic_snapshot(manage.read(), *manage.quota_sample())
+            awg_stats.ingest_vless(snapshot, staging=database)
+
     def restore(self, stage, args):
         data = stage / "hub"
         if getattr(args, "map_host", None):
@@ -430,6 +445,8 @@ class Hub:
         if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode, saved_period)):
             log("Изменений нет.")
             return
+        from az_job_limits import check_manager
+        check_manager()
         before = stage.parent / "before"
         self.snapshot(before)
         log("Страховочная копия на сервере")
@@ -441,6 +458,7 @@ class Hub:
             os.environ.pop("BACKUP_PASS", None)
         try:
             with contextlib.ExitStack() as undo:
+                check_manager()
                 if saved_period:
                     period_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     atomic(period_file, saved_period + b"\n")
@@ -463,6 +481,7 @@ class Hub:
                 if vless:
                     import manage
                     restore, previous = vless
+                    check_manager()
                     restore.plan = False
                     expected = self.writer_state()
                     self.run_vless(manage.main, restore)
@@ -474,6 +493,7 @@ class Hub:
                                 "Во время запуска VLESS появилась статистика. Перезапись запрещена")
 
                 def finish():
+                    check_manager()
                     # Publish capabilities only after transport validation. Run inside AWG undo.
                     if transfer:
                         self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -484,7 +504,16 @@ class Hub:
                             undo.callback(self.remove_new_db)
                         if args.migrate:
                             reset_moved_counters(stats, stage / "amneziawg")
+                        elif args.recover_stats and not cards:
+                            groups = registry.load(self.reg)
+                            if any(g.get("budget", {}).get("limit") for g in groups.values()):
+                                adjusted = registry.quota_module().reconcile_restore(
+                                    self.root, groups, registry.inspect(self.root, with_peer_keys=True),
+                                    stats, self.sample_restored_stats)
+                                if adjusted:
+                                    log(f"Расход квоты сохранён. Профилей с поправкой счётчика — {adjusted}.")
                         db_copy(stats, self.db)
+                    check_manager()
                     if cards:
                         self.publish_cards(cards)
 
@@ -689,7 +718,9 @@ if __name__ == "__main__":
         execute(Hub(ROOT), args)
     except BackupBusy:
         print("Идёт другая операция. Повторите позже.", file=sys.stderr)
-        sys.exit(os.EX_TEMPFAIL if args.action == "backup" or getattr(args, "scheduled", False) else 1)
+        retryable = args.action == "backup" or (
+            args.action == "bundle" and (args.scheduled or args.for_update))
+        sys.exit(os.EX_TEMPFAIL if retryable else 1)
     except BlockingIOError:
         sys.exit("Идёт другая операция. Повторите позже.")
     except ValueError as exc:

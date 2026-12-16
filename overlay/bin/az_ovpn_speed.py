@@ -81,7 +81,7 @@ StandardInput=data
 StandardInputText=a {SOCKET} - - - - u:nobody:-w-
 ExecStartPost=/usr/bin/systemd-tmpfiles --create -
 ExecStartPost=/usr/bin/setpriv --reuid=nobody --regid=nogroup --clear-groups /usr/bin/test -w {SOCKET}""")
-WORKER = f"""[Unit]
+_WORKER_BASE = f"""[Unit]
 Description=AZ Hub OpenVPN speed event
 [Service]
 ExecStart=/usr/bin/python3 -IB {BASE}/az_ovpn_speed.py
@@ -92,8 +92,23 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/run
+"""
+OLD_WORKER = _WORKER_BASE + """ReadWritePaths=/run
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+RuntimeMaxSec=8
+"""
+# Queue ownership is shared with the reconciler and must survive an event process.
+WORKER = _WORKER_BASE + """RuntimeDirectory=az-hub/speed
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/az-hub-ovpn-speed
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+LimitCORE=0
+CapabilityBoundingSet=CAP_NET_ADMIN
 RuntimeMaxSec=8
 """
 
@@ -222,18 +237,22 @@ def configure(action, *, quiet=False):
                 raise ValueError("Чужая настройка " + str(path))
             files[path] = path.read_text()
     listener = SYSTEM / (UNIT + ".socket")
+    worker = SYSTEM / (UNIT + "@.service")
+    upgrade_worker = worker.is_file() and not worker.is_symlink() and worker.read_text() == OLD_WORKER
     migrate = listener.is_file() and not listener.is_symlink() and listener.read_text() == OLD_LISTENER
     for path, body in files.items():
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("Чужая настройка " + str(path))
         if not path.exists():
             continue
-        known = path.read_text() == body or old_hook(path) or (migrate and path == listener)
+        known = (path.read_text() == body or old_hook(path) or (migrate and path == listener)
+                 or (upgrade_worker and path == worker))
         if path.stat().st_uid or path.stat().st_mode & 0o022 or not known:
             raise ValueError("Чужая настройка " + str(path))
     if action == "enable":
         created = []
         replaced = False
+        worker_replaced = False
         unit = UNIT + ".socket"
         if migrate:
             def check_state(query):
@@ -253,6 +272,9 @@ def configure(action, *, quiet=False):
                     os.fchmod(f.fileno(), 0o755 if path == HOOK else 0o644)
             if previous is not None:
                 write_hook(CLIENT.encode())
+            if upgrade_worker:
+                write_managed(worker, WORKER.encode())
+                worker_replaced = True
             if migrate:
                 write_managed(listener, LISTENER.encode())
                 replaced = True
@@ -268,6 +290,9 @@ def configure(action, *, quiet=False):
         except Exception:
             if previous is not None:
                 write_hook(previous)
+            if worker_replaced:
+                write_managed(worker, OLD_WORKER.encode())
+                systemctl("daemon-reload")
             if replaced:
                 write_managed(listener, OLD_LISTENER.encode())
                 systemctl("daemon-reload")

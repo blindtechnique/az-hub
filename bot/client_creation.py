@@ -223,7 +223,7 @@ class CreationFlow:
         if device:
             installed = {k:v for k,v in installed.items() if k in ("vless","ovpn") or k in self.services}
             if "ovpn" in installed:
-                installed["ovpn"] = "OpenVPN UDP · роутер Keenetic / Netcraze"
+                installed["ovpn"] = "OpenVPN UDP · роутер"
         used = {r["service"] for other in data["clients"] for r in other["profiles"]
                 if r["name"] == name and r.get("certificate_record", "V") == "V"}
         available = {k:v for k,v in installed.items() if k not in used}

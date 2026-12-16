@@ -171,7 +171,10 @@ def openvpn(root):
         value = select(title, options)
         if value and ui.approve(title, [options[value], "Запустится штатный скрипт AntiZapret.",
                                         "Возможен короткий перерыв соединений OpenVPN."]):
-            note = job(unit, ["/bin/bash", str(base/script), value])
+            cmd = (["/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
+                    "--openvpn-patch", value] if unit == "az-patch-openvpn"
+                   else ["/bin/bash", str(base/script), value])
+            note = job(unit, cmd)
 
 
 LISTS = {"include-hosts":"Домены через туннель", "exclude-hosts":"Домены мимо туннеля",
@@ -294,7 +297,8 @@ def stock(root):
             ui.choose("Параметры AntiZapret", [], base_summary(root))
         elif ui.approve("Обновить списки", ["Штатный doall.sh скачает списки и применит правила."]):
             note = job("az-doall", ["/usr/bin/flock","-n","/run/az-hub-components.lock",
-                                    "/bin/bash",str(script)])
+                                    "/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
+                                    "--refresh-lists"])
 
 
 def list_value(key, text):

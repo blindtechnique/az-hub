@@ -17,6 +17,7 @@ InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
 PrivateTmp=yes
 ProtectHome=tmpfs
 BindReadOnlyPaths=-/root/antizapret/client
+BindReadOnlyPaths=-/root/antizapret/setup -/root/antizapret/result/mikrotik-wireguard-routes.txt -/root/antizapret/result/tp-link-openvpn-routes.txt
 ProtectSystem=strict
 RuntimeDirectory=az-vless-confirm
 RuntimeDirectoryMode=0700

@@ -81,19 +81,30 @@ else
 fi
 
 head_ "2. Предикаты установщика отвечают правдой"
-PRED="$(sed -n '/^RESERVED_PORTS=/p;/^check_new_udp_port()/,/^}$/p' install.sh)"
-# ss filters the requested source port itself. A failed query must stop setup.
+PRED="$(grep '^RESERVED_PORTS=' install.sh)"
+# Exercise the Python probe with a local ss fixture, including a failed query.
 check_udp() (
     set -euo pipefail
     eval "$PRED"
-    ss() {
-        case "$*" in
-            "-Huan sport = :51820") echo occupied ;;
-            "-Huan sport = :33333") return 0 ;;
-            *) return 1 ;;
-        esac
-    }
-    check_new_udp_port "$1"
+    mkdir -p "$WORK/probe"
+    cat > "$WORK/probe/ss" <<'STUB'
+#!/bin/bash
+case "$*" in
+    "-Huan sport = :51820") echo occupied ;;
+    "-Huan sport = :33333") exit 0 ;;
+    *) exit 1 ;;
+esac
+STUB
+    chmod +x "$WORK/probe/ss"
+    PATH="$WORK/probe:$PATH" PYTHONPATH=overlay/bin python3 -B - "$1" "$RESERVED_PORTS" <<'PY'
+import subprocess
+import sys
+import az_install
+try:
+    sys.exit(0 if az_install.udp(sys.argv[1], (), sys.argv[2].split()) else 1)
+except subprocess.SubprocessError:
+    sys.exit(2)
+PY
 )
 for pair in 53:1 51820:1 33333:0 33334:2; do
     rc=0
@@ -266,7 +277,9 @@ head_ "11. Проверка MTU стоит на вводе, а не на сох�
 # НЕЛЬЗЯ — оно приезжает в awg-obfuscation.sh на каждом прогоне, включая
 # --reapply: отказ сломал бы --update работающему серверу, а тихая подмена
 # поменяла бы ему MTU и MTU в клиентских конфигах.
-if grep -q '576' install.sh && grep -q '1500' install.sh; then
+if printf '3\n0\n1\n4\n575\n1501\n1288\n1\n' |
+    python3 -EBs overlay/bin/az_install_plan.py draft /dev/null 2 "" "" "" "" "" 1 1 0 "" 1 0 0 "" "" "" "" "" "" 2>/dev/null |
+    grep -xq 1288; then
     ok "установщик проверяет диапазон введённого MTU"
 else
     bad "в установщике нет диапазона MTU" "--mtu 60 снова доедет до генератора"

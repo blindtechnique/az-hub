@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from client_card import remaining_text
 from message_format import number, utc, volume as card_bytes
 
-from telegram_store import DEFAULT_REMAINING, allowed, threshold
+from telegram_store import DEFAULT_REMAINING, allowed, threshold, write_json
 
 DAY = 86400
 
@@ -264,6 +264,10 @@ def claim_event(tasks, uid, kind, key, stamp, queued, minimum=None):
         if queued and not db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=? AND stamp=?",
                                      (uid,kind,stamp)).rowcount:
             return False
+        if queued and kind == "doctor":
+            # The atomic queue deletion is the claim. Keep the active checks
+            # until a subsequent report clears them, including across restarts.
+            return True
         if queued:
             key = stamp
         if seen(db,uid,kind,key,stamp):
@@ -273,7 +277,134 @@ def claim_event(tasks, uid, kind, key, stamp, queued, minimum=None):
         return True
 
 
-def server_events(tasks, owner, now, managers=None):
+DOCTOR_INTERVAL = 300
+DOCTOR_SNAPSHOT = Path("run/az-hub/doctor-notices.json")
+# Only fixed titles cross the notification boundary. The original messages can
+# contain paths, changing counts, addresses, client names and repair commands.
+DOCTOR_SECTIONS = {
+    "Ванильный AntiZapret": "AntiZapret",
+    "Оборванные операции": "Незавершённые операции",
+    "План против диска": "Состав компонентов",
+    "Слой AmneziaWG 2.0 (kernel-модуль)": "AWG 2.0",
+    "Слой AmneziaWG 3.0 (userspace)": "AWG 3.0",
+    "Слой AmneziaWG 3.1 (userspace)": "AWG 3.1",
+    "Отдельный слой AmneziaWG 3.1": "AWG 3.1",
+    "Профиль обфускации": "Профиль AWG",
+    "DNS": "DNS", "VLESS Reality": "VLESS",
+}
+DOCTOR_REASONS = (
+    ("az-vless-entry.socket", "Общий вход"),
+    ("az-vless.service", "Служба Xray"),
+    ("az-vless-dns.service", "Служба DNS"),
+    ("az-vless-sync.timer", "Таймер синхронизации"),
+    ("az-vless-xhttp.socket", "Вход XHTTP"),
+    ("Проверка VLESS не пройдена", "Общая проверка"),
+    ("Неполная установка", "Комплектность установки"),
+    ("Нет ответа за", "Время ответа"),
+    ("IP forwarding", "Пересылка IP-пакетов"),
+    ("client.sh", "Скрипт управления клиентами"),
+    ("восстановление не доведено", "Восстановление"),
+    ("миграция", "Миграция"),
+    ("модуль amneziawg", "Модуль ядра"),
+    ("amneziawg-go", "Движок amneziawg-go"),
+    ("не активен", "Служба"),
+    ("отсутствует", "Интерфейс"),
+    ("не слушается", "Порт подключения"),
+    ("Fake IP", "Соединение через Fake IP"),
+    ("DNS", "Проверка DNS"),
+    ("Endpoint", "Адрес подключения"),
+    ("порт", "Настройки порта"),
+    ("подсет", "Подсеть"),
+    ("ключ", "Ключи"),
+    ("пиров", "Состав клиентов"),
+    ("профил", "Параметры профиля"),
+)
+
+
+DOCTOR_LABELS = {section + " · " + reason for section in (*DOCTOR_SECTIONS.values(), "AZ Hub")
+                 for reason in ("Проверка", *(label for _, label in DOCTOR_REASONS))}
+
+
+def publish_doctor(root, data):
+    """Only complete, ordinary reports can advance the last known state."""
+    if not isinstance(data, dict):
+        return
+    checks = data.get("checks")
+    if not isinstance(checks, list) or type(data.get("problems")) is not int:
+        return
+    section, failed, issues = "AZ Hub", 0, set()
+    complete = False
+    for row in checks:
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+            return
+        status, text = row.get("status"), row["text"]
+        if status == "SECTION":
+            section = DOCTOR_SECTIONS.get(text, "AZ Hub")
+            complete |= text == "VLESS Reality"
+        elif status == "FAIL":
+            # A failed subprobe gives us no reliable state of its services.
+            if text.startswith(("Нет ответа за ", "Не удалось прочитать диагностику VLESS",
+                                "Нет результата диагностики VLESS")):
+                return
+            failed += 1
+            reason = next((title for part, title in DOCTOR_REASONS if part in text), "Проверка")
+            issues.add(section + " · " + reason)
+        elif status not in ("OK", "INFO", "WARN"):
+            return
+    if not complete or data["problems"] != failed or not any(c["status"] in ("OK", "FAIL") for c in checks):
+        return
+    path = root / DOCTOR_SNAPSHOT
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_json(path, dict(time=int(time.time()), issues=sorted(issues)))
+
+
+def doctor_enabled(tasks, managers):
+    with tasks.connect() as db:
+        return any(allowed(db, uid, "doctor") for uid in managers)
+
+
+def doctor_events(db, recipients, now, root):
+    # Read the atomic snapshot inside the existing BEGIN IMMEDIATE transaction.
+    # An absent, stale or malformed sample never means recovery.
+    try:
+        sample = json.loads((root / DOCTOR_SNAPSHOT).read_bytes())
+        if not isinstance(sample, dict) or type(sample.get("time")) is not int:
+            return
+        if not 0 <= now - sample["time"] <= 2 * DOCTOR_INTERVAL:
+            return
+        values = sample.get("issues")
+        if not isinstance(values, list):
+            return
+        if any(not isinstance(v, str) or v not in DOCTOR_LABELS for v in values):
+            return
+    except (OSError, ValueError):
+        return
+    current = set(values)
+    for uid in recipients:
+        if not allowed(db, uid, "doctor"):
+            continue
+        previous = {r[0] for r in db.execute(
+            "SELECT entity FROM notice_seen WHERE uid=? AND kind='doctor'", (uid,))}
+        if current == previous:
+            continue
+        lines = []
+        for title, changes in (("🔴 Доктор · критические ошибки", current - previous),
+                               ("✅ Доктор · ошибки устранены", previous - current)):
+            if changes:
+                lines.append(title)
+                lines.extend("• " + label for label in sorted(changes)[:12])
+                if len(changes) > 12:
+                    lines.append(f"Ещё {len(changes)-12} · откройте диагностику")
+        if previous - current and current:
+            lines.append(f"Осталось проблемных проверок · {len(current)}")
+        lines.append(utc(sample["time"]))
+        queue(db, uid, "doctor", os.urandom(16).hex(), "\n".join(lines), now=now)
+        db.execute("DELETE FROM notice_seen WHERE uid=? AND kind='doctor'", (uid,))
+        db.executemany("INSERT INTO notice_seen VALUES (?, 'doctor', ?, 'active', ?)",
+                       ((uid, label, now) for label in current))
+
+
+def server_events(tasks, owner, now, managers=None, *, root=Path("/")):
     recipients = {owner} if managers is None else managers
     with tasks.connect() as db:
         state = {r["name"]:r["value"] for r in db.execute("SELECT * FROM notice_state")}
@@ -299,8 +430,9 @@ def server_events(tasks, owner, now, managers=None):
                 queue(db, uid, kind, stamp, body, now=now)
 
         db.execute("DELETE FROM notice_queue WHERE created<?", (now-DAY,))
-        db.execute("DELETE FROM notice_seen WHERE created<? AND kind NOT IN ('quota','warning')",
+        db.execute("DELETE FROM notice_seen WHERE created<? AND kind NOT IN ('quota','warning','doctor')",
                    (now-7*DAY,))
+        doctor_events(db, recipients, now, root)
         if state.get("boot",boot) != boot:
             broadcast("boot",boot,"🔄 Сервер перезагружен · " + utc(now))
         save("boot",boot)

@@ -26,7 +26,9 @@ from client_card import card_access as card_access, hub_profile, render_card
 from bot_keyboard import back, kb
 import client_groups
 import legacy_clients
-from backup_restore import BACKUP_ACTIONS, CHAT_COPIES, BackupRestore
+from backup_restore import BackupRestore, route_archive
+import client_routes
+from client_routes import late_navigation as late_navigation, requires_manager as requires_manager
 import bot_schedule
 import bot_notifications
 import bot_updates
@@ -61,7 +63,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from dialog_storage import DialogStorage
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup,
@@ -264,11 +266,9 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
     if stamp:
         text = f"{text}\n\n<i>обновлено {time.strftime('%H:%M:%S UTC', time.gmtime())}</i>"
     try:
-        await c.message.edit_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-        return c.message
-    except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc).lower():
+        if await bot_jobs.edit_screen(c.message, text, markup, is_admin):
             return c.message
+    except TelegramBadRequest:
         try:
             return await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         except Exception:  # noqa: BLE001
@@ -929,20 +929,20 @@ def installed_profiles():
     return options
 
 
-async def send_profile(chat, svc, name, *, mobile=False, keenetic=False):
+async def send_profile(chat, svc, name, *, mobile=False, keenetic=False, router=""):
     if registry_reader.isolated():
         if chat != bot_admins.request_actor() or not is_admin(chat):
             raise registry_reader.Restricted()
         try:
             async with bot_jobs.wg_export((svc, name)):
-                arg = svc + (":keenetic-vpn" if keenetic == "vpn" else ":keenetic" if keenetic else ":mobile" if mobile else "")
+                arg = svc + (":" + router if router else ":keenetic-vpn" if keenetic == "vpn" else ":keenetic" if keenetic else ":mobile" if mobile else "")
                 payload = await bot_jobs.finish_in_thread(registry_reader.deliver, chat, "files", name, arg)
                 return await profile_delivery().send_created_files(chat, svc, name, payload["files"])
         except ValueError as exc:
             await bot.send_message(chat, str(exc))
             return False
-    if keenetic:
-        await bot.send_message(chat, "Для Keenetic / Netcraze нужна служба выдачи AZ Hub. Обновите бота или используйте консоль.")
+    if router or keenetic:
+        await bot.send_message(chat, "Для профилей роутеров нужна служба выдачи AZ Hub. Обновите бота или используйте консоль.")
         return False
     if mobile:
         if svc not in legacy_clients.SVC_TAG or (svc.endswith("3") and primary_version() != "3.1"):
@@ -1080,16 +1080,10 @@ async def hub_menu(c, state, action):
         saved = await hub_call(*pending[2:])
         if saved.get("url"):
             return await sharing_panel().deliver(c.message, pending[3], saved)
-        op, key = "card", saved["id"]
-        if pending[2] == "access" and pending[4].startswith("mode-"):
-            op, arg = "modes", ""
-        if op == "card" and "device" not in saved and "wg_ref" not in saved and registry_reader.isolated():
+        key = saved["id"]
+        op, arg = client_routes.after_save(saved, pending)
+        if op == "card" and registry_reader.isolated():
             return await show_client_card(c, key)
-        if "wg_ref" in saved:
-            op, arg = "open", saved["wg_ref"][:20]
-        if "device" in saved:
-            arg = saved["device"]
-            op = "phone" if arg else "devices"
     if op in client_sharing.PAGE_ACTIONS:
         return await sharing_panel().menu(c, state, data, op, key, arg)
     if op in client_sharing.WG_ACTIONS:
@@ -1111,38 +1105,10 @@ async def hub_menu(c, state, action):
     if op in client_devices.MENU_OPS:
         return await show(c, *await client_devices.menu(
             op, arg, card, state=state, input_state=Flow.hub_input, call=hub_call, presence=card_presence))
-    if op in ("open", "dopen", "info", "dinfo", "files", "dfiles"):
-        matches = [r for r in card["profiles"] if r["ref"].startswith(arg)]
-        if len(matches) != 1:
-            raise ValueError("Профиль изменился")
-        row = matches[0]
-        name, svc = row["name"], row["service"]
-        if not name or not NAME_RE.fullmatch(name):
-            raise ValueError("Для этого имени используйте прежний CLI")
-        # The same profile can be opened from both Protocols and Devices.
-        device = row.get("device") if op in ("dopen", "dinfo", "dfiles") else None
-        target = f"hub:phone:{key}:{device}" if device else "hub:protocols:" + key
-        if svc == "vless":
-            return await vl_menu(c, state, "user:" + name, parent=key, device=device)
-        if svc == "ovpn" and row.get("certificate_record") != "V":
-            return await show(c, "Архивная запись сертификата OpenVPN.", kb([back(target)]))
-        prefix = "hub:d" if device else "hub:"
-        detail = f"{prefix}info:{key}:{arg}"
-        if op in ("info", "dinfo"):
-            return await profile_info(c, svc, name, detail, f"{prefix}open:{key}:{arg}")
-        text = html.escape(hub_profile(row))
-        if svc == "vanilla":
-            text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
-        delivery = client_sharing.profile_buttons([(key, row)])
-        mobile = row.get("version") in ("2.0", "3.1") and svc in legacy_clients.SVC_TAG
-        keenetic = registry_reader.isolated() and (row.get("router_mode") or svc == "ovpn" or mobile)
-        if op in ("files", "dfiles"):
-            return await show(c, "📥 <b>Скачать конфиг</b>\n" + text.split("\n", 1)[0],
-                              legacy_clients.download_menu(svc, name, f"{prefix}open:{key}:{arg}",
-                                                           mobile=mobile, keenetic=keenetic))
-        download = f"{prefix}files:{key}:{arg}" if mobile or keenetic else None
-        return await show(c, text, legacy_clients.client_menu(
-            svc, name, target=target, detail=detail, delivery=delivery, download=download))
+    if op in client_routes.PROFILES:
+        return await client_routes.profile(c, state, op, key, arg, card, isolated=registry_reader.isolated(),
+                                           name_re=NAME_RE, label=hub_profile, vl_menu=vl_menu,
+                                           profile_info=profile_info, show=show)
     return await show_client_card(c, key, card=card)
 
 
@@ -1151,28 +1117,6 @@ async def after_creation(name, service, uid=None):
     if not has_registry():
         return menu
     return await client_groups.suggest_merge(menu, name, service, hub_call)
-
-
-def requires_manager(data):
-    # Old keyboards remain clickable after demotion or a restart.
-    if data.startswith("archive:"):
-        return not data.startswith("archive:key") and data != "archive:save" and data not in CHAT_COPIES
-    if data.startswith("azcfg:"):
-        return data not in {"azcfg:menu", "azcfg:doall"} and not data.startswith(
-            ("azcfg:edit:", "azcfg:add:", "azcfg:clear:", "azcfg:confirm:"))
-    if data.startswith("vl:"):
-        return data.split(":", 2)[1] in vless_settings.ACTIONS
-    if data.startswith("component:"):
-        return data != "component:list"
-    return data.startswith(("upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
-                            "reconf3:", "parallel31:", "restore:", "schedule:vps", "schedule:report"))
-
-
-def late_navigation(data):
-    # Only reopen read-only views. Never replay a confirmation, export or change.
-    return (data in {"menu:main", "clients:menu", "component:list", "azcfg:menu", "vl:menu"}
-            or data.startswith(("hub:card:", "hub:protocols:", "hub:stats:", "hub:page:", "azcfg:edit:",
-                                "vl:user:", "vl:download:", "vl:files:", "vl:page:")))
 
 
 @dp.callback_query()
@@ -1185,8 +1129,13 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d == "restore:ask":
         d = "archive:load:awg"
     expired = False
+    reason = "Кнопка устарела. Откройте нужное меню заново."
     try:
-        await c.answer()
+        await c.answer(request_timeout=5)
+    except (TelegramNetworkError, TimeoutError):
+        # Only read-only screens may proceed without a fresh acknowledgement.
+        reason = "Нет ответа от Telegram. Действие не запущено. Откройте меню заново."
+        expired = True
     except TelegramBadRequest as exc:
         # A long-poll reconnect can deliver callbacks too late to acknowledge.
         if "query is too old" not in str(exc).lower():
@@ -1199,14 +1148,18 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if expired and not late_navigation(d):
         _azcfg_edit.pop(c.message.chat.id, None)
         await state.clear()
-        return await show(c, "Кнопка устарела. Откройте нужное меню заново.", main_menu(c.message.chat.id))
+        return await show(c, reason, main_menu(c.message.chat.id))
     if not d.startswith("azcfg:") and isinstance(_azcfg_edit.get(c.message.chat.id), antizapret_settings.Clear):
         _azcfg_edit.pop(c.message.chat.id, None)
     if registry_reader.isolated() and getattr(Flow.archive_password, "state", None) and await state.get_state() == Flow.archive_password.state:
         await state.clear()
     if requires_manager(d) and not manager(c.message.chat.id):
         return
+    return await _dispatch_callback(c, state, d)
 
+
+async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
+    """Route only callbacks validated by on_cb. Workers also recheck permissions."""
     if registry_reader.isolated() and d.startswith(("cldel:", "clconfirm:", "vl:delete:", "vl:confirm:delete-")):
         return await profile_actions.isolated_delete(
             c, state, d, show=show, hub_call=hub_call, private_admin=private_admin,
@@ -1243,19 +1196,12 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         await state.clear()
         return await bot_schedule.menu(c, d, owner=OWNER, private_admin=private_admin, show=show)
 
-    if d == "menu:main" or d.startswith("archive:"):
+    if d == "menu:main":
         await state.clear()
     if d.startswith("archive:"):
-        if registry_reader.isolated() and (d.startswith("archive:key") or d in BACKUP_ACTIONS):
-            async with bot_jobs.activity(bot, c.message.chat.id):
-                return await archives.archive_menu(c, d, state=state, key_state=Flow.archive_password)
-        if d in BACKUP_ACTIONS:
-            async with bot_jobs.activity(bot, c.message.chat.id):
-                return await archives.archive_menu(c, d)
-        if registry_reader.isolated():
-            return await archives.archive_menu(
-                c, d, resumable=c.from_user.id in registry_reader.features()["resumable"])
-        return await archives.archive_menu(c, d)
+        return await route_archive(c, d, state, bot=bot, menu=archives.archive_menu,
+                                   key_state=Flow.archive_password, isolated=registry_reader.isolated(),
+                                   features=registry_reader.features)
 
     if d.startswith("geo:"):
         return await geo_menu(c, d[4:], state)
@@ -1280,14 +1226,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await admins_menu(c, state, d)
 
     if (d.startswith("hub:") or legacy_clients.is_list(d)) and has_registry():
-        action = d[4:] if d.startswith("hub:") else "page:"
-        if d.startswith(("clients:list:", "legacy:list:")):
-            action += str(legacy_clients.page_number(d))
-        return await registry_screen(c, state, action)
+        return await registry_screen(c, state, client_routes.registry_action(d))
 
-    if standalone_vless() and d not in ("menu:main", "info:server", "doctor:run") and not (
-            has_registry() and d.startswith(("cli:", "clinfo:", "cldl:", "clmob:", "clkn:", "clkv:", "cldel:", "clconfirm:", "vanilla:", "ovpn:",
-                                                    "ovpndays:", "temp:", "temptype:", "tempod:"))):
+    if standalone_vless() and not client_routes.standalone_action(d, has_registry):
         await state.clear()
         return await show(c, menu_header(), main_menu(c.message.chat.id))
 
@@ -1298,7 +1239,12 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
         return await bot_info.server(c, stats=stats, versions=versions, manager=manager,
                                      show=show, stats_py=STATS_PY, geo=registry_reader.features().get("geo"))
 
-    if legacy_clients.is_list(d) or d.startswith(("cli:", "clinfo:", "cldl:", "clmob:", "clkn:", "clkv:")):
+    return await _legacy_callback(c, state, d)
+
+
+async def _legacy_callback(c: CallbackQuery, state: FSMContext, d: str):
+    """Handle older keyboards and the standalone installation without a registry."""
+    if legacy_clients.is_list(d) or d.startswith(client_routes.LEGACY_PROFILE):
         return await legacy_clients.menu(
             c, state, d, show=show, menu_buttons=clients_menu, read_list=legacy_client_list, titles=SVC_TITLE,
             name_re=NAME_RE, has_registry=has_registry(), browse=browse_list, info=profile_info,
@@ -1380,7 +1326,6 @@ async def main():
             print("Не удалось проверить варианты QUIC на ранее выданных страницах.", file=sys.stderr)
     commands = [BotCommand(command="start", description="Меню")]
     if registry_reader.isolated():
-        from aiogram.exceptions import TelegramNetworkError
         while True:
             try:
                 await bot.set_my_commands(commands)
@@ -1392,6 +1337,7 @@ async def main():
         await bot.set_my_commands(commands)
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}", flush=True)
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
+    monitor = asyncio.create_task(bot_notifications.doctor_loop(OWNER, ADMINS))
     if registry_reader.isolated():
         # Both bot modes use the same atomic schedule claim in the server database.
         scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))
@@ -1404,7 +1350,8 @@ async def main():
             scheduler.cancel()
             reporter.cancel()
             notices.cancel()
-            await asyncio.gather(scheduler, reporter, notices, return_exceptions=True)
+            monitor.cancel()
+            await asyncio.gather(scheduler, reporter, notices, monitor, return_exceptions=True)
         return
     reporter = asyncio.create_task(bot_updates.report_pending(bot, ADMINS))
     scheduler = asyncio.create_task(bot_schedule.loop(archives, ADMINS, OWNER))
@@ -1418,7 +1365,8 @@ async def main():
         scheduler.cancel()
         reporter.cancel()
         releases.cancel()
-        await asyncio.gather(scheduler, reporter, releases, notices, return_exceptions=True)
+        monitor.cancel()
+        await asyncio.gather(scheduler, reporter, releases, notices, monitor, return_exceptions=True)
 
 
 if __name__ == "__main__":

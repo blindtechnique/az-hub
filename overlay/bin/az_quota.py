@@ -77,13 +77,13 @@ def sample(root, *, checkpoint=True):
         raise ValueError("Нет свежего снимка трафика. Проверьте сборщик статистики") from None
 
 
-def totals(root, groups, inventory, *, starts=None, recent=None):
+def totals(root, groups, inventory, *, starts=None, recent=None, database=None):
     """Read one consistent snapshot. Resolve even recently removed keys from their saved identifiers."""
     wanted = {r for g in groups.values() for r in g["refs"]}
     identities = {r:uid for g in groups.values() for r,uid in g["budget"]["vless"].items()}
     identities.update({r["ref"]:r["traffic_id"] for r in inventory["records"] if r["source"]=="vless"})
     sums = {}
-    path = root/hub.STORE.parent/"stats.db"
+    path = database or root/hub.STORE.parent/"stats.db"
     try:
         with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
             db.execute("BEGIN")
@@ -126,9 +126,38 @@ def totals(root, groups, inventory, *, starts=None, recent=None):
                                               (identities[ref],*starts[ref])).fetchone()
                 if n is not None:
                     sums[ref] = n
+            # Restore offsets belong to this database only. Never add them to
+            # reported traffic, daily rows or the stored amount already used.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_offsets'").fetchone():
+                for ref, carry in db.execute("SELECT ref, carry FROM quota_offsets"):
+                    if ref in wanted:
+                        if type(carry) is not int or carry < 0:
+                            raise ValueError("Повреждена поправка счётчика общей квоты")
+                        sums[ref] = sums.get(ref, 0) + carry
     except sqlite3.Error:
         raise ValueError("Не удалось прочитать счётчики общей квоты. Проверьте stats.db") from None
     return sums,identities
+
+
+def reconcile_restore(root, groups, inventory, database, sample_live):
+    """Align an explicitly restored empty DB to the surviving registry, under writer locks."""
+    active = {k:g for k,g in groups.items() if g.get("budget", {}).get("limit")}
+    marks = {ref:g["budget"]["marks"].get(ref, 0) for g in active.values() for ref in g["refs"]}
+    if not any(marks.values()):
+        return 0
+    sums, _ = totals(root, active, inventory, database=database)
+    if not any(mark > sums.get(ref, 0) for ref, mark in marks.items()):
+        return 0
+    # A running interface can replay bytes since the archive. Bring cursors
+    # up to date first, then bridge only the remaining gap for each credential.
+    sample_live(database)
+    sums, _ = totals(root, active, inventory, database=database)
+    gaps = [(ref, mark - sums.get(ref, 0)) for ref, mark in marks.items() if mark > sums.get(ref, 0)]
+    if gaps:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS quota_offsets (ref TEXT PRIMARY KEY, carry INTEGER NOT NULL CHECK(carry>=0))")
+            db.executemany("INSERT INTO quota_offsets VALUES (?,?) ON CONFLICT(ref) DO UPDATE SET carry=carry+excluded.carry", gaps)
+    return len(gaps)
 
 
 def account(root,groups,inventory,*,baseline=(),rollover=True):

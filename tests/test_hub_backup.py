@@ -1,5 +1,6 @@
 """Disposable source and target trees. No service or network access on the host."""
 import asyncio
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -172,7 +173,8 @@ class Cases(unittest.TestCase):
         self.assertTrue(sealed.read_bytes().startswith(backup.awg.MAGIC))
         key = self.a.root/"var/lib/az-hub-schedules/vps-password"
         self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-        def execute(home, lock, expected, plain, preserve):
+        def execute(home, lock, expected, plain, preserve, *, temporary):
+            self.assertTrue(temporary)
             self.assertEqual(backup.digest(plain), expected)
         with patch.object(az_stock,"export") as rescue, patch.object(az_stock,"apply_stock",side_effect=execute):
             az_stock.restore(home,store,self.a.root/"run/test.lock",digest)
@@ -592,6 +594,107 @@ class Cases(unittest.TestCase):
             self.cli(self.b, "restore", self.file, "--recover-cards", "--apply")
         self.assertEqual(groups, hub.load(self.b.reg))
 
+    def quota_archive(self):
+        import az_quota
+        import awg_stats
+        self.page(self.a)
+        conf = self.a.root / "etc/wireguard/antizapret.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("# Client = guest\n[Peer]\nPublicKey = fixturekey\n")
+        with closing(sqlite3.connect(self.a.db)) as db, db:
+            db.executescript(awg_stats.SCHEMA)
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('fixturekey',0,0)")
+        hub = backup.registry
+        key = hub.request(self.a.root, "list")["clients"][0]["id"]
+
+        def update(amount):
+            args = (self.a.root, "budget", key, amount)
+            hub.request(*args, hub.request(*args)["confirm"])
+
+        def traffic(gib):
+            with closing(sqlite3.connect(self.a.db)) as db, db:
+                db.execute("UPDATE totals SET rx_life=rx_life+?1,last_rx=last_rx+?1 WHERE pubkey='fixturekey'",
+                           (gib*az_quota.GIB,))
+            for _ in range(2):
+                self.assertEqual(az_quota.refresh(self.a.root, self.a.reg), [])
+            return hub.request(self.a.root, "show", key)["budget"]
+
+        update("100")
+        self.assertEqual(traffic(50)["used"], 50*az_quota.GIB)
+        os.environ["BACKUP_PASS"] = "test-archive"
+        archive = self.cli(self.a, "backup", self.file, "--encrypt")
+        update("+20")
+        self.assertEqual(traffic(40)["used"], 90*az_quota.GIB)
+
+        def restore(*options):
+            os.environ["BACKUP_PASS"] = "test-archive"
+            self.cli(self.a, "restore", archive, "--apply", *options)
+
+        return restore, traffic
+
+    def test_old_archive_keeps_newer_usage_and_topup(self):
+        from az_quota import GIB
+        restore, traffic = self.quota_archive()
+        before = self.a.reg.read_bytes()
+        for option in ("--recover-cards", "--recover-stats"):
+            with self.assertRaises(ValueError):
+                restore(option)
+        restore()
+        self.assertEqual(self.a.reg.read_bytes(), before)
+        self.assertEqual(traffic(0), dict(limit=120*GIB, used=90*GIB, exhausted=False))
+        self.assertEqual(traffic(2)["used"], 92*GIB)
+
+    def test_recover_older_stats_against_live_budget(self):
+        from az_quota import GIB
+        restore, traffic = self.quota_archive()
+        self.a.db.unlink()
+        restore("--recover-stats")
+        self.assertEqual(traffic(0)["used"], 90*GIB)
+        self.assertEqual(traffic(2)["used"], 92*GIB)
+
+    def test_recover_stats_replayed_live_bytes_are_not_new_usage(self):
+        import awg_stats
+        from az_quota import GIB
+        restore, traffic = self.quota_archive()
+        self.a.db.unlink()
+
+        def sample(staging):
+            # Kernel still reports the 40 GiB since the old snapshot, all
+            # already billed, plus 2 GiB that have not yet been charged.
+            row = f"iface\nfixturekey\t-\t(none)\t-\t0\t{92*GIB}\t0\t0\n"
+            with (patch.object(awg_stats, "IFACES", [("test", "wg", "vanilla")]),
+                  patch.object(awg_stats, "load_names", return_value={}),
+                  patch.object(awg_stats, "parse_openvpn_status", return_value=[]),
+                  patch.object(awg_stats, "ovpn_owners", return_value={}),
+                  patch.object(awg_stats, "collect_ovpn_finals", side_effect=AssertionError)):
+                awg_stats.poll({"test": row}, fast=True, staging=staging)
+            self.assertFalse(self.a.db.exists())
+
+        with patch.object(self.a, "sample_restored_stats", sample):
+            restore("--recover-stats")
+        self.assertEqual(traffic(0)["used"], 92*GIB)
+        self.assertEqual(traffic(3)["used"], 95*GIB)
+
+    def test_restore_with_gap_is_idempotent_and_preserves_history(self):
+        from az_quota import GIB
+        restore, traffic = self.quota_archive()
+        self.a.db.unlink()
+        with patch.object(self.a, "sample_restored_stats", side_effect=ValueError("snapshot failed")):
+            with self.assertRaisesRegex(ValueError, "snapshot failed"):
+                restore("--recover-stats")
+        self.assertFalse(self.a.db.exists())
+        restore("--recover-stats")
+        with closing(sqlite3.connect(self.a.db)) as db:
+            self.assertEqual(db.execute("SELECT rx_life FROM totals").fetchone()[0], 50*GIB)
+        self.assertEqual(traffic(2)["used"], 92*GIB)
+        with patch.dict(os.environ, BACKUP_PASS="again"):
+            copy = self.cli(self.a, "backup", self.root / "again.tar.gz", "--encrypt")
+        self.assertEqual(traffic(1)["used"], 93*GIB)
+        self.a.db.unlink()
+        with patch.dict(os.environ, BACKUP_PASS="again"):
+            self.cli(self.a, "restore", copy, "--recover-stats", "--apply")
+        self.assertEqual(traffic(1)["used"], 94*GIB)
+
     def test_partially_used_quota_on_clean_target(self):
         import az_quota
         import awg_stats
@@ -602,14 +705,14 @@ class Cases(unittest.TestCase):
             conf = host.root / "etc/wireguard/antizapret.conf"
             conf.parent.mkdir(parents=True, exist_ok=True)
             conf.write_text("# Client = guest\n[Peer]\nPublicKey = fixturekey\n")
-        with sqlite3.connect(self.a.db) as db:
+        with closing(sqlite3.connect(self.a.db)) as db, db:
             db.executescript(awg_stats.SCHEMA)
             db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('fixturekey',100,200)")
         hub = backup.registry
         key = hub.request(self.a.root, "list")["clients"][0]["id"]
         plan = hub.request(self.a.root, "budget", key, "0.000001")
         hub.request(self.a.root, "budget", key, "0.000001", plan["confirm"])
-        with sqlite3.connect(self.a.db) as db:
+        with closing(sqlite3.connect(self.a.db)) as db, db:
             db.execute("UPDATE totals SET tx_life=800")
         self.assertEqual(az_quota.refresh(self.a.root, self.a.reg), [])
         self.cli(self.a, "backup", self.file)
@@ -618,7 +721,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(az_quota.refresh(self.b.root, self.b.reg), [])
             q = hub.request(self.b.root, "show", key)["budget"]
             self.assertEqual((q["used"], q["limit"], q["exhausted"]), (600, 1073, False))
-        with sqlite3.connect(self.b.db) as db:
+        with closing(sqlite3.connect(self.b.db)) as db, db:
             db.execute("UPDATE totals SET rx_life=600")
         self.assertEqual(az_quota.refresh(self.b.root, self.b.reg), [])
         q = hub.request(self.b.root, "show", key)["budget"]
@@ -762,6 +865,7 @@ for name in backup.page_style.SITES:
 
     def awg(self):
         f = restore_cases.Restore()
+        f.hub_dest, f.hub_etc = self.a.dest, self.a.etc
         f.setUp()
         self.addCleanup(f.doCleanups)
         self.start(patch.dict(os.environ, f.env))
@@ -822,6 +926,25 @@ for name in backup.page_style.SITES:
         self.assertTrue(f.profile.exists())
         self.assertNotIn("openvpn", f.log.read_text())
 
+    def test_role_revocation_during_restore_reverts_awg_and_vless(self):
+        import az_job_limits
+        f = self.awg()
+        c = fixture()
+        self.vless(self.a, c)
+        self.cli(self.a, "backup", self.file)
+        f.call(restore_cases.CLI, "del", "old", f.svc)
+        self.vless(self.a, dict(c, users={}))
+        self.b = self.a
+        def verify():
+            if f.profile.exists():
+                raise PermissionError("revoked")
+        with patch.object(az_job_limits, "check_manager", side_effect=verify):
+            with self.assertRaisesRegex(PermissionError, "revoked"):
+                self.migrate("--apply", "--accept-clients")
+        self.assertFalse(f.profile.exists() or f.marker.exists())
+        self.assertFalse(m.read()["users"])
+        self.assertTrue(list(self.a.store.glob("*.tar.gz.enc")))
+
     def test_combined_failure_reverts_style_vless_stats_and_awg(self):
         f = self.awg()
         self.page(self.a)
@@ -854,6 +977,27 @@ for name in backup.page_style.SITES:
         self.assertEqual(backup.registry.load(self.a.reg)[ref[:20]]["description"], "private")
         with sqlite3.connect(self.a.db) as db:
             self.assertEqual(db.execute("SELECT n FROM totals").fetchone(), (77,))
+
+    def test_stock_revocation_after_copy_leaves_no_plaintext_for_upstream(self):
+        import az_job_limits
+        import az_stock
+        home = self.root / "root"
+        home.mkdir()
+        pki = self.root / "etc/openvpn/easyrsa3/pki"
+        pki.mkdir(parents=True)
+        (pki / "ca.crt").write_bytes(b"fixture")
+        src = self.root / "fixture.tar.gz"
+        for name in ("private/ca.key", "issued/antizapret-server.crt", "private/antizapret-server.key"):
+            (pki/name).parent.mkdir(exist_ok=True)
+            (pki/name).write_bytes(b"fixture")
+        subprocess.run(["tar", "-czf", src, "-C", pki.parent.parent, "easyrsa3"], check=True)
+        with (patch.object(az_stock, "check_target"),
+              patch.object(az_job_limits, "check_manager", side_effect=[None, PermissionError()]),
+              patch.object(az_stock.subprocess, "run") as client):
+            with self.assertRaises(PermissionError):
+                az_stock.apply_stock(home, self.root / "stock.lock", backup.digest(src), src, False)
+            client.assert_not_called()
+        self.assertEqual(list(home.iterdir()), [])
 
     def test_vless_can_reserve_and_concurrent_edit_is_preserved(self):
         import fcntl

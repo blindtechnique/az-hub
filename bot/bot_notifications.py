@@ -1,6 +1,8 @@
 """Personal notification settings and deduplicated Telegram delivery."""
 import asyncio
 import hashlib
+import json
+from pathlib import Path
 import re
 import socket
 import sqlite3
@@ -207,7 +209,9 @@ async def deliver(bot, admins, owner, uid, kind, key, stamp, body, *, queued=Fal
 
 async def send_notice(bot, uid, owner, kind, key, body):
     rows = []
-    if kind == "geo":
+    if kind == "doctor":
+        rows = [[("🩺 Открыть диагностику", "doctor:run")]]
+    elif kind == "geo":
         rows = [[("🌍 Геолокация", "geo:status")]]
     elif key or kind in ("created", "deleted"):
         rows = [[("👤 Открыть карточку", "notify:card:"+key if key else "notify:missing")]]
@@ -249,6 +253,38 @@ async def clients(bot, admins, owner, call):
 
 def server_events(owner, now, managers=None):
     return sources.server_events(bot_schedule.tasks, owner, now, managers)
+
+
+def monitor_once(owner, admins):
+    import bot_admins
+    import bot_doctor
+    import registry_reader
+    if owner not in admins:
+        return
+    if registry_reader.isolated():
+        if bot_admins.exchange(owner, "monitor")["enabled"] and owner in admins:
+            registry_reader.exchange("/run/az-hub-bot-ipc/doctor.sock",
+                                     dict(actor=owner, op="run", domain=""), 255)
+        return
+    if not bot_updates.current_owner(owner, admins):
+        return
+    if sources.doctor_enabled(bot_schedule.tasks, bot_updates.managers(owner, admins)):
+        proc = subprocess.run([bot_doctor.DOCTOR, "--json"], check=True, timeout=240,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        sources.publish_doctor(Path("/"), json.loads(proc.stdout))
+
+
+async def doctor_loop(owner, admins):
+    import bot_jobs
+    # Let the VPN services settle after boot. Never build a backlog of probes.
+    await asyncio.sleep(60)
+    while True:
+        try:
+            if not bot_jobs.maintenance.locked():
+                await bot_jobs.diagnose(monitor_once, owner, admins)
+        except Exception as exc:
+            print("Фоновая диагностика AZ Hub", type(exc).__name__, file=sys.stderr)
+        await asyncio.sleep(sources.DOCTOR_INTERVAL)
 
 
 async def loop(bot, admins, owner, call):

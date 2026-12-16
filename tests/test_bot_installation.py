@@ -31,6 +31,31 @@ class IsolatedInstall(unittest.TestCase):
             return {p: data for p, data, _ in bot_upgrade.isolated_files(
                 self.dest, self.units, self.edits, self.python)}
 
+    def test_bot_only_upgrade_replaces_legacy_worker_dependencies(self):
+        # No checkout on sys.path in the child. Model an older layer with
+        # stale modules and no router library, without touching live services.
+        for name in ("az_clients.py", "az_access.py", "az_share.py", "az_geo.py", "awg_stats.py"):
+            (self.dest / name).write_text("raise RuntimeError('legacy API')")
+        installed = {path: data for path, data, _ in self.edits}
+        installed.update(self.deploy())
+        for path, data in installed.items():
+            if self.dest in path.parents:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        subprocess.run([sys.executable, "-IB", "-c", """
+import inspect, sys
+sys.path.insert(0, sys.argv[1])
+import az_bot_delivery, az_bot_presence, az_bot_geo, az_bot_limits
+import az_access, awg_stats
+assert az_bot_delivery.az_router.VENDORS
+assert callable(az_bot_delivery.az_share.router_files)
+assert callable(az_bot_presence.az_clients.stats_reader)
+assert callable(az_bot_geo.az_geo.manage)
+assert callable(az_access.router_command)
+assert {"authorize", "wake", "list_presence"} <= set(inspect.signature(az_bot_limits.az_clients.request).parameters)
+assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).parameters)
+""", str(self.dest)], check=True)
+
     def test_system_qr_uses_only_apt(self):
         script = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
         self.assertNotIn("--break-system-packages", script)

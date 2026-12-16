@@ -46,6 +46,9 @@ def clients_menu(versions, wg, ovpn, vless):
     return kb(rows)
 
 
+ROUTERS = {"mikrotik": "MikroTik / RouterOS", "openwrt": "OpenWrt", "tplink": "TP-Link"}
+
+
 def download_menu(svc, name, target, *, mobile, keenetic):
     rows = [[("📄 Обычный конфиг", f"cldl:{svc}:{name}")]]
     if svc == "ovpn" and keenetic:
@@ -53,6 +56,13 @@ def download_menu(svc, name, target, *, mobile, keenetic):
     elif keenetic and (svc in SVC_TAG or svc == "vanilla"):
         action = "clkv" if svc == "vanilla" and keenetic == "vpn" else "clkn"
         rows.append([("📡 Keenetic / Netcraze · .conf", f"{action}:{svc}:{name}")])
+    if keenetic:
+        action = "clrv" if svc == "vanilla" and keenetic == "vpn" else "clrt"
+        for vendor, title in ROUTERS.items():
+            if svc not in ("vanilla", "ovpn") and vendor != "openwrt":
+                continue
+            proto = "OpenVPN UDP" if svc == "ovpn" else "WG / AWG" if svc == "vanilla" and vendor == "openwrt" else "WG" if svc == "vanilla" else "AWG"
+            rows.append([(f"📡 {title} · {proto}", f"{action}:{vendor}:{svc}:{name}")])
     if mobile:
         rows.append([("📱 Мобильный профиль · MTU до 1280", f"clmob:{svc}:{name}")])
     return kb(rows + [back(target)])
@@ -114,6 +124,11 @@ async def menu(c, state, data, *, show, menu_buttons, read_list, titles, name_re
         return await show(c, *page(items, page_number(data), titles))
 
     op, _, profile = data.partition(":")
+    vendor = ""
+    if op in ("clrt", "clrv"):
+        vendor, _, profile = profile.partition(":")
+        if vendor not in ROUTERS:
+            return await show(c, "Откройте профиль заново.", kb([back("clients:menu")]))
     svc, _, name = profile.partition(":")
     services = {**titles, "vanilla": "WireGuard / AWG 1.5 · оба режима", "ovpn": "OpenVPN"}
     if svc not in services or not name_re.fullmatch(name):
@@ -125,13 +140,15 @@ async def menu(c, state, data, *, show, menu_buttons, read_list, titles, name_re
         return await show(c, heading("👤", name, services[svc]), client_menu(svc, name, delivery=delivery))
     if op == "clinfo":
         return await info(c, svc, name, data, f"cli:{svc}:{name}")
-    if op in ("cldl", "clmob", "clkn", "clkv"):
-        if op == "clkv" and svc != "vanilla":
+    if op in ("cldl", "clmob", "clkn", "clkv", "clrt", "clrv"):
+        if op in ("clkv", "clrv") and svc != "vanilla":
             return await show(c, "Откройте профиль WireGuard заново.", kb([back("clients:menu")]))
         if op == "clmob" and svc not in SVC_TAG:
             return await show(c, "Откройте профиль AWG заново.", kb([back("clients:menu")]))
         async with bot_jobs.activity(bot, c.message.chat.id):
             options = {"clmob": {"mobile": True}, "clkn": {"keenetic": True}, "clkv": {"keenetic": "vpn"}}.get(op, {})
+            if vendor:
+                options = {"router": vendor + ("-vpn" if op == "clrv" else "")}
             if await send(c.message.chat.id, svc, name, **options) is False:
                 return
         return await vless_delivery.finish_delivery(c.message, home)

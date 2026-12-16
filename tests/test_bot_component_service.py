@@ -11,6 +11,35 @@ import az_bot_components as worker
 import registry_reader
 
 
+class PreviewUnit(unittest.TestCase):
+    def test_only_network_plans_get_nft_access(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker.subprocess, "run") as run:
+            root = Path(tmp)
+            bundle = root / worker.BASE / "components.pyz"
+            bundle.parent.mkdir(parents=True)
+            bundle.touch()
+            run.return_value.stdout = b'{}'
+            for kind in sorted(worker.KINDS):
+                worker.invoke(root, "plan", kind=kind, value="demo.example.org")
+                args = run.call_args.args[0]
+                self.assertNotIn("demo.example.org", args)
+                self.assertEqual(json.loads(run.call_args.kwargs["input"])["kind"], kind)
+                if kind in ("awg2", "awg31", "vless"):
+                    self.assertEqual(args[0], "/usr/bin/systemd-run")
+                    self.assertEqual([x for x in args if "CapabilityBoundingSet" in x],
+                                     ["--property=CapabilityBoundingSet=CAP_NET_ADMIN"])
+                    for prop in ("ProtectSystem=strict", "NoNewPrivileges=yes", "PrivateTmp=yes",
+                                 "ProtectKernelModules=yes", "RestrictNamespaces=yes"):
+                        self.assertIn("--property=" + prop, args)
+                    self.assertIn("--wait", args)
+                else:
+                    self.assertEqual(args[0], "/usr/bin/python3")
+                worker.invoke(root, "start", kind=kind)
+                self.assertEqual(run.call_args.args[0], ["/usr/bin/python3", "-IB", str(bundle)])
+
+
 class ComponentsService(unittest.TestCase):
     command = fixture.Components.command
 
@@ -118,6 +147,55 @@ class ComponentsService(unittest.TestCase):
             with self.assertRaises((ValueError, FileNotFoundError)):
                 self.call(actor,"start",confirm=info["confirm"])
         self.assertEqual(len(self.started),2)
+
+    def test_detached_awg_cannot_publish_after_role_regrant_in_package_step(self):
+        import az_job_limits as jobs
+        token = self.plan(44)["confirm"]
+        self.call(44, "start", confirm=token)
+        role = self.started[-1]["role"]
+        self.assertEqual(role, jobs.delegation(44, worker.manager(self.root, 44)))
+        plan = fixture.a.inspect("awg2", "entry.example.org", "")
+        def packages(*args, **kwargs):
+            old = self.roles.read_bytes()
+            self.roles.write_text("{}")
+            self.roles.unlink()
+            self.roles.write_bytes(old)
+            self.roles.chmod(0o600)
+        verify = jobs.check_manager
+        with (patch.dict(os.environ, AZ_HUB_JOB_ROLE=role),
+              patch.object(jobs, "check_manager", side_effect=lambda: verify(self.root)),
+              patch.object(fixture.a.sp, "run", side_effect=packages) as apt,
+              patch.object(fixture.a, "deploy_tools") as deploy):
+            with self.assertRaises(PermissionError):
+                fixture.a.install(plan)
+            apt.assert_called_once()
+            deploy.assert_not_called()
+        self.assertFalse((fixture.a.aw.ETC / "services.env").exists())
+
+    def test_worker_stops_between_commands_and_rejects_bad_delegation(self):
+        import az_job_limits as jobs
+        c = fixture.c
+        token = self.plan(44)["confirm"]
+        self.call(44, "start", confirm=token)
+        req = self.started[-1]
+        job = "a"*20
+        folder = c.STORE/job
+        folder.mkdir(parents=True)
+        (folder/"request.json").write_text(json.dumps(req))
+        verify = jobs.check_manager
+        def drop(cmd):
+            self.roles.write_text("{}")
+        plan = dict(req, commands=[["one"], ["two"]])
+        with (patch.dict(os.environ), patch.object(c, "plan", return_value=plan),
+              patch.object(jobs, "check_manager", side_effect=lambda: verify(self.root)),
+              patch.object(c, "status") as status, patch.object(c, "run", side_effect=drop) as run):
+            with self.assertRaises(PermissionError):
+                c.worker(self.bundle, job)
+            run.assert_called_once_with(["one"])
+            self.assertEqual(status.call_args.args[0], "error")
+        for value in ("", "cli", "0:abc", "44:invalid"):
+            with patch.dict(os.environ, AZ_HUB_JOB_ROLE=value), self.assertRaises(PermissionError):
+                verify(self.root)
 
     def test_vless_page_home_and_stale_bundle(self):
         c = fixture.c

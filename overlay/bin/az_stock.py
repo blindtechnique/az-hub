@@ -191,6 +191,8 @@ def check_profiles(archive, root=Path("/")):
 def restore(home, store, lock, digest, *, preserve=False):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Неверная сумма")
+    from az_job_limits import check_manager
+    check_manager()
     from az_schedule import server_password
     legacy = store / ("stock-restore-" + digest + ".tar.gz")
     encrypted = legacy.with_suffix(".gz.enc")
@@ -203,27 +205,44 @@ def restore(home, store, lock, digest, *, preserve=False):
         if checksum(plain) != digest:
             raise ValueError("Архив не подтверждён")
         check_target(home)
+        check_manager()
         export(home/"antizapret", store, lock, secret)
-        apply_stock(home, lock, digest, plain, preserve)
+        apply_stock(home, lock, digest, plain, preserve, temporary=plain.parent == Path(tmp))
 
 
-def apply_stock(home, lock, digest, src, preserve):
+def apply_stock(home, lock, digest, src, preserve, *, temporary=False):
     with lock.open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check_target(home)
         if preserve:
             check_profiles(src)
+        from az_job_limits import check_manager
+        check_manager()
+        from az_restore_guard import Guard, sync
+        recovery = Guard(home.parent, "stock")
+        recovery.arm_stock(digest, src)
         target = home / ("backup-" + digest + ".tar.gz")
-        with target.open("xb") as dst, src.open("rb") as inp:
-            shutil.copyfileobj(inp, dst)
-        if checksum(target) != digest or list(home.glob("backup*.tar.gz")) != [target]:
-            raise ValueError("Проверьте архивы в /root")
-        # Upstream consumes this copy, regenerates clients and requests reboot.
-        subprocess.run(["bash", str(home/"antizapret/client.sh"), "9"], check=True,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with target.open("xb") as dst, src.open("rb") as inp:
+                shutil.copyfileobj(inp, dst)
+            if checksum(target) != digest or list(home.glob("backup*.tar.gz")) != [target]:
+                raise ValueError("Проверьте архивы в /root")
+            if temporary:
+                src.unlink()
+                sync(src.parent)
+            check_manager()
+            subprocess.run(["bash", str(home/"antizapret/client.sh"), "9"], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sync(home)
+            recovery.verify_stock()
+        except BaseException:
+            recovery.recover()
+            raise
+        recovery.finish()
 
 
 if __name__ == "__main__":
+    from az_job_limits import Revoked
     os.umask(0o077)
     home = Path("/root")
     store = Path("/var/backups/az-hub")
@@ -258,6 +277,8 @@ if __name__ == "__main__":
             path, digest = export(home/"antizapret", store, lock)
         else:
             raise ValueError("Неизвестная операция")
+    except Revoked as exc:
+        raise SystemExit(str(exc)) from None
     except BackupBusy:
         print("Идёт другая операция. Повторите позже.", file=sys.stderr)
         sys.exit(os.EX_TEMPFAIL)

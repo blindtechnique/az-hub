@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 from pathlib import Path
+from typing import Iterator
 import pwd
 import re
 import secrets
@@ -15,8 +16,8 @@ import sys
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients as hub
-from az_bot_limits import confirmed
-from az_bot_reader import fields, serve_request, unique_fields
+from az_bot_limits import Authorize, Outcome, confirmed
+from az_bot_reader import Payload, fields, serve_request, unique_fields
 
 
 MAX_REQUEST = 2048
@@ -28,12 +29,12 @@ PROFILES = {"profile-new", "profile-attach", "profile-delete"}
 GROUPS = {"merge", "detach", "forget"}
 
 
-def require(ok):
+def require(ok: object) -> None:
     if not ok:
         raise ValueError
 
 
-def validate_device(op, arg):
+def validate_device(op: str, arg: str) -> None:
     did, _, value = arg.partition(" ")
     if op not in ("device-add", "device-limit"):
         require(re.fullmatch("[0-9a-f]{12}", did))
@@ -53,7 +54,7 @@ def validate_device(op, arg):
         require(did == arg)
 
 
-def validate_options(service, duration, preset):
+def validate_options(service: str, duration: str, preset: str) -> None:
     if service == "vless":
         require(preset == "default" and re.fullmatch("[0-9]{1,4}", duration))
     elif service == "ovpn":
@@ -65,7 +66,7 @@ def validate_options(service, duration, preset):
         require(not duration or re.fullmatch("0|[1-9][0-9]{0,3}[mhd]", duration))
 
 
-def arguments(op, arg):
+def arguments(op: str, arg: str) -> list[str]:
     parts = json.loads(arg)
     deleting = op == "profile-delete"
     require(type(parts) is list and len(parts) == (2 if deleting else 5) and all(type(v) is str for v in parts))
@@ -84,7 +85,7 @@ def arguments(op, arg):
     return parts
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, Payload, str]:
     require(0 < len(raw) <= MAX_REQUEST)
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     require(type(data) is dict and data.keys() == {"actor", "op", "key", "arg", "confirm"})
@@ -106,25 +107,25 @@ def decode(raw):
 
 
 @contextmanager
-def locked(path):
+def locked(path: Path) -> Iterator[None]:
     with path.open("a") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         yield
 
 
-def matches(view, name, svc):
+def matches(view: Payload, name: str, svc: str) -> list[tuple[str, Payload]]:
     return [(key, row) for key, card in view.items() for row in card["profiles"]
             if row["name"] == name and row["service"] == svc and row.get("certificate_record", "V") == "V"]
 
 
-def check_pair(rows, svc):
+def check_pair(rows: list[tuple[str, Payload]], svc: str) -> None:
     if svc == "vanilla":
         require(sorted(row["source"] for _, row in rows) == ["wg/antizapret", "wg/vpn"])
     else:
         require(len(rows) == 1)
 
 
-def check(root, op, key, name, svc):
+def check(root: Path, op: str, key: str, name: str, svc: str) -> tuple[str, list[tuple[str, Payload]]]:
     import az_console
     require(svc in az_console.protocols(root))
     inventory = hub.inspect(root)
@@ -160,7 +161,7 @@ def check(root, op, key, name, svc):
     return hub.attach(groups, view, key, json.dumps([name, svc]), "")["confirm"], []
 
 
-def issue(root, name, svc, duration, preset):
+def issue(root: Path, name: str, svc: str, duration: str, preset: str) -> str | None:
     require(root == Path("/"))
     if svc in STOCK:
         args = ["4", name] if svc == "vanilla" else ["1", name, duration]
@@ -178,7 +179,9 @@ def issue(root, name, svc, duration, preset):
     return hub.device_command(root, cmd)
 
 
-def register(root, op, key, parts, digest, receipt):
+def register(
+    root: Path, op: str, key: str, parts: list[str], digest: str, receipt: str | None,
+) -> tuple[str, list[Payload]]:
     name, svc, _, _, term = parts
     path = root / hub.STORE
     groups = hub.load(path)
@@ -207,7 +210,7 @@ def register(root, op, key, parts, digest, receipt):
     return key, [row for _, row in rows]
 
 
-def unregister(root, rows):
+def unregister(root: Path, rows: list[tuple[str, Payload]]) -> str:
     path = root / hub.STORE
     groups = hub.load(path)
     inventory = hub.inspect(root)
@@ -239,13 +242,15 @@ def unregister(root, rows):
     return next(iter(owners)) if len(owners) == 1 else ""
 
 
-def profile(root, request, digest, authorize):
+def profile(root: Path, request: Payload, digest: str, authorize: Authorize | None) -> Outcome:
     op, key = request["op"], request["key"]
     parts = arguments(op, request["arg"])
     name, svc = parts[:2]
     if not digest:
         stamp, _ = check(root, op, key, name, svc)
         return {}, stamp
+    if authorize is None:
+        raise PermissionError
     path = root / hub.STORE
     # Match the registry's lock order. Never hold its inner lock over a helper.
     with locked(path.with_suffix(".actions.lock")), (
@@ -272,23 +277,23 @@ def profile(root, request, digest, authorize):
         else:
             receipt = issue(root, *parts[:4])
             with locked(path.with_suffix(".lock")):
-                key, rows = register(root, op, key, parts, digest, receipt)
+                key, issued = register(root, op, key, parts, digest, receipt)
     if root == Path("/"):
         hub.speed_sync(root)
     saved = dict(id=key, saved=True)
     if op == "profile-new":
         authorize()
-        saved["delivery"] = delivery(rows)
+        saved["delivery"] = delivery(issued)
         authorize()
     return saved
 
 
-def delivery(rows):
+def delivery(rows: list[Payload]) -> Payload:
     """Receipt only. The delivery socket checks live credentials before exporting."""
     return dict(refs=sorted(row["ref"][:20] for row in rows))
 
 
-def grouping(root, request, confirm, authorize):
+def grouping(root: Path, request: Payload, confirm: str, authorize: Authorize | None) -> Outcome:
     detach = request["op"] == "detach"
     result = hub.request(root, **request, confirm=confirm, authorize=authorize, short_ref=detach)
     if confirm:
@@ -309,7 +314,7 @@ def grouping(root, request, confirm, authorize):
     return plan, result["confirm"]
 
 
-def execute(root, request, confirm, authorize, directory):
+def execute(root: Path, request: Payload, confirm: str, authorize: Authorize | None, directory: Path) -> Outcome:
     if request["op"] in GROUPS:
         return grouping(root, request, confirm, authorize)
     if request["op"] in PROFILES:
@@ -323,7 +328,7 @@ def execute(root, request, confirm, authorize, directory):
     return dict(id=result["id"], device=result["device"], saved=True)
 
 
-def audit(root, actor, request, token, key):
+def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> None:
     """Use only the verified action and locally configured recipients."""
     import az_schedule
     base = root / hub.STORE.parent
@@ -351,7 +356,7 @@ def audit(root, actor, request, token, key):
                            (uid, kind, stamp, text, key, now))
 
 
-def change(root, raw):
+def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
     result = confirmed(root, "profiles", actor, request, token, execute)
     if token and request["op"] in ("profile-new", "profile-delete"):
@@ -362,7 +367,7 @@ def change(root, raw):
     return result
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     try:
         return change(root, raw)
     except ValueError as exc:
@@ -397,7 +402,7 @@ def respond(root, raw):
         raise
 
 
-def serve(conn, uid, root=Path("/")):
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
     serve_request(conn, uid, root, respond, MAX_REQUEST)
 
 

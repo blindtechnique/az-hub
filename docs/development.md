@@ -30,6 +30,19 @@ GitHub Actions загружает эти версии автоматически
 
 Откройте `docs/index.html` из рабочей копии. Для проверки установки сравните пять блоков команд с быстрым стартом стабильного README. Проверьте копирование каждого блока и переключение трёх примеров на мобильной и настольной ширине. Снимки в `docs/assets` должны содержать только вымышленные данные. Перед публикацией убедитесь, что все руководства доступны в `main`.
 
+### Демо и снимки интерфейсов
+
+Страница клиента собирается из `vless/connect.html` с вымышленными данными. Для обновления выполните `python3 tests/render_connect_demo.py`. Не редактируйте `docs/connect.html` вручную.
+
+Для точечной проверки запустите следующие команды из корня проекта. Для браузерной части нужны Node.js, Playwright и локальный Google Chrome. Внешние запросы при проверке заблокированы.
+
+```bash
+python3 tests/render_connect_demo.py --check
+node tests/demo_pages.cjs
+```
+
+Для замены трёх снимков выполните `node tests/demo_pages.cjs --screenshots`. Сверьте карточку и меню с `bot/client_card.py`, `bot/client_limits.py`, `overlay/bin/az_console.py` и `overlay/bin/az_console_card.py`. Бот и консоль показывают отдельные сценарии. Изменения в них не создают реальных пользователей, ссылок или конфигураций.
+
 ## Проверка окружения бота
 
 Для общего прогона на Ubuntu нужны Python, `python3-cryptography python3-segno python3-qrcode python3-pil qrencode zbar-tools`, доступ к псевдотерминалу и Node.js 18+. Запустите `python3 tests/preflight.py`, затем `bash tests/run.sh`. В локальном прогоне без Node две проверки пропускаются с сообщением. В CI отсутствие Node останавливает прогон.
@@ -58,15 +71,17 @@ python3 tests/runtime122.py
 
 [CI](../.github/workflows/ci.yml) проверяет Ruff импорты, неопределённые имена, повторные ключи и отдельные ошибки синтаксиса и управления потоком. Версия Ruff закреплена в [tests/ruff.txt](../tests/ruff.txt).
 
-Для mypy и покрытия в Ubuntu используются пакеты `mypy` и `python3-coverage`. Из корня репозитория можно повторить проверку пяти модулей и отдельно измерить покрытие трёх модулей администрирования.
+Для локальной проверки IPC установите пакеты Ubuntu `mypy` и `python3-coverage`. Из корня репозитория запустите ту же команду, что и в CI.
 
 ```bash
-/usr/bin/python3 -m mypy --follow-imports=skip --check-untyped-defs --ignore-missing-imports bot/message_format.py overlay/bin/restore_guide.py vless/access_policy.py bot/dialog_storage.py overlay/bin/az_audit.py
-/usr/bin/python3 -m coverage run --branch tests/test_bot_admin_service.py
-/usr/bin/python3 -m coverage report --include='*/az_bot_admin.py,*/az_audit.py,*/bot_admins.py' --fail-under=60
+/usr/bin/python3 tests/check_bot_ipc.py
 ```
 
-Порог 60% действует на совокупный результат этих трёх файлов с учётом ветвлений. Тест `tests/test_dialog_storage.py` требует настоящего aiogram из окружения бота. Для него не нужны токен и подключение к Telegram.
+[Проверка](../tests/check_bot_ipc.py) берёт список служб из `az_bot_runtime.WORKERS`. Для всех 11 обработчиков и модуля онлайн-статусов [mypy требует аннотации функций](../tests/mypy-ipc.ini). Ещё шесть вспомогательных модулей проверяются с `check_untyped_defs`. Для семи модулей VLESS, навигации и установщика обязательны аннотации функций и покрытие от 75% на каждый файл с учётом ветвлений. Для этой группы отдельно выполните `python3 tests/check_bot_ipc.py --contracts`. Структуру данных, полученных из JSON, по-прежнему проверяет код каждой службы.
+
+Покрытие с учётом ветвлений должно составлять не менее 75% для каждого обработчика и модуля онлайн-статусов. Сохранён общий порог 60% для `az_bot_admin.py`, `az_audit.py` и `bot_admins.py`. При добавлении службы включите её тесты в `SUITES`.
+
+Тест `tests/test_dialog_storage.py` требует настоящего aiogram из окружения бота. Для него не нужны токен и подключение к Telegram.
 
 ### Проверка доступа без Telegram
 

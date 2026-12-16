@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from typing import Any, TextIO
 import pwd
 import re
 import secrets
@@ -15,8 +16,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from az_bot_components import BASE, manager, require
-from az_bot_limits import confirmed
-from az_bot_reader import features, serve_request, unique_fields
+from az_bot_limits import Authorize, Outcome, confirmed
+from az_bot_reader import Payload, features, serve_request, unique_fields
 import bot_updates as updates
 import hub_update as hub
 import telegram_store as store
@@ -28,7 +29,7 @@ ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "
        "GIT_TERMINAL_PROMPT": "0"}
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, str, str, str]:
     require(0 < len(raw) <= MAX_REQUEST)
     data = json.loads(raw.decode(), object_pairs_hook=unique_fields)
     require(type(data) is dict and data.keys() == {"actor", "op", "value", "token"})
@@ -48,16 +49,16 @@ def decode(raw):
     return uid, op, value, token
 
 
-def run(cmd, timeout=60):
+def run(cmd: list[str], timeout: int = 60) -> tuple[int, str, str]:
     proc = subprocess.run(cmd, capture_output=True, env=ENV, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     return proc.returncode, proc.stdout.strip(), ""
 
 
-def active(unit):
+def active(unit: str) -> bool:
     return run(["systemctl", "is-active", unit], 10)[1] in ("active", "activating")
 
 
-def source(base):
+def source(base: Path) -> tuple[str, str]:
     # Only the root-owned installation can choose the source. Never execute an
     # environment file, and never send the bot token to git or the installer.
     urls = re.findall(r"(?m)^AWG_INSTALL_SH_URL=(.*)$", (base/"bot.env").read_text())
@@ -70,7 +71,7 @@ def source(base):
     return branch, url
 
 
-def candidate(base, uid, target):
+def candidate(base: Path, uid: int, target: str) -> tuple[Payload, Payload | None]:
     branch, url = source(base)
     target = target or branch
     # A configured mirror is not an alias for the official upstream.
@@ -96,7 +97,7 @@ def candidate(base, uid, target):
     return view, plan
 
 
-def validate_plan(root, plan, epoch):
+def validate_plan(root: Path, plan: Payload, epoch: list[int]) -> None:
     base = root/BASE
     require(manager(root, plan["actor"]) == epoch)
     branch, url = source(base)
@@ -110,7 +111,7 @@ def validate_plan(root, plan, epoch):
     require(manager(root, plan["actor"]) == epoch)
 
 
-def start(root, plan, epoch):
+def start(root: Path, plan: Payload, epoch: list[int]) -> str:
     if active(updates.UPDATE_UNIT):
         return "Обновление уже выполняется. Откройте результат через несколько минут."
     if (updates.RECOVERY/"pending.json").exists():
@@ -131,7 +132,7 @@ def start(root, plan, epoch):
     return "⏳ Обновление запущено. Бот может перезапуститься. Итог придёт отдельным сообщением."
 
 
-def execute(root, key):
+def execute(root: Path, key: str) -> int:
     require(re.fullmatch("[a-f0-9]{64}", key))
     path = root/"run/az-hub/update-jobs"/key
     job = store.read_json(path)
@@ -163,8 +164,13 @@ def execute(root, key):
         if "mirror" in plan:
             updates.INSTALL_SH_URL = plan["mirror"]
         else:
-            os.environ["AZ_HUB_UPDATE_PLAN"] = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode()
-        rc = updates.run_update()
+            bound = dict(plan, epoch=job["epoch"])
+            os.environ["AZ_HUB_UPDATE_PLAN"] = base64.urlsafe_b64encode(json.dumps(bound).encode()).decode()
+
+        def authorize() -> None:
+            require(manager(root, plan["actor"]) == job["epoch"])
+
+        rc = updates.run_update(authorize=authorize)
     except (OSError, ValueError, subprocess.SubprocessError):
         rc = 1
     data = updates.read_update()
@@ -181,13 +187,13 @@ def execute(root, key):
     return rc
 
 
-def lock(root):
+def lock(root: Path) -> TextIO:
     handle = (root/"run/az-hub/update-notices.lock").open("a")
     fcntl.flock(handle, fcntl.LOCK_EX)
     return handle
 
 
-def base_notices(root, uid, op, value, token, epoch):
+def base_notices(root: Path, uid: int, op: str, value: str, token: str, epoch: list[int]) -> Payload:
     """Observe upstream separately from AZ Hub's locally reviewed transition."""
     import az_base_update as upgrade
     import az_setup_runner as upstream
@@ -237,7 +243,7 @@ def base_notices(root, uid, op, value, token, epoch):
         return dict(text="🔔 " + "\n".join(lines), ready=bool(ready), token=item["token"])
 
 
-def notices(root, uid, op, value, token, epoch):
+def notices(root: Path, uid: int, op: str, value: str, token: str, epoch: list[int]) -> Payload:
     base = root/BASE
     if op == "release":
         initial = store.alerts(base, uid)
@@ -303,16 +309,20 @@ def notices(root, uid, op, value, token, epoch):
         return dict(tag=tag, token=delivery["token"])
 
 
-def respond(root, raw):
+def respond(root: Path, raw: bytes) -> Payload:
     uid, op, value, token = decode(raw)
     epoch = manager(root, uid)
     base = root/BASE
     if op in ("menu", "apply"):
-        def handle(root, request, saved, authorize, directory):
+        def handle(
+            root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path,
+        ) -> Outcome:
             if not saved:
                 view, plan = candidate(base, uid, value)
                 view["alerts"] = bool(store.alerts(base, uid).get("enabled"))
                 return dict(view, actionable=bool(plan)), dict(plan=plan)
+            if authorize is None:
+                raise PermissionError
             authorize()
             require(saved["plan"] and manager(root, uid) == epoch)
             return dict(text=start(root, saved["plan"], epoch))
@@ -330,7 +340,9 @@ def respond(root, raw):
         if op == "base-status":
             result = dict(text=upgrade.status(root))
         else:
-            def base_action(root, request, saved, authorize, directory):
+            def base_action(
+                root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path,
+            ) -> Outcome:
                 stamp, lines = upgrade.plan(root)
                 if not authorize:
                     return dict(text="\n".join(lines), available=bool(stamp)), dict(stamp=stamp)

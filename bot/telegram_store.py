@@ -13,7 +13,7 @@ PERSONAL = {"expiry":"До остановки · 24 ч", "deletion":"До уда
 AUDIT = {"created":"Создание клиентов", "deleted":"Удаление клиентов", "ssh":"Вход по SSH"}
 SERVER = {"services":"Службы", "sync":"Сверка доступа", "boot":"Перезагрузка",
           "disk":"Заполнение диска", "cert":"Срок сертификатов", "kernel":"Модуль AWG",
-          "geo":"Обновление геобазы"}
+          "geo":"Обновление геобазы", "doctor":"Доктор · критические ошибки"}
 CATEGORIES = {**PERSONAL, **AUDIT, **SERVER}
 
 
@@ -27,6 +27,8 @@ def options(tasks, uid, kind=None, enabled=None, *, authorize=None):
             db.execute("INSERT OR REPLACE INTO notice_options VALUES (?,?,?)", (uid, kind, enabled))
             if not enabled:
                 db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=?", (uid, kind))
+                if kind == "doctor":
+                    db.execute("DELETE FROM notice_seen WHERE uid=? AND kind='doctor'", (uid,))
         return {r["kind"]: bool(r["enabled"]) for r in db.execute(
             "SELECT kind,enabled FROM notice_options WHERE uid=?", (uid,))}
 

@@ -70,6 +70,11 @@ management /run/openvpn-server/vpn-udp.sock unix
             ctl.assert_not_called()
             self.assertFalse(hook.exists())
             listener.write_text(ov.OLD_LISTENER)
+            worker = ov.SYSTEM / (ov.UNIT + "@.service")
+            worker.write_text(ov.OLD_WORKER + "# custom")
+            with self.assertRaisesRegex(ValueError, "Чужая настройка"):
+                ov.configure("enable", quiet=True)
+            worker.write_text(ov.OLD_WORKER)
             # Fake ownership only on runners without root.
             import os
             stat = Path.stat
@@ -93,9 +98,15 @@ management /run/openvpn-server/vpn-udp.sock unix
                     if code:
                         ctl.assert_any_call("disable", unit)
                     self.assertFalse(hook.exists())
+                    self.assertEqual(worker.read_text(), ov.OLD_WORKER)
                 ctl.side_effect = None
                 ov.configure("enable", quiet=True)
                 self.assertEqual(listener.read_text(), ov.LISTENER)
+                self.assertEqual(worker.read_text(), ov.WORKER)
+                self.assertNotIn("ReadWritePaths=/run\n", ov.WORKER)
+                self.assertIn("RuntimeDirectoryPreserve=yes", ov.WORKER)
+                self.assertEqual([x for x in ov.WORKER.splitlines() if x.startswith("CapabilityBoundingSet=")],
+                                 ["CapabilityBoundingSet=CAP_NET_ADMIN"])
                 self.assertIn("SocketUser=root", ov.LISTENER)
                 self.assertIn("u:nobody:-w-", ov.LISTENER)
                 ctl.reset_mock()

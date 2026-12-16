@@ -30,8 +30,12 @@ After the base installation and reboot, reconnect over IPv4 and verify AntiZapre
 cd /root/az-hub && bash install.sh
 ```
 
+## Upgrading to 1.5.0
+
+Keep both archives, all parts and `restore.txt` off the server. Store the password separately. Automatic server backups use a separate password. Check the [migration steps](update.md#переход-с-121-на-150) and [backup guide](hub-backup.md#какой-пароль-понадобится) before switching servers.
+
 ## First client
 
-Run `az-hub` as root. Select **Клиенты** (Clients) → **Создать** (Create). In Telegram, use `/start` if you installed the optional bot. **Назад** means Back, **Отмена** means Cancel. Treat configuration files, subscription URLs and QR codes as credentials.
+Run `az-hub` as root. Select **Клиенты** (Clients) → **Создать клиента** (Create client). In Telegram, use `/start` if you installed the optional bot. **Назад** means Back, **Отмена** means Cancel. Treat configuration files, subscription URLs and QR codes as credentials.
 
 [Russian manual](README.md) · [Backup and recovery](hub-backup.md) · [Private security reports](https://github.com/blindtechnique/az-hub/security/advisories/new)

@@ -126,11 +126,26 @@ class ProfileDelivery:
             mode, fmt = item["mode"], item["fmt"]
             label = {"az":"AntiZapret", "vpn":"Полный VPN"}[mode]
             with tempfile.TemporaryDirectory() as tmp:
+                if fmt == "routes":
+                    path = Path(tmp, f"az-wg-{name}-mikrotik-routes.txt")
+                    path.write_text(item["text"], encoding="ascii")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=(
+                        f"📡 {name} · MikroTik · маршруты WireGuard AntiZapret\n"
+                        "Перед импортом проверьте шлюз, существующие маршруты и пересечения с LAN."))
+                    continue
                 mobile = bool(item.get("mobile"))
                 suffix = ("-keenetic" if item.get("routerWG") else "-keenetic-udp" if item.get("keenetic")
                           else "-mobile" if mobile else "")
+                if item.get("vendor"):
+                    suffix = "-" + item["vendor"] + ("-udp" if fmt == "ovpn" else "")
                 path = Path(tmp, f"{mode}-{name}{suffix}" + (".ovpn" if fmt == "ovpn" else f"-{fmt}.conf"))
                 path.write_bytes(item["text"].encode())
+                if item.get("vendor"):
+                    proto = {"wg": "WireGuard", "ovpn": "OpenVPN UDP"}.get(fmt, "AWG "+item["version"])
+                    caption = (f"📡 {name} · {proto} · {label}\n{item['routerName']} · {item['firmware']}"
+                               "\nКлюч общий с исходным профилем. Используйте один экземпляр за раз.")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=caption)
+                    continue
                 if item.get("routerWG"):
                     proto = "WireGuard" if fmt == "wg" else "AWG " + item["routerWG"]
                     caption = (f"📡 {name} · {proto} · {label}\nKeenetic / Netcraze · {item['firmware']}"

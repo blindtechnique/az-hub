@@ -224,6 +224,8 @@ if [ "$REGEN" = 1 ] && [ -f "$STATE_META" ]; then
     . "$STATE_META"
     [ "${SET_PRESET:-0}" = 1 ]   && PRESET="$saved_preset"     || PRESET="${META_PRESET:-medium}"
     [ "${SET_TEMPLATE:-0}" = 1 ] && TEMPLATE="$saved_template" || TEMPLATE="${META_TEMPLATE:-}"
+    # Older component installs saved the UI label instead of the generator default.
+    if [ "$TEMPLATE" = auto ]; then TEMPLATE=""; fi
     [ "${SET_FP:-0}" = 1 ]       && FP="$saved_fp"             || FP="${META_FP:-chrome}"
     [ "${SET_HOST:-0}" = 1 ]     && HOST="$saved_host"         || HOST="${META_HOST:-}"
     [ "${SET_MTU:-0}" = 1 ]      && MTU="$saved_mtu"           || MTU="${META_MTU:-0}"

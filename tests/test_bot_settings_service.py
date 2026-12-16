@@ -17,6 +17,53 @@ import protocol_settings as ui
 
 
 class JobPermissions(unittest.TestCase):
+    def test_list_refresh_repairs_only_generated_dns_zones(self):
+        from az_job_limits import refresh_lists
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generated = root/"root/antizapret/result"
+            target = root/"etc/knot-resolver"
+            for directory in (generated, target):
+                directory.mkdir(parents=True)
+                for name in ("proxy", "deny", "secret", "warp"):
+                    path = directory/(name+".rpz")
+                    path.write_bytes(b"same" if directory == generated or name != "deny" else b"diff")
+                    path.chmod(0o600)
+            os.link(target/"warp.rpz", target/"other")
+            with patch.object(os, "umask") as mask, patch.object(os, "execv") as start:
+                refresh_lists(root)
+            mask.assert_called_once_with(0o022)
+            start.assert_called_once_with("/bin/bash", ["bash", str(generated.parent/"doall.sh")])
+            for path in (generated/"proxy.rpz", target/"proxy.rpz"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            for path in (target/"deny.rpz", target/"warp.rpz", target/"secret.rpz", generated/"secret.rpz"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_openvpn_menu_ids_and_package_scope(self):
+        from az_job_limits import patch_script
+        modern = """if [[ "$1" =~ ^[1-4]$ ]]; then
+    echo '1) None 3) Strong 4) Error-Free'
+fi
+apt-get update
+apt-get install -f -y
+apt-get dist-upgrade -y --fix-missing -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+apt-get install -y openvpn curl
+    apt-get autoremove --purge -y
+apt-get clean
+make install
+"""
+        for choice, expected in zip("012", "134"):
+            script, n = patch_script(modern, choice)
+            self.assertEqual(n, expected)
+            self.assertIn("apt-get --no-remove install -y openvpn curl", script)
+            self.assertIn("make install", script)
+            for unsafe in ("dist-upgrade", "autoremove", "install -f", "apt-get clean"):
+                self.assertNotIn(unsafe, script)
+            self.assertEqual(patch_script('if [[ "$1" =~ ^[0-2]$ ]]; then', choice)[1], choice)
+        for source, choice in ((modern, "3"), ("unknown", "1"), (modern + "apt-get upgrade", "1")):
+            with self.assertRaises(ValueError):
+                patch_script(source, choice)
+
     def test_background_job_denies_stale_grant_before_and_after_command(self):
         job = dict(actor=42, op="certificate", value="", epoch="valid")
         with patch.object(service,"access",side_effect=["revoked","valid","revoked"]), \
@@ -27,6 +74,26 @@ class JobPermissions(unittest.TestCase):
             with self.assertRaises((ValueError, PermissionError)):
                 service.execute(job)
             run.assert_called_once()
+
+    def test_vless_job_filters_private_fields_and_uses_bound_nonce(self):
+        job = dict(actor=44, op="vless", value=["--primary","tcp"], epoch=[1,2])
+        nonce = "f"*32
+        response = dict(titles={"az":"Test"}, private_key="secret", nonce=nonce,
+                        certificate=dict(domain="example.test", key="secret"), notes=["info"])
+        with patch.object(service,"access",return_value=[1,2]), patch.object(service.subprocess,"run") as run:
+            run.return_value.stdout = json.dumps(response).encode()
+            view = service.execute(job)
+            self.assertNotIn("secret",json.dumps(view))
+            self.assertEqual(view["nonce"],nonce)
+            self.assertEqual(run.call_args.args[0][-2:],["--prepare","44"])
+            run.return_value.stdout = json.dumps(dict(titles={},result="secret")).encode()
+            view = service.execute(dict(job,nonce=nonce))
+            self.assertNotIn("secret",json.dumps(view))
+            self.assertEqual(run.call_args.args[0][2:],["--confirm",nonce,"--admin","44"])
+            run.reset_mock()
+            with self.assertRaises(ValueError):
+                service.execute(dict(job,nonce="expired"))
+            run.assert_not_called()
 
     def test_limits_for_writes(self):
         import az_job_limits as limits

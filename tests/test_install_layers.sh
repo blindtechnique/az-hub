@@ -17,7 +17,9 @@ echo
 echo "── Обратная совместимость: пусто = как у слоя 2.0 ──────────────────────"
 has "integration подставляет PRESET"  'local p3="${PRESET3:-$PRESET}"' "$INTG"
 has "и TEMPLATE"                      't3="${TEMPLATE3:-$TEMPLATE}"'   "$INTG"
-has "install.sh не выдумывает пресет" 'local P3="${AWG_PRESET3:-}"'    "$INST"
+planner="$(dirname "$INST")/overlay/bin/az_install_plan.py"
+layer="$(python3 -EBs "$planner" layer /dev/null "" "" "" "" "" "")" || fail=1
+chk "пустой пресет второго слоя" "$(sed -n '4p' <<< "$layer")" ""
 has "переменные объявлены под set -u" 'PRESET3=""; TEMPLATE3=""'       "$INTG"
 
 echo
@@ -27,27 +29,41 @@ has "VPN3_PORT" 'VPN3_PORT="${CLI_VPN3_PORT:-${pinned_vpn3:-' "$INTG"
 
 echo
 echo "── Предупреждение про router и low ─────────────────────────────────────"
-has "названы прямо"        'router и low — БЕЗ header protection' "$INST"
-has "сказано, с чего начинается полный 3.1" 'полного набора функций 3.1 выберите medium' "$INST"
-has "подтверждение после выбора"            'слой 3.1 будет без header protection' "$INST"
+has "названы прямо"        'router и low — БЕЗ header protection' "$planner"
+has "сказано, с чего начинается полный 3.1" 'полного набора функций 3.1 выберите medium' "$planner"
+has "подтверждение после выбора"            'слой 3.1 будет без header protection' "$planner"
 
 echo
 echo "── Вопросы только для выбранных слоёв без заданных портов ───────────────"
-n2=$(grep -Ec '^[[:space:]]*if \[ "\$AWG_VER" != 2 \]; then$' "$INST")
-chk "отдельный выбор пресета 3.1" "$n2" "1"
-chk "отдельный выбор портов 2.0" "$(grep -Fc 'if [ "$AWG_VER" != 3 ] && [ -z "$CLI_PORTS" ]' "$INST")" "1"
-chk "отдельный выбор портов 3.1" "$(grep -Fc 'if [ "$AWG_VER" != 2 ] && [ -z "$CLI_PORTS3" ]' "$INST")" "1"
+for ver in 2 3; do
+    pair=""; pair3=""
+    if [ "$ver" = 2 ]; then pair=33333,33334; else pair3=33335,33336; fi
+    # Deliberately provide no input for any port. A superfluous read must fail.
+    draft="$(printf '4\n0\n1\n1\n1\n' | python3 -EBs "$planner" draft /dev/null "$ver" "" "" "" "" "" \
+        1 0 0 first-menu 1 0 0 "" "$pair" "$pair3" "" "" "" 2>/dev/null)" || fail=1
+    if [ "$ver" = 2 ]; then
+        chk "2.0 без вопросов 3.1" "$(sed -n '2p;9p;10p' <<< "$draft")" $'high\n33333\n33334'
+    else
+        chk "3.1 без вопросов 2.0" "$(sed -n '4p;11p;12p' <<< "$draft")" $'high\n33335\n33336'
+    fi
+done
 
-echo
-echo "── Состояние пишется ───────────────────────────────────────────────────"
-has "AWG_PRESET3 в state"   "AWG_PRESET3='\$PRESET3'"   "$INST"
-has "AWG_TEMPLATE3 в state" "AWG_TEMPLATE3='\$TEMPLATE3'" "$INST"
+checks="$(dirname "$INST")/overlay/bin/az_install_checks.py"
+state="$(python3 -IB "$checks" state medium quic high web chrome 0 "" 1320 "" both)" || fail=1
+chk "AWG_PRESET3 в state" "$(grep '^AWG_PRESET3=' <<<"$state")" "AWG_PRESET3='high'"
+chk "AWG_TEMPLATE3 в state" "$(grep '^AWG_TEMPLATE3=' <<<"$state")" "AWG_TEMPLATE3='web'"
 
 echo
 echo "── Проверка портов 3.0 ─────────────────────────────────────────────────"
-has "есть parse_cli_ports3"          'parse_cli_ports3() {'        "$INST"
-has "ловит пересечение со слоем 2.0" 'уже занят слоем 2.0'         "$INST"
-has "вызывается при разборе"         '[ -n "$CLI_PORTS3" ] && parse_cli_ports3' "$INST"
+rc=0
+error="$(python3 -IB "$checks" cli "" "" "" "" "" 30001,30002 30003,30001 2>&1)" || rc=$?
+chk "отклоняет пересечение со слоем 2.0" "$rc" 2
+if [[ "$error" != *"30001"* || "$error" == *"30003"* ]]; then
+    echo "  ✘ неверно определён конфликтующий порт"
+    fail=1
+fi
+out="$(python3 -EBs "$planner" preflight /dev/null both "" "" "" "" "" 30001,30002 30003,30004 "" 1 "" 010000 0)" || fail=1
+chk "обе пары в исходном порядке" "$out" "30001:30002:30003:30004:end"
 
 echo
 echo "── Логика приоритета портов (эмуляция) ─────────────────────────────────"

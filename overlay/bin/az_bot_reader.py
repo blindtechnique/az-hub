@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from typing import Any, Callable
 import pwd
 import re
 import signal
@@ -16,12 +17,16 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import az_clients
 import az_bot_presence
 
+# Validated JSON objects have operation-specific fields. Keep transport,
+# identity, ACL revisions and callback signatures typed independently.
+Payload = dict[str, Any]
+
 
 MAX_REQUEST = 256
 MAX_REPLY = 1024 * 1024
 
 
-def unique_fields(pairs):
+def unique_fields(pairs: list[tuple[str, Any]]) -> Payload:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -30,7 +35,7 @@ def unique_fields(pairs):
     return result
 
 
-def grant(root, actor):
+def grant(root: Path, actor: int) -> list[int]:
     # Telegram identifies the actor to the frontend. Independently require active
     # membership in the root-managed ACL and invalidate plans across ACL rewrites.
     path = root / "opt/antizapret-awg/bot.env"
@@ -46,14 +51,14 @@ def grant(root, actor):
             or str(actor) not in [s.strip() for s in ids[0][1].split(",")]):
         raise PermissionError
     # Reject an ACL atomically replaced while we were reading its old inode.
-    def revision(st):
+    def revision(st: os.stat_result) -> list[int]:
         return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size]
     if revision(path.lstat()) != revision(info):
         raise PermissionError
     return revision(info)
 
 
-def decode(raw):
+def decode(raw: bytes) -> tuple[int, str, str]:
     if not 0 < len(raw) <= MAX_REQUEST:
         raise ValueError
     req = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
@@ -71,13 +76,13 @@ def decode(raw):
     raise ValueError
 
 
-def fields(obj, names):
+def fields(obj: Payload, names: str) -> Payload:
     # A new field added to the CLI must not silently become part of this protocol.
     return {name: obj[name] for name in names.split() if name in obj and
             (obj[name] is None or type(obj[name]) in (str, bool, int))}
 
 
-def card_view(card):
+def card_view(card: Payload) -> Payload:
     out = fields(card, "id name description missing shared mode_access delete_at deleting temporary speed_warning")
     out["public"] = bool(card.get("public"))
     out["names"] = list(card["names"])
@@ -117,7 +122,7 @@ def card_view(card):
     return out
 
 
-def config(path):
+def config(path: Path) -> Payload:
     try:
         data = json.loads(path.read_bytes())
         return data if isinstance(data, dict) else {}
@@ -125,14 +130,14 @@ def config(path):
         return {}
 
 
-def features(root):
+def features(root: Path) -> Payload:
     """Report capabilities and public AWG hosts only, never raw configs or URLs."""
     etc = root / "etc"
     base = root / az_clients.STORE.parent
     page = config(etc / "az-hub/page.json")
     style = config(etc / "az-hub/appearance.json")
     folder = etc / "amnezia/amneziawg"
-    def settings(path):
+    def settings(path: Path) -> dict[str, str]:
         try:
             return {k:v.strip().strip("'\"") for k, _, v in
                     (line.partition("=") for line in path.read_text().splitlines())}
@@ -180,12 +185,12 @@ def features(root):
                 delegates=[x for x in managers if type(x) is int] if isinstance(managers, list) else [])
 
 
-def vless_profiles(root):
+def vless_profiles(root: Path) -> Payload:
     from az_bot_presence import online_module
     # Pure builders from the installed release. Do not run manage.py or expose state.
     profiles = online_module(root/"opt/antizapret-vless/current/profiles.py")
     state = config(root/"etc/antizapret-vless/state.json")
-    def modes(user):
+    def modes(user: Payload) -> list[str]:
         disabled = user.get("hub_access", {}).get("disabled_modes", [])
         return [mode for mode in ("az", "vpn") if mode not in disabled]
 
@@ -197,7 +202,7 @@ def vless_profiles(root):
             for name, user in state["users"].items()}
 
 
-def versions(root):
+def versions(root: Path) -> dict[str, str]:
     import subprocess
     base = root / az_clients.STORE.parent
     # No release checks or GitHub lookups in the privileged reader.
@@ -226,7 +231,7 @@ def versions(root):
     return dict(text="\n".join(rows))
 
 
-def report(root, key):
+def report(root: Path, key: str) -> dict[str, str]:
     if root != Path("/"):
         raise ValueError
     import awg_stats
@@ -240,7 +245,7 @@ def report(root, key):
                                      view=message_format, readonly=True))
 
 
-def read_view(root, raw):
+def read_view(root: Path, raw: bytes) -> Payload:
     actor, op, key = decode(raw)
     epoch = grant(root, actor)
     result = view(root, op, key)
@@ -250,7 +255,7 @@ def read_view(root, raw):
     return result
 
 
-def view(root, op, key):
+def view(root: Path, op: str, key: str) -> Payload:
     if op == "versions":
         return versions(root)
     if op == "features":
@@ -263,7 +268,7 @@ def view(root, op, key):
         inventory = az_clients.request(root, "list", list_presence=True)
         # These fields support search by description and same-name suggestions.
         # Legacy protocol buttons carry a technical name, never a command or path.
-        def summary(row):
+        def summary(row: Payload) -> Payload:
             profiles = [dict(service=p["service"], name=p["name"], ref=p["ref"][:20])
                         for p in row["profiles"] if p.get("certificate_record", "V") == "V"]
             return dict(fields(row, "id name description missing revision temporary delete_at online"),
@@ -276,11 +281,14 @@ def view(root, op, key):
     return az_bot_presence.attach(root, card, card_view(card))
 
 
-def serve(conn, uid, root=Path("/")):
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
     serve_request(conn, uid, root, read_view, MAX_REQUEST)
 
 
-def serve_request(conn, uid, root, handler, max_request):
+def serve_request(
+    conn: socket.socket, uid: int, root: Path, handler: Callable[[Path, bytes], Payload],
+    max_request: int,
+) -> None:
     """One bounded JSON request per accepted Unix stream. No caller-supplied UID or paths."""
     if conn.family != socket.AF_UNIX or uid <= 0:
         return
@@ -297,7 +305,7 @@ def serve_request(conn, uid, root, handler, max_request):
             raw.extend(chunk)
         if len(raw) > max_request:
             raise ValueError
-        reply = json.dumps(handler(root, raw), ensure_ascii=False, separators=(",", ":")).encode()
+        reply = json.dumps(handler(root, bytes(raw)), ensure_ascii=False, separators=(",", ":")).encode()
         if len(reply) > MAX_REPLY:
             raise ValueError
     except Exception:

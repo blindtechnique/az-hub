@@ -98,7 +98,8 @@ class GeoService(unittest.TestCase):
         folder.mkdir(parents=True, mode=0o700)
         mm = MagicMock()
         mm.open_database.side_effect = lambda p: MagicMock(**{
-            "__enter__.return_value.metadata.return_value.database_type": Path(p).stem})
+            "__enter__.return_value.metadata.return_value.database_type": Path(p).stem,
+            "__enter__.return_value.get.return_value": {"country": {}, "autonomous_system_number": 123}})
         with patch.object(az_geo,"reader",return_value=mm), patch.object(az_geo,"get",side_effect=AssertionError):
             for name in az_geo.FILES:
                 (folder/name).write_bytes(b"fixture")

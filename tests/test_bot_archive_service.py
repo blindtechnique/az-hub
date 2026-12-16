@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -46,7 +47,7 @@ class ArchiveService(unittest.TestCase):
         for uid in (42,43,44):
             self.exchange(uid, "key-save", password=f"dummy-personal-{uid}")
 
-    def run_command(self, cmd, timeout=300, password=None):
+    def run_command(self, cmd, timeout=300, password=None, role=None):
         self.commands.append(cmd)
         if "stage" in cmd:
             return 0, worker.checksum(Path(cmd[-1])), ""
@@ -481,6 +482,22 @@ class ArchiveService(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.exchange(44, "plan", "hub", blobs=dict(hub=b"overlay"))
             run.assert_called_once()
+
+    def test_stock_timer_does_not_inherit_reissued_role(self):
+        import az_job_limits as jobs
+        blobs = dict(stock=b"native")
+        token = self.exchange(44, "plan", "stock", blobs=blobs)["confirm"]
+        self.exchange(44, "apply", "stock", blobs=blobs, token=token)
+        flag, = [a for a in self.commands[-1] if a.startswith("--setenv=AZ_HUB_JOB_ROLE=")]
+        with patch.dict(os.environ, AZ_HUB_JOB_ROLE=flag.split("=", 2)[2]):
+            jobs.check_manager(self.root)
+            original = self.roles.read_bytes()
+            self.roles.write_text("{}")
+            with self.assertRaises(PermissionError):
+                jobs.check_manager(self.root)
+            self.roles.write_bytes(original)
+            with self.assertRaises(PermissionError):
+                jobs.check_manager(self.root)
 
     def test_pair_resume_and_legacy(self):
         pair = dict(stock=b"native",hub=b"overlay")

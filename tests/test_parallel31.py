@@ -303,7 +303,7 @@ class Independent(unittest.TestCase):
         (repo / "patches").mkdir()
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
-        for name in ("awg_bot.py", "client_card.py", "client_creation.py", "archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py",
+        for name in ("awg_bot.py", "client_card.py", "client_creation.py", "archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py",
                      "awg-expire.service", "awg-expire.timer"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
@@ -703,6 +703,8 @@ esac''',
         self.args.endpoint31 = "separate.example.org"
         old = self.snapshot()
         self.install()
+        for name in ("awg_rollback.py", "az_kmod.py", "az_job_limits.py"):
+            self.assertEqual((self.dest / name).read_bytes(), (ROOT / "bin" / name).read_bytes())
         dns = (self.d / "knot").read_text()
         self.assertIn(old.pop(self.d / "knot").decode().splitlines()[0], dns)
         self.assertIn("10.29.12.0/24", dns)

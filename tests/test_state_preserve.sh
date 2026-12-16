@@ -35,19 +35,10 @@ ok()  { printf '  ✔ %s\n' "$1"; }
 bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=1; }
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-# state_val вырезаем вместе с функцией: collect_choices теперь зовёт её, и без
-# неё стенд мерил бы не то, что работает на сервере.
-CC="$(sed -n '/^state_val()/,/^}$/p;/^collect_choices()/,/^}$/p' install.sh)"
-# Only the fixture determines whether this is an existing installation.
-CC="${CC//\/etc\/amnezia\/amneziawg\/services.env/$WORK/services.env}"
-if [ -z "$CC" ]; then
-    echo "  ✘ не нашли collect_choices в install.sh — мерить нечего"
-    exit 1
-fi
-case "$CC" in
-    *state_val*) ;;
-    *) echo "  ✘ state_val не попала в вырез — стенд мерил бы не то"; exit 1 ;;
-esac
+# Run the real collector and Python planner, redirect only the host probes.
+CC="$(sed -n '/^install_plan()/,/^}$/p;/^pending_choices()/,/^}$/p;/^collect_choices()/,/^}$/p;/^publish_choices()/,/^}$/p' install.sh)"
+CC="${CC//\/run\/az-hub-install./$WORK/az-hub-install.}"
+[ -n "$CC" ] || exit 1
 
 # ── стенд ───────────────────────────────────────────────────────────────────
 # Функция вырезается из install.sh и запускается с заглушками вместо диалогов:
@@ -58,11 +49,8 @@ F_CLI=firefox
 P3_CLI=""
 T3_CLI=""
 # Версия слоя. VER_CLI="" означает «--awg не задан», и тогда всё решает либо
-# сохранённое значение, либо диалог; VER_ANSWER — что владелец ответит в нём.
+# сохранённое значение, либо диалог.
 VER_CLI=both
-VER_ANSWER=""
-# Порты из командной строки. Заглушка parse_cli_ports объявляет себя вслух и
-# выставляет выбор — так видно, дошло ли дело до разбора вообще.
 PORTS_CLI=""
 run_cc() {  # run_cc <строки прежнего state или ""> <CLI_PRESET> <RECONFIGURE> [ответы диалога]
     local prev="$1" preset="$2" rec="$3" answers="${4:-}"
@@ -72,6 +60,8 @@ run_cc() {  # run_cc <строки прежнего state или ""> <CLI_PRESET
     # shellcheck disable=SC2034  # их читает вырезанная функция через eval
     (
         set -euo pipefail
+        CLI_TRAILERS="" CLI_COOKIES="" CLI_MTU3="" RESERVED_PORTS=""
+        REPO_DIR="$PWD"
         STATE="$st"
         RECONFIGURE="$rec"
         NO_BOT=1                       # бот в этом тесте не участвует
@@ -80,22 +70,13 @@ run_cc() {  # run_cc <строки прежнего state или ""> <CLI_PRESET
         CLI_PRESET3="$P3_CLI" CLI_TEMPLATE3="$T3_CLI" CLI_AWG_VER="$VER_CLI"
         log() { printf 'LOG %s
 ' "$*"; }
-        parse_cli_ports()  { AZ_PORT_CHOICE=30000; VPN_PORT_CHOICE=30001
-                             printf 'РАЗОБРАЛИ порты\n'; }
-        parse_cli_ports3() { printf 'РАЗОБРАЛИ порты3\n'; }
-        # Заглушка выбора версии сообщает, ЧТО ей предложили умолчанием:
-        # именно оно и было опасным — «обе сразу» на 2.0-сервере.
-        ask_pick()  { if [ "$1" != VER_CHOICE ]; then read -r "$1"; return; fi
-                      printf 'СПРОСИЛИ версию, умолчание=%s\n' "$2"
-                      printf -v "$1" '%s' "${VER_ANSWER:-$2}"; }
-        ask_port()  { PORT_ANSWER=0; }
-        ask_yn()    { return 1; }
-        ask_valid() { return 1; }
-        has_tty()   { return 1; }
+        layer_installed() { test -f "$WORK/services.env"; }
+        installer_ui() { return 1; }
         eval "$CC"
-        collect_choices
+        collect_choices || exit 2
+        publish_choices || exit 2
         printf 'ПОРТ_ВЫБОР=%s\n' "${AZ_PORT_CHOICE:-}"
-    ) <<< "$answers" > "$logf" 2>&1 || {
+    ) <<< "$answers"$'\n\n\n\n' > "$logf" 2>&1 || {
         printf 'ПАДЕНИЕ\n'
         sed 's/^/       /' "$logf" >&2
         return 1
@@ -211,13 +192,13 @@ head_ "8. --preset не переспрашивает версию слоя"
 # половина: --plan выходит ДО collect_choices и читает AWG_VER из state, а
 # прогон переспрашивал — `--plan --preset X` показывал одни слои, а
 # `--preset X` делал другие. Сухой прогон врал.
-T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI="" VER_ANSWER=""
+T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=""
 S6="$(run_cc "AWG_PRESET='medium'
 AWG_MTU='1280'
 AWG_VER='2'" paranoid 0)"
 want "$S6" AWG_VER 2 "сервер 2.0-only получит слой 3.0, которого не заказывал"
 case "$(cat "$WORK/run.log")" in
-    *"СПРОСИЛИ версию"*) bad "--preset спрашивает про версию слоя" \
+    *"Какую версию AmneziaWG"*) bad "--preset спрашивает про версию слоя" \
         "он не спрашивал ни MTU, ни домен — значит и версию менять не должен" ;;
     *) ok "и вопроса не задаёт вовсе" ;;
 esac
@@ -226,37 +207,30 @@ esac
 head_ "9. Там, где версию спрашивают, умолчание — то, что уже стоит"
 # Пункт меню «Переустановить заново» обещает переспросить ВСЕ параметры, и это
 # обещание остаётся. Но Enter обязан означать «как есть», а не «добавь слой».
-T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI="" VER_ANSWER=""
+T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=""
 S7="$(run_cc "AWG_PRESET='medium'
-AWG_VER='2'" "" 1 "3
+AWG_VER='2'" "" 1 "
+3
 0
 1
 1
 1")"
-case "$(cat "$WORK/run.log")" in
-    *"СПРОСИЛИ версию, умолчание=1"*) ok "умолчание — сохранённое (2.0)" ;;
-    *"СПРОСИЛИ версию, умолчание=3"*) bad "умолчание осталось «обе сразу»" \
-        "Enter на 2.0-сервере поднимет слой 3.0 со сборкой Go и двумя портами" ;;
-    *) bad "версию не спросили при --reconfigure" \
-        "пункт меню обещает переспросить ВСЕ параметры" ;;
-esac
+grep -q 'Какую версию AmneziaWG' "$WORK/run.log" || bad "Пропущен выбор версии"
 want "$S7" AWG_VER 2 "Enter изменил версию слоя"
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "10. На чистой установке умолчание прежнее — «обе сразу»"
 # Переносить нечего, и здесь «обе сразу» правильно: это и есть рекомендуемый
 # вариант для нового сервера.
-T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI="" VER_ANSWER=""
-S8="$(run_cc "" "" 0 "3
+T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=""
+S8="$(run_cc "" "" 0 "
+3
 3
 0
 1
 1
 1")"
-case "$(cat "$WORK/run.log")" in
-    *"СПРОСИЛИ версию, умолчание=3"*) ok "умолчание «обе сразу»" ;;
-    *) bad "умолчание на чистой установке изменилось" "$(grep СПРОСИЛИ "$WORK/run.log" || echo 'вопроса не было')" ;;
-esac
+grep -q 'Какую версию AmneziaWG' "$WORK/run.log" || bad "Пропущен выбор версии"
 want "$S8" AWG_VER both "новый сервер должен получать оба слоя по умолчанию"
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -267,12 +241,12 @@ head_ "11. --awg-ports не перебивает закреплённый пор
 # Endpoint у ВСЕХ выданных конфигов оставался прежним — regen-all его не правит,
 # лечится только перевыпуском. Вдобавок --plan выходит до collect_choices и
 # печатал СТАРЫЕ порты: сухой прогон и настоящий расходились.
-T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=both VER_ANSWER=""
+T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=both
 PORTS_CLI="30000,30001"
 S9="$(run_cc "$PREV" "" 0)"
 LOG="$(cat "$WORK/run.log")"
 case "$LOG" in
-    *"РАЗОБРАЛИ порты"*) bad "флаг разобран на установленном сервере" \
+    *"ПОРТ_ВЫБОР=30000"*) bad "флаг разобран на установленном сервере" \
         "порт переедет, а Endpoint у выданных конфигов останется старым" ;;
     *) ok "флаг не применён" ;;
 esac
@@ -288,7 +262,7 @@ esac
 
 # Обратная сторона: с --reconfigure смена порта — осознанное действие, и она
 # обязана работать. Иначе починка превратилась бы в «порт сменить нельзя».
-T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=both VER_ANSWER=""
+T_CLI="" F_CLI="" P3_CLI="" T3_CLI="" VER_CLI=both
 PORTS_CLI="30000,30001"
 run_cc "$PREV" "" 1 "5
 3
@@ -297,7 +271,7 @@ run_cc "$PREV" "" 1 "5
 3
 1" >/dev/null
 case "$(cat "$WORK/run.log")" in
-    *"РАЗОБРАЛИ порты"*) ok "с --reconfigure флаг применяется" ;;
+    *"ПОРТ_ВЫБОР=30000"*) ok "с --reconfigure флаг применяется" ;;
     *) bad "--reconfigure --awg-ports не работает" "сменить порт стало нечем" ;;
 esac
 touch "$WORK/services.env"
@@ -307,18 +281,19 @@ fi
 PORTS_CLI=""
 
 # ═══════════════════════════════════════════════════════════════════════════
-head_ "7. Правило записано в коде, а не подобрано под тест"
-# Перенос обязан читать сохранённое состояние внутри ветки --preset и обязан
-# покрывать все ключи. Если кто-то заменит его на константу или снова забудет
-# половину, разделы выше могут остаться зелёными по случайности.
-BR="$(printf '%s\n' "$CC" | sed -n '/if \[ -n "\$CLI_PRESET" \]/,/^    else$/p')"
-for k in AWG_TEMPLATE AWG_FP AWG_PRESET3 AWG_TEMPLATE3 AWG_MTU AWG_HOST; do
-    if printf '%s\n' "$BR" | grep -q "$k"; then
-        ok "ветка --preset читает $k"
-    else
-        bad "в ветке --preset нет $k" "значит оно берётся из умолчания"
-    fi
-done
+head_ "7. Второй набор ответов тоже переносится без переопределений"
+ALT="AWG_VER=3
+AWG_TEMPLATE=dns
+AWG_FP=firefox
+AWG_PRESET3=high
+AWG_TEMPLATE3=tls
+AWG_MTU=1337
+AWG_HOST=alt.example"
+VER_CLI=""
+S10="$(run_cc "$ALT" high 0)"
+while IFS='=' read -r k v; do
+    want "$S10" "$k" "$v" "не перенесено $k"
+done <<< "$ALT"
 
 printf '\n'
 [ "$fail" = 0 ] && echo "═══ ВСЁ ЗЕЛЁНОЕ ═══" || echo "═══ ЕСТЬ ПАДЕНИЯ ═══"

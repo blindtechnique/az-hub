@@ -83,6 +83,14 @@ def verify_admin(plan):
     if isinstance(plan, ConsolePlan):
         require(os.geteuid() == 0 and BOT_UNIT.is_file() == plan["bot"], "Проверьте права и установку бота")
         return
+    if "epoch" in plan:
+        # The isolated broker validated the delegation before spawning us.
+        # Check again under the update lock, including after checkout/backup.
+        if __name__ == "__main__" and str(hub.DEST) not in sys.path:
+            sys.path.insert(0, str(hub.DEST))
+        from az_bot_components import manager
+        require(manager(hub.DEST.parent.parent, plan["actor"]) == plan["epoch"], "Права изменились")
+        return
     text = (hub.DEST / "bot.env").read_text()
     matches = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
     require(len(matches) == 1, "Проверьте администраторов")
@@ -243,6 +251,8 @@ def update_web(page, undo):
         paths = {page.APP / site, *page.home_site.changes(page.page_style.HOME, None),
                  *page.guide_assets(), page.LOCATION, page.APP / "nginx.conf",
                  page.https.SITE, page.page_style.FRONT}
+        if policy.get("managed"):
+            paths.update(page.managed_http(policy["base"]))
         with changes(page, paths, undo, policy.get("managed")):
             page.refresh_home(policy)
 
@@ -312,6 +322,7 @@ def transaction(repo, work, plan, report, module, page, status=None):
                 undo.journal.save(step=step, has_vless=True)
             report(step, folder)
             update_vless(module, undo)
+            verify_admin(plan)
         step = "web"
         if undo.journal:
             undo.journal.save(step=step)

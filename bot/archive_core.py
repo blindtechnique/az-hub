@@ -158,12 +158,13 @@ def remember(dest, path, boot):
         os.link(copy, dest)
 
 
-def stock_command(bundle, digest, lock):
+def stock_command(bundle, digest, lock, *, role=None):
     import hub_update
 
     unit = "az-hub-stock-restore"
     cmd = ["systemd-run","--unit="+unit,"--on-active=15s","--timer-property=RemainAfterElapse=no","--collect",
            *hub_update.job_properties("restore"),
            "--setenv=AWG_CLIENT_SH_LOCK="+lock,
+           *(["--setenv=AZ_HUB_JOB_ROLE="+role] if role is not None else []),
            *bundle("stock-backup","restore",digest)]
     return cmd

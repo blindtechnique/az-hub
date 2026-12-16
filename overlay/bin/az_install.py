@@ -1,23 +1,18 @@
-"""Interactive AWG draft. The shell validates the answers again and owns all writes."""
+"""Interactive AWG draft. az_install_plan validates and publishes the selected settings."""
+from collections.abc import Collection
 import re
 import subprocess
 import sys
 
 import az_prompt as ui
+from az_install_checks import BROWSERS, LEVELS, TEMPLATES as CLI_TEMPLATES, domain, valid_port
 
 VERSIONS = {"2": "2.0", "3": "3.1", "both": "2.0 и 3.1"}
-LEVELS = ("router", "low", "medium", "high", "paranoid")
-TEMPLATES = ("авто", "quic", "tls", "web", "voip", "dns", "mixed")
+TEMPLATES = ("авто", *CLI_TEMPLATES)
 KEYS = ("version", "preset", "preset3", "template", "browser", "mtu", "host",
         "az", "vpn", "az3", "vpn3", "bot", "vless", "mtu3")
 PORTS = {"az": "2.0 · AntiZapret", "vpn": "2.0 · Полный VPN",
          "az3": "3.1 · AntiZapret", "vpn3": "3.1 · Полный VPN"}
-
-
-def domain(value):
-    return not value or (len(value) <= 253 and all(
-        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
-        for part in value.split(".")))
 
 
 def edit_field(label, current, valid, error, *, auto=False):
@@ -31,17 +26,18 @@ def edit_field(label, current, valid, error, *, auto=False):
         print(error, file=sys.stderr)
 
 
-def udp(number, others, reserved):
+def udp(number: str, others: Collection[str], reserved: Collection[str]) -> bool:
     if not number:
         return True
-    if (not re.fullmatch(r"[1-9][0-9]{0,4}", number) or int(number) > 65535
-            or number in others or number in reserved):
+    if (not valid_port(number) or number in others or number in reserved):
         return False
     return not subprocess.check_output(["ss", "-Huan", "sport = :" + number], timeout=5).strip()
 
 
-def wizard(version, previous, installed, bot, vless, reserved, az, vpn, az3, vpn3,
-           preset3="", template="", template3="", browser="", trailers="", cookies="", mtu3=""):
+def wizard(version: str, previous: str, installed: str, bot: str, vless: str, reserved: str,
+           az: str, vpn: str, az3: str, vpn3: str, preset3: str = "", template: str = "",
+           template3: str = "", browser: str = "", trailers: str = "", cookies: str = "",
+           mtu3: str = "") -> list[str]:
     ports = (az, vpn, az3, vpn3)
     if not version:
         version = ui.select_value("Версии AmneziaWG", VERSIONS, previous or "both",
@@ -146,7 +142,7 @@ def wizard(version, previous, installed, bot, vless, reserved, az, vpn, az3, vpn
                                        "Для первого подключения рекомендуем web. Для двух версий шаблон общий.")
                 state[key] = "" if item == "авто" else item
             elif key == "browser":
-                state[key] = ui.select_value("Профиль браузера", ("chrome", "firefox", "safari"), old)
+                state[key] = ui.select_value("Профиль браузера", BROWSERS, old)
             elif key == "mtu3":
                 item = ui.select_value("MTU 3.1", ("1380", "1320", "1280", "свой"), old,
                                        "Значение будет одинаковым на сервере и в новых конфигурациях 3.1.",

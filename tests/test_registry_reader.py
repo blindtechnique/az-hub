@@ -213,6 +213,45 @@ class RegistryReader(unittest.TestCase):
             view = live.attach(self.root, full, service.card_view(full))
         self.assertNotIn("1.1.1.1", json.dumps(view))
 
+    def test_absent_loader_and_unexpected_activity_result(self):
+        with patch.object(live.importlib.util, "spec_from_file_location", return_value=None):
+            with self.assertRaises(ValueError):
+                live.online_module(self.root/"missing.py")
+        with patch.object(live.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b'[]'
+            with self.assertRaises(ValueError):
+                live.xray_online("alex@az")
+
+    def test_vless_reader_filters_modes_and_excludes_private_data(self):
+        raw = json.dumps(dict(actor=42, op="vless")).encode()
+        state = self.root/"etc/antizapret-vless/state.json"
+        state.write_text(json.dumps(dict(port=443, base="https://example.test",
+            users={"alex":dict(hub_access=dict(disabled_modes=["vpn"]), device_binding="private-test")})))
+        with patch.object(live, "online_module") as loader:
+            profile = loader.return_value
+            profile.status.return_value = {"enabled":True}
+            profile.transports.return_value = ["tcp"]
+            profile.inputs.return_value = ["tcp"]
+            profile.primary.return_value = "tcp"
+            profile.page_policy.return_value = {}
+            view = service.read_view(self.root, raw)
+        self.assertEqual(view["alex"]["enabled_modes"], ["az"])
+        self.assertTrue(view["alex"]["hwid"])
+        self.assertNotIn("private-test", json.dumps(view))
+
+    def test_versions_never_run_a_binary_from_an_offline_root(self):
+        marker = self.acl.parent/".hub-rev"
+        marker.write_text("test build")
+        os.utime(marker,(1704067200,1704067200))
+        binary = self.root/"opt/antizapret-vless/current/xray"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        with patch.object(subprocess, "run") as run:
+            view = service.read_view(self.root,b'{"actor":42,"op":"versions"}')
+            self.assertIn("202401010000 UTC",view["text"])
+            run.assert_not_called()
+
     def test_source_parsers_without_network(self):
         with patch.dict(os.environ, AWG_DIR=str(self.work / "awg")):
             import awg_stats
@@ -720,6 +759,7 @@ class CardLifecycle(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         import bot_jobs
         self.jobs = bot_jobs
+        self.default_interval = bot_jobs.CARD_INTERVAL
         self.enterContext(patch.object(bot_jobs, "CARD_INTERVAL", .002))
         self.addAsyncCleanup(bot_jobs.stop_cards)
         self.message = SimpleNamespace(chat=SimpleNamespace(id=42), edit_text=AsyncMock(), answer=AsyncMock())
@@ -730,6 +770,19 @@ class CardLifecycle(unittest.IsolatedAsyncioTestCase):
         async with self.jobs.navigation(42):
             self.jobs.watch_card(self.message, "initial", self.read, self.allowed.__contains__)
         return self.jobs._visits[42].task
+
+    async def test_poll_interval_and_unchanged_snapshots(self):
+        # One new snapshot across three polls should cause just one Telegram edit.
+        from unittest.mock import call
+        self.read.side_effect = [("initial", []), ("changed", []), ("changed", [])]
+        with patch.object(self.jobs, "CARD_INTERVAL", self.default_interval), \
+                patch.object(self.jobs.asyncio, "sleep", side_effect=[None, None, None, TimeoutError]) as wait:
+            await asyncio.wait_for(await self.start(), 1)
+        self.assertEqual(wait.await_args_list, [call(3.0)] * 4)
+        self.assertEqual(self.read.await_count, 3)
+        self.message.edit_text.assert_awaited_once()
+        self.assertEqual(self.message.edit_text.await_args.args[0], "changed")
+        self.message.answer.assert_not_awaited()
 
     async def test_back_during_slow_read_and_other_admin(self):
         entered = asyncio.Event()

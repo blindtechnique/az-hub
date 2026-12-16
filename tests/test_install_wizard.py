@@ -177,11 +177,10 @@ class InterruptedAWG(unittest.TestCase):
 
 class Wizard(unittest.TestCase):
     def setUp(self):
-        fixture.Components.setUp(self)
-        (self.root / "overlay").symlink_to(ROOT / "overlay", target_is_directory=True)
+        fixture.Components.setUp(self, wizard=True)
         self.state = self.root / "opt/antizapret-awg/install-state.env"
 
-    def terminal(self, keys, *args, token=None, size=(32, 96)):
+    def terminal(self, keys, *args, token=None, size=(32, 96), expected=0):
         trace = self.root / "trace"
         trace.write_text("")
         master, slave = pty.openpty()
@@ -213,12 +212,87 @@ class Wizard(unittest.TestCase):
                     token = None
             text = out.decode(errors="replace")
             self.assertLess(time.monotonic(), deadline, text[-800:])
-            self.assertEqual(proc.wait(timeout=1), 0, text[-800:])
+            self.assertEqual(proc.wait(timeout=1), expected, text[-800:])
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
         return text, trace.read_text().splitlines()
+
+    def test_resume_retry_from_terminal(self):
+        # Use the actual dispatcher, lock, resume helper, argv and state publication.
+        # Only the privileged actions and host probes are fixtures.
+        etc = self.root / "etc/amnezia/amneziawg"
+        etc.mkdir(parents=True)
+        self.state.parent.mkdir(parents=True)
+        (self.root / "awg").touch()
+        checkpoint = etc / ".az-hub-first.json"
+        services = etc / "services.env"
+        services.write_text("MODE=parallel\nLAYER2=0\nLAYER3=1\nAZ3_IFACE=fixture3\n"
+                            "AZ3_PORT=42131\nVPN3_IFACE=fixturevpn3\nVPN3_PORT=42132\n"
+                            "AZ3_NET=10.48.5.0/24\nVPN3_DNS=10.48.5.5\n")
+        profile = etc / "fixture3.conf"
+        key = base64.b64encode(bytes(range(32))).decode()
+        profile.write_text(f"[Interface]\nListenPort = 42131\nPrivateKey = {key}\n__AWG3_OBFUSCATION__\n")
+        original = {p: p.read_bytes() for p in (services, profile)}
+        draft = self.root / "previous"
+        draft.write_text(fixture.checks.render_state("medium", "web", "high", "dns", "firefox",
+                                                   "1", "42", "1280", "local.example", "3"))
+        with patch.multiple(first, ETC=etc, CHECKPOINT=checkpoint, SERVICES=etc / "not-yet"):
+            first.save(draft, services, "off", "1", {})
+        before = checkpoint.read_bytes()
+        (self.root / "first.py").write_text("""
+import sys
+from pathlib import Path
+root = Path(__file__).parent
+sys.path.insert(0, str(root / "overlay/bin"))
+import az_first_install as first
+first.ETC = root / "etc/amnezia/amneziawg"
+first.SERVICES = first.ETC / "services.env"
+first.CHECKPOINT = first.ETC / ".az-hub-first.json"
+first.DEST = root
+first.host_guard.check_dropins = lambda: None
+first.host_guard.listeners = lambda: {}
+if sys.argv[1] == "verify":
+    assert first.read()["before"] == {}
+else:
+    assert sys.argv[1] == "resume-plan"
+    sys.exit(first.resume(Path(sys.argv[2]), sys.argv[3] == "1"))
+""")
+        script = self.root / "install.sh"
+        src = script.read_text().split('\nawg_layer() { publish_choices;')[0]
+        src = src.replace("/run/az-hub-first-awg.lock", str(self.root / "lock"))
+        src = src.replace("$REPO_DIR/overlay/bin/az_first_install.py", "$REPO_DIR/first.py")
+        script.write_text(src + """
+report_stage() { :; }
+report_start() { :; }
+configure_endpoints() { :; }
+setup_stats() { :; }
+setup_bot() { test -n "$CLI_BOT_TOKEN" || test -n "$(bot_prev AWG_BOT_TOKEN)"; }
+after_first_awg() { echo "next $1" >> "$TRACE"; }
+main
+""")
+        integration = self.root / "patches/antizapret-awg-integration.sh"
+        integration.write_text('echo "$AZ_RESUMING $*" >> "$TRACE"\nexit 17\n')
+        token = "123456:example_only"
+        out, first_trace = self.terminal("1\n", token=token, expected=17)
+        self.assertIn("@BotFather", out)
+        self.assertNotIn(token, out)
+        self.assertNotIn(key, out)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(checkpoint.read_bytes(), before)
+        self.assertEqual(first_trace, ["1 --awg 3 --disable-cookies off --preset medium --template web "
+                                       "--fp firefox --mtu 1280 --host local.example --preset3 high --template3 dns"])
+        (self.state.parent / "bot.env").write_text("AWG_BOT_TOKEN=" + token + "\n")
+        (self.state.parent / "az_ovpn_speed.py").write_text("pass\n")
+        integration.write_text('echo "$AZ_RESUMING $*" >> "$TRACE"\n')
+        out, trace = self.terminal("1\n")
+        self.assertNotIn("@BotFather", out)
+        self.assertEqual(trace, first_trace + ["next 1"])
+        self.assertEqual(self.state.read_bytes(), draft.read_bytes())
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(checkpoint.exists())
+        self.assertEqual(original, {p: p.read_bytes() for p in original})
 
     def test_view_base_then_return_without_installing(self):
         out, trace = self.terminal("8\n0\n0\n")

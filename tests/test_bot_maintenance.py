@@ -80,6 +80,22 @@ class Maintenance(unittest.TestCase):
         plan.return_value = (None, ["Нет обновлений"])
         self.assertNotIn("confirm", self.call("base-plan"))
 
+    def test_base_backup_busy_status_reaches_bot_and_cli(self):
+        import az_base_update as base
+        self.stub(service, "features", return_value={"standalone": False})
+        folder = self.root/base.STATE
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        busy = base.sp.CalledProcessError(base.os.EX_TEMPFAIL, ["backup"])
+        with (self.root/"lock").open("a") as lock, patch.object(base.sp,"check_output",side_effect=busy):
+            with self.assertRaises(base.Stop) as error:
+                base.backup(lock)
+        base.report(folder, "База не изменена. " + str(error.exception))
+        status = self.call("base-status",42)["text"]
+        self.assertIn("откройте план заново",status)
+        with patch("builtins.print") as output:
+            base.cli(self.root,"status")
+        output.assert_called_once_with(status)
+
     def test_base_keyboard_and_status(self):
         user = SimpleNamespace(id=42)
         callback = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user)
@@ -128,6 +144,49 @@ class Maintenance(unittest.TestCase):
         run.side_effect = revoke
         with self.assertRaises(PermissionError):
             self.report("deep")
+
+    def test_only_complete_regular_report_advances_notifications(self):
+        import notify_sources
+        self.stub(doctor, "features", return_value=dict(vless=True,standalone=False,selftest=True))
+        proc = SimpleNamespace(returncode=0, stdout=json.dumps(dict(problems=1,checks=[
+            dict(status="SECTION",text="VLESS Reality"),
+            dict(status="FAIL",text="az-vless.service не активен secret-test")])))
+        self.stub(doctor.subprocess, "run", return_value=proc)
+        path = self.root/notify_sources.DOCTOR_SNAPSHOT
+        self.report("deep")
+        self.report("vless")
+        self.report("probe","example.org")
+        self.assertFalse(path.exists())
+        self.report("run")
+        self.assertNotIn("secret-test",path.read_text())
+        previous = path.read_bytes()
+        proc.stdout = json.dumps(dict(problems=0,checks=[
+            dict(status="SECTION",text="VLESS Reality"),dict(status="OK",text="ok")]))
+        proc.returncode = 1
+        self.report("run")
+        self.assertEqual(path.read_bytes(),previous)
+        proc.returncode = 0
+        self.report("run")
+        self.assertEqual(json.loads(path.read_text())["issues"], [])
+
+    def test_doctor_rejects_malformed_reports_and_revocation_before_execution(self):
+        self.stub(doctor,"features",return_value=dict(vless=True,standalone=False,selftest=True))
+        proc = SimpleNamespace(returncode=0, stdout="")
+        run = self.stub(doctor.subprocess, "run", return_value=proc)
+        for proc.stdout in ("null", "{}", '{"checks":[]}', '{"checks":[{"status":"OTHER"}]}'):
+            with self.assertRaises(ValueError):
+                self.report("run")
+        proc.stdout = "OK"
+        self.assertEqual(self.report("selftest"),dict(text="OK"))
+        self.assertEqual(run.call_args.args[0][-2:],[doctor.SELFTEST,"--all"])
+        proc.stdout,proc.returncode = "",1
+        with self.assertRaises(ValueError):
+            self.report("selftest")
+        run.reset_mock()
+        self.stub(doctor, "grant", side_effect=[[1],[2]])
+        with self.assertRaises(PermissionError):
+            self.report("run")
+        run.assert_not_called()
 
     def test_standalone(self):
         self.stub(doctor,"features",return_value=dict(vless=False,standalone=True,selftest=True))
@@ -207,6 +266,52 @@ class Maintenance(unittest.TestCase):
             self.call("apply", 44, "alpha", ticket)
         self.assertNotIn("systemd-run", str(self.start.call_args_list))
         self.assertFalse((self.root/"run/az-hub/update-jobs").exists())
+
+    def test_installer_rejects_reissued_delegation_after_checkout(self):
+        import update_install
+        plan = dict(actor=44, epoch=service.manager(self.root, 44))
+        with patch.object(update_install.hub, "DEST", self.base):
+            update_install.verify_admin(plan)
+            old = self.roles.read_bytes()
+            self.roles.write_text("{}")
+            self.roles.write_bytes(old)
+            with self.assertRaises((ValueError, PermissionError)):
+                update_install.verify_admin(plan)
+
+    def test_mirror_rechecks_role_after_download(self):
+        epoch = service.manager(self.root, 44)
+        def authorize():
+            self.assertEqual(service.manager(self.root, 44), epoch)
+        def download(cmd, **kwargs):
+            self.assertEqual(cmd[0], "curl")
+            Path(cmd[cmd.index("-o")+1]).write_text("# AWG_SAFE_UPDATE_API=1\n")
+            self.roles.write_text("{}")
+            return SimpleNamespace(returncode=0)
+        with (patch.object(ui, "INSTALL_SH_URL", "https://example.invalid/test"),
+              patch.object(ui.subprocess, "run", side_effect=download) as run):
+            with self.assertRaises(PermissionError):
+                ui.run_update(authorize=authorize)
+            run.assert_called_once()
+
+    def test_detached_update_rechecks_rights_and_filters_recipients(self):
+        import os
+        ticket = self.call("menu",44)["confirm"]
+        self.call("apply",44,"main",ticket)
+        key = self.start.call_args.args[0][-1]
+        def install(authorize):
+            authorize()
+            self.roles.write_text(json.dumps(dict(owner=42,ids=[])))
+            authorize()
+            self.fail("revoked manager passed reauthorization")
+        with patch.dict(os.environ,{}), patch.object(service.os,"dup2"), \
+                patch.object(service.updates,"save_update") as save, \
+                patch.object(service.updates,"run_update",side_effect=install) as update, \
+                patch.object(service.updates,"read_update",return_value={"phase":"starting"}):
+            self.assertEqual(service.execute(self.root,key),1)
+            update.assert_called_once()
+            self.assertEqual(save.call_args.args[0]["phase"],"unknown")
+        self.assertEqual(set(service.store.read_json(self.base/service.PENDING)),{"42"})
+        self.assertFalse((self.root/"run/az-hub/update-jobs"/key).exists())
 
     def test_expired_or_changed_installation(self):
         ticket=self.call("menu",44,"alpha")["confirm"]

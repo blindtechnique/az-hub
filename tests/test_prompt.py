@@ -20,7 +20,7 @@ class Prompt(unittest.TestCase):
         saved[0] &= ~0x4000  # Linux IUTF8
         termios.tcsetattr(slave, termios.TCSANOW, saved)
         snippet = (ROOT / "install.sh").read_text()
-        snippet = snippet[snippet.index("has_tty() {"):snippet.index("ask_pick() {")]
+        snippet = snippet[snippet.index("has_tty() {"):snippet.index("ask_valid() {")]
         command = ('if ask_yn "Вопрос?" n; then echo yes; else echo no; fi'
                    if confirm else 'read_choice item 3 || exit 2; echo "$item"')
         with subprocess.Popen(["bash", "-c", 'REPO_DIR=$PWD\n' + snippet + command],

@@ -1,5 +1,6 @@
 """Telegram role management and revocation of active deliveries."""
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -48,10 +49,23 @@ def private_admin(event, is_admin):
 
 def install_guards(dp, bot, is_admin):
     """Keep long-running handlers and their child tasks tied to the original grant."""
+    # Claim before the first await. Repeated delivery of an update must not
+    # cancel the original visit or execute a command a second time.
+    seen = OrderedDict()
+
     async def inbound(handler, event, data):
         if not private_admin(event, is_admin):
             return
         uid = event.from_user.id
+        update_id = getattr(data.get("event_update"), "update_id", None)
+        if isinstance(update_id, int):
+            key = (uid, update_id)
+            if key in seen:
+                return
+            seen[key] = None
+            if len(seen) > 2048:
+                seen.popitem(last=False)
+
         from bot_jobs import navigation
         from registry_reader import reading_as
         token = _request.set((uid, _grants.setdefault(uid, object())))

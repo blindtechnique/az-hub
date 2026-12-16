@@ -135,7 +135,7 @@ header h1{min-width:0}
 </section>
 <section class="connection"><div class="setup" id="platformRow"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
 <section id="routerPage" hidden>
-<div id="vendorRow" hidden><label for="vendor" data-en="Router manufacturer">Производитель роутера</label><select id="vendor"></select></div>
+<div id="vendorRow" hidden><label for="vendor" data-en="Router platform">Платформа роутера</label><select id="vendor"></select></div>
 <div class="router-title">
 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
 <rect x="2" y="13" width="20" height="8" rx="2.5"/><path d="M5 13V6m14 7V6M6 17h.1m3.9 0h.1m4.9 0h3M8 5a6.1 6.1 0 0 1 8 0m-6 3a3 3 0 0 1 4 0"/>
@@ -148,6 +148,17 @@ header h1{min-width:0}
 </div>
 <div id="routerProfiles"></div>
 <p id="routerShared" hidden data-en="These files use the same keys as your regular profiles. Use one copy of each key at a time.">Файлы используют ключи обычных профилей. Не подключайте два устройства с одним ключом одновременно.</p>
+<div id="vendorGuide" hidden>
+<ol class="guide">
+<li><h3 class="step" data-en="Check compatibility">Проверьте совместимость</h3><p id="vendorRequirements"></p></li>
+<li id="vendorWG"><h3 class="step" id="vendorWGTitle">WireGuard</h3><p id="vendorWGText"></p></li>
+<li id="vendorOVPN"><h3 class="step">OpenVPN UDP</h3><p id="vendorOVPNText"></p></li>
+<li><h3 class="step" data-en="Check routing">Проверьте маршрутизацию</h3>
+<p data-en="Check for LAN overlaps. AntiZapret recommends disabling IPv6 on the router and clients.">Проверьте пересечения с домашней сетью. AntiZapret рекомендует отключить IPv6 на роутере и клиентах.</p>
+<p id="vendorSplit" data-en="For AntiZapret, keep your normal default route. Verify DNS and routes to the VPN networks.">Для AntiZapret сохраните обычный маршрут по умолчанию. Проверьте DNS и маршруты к сетям VPN.</p>
+<p id="vendorFull" data-en="Assign full VPN only to selected devices. Keep the VPN server reachable via WAN.">Полный VPN назначайте только выбранным устройствам. Сохраните доступ к самому серверу через WAN.</p></li>
+</ol>
+</div>
 <div id="routerWGGuide" hidden>
 <ol class="guide">
 <li><h3 class="step" data-en="Import into WireGuard">Импортируйте в WireGuard</h3>
@@ -262,12 +273,25 @@ const qrLibrary=(()=>{
  const bundles=allBundles.filter(b=>b.format!=='keenetic')
  // Derive the catalogue exclusively from downloads granted to this page.
  const routerLevels=new Map([['wg',0],['1.5',1],['2.0',1],['3.1',2]])
- const vendors=[{name:'Keenetic / Netcraze',profiles:allBundles.filter(b=>{
-  if(!/^[a-f0-9]{64}$/.test(b.keenetic))return false
-  if(b.routerWG)return routerLevels.has(b.routerWG)&&['az','vpn'].includes(b.mode)&&
-   (b.format==='keenetic'||(['wg','am','awg'].includes(b.format)&&b.file&&b.qr!==false))
-  return b.mode==='az'&&(b.format==='keenetic'||(b.format==='ovpn'&&b.file))
- }).sort((a,b)=>Number(b.format==='keenetic')-Number(a.format==='keenetic'))}].filter(v=>v.profiles.length)
+ const vendors=[['keenetic','Keenetic / Netcraze'],['mikrotik','MikroTik / RouterOS'],
+  ['openwrt','OpenWrt'],['tplink','TP-Link']].map(([id,name])=>{
+   const profiles=[]
+   for(const b of allBundles){
+    const token=id==='keenetic'?b.keenetic:b.routers?.[id]
+    if(!/^[a-f0-9]{64}$/.test(token)||!['az','vpn'].includes(b.mode))continue
+    if(b.routerWG){
+     if(!routerLevels.has(b.routerWG)||b.qr===false)continue
+     if(!['keenetic','openwrt'].includes(id)&&b.routerWG!=='wg')continue
+     if(b.format!=='keenetic'&&(!['wg','am','awg'].includes(b.format)||!b.file))continue
+    }else{
+     if(b.mode!=='az'&&(id==='keenetic'||b.format==='keenetic'))continue
+     if(b.format!=='keenetic'&&!(b.format==='ovpn'&&b.file))continue
+    }
+    profiles.push({...b,routerToken:token})
+   }
+   profiles.sort((a,b)=>Number(b.format==='keenetic')-Number(a.format==='keenetic'))
+   return {id,name,profiles}
+ }).filter(v=>v.profiles.length)
  const accountInfo=page.account
  const displayedUntil=accountInfo?.until??(bundles.length===1&&bundles[0].format!=='ovpn'?bundles[0].expires:null)
  const picker=el('bundle')
@@ -381,22 +405,52 @@ const qrLibrary=(()=>{
   el('routerPage').hidden=false
   el('vendorRow').hidden=vendors.length<2
   el('routerHeading').textContent=tr('Роутер · ','Router · ')+vendor.name
-  const fw=el('firmware'), level=Number(fw.value)||0
+  const fw=el('firmware'), openwrt=vendor.id==='openwrt', keenetic=vendor.id==='keenetic'
+  const value=fw.value||'0'
   const restricted=vendor.profiles.filter(b=>routerLevels.get(b.routerWG)>0)
   el('firmwareRow').hidden=!restricted.length
   if(restricted.length){
-   fw.replaceChildren(new Option(tr('Только WireGuard или не знаю','WireGuard only or unknown'),'0'),
-    new Option(tr('С 5.1.1 · расширенный ASC','5.1.1+ · extended ASC'),'1'),
-    new Option('5.2 Beta 1+ · ASC 3.1','2'))
-   fw.value=String(level)
-   const hidden=restricted.filter(b=>routerLevels.get(b.routerWG)>level)
-   el('firmwareHint').textContent=hidden.length
-    ?tr('Укажите прошивку. Для AWG 1.5 и 2.0 нужен расширенный ASC, для 3.1 — ASC 3.1.','Select your firmware. AWG 1.5 and 2.0 need extended ASC, and 3.1 needs ASC 3.1.')
-    :tr('Сверьте поддержку ASC в описании вашей сборки.','Check ASC support in the release notes for your build.')
+   const choices=openwrt
+    ?[...new Set(restricted.map(b=>b.routerWG))].sort().map(v=>new Option('AmneziaWG '+v,v))
+    :[new Option(tr('С 5.1.1 · расширенный ASC','5.1.1+ · extended ASC'),'1'),
+      new Option('5.2 Beta 1+ · ASC 3.1','2')]
+   fw.replaceChildren(new Option(tr('Без AWG или не знаю','No AWG or unknown'),'0'),...choices)
+   fw.value=choices.some(o=>o.value===value)?value:'0'
+   el('firmwareHint').textContent=openwrt
+    ?tr('Выберите версию AWG, которую умеют импортировать ваши пакеты. Нужны совместимые с ядром kmod-amneziawg, amneziawg-tools и luci-proto-amneziawg.',
+        'Select the AWG version your packages can import. Match kmod-amneziawg, amneziawg-tools and luci-proto-amneziawg to your kernel.')
+    :tr('Для AWG 1.5 и 2.0 нужен расширенный ASC, для 3.1 — ASC 3.1.','AWG 1.5 and 2.0 need extended ASC, and 3.1 needs ASC 3.1.')
   }
-  const available=vendor.profiles.filter(b=>!b.routerWG||routerLevels.get(b.routerWG)<=level)
-  el('keeneticGuide').hidden=!available.some(b=>!b.routerWG)
-  el('routerWGGuide').hidden=!available.some(b=>b.routerWG)
+  const available=vendor.profiles.filter(b=>!b.routerWG||b.routerWG==='wg'||
+   (openwrt?b.routerWG===fw.value:routerLevels.get(b.routerWG)<=Number(fw.value)))
+  const hasWG=available.some(b=>b.routerWG),hasOVPN=available.some(b=>!b.routerWG)
+  el('keeneticGuide').hidden=!keenetic||!hasOVPN
+  el('routerWGGuide').hidden=!keenetic||!hasWG
+  el('vendorGuide').hidden=keenetic||!available.length
+  if(!keenetic){
+   const guides={
+    mikrotik:[
+     tr('Проверьте возможности вашей версии RouterOS 7. Для OpenVPN ориентир — 7.19.x и 7.20+.','Check the features of your RouterOS 7 build. OpenVPN targets 7.19.x and 7.20+.'),
+     tr('Импортируйте .conf через wg-import. Проверьте peer, DNS и NAT. Для AntiZapret проверьте, что Allowed Address охватывает DNS туннеля. Сверьте статические маршруты и шлюз с файлом .txt, если он доступен.','Import the .conf using wg-import. Check the peer, DNS and NAT. For AntiZapret, check that Allowed Address covers the tunnel DNS. Compare routes and gateway with the .txt file if available.'),
+     tr('Импортируйте .ovpn вместе с сертификатами. Проверьте UDP, порт, получение DNS и маршрутов сервера.','Import the .ovpn with certificates. Check UDP, the port, peer DNS and pushed routes.')],
+    openwrt:[
+     tr('Проверьте сборку OpenWrt, архитектуру роутера, ядро и пакеты LuCI. Создайте новый интерфейс.','Match your OpenWrt build, router architecture, kernel and LuCI packages. Create a new interface.'),
+     tr('В LuCI импортируйте .conf в WireGuard или AmneziaWG нужной версии. Проверьте DNS, маршруты AllowedIPs и зону файрвола.','Import the .conf into the matching WireGuard or AmneziaWG interface in LuCI. Check DNS, AllowedIPs routing and the firewall zone.'),
+     tr('Установите openvpn-openssl и luci-app-openvpn. Загрузите .ovpn в разделе VPN → OpenVPN. Проверьте DNS и зону туннеля.','Install openvpn-openssl and luci-app-openvpn. Upload the .ovpn in VPN → OpenVPN. Check DNS and the tunnel zone.')],
+    tplink:[
+     tr('Проверьте модель, аппаратную ревизию и наличие VPN Client с нужным протоколом. Выберите устройства LAN.','Check your model, hardware revision and VPN Client protocol support. Select LAN devices.'),
+     tr('Загрузите IPv4-профиль .conf. Проверьте поддержку PresharedKey, DNS и всех сетей AllowedIPs.','Upload the IPv4 .conf. Check support for PresharedKey, DNS and all AllowedIPs networks.'),
+     tr('Загрузите .ovpn. Для AntiZapret прошивка должна поддерживать маршруты net_gateway.','Upload the .ovpn. AntiZapret requires net_gateway route support.')]}
+   const [requirements,wg,ovpn]=guides[vendor.id]
+   el('vendorRequirements').textContent=requirements
+   el('vendorWG').hidden=!hasWG
+   el('vendorWGTitle').textContent=available.some(p=>p.routerWG&&p.routerWG!=='wg')?'WireGuard / AmneziaWG':'WireGuard'
+   el('vendorWGText').textContent=wg
+   el('vendorOVPN').hidden=!hasOVPN
+   el('vendorOVPNText').textContent=ovpn
+   el('vendorSplit').hidden=!available.some(p=>p.mode==='az')
+   el('vendorFull').hidden=!available.some(p=>p.mode==='vpn')
+  }
   el('routerSplit').hidden=!available.some(b=>b.routerWG&&b.mode==='az')
   el('routerFull').hidden=!available.some(b=>b.routerWG&&b.mode==='vpn')
   const sharedOnly=available.length>0&&available.every(p=>p.format!=='keenetic')
@@ -414,9 +468,17 @@ const qrLibrary=(()=>{
    if(profile.routerWG==='wg')note.textContent+=tr(' AntiZapret не рекомендует обычный WireGuard.',' AntiZapret advises against plain WireGuard.')
    note.hidden=!note.textContent
    link.className='open';link.download=''
-   link.href=new URL(profile.keenetic,location.href).href
+   link.href=new URL(profile.routerToken,location.href).href
    link.textContent=tr('Скачать ','Download ')+(profile.routerWG?'.conf':'.ovpn')
    box.append(name,note,link)
+   const table=profile.routers?.['mikrotik-routes']
+   if(vendor.id==='mikrotik'&&profile.format==='wg'&&profile.mode==='az'&&/^[a-f0-9]{64}$/.test(table)){
+    const routes=document.createElement('a')
+    routes.className='open';routes.download=''
+    routes.href=new URL(table,location.href).href
+    routes.textContent=tr('Маршруты RouterOS · .txt','RouterOS routes · .txt')
+    box.append(routes)
+   }
    return box
   }))
  }
@@ -436,7 +498,7 @@ const qrLibrary=(()=>{
   const saved=preference('os')
   platformOptions(detectOS()||(systems.includes(saved)?saved:systems[0]))
   el('vendor').replaceChildren(...vendors.map(v=>new Option(v.name,v.name)))
-  el('vendor').onchange=showRouter
+  el('vendor').onchange=()=>{el('firmware').value='0';showRouter()}
   el('firmware').onchange=showRouter
   el('language').onclick=()=>{
    const selected={scope:mode.value,transport:entry.value,variant:el('variant').value}

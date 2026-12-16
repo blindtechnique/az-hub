@@ -297,6 +297,85 @@ class Administration(unittest.TestCase):
             self.assertEqual(event["key"],self.key)
             self.assertFalse(self.call(42,"take",row[1:]))
 
+    def test_doctor_incidents_are_personal_durable_and_claimed_once(self):
+        src = service.sources
+        self.enterContext(patch.object(src, "health", return_value={}))
+        self.enterContext(patch.object(src, "ssh_events", return_value=[]))
+
+        def report(*errors):
+            rows = [dict(status="SECTION", text="Ванильный AntiZapret"),
+                    dict(status="OK", text="AntiZapret на месте"),
+                    dict(status="WARN", text="warning")]
+            rows += [dict(status="FAIL", text=s) for s in errors]
+            rows.append(dict(status="SECTION", text="VLESS Reality"))
+            src.publish_doctor(self.root, dict(problems=len(errors), checks=rows))
+            return [r for r in self.call(42, "server")["events"] if r[1] == "doctor"]
+
+        def take(row):
+            return self.call(row[0], "take", row[1:])["body"]
+
+        self.assertTrue(self.call(42, "monitor")["enabled"])
+        for uid in (43, 44):
+            with self.assertRaises(ValueError):
+                self.call(uid, "monitor")
+        with self.assertRaises(PermissionError):
+            self.call(43, "set", ["doctor", False])
+        self.assertFalse(report())
+        self.call(44, "set", ["doctor", False])
+        first, = report("IP forwarding выключен · test-secret")
+        self.assertEqual(first[0], 42)
+        self.assertNotIn("test-secret", (self.root/src.DOCTOR_SNAPSHOT).read_text())
+        self.assertIn("Пересылка IP", take(first))
+        self.assertFalse(self.call(42, "take", first[1:]))
+        self.assertFalse(report("IP forwarding выключен · другое время"))
+        with self.tasks.connect() as db:
+            db.execute("UPDATE notice_seen SET created=0 WHERE kind='doctor'")
+        self.assertFalse(report("IP forwarding выключен"))
+        more, = report("IP forwarding выключен", "нет client.sh")
+        body = take(more)
+        self.assertNotIn("Пересылка IP", body)
+        self.assertIn("Скрипт", body)
+        less, = report("нет client.sh")
+        self.assertIn("Осталось", take(less))
+        restored, = report()
+        self.assertIn("устранены", take(restored))
+        self.assertFalse(report())
+        self.call(44, "set", ["doctor", True])
+        again = report("IP forwarding выключен")
+        self.assertEqual({row[0] for row in again}, {42,44})
+        self.call(42, "set", ["doctor", False])
+        self.assertFalse(self.call(42, "take", next(r for r in again if r[0]==42)[1:]))
+        self.change(42, "demote", 44)
+        with self.assertRaises(PermissionError):
+            take(next(r for r in again if r[0]==44))
+        self.assertFalse(self.call(42, "monitor")["enabled"])
+        self.assertFalse(report())
+
+    def test_doctor_stale_or_partial_reports_do_not_resolve(self):
+        src = service.sources
+        rows = [dict(status="SECTION", text="VLESS Reality"),
+                dict(status="FAIL", text="DNS не подтверждён")]
+        path = self.root/src.DOCTOR_SNAPSHOT
+        src.publish_doctor(self.root, dict(problems=1, checks=rows))
+        first = path.read_bytes()
+        with self.tasks.connect() as db:
+            src.doctor_events(db, {42}, int(time.time()), self.root)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notice_queue").fetchone()[0], 1)
+        for error in ("Нет ответа за 35 секунд", "Не удалось прочитать диагностику VLESS",
+                      "Нет результата диагностики VLESS"):
+            src.publish_doctor(self.root, dict(problems=1, checks=rows[:1]+[dict(status="FAIL",text=error)]))
+            self.assertEqual(path.read_bytes(), first)
+        for data in (None, {}, dict(checks=[],problems=0), dict(checks=rows,problems=0),
+                     dict(checks=rows[:1],problems=0), dict(checks=[dict(status="OK",text="partial")],problems=0),
+                     dict(checks=rows+[None],problems=1)):
+            src.publish_doctor(self.root, data)
+            self.assertEqual(path.read_bytes(), first)
+        for raw in ("{}", "invalid", '{"time":1,"issues":[]}', '{"time":true,"issues":[]}'):
+            path.write_text(raw)
+            with self.tasks.connect() as db:
+                src.doctor_events(db, {42}, int(time.time()), self.root)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM notice_queue").fetchone()[0], 1)
+
     def test_ssh_opt_out_revoke_and_no_duplicate(self):
         self.call(44,"set",["ssh",False])
         with self.tasks.connect() as db:

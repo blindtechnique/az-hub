@@ -163,7 +163,13 @@ def main(args):
         raise SystemExit("Нужен root")
     try:
         if args == ["base-backup"]:
-            print(installer.backup(Path(__file__).resolve().parents[2]))
+            try:
+                print(installer.backup(Path(__file__).resolve().parents[2]))
+            except sp.CalledProcessError as exc:
+                # Preserve the backup writer's contention signal across components.pyz.
+                if exc.returncode == os.EX_TEMPFAIL:
+                    return os.EX_TEMPFAIL
+                raise
             return 0
         if args == ["update"]:
             return updates()

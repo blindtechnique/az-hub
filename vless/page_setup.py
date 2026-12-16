@@ -52,6 +52,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindReadOnlyPaths=-/root/antizapret/client/wireguard -/root/antizapret/client/amneziawg -/root/antizapret/client/openvpn
+BindReadOnlyPaths=-/root/antizapret/setup -/root/antizapret/result/mikrotik-wireguard-routes.txt -/root/antizapret/result/tp-link-openvpn-routes.txt
 PrivateTmp=yes
 UMask=0077
 RuntimeMaxSec=12
@@ -92,6 +93,24 @@ def managed_site(base, body):
     raise ValueError("Сайт nginx изменён вручную. Для своего nginx используйте --external-base")
 
 
+HTTP_GUIDE = b"    include /opt/az-hub-page/[r]eading.conf;\n"
+
+
+def http_sites(host: str) -> tuple[bytes, bytes]:
+    site = (SRC/"subscription-http.conf.in").read_bytes().replace(b"HOST_NAME", host.encode("ascii"))
+    return site, site.replace(HTTP_GUIDE, b"")
+
+
+def managed_http(base: str) -> dict[Path, bytes]:
+    """Migrate only the exact old AZ Hub ACME listener, never a custom site."""
+    path = https.SITE.with_name("az-http.conf")
+    host = urlsplit(base).hostname
+    if not host or path.is_symlink() or not path.is_file():
+        return {}
+    site, legacy = http_sites(host)
+    return {path: site} if path.read_bytes() == legacy else {}
+
+
 def guide_assets():
     return {APP/"reading.conf": home_site.routes(),
             APP/"reading-unix.conf": home_site.routes(private=True),
@@ -107,10 +126,10 @@ def files(policy):
         if name in page_style.SITES and (APP/name).exists() and page_style.HOME.is_file() and page_style.read()["site"] == name:
             continue
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
-    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "client_testa.py", "awg-export.py"):
+    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_router.py", "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()
         result[APP/name] = (data, 0o644)
-        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py"):
+        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_router.py"):
             result[TOOLS/name] = (data, 0o755)
     # Confirmed CLI writes use the audit journal even without the Telegram bot.
     result[TOOLS/"az_job_limits.py"] = ((SRC.parent/"overlay/bin/az_job_limits.py").read_bytes(), 0o644)
@@ -120,6 +139,7 @@ def files(policy):
     result.update({k: (v, 0o644) for k, v in guide_assets().items()})
     home = result[APP/"home-nginx.conf"][0]
     if policy["managed"]:
+        result.update({k: (v, 0o644) for k, v in managed_http(policy["base"]).items()})
         result[LOCATION] = (result[APP/"nginx.conf"][0] + b"\n" + home, 0o644)
         result[APP/"nginx.conf"] = (result[APP/"nginx.conf"][0] + b"\n" + GUIDE_INCLUDE, 0o644)
         result[https.SITE] = (managed_site(policy["base"], https.SITE.read_bytes()), 0o644)
@@ -259,6 +279,7 @@ def managed_guide(policy):
     host = urlsplit(policy["base"]).hostname
     before, after = page_style.front_plan(host, True, installing=True)
     assets = guide_assets()
+    assets.update(managed_http(policy["base"]))
     # On a shared port, even old VLESS versions already include this file.
     # Home-only installations must not implicitly enable /connect/.
     extra = APP/"nginx.conf"
@@ -570,6 +591,8 @@ def main():
         run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port))
         report.mark("https", "ok")
     page_result = "warn" if external else "ok"
+    from az_job_limits import check_manager
+    check_manager()
     # An optional image codec must never block existing pages or VPN access.
     if sp.run(["/usr/bin/python3", "-IB", "-c", "import PIL.Image"], capture_output=True).returncode:
         result = sp.run(["apt-get", "install", "-y", "--no-upgrade", "--no-install-recommends", "python3-pil"],
@@ -577,6 +600,7 @@ def main():
         if result.returncode:
             page_result = "warn"
             print("Загрузка иконок недоступна. Для неё установите python3-pil.")
+    check_manager()
     deploy(policy)
     report.mark("page", page_result)
     if not args.no_home and not old.get("base") and not page_style.CONFIG.exists():

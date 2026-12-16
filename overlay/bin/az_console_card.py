@@ -247,7 +247,7 @@ def add_profile(root, card, did=""):
     options = {k: v for k, v in ui.protocols(root).items()
                if k not in used and (not did or k in hub.DEVICE_SERVICES)}
     if did and "ovpn" in options:
-        options["ovpn"] = "OpenVPN UDP · роутер Keenetic / Netcraze"
+        options["ovpn"] = "OpenVPN UDP · роутер"
     n = ui.choose("Добавить протокол · " + display, list(options.values()),
                   "" if options else "Свободных установленных протоколов нет.")
     if not n:

@@ -138,6 +138,7 @@ class Tools(unittest.TestCase):
     def test_standalone(self):
         self.apply()
         self.assertTrue((m.DEST/".vless-tools").exists())
+        self.assertTrue((m.DEST / "awg-doctor-vless.py").is_file())
         self.assertFalse((m.UNITS/m.BOT).exists())
         self.assertEqual(self.states[m.TIMER], ("enabled", "active"))
         self.assertFalse(m.AWG.exists())

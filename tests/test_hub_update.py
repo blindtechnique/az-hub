@@ -438,13 +438,19 @@ class Unified(unittest.TestCase):
         self.assertEqual(self.exercise(tx.RecoveryError)[0], 3)
 
     def test_owner_removed_while_updating(self):
+        restored = Mock()
         def revoke(module, undo):
+            # A real VLESS change registers its undo before returning.
+            undo.append(restored)
             (hub.DEST/"bot.env").write_text("AWG_BOT_ADMINS=22\n")
 
-        with patch.object(tx, "command"), patch.object(tx, "backup", return_value=self.root), \
-                patch.object(tx, "update_vless", side_effect=revoke), patch.object(tx, "management") as tools:
+        with (patch.object(tx, "command"), patch.object(tx, "backup", return_value=self.root),
+              patch.object(tx, "update_vless", side_effect=revoke), patch.object(tx, "update_web") as web,
+              patch.object(tx, "management") as tools):
             rc = tx.transaction(ROOT, self.root, self.plan(), lambda *a: None, manage, page)
             self.assertEqual(rc, 2)
+            restored.assert_called_once_with()
+            web.assert_not_called()
             self.assertEqual((self.app/"page_server.py").read_text(), "old")
             tools.assert_not_called()
 

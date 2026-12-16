@@ -1142,31 +1142,149 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(stats.geoip("1.1.1.1")["city"], "")
                 lookup.assert_called_once()
 
-    def test_geo_bad_second_download_preserves_pair(self):
-        import hashlib
+    def geo_source(self):
+        import gzip
         from unittest.mock import MagicMock
-        assets = [dict(name=n, size=len(n), digest="sha256:"+hashlib.sha256(n.encode()).hexdigest(),
-                       browser_download_url="https://github.com/P3TERX/GeoLite.mmdb/releases/download/example/"+n)
-                  for n in az_geo.FILES]
+        self.enterContext(patch.dict(os.environ, AZ_GEO_LOOKUP="1"))
+        self.enterContext(patch.object(az_geo, "CONFIG", self.root))
+        self.enterContext(patch.object(az_geo, "DATA", self.root/"db"))
+        clock = self.enterContext(patch.object(az_geo, "time", wraps=time))
+        clock.gmtime.side_effect = lambda *args: time.gmtime(*args or (1736899200,))
         def fetch(url, timeout):
-            if url == az_geo.RELEASE:
-                return io.BytesIO(json.dumps(dict(assets=assets)).encode())
-            return io.BytesIO(url.split("/")[-1].encode())
+            self.assertRegex(url, r"^https://download\.db-ip\.com/free/dbip-(city|asn)-lite-\d{4}-\d{2}\.mmdb\.gz$")
+            return io.BytesIO(gzip.compress(url.encode()))
         def reader(path):
             ctx = MagicMock()
-            ctx.__enter__.return_value.metadata.return_value.database_type = Path(path).stem
+            db = ctx.__enter__.return_value
+            kind = Path(path).stem.split("-")[1]
+            raw = Path(path).read_text()
+            db.metadata.return_value.database_type = ("DBIP-City-Lite" if kind=="City" else
+                                                       "DBIP-ASN-Lite (compat=GeoLite2-ASN)")
+            db.metadata.return_value.build_epoch = 1735689600 if "2025-01" in raw else 1733011200
+            db.get.return_value = (dict(country={}, city={"names":{"ru":"Город"}}) if kind=="City" else
+                                   dict(autonomous_system_number=1, autonomous_system_organization="Оператор"))
             return ctx
-        with patch.dict(os.environ,AZ_GEO_LOOKUP="1"), patch.object(az_geo,"CONFIG",self.root), \
-                patch.object(az_geo,"DATA",self.root/"db"), patch.object(az_geo,"get",side_effect=fetch), \
-                patch.object(az_geo,"reader",return_value=SimpleNamespace(open_database=reader)):
-            az_geo.update()
-            previous = az_geo.generation()
-            assets[1]["digest"] = "sha256:" + "0"*64
-            with self.assertRaisesRegex(ValueError,"SHA256"):
+        mm = SimpleNamespace(open_database=reader)
+        self.enterContext(patch.object(az_geo, "reader", return_value=mm))
+        return self.enterContext(patch.object(az_geo, "get", side_effect=fetch)), mm
+
+    def test_geo_bad_second_download_preserves_pair(self):
+        import gzip
+        source, _ = self.geo_source()
+        az_geo.update()
+        previous = az_geo.generation()
+        checked = az_geo.stamp("checked")
+        files = self.snapshot()
+        fetch = source.side_effect
+        for broken in (b"not gzip", gzip.compress(b"partial")[:-3], gzip.compress(b"2024-12")):
+            def bad(url, timeout):
+                return io.BytesIO(broken) if "asn-" in url else fetch(url, timeout)
+            source.side_effect = bad
+            with patch.object(az_geo, "already_installed", return_value=False), \
+                    self.assertRaises((ValueError, EOFError, OSError)):
                 az_geo.update()
-            self.assertEqual(az_geo.generation(),previous)
-            for name in az_geo.FILES:
-                self.assertEqual((previous/name).read_text(),name)
+            self.assertEqual(az_geo.generation(), previous)
+            self.assertEqual(az_geo.stamp("checked"), checked)
+            self.assertEqual(list(az_geo.DATA.glob("db-*")), [previous])
+            for n in az_geo.FILES:
+                self.assertEqual((previous/n).read_bytes(), files[previous/n][0])
+            self.assertEqual(az_geo.lookup("8.8.8.8")["city"], "Город")
+
+    def test_geo_monthly_pair_skips_download_and_repairs_corruption(self):
+        source, _ = self.geo_source()
+        az_geo.update()
+        self.assertIn("DB-IP Lite · 2025-01", az_geo.status())
+        self.assertEqual(az_geo.lookup("1.1.1.1")["isp"], "Оператор")
+        previous = az_geo.generation()
+        az_geo.update()
+        self.assertEqual(source.call_count, 2)
+        (previous/az_geo.FILES[0]).write_bytes(b"corrupted")
+        az_geo.update()
+        self.assertNotEqual(previous, az_geo.generation())
+        self.assertEqual(source.call_count, 4)
+
+    def test_geo_first_month_404_only_retries_complete_previous_release(self):
+        source, _ = self.geo_source()
+        fetch = source.side_effect
+        def not_yet(url, timeout):
+            if "asn-lite-2025-01" in url:
+                raise az_geo.urllib.error.HTTPError(url, 404, "pending", {}, None)
+            return fetch(url, timeout)
+        source.side_effect = not_yet
+        az_geo.update()
+        old = az_geo.generation()
+        self.assertEqual(az_geo.installed_month(old), "2024-12")
+        self.assertTrue(all(b"2024-12" in (old/name).read_bytes() for name in az_geo.FILES))
+        with self.assertRaises(az_geo.urllib.error.HTTPError):
+            az_geo.update()
+        self.assertEqual(old, az_geo.generation())
+        source.side_effect = fetch
+        az_geo.update()
+        self.assertEqual(az_geo.installed_month(az_geo.generation()), "2025-01")
+
+    def test_geo_rejects_bad_type_empty_lookup_or_oversized_content(self):
+        _, mm = self.geo_source()
+        original = mm.open_database
+        for problem in ("type", "empty", "limit"):
+            def invalid(path):
+                ctx = original(path)
+                db = ctx.__enter__.return_value
+                if problem == "type":
+                    db.metadata.return_value.database_type = "GeoLite2-City"
+                elif problem == "empty":
+                    db.get.return_value = None
+                return ctx
+            with patch.object(mm, "open_database", side_effect=invalid), \
+                    patch.object(az_geo, "MAX_BYTES", 1 if problem=="limit" else 512), \
+                    self.assertRaises(ValueError):
+                az_geo.update()
+            self.assertFalse((az_geo.DATA/"current").exists())
+
+    def test_geo_change_of_mode_and_disk_full_before_commit(self):
+        self.geo_source()
+        az_geo.update()
+        old = az_geo.generation()
+        write = az_geo.write
+        for error in ("space", "disabled"):
+            def intercept(path, value):
+                if error == "space" and path.name=="current":
+                    raise OSError("no space")
+                if error == "disabled" and path.name=="release":
+                    write(az_geo.CONFIG/"geo-mode", "off")
+                write(path, value)
+            with patch.object(az_geo, "already_installed", return_value=False), \
+                    patch.object(az_geo, "write", side_effect=intercept), self.assertRaises((OSError,ValueError)):
+                az_geo.update()
+            self.assertEqual(az_geo.generation(), old)
+            self.assertEqual(list(az_geo.DATA.glob("db-*")), [old])
+
+    def test_geo_concurrent_reader_reopens_the_whole_pair(self):
+        old, new = self.root/"old", self.root/"new"
+        with patch.object(az_geo,"generation",side_effect=[old,new]), \
+                patch.object(az_geo,"read_pair",side_effect=[FileNotFoundError(), {"isp":"updated"}]) as read:
+            self.assertEqual(az_geo.local("8.8.8.8"), {"isp":"updated"})
+            self.assertEqual([a.args[0] for a in read.call_args_list], [old,new])
+
+    def test_geo_dbip_identifies_updater_only_to_publisher(self):
+        with patch.object(az_geo.urllib.request, "build_opener") as build:
+            for kind in ("city", "asn"):
+                url = az_geo.DBIP + f"dbip-{kind}-lite-2026-12.mmdb.gz"
+                az_geo.get(url, 30)
+                call = build.return_value.open.call_args
+                req = call.args[0]
+                self.assertEqual(req.full_url, url)
+                self.assertEqual(call.kwargs["timeout"], 30)
+                self.assertIn("AZ-Hub", req.get_header("User-agent"))
+                self.assertIn("github.com/blindtechnique/az-hub", req.get_header("User-agent"))
+            az_geo.get("https://ipinfo.io/8.8.8.8/json", 4)
+            self.assertFalse(build.return_value.open.call_args.args[0].has_header("User-agent"))
+
+    def test_geo_cross_origin_redirect_and_http_are_forbidden(self):
+        req = az_geo.urllib.request.Request(az_geo.DBIP+"dbip-city-lite-2025-01.mmdb.gz")
+        for url in ("http://download.db-ip.com/free/x", "https://example.org/x",
+                    "https://download.db-ip.com.example.org/free/x"):
+            with self.assertRaises(ValueError):
+                az_geo.SecureRedirect().redirect_request(req, None, 302, "", {}, url)
 
     def test_geo_calendar_manual_check_and_failure(self):
         import calendar
@@ -1185,6 +1303,7 @@ class Inventory(unittest.TestCase):
               patch.object(az_geo,"DATA",data), patch.object(az_geo,"local",return_value={}),
               patch.object(az_geo.time,"time",return_value=start+1) as now,
               patch.object(az_geo.subprocess, "run") as run):
+            (data/"current").write_text("db-fixture")
             mark("current", start-day)
             mark("checked", start)
             self.assertEqual(az_geo.next_check(), start+7*day)
@@ -1436,7 +1555,7 @@ class Inventory(unittest.TestCase):
             await click(buttons["Личный"])
             await click(buttons["➕ Добавить протокол"])
             with patch.object(hub.access_module(), "router_certificate"):
-                text = await click(buttons["OpenVPN UDP · роутер Keenetic / Netcraze"])
+                text = await click(buttons["OpenVPN UDP · роутер"])
             self.assertIn("Отдельный ключ OpenVPN UDP", text)
             self.assertTrue(data["hub_pending"][4].endswith(" ovpn 3650 default"))
             await click(buttons["⬅️ Назад"])

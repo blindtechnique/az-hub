@@ -131,12 +131,14 @@ def legacy_update_source():
     return False
 
 
-def run_update():
+def run_update(*, authorize=None):
     # Credentials are read by systemd, never passed on the command line or to git.
     env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
     env["AWG_UPDATE_RESULT"] = UPDATE_STATUS
 
     def execute(args):
+        if authorize is not None:
+            authorize()
         return subprocess.run(args, stdin=subprocess.DEVNULL, env=env).returncode
 
     if legacy_update_source():

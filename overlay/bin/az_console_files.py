@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import az_clients as hub
 import az_console as ui
 import az_share as share
+import az_router
 from az_console_card import PRESETS, fresh
 from az_console_delivery import APPS, VL, info, vless
 
@@ -193,6 +194,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
         raise ValueError("Профиль неоднозначен или его срок недоступен. Проверьте конфигурацию.")
     formats, modes = share.formats(row)
     items = []
+    routers = []
     for fmt in formats:
         for mode in modes:
             try:
@@ -220,6 +222,19 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
                                   "router-" + fmt, mode, "conf", router))
             if fmt in share.AWG_FORMATS:
                 items.append((label + " · AmneziaVPN .vpn", fmt, mode, "vpn", raw))
+            if not mobile and not show_qr:
+                try:
+                    variants = share.router_files(root, row, fmt, mode, raw)
+                except share.ERRORS:
+                    continue
+                for vendor, data in variants.items():
+                    title = az_router.VENDORS[vendor] + " · " + label + (" UDP" if fmt == "ovpn" else "")
+                    routers.append((title, vendor + "-" + fmt, mode, ext, data))
+                    if vendor == "mikrotik" and fmt == "wg" and mode == "az":
+                        routes = az_router.mikrotik_routes(root, share.read, data)
+                        if routes:
+                            routers.append((title+" · маршруты .txt", "mikrotik-wg", mode, "txt", routes))
+    items.extend(sorted(routers))
     if not items:
         raise ValueError("Нет проверенных файлов для профиля. Проверьте ключ и срок действия.")
     title = "Мобильный профиль" if mobile else "Все конфиги"
@@ -235,6 +250,13 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
     if not pos:
         return
     label, fmt, mode, ext, raw = items[pos-1]
+    vendor, _, original_fmt = fmt.partition("-")
+    if vendor in az_router.VENDORS:
+        fmt = original_fmt
+        version = {"wg": "wg", "am": "1.5", "ovpn": "ovpn"}.get(fmt, row.get("version"))
+        label += " · тот же ключ · " + az_router.hint(vendor, version, mode)
+    else:
+        vendor = ""
     router_wg = fmt.startswith("router-")
     fmt = fmt.removeprefix("router-")
     kind = row["source"].partition("/")[0] if fmt == "awg" else fmt
@@ -246,7 +268,9 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
         name += "-keenetic"
         label += " · тот же ключ · проверьте DNS и маршруты из AllowedIPs"
     preset = None
-    if not mobile and not router_wg and not show_qr and row.get("version") == "3.1":
+    if vendor:
+        name += "-" + vendor + ("-udp" if fmt == "ovpn" else "")
+    if not vendor and not mobile and not router_wg and not show_qr and row.get("version") == "3.1":
         presets = [None, *PRESETS]
         n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
                       "Варианты используют один ключ. Подключайте только один.")
@@ -259,6 +283,12 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
         current_raw = share.keenetic_copy(root, row, current_raw)
     if router_wg:
         current_raw = share.router_wg(row, fmt, mode, current_raw)[1]
+    if vendor:
+        current_raw = share.router_files(root, row, fmt, mode, current_raw, only=vendor).get(vendor)
+    if ext == "txt":
+        current_raw = current_raw and az_router.mikrotik_routes(root, share.read, current_raw)
+        name += "-routes"
+        label = "MikroTik · перед импортом проверьте шлюз и пересечения с LAN"
     if raw != current_raw:
         raise ValueError("Файл изменился. Откройте профиль заново.")
     if preset:
