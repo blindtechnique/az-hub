@@ -15,7 +15,8 @@ import update_recovery as recovery
 BUNDLE = hub.DEST / "components.pyz"
 STATUS = hub.DEST / ".console-update.json"
 UNIT = "az-awg-update"
-PHASE = {"checkout": "Проверка версии", "backup": "Создание резервных копий",
+PHASE = {"page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
+         "checkout": "Проверка версии", "backup": "Создание резервных копий",
          "vless": "Обновление VLESS", "web": "Обновление страницы",
          "tools": "Обновление инструментов", "ok": "Обновление завершено",
          "aborted": "Установка остановлена", "recovering": "Восстановление",
@@ -94,7 +95,7 @@ def result(expected=None):
 def launch(plan):
     print("  Выполняется обновление. При разрыве SSH проверьте результат через az-hub.", flush=True)
     job = sp.run(["systemd-run", "--quiet", "--wait", "--collect", "--unit=" + UNIT,
-                  "-p", "Type=exec", "-p", "UMask=0077", "--", "/usr/bin/python3", "-IB",
+                  "-p", "Type=exec", *hub.job_properties("update"), "--", "/usr/bin/python3", "-IB",
                   BUNDLE, "maintenance", "apply", json.dumps(plan)], stdin=sp.DEVNULL)
     if job.returncode:
         print("  Ошибка запуска или установки. Проверьте журнал и результат обновления.")

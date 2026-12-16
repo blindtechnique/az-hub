@@ -265,6 +265,7 @@ def profile(root, request, digest, authorize):
                     authorize()
                     if changed:
                         hub.save(path, groups)
+            authorize()
             hub.access_module().remove_one(root, svc, name, rows[0][1])
             with locked(path.with_suffix(".lock")):
                 key = unregister(root, rows)

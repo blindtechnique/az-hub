@@ -19,6 +19,46 @@ STYLE = PAGE.with_name("appearance.json")
 APP = Path("/opt/az-hub-page")
 
 
+def job_properties(kind: str) -> list[str]:
+    """Bound the *new* unit. A service started by PID 1 does not inherit caller limits."""
+    if kind not in ("page", "home", "vless", "awg2", "awg31", "update", "restore", "base"):
+        raise ValueError("Unknown maintenance job")
+    caps = [
+        "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID",
+        "KILL",
+    ]
+    properties = [
+        "UMask=0077", "NoNewPrivileges=yes", "LimitCORE=0", "PrivateTmp=yes",
+        "ProtectClock=yes", "ProtectKernelLogs=yes", "LockPersonality=yes",
+        "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws",
+    ]
+    if kind != "base":
+        caps.extend(("NET_ADMIN", "NET_RAW"))
+    if kind not in ("restore", "base"):
+        # dpkg, package maintainer scripts, service accounts and HTTPS validation.
+        caps.extend(("SETFCAP", "SETPCAP", "SYS_CHROOT", "AUDIT_WRITE", "MKNOD",
+                     "NET_BIND_SERVICE", "SYS_RESOURCE"))
+    if kind == "base":
+        # The encrypted stock backup privately bind-mounts its staging directory.
+        caps.append("SYS_ADMIN")
+        properties.extend(("RestrictNamespaces=mnt", "ProtectKernelTunables=yes"))
+    elif kind in ("page", "home"):
+        properties.append("RestrictNamespaces=yes")
+    else:
+        # The stock backup binds a private mount. VPN setup uses ip netns.
+        caps.append("SYS_ADMIN")
+        properties.append("RestrictNamespaces=mnt net")
+    if kind == "update":
+        # verify_frontend reads /proc/<MainPID>/root after switching bot versions.
+        caps.append("SYS_PTRACE")
+    if kind in ("awg2", "update"):
+        caps.append("SYS_MODULE")
+    else:
+        properties.append("ProtectKernelModules=yes")
+    properties.append("CapabilityBoundingSet=" + " ".join("CAP_" + c for c in caps))
+    return ["--property=" + p for p in properties]
+
+
 def managers(root, owner, admins):
     """The first bot.env account is permanent. Delegations are local to this owner."""
     result = {owner} if owner and owner in admins else set()
@@ -43,6 +83,46 @@ def github_json(endpoint, *, timeout=10):
     if not isinstance(data, dict):
         raise ValueError("Invalid GitHub response")
     return data
+
+
+def verify_release(repo: Path, tag: str) -> None:
+    """Check the published asset and its contents against the pinned checkout."""
+    import gzip
+    import io
+    import subprocess
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError("Недопустимый тег релиза")
+    prefix = "az-hub-" + tag[1:]
+    name = prefix + ".tar.gz"
+    url = "https://github.com/blindtechnique/az-hub/releases/download/" + tag + "/"
+
+    def asset(filename, limit):
+        with urllib.request.urlopen(url + filename, timeout=30) as reply:
+            if not reply.geturl().startswith("https://"):
+                raise ValueError("Небезопасный адрес файла релиза")
+            body = reply.read(limit + 1)
+        if not body or len(body) > limit:
+            raise ValueError("Проверьте размер файла релиза")
+        return body
+
+    sums = asset("SHA256SUMS", 65536).decode("ascii").splitlines()
+    hashes = [line[:64] for line in sums if re.fullmatch(r"[a-f0-9]{64} [ *]" + re.escape(name), line)]
+    if len(hashes) != 1:
+        raise ValueError("В SHA256SUMS нет однозначной суммы архива")
+    raw = asset(name, 32 * 1024**2)
+    if hashlib.sha256(raw).hexdigest() != hashes[0]:
+        raise ValueError("Не совпадает SHA-256 архива релиза")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            published = stream.read(64 * 1024**2 + 1)
+        if len(published) > 64 * 1024**2:
+            raise ValueError("Слишком большой архив релиза")
+        expected = subprocess.check_output(["git", "-C", repo, "archive", "--format=tar",
+                                            "--prefix=" + prefix + "/", "HEAD"], timeout=45)
+    except (OSError, EOFError, subprocess.SubprocessError) as exc:
+        raise ValueError("Не удалось сверить содержимое архива") from exc
+    if published != expected:
+        raise ValueError("Архив не совпадает с выбранной ревизией Git")
 
 
 def latest_main_release():
@@ -277,6 +357,10 @@ def discover(dest, branch, run, target=None):
 if __name__ == "__main__":
     import sys
     try:
+        if len(sys.argv) == 4 and sys.argv[1] == "verify":
+            verify_release(Path(sys.argv[2]), sys.argv[3])
+            print("verified")
+            sys.exit(0)
         mode, local = sys.argv[1:]
         if mode not in ("check", "update", "switch", "menu"):
             raise ValueError

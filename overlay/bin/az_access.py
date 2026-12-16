@@ -607,7 +607,9 @@ def sync(root, command=run):
             return record(managed, errors)
         if root == Path("/") and not errors and any(due(g, now) for g in active.values()):
             try:
+                import az_job_limits
                 run("systemd-run", "--quiet", "--collect", "--no-block", "--unit=az-hub-prune",
+                    *az_job_limits.properties("prune"), "--",
                     "/usr/bin/python3", "-IB", str(path.parent/"az_clients.py"), "access-prune")
             except ValueError:
                 errors.append("Проверьте удаление в az-hub-prune.service")

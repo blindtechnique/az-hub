@@ -82,9 +82,13 @@ jobs:
 
       - name: Проверить типы и покрытие административных операций
         run: |
-          /usr/bin/python3 -m mypy --follow-imports=skip --check-untyped-defs --ignore-missing-imports bot/message_format.py overlay/bin/restore_guide.py vless/access_policy.py bot/dialog_storage.py overlay/bin/az_audit.py
+          /usr/bin/python3 -m mypy --follow-imports=skip --check-untyped-defs --ignore-missing-imports bot/message_format.py overlay/bin/restore_guide.py vless/access_policy.py bot/dialog_storage.py overlay/bin/az_audit.py bot/registry_reader.py overlay/bin/az_bot_{limits,admin,archive,profiles}.py overlay/bin/az_approval.py
           /usr/bin/python3 -m coverage run --branch tests/test_bot_admin_service.py
           /usr/bin/python3 -m coverage report --include='*/az_bot_admin.py,*/az_audit.py,*/bot_admins.py' --fail-under=60
+          for area in limits profiles archive; do
+            /usr/bin/python3 -m coverage run --branch --append "tests/test_bot_${area}_service.py"
+          done
+          /usr/bin/python3 -m coverage report --include='*/az_bot_limits.py,*/az_bot_profiles.py,*/az_bot_archive.py' --fail-under=75
 
       - name: Проверить окружение бота без сети после загрузки пакетов
         run: |

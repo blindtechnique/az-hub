@@ -40,6 +40,10 @@ def _write(path, data):
 # Reviewed *installation* source. A match does not authorize an in-place upgrade.
 BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
+# The latest reviewed transition is distinct from the initial install pin.
+REVIEWED_COMMIT = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
+REVIEWED_TREE = "a53a8a802f2a724fe1c0bfe1586245307d019cf2"
+LIST_PATH = re.compile(r"setup/root/antizapret/download/[A-Za-z0-9._-]+\.txt")
 API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
 OID = re.compile("[0-9a-f]{40}")
 WATCHDOG = "setup/root/antizapret/watchdog.sh"
@@ -117,13 +121,37 @@ def _section(path):
     if path.endswith("/client.sh"):
         return "клиенты"
     if "/download/" in path or path.endswith("/parse.sh"):
-        return "списки"
+        return "обработка списков"
     if path.endswith(".md"):
         return "документация"
     return "прочие файлы"
 
 
+def _code_files(files):
+    """Exclude only regular list data. A script, symlink or mode change still matters."""
+    return {path: entry for path, entry in files.items()
+            if entry[1:] != ("100644", "blob") or not LIST_PATH.fullmatch(path)}
+
+
+def code_change(previous):
+    """Compare complete trees between successful polls, even across several commits."""
+    main = _github("commits/main")
+    head = _oid(main["sha"])
+    if not previous or previous == head:
+        return head, False
+    current = _oid(main["commit"]["tree"]["sha"])
+    prior = {BASE_COMMIT: BASE_TREE, REVIEWED_COMMIT: REVIEWED_TREE}.get(_oid(previous))
+    if not prior:
+        old = _github("commits/" + previous)
+        if old["sha"] != previous:
+            raise ValueError("Ошибка исходной ревизии")
+        prior = _oid(old["commit"]["tree"]["sha"])
+    changed = current != prior and _code_files(_tree(current)) != _code_files(_tree(prior))
+    return head, changed
+
+
 def _compare(reference, target):
+    reference, target = _code_files(reference), _code_files(target)
     paths = sorted(p for p in reference.keys() | target.keys() if reference.get(p) != target.get(p))
     changes = {"count": len(paths), "sections": sorted({_section(p) for p in paths})}
     if "setup.sh" in paths:
@@ -232,7 +260,13 @@ def review_base(root=Path("/")):
             raise ValueError("Ошибка дерева исходной ревизии")
         reference = _tree(BASE_TREE)
         target = reference if tree == BASE_TREE else _tree(tree)
-        review["changes"] = _compare(reference, target)
+        if sha == REVIEWED_COMMIT and tree != REVIEWED_TREE:
+            raise ValueError("Ошибка дерева проверенной ревизии")
+        baseline = reference
+        if tree != BASE_TREE:
+            baseline = target if tree == REVIEWED_TREE else _tree(REVIEWED_TREE)
+            review["compared_to"] = REVIEWED_COMMIT
+        review["changes"] = _compare(baseline, target)
         review["state"] = "reference" if sha == BASE_COMMIT else "unverified"
         if review["settings"]:
             sample = _sample(root, reference, target, review["settings"])
@@ -247,20 +281,22 @@ def review_base(root=Path("/")):
 
 def review_lines(review):
     lines = ["Проверенная база для установки · " + review["reference"][:12]]
-    if "commit" in review:
+    unchanged = (review["state"] == "unverified" and review.get("compared_to") == REVIEWED_COMMIT
+                 and not review["changes"]["count"])
+    if "commit" in review and not unchanged:
         lines.append("GitHub main · " + review["commit"][:12])
     if review["state"] == "unavailable":
         lines.append("Не удалось проверить все файлы. Повторите позже.")
     elif review["state"] == "reference":
         lines.append("Код совпадает с версией для первой установки.")
+    elif unchanged:
+        lines.append("Код AntiZapret не изменился относительно проверенной версии · " + REVIEWED_COMMIT[:12])
+        lines.append("Доступность проверенного перехода для сервера указана в плане.")
     else:
-        if review["commit"] == "f85b39f23fccbe03b1cbe18770a20479a466b49f":
-            lines.append("Для этой ревизии есть проверенный переход. Совместимость проверяется при составлении плана.")
-        else:
-            lines.append("Совместимость этой ревизии не подтверждена.")
         changes = review["changes"]
         if changes["count"]:
-            lines.append("Изменения · " + ", ".join(changes["sections"]))
+            lines.append("Совместимость этой ревизии не подтверждена.")
+            lines.append("Изменения с " + review["compared_to"][:12] + " · " + ", ".join(changes["sections"]))
         else:
             lines.append("Состав файлов совпадает, но ревизия другая.")
         if "questions" in changes:

@@ -197,6 +197,27 @@ class Maintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             restore.resume_file()
 
+    def test_transient_unit_limits(self):
+        import az_base_update as base
+        with patch.object(menu.sp, "run") as run, patch.object(menu, "result", return_value=""):
+            run.return_value.returncode = 0
+            menu.launch({})
+            with patch.object(restore.stock, "stage", return_value="digest"):
+                restore.native({"stock": self.file})
+            base.launch("b"*64, wait=True)
+            self.assertEqual(run.call_count, 3)
+            for call, kind in zip(run.call_args_list, ("update", "restore", "base")):
+                args = call.args[0]
+                self.assertIn("--property=NoNewPrivileges=yes", args)
+                self.assertEqual({a for a in args if str(a).startswith("--property=")}, set(menu.hub.job_properties(kind)))
+                self.assertEqual("CAP_NET_ADMIN" in str(args), kind != "base")
+                self.assertEqual("CAP_SYS_PTRACE" in str(args), kind == "update")
+                self.assertNotIn("CAP_SYS_BOOT", str(args))
+            self.assertIn("--wait", args)
+            self.assertTrue(any(str(a).startswith("ExecStopPost=") for a in args))
+        with self.assertRaises(ValueError):
+            menu.hub.job_properties("other")
+
     def test_stock_profiles_change_after_export(self):
         files = set(stock.REQUIRED) | {"easyrsa3/pki/index.txt", "easyrsa3/pki/serial",
                                        "easyrsa3/pki/issued/active.crt"}

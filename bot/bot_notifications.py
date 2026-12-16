@@ -68,7 +68,7 @@ def button(kind, settings, label=None):
              f"notify:set:{kind}:{int(not on)}")]
 
 
-async def menu(c, data, *, owner, private_admin, show, call, card_view, state, input_state):
+async def menu(c, data, *, owner, private_admin, show, show_card, state, input_state):
     if not private_admin(c):
         return
     uid = c.from_user.id
@@ -91,8 +91,7 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
                               kb([[("👥 Клиенты", "clients:menu")], back()]))
         if len(parts) == 3 and parts[1] == "card" and re.fullmatch(r"[a-f0-9]{20}", parts[2]):
             try:
-                card = await call("show", parts[2])
-                content = await card_view(card)
+                return await show_card(c, parts[2])
             except ValueError:
                 content = ("Карточка больше недоступна. Возможно, клиента удалили или объединили.",
                            kb([[("👥 Клиенты", "clients:menu")], back()]))

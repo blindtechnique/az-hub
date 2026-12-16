@@ -103,6 +103,7 @@ class Sharing:
             else:
                 raise ValueError("Выберите доступное приложение")
         text = (heading("📱", "Выбор приложений для клиента", row["name"]) + f"\n\n{html.escape(row['label'])}\n"
+                "Здесь задаются разрешения профиля. Для ссылки можно выбрать меньше приложений.\n"
                 f"Сейчас по общей странице: {app_names(info['published'])}.")
         rows = [[(("✅ " if a in apps else "▫️ ") + label, callback + a)]
                 for a, label in WG_CLIENT_APPS.items() if a in info["supported"]]
@@ -218,7 +219,9 @@ class Sharing:
         if options.get("vless_groups"):
             text += "\nДля каждого профиля VLESS выберите один вариант. Новый выбор заменяет предыдущий."
         if ask_app:
-            text += "\nДля отмеченных профилей AWG выберите приложение."
+            text += "\nВыберите приложения AWG для этой ссылки. Настройки самих профилей сохранятся."
+            if apps == "amnezia":
+                text += "\nТолько AmneziaVPN · файлы .conf и копии AWG для роутера по этой ссылке будут скрыты."
         elif awg:
             text += "\nПриложения AWG · " + app_names(set().union(*rules)) + " (по настройкам профилей)"
         return await self.show(c, text, kb(rows + [nav]))

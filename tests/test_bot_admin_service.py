@@ -45,6 +45,30 @@ class Administration(unittest.TestCase):
         ticket = self.call(actor, op, target)["confirm"]
         return self.call(actor, op, target, ticket)
 
+    def test_independent_approval_once_and_stale_challenge(self):
+        import az_approval
+        (self.root/"etc").mkdir(exist_ok=True)
+        old = self.call(42, "promote", 43)
+        self.assertNotIn("approval", old)
+        service.az_schedule.main(["--approval","on"], self.root)
+        with self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, old["confirm"])
+        first = self.call(42, "promote", 43)
+        with self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, first["confirm"])
+        second = self.call(42, "promote", 43)
+        with self.assertRaises(ValueError):
+            az_approval.cli(self.root, first["approval"])
+        with patch("builtins.input", return_value=second["approval"]):
+            service.az_schedule.main(["--approval", second["approval"]], self.root)
+        with self.assertRaises(ValueError):
+            az_approval.cli(self.root, second["approval"])
+        self.assertIn(43, self.call(42,"promote",43,second["confirm"])["managers"])
+        with self.assertRaises((OSError,ValueError)):
+            self.call(42,"promote",43,second["confirm"])
+        service.az_schedule.main(["--approval","off"], self.root)
+        self.assertNotIn("approval", self.call(42,"demote",43))
+
     def test_kernel_alert_before_reboot_and_no_false_recovery(self):
         src = service.sources
         current = src.os.uname().release
@@ -204,6 +228,31 @@ class Administration(unittest.TestCase):
         with patch("az_bot_limits.time.monotonic",return_value=float("inf")),self.assertRaises(PermissionError):
             self.call(42,"remove",43,token)
         self.assertEqual(self.call(42,"roster")["managers"],[42,44])
+
+    def test_regrant_during_notification_write_wait(self):
+        from contextlib import contextmanager
+        original = service.az_schedule.Schedules.connect
+
+        @contextmanager
+        def delayed(tasks):
+            with original(tasks) as db:
+                if op == "set":
+                    for ids in ([], [44]):
+                        service.store.write_json(self.roles, dict(owner=42, ids=ids))
+                else:
+                    tmp = self.env.with_suffix(".new")
+                    tmp.write_bytes(self.env.read_bytes())
+                    tmp.chmod(0o600)
+                    tmp.replace(self.env)
+                yield db
+
+        for op, value in (("set", ["ssh", False]), ("threshold", 72)):
+            with self.subTest(op=op), patch.object(service.az_schedule.Schedules, "connect", delayed):
+                with self.assertRaises((ValueError, PermissionError)):
+                    self.call(44, op, value)
+        with self.tasks.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM notice_options WHERE uid=44").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM notice_threshold WHERE uid=44").fetchone())
 
     def test_demote_remove_readd_and_cli(self):
         self.call(44,"set",["quota",False])

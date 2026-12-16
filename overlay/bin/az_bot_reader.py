@@ -45,7 +45,12 @@ def grant(root, actor):
     if (len(ids) != 1 or text.count("AWG_BOT_ADMINS=") != 1
             or str(actor) not in [s.strip() for s in ids[0][1].split(",")]):
         raise PermissionError
-    return [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size]
+    # Reject an ACL atomically replaced while we were reading its old inode.
+    def revision(st):
+        return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size]
+    if revision(path.lstat()) != revision(info):
+        raise PermissionError
+    return revision(info)
 
 
 def decode(raw):
@@ -255,13 +260,13 @@ def view(root, op, key):
     if op in ("overview", "profile"):
         return report(root, key)
     if op == "list":
-        inventory = az_clients.request(root, "list")
+        inventory = az_clients.request(root, "list", list_presence=True)
         # These fields support search by description and same-name suggestions.
         # Legacy protocol buttons carry a technical name, never a command or path.
         def summary(row):
             profiles = [dict(service=p["service"], name=p["name"], ref=p["ref"][:20])
                         for p in row["profiles"] if p.get("certificate_record", "V") == "V"]
-            return dict(fields(row, "id name description missing revision temporary delete_at"),
+            return dict(fields(row, "id name description missing revision temporary delete_at online"),
                         access=fields(row.get("access", {}), "until paused"),
                         budget=fields(row.get("budget", {}), "exhausted slowed"),
                         devices={did: fields(dev, "label") for did, dev in row.get("devices", {}).items()},

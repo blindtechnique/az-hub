@@ -199,6 +199,14 @@ class Worker:
             core.send_header(conn, dict(name=path.name, digest=digest, stamp=self.stamp, size=size))
             conn.settimeout(30)
             while block := stream.read(256 * 1024):
+                # The peer may have blocked on a previous chunk while the
+                # operator was removed, re-added or the scheduled job cancelled.
+                try:
+                    self.authorize()
+                except Exception:
+                    # No second JSON header inside a partial archive.
+                    conn.shutdown(socket.SHUT_WR)
+                    raise
                 conn.sendall(block)
 
     def job(self):
@@ -236,7 +244,7 @@ class Worker:
                 with az_audit.action(self.root, self.uid, kind, value=arg):
                     if kind == "vps" and arg != "off":
                         az_schedule.server_password(self.tasks.directory)
-                    self.tasks.change(kind, target, arg)
+                    self.tasks.change(kind, target, arg, authorize=self.authorize)
             text = self.tasks.describe(kind, target)
             if kind == "personal" and not self.key():
                 text += "\n⚠️ Для отправки сохраните пароль в разделе «Бэкап»."
@@ -304,9 +312,22 @@ class Worker:
         def prepare(root, intent, previous, authorize, directory):
             plans = {}
             for kind, path in paths.items():
-                self.authorize()
                 cmd = core.plan_command(kind, path, self.bundle, LEGACY)
-                plans[kind] = core.plan_text(kind, *run(cmd))
+                # Only preview is safe to retry. Older component bundles report
+                # lock contention as exit 1 with a fixed final stderr line.
+                for delay in (0, .25, .5, 1, 2):
+                    if delay:
+                        time.sleep(delay)
+                    if authorize:
+                        authorize()
+                    self.authorize()
+                    rc, out, err = run(cmd)
+                    self.authorize()
+                    if kind != "hub" or not rc or err.splitlines()[-1:] != ["Идёт другая операция. Повторите позже."]:
+                        plans[kind] = core.plan_text(kind, rc, out, err)
+                        break
+                else:
+                    raise core.RecoveryNotice("Идёт другая операция. Повторите проверку плана через несколько секунд.")
             if not previous:
                 return dict(plans=plans), plans
             if previous != plans:
@@ -365,6 +386,7 @@ class Worker:
                 lock = self.root/"run/az-hub/archives.lock"
                 with lock.open("a") as guard:
                     fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.authorize()
                     if self.op == "forget":
                         self.clear_resume()
                         result = dict(saved=True)

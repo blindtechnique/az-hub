@@ -333,6 +333,8 @@ class UpdateUI(unittest.TestCase):
             updates.start_update(b.run, b.unit_active)
             args = run.call_args.args[0]
             self.assertEqual(args[0], "systemd-run")
+            self.assertIn("--property=NoNewPrivileges=yes", args)
+            self.assertIn("CAP_SYS_PTRACE", str(args))
             self.assertIn(f"EnvironmentFile={self.root}/bot.env", args)
             self.assertEqual(args[-1], "--update-worker")
             self.assertEqual(Path(args[-2]).resolve(), Path(b.__file__).resolve())

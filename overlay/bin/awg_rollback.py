@@ -111,14 +111,20 @@ def enabled(unit):
 
 def status(services, active, bot_active):
     switches = (*TIMERS, "awg-reintegrate.service") if AZ else TIMERS
+    triggers = list(TIMERS)
+    if AZ and bot_active is not None:
+        # Removing the unit file does not close an already listening socket.
+        # These static sockets are pulled in by awg-bot.service, not enabled.
+        from az_bot_runtime import UNITS
+        triggers.extend(name for name in UNITS if name.endswith(".socket"))
     return ({name: enabled(name) for name in switches},
-            {name: active(name) for name in TIMERS},
+            {name: active(name) for name in triggers},
             {unit: active(unit) for unit, _, _, _ in services.values()}, bot_active)
 
 
 def restore(stage, etc, dest, entries, before, active, run):
     """Attempt independent repairs even if one service cannot be restarted."""
-    switches, timers, tunnels, bot = before
+    switches, triggers, tunnels, bot = before
     errors = []
 
     def attempt(fn, *args):
@@ -132,7 +138,7 @@ def restore(stage, etc, dest, entries, before, active, run):
 
     if bot is not None and active("awg-bot"):
         ctl("stop", "awg-bot")
-    for unit in timers:
+    for unit in triggers:
         if active(unit):
             ctl("stop", unit)
     # Remove newly enabled links while the new unit files still exist.
@@ -166,12 +172,12 @@ def restore(stage, etc, dest, entries, before, active, run):
             ctl("restart", unit)
         elif active(unit):
             ctl("stop", unit)
-    for unit, running in timers.items():
+    for unit, running in triggers.items():
         if running:
             ctl("start", unit)
     if bot:
         ctl("start", "awg-bot")
-    for unit, running in {**timers, **tunnels}.items():
+    for unit, running in {**triggers, **tunnels}.items():
         if active(unit) != running:
             errors.append(f"Не восстановлено состояние {unit}")
     if bot is not None and active("awg-bot") != bot:

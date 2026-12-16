@@ -183,6 +183,27 @@ class Components(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "awg2", "--help 22 23")
 
+    def test_component_units_have_bounded_rights(self):
+        for kind in ("page", "home", "vless", "awg31", "awg2"):
+            with self.subTest(kind=kind), patch.object(c, "active", return_value=False), patch.object(c.sp, "run") as run:
+                c.STORE.mkdir(parents=True, exist_ok=True)
+                c.start(self.bundle, dict(kind=kind, issued=int(time.time())))
+                args = run.call_args.args[0]
+                self.assertIn("--property=NoNewPrivileges=yes", args)
+                self.assertIn("--property=PrivateTmp=yes", args)
+                self.assertIn("--property=UMask=0077", args)
+                caps, = [a.split("=", 2)[2].split() for a in args if a.startswith("--property=CapabilityBoundingSet=")]
+                self.assertEqual("CAP_SYS_MODULE" in caps, kind == "awg2")
+                self.assertEqual("CAP_SYS_ADMIN" in caps, kind not in ("page", "home"))
+                self.assertNotIn("CAP_SYS_PTRACE", caps)
+                self.assertNotIn("CAP_SYS_BOOT", caps)
+                self.assertEqual("--property=ProtectKernelModules=yes" in args, kind != "awg2")
+        with patch.object(c.sp, "run") as run:
+            for kind in ("update", "base", "restore", "--property=CAP_SYS_ADMIN"):
+                with self.assertRaises(ValueError):
+                    c.start(self.bundle, dict(kind=kind, issued=int(time.time())))
+            run.assert_not_called()
+
     def test_stale_and_concurrent(self):
         plan = c.request(self.bundle, dict(op="plan", kind="awg2", value="vpn.example.org"))
         request = dict(plan, issued=int(time.time()), op="start")

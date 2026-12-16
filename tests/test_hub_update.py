@@ -95,6 +95,17 @@ class Unified(unittest.TestCase):
         _, text, markup = self.show.await_args.args
         return text, [b.callback_data for row in markup.inline_keyboard for b in row]
 
+    def test_boot_rollback_has_its_own_limits(self):
+        units = self.root / "watch-units"
+        (units/"timers.target.wants").mkdir(parents=True)
+        with patch.object(recovery, "UNITS", units), patch.object(recovery, "run"):
+            recovery.install_watch()
+        text = (units / (recovery.WATCH+".service")).read_text()
+        self.assertIn("NoNewPrivileges=yes", text)
+        self.assertIn("RestrictNamespaces=mnt net", text)
+        self.assertIn("CapabilityBoundingSet=", text)
+        self.assertNotIn("CAP_SYS_MODULE", text)
+        self.assertNotIn("CAP_SYS_PTRACE", text)
     def test_upstream_only_queries_antizapret(self):
         cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=11)))
         payload = dict(antizapret=dict(known=True, remote="abcdef"), layer=dict(branch="alpha"))
@@ -290,7 +301,9 @@ class Unified(unittest.TestCase):
         self.assertNotEqual(execute("raise SystemExit(1)").returncode, 0)
         self.assertNotEqual(execute('print("v1.1.1 " + "c"*40)').returncode, 0)
         self.assertFalse(receipt.exists())
-        result = execute(f'print("v1.1.1 {sha}")')
+        self.assertNotEqual(execute(f'print("v1.1.1 {sha}")').returncode, 0)
+        self.assertFalse(receipt.exists())
+        result = execute(f'import sys; print("verified" if sys.argv[1]=="verify" else "v1.1.1 {sha}")')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(receipt.read_text().strip(), "main --safe-update")
 
@@ -305,7 +318,9 @@ class Unified(unittest.TestCase):
         plan = self.plan()
         with patch.object(tx, "command", side_effect=["", self.sha, "", "main"]), \
                 patch.object(hub, "latest_main_release", return_value=self.release):
-            tx.checkout(self.root / "download", plan)
+            with patch.object(hub, "verify_release") as verify:
+                tx.checkout(self.root / "download", plan)
+                verify.assert_called_once()
         (self.dest / "client-registry.json").write_text('{"groups":{"c":{"speed":{"down":1,"up":1}}}}')
         with self.assertRaisesRegex(ValueError, "скорости"):
             tx.verify_plan(plan)
@@ -331,6 +346,21 @@ class Unified(unittest.TestCase):
             start.assert_called_once()
             self.assertEqual(dict(self.plan(), display="1.2.0"), start.call_args.args[2])
             self.assertNotIn("upd:channels", self.call("upd:menu", 22)[1])
+
+    def test_missing_page_socket_fails_before_backup_and_vless(self):
+        for mode in ("is-active", "is-enabled"):
+            def unavailable(*args):
+                if args == ("systemctl", mode, "--quiet", recovery.SOCKET):
+                    raise subprocess.CalledProcessError(3, args)
+
+            with self.subTest(mode=mode), patch.object(tx, "command", side_effect=unavailable), \
+                    patch.object(tx, "backup") as backup, patch.object(tx, "update_vless") as update:
+                report = Mock()
+                self.assertEqual(tx.transaction(None, None, self.plan(), report, None, None), 1)
+                report.assert_called_with("aborted", None, "page_check")
+                self.assertIn("az-hub-page.socket", ui.update_text(dict(phase="aborted", step="page_check"), Mock()))
+                backup.assert_not_called()
+                update.assert_not_called()
 
     def test_channel_switch_and_revocation(self):
         plan = self.plan()
@@ -543,6 +573,31 @@ class Unified(unittest.TestCase):
             tools.assert_not_called()
 
     @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_verify_release_checks_git_and_checksum_before_installation(self):
+        import gzip
+        import io
+        repo = self.root/"release"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git","-C",repo,*args])
+        git("init","-b","main")
+        git("-c","user.email=t@example.org","-c","user.name=Test","commit","--allow-empty","-m","test")
+        data = gzip.compress(git("archive","--format=tar","--prefix=az-hub-1.2.1/","HEAD"))
+        def test(body, digest):
+            def get(url, timeout):
+                response = io.BytesIO((digest+"  az-hub-1.2.1.tar.gz\n").encode() if url.endswith("/SHA256SUMS") else body)
+                response.geturl = lambda: url
+                return response
+            with patch.object(hub.urllib.request, "urlopen", side_effect=get):
+                hub.verify_release(repo,"v1.2.1")
+        test(data, hashlib.sha256(data).hexdigest())
+        with self.assertRaisesRegex(ValueError,"SHA-256"):
+            test(data, "0"*64)
+        foreign = gzip.compress(b"not the selected checkout")
+        with self.assertRaisesRegex(ValueError,"ревизией"):
+            test(foreign, hashlib.sha256(foreign).hexdigest())
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
     def test_branch_moved_after_confirmation(self):
         repo = self.root/"source"
         def git(*args):
@@ -554,7 +609,9 @@ class Unified(unittest.TestCase):
         git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "tag", "-a", "v1.1.1", "-m", "stable")
         git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "docs")
         with patch.object(hub, "REPO", str(repo)), patch.object(hub, "latest_main_release", return_value=("v1.1.1", commit)):
-            tx.checkout(self.root/"first", dict(self.plan(), sha=commit))
+            with patch.object(hub, "verify_release") as verify:
+                tx.checkout(self.root/"first", dict(self.plan(), sha=commit))
+                verify.assert_called_once_with(self.root/"first","v1.1.1")
             self.assertEqual(git("-C", str(self.root/"first"), "rev-parse", "HEAD"), commit)
             with self.assertRaises(ValueError):
                 tx.checkout(self.root/"second", self.plan())
@@ -664,6 +721,25 @@ class InterruptedUpdate(unittest.TestCase):
         (recovery.AWG / "completed.json").write_text('{"result":"old-job"}')
         recovery.main(True)
         self.assertEqual(self.phase(), "rolled_back")
+
+    def test_rebuilt_release_may_omit_setup_helpers_only(self):
+        old, live = self.root / "previous", self.root / "rebuilt"
+        for path in (old, live):
+            path.mkdir()
+            for name in ("manage.py", "feed.py", "xray"):
+                (path / name).write_bytes(b"old")
+        (old / "components.py").write_bytes(b"installer")
+        recovery.CURRENT.symlink_to(live)
+        item = dict(old=str(old), files=recovery.release(old), new={"manage.py": "different"})
+        recovery.restore_vless(item)
+        recovery.run.assert_not_called()
+        (live / "feed.py").write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            recovery.restore_vless(item)
+        (live / "feed.py").unlink()
+        with self.assertRaises(ValueError):
+            recovery.restore_vless(item)
+        recovery.run.assert_not_called()
 
     def test_rebuild_old_vless_code_from_live_state(self):
         old, new = self.root / "previous", self.root / "new"

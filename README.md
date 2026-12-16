@@ -106,6 +106,8 @@ cd /root/az-hub-migration && bash install.sh --safe-update && awg-doctor
 
 ## Страница подключения, Telegram и консоль
 
+Попробовать без установки · [Страница подключения](https://blindtechnique.github.io/az-hub/connect.html) · [Telegram-бот](https://blindtechnique.github.io/az-hub/demo.html) · [Консоль](https://blindtechnique.github.io/az-hub/console.html)
+
 <p>
   <img src="docs/assets/connect.png" width="275" alt="Страница подключения с остатком трафика и кнопками импорта">
   <img src="docs/assets/bot.png" width="275" alt="Пример карточки с квотой, трафиком и подключениями в боте">

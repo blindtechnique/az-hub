@@ -49,6 +49,10 @@ def command(*args, capture=False, **kwargs):
     return (result.stdout or "").strip()
 
 
+class PageUnavailable(ValueError):
+    """The existing page service must work before the update starts."""
+
+
 def verify_plan(plan):
     require(plan["target"] in hub.CHANNELS and re.fullmatch("[a-f0-9]{40}", plan["sha"]),
             "Неверная версия")
@@ -61,8 +65,16 @@ def verify_plan(plan):
     require(BOT_UNIT.is_file() == bot_expected(plan), "Изменилась установка бота")
     if hub.STATE.exists() != hub.CURRENT.is_symlink():
         raise ValueError("Неполная установка VLESS")
-    if hub.PAGE.exists() and page_configured() and not (hub.APP / "page_server.py").is_file():
-        raise ValueError("Неполная установка страницы")
+    if hub.PAGE.exists() and page_configured():
+        if not (hub.APP / "page_server.py").is_file():
+            raise PageUnavailable("Неполная установка страницы")
+        # Disabled issuance can still serve existing links. Check the same
+        # prerequisites as update_web before touching VLESS or arming rollback.
+        try:
+            for mode in ("is-active", "is-enabled"):
+                command("systemctl", mode, "--quiet", recovery.SOCKET)
+        except (OSError, sp.SubprocessError) as exc:
+            raise PageUnavailable("Проверьте службу страницы") from exc
     if bot_expected(plan):
         command("systemctl", "is-active", "--quiet", "awg-bot")
 
@@ -98,6 +110,7 @@ def checkout(repo, plan):
     require(command("git", "-C", repo, "rev-parse", "HEAD", capture=True) == plan["sha"],
             "Ревизия изменилась, повторите проверку")
     if plan["target"] == "main":
+        hub.verify_release(repo, ref)
         # The installer records the update channel from the checked-out branch.
         command("git", "-C", repo, "checkout", "-b", "main")
     require(command("git", "-C", repo, "branch", "--show-current", capture=True) == plan["target"],
@@ -313,6 +326,8 @@ def transaction(repo, work, plan, report, module, page, status=None):
         report(step, folder)
         management(repo, plan, work, undo.journal, page)
     except (Exception, SystemExit) as exc:
+        if isinstance(exc, PageUnavailable):
+            step = "page_check"
         print("Update failed", step, type(exc).__name__, flush=True)
         if undo.journal and step == "tools" and undo.journal.data["awg"]:
             # A killed native worker may have left an installer child and a
@@ -401,6 +416,9 @@ def main(plan, status):
             import manage
             import page_setup
             return transaction(repo, work, plan, report, manage, page_setup, status)
+    except PageUnavailable:
+        report("aborted", step="page_check")
+        return 1
     except BlockingIOError:
         report("aborted", step="busy")
         return 1

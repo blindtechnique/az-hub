@@ -23,7 +23,7 @@ class CreationFlow:
     """Dependencies only. Drafts and confirmation tokens stay in the caller's FSM."""
     call: Callable
     show: Callable
-    card_view: Callable
+    show_card: Callable
     installed: Callable
     create: Callable
     deliver: Callable
@@ -292,8 +292,7 @@ class CreationFlow:
                     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                         return await self.show(c, "Не удалось подтвердить добавление. Проверьте список клиентов. "
                                           "Если профиль создан отдельно, выберите «Объединить».", kb([nav]))
-                    body, markup = await self.card_view(await self.call("show", key))
-                    return await self.show(c, "✅ Подключение добавлено\n\n" + body, markup)
+                    return await self.show_card(c, key, prefix="✅ Подключение добавлено\n\n")
                 if needs_preset:
                     text += presets[preset] + "\n"
                 text += durations[duration] + "\n\nДобавить подключение в эту карточку?"

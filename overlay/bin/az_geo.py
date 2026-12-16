@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,21 @@ def discard(folder):
     folder.rmdir()
 
 
+def trusted_directory():
+    # Opt in with an explicit marker. Never silently fall back to a mirror
+    # when the local provider is temporarily missing or incomplete.
+    return CONFIG/"geo-source"
+
+
+def local_asset(path: Path) -> dict:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or not 0 < info.st_size <= 128 * 1024**2):
+        raise ValueError("Проверьте владельца, права и размер локальной базы")
+    with path.open("rb") as f:
+        return dict(size=info.st_size, digest="sha256:" + hashlib.file_digest(f, "sha256").hexdigest())
+
+
 def update():
     if mode() != "local":
         return
@@ -180,8 +196,16 @@ def update():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.utime(lock.fileno())
         mm = reader()
-        with get(RELEASE, 20) as r:
-            assets = {a["name"]: a for a in json.loads(r.read(1048576))["assets"]}
+        source = trusted_directory()
+        own = source.exists() or source.is_symlink()
+        if own:
+            info = source.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError("Небезопасный каталог локальных баз")
+            assets = {n: local_asset(source/n) for n in FILES}
+        else:
+            with get(RELEASE, 20) as r:
+                assets = {a["name"]: a for a in json.loads(r.read(1048576))["assets"]}
         version = " ".join(assets[n]["digest"] for n in FILES)
         old = generation() if (DATA/"current").exists() else None
         def matches(name):
@@ -195,7 +219,16 @@ def update():
         folder = Path(tempfile.mkdtemp(prefix="db-", dir=DATA))
         try:
             for name in FILES:
-                download(assets[name], folder/name)
+                if own:
+                    with (source/name).open("rb") as src, (folder/name).open("xb") as dst:
+                        while chunk := src.read(262144):
+                            if dst.tell() + len(chunk) > assets[name]["size"]:
+                                raise ValueError("Размер базы изменился")
+                            dst.write(chunk)
+                    if local_asset(folder/name) != assets[name]:
+                        raise ValueError("Исходная база изменилась во время импорта")
+                else:
+                    download(assets[name], folder/name)
                 with mm.open_database(str(folder/name)) as db:
                     if db.metadata().database_type != name[:-5]:
                         raise ValueError("Неверный тип базы")
@@ -285,7 +318,20 @@ def schedule(force=False):
         return False
     try:
         subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=az-hub-geo-update",
-                        "--property=RuntimeMaxSec=300", "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), "update"],
+                        "--property=RuntimeMaxSec=300", "--property=CapabilityBoundingSet=",
+                        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+                        "--property=StateDirectory=az-hub/geo", "--property=StateDirectoryMode=0700",
+                        "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+                        "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
+                        "--property=ProtectControlGroups=yes", "--property=RestrictNamespaces=yes",
+                        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+                        "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/opt/antizapret-awg/bot.env "
+                        "-/etc/antizapret-vless -/etc/amnezia -/etc/openvpn -/etc/wireguard -/etc/letsencrypt "
+                        "-/run/az-hub-bot-ipc -/run/systemd/private -/run/dbus -/var/lib/az-hub-schedules "
+                        "-/var/backups -/opt/antizapret-awg/clients -/opt/antizapret-awg/client-registry.json "
+                        "-/opt/antizapret-awg/stats.db -/var/lib/az-hub/backup.key",
+                        "--property=UMask=0077", "--property=LimitCORE=0",
+                        "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), "update"],
                        check=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         if not running():
@@ -304,6 +350,8 @@ def status():
         return time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(ts)) if ts else "—"
 
     lines = [MODES[current]]
+    if trusted_directory().exists():
+        lines.append("Источник · файлы администратора")
     try:
         local("8.8.8.8")
         lines.append("Последнее обновление · " + date(stamp("current")))

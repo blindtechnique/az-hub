@@ -28,6 +28,29 @@ from test_vless import bot
 
 
 class Console(unittest.TestCase):
+    def test_settings_share_job_limits(self):
+        import az_console_protocols as pr
+        import az_job_limits
+        with patch.object(pr.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            for unit, op in (("az-doall","refresh"), ("az-patch-openvpn","patch"),
+                             ("az-dco","dco"), ("az-hub-awg-profile","awg")):
+                pr.job(unit, ["test"])
+                args = run.call_args.args[0]
+                self.assertTrue(set(az_job_limits.properties(op)) <= set(args))
+
+    def test_page_skips_redundant_app_choice(self):
+        import az_console_delivery as delivery
+        card = {"id": "test", "name": "example"}
+        data = dict(shared=False, options={"p": "AWG"}, awg_options=["p"],
+                    awg_allowed={"p": ["amnezia"]}, awg_apps="both")
+        with patch.object(delivery, "pick", return_value=["p"]), patch.object(ui, "choose") as choose, \
+                patch.object(hub, "request", side_effect=[data, ValueError("preview")]) as request:
+            with self.assertRaisesRegex(ValueError, "preview"):
+                delivery.page(self.root, card)
+            request.assert_called_with(self.root, "share", "test", "p")
+            choose.assert_not_called()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -113,6 +136,36 @@ class Console(unittest.TestCase):
             decoded = subprocess.run(["zbarimg","-q","--raw","-"],input=png,capture_output=True,check=True)
             self.assertEqual(decoded.stdout.strip().decode(),url)
         self.assertIsNone(files.qr("x"*5000))
+
+    def test_awg31_direct_qr_uses_current_native_profile(self):
+        import az_console_files as files
+        row = dict(source="awg3/antizapret", name="phone", version="3.1", label="AWG 3.1 · AntiZapret")
+        raw = b"[Interface]\nPrivateKey = secret\n[Peer]\n"
+        with patch.object(files, "fresh"), patch.object(files.hub, "inspect", return_value={"issues": []}), \
+                patch.object(files.share, "allowed", return_value=True), \
+                patch.object(files.share, "source", return_value=("id", raw, 0)) as source, \
+                patch.object(files, "qr", return_value=([[1]], b"png")) as qr, \
+                patch.object(files, "display", return_value=""), \
+                patch.object(ui, "choose", side_effect=[3, 0, 0]) as choose:
+            files.profile(self.root, {}, row, "AWG 3.1", "")
+        self.assertIn("Показать QR", choose.call_args_list[0].args[1][2])
+        self.assertIn("Сохранить QR в PNG", choose.call_args_list[1].args[1])
+        self.assertEqual(source.call_count, 2)
+        qr.assert_called_once_with(raw.decode())
+        self.assertNotIn("secret", sys.stdout.getvalue())
+
+    def test_qr_amnezia_uri_and_long_awg(self):
+        import az_console_files as files
+        import importlib.util
+        with patch.object(ui, "choose", side_effect=[2, 0]), \
+                patch.object(files, "qr", return_value=([[1]], b"png")) as qr, \
+                patch.object(files, "display", return_value=""):
+            files.output(self.root, "AmneziaVPN", "demo.vpn", b"vpn://payload")
+        qr.assert_called_once_with("vpn://payload")
+        if not any(importlib.util.find_spec(m) for m in ("segno", "qrcode")):
+            self.skipTest("Нужна библиотека QR")
+        payload = "[Interface]\n# " + "x"*3200 + "\nPrivateKey = test\n[Peer]\nPublicKey = test\n"
+        self.assertIsNotNone(files.qr(payload))
 
     def test_confirm_cancel_pause_extend_and_manual_quota(self):
         old = self.v.read_bytes()

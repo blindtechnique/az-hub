@@ -647,6 +647,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                             return 0, json.dumps({"checks": []}), ""
                         active.enter_context(patch.object(bot, "run", doctor_run))
                     elif action == "archive:send":
+                        outgoing = []
                         snapshot = hub.snapshot
 
                         def slow_snapshot(*args):
@@ -654,10 +655,14 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                             return snapshot(*args)
 
                         def backup_run(cmd, timeout):
-                            self.assertEqual(cmd[-2:], ["hub-backup", "backup"])
-                            path = hub.store / "hub-test.tar.gz"
+                            self.assertEqual(cmd[-3:-1], ["hub-backup", "backup"])
+                            path = Path(cmd[-1])
+                            self.assertTrue(path.parent.name.startswith("az-outgoing-"))
+                            self.assertNotEqual(path.parent, hub.store)
                             with patch.dict(os.environ, BACKUP_PASS="local-test-password"):
                                 path = az_backup.execute(hub, az_backup.parser().parse_args(["backup", str(path)]))
+                            self.assertTrue(path.name.endswith(".tar.gz.enc"))
+                            outgoing.append(path)
                             digest = hashlib.sha256(path.read_bytes()).hexdigest()
                             return 0, f"SHA256 {digest}\n{path}", ""
 
@@ -703,7 +708,9 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await maintenance
                     if action == "archive:send":
-                        self.assertTrue((hub.store / "hub-test.tar.gz.enc").is_file())
+                        self.assertEqual(len(outgoing), 1)
+                        self.assertFalse(outgoing[0].parent.exists())
+                        self.assertFalse((hub.store / outgoing[0].name).exists())
 
 
 if __name__ == "__main__":

@@ -58,6 +58,10 @@ update() {
             echo "Релиз изменился. Повторите проверку." >&2
             exit 1
         }
+        [[ "$(python3 -IB "$helper" verify "$work/repo" "$ref")" == verified ]] || {
+            echo "Не удалось сверить архив релиза и SHA256SUMS." >&2
+            exit 1
+        }
         git -C "$work/repo" checkout -b main
     fi
     [[ -f "$work/repo/overlay/bin/safe_update.py" && -f "$work/repo/overlay/bin/awg_rollback.py" ]] || {

@@ -1,5 +1,8 @@
 """Socket clients for registry reads and confirmed changes in isolated mode. No local CLI fallback."""
 import asyncio
+import errno
+import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
@@ -17,13 +20,16 @@ SOCKET = "/run/az-hub-bot-ipc/registry.sock"
 PROFILES_SOCKET = "/run/az-hub-bot-ipc/profiles.sock"
 LIMITS_SOCKET = "/run/az-hub-bot-ipc/limits.sock"
 MAX_REPLY = 1024 * 1024
+# systemd counts a worker until it exits, even after it has sent the response.
+# Keep two of the eight slots free for teardown and overlapping requests.
+_read_slots = threading.BoundedSemaphore(6)
 
 
-_context = ContextVar("registry_features", default={})
-_delivery = ContextVar("delivery_scope", default=None)
+_context: ContextVar[dict] = ContextVar("registry_features", default={})
+_delivery: ContextVar[dict | None] = ContextVar("delivery_scope", default=None)
 
 
-_actor = ContextVar("registry_actor", default=None)
+_actor: ContextVar[int | None] = ContextVar("registry_actor", default=None)
 
 
 @contextmanager
@@ -122,7 +128,22 @@ def fetch(op, key=""):
     actor = _actor.get()
     if actor is None:
         raise PermissionError
-    return exchange(SOCKET, dict(request, actor=actor), 2)
+    deadline = time.monotonic() + 2
+    if not _read_slots.acquire(timeout=2):
+        raise TimeoutError("Служба чтения занята")
+    try:
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Служба чтения занята")
+            try:
+                return exchange(SOCKET, dict(request, actor=actor), remaining)
+            except OSError as exc:
+                if attempt or exc.errno not in (errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN):
+                    raise
+                time.sleep(0.05)
+    finally:
+        _read_slots.release()
 
 
 COMPONENT_SOCKET = "/run/az-hub-bot-ipc/components.sock"
@@ -163,7 +184,7 @@ PROFILE_OPS = {
 
 DELIVERY_SOCKET = "/run/az-hub-bot-ipc/delivery.sock"
 PAGE_OPS = {"options", "link", "share", "share-keep", "unshare", "wg-policy", "describe", "publish", "hide"}
-_pending = {}
+_pending: dict[int, tuple[str, tuple[str, str, str], str]] = {}
 
 
 async def guard_delivery(make_request, bot, method):
@@ -284,6 +305,8 @@ def exchange(path, request, timeout):
             if not chunk:
                 break
             buf.extend(chunk)
+        if not buf and path == SOCKET:
+            raise ConnectionResetError(errno.ECONNRESET, "Нет ответа службы реестра")
         if not 0 < len(buf) <= MAX_REPLY:
             raise ValueError("Нет ответа службы реестра")
         result = json.loads(buf)

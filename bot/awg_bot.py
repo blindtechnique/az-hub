@@ -260,17 +260,17 @@ async def watch_unit(c: CallbackQuery, unit: str, logfile: str, title: str,
 
 
 async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp: bool = False):
-    """Редактировать текущее сообщение (жить одним сообщением). Если нельзя
-    (текст не изменился / предыдущее — не текстовое после файла) — послать новое."""
+    """Вернуть сообщение, в котором открыт экран, в том числе после отправки файла."""
     if stamp:
         text = f"{text}\n\n<i>обновлено {time.strftime('%H:%M:%S UTC', time.gmtime())}</i>"
     try:
         await c.message.edit_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+        return c.message
     except TelegramBadRequest as exc:
         if "message is not modified" in str(exc).lower():
-            return
+            return c.message
         try:
-            await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+            return await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -840,6 +840,27 @@ async def hub_card(card, *, view="card"):
     return text, kb(rows)
 
 
+async def show_client_card(c, key, *, card=None, prefix=""):
+    async def read():
+        if registry_reader.enabled():
+            text, rows = await registry_reader.card(key, page_available=page_enabled())
+            return prefix + text, kb(rows)
+        data = await bot_jobs.shared_read(hub_call, "show", key)
+        text, markup = await hub_card(data, view="card")
+        return prefix + text, markup
+
+    if card is None:
+        text, markup = await read()
+    else:
+        text, markup = await hub_card(card)
+        text = prefix + text
+    if not bot_jobs.current_visit(is_admin):
+        return
+    message = await show(c, text, markup)
+    if message is not None:
+        bot_jobs.watch_card(message, text, read, is_admin)
+
+
 async def hub_plan(state, op, key, arg=""):
     return await client_groups.preview(state, op, key, arg, hub_call)
 
@@ -999,7 +1020,7 @@ async def client_notice(event, kind, name, key="", service=""):
 
 def creation_flow():
     return client_creation.CreationFlow(
-        call=hub_call, show=show, card_view=hub_card, installed=installed_profiles,
+        call=hub_call, show=show, show_card=show_client_card, installed=installed_profiles,
         create=attach_create, deliver=send_created, input_state=Flow.hub_input,
         name_re=NAME_RE, presets=CLIENT_PRESETS, services=SVC_TITLE, version=primary_version,
         created=client_notice, isolated=registry_reader.isolated(),
@@ -1047,7 +1068,9 @@ async def hub_menu(c, state, action):
     if op in ("page", "search", "pick"):
         return await show(c, *await client_list.menu(
             op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=menu_list))
-    if op in ("card", "protocols", "stats"):
+    if op == "card":
+        return await show_client_card(c, key)
+    if op in ("protocols", "stats"):
         if registry_reader.enabled():
             text, rows = await registry_reader.card(key, page_available=page_enabled(), view=op)
             return await show(c, text, kb(rows))
@@ -1061,8 +1084,7 @@ async def hub_menu(c, state, action):
         if pending[2] == "access" and pending[4].startswith("mode-"):
             op, arg = "modes", ""
         if op == "card" and "device" not in saved and "wg_ref" not in saved and registry_reader.isolated():
-            text, rows = await registry_reader.card(key, page_available=page_enabled())
-            return await show(c, text, kb(rows))
+            return await show_client_card(c, key)
         if "wg_ref" in saved:
             op, arg = "open", saved["wg_ref"][:20]
         if "device" in saved:
@@ -1121,7 +1143,7 @@ async def hub_menu(c, state, action):
         download = f"{prefix}files:{key}:{arg}" if mobile or keenetic else None
         return await show(c, text, legacy_clients.client_menu(
             svc, name, target=target, detail=detail, delivery=delivery, download=download))
-    return await show(c, *await hub_card(card))
+    return await show_client_card(c, key, card=card)
 
 
 async def after_creation(name, service, uid=None):
@@ -1214,7 +1236,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext):
     if d.startswith("notify:"):
         await state.clear()
         return await bot_notifications.menu(c, d, owner=OWNER, private_admin=private_admin,
-                                            show=show, call=hub_call, card_view=hub_card,
+                                            show=show, show_card=show_client_card,
                                             state=state, input_state=Flow.notice_percent)
 
     if d.startswith("schedule:"):
@@ -1378,6 +1400,7 @@ async def main():
         try:
             await dp.start_polling(bot)
         finally:
+            await bot_jobs.stop_cards()
             scheduler.cancel()
             reporter.cancel()
             notices.cancel()
@@ -1390,6 +1413,7 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
+        await bot_jobs.stop_cards()
         notices.cancel()
         scheduler.cancel()
         reporter.cancel()

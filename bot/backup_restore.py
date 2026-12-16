@@ -307,6 +307,8 @@ class BackupRestore:
         text = heading("♻️", "План восстановления") + "\n\n" + html.escape("\n\n".join(task["plans"].values()))
         if task["both"]:
             text += "\n\nПосле перезагрузки откройте «Восстановить → Продолжить AZ-Hub». Второй шаг потребует подтверждения."
+        if task.get("approval"):
+            text += f'\n\nСначала разрешите действие в консоли сервера\n<code>az-hub --approval {task["approval"]}</code>'
         text += "\n\nПодтверждение действует 2 минуты."
         label = "Восстановить AntiZapret и перезагрузить VPS" if native else "Применить восстановление"
         return text, kb([[(label, "archive:apply:" + task["nonce"])], back(RESTORE_BACK)])

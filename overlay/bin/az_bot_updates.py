@@ -106,6 +106,8 @@ def validate_plan(root, plan, epoch):
         require(url == plan["mirror"] and not url.startswith(updates.OFFICIAL) and plan["target"] == branch)
     else:
         require(url.startswith(updates.OFFICIAL) and re.fullmatch("[0-9a-f]{40}", plan["sha"]))
+    # Inventory may wait for I/O. Both the socket and detached job validate here.
+    require(manager(root, plan["actor"]) == epoch)
 
 
 def start(root, plan, epoch):
@@ -121,7 +123,7 @@ def start(root, plan, epoch):
     key = secrets.token_hex(32)
     store.write_json(folder/key, dict(plan=plan, epoch=epoch, until=time.monotonic()+60))
     rc, _, _ = run(["systemd-run", "--quiet", "--collect", "--unit="+updates.UPDATE_UNIT,
-                    "-p", "Type=exec", "-p", "UMask=0077",
+                    "-p", "Type=exec", *hub.job_properties("update"),
                     "--", "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), "--execute", key], 30)
     if rc:
         (folder/key).unlink(missing_ok=True)
@@ -198,9 +200,9 @@ def base_notices(root, uid, op, value, token, epoch):
             return {}
         ready = upgrade.NEW if upgrade.plan(root)[0] else ""
         try:
-            head = upstream._oid(upstream._github("commits/main")["sha"])
+            head, changed = upstream.code_change(initial.get("base_head", ""))
         except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.SubprocessError):
-            head = initial.get("base_head", "")
+            head, changed = initial.get("base_head", ""), False
     with lock(root):
         require(manager(root, uid) == epoch)
         prefs = store.alerts(base, uid)
@@ -221,8 +223,8 @@ def base_notices(root, uid, op, value, token, epoch):
         # Baseline the first successful upstream check. A reviewed update
         # can become applicable even while upstream is unreachable or unchanged.
         lines = []
-        if head and head != prefs.get("base_head") and prefs.get("base_head") and head != upgrade.NEW:
-            lines.append(f"Изменилась версия AntiZapret на GitHub · {head[:12]}. "
+        if changed and head != upgrade.NEW:
+            lines.append(f"Изменился код AntiZapret на GitHub · {head[:12]}. "
                          "Эта ревизия не проверена для установки через AZ Hub.")
         if ready and ready != prefs.get("base_ready"):
             lines.append(f"Доступно проверенное обновление AntiZapret · {ready[:12]}.")

@@ -184,6 +184,12 @@ class Cases(unittest.TestCase):
             sample.assert_called_once()
             self.assertEqual(run.call_args.args[0][-1], "run-vps")
             self.assertIn("--no-block", run.call_args.args[0])
+            cmd = run.call_args.args[0]
+            self.assertEqual([x for x in cmd if "CapabilityBoundingSet=" in str(x)],
+                             ["--property=CapabilityBoundingSet=CAP_SYS_ADMIN"])
+            for p in ("RestrictNamespaces=mnt", "ProtectSystem=strict", "NoNewPrivileges=yes",
+                      "ProtectHome=tmpfs", "BindReadOnlyPaths=/root/antizapret", "IPAddressDeny=any"):
+                self.assertIn("--property=" + p, cmd)
             self.assertNotIn("bot.env", str(run.call_args))
 
     def test_failed_job_does_not_repeat_or_advance_another_admin(self):

@@ -184,11 +184,29 @@ class Maintenance(unittest.TestCase):
         self.assertIn("запущено",self.call("apply",42,"main",ticket)["text"])
         cmd = self.start.call_args.args[0]
         self.assertEqual(cmd[0],"systemd-run")
+        self.assertIn("--property=NoNewPrivileges=yes", cmd)
+        self.assertIn("--property=RestrictNamespaces=mnt net", cmd)
+        self.assertIn("CAP_SYS_PTRACE", str(cmd))
+        self.assertNotIn("CAP_SYS_BOOT", str(cmd))
         self.assertNotIn("bot.env",str(cmd))
         job=service.store.read_json(self.root/"run/az-hub/update-jobs"/cmd[-1])
         self.assertEqual(job["plan"]["sha"],"a"*40)
         with self.assertRaises((ValueError,OSError)):
             self.call("apply",42,"main",ticket)
+
+    def test_regrant_during_update_inventory_stops_before_launch(self):
+        ticket = self.call("menu", 44, "alpha")["confirm"]
+
+        def inventory(*args):
+            for ids in ([], [44]):
+                service.store.write_json(self.roles, dict(owner=42, ids=ids))
+            return dict(fingerprint="initial")
+
+        service.hub.inventory.side_effect = inventory
+        with self.assertRaises((ValueError, PermissionError)):
+            self.call("apply", 44, "alpha", ticket)
+        self.assertNotIn("systemd-run", str(self.start.call_args_list))
+        self.assertFalse((self.root/"run/az-hub/update-jobs").exists())
 
     def test_expired_or_changed_installation(self):
         ticket=self.call("menu",44,"alpha")["confirm"]
@@ -204,7 +222,7 @@ class Maintenance(unittest.TestCase):
         import az_base_update as base
         import az_setup_runner as upstream
         features = self.stub(service, "features", return_value={"standalone": False})
-        remote = self.stub(upstream, "_github", return_value={"sha": "a"*40})
+        remote = self.stub(upstream, "code_change", return_value=("a"*40, False))
         plan = self.stub(base, "plan", return_value=(None, []))
         for op in ("base-release", "base-alerts", "base-seen"):
             with self.assertRaises(PermissionError):
@@ -212,7 +230,13 @@ class Maintenance(unittest.TestCase):
         self.assertTrue(self.call("base-alerts", 44)["enabled"])
         self.assertFalse(self.call("base-release", 44))
         self.assertFalse(self.call("base-release"))
-        remote.return_value = {"sha": "b"*40}
+        head = "b"*40
+        remote.side_effect = lambda previous: (head, head == "c"*40 and previous != head)
+        for uid in (42, 44):
+            self.assertFalse(self.call("base-release", uid))
+            self.assertFalse(self.call("base-release", uid))
+            remote.assert_called_with(head)
+        head = "c"*40
         first = self.call("base-release", 44)
         self.assertIn("не проверена", first["text"])
         self.assertFalse(first["ready"])

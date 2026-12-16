@@ -75,12 +75,14 @@ class Schedules:
             db.execute("CREATE TABLE IF NOT EXISTS archive_keys (uid INTEGER PRIMARY KEY, credential BLOB NOT NULL)")
             yield db
 
-    def change(self, kind, uid, mode, now=None):
+    def change(self, kind, uid, mode, now=None, *, authorize=None):
         if kind not in HOURS or (uid != 0 if kind == "vps" else uid <= 0):
             raise ValueError("Проверьте адресата")
         now = time.time() if now is None else now
         wanted = periods(kind, mode)
         with self.connect() as db:
+            if authorize is not None:
+                authorize()
             for period in ("daily", "weekly", "monthly"):
                 if period in wanted:
                     # Reopening an existing choice does not discard its history.
@@ -228,7 +230,21 @@ def tick(activity=None):
     tasks = Schedules()
     if tasks.due(True):
         subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block",
-                        "--unit=az-hub-scheduled-backup", "/usr/bin/python3", "-IB",
+                        "--unit=az-hub-scheduled-backup",
+                        # az_stock uses a private bind mount for native client.sh.
+                        "--property=CapabilityBoundingSet=CAP_SYS_ADMIN", "--property=RestrictNamespaces=mnt",
+                        "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+                        "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs",
+                        "--property=BindReadOnlyPaths=/root/antizapret",
+                        "--property=StateDirectory=az-hub-schedules", "--property=StateDirectoryMode=0700",
+                        "--property=ReadWritePaths=/run /var/backups /opt/antizapret-awg -/etc/az-hub",
+                        "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/run/systemd/private "
+                        "-/run/dbus -/run/az-hub-bot-ipc -/run/credentials",
+                        "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
+                        "--property=ProtectControlGroups=yes", "--property=RestrictSUIDSGID=yes",
+                        "--property=RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+                        "--property=IPAddressDeny=any", "--property=LimitCORE=0", "--property=UMask=0077",
+                        "/usr/bin/python3", "-IB",
                         BASE / "az_schedule.py", "run-vps"], timeout=5, check=True)
     with tasks.connect() as db:
         # Local console reports need history even on hosts without Telegram.
@@ -287,6 +303,7 @@ def main(argv, root=Path("/")):
     options.add_argument("--base-update", choices=("plan", "apply", "status", "recover"),
                          help="Обновление AntiZapret с резервной копией и восстановлением")
     options.add_argument("--check-base-update", action="store_true", help="Проверить код AntiZapret без установки")
+    options.add_argument("--approval", help="Подтверждения ролей и восстановления · on | off | status | номер запроса")
     options.add_argument("--audit", action="store_true", help="Журнал действий администраторов, UTC")
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
     options.add_argument("--ovpn-speed", choices=("status", "enable", "disable"),
@@ -296,6 +313,9 @@ def main(argv, root=Path("/")):
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.approval is not None:
+        import az_approval
+        return az_approval.cli(root, args.approval)
     if args.base_update:
         import az_base_update
         return az_base_update.cli(root, args.base_update)

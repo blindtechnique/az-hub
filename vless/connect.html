@@ -39,9 +39,16 @@ summary{cursor:pointer;font-weight:600;padding:12px 0}
 #files a:hover{background:var(--soft)}
 #picker{margin-bottom:12px;padding-block:12px}
 #picker label{margin-top:0}
-#routerPage h2{margin:0 0 8px;font-size:20px}
-.router-profile{padding:16px;border:1px solid var(--line);border-radius:16px;margin-top:12px;overflow-wrap:anywhere}
-.router-profile p{margin:6px 0 12px}
+#routerPage h2{margin:0;font-size:18px;line-height:1.25;overflow-wrap:anywhere}
+.router-title{display:flex;align-items:center;gap:12px;margin:18px 0}
+.router-title svg{flex:none;padding:9px;width:44px;height:44px;color:var(--brand);background:var(--soft);border-radius:14px}
+.router-profile{padding:16px;border:1px solid var(--line);border-radius:16px;margin-top:14px;overflow-wrap:anywhere;
+ background:linear-gradient(125deg,color-mix(in srgb,var(--soft) 55%,transparent),transparent 80%)}
+.router-profile p{margin:10px 0 12px}
+.router-profile .open{margin:12px 0 0}
+.router-profile .native-choice::before{width:36px;height:36px;border-radius:10px}
+@media(max-width:450px){.connection .setup:has(#device option[value="router"]:checked){display:grid;grid-template-columns:minmax(0,1fr)}
+ .connection .setup:has(#device option[value="router"]:checked) select{width:100%;max-width:none}}
 #keenetic{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0 18px}
 #keenetic summary{cursor:pointer;font-weight:600}
 #native h2{margin:0;font-size:20px}
@@ -129,13 +136,18 @@ header h1{min-width:0}
 <section class="connection"><div class="setup" id="platformRow"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
 <section id="routerPage" hidden>
 <div id="vendorRow" hidden><label for="vendor" data-en="Router manufacturer">Производитель роутера</label><select id="vendor"></select></div>
-<h2 id="routerHeading"></h2>
+<div class="router-title">
+<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+<rect x="2" y="13" width="20" height="8" rx="2.5"/><path d="M5 13V6m14 7V6M6 17h.1m3.9 0h.1m4.9 0h3M8 5a6.1 6.1 0 0 1 8 0m-6 3a3 3 0 0 1 4 0"/>
+</svg><h2 id="routerHeading"></h2>
+</div>
 <div id="firmwareRow" hidden>
 <label for="firmware" data-en="Router firmware and WireGuard support">Прошивка и возможности WireGuard</label>
 <select id="firmware"></select>
 <p id="firmwareHint" role="status"></p>
 </div>
 <div id="routerProfiles"></div>
+<p id="routerShared" hidden data-en="These files use the same keys as your regular profiles. Use one copy of each key at a time.">Файлы используют ключи обычных профилей. Не подключайте два устройства с одним ключом одновременно.</p>
 <div id="routerWGGuide" hidden>
 <ol class="guide">
 <li><h3 class="step" data-en="Import into WireGuard">Импортируйте в WireGuard</h3>
@@ -359,7 +371,7 @@ const qrLibrary=(()=>{
  }
  function platformOptions(value){
   const options=bundles.length?systems.map(s=>new Option(s,s)):[]
-  if(vendors.length)options.push(new Option(tr('Роутер','Router'),'router'))
+  if(vendors.length)options.push(new Option(vendors.length===1?vendors[0].name:tr('Роутер','Router'),'router'))
   device.replaceChildren(...options)
   device.value=bundles.length?value:'router'
   el('platformRow').hidden=!bundles.length
@@ -387,15 +399,20 @@ const qrLibrary=(()=>{
   el('routerWGGuide').hidden=!available.some(b=>b.routerWG)
   el('routerSplit').hidden=!available.some(b=>b.routerWG&&b.mode==='az')
   el('routerFull').hidden=!available.some(b=>b.routerWG&&b.mode==='vpn')
+  const sharedOnly=available.length>0&&available.every(p=>p.format!=='keenetic')
+  el('routerShared').hidden=!sharedOnly
   el('routerProfiles').replaceChildren(...available.map(profile=>{
    const box=document.createElement('div'),name=document.createElement('strong')
    const note=document.createElement('p'),link=document.createElement('a')
    box.className='router-profile'
+   name.className='native-choice'
+   name.setAttribute('data-app',profile.routerWG?(profile.routerWG==='wg'?'WireGuard':'AmneziaWG'):'OpenVPN')
    name.textContent=profile.format==='keenetic'||profile.routerWG?profile.label:'OpenVPN UDP · '+profile.label
    note.textContent=profile.format==='keenetic'
     ?tr('Отдельный ключ устройства','Dedicated device key')
-    :tr('Ключ совпадает с обычным профилем. Используйте один экземпляр за раз.','Shared with the regular profile. Use one copy at a time.')
+    :sharedOnly?'':tr('Использует ключ обычного профиля','Uses your regular profile key')
    if(profile.routerWG==='wg')note.textContent+=tr(' AntiZapret не рекомендует обычный WireGuard.',' AntiZapret advises against plain WireGuard.')
+   note.hidden=!note.textContent
    link.className='open';link.download=''
    link.href=new URL(profile.keenetic,location.href).href
    link.textContent=tr('Скачать ','Download ')+(profile.routerWG?'.conf':'.ovpn')

@@ -1,6 +1,7 @@
 """Scheduling for operations that share server locks or export files."""
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
@@ -11,6 +12,82 @@ maintenance = asyncio.Lock()
 _wg_exports = WeakValueDictionary()
 ACTIVITY_DELAY = 1.0
 ACTIVITY_INTERVAL = 4.0
+
+
+CARD_INTERVAL = 5.0
+CARD_WINDOW = 60.0
+
+
+@dataclass
+class _Visit:
+    uid: int
+    task: asyncio.Task | None = None
+
+
+_visits: dict[int, _Visit] = {}
+_visit = ContextVar("card_visit", default=None)
+
+
+@asynccontextmanager
+async def navigation(uid: int):
+    """A private chat has at most one live card, even across old menu messages."""
+    visit = _Visit(uid)
+    previous = _visits.get(uid)
+    _visits[uid] = visit
+    token = _visit.set(visit)
+    try:
+        if previous and previous.task:
+            previous.task.cancel()
+            await asyncio.gather(previous.task, return_exceptions=True)
+        yield
+    finally:
+        _visit.reset(token)
+        if visit.task is None and _visits.get(uid) is visit:
+            del _visits[uid]
+
+
+def current_visit(allowed=None):
+    visit = _visit.get()
+    return visit is None or (_visits.get(visit.uid) is visit and (allowed is None or allowed(visit.uid)))
+
+
+def watch_card(message, text, read, allowed):
+    """Keep the original grant and reader actor. Never send a replacement message."""
+    visit = _visit.get()
+    if not visit or not current_visit() or visit.task or message.chat.id != visit.uid:
+        return
+
+    async def refresh(previous):
+        try:
+            async with asyncio.timeout(CARD_WINDOW):
+                while True:
+                    await asyncio.sleep(CARD_INTERVAL)
+                    if not current_visit(allowed):
+                        return
+                    body, markup = await read()
+                    if not current_visit(allowed):
+                        return
+                    if body != previous:
+                        await message.edit_text(body, parse_mode="HTML", reply_markup=markup,
+                                                disable_web_page_preview=True)
+                        previous = body
+        except Exception:  # noqa: BLE001
+            # A timeout, revoked grant, missing card or Telegram error ends this visit.
+            # Do not retry an edit or expose private card data in error logs.
+            return
+        finally:
+            if current_visit():
+                del _visits[visit.uid]
+
+    visit.task = asyncio.create_task(refresh(text))
+
+
+async def stop_cards():
+    tasks = [visit.task for visit in _visits.values() if visit.task]
+    _visits.clear()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @dataclass

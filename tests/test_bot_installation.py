@@ -70,6 +70,13 @@ class IsolatedInstall(unittest.TestCase):
         # Speed accounting can create /run/az-hub as root:root 0700 before the bot.
         clients = b"\n".join(data for path, data, _ in self.edits if path.parent == self.dest / "bot")
         self.assertNotIn(b"/run/az-hub/", clients)
+        # Permit further reductions but require review for any new capability.
+        netns = {"CAP_SYS_ADMIN", "CAP_NET_ADMIN"}
+        read = netns | {"CAP_DAC_READ_SEARCH"}
+        write = netns | {"CAP_NET_RAW", "CAP_DAC_OVERRIDE", "CAP_CHOWN", "CAP_FOWNER"}
+        drop_uid = {"CAP_SETUID", "CAP_SETGID"}
+        ceilings = {"delivery": read | drop_uid, "doctor": read | {"CAP_NET_RAW"},
+                    "limits": write, "profiles": write | drop_uid, "archive": write | drop_uid | {"CAP_FSETID"}}
         for name in sockets:
             body = deployed[self.units / name].decode()
             endpoint = body.split("ListenStream=")[1].splitlines()[0]
@@ -89,6 +96,15 @@ class IsolatedInstall(unittest.TestCase):
                 self.assertIn(item, service.splitlines(), name)
             for limit in ("RuntimeMaxSec", "MemoryMax", "TasksMax"):
                 self.assertRegex(service, rf"(?m)^{limit}=[1-9]", name)
+            cap_lines = [s.partition("=")[2] for s in service.splitlines() if s.startswith("CapabilityBoundingSet=")]
+            self.assertEqual(len(cap_lines), 1, name)
+            caps = set(cap_lines[0].split())
+            worker = name.removeprefix("az-hub-").removesuffix(".socket")
+            self.assertFalse(caps - ceilings.get(worker, set()), name)
+            if worker == "reader":
+                self.assertIn("RestrictNamespaces=yes", service.splitlines())
+            self.assertIn("-/etc/shadow", service)
+            self.assertIn("RestrictAddressFamilies=", service)
             self.assertNotIn("EnvironmentFile=", service)
             self.assertIn("ConditionPathExists=/opt/antizapret-awg/bot.env", service)
             self.assertIn(self.dest / Path(service.split("ExecStart=")[1].splitlines()[0].split()[-1]).name, deployed)

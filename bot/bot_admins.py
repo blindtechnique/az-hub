@@ -52,11 +52,13 @@ def install_guards(dp, bot, is_admin):
         if not private_admin(event, is_admin):
             return
         uid = event.from_user.id
+        from bot_jobs import navigation
         from registry_reader import reading_as
         token = _request.set((uid, _grants.setdefault(uid, object())))
         try:
             with reading_as(uid):
-                return await handler(event, data)
+                async with navigation(uid):
+                    return await handler(event, data)
         except Revoked:
             return
         finally:
@@ -227,6 +229,8 @@ class AdminMenu:
         elif add == "demote":
             verb = "Оставить права обычного администратора"
             warning = "\nПерсональные отчёты и уведомления о сервере отключатся. Доступ к клиентам и бэкапам останется."
+        if isolated() and reply.get("approval"):
+            warning += f'\n\nСначала разрешите действие в консоли сервера\n<code>az-hub --approval {reply["approval"]}</code>'
         return (f"{verb} для {html.escape(await self.label(target))}?{warning}",
                 kb([[("Подтвердить в течение 2 минут", "admins:apply:" + nonce)], back("admins:list")]))
 

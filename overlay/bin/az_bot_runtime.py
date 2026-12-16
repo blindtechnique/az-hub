@@ -85,7 +85,7 @@ USER = "az-hub-bot"
 WORKERS = "reader limits profiles delivery archive components settings doctor updates admin geo".split()
 UNITS = ("az-hub-quic-repair.service", *(f"az-hub-{w}{suffix}" for w in WORKERS
                                          for suffix in (".socket", "@.service")))
-SCRIPTS = ("az_audit.py", "restore_guide.py", "az_bot_presence.py", *(f"az_bot_{w}.py" for w in WORKERS))
+SCRIPTS = ("az_audit.py", "az_approval.py", "restore_guide.py", "az_bot_presence.py", *(f"az_bot_{w}.py" for w in WORKERS))
 
 
 def account():

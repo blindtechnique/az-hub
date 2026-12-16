@@ -72,6 +72,10 @@ class GeoService(unittest.TestCase):
         self.call(42, "refresh")
         cmd = self.spawn.call_args.args[0]
         self.assertIn("--unit=az-hub-geo-update", cmd)
+        for option in ("CapabilityBoundingSet=", "ProtectSystem=strict", "NoNewPrivileges=yes",
+                       "StateDirectory=az-hub/geo", "StateDirectoryMode=0700", "RestrictNamespaces=yes"):
+            self.assertIn("--property=" + option, cmd)
+        self.assertFalse(any("ReadWritePaths=" in arg for arg in cmd))
         self.assertEqual(cmd[-2:], [str(Path(az_geo.__file__).resolve()), "update"])
         self.spawn.reset_mock()
         recovery = az_geo.DATA.parent/"recovery/state.json"
@@ -87,6 +91,30 @@ class GeoService(unittest.TestCase):
         self.assertIn("запрет", self.call(42, "https", ticket)["message"])
         self.assertEqual(az_geo.mode(), "off")
         self.spawn.assert_not_called()
+
+    def test_local_mmdb_pair_without_mirror_or_fallback(self):
+        from unittest.mock import MagicMock
+        folder = az_geo.trusted_directory()
+        folder.mkdir(parents=True, mode=0o700)
+        mm = MagicMock()
+        mm.open_database.side_effect = lambda p: MagicMock(**{
+            "__enter__.return_value.metadata.return_value.database_type": Path(p).stem})
+        with patch.object(az_geo,"reader",return_value=mm), patch.object(az_geo,"get",side_effect=AssertionError):
+            for name in az_geo.FILES:
+                (folder/name).write_bytes(b"fixture")
+                (folder/name).chmod(0o600)
+            az_geo.update()
+            saved = az_geo.generation()
+            self.assertEqual(mm.open_database.call_count, 2)
+            self.assertTrue(all((saved/name).read_bytes() == b"fixture" for name in az_geo.FILES))
+            bad = folder/az_geo.FILES[0]
+            bad.unlink()
+            with self.assertRaises(FileNotFoundError):
+                az_geo.update()
+            bad.symlink_to(folder/az_geo.FILES[1])
+            with self.assertRaises(ValueError):
+                az_geo.update()
+            self.assertEqual(saved, az_geo.generation())
 
     def test_confirmation_expiry_role_revision_and_replay(self):
         def prepare():

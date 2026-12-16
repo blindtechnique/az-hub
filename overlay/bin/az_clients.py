@@ -586,6 +586,47 @@ def stats_reader(path):
             yield live
 
 
+def mark_online(root, cards, peer_keys):
+    """Use a single read-only snapshot for the list. Never probe Xray per card."""
+    import sqlite3
+    import time
+    path = Path(root) / STORE.parent / "stats.db"
+    if not path.is_file():
+        return
+    now = int(time.time())
+    wg, ovpn, vless = set(), set(), set()
+    try:
+        with stats_reader(path) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "totals" in tables:
+                wg = {r[0] for r in db.execute(
+                    "SELECT pubkey FROM totals WHERE last_handshake BETWEEN ? AND ?", (now-179, now))}
+                if "ovpn_owner" in tables:
+                    ovpn = {r[0] for r in db.execute(
+                        "SELECT ref FROM ovpn_owner JOIN totals USING(pubkey) WHERE last_handshake BETWEEN ? AND ?",
+                        (now-89, now))}
+            if "vless_last" in tables:
+                # A negative observation advances checked but retains the previous IP and seen.
+                vless = {r[0] for r in db.execute(
+                    "SELECT identity FROM vless_last WHERE checked=seen AND checked BETWEEN ? AND ?", (now-89, now))}
+                # The address poll rotates through eight identities per minute.
+                # A newer byte delta also covers a short session between polls.
+                if "vless_daily" in tables:
+                    days = tuple(time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (now-19, now))
+                    vless.update(r[0] for r in db.execute("""
+                        SELECT identity FROM vless_daily LEFT JOIN vless_last USING(identity)
+                        WHERE day IN (?,?) AND activity BETWEEN ? AND ? AND activity > coalesce(checked,0)
+                        """, (*days, now-19, now)))
+    except (OSError, sqlite3.Error):
+        return
+    for card in cards:
+        card["online"] = any(
+            peer_keys.get(p["ref"]) in wg
+            or (p.get("certificate_record") == "V" and p["ref"] in ovpn)
+            or (p["source"] == "vless" and p.get("traffic_id") in vless)
+            for p in card["profiles"])
+
+
 def traffic(root, card, peer_keys=None):
     """Match counters by credential, even after reissuing the same technical name."""
     import sqlite3
@@ -1001,7 +1042,7 @@ def speed_sync(root):
         return ["Скорость не подтверждена для карточек: " + ", ".join(failed)] if failed else []
 
 
-def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, short_ref=False):
+def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, short_ref=False, list_presence=False):
     import fcntl
     path = Path(root) / STORE
     root = Path(root).resolve()
@@ -1024,7 +1065,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         quotas = {}
         interfaces = {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None
         inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
-                            with_peer_keys=(op == "show" or bool(confirm)))
+                            with_peer_keys=(op == "show" or bool(confirm) or (op == "list" and list_presence)))
         groups = load(path)
         if confirm and op in ("device-issue", "device-recover", "device-revoke", "device-clean"):
             group = groups.get(key, {})
@@ -1045,6 +1086,8 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
                     save(path,groups)
         view = cards(inventory, groups)
         if op == "list":
+            if list_presence:
+                mark_online(root, view.values(), inventory["peer_keys"])
             return dict(clients=sorted(view.values(), key=lambda c: (c["name"].casefold(), c["id"])),
                         issues=inventory["issues"])
         if op == "show":
@@ -1212,6 +1255,8 @@ def main():
     try:
         data = (json.load(sys.stdin) if args.action == "request" else
                 dict(op=args.action, key=args.id, arg=args.value, confirm=args.confirm))
+        if args.action == "request" and isinstance(data, dict) and data.get("op") == "list":
+            data["list_presence"] = True
         if args.action != "request" and args.confirm:
             import az_audit
             with az_audit.console(args.root, args.action, args.id, args.value):

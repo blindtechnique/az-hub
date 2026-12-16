@@ -285,9 +285,16 @@ const wgRouter=(format,routerWG,id)=>({format,routerWG,label:routerWG,mode:'az',
 const routes=render({bundles:[wgRouter('wg','wg','1'), wgRouter('am','1.5','2'),
   wgRouter('awg','2.0','3'), {...wgRouter('awg','3.1','4'),mode:'vpn'},
   {...wgRouter('awg','2.0','5'),qr:false},wgRouter('awg','3.0','6')]})
+assert.equal(routes.device.children.find(o=>o.value==='router').text,'Keenetic / Netcraze')
+const importOnly=render({bundles:[{format:'awg',mode:'az',amnezia:{'':'a'.repeat(64)},qr:false}]})
+assert.equal(importOnly.device.children.some(o=>o.value==='router'),false)
 routes.device.value='router'
 routes.device.onchange()
 assert.equal(routes.vendor.children.length,1)
+assert.equal(routes.routerShared.hidden,false)
+assert.equal(only.routerShared.hidden,true)
+assert.equal(routes.routerProfiles.children[0].children[0]['data-app'],'WireGuard')
+assert.equal(only.routerProfiles.children[0].children[0]['data-app'],'OpenVPN')
 assert.equal(routes.routerProfiles.children.length,1)
 assert.equal(routes.keeneticGuide.hidden,true)
 assert.equal(routes.routerWGGuide.hidden,false)
@@ -299,6 +306,8 @@ for(const [level,count] of [['1',3],['2',4],['0',1]]){
  assert.equal(routes.routerProfiles.children[count-1].children[2].href,base+String(count).repeat(64))
 }
 routes.firmware.value='2'
+routes.firmware.onchange()
+assert.equal(routes.routerProfiles.children[3].children[0]['data-app'],'AmneziaWG')
 routes.language.onclick()
 assert.equal(routes.firmware.value,'2')
 assert.equal(routes.routerProfiles.children[3].children[2].textContent,'Download .conf')

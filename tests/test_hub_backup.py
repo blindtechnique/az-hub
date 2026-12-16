@@ -244,6 +244,53 @@ class Cases(unittest.TestCase):
         with patch("builtins.input", side_effect=[args[1], args[3]]):
             r.main(r.options(["--plan", "--manual"]), root)
 
+    def test_interrupted_encrypted_base_install(self):
+        import az_recover as r
+        root = self.root
+        home = root / "root"
+        home.mkdir(exist_ok=True)
+        boot = root / "proc/sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_text("first")
+        work = root / "var/lib/az-hub/recovery"
+        work.mkdir(parents=True, exist_ok=True)
+        state = dict(phase="base", target="backup-recovery.tar.gz", stock="stock.tar.gz.enc", hub="hub.tar.gz.enc")
+        for key in ("stock", "hub"):
+            (work / state[key]).write_bytes(b"sealed")
+        plain, target = root / "plain", home / state["target"]
+        plain.write_bytes(b"temporary")
+        def failed(cmd, interactive):
+            self.assertIn("--install-base", cmd)
+            self.assertEqual(target.read_bytes(), plain.read_bytes())
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            raise subprocess.CalledProcessError(100, cmd)
+        for _ in range(2):
+            with self.assertRaises(subprocess.CalledProcessError):
+                r.advance(root, work, state, {}, [], {}, None, call=failed, ask=lambda _: None, plain=plain)
+            self.assertFalse(target.exists())
+            self.assertEqual(state["phase"], "installing")
+            for key in ("stock", "hub"):
+                self.assertEqual((work / state[key]).read_bytes(), b"sealed")
+
+    def test_install_archive_only_cleans_its_own_copy(self):
+        import az_recover as r
+        plain, target = self.root / "plain", self.root / "backup-recovery.tar.gz"
+        plain.write_bytes(b"temporary")
+        expected = backup.digest(plain)
+        with patch.object(r.shutil, "copyfileobj", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                with r.install_archive(plain, target, expected, temporary=True):
+                    self.fail("Incomplete copy reached installer")
+        self.assertFalse(target.exists())
+        with r.install_archive(plain, target, expected, temporary=True):
+            target.unlink()
+            target.write_bytes(b"replacement")
+        self.assertEqual(target.read_bytes(), b"replacement")
+        target.write_bytes(plain.read_bytes())
+        with r.install_archive(plain, target, expected, temporary=True):
+            pass
+        self.assertEqual(target.read_bytes(), plain.read_bytes())
+
     def test_clean_recovery_roundtrip(self):
         import az_recover as r
         import restore_guide

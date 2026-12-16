@@ -41,29 +41,40 @@ def save(root, filename, data):
 def qr(payload):
     """Return a matrix with quiet zone and a PNG, never truncate a profile."""
     buf = io.BytesIO()
+    variants = [[payload]]
+    if len(payload.encode()) > 2953 and "[Interface]" in payload:
+        try:
+            export = importlib.import_module("awg-export")
+        except ImportError:
+            pass
+        else:
+            variants.extend(parts for parts in (export.qr_segments(payload), export.compact_segments(payload))
+                            if parts)
     try:
         import segno
     except ImportError:
         try:
             import qrcode
-            symbol = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, border=4)
-            symbol.add_data(payload)
-            symbol.make(fit=True)
-            symbol.make_image().save(buf, format="PNG")
-            return symbol.get_matrix(), buf.getvalue()
         except ImportError:
             raise ValueError("Для QR установите python3-segno.") from None
-        except (qrcode.exceptions.DataOverflowError, ValueError):
-            return None
-    data = payload
-    if len(payload.encode()) > 2953 and "[Interface]" in payload:
+        for parts in variants:
+            symbol = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, border=4)
+            try:
+                for part in parts:
+                    symbol.add_data(part, optimize=0 if len(parts) > 1 else 20)
+                symbol.make(fit=True)
+            except (qrcode.exceptions.DataOverflowError, ValueError):
+                continue
+            symbol.make_image().save(buf)
+            return symbol.get_matrix(), buf.getvalue()
+        return None
+    for parts in variants:
         try:
-            data = importlib.import_module("awg-export").qr_segments(payload) or payload
-        except ImportError:
-            pass
-    try:
-        symbol = segno.make(data, error="l", micro=False)
-    except segno.DataOverflowError:
+            symbol = segno.make(parts, error="l", micro=False)
+            break
+        except segno.DataOverflowError:
+            continue
+    else:
         return None
     symbol.save(buf, kind="png", scale=6, border=4)
     return list(symbol.matrix_iter(border=4)), buf.getvalue()
@@ -73,28 +84,36 @@ def display(matrix):
     width, height = shutil.get_terminal_size((80, 24))
     n = len(matrix)
     rows = (n+1)//2
-    if width <= n or height < rows+3:
-        return f"Нужно окно от {n+1} × {rows+3}. Увеличьте его или сохраните PNG."
+    if width <= n or height < rows+1:
+        return (f"Окно {width} × {height}. Для QR нужно {n+1} × {rows+1}.\n"
+                "Уменьшите шрифт терминала и повторите показ или сохраните PNG.")
     blank = [0]*n
     lines = []
     for i in range(0, n, 2):
         below = matrix[i+1] if i+1 < n else blank
         lines.append(ui.paint("".join(" ▀▄█"[int(a)+2*int(b)] for a,b in zip(matrix[i], below)), "30;107"))
-    print(("\033[2J\033[H" if ui.terminal() else "") + "\n".join(lines), flush=True)
+    if ui.terminal():
+        print("\033[H" + "\033[K\n".join(lines) + "\033[J", flush=True)
+    else:
+        print("\n".join(lines), flush=True)
     input("  Enter · Назад ")
     return ""
 
 
-def output(root, title, filename, raw, *, address=False):
+def output(root, title, filename, raw, *, address=False, show_qr=False):
     """Do not print secrets as part of normal navigation or diagnostics."""
     opts = {"show": "Показать ссылку"} if address else {"save": "Сохранить файл"}
-    if address or filename.endswith(".conf"):
+    if address or filename.endswith(".conf") or (filename.endswith(".vpn") and raw.startswith(b"vpn://")):
         opts.update(qr="Показать QR", png="Сохранить QR в PNG")
     hint = "Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале." if address else (
         "Файлы с ключами останутся в /root до удаления.")
     pos = 1
     while True:
-        pos = ui.choose(title, list(opts.values()), hint, default=pos)
+        if show_qr and "qr" in opts:
+            pos = list(opts).index("qr") + 1
+            show_qr = False
+        else:
+            pos = ui.choose(title, list(opts.values()), hint, default=pos)
         if not pos:
             return
         action = list(opts)[pos-1]
@@ -167,7 +186,7 @@ def vless_file(root, card, row):
         output(root, filename, filename, (json.dumps(data, ensure_ascii=False, indent=2)+"\n").encode())
 
 
-def local_file(root, card, row, *, mobile=False):
+def local_file(root, card, row, *, mobile=False, show_qr=False):
     if mobile and row.get("version") not in ("2.0", "3.1"):
         raise ValueError("Мобильная копия доступна для AWG 2.0 и 3.1.")
     if not share.allowed(row, hub.inspect(root)["issues"]):
@@ -206,7 +225,13 @@ def local_file(root, card, row, *, mobile=False):
     title = "Мобильный профиль" if mobile else "Все конфиги"
     hint = ("MTU до 1280. Ключ общий с исходным профилем. Включайте только один."
             if mobile else "Только для администратора. Доступ клиента не изменится.")
-    pos = ui.choose(title + " · " + row["name"], [i[0] for i in items], hint)
+    if show_qr:
+        items = [item for item in items if item[1] == "awg" and item[3] == "conf"]
+        if len(items) != 1:
+            raise ValueError("Откройте «Все конфиги» и выберите нужный файл.")
+        pos = 1
+    else:
+        pos = ui.choose(title + " · " + row["name"], [i[0] for i in items], hint)
     if not pos:
         return
     label, fmt, mode, ext, raw = items[pos-1]
@@ -221,7 +246,7 @@ def local_file(root, card, row, *, mobile=False):
         name += "-keenetic"
         label += " · тот же ключ · проверьте DNS и маршруты из AllowedIPs"
     preset = None
-    if not mobile and not router_wg and row.get("version") == "3.1":
+    if not mobile and not router_wg and not show_qr and row.get("version") == "3.1":
         presets = [None, *PRESETS]
         n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
                       "Варианты используют один ключ. Подключайте только один.")
@@ -258,7 +283,7 @@ def local_file(root, card, row, *, mobile=False):
             _, raw = share.amnezia(raw, name, fmt == "am")
         except (ValueError, KeyError, TypeError, RuntimeError, ImportError) as exc:
             raise ValueError("Не удалось подготовить файл AmneziaVPN.") from exc
-    output(root, label, name + "." + ext, raw)
+    output(root, label, name + "." + ext, raw, show_qr=show_qr)
 
 
 def profile(root, card, row, title, hint):
@@ -273,6 +298,8 @@ def profile(root, card, row, title, hint):
         options["link"] = "Подписки и QR"
     if row.get("wg_delivery") or row["source"] == "vless":
         options["policy"] = "Выбор приложений для клиента"
+    if row["source"].startswith("awg"):
+        options["qr"] = "Показать QR · текущий .conf"
     note = ""
     pos = 1
     while True:
@@ -294,6 +321,6 @@ def profile(root, card, row, title, hint):
             elif row["source"] == "vless":
                 vless_file(root, card, row)
             else:
-                local_file(root, card, row, mobile=action == "mobile")
+                local_file(root, card, row, mobile=action == "mobile", show_qr=action == "qr")
         except ui.ERRORS as exc:
             note = ui.paint(ui.message(exc), "31")

@@ -113,7 +113,9 @@ def files(policy):
         if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py"):
             result[TOOLS/name] = (data, 0o755)
     # Confirmed CLI writes use the audit journal even without the Telegram bot.
+    result[TOOLS/"az_job_limits.py"] = ((SRC.parent/"overlay/bin/az_job_limits.py").read_bytes(), 0o644)
     result[TOOLS/"az_audit.py"] = ((SRC.parent/"overlay/bin/az_audit.py").read_bytes(), 0o644)
+    result[TOOLS/"az_approval.py"] = ((SRC.parent/"overlay/bin/az_approval.py").read_bytes(), 0o644)
     result[APP/"nginx.conf"] = ((SRC/"page-nginx.conf").read_bytes(), 0o644)
     result.update({k: (v, 0o644) for k, v in guide_assets().items()})
     home = result[APP/"home-nginx.conf"][0]

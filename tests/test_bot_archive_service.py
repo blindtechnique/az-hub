@@ -141,7 +141,16 @@ class ArchiveService(unittest.TestCase):
         with self.assertRaises(core.RecoveryNotice):
             self.exchange(42,"plan","hub",blobs=dict(hub=protected[:-1]+bytes([protected[-1]^1])))
         self.assertFalse(self.commands)
-        token = self.exchange(42,"plan","hub",blobs=dict(hub=protected))["confirm"]
+        import az_approval
+        (self.root/"etc").mkdir(exist_ok=True)
+        az_approval.cli(self.root, "on")
+        plan = self.exchange(42,"plan","hub",blobs=dict(hub=protected))
+        token = plan["confirm"]
+        with self.assertRaises(PermissionError):
+            self.exchange(42,"apply","hub",blobs=dict(hub=protected),token=token)
+        self.assertFalse(any("--apply" in cmd for cmd in self.commands))
+        with patch("builtins.input", return_value=plan["approval"]):
+            az_approval.cli(self.root, plan["approval"])
         self.exchange(42,"apply","hub",blobs=dict(hub=protected),token=token)
         self.assertEqual(sum("--apply" in cmd for cmd in self.commands), 1)
         self.assertNotIn("dummy-personal", str(self.commands))
@@ -225,6 +234,63 @@ class ArchiveService(unittest.TestCase):
         with self.assertRaises(PermissionError):
             job.authorize()
         self.assertFalse(list(self.store.glob("*.enc")))
+
+    def test_regrant_during_stream_does_not_send_next_chunk(self):
+        job = self.make(43, "make", "hub")
+        chunk = 256 * 1024
+        sent = []
+        class Sink:
+            def recv(self, size):
+                return b""
+            def settimeout(self, _):
+                pass
+            def shutdown(self, how):
+                sent.append(how)
+            def sendall(inner, data):
+                sent.append(len(data))
+                if len(sent) == 2:  # metadata, then first block
+                    acl = self.env.read_bytes()
+                    self.env.write_text("AWG_BOT_ADMINS=42\n")
+                    tmp = self.env.with_suffix(".new")
+                    tmp.write_bytes(acl)
+                    tmp.chmod(0o600)
+                    tmp.replace(self.env)
+
+        def make(kind, folder):
+            path = folder / "test.tar.gz.enc"
+            path.write_bytes(b"x" * (chunk + 1))
+            return path, worker.checksum(path)
+
+        with patch.object(job, "make", side_effect=make), self.assertRaises(PermissionError):
+            job.execute(Sink())
+        self.assertEqual(sent[1:], [chunk, socket.SHUT_WR])
+        self.assertFalse(job.tmp.exists())
+
+    def test_revocation_during_restore_preview_does_not_start_second_command(self):
+        def revoke(cmd, **kwargs):
+            self.roles.unlink()
+            return self.run_command(cmd, **kwargs)
+
+        with patch.object(worker, "run", side_effect=revoke), self.assertRaises(PermissionError):
+            self.exchange(44, "plan", "both", blobs=dict(stock=b"first", hub=b"second"))
+        self.assertEqual(len(self.commands), 1)
+        self.assertFalse((self.root / "run/az-hub/archives/44").exists())
+
+    def test_revoke_while_waiting_for_schedule_write(self):
+        from contextlib import contextmanager
+        job = self.make(44, "schedule", "report", "daily")
+        original = worker.az_schedule.Schedules.connect
+
+        @contextmanager
+        def delayed(tasks):
+            with original(tasks) as db:
+                self.roles.unlink()
+                yield db
+
+        with patch.object(worker.az_schedule.Schedules, "connect", delayed), self.assertRaises(PermissionError):
+            job.schedule()
+        with job.tasks.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM jobs WHERE uid=44").fetchone())
 
     def test_roles_and_schedules(self):
         for uid in (42,43,44):
@@ -389,12 +455,43 @@ class ArchiveService(unittest.TestCase):
             handler.assert_not_called()
         self.assertFalse(self.commands)
 
+    def test_plan_retries_only_lock_contention(self):
+        busy = (1, "", "Идёт другая операция. Повторите позже.")
+        blobs = dict(hub=b"overlay")
+        with patch.object(worker.time, "sleep") as pause, patch.object(worker, "run") as run:
+            run.side_effect = [busy, (0, "plan", "")]
+            ticket = self.exchange(44, "plan", "hub", blobs=blobs)["confirm"]
+            pause.assert_called_once()
+            run.reset_mock()
+            run.side_effect = [(0, "plan", ""), busy]
+            with self.assertRaises(core.RecoveryNotice):
+                self.exchange(44, "apply", "hub", blobs=blobs, token=ticket)
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("--apply", run.call_args.args[0])
+            run.side_effect = [busy] * 5
+            with self.assertRaisesRegex(core.RecoveryNotice, "другая операция"):
+                self.exchange(44, "plan", "hub", blobs=blobs)
+            run.side_effect = [(1, "", "other failure")]
+            with self.assertRaisesRegex(core.RecoveryNotice, "подпись"):
+                self.exchange(44, "plan", "hub", blobs=blobs)
+
+    def test_revocation_during_busy_preview(self):
+        with patch.object(worker, "run", return_value=(1, "", "Идёт другая операция. Повторите позже.")) as run, \
+                patch.object(worker.time, "sleep", side_effect=lambda delay: self.roles.unlink()):
+            with self.assertRaises(PermissionError):
+                self.exchange(44, "plan", "hub", blobs=dict(hub=b"overlay"))
+            run.assert_called_once()
+
     def test_pair_resume_and_legacy(self):
         pair = dict(stock=b"native",hub=b"overlay")
         self.assertNotIn("confirm",self.exchange(42,"plan","first",blobs={"stock":b"native"}))
         token = self.exchange(42,"plan","both",blobs=pair)["confirm"]
         self.exchange(42,"apply","both",blobs=pair,token=token)
         self.assertEqual(self.commands[-1][0],"systemd-run")
+        self.assertIn("--property=NoNewPrivileges=yes", self.commands[-1])
+        self.assertIn("--property=ProtectKernelModules=yes", self.commands[-1])
+        self.assertNotIn("CAP_SYS_PTRACE", str(self.commands[-1]))
+        self.assertNotIn("CAP_SYS_BOOT", str(self.commands[-1]))
         self.assertEqual(self.commands[-1][-1],hashlib.sha256(b"native").hexdigest())
         saved = self.store / ".resume-42.tar.gz"
         self.assertEqual(saved.read_bytes(),b"overlay")

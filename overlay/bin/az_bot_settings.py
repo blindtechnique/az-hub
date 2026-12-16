@@ -144,6 +144,7 @@ def execute(job):
             options = [*value,"--prepare",str(actor)]
         proc = subprocess.run(["/usr/local/bin/az-vless","settings",*options], check=True,
                               capture_output=True,stdin=subprocess.DEVNULL,env=ENV,timeout=290)
+        require(access(Path("/"),actor,op)==epoch)
         data = json.loads(proc.stdout,object_pairs_hook=unique_fields)
         result = vless_summary(data)
         if data.get("nonce"):
@@ -170,11 +171,13 @@ def execute(job):
         require(op in ("patch","dco") and features(Path("/"))["openvpn"])
         cmd = ["bash", "/root/antizapret/patch-openvpn.sh" if op=="patch"
                else "/root/antizapret/openvpn-dco.sh", value]
-    log = Path("/var/log")/(JOBS[op]+".log")
+    directory = Path("/var/log/az-hub-dco" if op == "dco" else "/var/log")
+    log = directory / (JOBS[op]+".log")
     fd = os.open(log, os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW|os.O_TRUNC, 0o600)
     with os.fdopen(fd,"wb") as stream:
         require(access(Path("/"),actor,op)==epoch)
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, env=ENV)
+    require(access(Path("/"),actor,op)==epoch)
     if op=="awg":
         outcome = awg.obf_result(RESULT)
         require(outcome in ("applied","unconfirmed","apply_failed","regen_failed"))
@@ -185,8 +188,21 @@ def execute(job):
 def launch(job):
     # The unit outlives polling restarts. Wait for its actual exit code instead
     # of interpreting the disappearance of a collected unit as success.
+    import az_job_limits
     unit = JOBS.get(job["op"])
-    cmd = ["systemd-run","--quiet","--collect","--wait","--pipe","--property=UMask=0077"]
+    cmd = ["systemd-run","--quiet","--collect","--wait","--pipe"]
+    if job["op"] == "certificate":
+        # Status only. az-vless takes its usual exclusive lock even for a read.
+        cmd.extend(["--property=UMask=0077", "--property=CapabilityBoundingSet=", "--property=NoNewPrivileges=yes",
+                    "--property=ProtectSystem=strict", "--property=ReadWritePaths=-/run/az-vless.lock",
+                    "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
+                    "--property=RestrictNamespaces=yes", "--property=RestrictAddressFamilies=AF_UNIX AF_NETLINK",
+                    "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
+                    "--property=ProtectControlGroups=yes", "--property=LimitCORE=0",
+                    "--property=RuntimeMaxSec=300", "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow"])
+    else:
+        require(job["op"] in (*JOBS, "vless"))
+        cmd.extend(az_job_limits.properties(job["op"]))
     if unit:
         cmd.append("--unit="+unit)
     proc = subprocess.run([*cmd,"--","/usr/bin/python3","-IB",str(Path(__file__).resolve()),"--execute"],

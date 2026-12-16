@@ -154,6 +154,19 @@ ConditionPathExists=!{JOURNAL}/manual
 [Service]
 Type=oneshot
 UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+ProtectKernelLogs=yes
+# Doctor reads module metadata after rollback. Keep it visible but read-only.
+ReadOnlyPaths=-/usr/lib/modules
+# ss -p needs access to other services' /proc/<pid>/fd for the pre-update port check.
+SystemCallFilter=~@module ptrace process_vm_readv process_vm_writev
+ProtectClock=yes
+LockPersonality=yes
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws
+RestrictNamespaces=mnt net
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_KILL CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE
 ExecStart=/usr/bin/python3 -EsB {JOURNAL}/bin/safe_update.py --automatic
 """
     timer = f"""[Unit]

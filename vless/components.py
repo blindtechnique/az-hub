@@ -19,6 +19,9 @@ import management
 import profiles
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bot"))
+import hub_update
+
 STORE = Path("/var/lib/az-hub/components")
 LOCK = Path("/run/az-hub-components.lock")
 WEB_LOCK = Path("/run/az-hub-web-install.lock")
@@ -237,6 +240,7 @@ def active():
 
 
 def start(bundle, request):
+    check(request.get("kind") in LABEL, "Неизвестный компонент.")
     check(not active(), "Установка уже выполняется.")
     check(0 <= time.time() - request["issued"] <= 120, "Подтверждение устарело. Откройте план заново.")
     job = secrets.token_hex(10)
@@ -251,7 +255,7 @@ def start(bundle, request):
                 "--quiet",
                 "--collect",
                 "--unit=" + UNIT,
-                "--property=UMask=0077",
+                *hub_update.job_properties(request["kind"]),
                 "--property=Type=exec",
                 "--property=StandardOutput=append:" + str(folder / "install.log"),
                 "--property=StandardError=inherit",

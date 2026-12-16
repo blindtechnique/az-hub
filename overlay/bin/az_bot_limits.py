@@ -14,6 +14,7 @@ import time
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients
+import az_approval
 from az_bot_reader import fields, grant, serve_request, unique_fields
 
 
@@ -72,7 +73,8 @@ def wake_limited(directory):
 
 
 def change(root, raw):
-    return confirmed(root, "limits", *decode(raw), limits_request)
+    actor, request, token = decode(raw)
+    return confirmed(root, "limits", actor, request, token, limits_request)
 
 
 def limits_request(root, request, confirm, authorize, directory):
@@ -99,6 +101,8 @@ def confirmed(root, namespace, actor, request, token, handler, *, alternative=No
     # a confirmation but cannot make it reusable after a successful write.
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if grant(root, actor) != epoch:
+            raise PermissionError
         if not token:
             result, digest = handler(root, request, "", None, directory)
             if grant(root, actor) != epoch:
@@ -113,6 +117,8 @@ def confirmed(root, namespace, actor, request, token, handler, *, alternative=No
                 record["alternative"] = dict(request=dict(request, op=other),
                                              confirm=result[field], ticket=secrets.token_hex(32))
                 result[field] = record["alternative"]["ticket"]
+            if namespace in az_approval.SCOPES:
+                az_approval.prepare(root, record, result)
             path.unlink(missing_ok=True)
             with path.open("x", encoding="utf-8") as output:
                 os.fchmod(output.fileno(), 0o600)
@@ -123,6 +129,8 @@ def confirmed(root, namespace, actor, request, token, handler, *, alternative=No
         choice = record if record["request"] == request else record.get("alternative", {})
         if choice.get("request") != request or not secrets.compare_digest(choice["ticket"], token):
             raise ValueError
+        if namespace in az_approval.SCOPES:
+            az_approval.check(root, record)
         path.unlink()
 
         def authorize():

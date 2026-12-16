@@ -32,7 +32,8 @@ def hub_list(data, page=0, query="", parent=""):
         same = current and set(current["names"]) & set(item["names"])
         name = item["name"][:64]
         suffix = f' · {numbers[item["id"]]}' if counts[name] > 1 else ""
-        label = ("Совпадает имя · " if same else "") + name + suffix
+        dot = "🟢 " if not parent and item.get("online") is True else ""
+        label = ("Совпадает имя · " if same else dot) + name + suffix
         action = "hub:merge:" + parent + ":" if parent else "hub:card:"
         rows.append([match_button(label[:90], action + item["id"]) if same else (label[:90], action + item["id"])])
     if pages > 1:

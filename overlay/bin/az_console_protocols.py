@@ -142,10 +142,13 @@ def vless(root):
 
 
 def job(unit, command):
+    import az_job_limits
+    action = {"az-patch-openvpn": "patch", "az-dco": "dco", "az-doall": "refresh",
+              "az-hub-awg-profile": "awg"}[unit]
     # The worker finishes even if the SSH session goes away.
     print("  Выполняется…", flush=True)
     proc = subprocess.run(["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--unit=" + unit,
-                           "--property=UMask=0077", "--property=StandardOutput=null",
+                           *az_job_limits.properties(action), "--property=StandardOutput=null",
                            "--property=StandardError=null", *command],
                           stdin=subprocess.DEVNULL, capture_output=True, env={"PATH": PATH})
     if proc.returncode:

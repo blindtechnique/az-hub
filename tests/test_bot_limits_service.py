@@ -91,6 +91,24 @@ class Limits(unittest.TestCase):
             self.change()
         self.assertFalse(self.registry.exists())
 
+    def test_regrant_while_waiting_for_plan_lock(self):
+        def regrant(*args):
+            self.acl("42")
+            self.acl("42,43")
+        with patch.object(writer.fcntl, "flock", side_effect=regrant), patch.object(hub, "request") as operation:
+            with self.assertRaises(PermissionError):
+                self.change()
+        operation.assert_not_called()
+
+    def test_replacement_during_acl_read_fails_closed(self):
+        original = Path.lstat
+        def replace(path):
+            if path == self.env:
+                self.acl("42")
+            return original(path)
+        with patch.object(Path, "lstat", replace), self.assertRaises(PermissionError):
+            writer.grant(self.root, 43)
+
     def test_revoke_during_snapshot(self):
         plan = self.change("budget", "10")
         with patch.object(az_quota, "sample", side_effect=lambda root: self.acl("42")):

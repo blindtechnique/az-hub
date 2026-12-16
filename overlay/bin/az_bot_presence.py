@@ -5,6 +5,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import subprocess
 import time
 
 import az_clients
@@ -22,6 +23,40 @@ def public_ip(value):
     return ""
 
 
+def xray_online(email):
+    # PID 1 joins the namespace before dropping privileges. Xray's loopback
+    # firewall requires UID 0, but the query needs no capabilities or secrets.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}@(az|vpn)", email):
+        raise ValueError("Invalid activity identifier")
+    properties = (
+        "NetworkNamespacePath=/run/netns/az-vless", "CapabilityBoundingSet=", "NoNewPrivileges=yes",
+        "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_INET AF_UNIX",
+        "IPAddressDeny=any", "IPAddressAllow=localhost", "ProtectSystem=strict", "ProtectHome=yes",
+        "PrivateDevices=yes", "PrivateTmp=yes", "LockPersonality=yes", "RestrictSUIDSGID=yes",
+        "ProtectKernelModules=yes", "ProtectKernelTunables=yes", "ProtectControlGroups=yes",
+        "InaccessiblePaths=-/opt/antizapret-awg -/etc/antizapret-vless -/etc/az-hub -/var/lib/az-hub "
+        "-/etc/amnezia -/etc/openvpn -/etc/wireguard -/etc/letsencrypt -/etc/shadow -/etc/gshadow "
+        "-/run/systemd/private -/run/dbus -/run/az-hub-bot-ipc -/var/lib/az-hub-schedules -/var/backups",
+        "RuntimeMaxSec=3s", "LimitCORE=0", "UMask=0077", "TasksMax=32", "MemoryMax=128M",
+    )
+    result = subprocess.run(
+        ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+         # Otherwise systemd logs the full command, including the client name.
+         "--description=AZ Hub VLESS activity",
+         *("--property=" + p for p in properties), "--", "/opt/antizapret-vless/current/xray",
+         "api", "statsonlineiplist", "--server=127.0.0.1:10085", "-email=" + email],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=2,
+    )
+    if result.returncode:
+        if b"code = NotFound" in result.stderr + result.stdout:
+            return {}
+        raise ValueError("Xray activity unavailable")
+    data = json.loads(result.stdout)
+    if data.get("name") != f"user>>>{email}>>>online" or not isinstance(data.get("ips", {}), dict):
+        raise ValueError("Invalid activity response")
+    return data.get("ips", {})
+
+
 def vless_current(name):
     # Reuse the installed parser, but never call online.client(): that path
     # updates last-seen and can initiate external geolocation requests.
@@ -30,7 +65,7 @@ def vless_current(name):
     if policy["levels"]["0"].get("statsUserOnline") is not True:
         raise ValueError("VLESS activity unavailable")
     online = online_module(current / "online.py")
-    return online.current(lambda email: online.query("az-vless", str(current / "xray"), email), name)
+    return online.current(xray_online, name)
 
 
 def online_module(path):

@@ -206,7 +206,7 @@ class IsolatedArchives(backup_restore.BackupRestore):
         result = await bot_jobs.finish_in_thread(call, uid, "plan", kind, paths=paths)
         if self._pending_restore.get(uid) is not task:
             raise core.RecoveryNotice("Запрос отменён.")
-        task.update(plans=result["plans"], remote_kind=kind, paths=paths, ticket=result.get("confirm"))
+        task.update(approval=result.get("approval"), plans=result["plans"], remote_kind=kind, paths=paths, ticket=result.get("confirm"))
 
     async def apply_recovery(self, c, task):
         uid = c.from_user.id

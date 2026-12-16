@@ -12,6 +12,7 @@ StandardOutput=null
 StandardError=journal
 NoNewPrivileges=yes
 CapabilityBoundingSet=
+InaccessiblePaths=-/etc/shadow -/etc/gshadow
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict

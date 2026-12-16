@@ -373,6 +373,17 @@ def guard(root, enable):
     units = root/"etc/systemd/system"
     unit = units/WATCH
     link = units/"sysinit.target.wants"/WATCH
+    limits = """NoNewPrivileges=yes
+LimitCORE=0
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID
+"""
     definition = f"""[Unit]
 Description=AZ Hub - restore interrupted AntiZapret update
 DefaultDependencies=no
@@ -383,9 +394,11 @@ ConditionPathExists=/{STATE}/pending.json
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/bin/python3 -IB /{STATE}/recover.py --recover
+{limits}ExecStart=/usr/bin/python3 -IB /{STATE}/recover.py --recover
 """.encode()
-    check(read(unit) in (None, definition), "Найден чужой файл службы восстановления.")
+    # A previous release can leave its exact watcher during an interrupted update.
+    legacy = definition.replace(limits.encode(), b"")
+    check(read(unit) in (None, definition, legacy), "Найден чужой файл службы восстановления.")
     check(not os.path.lexists(link) or (link.is_symlink() and link.readlink() == unit))
     if enable:
         atomic(root/STATE/"recover.py", Path(__file__).read_bytes())
@@ -414,8 +427,10 @@ def epoch(root, actor):
 def launch(stamp, actor=0, grant="cli", *, wait=False):
     check(re.fullmatch("[0-9a-f]{64}", stamp))
     check((not actor and grant == "cli") or (actor > 0 and re.fullmatch("[0-9a-f]{64}", grant)))
+    import hub_update
+
     cmd = ["systemd-run", "--quiet", "--collect", "--unit="+WORKER,
-           "-p", "Type=exec", "-p", "UMask=0077", "-p", "TimeoutStopSec=150",
+           "-p", "Type=exec", *hub_update.job_properties("base"), "-p", "TimeoutStopSec=150",
            "-p", f"ExecStopPost=/usr/bin/python3 -IB {BIN} --recover",
            *(["--wait"] if wait else []), "--", "/usr/bin/python3", "-IB", str(BIN),
            "--run", stamp, str(actor), grant, str(int(time.time()))]
@@ -453,6 +468,7 @@ def run(root, lock, stamp, uid, grant, started):
     check(token and token == stamp, "Настройки изменились. Откройте план заново.")
     report(directory, "Проверка файлов AntiZapret…")
     after = prepare(root, raw, directory)
+    check(epoch(root, actor) == grant, "Права изменились.")
     report(directory, "Создание резервных копий…")
     folder = backup(lock)
     report(directory, "Проверка настроек перед применением…", folder)
@@ -467,11 +483,13 @@ def run(root, lock, stamp, uid, grant, started):
         report(directory, "Установка обновления AntiZapret…", folder)
         for key in PINS:
             if after[key] != raw[key]:
+                check(epoch(root, actor) == grant, "Права изменились.")
                 replace(root, key, meta[key], after[key])
         reload_units()
         check(all(snapshot(root/k) == (v, [digest(v), *meta[k][1:]]) for k, v in after.items()))
         final = inspect(root)
         check(final[4] == keep and final[0] is None, "Изменились настройки или конфиги.")
+        check(epoch(root, actor) == grant, "Права изменились.")
         finish(directory, "AntiZapret · " + NEW[:12] + " · установлено. DNS и сторож WARP активируются при перезагрузке.", folder)
 
 

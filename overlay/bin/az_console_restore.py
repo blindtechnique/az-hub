@@ -12,6 +12,7 @@ import tempfile
 import az_console as ui
 import az_stock as stock
 import awg_archive
+import hub_update as hub
 import restore_guide
 import update_recovery as recovery
 from az_console_maintenance import BUNDLE, PATH
@@ -131,7 +132,7 @@ def native(files):
     if "hub" in files:
         print("  Затем откройте az-hub → Восстановить из архива → Продолжить AZ Hub.", flush=True)
     sp.run(["systemd-run", "--quiet", "--collect", "--unit=az-hub-stock-restore", "-p", "Type=exec",
-            "-p", "UMask=0077", "--", "/usr/bin/python3", "-IB", BUNDLE, "stock-backup",
+            *hub.job_properties("restore"), "--", "/usr/bin/python3", "-IB", BUNDLE, "stock-backup",
             "restore-pair" if "hub" in files else "restore-safe", digest], check=True)
     print("  Запуск принят. Журнал · journalctl -u az-hub-stock-restore")
     return 10

@@ -70,7 +70,7 @@ def roster(root):
 
 def generation(base):
     # Replacing a role file and later restoring identical roles also invalidates a preview.
-    result = []
+    result: list[list[int] | None] = []
     for name in ("bot.env", "install-state.env", ".bot-superadmins.json"):
         path = base/name
         require(not path.is_symlink())
@@ -211,10 +211,15 @@ def respond(root, raw):
     elevated = op == "geo" or (op == "set" and value[0] not in store.PERSONAL)
     check = manager if elevated else grant
     access = check(root, uid)
+
+    def authorize():
+        # A concurrent role change can commit while SQLite waits for BEGIN IMMEDIATE.
+        require(check(root, uid) == access)
+
     if op == "threshold":
         from contextlib import nullcontext
         with az_audit.action(root, uid, "notifications") if value is not None else nullcontext():
-            percent, enabled = store.personal_threshold(tasks, uid, value)
+            percent, enabled = store.personal_threshold(tasks, uid, value, authorize=authorize)
         result = dict(percent=percent, enabled=enabled)
     elif op == "geo":
         import az_geo
@@ -223,9 +228,9 @@ def respond(root, raw):
         allowed = store.CATEGORIES if uid in roster(root)["managers"] else store.PERSONAL
         from contextlib import nullcontext
         with az_audit.action(root, uid, "notifications") if op == "set" else nullcontext():
-            options = store.options(tasks, uid, *(value or []))
+            options = store.options(tasks, uid, *(value or []), authorize=authorize)
         result = dict(settings={k: v for k, v in options.items() if k in allowed})
-    require(check(root, uid) == access)
+    authorize()
     return result
 
 

@@ -66,6 +66,71 @@ class RegistryReader(unittest.TestCase):
         row = dict(cn="alex", ip="1.1.1.1", tunnel="vpn-udp", tx=2048, rx=256, since="1750000000")
         return [row] * 10 + [dict(row, cn="someone", ip="8.8.4.4")], False
 
+    def test_list_dot_uses_credential_snapshot_without_probing_per_user(self):
+        import sqlite3
+        from client_list import hub_list
+        card = self.merged()
+        uid = next(p["traffic_id"] for p in card["profiles"] if p["source"] == "vless")
+        ref = next(p["ref"] for p in card["profiles"] if p["source"] == "openvpn")
+        now = int(time.time())
+        db = sqlite3.connect(self.acl.parent / "stats.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE totals(pubkey TEXT,last_handshake INT);
+            CREATE TABLE ovpn_owner(pubkey TEXT,ref TEXT);
+            CREATE TABLE vless_last(identity TEXT,seen INT,checked INT);
+            CREATE TABLE vless_daily(identity TEXT,day TEXT,activity INT);
+        """)
+
+        def verify(active):
+            db.commit()
+            with patch.object(live, "probe", side_effect=AssertionError):
+                data = service.view(self.root, "list", "")
+            self.assertNotIn(uid, json.dumps(data))
+            self.assertNotIn("public-test", json.dumps(data))
+            for query in ("", "alex"):
+                _, keyboard = hub_list(data, query=query)
+                button, = [b for row in keyboard.inline_keyboard for b in row
+                           if b.callback_data == "hub:card:" + self.key]
+                self.assertEqual(button.text.startswith("🟢 "), active)
+                self.assertFalse(getattr(button, "style", None))
+
+        db.execute("INSERT INTO totals VALUES (?,?)", ("public-test", now-300))
+        db.execute("INSERT INTO vless_last VALUES (?,?,?)", (uid, now-5, now))
+        verify(False)
+        db.execute("UPDATE vless_last SET seen=checked")
+        verify(True)
+        db.execute("UPDATE vless_last SET seen=?,checked=?", (now-120, now-120))
+        verify(False)
+        db.execute("INSERT INTO vless_daily VALUES (?,?,?)", (uid, time.strftime("%Y-%m-%d", time.gmtime(now)), now))
+        verify(True)
+        db.execute("UPDATE vless_last SET checked=?", (now,))
+        verify(False)
+        db.execute("UPDATE totals SET last_handshake=?", (now,))
+        verify(True)
+        db.execute("DELETE FROM totals")
+        db.execute("INSERT INTO totals VALUES ('session',?)", (now,))
+        db.execute("INSERT INTO ovpn_owner VALUES ('session','other')")
+        verify(False)
+        db.execute("UPDATE ovpn_owner SET ref=?", (ref,))
+        verify(True)
+
+    def test_only_read_retries_one_connection_reset(self):
+        import errno
+        reset = ConnectionResetError(errno.ECONNRESET, "busy")
+        with reader.reading_as(42), patch.object(reader, "exchange", side_effect=[reset, {"clients":[]}]) as call:
+            self.assertEqual(reader.fetch("list"), {"clients":[]})
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args.args[1], {"op":"list", "actor":42})
+        with reader.reading_as(42), patch.object(reader, "exchange", side_effect=PermissionError) as call:
+            with self.assertRaises(PermissionError):
+                reader.fetch("list")
+            call.assert_called_once()
+        with reader.reading_as(42), patch.object(reader, "exchange", side_effect=reset) as call:
+            with self.assertRaises(ConnectionResetError):
+                reader.fetch("list")
+            self.assertEqual(call.call_count, 2)
+
     def test_online_mixed_and_legacy_details(self):
         full = self.merged()
         self.assertIsNone(live.live_sources(self.root))
@@ -159,18 +224,46 @@ class RegistryReader(unittest.TestCase):
             self.assertEqual(result["sessions"], [["vpn-udp", "1.1.1.1", "1750000000", 40, 30]])
         module = live.online_module(ROOT/"vless/online.py")
         calls = []
-        def query(ns, binary, email):
+        def query(command, **kwargs):
+            email = command[-1].removeprefix("-email=")
             calls.append(email)
-            return {"::ffff:8.8.8.8":1, "10.0.0.1":2}
-        module.query = query
+            self.assertIn("--description=AZ Hub VLESS activity", command)
+            self.assertIn("--property=NetworkNamespacePath=/run/netns/az-vless", command)
+            self.assertIn("--property=CapabilityBoundingSet=", command)
+            self.assertIn("--property=RestrictNamespaces=yes", command)
+            self.assertIn("--property=IPAddressAllow=localhost", command)
+            self.assertNotIn("ip", command)
+            self.assertEqual(command[command.index("--")+1:], [
+                "/opt/antizapret-vless/current/xray", "api", "statsonlineiplist",
+                "--server=127.0.0.1:10085", "-email=" + email])
+            ips = {"10.0.0.1": 2}
+            if len(calls) <= 2:
+                ips["::ffff:8.8.8.8"] = 1
+            reply = {"name": f"user>>>{email}>>>online", "ips": ips}
+            return subprocess.CompletedProcess(command, 0, json.dumps(reply).encode(), b"")
         policy = b'{"policy":{"levels":{"0":{"statsUserOnline":true}}}}'
-        with patch.object(live, "online_module", return_value=module), patch.object(Path, "read_bytes", return_value=policy):
+        with (patch.object(live, "online_module", return_value=module),
+              patch.object(Path, "read_bytes", return_value=policy),
+              patch.object(live.subprocess, "run", query)):
             data = live.vless_result(live.vless_current("alex"))
             self.assertEqual(calls, ["alex@az", "alex@vpn"])
             self.assertEqual(data["live"], [dict(ip="8.8.8.8", live=True, modes=["az","vpn"])])
-            module.query = lambda *a: {"10.0.0.1":1}
             self.assertTrue(live.vless_current("alex")["online"])
             self.assertFalse(live.vless_current("alex")["addresses"])
+
+    def test_xray_job_fails_closed(self):
+        with patch.object(live.subprocess, "run") as run:
+            for bad in ("user@other", "alex@az\n", "--property=User=root", "x"*33+"@vpn"):
+                with self.assertRaises(ValueError):
+                    live.xray_online(bad)
+            run.assert_not_called()
+            for code, out, error in ((1, b"", b"failed to dial"), (0, b'{"name":"other"}', b""),
+                                     (0, b'{"name":"user>>>alex@az>>>online","ips":[]}', b"")):
+                run.return_value = subprocess.CompletedProcess([], code, out, error)
+                with self.assertRaises(ValueError):
+                    live.xray_online("alex@az")
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"rpc error: code = NotFound")
+            self.assertEqual(live.xray_online("alex@az"), {})
 
     def test_simultaneous_callbacks_and_socket_failure(self):
         from unittest.mock import AsyncMock
@@ -450,6 +543,61 @@ with socket.socket(socket.AF_UNIX) as conn:
         for value in ("1,5 КБ","512 Б","192.0.2.1","4 КБ","&lt;phone&gt; &amp; office"):
             self.assertIn(value,text)
 
+    def test_card_refreshes_automatically_with_original_grant_and_new_traffic(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        full = self.merged()
+        ref = full["profiles"][0]["ref"]
+        reads = []
+
+        def fetch(op, key):
+            reads.append((op, key, reader._actor.get(), bot.bot_admins.request_actor()))
+            n = 1024 if len(reads) <= 2 else 2048
+            full["traffic"][ref] = dict(total=n, down=n, up=0)
+            return service.card_view(full)
+
+        async def exercise(bot):
+            jobs = bot.bot_jobs
+            dp = MagicMock()
+            bot.bot_admins.install_guards(dp, MagicMock(), bot.is_admin)
+            receive = dp.callback_query.middleware.call_args.args[0]
+            m = SimpleNamespace(chat=SimpleNamespace(type="private", id=42),
+                                edit_text=AsyncMock(), answer=AsyncMock())
+            event = SimpleNamespace(from_user=SimpleNamespace(id=42), message=m)
+            state = AsyncMock()
+            state.get_data.return_value = {}
+            changed = asyncio.Event()
+
+            async def edit(text, **kwargs):
+                if len(reads) >= 3:
+                    changed.set()
+
+            async def open_card(c, _):
+                await bot.hub_menu(c, state, "card:" + self.key)
+
+            m.edit_text.side_effect = edit
+            with patch.object(reader, "fetch", side_effect=fetch), patch.object(jobs, "CARD_INTERVAL", .01), \
+                    patch.object(bot, "page_enabled", return_value=True), patch.object(bot, "hub_call", side_effect=AssertionError):
+                try:
+                    await receive(open_card, event, {})
+                    await asyncio.wait_for(changed.wait(), 2)
+                    await receive(AsyncMock(), event, {})
+                    self.assertNotIn(42, jobs._visits)
+                    self.assertEqual(reads, [("show", self.key, 42, 42)] * 3)
+                    first, last = m.edit_text.await_args_list
+                    self.assertIn("1 КБ", first.args[0])
+                    self.assertIn("2 КБ", last.args[0])
+                    self.assertIn("reply_markup", last.kwargs)
+                    m.answer.assert_not_awaited()
+                    state.clear.assert_awaited_once()
+                finally:
+                    await jobs.stop_cards()
+
+        with patch.dict(os.environ, AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42", AZ_HUB_BOT_READER="1"):
+            import awg_bot as bot
+            asyncio.run(exercise(bot))
+
     def test_wrong_uid_never_reaches_registry(self):
         a,b = socket.socketpair()
         with a, b, patch.object(az_clients,"request") as call:
@@ -565,6 +713,61 @@ for data in [b'{"op":"merge","actor":42}', b'{"op":"show","key":"000000000000000
         assert client.recv(256)==b'{"error":"unavailable"}'
 print("ok")
 """
+
+class CardLifecycle(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import bot_jobs
+        self.jobs = bot_jobs
+        self.enterContext(patch.object(bot_jobs, "CARD_INTERVAL", .002))
+        self.addAsyncCleanup(bot_jobs.stop_cards)
+        self.message = SimpleNamespace(chat=SimpleNamespace(id=42), edit_text=AsyncMock(), answer=AsyncMock())
+        self.allowed = {42, 43}
+        self.read = AsyncMock(return_value=("changed", []))
+
+    async def start(self):
+        async with self.jobs.navigation(42):
+            self.jobs.watch_card(self.message, "initial", self.read, self.allowed.__contains__)
+        return self.jobs._visits[42].task
+
+    async def test_back_during_slow_read_and_other_admin(self):
+        entered = asyncio.Event()
+
+        async def slow():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "late", []
+
+        self.read.side_effect = slow
+        task = await self.start()
+        await asyncio.wait_for(entered.wait(), 1)
+        async with self.jobs.navigation(43):
+            self.assertFalse(task.done())
+        async with self.jobs.navigation(42):
+            self.assertTrue(task.done())
+        self.message.edit_text.assert_not_awaited()
+
+    async def test_revoked_during_read(self):
+        async def revoke():
+            self.allowed.remove(42)
+            return "sensitive", []
+        self.read.side_effect = revoke
+        await asyncio.wait_for(await self.start(), 1)
+        self.message.edit_text.assert_not_awaited()
+
+    async def test_expiry_and_failed_edits_never_send_new_messages(self):
+        with patch.object(self.jobs, "CARD_WINDOW", .01), patch.object(self.jobs, "CARD_INTERVAL", 5):
+            await asyncio.wait_for(await self.start(), 1)
+        self.read.assert_not_awaited()
+        self.message.edit_text.side_effect = self.jobs.TelegramAPIError("gone")
+        await asyncio.wait_for(await self.start(), 1)
+        self.message.edit_text.assert_awaited_once()
+        self.message.answer.assert_not_awaited()
+        self.assertNotIn(42, self.jobs._visits)
+
 
 if __name__=="__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 """Interactive disaster recovery from a trusted pair of exports. No Telegram dependency."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import getpass
 import gzip
@@ -175,12 +176,41 @@ def yes(prompt):
         print("Введите да или нет.")
 
 
+def copy_stream(inp, out):
+    os.fchmod(out.fileno(), 0o600)
+    shutil.copyfileobj(inp, out)
+    out.flush()
+    os.fsync(out.fileno())
+
+
 def private_copy(src, dst):
     with src.open("rb") as inp, dst.open("xb") as out:
-        os.fchmod(out.fileno(), 0o600)
-        shutil.copyfileobj(inp, out)
-        out.flush()
-        os.fsync(out.fileno())
+        copy_stream(inp, out)
+
+
+@contextmanager
+def install_archive(source, target, expected, *, temporary):
+    """Expose decrypted stock data only while the native installer needs it."""
+    if target.exists() or not temporary:
+        if not target.exists():
+            private_copy(source, target)
+        check(target, expected)
+        yield
+        return
+    with source.open("rb") as inp, target.open("xb") as out:
+        try:
+            copy_stream(inp, out)
+            check(target, expected)
+            yield
+        finally:
+            # The installer normally consumes the file. Never unlink a replacement.
+            try:
+                current = target.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if os.path.samestat(current, os.fstat(out.fileno())):
+                    target.unlink()
 
 
 def project_copy(src, dest):
@@ -270,11 +300,10 @@ def advance(root, work, state, keys, commands, empty, password, call=run, ask=co
         target = root / "root" / state["target"]
         clean(root, target)
         require(not (root / "run/reboot-required").exists(), "Сначала перезагрузите ОС и повторите мастер")
-        if not target.exists():
-            private_copy(source, target)
-        check(target, backup.digest(plain) if plain else state["sums"]["stock"])
-        checkpoint(work, state, phase="installing", boot=boot)
-        call(script + ["--install-base"], True)
+        expected = backup.digest(plain) if plain else state["sums"]["stock"]
+        with install_archive(source, target, expected, temporary=plain is not None):
+            checkpoint(work, state, phase="installing", boot=boot)
+            call(script + ["--install-base"], True)
         verify_base(root, keys)
         checkpoint(work, state, phase="reboot")
         phase = "reboot"

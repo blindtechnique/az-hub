@@ -103,6 +103,10 @@ class Update(unittest.TestCase):
             (self.local / "awg-client").unlink()
             (self.local / "awg-client").symlink_to("new")
             (self.local / "amneziawg-go").write_text("new binary")
+            if self.fault == "sockets":
+                self.running.add("az-hub-admin.socket")
+                self.running.discard("az-hub-reader.socket")
+                raise subprocess.CalledProcessError(1, args)
             if self.fault == "settings":
                 self.running.add("awg-expire.timer")
                 self.enabled.add("awg-expire.timer")
@@ -190,6 +194,14 @@ class Update(unittest.TestCase):
         self.assertEqual((su.JOURNAL / "pending.json").stat().st_mode & 0o777, 0o600)
         for suffix in (".service", ".timer"):
             self.assertEqual((self.system / (su.WATCH + suffix)).stat().st_mode & 0o777, 0o644)
+        guard = (self.system / (su.WATCH + ".service")).read_text()
+        self.assertIn("NoNewPrivileges=yes", guard)
+        self.assertIn("CapabilityBoundingSet=", guard)
+        self.assertNotIn("CAP_SYS_MODULE", guard)
+        self.assertIn("CAP_SYS_PTRACE", guard)
+        self.assertIn("SystemCallFilter=~@module ptrace process_vm_readv process_vm_writev", guard)
+        self.assertIn("ReadOnlyPaths=-/usr/lib/modules", guard)
+        self.assertNotIn("ProtectKernelModules=yes", guard)
         self.assertTrue((su.JOURNAL / "bin/safe_update.py").exists())
         self.assertIn(("enable", "--now", su.WATCH + ".timer"), self.ctl)
 
@@ -310,6 +322,18 @@ class Update(unittest.TestCase):
         self.assertEqual(self.calls, calls)
         if fault != "backup":
             self.assertTrue(list(self.root.glob("*/backup.tar.gz*")))
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub only")
+    def test_rollback_restores_bot_sockets_before_bot(self):
+        self.running.update(("az-hub-reader.socket", "az-hub-ovpn-speed.socket"))
+        self.fails("sockets", ["backup", "update"])
+        self.assertNotIn("az-hub-admin.socket", self.running)
+        self.assertIn("az-hub-reader.socket", self.running)
+        self.assertNotIn(("stop", "az-hub-ovpn-speed.socket"), self.ctl)
+        # Arming recovery also reloads systemd, before the installer starts.
+        stopped = self.ctl.index(("stop", "az-hub-admin.socket"))
+        self.assertIn(("daemon-reload",), self.ctl[stopped + 1:self.ctl.index(("start", "awg-bot"))])
+        self.assertLess(self.ctl.index(("start", "az-hub-reader.socket")), self.ctl.index(("start", "awg-bot")))
 
     def test_settings_stats_expiry_and_timers(self):
         self.running.add("awg-stats.timer")

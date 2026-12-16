@@ -45,7 +45,8 @@ UPDATE_LABELS = {
     "unknown": "⚠️ Нет подтверждения успешного обновления. Проверьте журнал на сервере.",
 }
 FINAL_CODES = {"ok": 0, "aborted": 1, "rolled_back": 2, "recovery_failed": 3}
-STEPS = {"busy": "Другая операция с компонентами ещё выполняется.",
+STEPS = {"page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
+         "busy": "Другая операция с компонентами ещё выполняется.",
          "checkout": "Проверьте доступ к GitHub, канал и права администратора.",
          "backup": "Не удалось подготовить копию или изменились параметры установки.",
          "vless": "Проверьте VLESS и поддерживаемую версию Xray.",
@@ -108,7 +109,7 @@ def start_update(run, unit_active, plan=None):
     if plan:
         encoded = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode()
         extra.append("--setenv=AZ_HUB_UPDATE_PLAN=" + encoded)
-    rc, _, _ = run(["systemd-run", "--collect", "--unit=" + UPDATE_UNIT, *extra,
+    rc, _, _ = run(["systemd-run", "--collect", "--unit=" + UPDATE_UNIT, *extra, *hub_update.job_properties("update"),
                     "-p", "Type=exec", "-p", f"EnvironmentFile={UPDATE_ROOT}/bot.env",
                     "-p", "StandardOutput=append:" + UPDATE_LOG,
                     "-p", "StandardError=append:" + UPDATE_LOG,

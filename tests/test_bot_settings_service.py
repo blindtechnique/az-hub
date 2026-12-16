@@ -16,6 +16,52 @@ aiogram_stub.install()
 import protocol_settings as ui
 
 
+class JobPermissions(unittest.TestCase):
+    def test_background_job_denies_stale_grant_before_and_after_command(self):
+        job = dict(actor=42, op="certificate", value="", epoch="valid")
+        with patch.object(service,"access",side_effect=["revoked","valid","revoked"]), \
+                patch.object(service.subprocess,"run") as run:
+            with self.assertRaises((ValueError, PermissionError)):
+                service.execute(job)
+            run.assert_not_called()
+            with self.assertRaises((ValueError, PermissionError)):
+                service.execute(job)
+            run.assert_called_once()
+
+    def test_limits_for_writes(self):
+        import az_job_limits as limits
+        with patch.object(service.subprocess, "run") as run:
+            run.return_value.stdout = b"{}"
+            for op in ("vless", "awg", "patch", "dco", "refresh"):
+                service.launch({"op":op})
+                cmd = run.call_args.args[0]
+                self.assertIn("--property=NoNewPrivileges=yes", cmd)
+                self.assertIn("--property=ProtectKernelModules=yes", cmd)
+                self.assertEqual("CAP_SYS_ADMIN" in str(cmd), op == "vless")
+                self.assertEqual("CAP_NET_ADMIN" in str(cmd), op in ("vless","awg","refresh"))
+                self.assertNotIn("CAP_SYS_PTRACE", str(cmd))
+                if op == "dco":
+                    self.assertIn("--property=LogsDirectory=az-hub-dco", cmd)
+                    self.assertIn("--property=ReadWritePaths=/etc/openvpn/server", cmd)
+            run.reset_mock()
+            with self.assertRaises(ValueError):
+                service.launch({"op":"prune"})
+            run.assert_not_called()
+        with self.assertRaises(ValueError):
+            limits.properties("other")
+
+    def test_certificate_status_has_no_capabilities(self):
+        with patch.object(service.subprocess, "run") as run:
+            run.return_value.stdout = b"{}"
+            service.launch({"op": "certificate"})
+            cmd = run.call_args.args[0]
+            for option in ("CapabilityBoundingSet=", "NoNewPrivileges=yes", "ProtectSystem=strict",
+                           "RestrictNamespaces=yes", "ReadWritePaths=-/run/az-vless.lock"):
+                self.assertIn("--property=" + option, cmd)
+            self.assertEqual(cmd[-1], "--execute")
+            self.assertNotIn("certificate", cmd)
+
+
 class Settings(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

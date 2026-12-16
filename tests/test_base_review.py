@@ -35,7 +35,7 @@ class Review(unittest.TestCase):
         self.calls.append(endpoint)
         if endpoint == "commits/main":
             return {"sha": self.sha, "commit": {"tree": {"sha": self.target}}}
-        for oid, files in ((runner.BASE_TREE, self.base), (self.target, self.new)):
+        for oid, files in ((runner.BASE_TREE, self.base), (runner.REVIEWED_TREE, self.base), (self.target, self.new)):
             if endpoint == f"git/trees/{oid}?recursive=1":
                 return dict(sha=oid, truncated=self.truncated,
                             tree=[dict(type="blob", mode="100644", sha=runner._blob_id(data), path=path)
@@ -74,6 +74,38 @@ class Review(unittest.TestCase):
         self.assertNotIn("questions", data["changes"])
         self.assertIn("сторож WARP", output)
         self.assertNotIn("unsafe", output)
+
+    def test_list_changes_are_silent_but_do_not_approve_a_commit(self):
+        import az_base_update
+        self.assertEqual(runner.REVIEWED_COMMIT, az_base_update.NEW)
+        folder = "setup/root/antizapret/download/"
+        self.base[folder + "include-hosts.txt"] = b"old"
+        self.base[folder + "remove-hosts.txt"] = b"old"
+        self.new[folder + "include-hosts.txt"] = b"new"
+        self.new[folder + "telegram-ips.txt"] = b"new"
+        data, text = self.check_review()
+        self.assertEqual(data["changes"]["count"], 0)
+        self.assertIn("Код AntiZapret не изменился", text)
+        self.assertNotIn(self.sha[:12], text)
+        self.assertEqual(runner.code_change(runner.REVIEWED_COMMIT), (self.sha, False))
+        self.new["setup/root/antizapret/parse.sh"] = b"new"
+        self.assertEqual(runner.code_change(runner.REVIEWED_COMMIT), (self.sha, True))
+        self.assertEqual(self.check_review()[0]["changes"]["count"], 1)
+        self.truncated = True
+        with self.assertRaises(ValueError):
+            runner.code_change(runner.REVIEWED_COMMIT)
+
+    def test_previous_unreviewed_commit_and_non_list_files(self):
+        old = "c" * 40
+        previous = dict(sha=old, commit=dict(tree=dict(sha=runner.BASE_TREE)))
+        with patch.object(runner, "_github", side_effect=lambda url: previous if url == "commits/"+old else self.remote(url)):
+            self.new["setup/root/antizapret/download/include-warp-hosts.txt"] = b"change"
+            self.assertEqual(runner.code_change(old), (self.sha, False))
+            self.new["setup/root/antizapret/download/update.sh"] = b"script"
+            self.assertEqual(runner.code_change(old), (self.sha, True))
+        for mode in ("100755", "120000"):
+            entry = {"setup/root/antizapret/download/include-hosts.txt": (old, mode, "blob")}
+            self.assertEqual(runner._code_files(entry), entry)
 
     def test_same_files_do_not_approve_unknown_commit(self):
         self.target = runner.BASE_TREE
@@ -191,6 +223,60 @@ class Transaction(unittest.TestCase):
 
     def change(self, name):
         self.base.replace(self.root, name, self.meta[name], self.after[name])
+
+    def test_early_recovery_accepts_only_known_guard_definitions(self):
+        base = self.base
+        units = self.root / "etc/systemd/system"
+        units.mkdir(parents=True, exist_ok=True)
+        guard = units / base.WATCH
+        with patch.object(base, "reload_units"):
+            base.guard(self.root, True)
+            text = guard.read_text()
+            self.assertIn("NoNewPrivileges=yes", text)
+            self.assertNotIn("CAP_NET_ADMIN", text)
+            legacy = text[:text.index("NoNewPrivileges=")] + text[text.index("ExecStart="):]
+            guard.write_text(legacy)
+            base.guard(self.root, True)
+            self.assertEqual(guard.read_text(), text)
+            guard.write_text(legacy + "Environment=FOREIGN=1\n")
+            with self.assertRaises(base.Stop):
+                base.guard(self.root, False)
+            self.assertTrue(guard.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "process interruption on Linux")
+    def test_kill_after_first_write_and_during_rollback(self):
+        import os
+        import signal
+
+        def interrupted(action):
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    action()
+                finally:
+                    os._exit(1)
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+
+        original = self.base.replace
+        def kill_after_write(*args):
+            original(*args)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        for count in (1, 3, len(self.base.PINS)):
+            with self.subTest(count=count):
+                if count != 1:
+                    self.base.stage(self.root, self.state, self.original, self.meta, self.after, "kit")
+                for name in list(self.base.PINS)[:count-1]:
+                    self.change(name)
+                with patch.object(self.base, "replace", side_effect=kill_after_write):
+                    interrupted(lambda: self.change(list(self.base.PINS)[count-1]))
+                    interrupted(lambda: self.base.rollback(self.root))
+                self.assertTrue((self.state/"pending.json").exists())
+                self.base.rollback(self.root)
+                self.assertFalse((self.state/"pending.json").exists())
+                for key in self.meta:
+                    self.assertEqual(self.base.snapshot(self.root/key), (self.original[key], self.meta[key]))
 
     def test_interrupted_apply_and_repeated_recovery(self):
         for name in list(self.base.PINS)[:3]:
