@@ -60,6 +60,8 @@ pre{margin:14px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 C
 .tile h3{line-height:1.25;font-size:21px;letter-spacing:-.025em}
 .tile small{font-weight:750;color:var(--accent);margin-bottom:18px}
 .tile a{font-size:15px}
+.demos{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 16px;font-size:15px;margin-top:12px}
+nav.demos a{display:inline-block;font-weight:650;padding:5px 0}
 footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 [hidden]{display:none!important}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1a1b;--card:#152527;--ink:#eff8f4;--line:#314142;--accent:#97e1c4;--soft:#b0c5bf;--tint:#1d443c;--night:#091515}.stage{background:linear-gradient(140deg,#23574c,#60957d)}}
@@ -82,21 +84,21 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 </div>
 <figure>
 <div class="stage">
-<a href="assets/connect.png"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 64 ГБ" src="assets/connect.png"></a>
-<a hidden href="assets/bot.png"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
-<a hidden href="assets/console.png"><img alt="Открыть меню управления сроком и квотой по SSH" src="assets/console.png"></a>
+<a href="connect.html"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 62 ГБ" src="assets/connect.png"></a>
+<a hidden href="demo.html"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
+<a hidden href="console.html"><img alt="Открыть меню управления сроком и квотой по SSH" src="assets/console.png"></a>
 </div>
 <div class="switch" hidden role="group" aria-label="Примеры интерфейса">
 <button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
 </div>
-<figcaption aria-live="polite">Пример с вымышленными данными · нажмите для просмотра</figcaption>
-<nav style="text-align:center" aria-label="Попробовать без установки"><a href="connect.html">Страница клиента</a> · <a href="demo.html">Telegram-бот</a> · <a href="console.html">Консоль</a></nav>
+<figcaption aria-live="polite">Нажмите на изображение, чтобы открыть демо</figcaption>
+<nav class="demos" aria-label="Интерактивные примеры"><a href="connect.html">Страница клиента ↗</a><a href="demo.html">Бот ↗</a><a href="console.html">Консоль ↗</a></nav>
 </figure>
 </div>
 <section id="start">
 <p class="kicker">Быстрый старт</p>
 <h2>С чего начинаете?</h2>
-<p class="intro">Войдите на сервер по SSH от root. Команды загружают стабильную ветку main. Если AZ Hub уже установлен, откройте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md"><u>инструкцию обновления</u></a>.</p>
+<p class="intro">Проверьте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md#системные-требования"><u>системные требования</u></a> и <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md#ограничения-vless"><u>ограничения VLESS</u></a>. Войдите на сервер по SSH от root. Команды загружают стабильную ветку main. Если AZ Hub уже установлен, откройте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md"><u>инструкцию обновления</u></a>.</p>
 <details open>
 <summary>AntiZapret уже установлен</summary>
 <div class="inside"><p>Если портами пользуются другие службы, сначала <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/coexistence.md">проверьте совместимость</a>. Сохраните резервную копию вне VPS. Запустите мастер и выберите нужные компоненты.</p>
@@ -151,7 +153,7 @@ gallery.hidden=false
 gallery.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{
   gallery.querySelectorAll('button').forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
   document.querySelectorAll('.stage a').forEach((link,j)=>link.hidden=i!==j)
-  document.querySelector('figcaption').textContent=['Страница клиента','Карточка бота в макете Telegram','Консоль az-hub'][i]+' · вымышленные данные'
+  document.querySelector('figcaption').textContent=['Страница клиента','Карточка бота в макете Telegram','Консоль az-hub'][i]+' · нажмите, чтобы открыть демо'
 })
 for(const box of document.querySelectorAll('.shell')){
  const btn=box.querySelector('button'),code=box.querySelector('code')

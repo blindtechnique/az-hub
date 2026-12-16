@@ -16,12 +16,16 @@
 
 OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
+**Попробовать без установки** · [Бот](https://blindtechnique.github.io/az-hub/demo.html) · [Консоль](https://blindtechnique.github.io/az-hub/console.html) · [Страница подключения](https://blindtechnique.github.io/az-hub/connect.html)
+
 </div>
 
 > [!IMPORTANT]
 > Это ветка разработки **alpha**. Для рабочего сервера доступна [стабильная версия](https://github.com/blindtechnique/az-hub/tree/main). Перед обновлением сохраните копию вне VPS.
 
 ## Быстрый старт
+
+Перед установкой проверьте [системные требования](docs/installation.md#системные-требования) и [ограничения VLESS](docs/vless.md#ограничения-vless).
 
 Подключитесь к серверу по SSH от `root`. Скопируйте блок для своего случая. Если проект уже есть в `/root/az-hub`, в пунктах 1–3 пропустите установку Git и клонирование.
 
@@ -106,13 +110,11 @@ cd /root/az-hub-migration && bash install.sh --safe-update && awg-doctor
 
 ## Страница подключения, Telegram и консоль
 
-Попробовать без установки · [Страница подключения](https://blindtechnique.github.io/az-hub/connect.html) · [Telegram-бот](https://blindtechnique.github.io/az-hub/demo.html) · [Консоль](https://blindtechnique.github.io/az-hub/console.html)
-
 <p>
-  <img src="docs/assets/connect.png" width="275" alt="Страница подключения с остатком трафика и кнопками импорта">
-  <img src="docs/assets/bot.png" width="275" alt="Пример карточки с квотой, трафиком и подключениями в боте">
+  <a href="https://blindtechnique.github.io/az-hub/connect.html"><img src="docs/assets/connect.png" width="275" alt="Страница подключения с остатком трафика и выбором приложения"></a>
+  <a href="https://blindtechnique.github.io/az-hub/demo.html"><img src="docs/assets/bot.png" width="275" alt="Пример карточки с квотой, трафиком и подключениями в боте"></a>
 </p>
-<img src="docs/assets/console.png" width="565" alt="Консоль az-hub с управлением сроком и общей квотой">
+<a href="https://blindtechnique.github.io/az-hub/console.html"><img src="docs/assets/console.png" width="565" alt="Консоль az-hub с управлением сроком и общей квотой"></a>
 
 Данные вымышлены. Карточка Telegram показана в макете чата.
 
