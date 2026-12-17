@@ -31,6 +31,14 @@ class IsolatedInstall(unittest.TestCase):
             return {p: data for p, data, _ in bot_upgrade.isolated_files(
                 self.dest, self.units, self.edits, self.python)}
 
+    def test_bot_only_carries_complete_doctor(self):
+        files = {path: (data, mode) for path, data, mode in self.edits}
+        for name in ("awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py"):
+            self.assertEqual(files[self.dest / name],
+                             ((ROOT / "overlay/bin" / name).read_bytes(), 0o755))
+        self.assertNotIn(self.dest / ".layer-rev", files)
+        self.assertNotIn(self.dest / "bot.env", files)
+
     def test_bot_only_upgrade_replaces_legacy_worker_dependencies(self):
         # No checkout on sys.path in the child. Model an older layer with
         # stale modules and no router library, without touching live services.

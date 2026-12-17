@@ -53,9 +53,15 @@ async def main(root):
     legacy = {}
 
     def run(cmd, timeout=0):
-        if cmd[-1] in ("backup","stock-backup"):
-            stock = cmd[-1]=="stock-backup"
-            path = root/("backup-test.tar.gz" if stock else "hub-test.tar.gz")
+        if "stock-backup" in cmd or ("hub-backup" in cmd and "backup" in cmd):
+            stock = "stock-backup" in cmd
+            if stock:
+                assert cmd[-2] == "--outgoing"
+                folder = Path(cmd[-1])
+            else:
+                folder = Path(cmd[-1]).parent
+            assert folder.name.startswith("az-outgoing-")
+            path = folder / ("backup-test.tar.gz" if stock else "hub-test.tar.gz")
             with tarfile.open(path,"w:gz") as archive:
                 for name in (("wireguard/key","easyrsa3/pki/ca.crt") if stock else ("hub/page.json","MANIFEST")):
                     archive.addfile(tarfile.TarInfo(name))
@@ -136,7 +142,8 @@ async def main(root):
         card = dict(id=key, name="demo", profiles=[], access=dict(until=int(time.time())+600))
         async def hub(op, *args):
             return dict(clients=[card]) if op == "list" else card
-        async def display(current):
+        async def display(current, *, view="card"):
+            assert view == "card"
             assert current == card
             return "demo", b.kb([b.back("clients:menu")])
         first = len(transport.calls)

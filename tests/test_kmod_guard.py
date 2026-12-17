@@ -13,6 +13,38 @@ sys.path.insert(0, str(ROOT / "overlay/bin"))
 import az_kmod as guard
 
 
+class Reintegration(unittest.TestCase):
+    def test_only_enabled_layers_start_at_boot(self):
+        source = (ROOT / "overlay/bin/awg-reintegrate.sh").read_text()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            script = source.replace("/etc/amnezia/amneziawg", work).replace(
+                "/opt/antizapret-awg", work).replace("/root/antizapret", work)
+            # No real network, systemd or filesystem commands in the test PATH.
+            for name in ("systemctl", "ip", "iptables"):
+                tool = root / name
+                tool.write_text('#!/bin/bash\necho "${0##*/} $*" >> "$LOG"\nexit 1\n')
+                tool.chmod(0o700)
+            log = root / "log"
+            for flag, third in (("0", 1), ("1", 1), ("1", 0), (None, 0)):
+                with self.subTest(layer2=flag, layer3=third):
+                    log.write_text("")
+                    (root / "services.env").write_text(
+                        f"MODE=parallel\nLAYER3={third}\nAZ_IFACE=test-az\nVPN_IFACE=test-vpn\n"
+                        + ("" if flag is None else f"LAYER2={flag}\n"))
+                    subprocess.run(["/bin/bash"], input=script, text=True, capture_output=True,
+                                   env={"PATH": work, "LOG": str(log)}, check=True)
+                    calls = log.read_text()
+                    if flag == "0":
+                        self.assertNotIn("test-", calls)
+                        self.assertNotIn("awg-quick@", calls)
+                    else:
+                        for iface in ("test-az", "test-vpn"):
+                            self.assertIn("systemctl start awg-quick@" + iface, calls)
+                    for iface in ("antizapret-awg3", "vpn-awg3"):
+                        self.assertEqual("systemctl start awg3@" + iface in calls, bool(third))
+
+
 class Guard(unittest.TestCase):
     kernel = "7.0.0-44-generic"
 

@@ -6,12 +6,25 @@ import select
 import subprocess
 import tempfile
 import termios
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class Prompt(unittest.TestCase):
+    def read_frame(self, master, marker):
+        deadline = time.monotonic() + 5
+        frame = bytearray()
+        while marker not in frame and len(frame) < 8192:
+            timeout = max(0, deadline - time.monotonic())
+            self.assertTrue(select.select([master], [], [], timeout)[0])
+            chunk = os.read(master, 8192 - len(frame))
+            self.assertTrue(chunk)
+            frame.extend(chunk)
+        self.assertIn(marker, frame)
+        return frame
+
     def run_prompt(self, keys, expected, rc=0, confirm=True):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
@@ -27,8 +40,7 @@ class Prompt(unittest.TestCase):
                               cwd=ROOT, stdin=slave, stderr=slave, stdout=subprocess.PIPE,
                               start_new_session=True) as proc:
             try:
-                self.assertTrue(select.select([master], [], [], 5)[0])
-                self.assertIn(b"\033[7m", os.read(master, 2048))
+                self.read_frame(master, b"\033[7m")
                 os.write(master, keys.encode())
                 output = proc.communicate(timeout=5)[0]
                 self.assertEqual(proc.returncode, rc)
@@ -56,10 +68,8 @@ class Prompt(unittest.TestCase):
                                       stdout=subprocess.PIPE, start_new_session=True,
                                       env=dict(os.environ, TERM="xterm")) as proc:
                     try:
-                        self.assertTrue(select.select([master], [], [], 5)[0])
-                        frame = os.read(master, 8192)
+                        frame = self.read_frame(master, b"VLESS")
                         self.assertIn(b"AZ Hub", frame)
-                        self.assertIn(b"VLESS", frame)
                         os.write(master, keys)
                         output = proc.communicate(timeout=5)[0]
                         self.assertEqual(proc.returncode, 0)

@@ -222,14 +222,15 @@ def install(args, *, setup_speed=False):
     files[DEST / "components.pyz"] = (bundle["build"](ROOT), 0o600)
     if not AWG.exists() and not (DEST / ".layer-branch").exists():
         files[DEST / ".vless-tools"] = (b"standalone\n", 0o600)
-        if (ROOT / ".git").exists() and shutil.which("git"):
-            def git(*args):
-                return sp.run(["git", "-C", ROOT, *args], capture_output=True, timeout=10).stdout.strip()
-            channel = git("branch", "--show-current")
-            revision = git("rev-parse", "HEAD")
-            if channel in (b"main", b"alpha") and re.fullmatch(b"[0-9a-f]{40}", revision):
-                files[DEST / ".hub-channel"] = (channel + b"\n", 0o600)
-                files[DEST / ".hub-rev"] = (revision + b"\n", 0o600)
+        label = bundle["revision"](ROOT)
+        if label:
+            channel = os.environ.get("AWG_REPO_BRANCH") or bundle["archive_channel"](ROOT)
+            if not channel and (ROOT / ".git").exists():
+                channel = sp.run(["git", "-C", ROOT, "branch", "--show-current"],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+            if channel in ("main", "alpha"):
+                files[DEST / ".hub-channel"] = ((channel + "\n").encode(), 0o600)
+                files[DEST / ".hub-rev"] = (label.splitlines()[0] + b"\n", 0o600)
     for name in ("awg-stats.service", TIMER):
         unit = UNITS / name
         if not unit.exists():

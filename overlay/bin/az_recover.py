@@ -219,6 +219,11 @@ def project_copy(src, dest):
         shutil.copytree(src / name, dest / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv", "bot.env"))
     for name in ("install.sh", "update.sh", "LICENSE", "README.md"):
         shutil.copy2(src / name, dest / name)
+    # Persist the installing tree's identity before reboot, independently of the backup.
+    from component_bundle import revision
+    label = revision(src)
+    if label:
+        (dest / "revision.txt").write_bytes(label)
 
 
 def checkpoint(work, state, **values):

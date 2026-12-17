@@ -218,11 +218,10 @@ def deploy(stack, dest, bindir):
     replace(stack, dest / "awg_obfuscate.py",
             (ROOT / "obfuscation/awg_obfuscate.py").read_bytes(), 0o755)
 
-    if shutil.which("git"):
-        rev = subprocess.run(["git", "-C", ROOT.parent, "rev-parse", "HEAD"],
-                             capture_output=True, text=True)
-        if rev.returncode == 0:
-            replace(stack, dest / ".layer-rev", rev.stdout.encode(), 0o644)
+    from component_bundle import revision
+    label = revision(ROOT.parent)
+    if label:
+        replace(stack, dest / ".layer-rev", label.splitlines()[0] + b"\n", 0o644)
 
 
 def branch_name():

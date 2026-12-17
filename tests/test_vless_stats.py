@@ -288,6 +288,9 @@ class Doctor(unittest.TestCase):
                          "/etc/systemd/system/az-vless.service", "/etc/systemd/system/az-vless-xhttp.socket"):
                 source = source.replace(path, td+"/"+path.split("/")[-1])
             script.write_text(source)
+            helper = ROOT / "overlay/bin/awg-doctor-vless.py"
+            (root / helper.name).write_text(helper.read_text().replace(
+                "/etc/antizapret-vless/", td + "/").replace("/etc/systemd/system/", td + "/"))
             def check(code=0, extra=()):
                 r = subprocess.run(["bash",script,"--json","--strict","--vless-only",*extra],
                                    capture_output=True,text=True,env=dict(os.environ,PATH=td+":"+os.environ["PATH"]))

@@ -29,3 +29,4 @@ patches/base-install.patch text eol=lf whitespace=-blank-at-eol,-space-before-ta
 *.jpg binary
 *.gif binary
 *.ico binary
+overlay/bin/archive-revision.txt export-subst

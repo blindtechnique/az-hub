@@ -603,16 +603,18 @@ PYBOOT
         log "hook самовосстановления добавлен в custom-up.sh"
     fi
     systemctl daemon-reload
-    # зафиксировать текущую ревизию слоя (HEAD форка) — для проверки обновлений.
-    # берём из git-репозитория, откуда запущена установка, или через ls-remote.
-    # ветку запоминаем отдельно: awg-upstream-check сравнивает ревизию именно
-    # с ней, иначе установка с beta вечно «отставала» бы от main
-    local branch; branch="$(git -C "$OVERLAY/.." rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    [ -n "$branch" ] && [ "$branch" != HEAD ] || branch="${AWG_REPO_BRANCH:-alpha}"
-    echo "$branch" > "$DEST/.layer-branch"
-    ( rev="$(git -C "$OVERLAY/.." rev-parse --short=12 HEAD 2>/dev/null)"
-      [ -z "$rev" ] && rev="$(git ls-remote https://github.com/blindtechnique/az-hub.git "refs/heads/$branch" 2>/dev/null | cut -c1-12)"
-      [ -n "$rev" ] && echo "$rev" > "$DEST/.layer-rev" ) 2>/dev/null || true
+    # Only the local checkout or the packaged revision identifies the installed code.
+    local branch rev
+    branch="${AWG_REPO_BRANCH:-}"
+    if [ -z "$branch" ] && [ -e "$OVERLAY/../.git" ]; then
+        branch="$(git -C "$OVERLAY/.." branch --show-current 2>/dev/null || true)"
+    fi
+    if [ -z "$branch" ]; then
+        branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --archive-channel)"
+    fi
+    echo "${branch:-alpha}" > "$DEST/.layer-branch"
+    rev="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --revision)"
+    printf '%s\n' "$rev" > "$DEST/.layer-rev"
     systemctl enable awg-reintegrate.service 2>/dev/null || true
 }
 

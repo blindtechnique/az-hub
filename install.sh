@@ -160,6 +160,7 @@ REPO_URL="https://github.com/blindtechnique/az-hub"
 # An explicit channel wins. Keep the installed channel on subsequent updates.
 REPO_BRANCH="${AWG_REPO_BRANCH:-}"
 # Direct execution from a local checkout should follow that checkout.
+checkout=""
 if [[ -z "$REPO_BRANCH" && -f "${BASH_SOURCE[0]:-}" ]]; then
     checkout="$(dirname "${BASH_SOURCE[0]}")"
     if [[ -e "$checkout/.git" ]]; then
@@ -168,6 +169,10 @@ if [[ -z "$REPO_BRANCH" && -f "${BASH_SOURCE[0]:-}" ]]; then
 fi
 if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
     REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
+fi
+if [[ -z "$REPO_BRANCH" && -n "${checkout:-}" && ! -e "$checkout/.git" &&
+      -f "$checkout/overlay/bin/archive-revision.txt" && -f "$checkout/overlay/bin/component_bundle.py" ]]; then
+    REPO_BRANCH="$(python3 -IB "$checkout/overlay/bin/component_bundle.py" --archive-channel 2>/dev/null || true)"
 fi
 REPO_BRANCH="${REPO_BRANCH:-alpha}"
 [[ "$REPO_BRANCH" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || exit 2
@@ -434,6 +439,7 @@ install_base() {
     elif systemctl is-active --quiet ssh.service; then ssh_unit=ssh.service
     fi
     local result=0
+    install -Dm755 "$REPO_DIR/overlay/bin/az_base_download.py" "$tmp/az-list-bin/curl" || return 1
     python3 -B "$REPO_DIR/overlay/bin/base_network.py" apply "$network_plan" || return 2
     AZ_BASE_SOURCE="$tmp" bash "$tmp/setup.sh" || result=$?
     if [[ -n "$ssh_unit" ]] && ! systemctl is-active --quiet ssh.socket ssh.service; then

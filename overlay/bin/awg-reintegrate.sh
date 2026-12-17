@@ -55,15 +55,19 @@ fi
 # 3. наши awg-quick@ должны быть подняты И быть типа amneziawg. Проверяем ТИП
 #    интерфейса напрямую (ip -d link), а не systemd-состояние: интерфейс с тем же
 #    именем мог создать кто-то другой (тип wireguard), и тогда awg show пустой.
-for i in "$AZ_IFACE" "$VPN_IFACE"; do
-    systemctl enable "awg-quick@$i" 2>/dev/null || true
-    if ! ip -d link show "$i" 2>/dev/null | grep -q amneziawg; then
-        systemctl stop "awg-quick@$i" 2>/dev/null || true
-        ip link del "$i" 2>/dev/null || true     # снести любой (в т.ч. wireguard) интерфейс
-        systemctl start "awg-quick@$i" 2>/dev/null && log "поднят awg-quick@$i (amneziawg)" \
-            || log "не удалось поднять awg-quick@$i"
-    fi
-done
+# Имена 2.0 остаются в services.env и при установке только 3.x.
+# В старых установках до появления LAYER2 слой 2.0 был единственным.
+if [ "${LAYER2:-1}" = 1 ]; then
+    for i in "$AZ_IFACE" "$VPN_IFACE"; do
+        systemctl enable "awg-quick@$i" 2>/dev/null || true
+        if ! ip -d link show "$i" 2>/dev/null | grep -q amneziawg; then
+            systemctl stop "awg-quick@$i" 2>/dev/null || true
+            ip link del "$i" 2>/dev/null || true
+            systemctl start "awg-quick@$i" 2>/dev/null && log "поднят awg-quick@$i (amneziawg)" \
+                || log "не удалось поднять awg-quick@$i"
+        fi
+    done
+fi
 
 # 3б. слой 3.0: юниты awg3@ (userspace amneziawg-go). Тип интерфейса тут НЕ
 #     проверяем через `ip -d link | grep amneziawg` — userspace-датапас поднимает
@@ -87,6 +91,7 @@ fi
 [ -x "$DEST/awg-knot-view.sh" ] && "$DEST/awg-knot-view.sh" 2>/dev/null || true
 
 # ═══ LEGACY-ветки для немигрированных установок (до install.sh --migrate) ═════
+[ "${LAYER2:-1}" = 1 ] || exit 0
 
 # replace: ванильный wg-quick@ мог быть заново включён setup.sh — душим
 # (иначе конфликт за порты 51443/51080 с нашим AmneziaWG)
