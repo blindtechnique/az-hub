@@ -31,6 +31,42 @@ class IsolatedInstall(unittest.TestCase):
             return {p: data for p, data, _ in bot_upgrade.isolated_files(
                 self.dest, self.units, self.edits, self.python)}
 
+    def install_bot(self, failure=None):
+        from io import StringIO
+        with patch.object(sys, "stdin", StringIO("123456:offline\n42,43\n")), \
+                patch.object(runtime, "prepare", return_value=self.python), \
+                patch.object(runtime, "account"), \
+                patch.object(runtime, "verify_frontend", side_effect=failure), \
+                patch("component_bundle.build", return_value=b"fixture"), \
+                patch("parallel31.run", return_value=SimpleNamespace(returncode=1)), \
+                patch("az_bot_envs.collect"):
+            bot_upgrade.install(self.dest, self.units, "alpha")
+
+    def test_first_bot_after_no_bot_and_retry(self):
+        folder = self.dest / "bot"
+        self.assertFalse(folder.exists())
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.install_bot(ValueError("stale"))
+        self.assertFalse(folder.exists())
+        self.assertFalse((self.dest / "bot.env").exists())
+        self.assertFalse((self.units / "awg-bot.service").exists())
+        self.install_bot()
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((folder / "awg_bot.py").read_bytes(), (ROOT / "bot/awg_bot.py").read_bytes())
+
+    def test_first_bot_preserves_existing_directory_and_rejects_symlink(self):
+        folder = self.dest / "bot"
+        folder.symlink_to(self.units, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "пути"):
+            self.install_bot()
+        self.assertFalse((self.units / "awg_bot.py").exists())
+        folder.unlink()
+        folder.mkdir()
+        (folder / "extra").write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.install_bot(ValueError("stale"))
+        self.assertEqual((folder / "extra").read_bytes(), b"keep")
+
     def test_bot_only_carries_complete_doctor(self):
         files = {path: (data, mode) for path, data, mode in self.edits}
         for name in ("awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py"):

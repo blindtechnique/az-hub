@@ -151,7 +151,13 @@ async function check(browser){
     await block.getByText('Скопировано').waitFor();
     assert.equal(copied.at(-1),await block.locator('code').textContent());
   }
-  assert.equal(copied.length,5);
+  const readme=require('node:fs').readFileSync(path.join(docs,'../README.md'),'utf8').replace(/\r\n/g,'\n');
+  const quickStart=readme.split(/^### 1\. AntiZapret уже установлен$/m)[1].split(/^## /m)[0];
+  const expected=[...quickStart.matchAll(/^```bash\n([\s\S]*?)\n```$/gm)]
+    .map(([,command])=>command.replace(/^git clone --branch (alpha|beta) /m,'git clone --branch main '));
+  assert(expected.some(cmd=>cmd.includes('--update --plan')));
+  assert(expected.some(cmd=>cmd.includes('--safe-update')));
+  assert.deepEqual(copied,expected,'Pages commands must match the stable quick start');
   assert.deepEqual(errors,[]);
   console.log('OK: bot, console, connection page, router grants and gallery');
 }

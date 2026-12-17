@@ -208,6 +208,11 @@ def install(dest, units, branch):
         config = assign(config, "AWG_INSTALL_SH_URL", OFFICIAL + branch + "/install.sh")
     edits.append((env, config.encode(), 0o600))
     with ExitStack() as stack:
+        # A layer installed with --no-bot has no directory for the first atomic write.
+        bot_dir = dest / "bot"
+        if not bot_dir.exists():
+            bot_dir.mkdir(mode=0o700)
+            stack.callback(bot_dir.rmdir)
         apply(edits, stack, replace, run, enable=True)
         stack.pop_all()
     import az_bot_envs
