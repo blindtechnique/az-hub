@@ -9,6 +9,7 @@ Use an IPv4-accessible server with SSH and a working provider console. Ubuntu 24
 ## AntiZapret is already installed
 
 ```bash
+apt-get update && apt-get install -y git &&
 git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh
 ```
@@ -20,6 +21,7 @@ Review the components and port changes before accepting. A service restart may i
 The base installation changes networking and disables IPv6. It cannot be fully rolled back automatically. Check IPv4 SSH access and the provider console first.
 
 ```bash
+apt-get update && apt-get install -y git &&
 git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --install-base
 ```
