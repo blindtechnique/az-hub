@@ -307,7 +307,8 @@ class Independent(unittest.TestCase):
                      "awg-expire.service", "awg-expire.timer"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy(ROOT.parent / "patches/kmod-udp-tunnel-sig.py",repo / "patches")
+        for name in ("kmod-udp-tunnel-sig.py", "base-install.patch"):
+            shutil.copy(ROOT.parent / "patches" / name, repo / "patches")
         (self.d / "up.sh").touch()
         shutil.copyfile(ROOT.parent / "update.sh", repo / "update.sh")
         installer = repo / "install.sh"
