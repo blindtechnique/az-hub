@@ -21,8 +21,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 </div>
 
-> [!IMPORTANT]
-> Это ветка разработки **alpha**. Для рабочего сервера доступна [стабильная версия](https://github.com/blindtechnique/az-hub/tree/main). Перед обновлением сохраните копию вне VPS.
+> Перед обновлением действующего сервера сохраните резервную копию вне VPS.
 
 ## Быстрый старт
 
@@ -38,7 +37,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh
 ```
 
@@ -48,7 +47,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git python3 &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --check-base
 ```
 
@@ -68,7 +67,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --recover
 ```
 
