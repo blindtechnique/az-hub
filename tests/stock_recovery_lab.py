@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import os
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -82,8 +83,7 @@ def lab(root, script):
             (root/"setup.sh").write_bytes(setup)
             sp.run(["git","apply",ROOT/"patches/base-install.patch"],cwd=root,check=True)
             lines = (root/"setup.sh").read_text().splitlines()
-            start = lines.index("if [[ -e /root/backup*.tar.gz ]]; then")
-            end = lines.index("rm -rf /root/custom", start+10)
+            start = next(i for i,s in enumerate(lines) if "AZ_BASE_IMPORT" in s)
             perms = next(i for i,s in enumerate(lines) if s.startswith("find ") and "chmod 644" in s)
             stage = root/"tmp/source/stage/setup"
             (stage/"etc/openvpn/server/scripts").mkdir(parents=True)
@@ -93,10 +93,15 @@ def lab(root, script):
             with tempfile.TemporaryDirectory() as private:
                 plain = az_stock.open_stock(sealed, Path(private), "native-lab-password")
                 az_recover.private_copy(plain,received)
-            script_part = lines[start:end+1]+lines[perms:lines.index("unset stage_etc")+1]
-            sp.run(["chroot",root,"/bin/bash","-ec","cd /root\nAZ_BASE_SOURCE=/tmp/source\n"+
+            for name in ("overlay/bin", "vless"):
+                shutil.copytree(ROOT/name, root/"project"/name, ignore=shutil.ignore_patterns("__pycache__", ".venv"))
+            script_part = [lines[start]]+lines[perms:lines.index("unset stage_etc")+1]
+            sp.run(["chroot",root,"/bin/bash","-ec","cd /root\nAZ_BASE_SOURCE=/tmp/source\n"
+                    "AZ_BASE_IMPORT=/project/overlay/bin/az_base_install.py\n"
+                    'AZ_BASE_ARCHIVE=$(python3 -B "$AZ_BASE_IMPORT" preview)\n'+
                     "\n".join(script_part)],check=True)
-            assert not received.exists()
+            assert az_stock.checksum(received)==digest
+            received.unlink()
             assert all((stage/name).read_text()=="original" for name in fixtures)
             with tempfile.TemporaryDirectory() as private:
                 plain = az_stock.open_stock(sealed, Path(private), "native-lab-password")

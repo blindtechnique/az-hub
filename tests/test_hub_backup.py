@@ -246,6 +246,52 @@ class Cases(unittest.TestCase):
         with patch("builtins.input", side_effect=[args[1], args[3]]):
             r.main(r.options(["--plan", "--manual"]), root)
 
+    def test_native_install_preserves_source_requires_complete_restore(self):
+        import az_base_install as installer
+        self.page(self.a)
+        root, native, _ = self.recovery_pair()
+        expected = installer.preview(root)
+        self.assertEqual(expected, backup.digest(native))
+        target = root/"staging"
+        target.mkdir()
+        installer.stage(root, expected, target)
+        for name in (installer.base.CLIENT, installer.base.AZ+"setup", installer.base.AZ+"up.sh"):
+            (target/name).parent.mkdir(parents=True, exist_ok=True)
+            (target/name).write_text("installed")
+        restored = target/"root"/native.name
+        restored.write_bytes(native.read_bytes())
+        key = target/"etc/wireguard/key"
+        key.write_bytes(b"unexpected")
+        with self.assertRaises(ValueError):
+            installer.finish(target, expected)
+        self.assertFalse((target/installer.base.RECEIPT).exists())
+        key.write_bytes(b"wireguard/key")
+        installer.finish(target, expected)
+        self.assertTrue((target/installer.base.RECEIPT).is_file())
+        self.assertEqual(backup.digest(restored), expected)
+        self.assertEqual(backup.digest(native), expected)
+
+    def test_native_install_refuses_ambiguous_or_replaced_archive(self):
+        import az_base_install as installer
+        self.page(self.a)
+        root, native, _ = self.recovery_pair()
+        expected = installer.preview(root)
+        extra = native.with_name("backup-extra.tar.gz")
+        extra.write_bytes(b"broken")
+        with self.assertRaises(ValueError):
+            installer.preview(root)
+        native.unlink()
+        with self.assertRaises(ValueError):
+            installer.stage(root, expected, root)
+        self.assertEqual(extra.read_bytes(), b"broken")
+        extra.unlink()
+        self.assertEqual(installer.preview(root), "none")
+        with self.assertRaises(ValueError):
+            installer.stage(root, expected, root)
+        for name in ("custom/client.sh", "wireguard/../key", "config/name.sh"):
+            with self.assertRaises(ValueError):
+                installer.destination(name)
+
     def test_interrupted_encrypted_base_install(self):
         import az_recover as r
         root = self.root

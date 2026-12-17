@@ -22,6 +22,7 @@ WATCH = "az-hub-base-recover.service"
 WORKER = "az-hub-base-update"
 BIN = HOME / "az_base_update.py"
 AZ = "root/antizapret/"
+RECEIPT = AZ + ".az-hub-managed"
 DNS = "etc/knot-resolver/kresd.conf"
 UNIT = "etc/systemd/system/antizapret.service"
 WATCHDOG, CLIENT, PARSE, UPDATE = (AZ+k+".sh" for k in ("watchdog", "client", "parse", "update"))
@@ -178,7 +179,30 @@ def protected(root):
     return {key: snapshot(root/key)[1] for key in paths}
 
 
+def identity(root):
+    directory = root/AZ
+    info = directory.lstat()
+    check(directory.resolve() == directory and stat.S_ISDIR(info.st_mode)
+          and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+          "Проверьте владельца и права каталога AntiZapret.")
+    return f"AZ Hub v1 {info.st_ino} ".encode()
+
+
+def register(root, origin):
+    check(origin in ("install", "adopt"))
+    check(read(root/CLIENT) and read(root/AZ/"setup"), "Установка AntiZapret не завершена.")
+    atomic(root/RECEIPT, identity(root) + origin.encode() + b"\n")
+
+
 def inspect(root):
+    marker = read(root/RECEIPT)
+    check(marker and marker in (identity(root)+b"install\n", identity(root)+b"adopt\n"),
+          "AntiZapret вне управления AZ Hub. Проверка версий и обновление списков доступны. "
+          "Владелец сервера может проверить и принять базу через az-hub --base-update adopt.")
+    return _review(root)
+
+
+def _review(root):
     import az_setup_runner as review
     keep = protected(root)
     check(keep[AZ+"setup"][0], "Файл настроек AntiZapret не найден.")
@@ -538,6 +562,29 @@ def worker(root, args):
                 guard(root, False)
 
 
+def adopt(root):
+    check(os.geteuid() == 0 and sys.stdin.isatty(), "Нужны root и интерактивный терминал.")
+    check(not (root/STATE/"pending.json").exists(), "Сначала завершите восстановление AntiZapret.")
+    current = identity(root)
+    marker = read(root/RECEIPT)
+    if marker in (current+b"install\n", current+b"adopt\n"):
+        print("AntiZapret уже под управлением AZ Hub.")
+        return
+    review = _review(root)
+    print("\n".join(review[1][:4]))
+    print("Разрешить обновления кода AntiZapret через AZ Hub владельцу и суперадминам. "
+          "Сейчас код и настройки базы останутся прежними.")
+    started = time.monotonic()
+    check(input("Для подтверждения введите ПРИНЯТЬ · ").strip() == "ПРИНЯТЬ", "Отменено.")
+    with (root/"run/az-hub-components.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(time.monotonic()-started <= 120 and not (root/STATE/"pending.json").exists()
+              and current == identity(root) and marker == read(root/RECEIPT) and _review(root) == review,
+              "План устарел или база изменилась. Повторите проверку.")
+        register(root, "adopt")
+    print("AntiZapret принят под управление AZ Hub. Обновление запускается отдельно.")
+
+
 def cli(root, action):
     if action == "status":
         print(status(root))
@@ -548,6 +595,8 @@ def cli(root, action):
         return
     check(not (root/STATE/"pending.json").exists(), "Проверьте az-hub --base-update status.")
     print(ROUTE_WARNING)
+    if action == "adopt":
+        return adopt(root)
     stamp, lines = inspect(root)[:2]
     print("\n".join(lines))
     if action == "apply" and stamp:

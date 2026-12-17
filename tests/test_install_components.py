@@ -180,6 +180,7 @@ main
     def test_base_requires_both_confirmations_before_packages(self):
         guard = self.root / "overlay/bin/base_network.py"
         guard.parent.mkdir(parents=True, exist_ok=True)
+        guard.with_name("az_base_install.py").write_text("print('none')\n")
         guard.write_text("import sys\nassert sys.stdin.isatty() and sys.argv[1:] == ['preview']\nprint('a'*64)\n")
         script = self.root / "install.sh"
         script.write_text(script.read_text().removesuffix("main\n") + """

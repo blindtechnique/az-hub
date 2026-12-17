@@ -426,6 +426,23 @@ class ArchiveService(unittest.TestCase):
             self.exchange(42,"apply","hub",token=token,blobs=blobs)
         self.assertEqual(sum("--apply" in cmd for cmd in self.commands),1)
 
+    def test_approval_policy_changed_during_restore_recheck(self):
+        import az_approval
+        (self.root / "etc").mkdir(exist_ok=True)
+        blobs = dict(hub=b"first")
+        ticket = self.exchange(42, "plan", "hub", blobs=blobs)["confirm"]
+
+        def recheck(*args, **kwargs):
+            result = self.run_command(*args, **kwargs)
+            az_approval.cli(self.root, "on")
+            return result
+
+        with patch.object(worker, "run", side_effect=recheck), self.assertRaises(PermissionError):
+            self.exchange(42, "apply", "hub", token=ticket, blobs=blobs)
+        self.assertFalse(any("--apply" in cmd for cmd in self.commands))
+        with self.assertRaises((ValueError, OSError)):
+            self.exchange(42, "apply", "hub", token=ticket, blobs=blobs)
+
     def test_restored_manager_needs_new_plan(self):
         blobs = dict(hub=b"first")
         token = self.exchange(44, "plan", "hub", blobs=blobs)["confirm"]

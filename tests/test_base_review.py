@@ -363,12 +363,40 @@ class Transaction(unittest.TestCase):
         profile.write_text("DNS = 10.29.8.1\nAllowedIPs = 0.0.0.0/0\n")
         self.base.client_dns(self.root, resolver, copy)
 
+    def test_management_requires_confirmation_and_fresh_review(self):
+        base = self.base
+        (self.state/"pending.json").unlink()
+        (self.root/"run").mkdir()
+        (self.root/base.AZ/"setup").write_text("setup")
+        receipt = self.root/base.RECEIPT
+        with patch.object(base, "_review") as review:
+            self.assertIsNone(base.plan(self.root)[0])
+            review.assert_not_called()
+        with patch.object(base.os, "geteuid", return_value=0), patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(base, "identity", return_value=b"installation "), patch.object(base, "_review") as review, \
+                patch("builtins.input", side_effect=["нет", "ПРИНЯТЬ"]), patch("builtins.print"):
+            review.side_effect = [("plan", []), ("plan", []), ("changed", [])]
+            with self.assertRaisesRegex(base.Stop, "Отменено"):
+                base.cli(self.root, "adopt")
+            with self.assertRaisesRegex(base.Stop, "устарел"):
+                base.cli(self.root, "adopt")
+        self.assertFalse(receipt.exists())
+        base.register(self.root, "install")
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        (self.root/base.AZ).rename(self.root/"old")
+        receipt.parent.mkdir()
+        receipt.write_bytes((self.root/"old"/receipt.name).read_bytes())
+        self.assertIn("adopt", base.plan(self.root)[1][0])
+        receipt.write_bytes(b"invalid")
+        self.assertIsNone(base.plan(self.root)[0])
+
     def test_setup_mismatch_stops_before_download(self):
         setup = self.root/self.base.AZ/"setup"
         setup.write_text("ALTERNATIVE_CLIENT_IP=y\nALTERNATIVE_FAKE_IP=n\nWARP_MTU=1320\n")
         saved = self.root/"etc/amnezia/amneziawg/services.env"
         saved.parent.mkdir(parents=True)
         saved.write_text("BASE_ALTERNATIVE_CLIENT_IP=n\n")
+        self.base.register(self.root, "install")
         with self.assertRaisesRegex(ValueError, "Подсети"):
             self.base.inspect(self.root)
 

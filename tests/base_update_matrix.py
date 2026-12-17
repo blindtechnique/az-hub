@@ -64,6 +64,15 @@ def run(root, client, fake, warp, old, new, revoke=False):
     (root/"run").mkdir()
     (root/"var/lib").mkdir()
     (root/"etc/systemd/system").mkdir(parents=True, exist_ok=True)
+    stamp, lines = base.plan(root)
+    assert stamp is None and "adopt" in lines[0]
+    if revoke and base.os.geteuid() == 0:
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", return_value="ПРИНЯТЬ"), patch("builtins.print"):
+                base.cli(root, "adopt")
+        assert (root/base.RECEIPT).read_bytes().endswith(b"adopt\n")
+    else:
+        base.register(root, "install")
     before = base.inspect(root)
     assert before[0] and len(before[4]) >= 6
     assert "opt/antizapret-awg/clients/antizapret3/test.conf" in before[4]

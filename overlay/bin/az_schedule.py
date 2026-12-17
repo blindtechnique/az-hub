@@ -300,7 +300,7 @@ def main(argv, root=Path("/")):
         program = (["-IB", str(here / "az_uninstall.py")] if (here / "az_uninstall.py").is_file()
                    else ["-IB", str(here / "components.pyz"), "uninstall"])
         os.execv("/usr/bin/python3", ["python3", *program, *argv[1:]])
-    options.add_argument("--base-update", choices=("plan", "apply", "status", "recover"),
+    options.add_argument("--base-update", choices=("adopt", "plan", "apply", "status", "recover"),
                          help="Обновление AntiZapret с резервной копией и восстановлением")
     options.add_argument("--check-base-update", action="store_true", help="Проверить код AntiZapret без установки")
     options.add_argument("--approval", help="Подтверждения ролей и восстановления · on | off | status | номер запроса")

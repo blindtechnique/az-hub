@@ -91,6 +91,7 @@ def build(root, installed=""):
             "install.sh",
             "update.sh",
             "patches/antizapret-awg-integration.sh",
+            "patches/base-install.patch",
             "patches/kmod-udp-tunnel-sig.py",
             "bot/awg-expire.service",
             "bot/awg-expire.timer",

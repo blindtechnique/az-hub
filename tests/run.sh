@@ -74,6 +74,7 @@ head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
 run "AZ Hub: очистка окружений бота" "$PY" tests/test_bot_envs.py
 run "AZ Hub: установка изолированного бота" "$PY" tests/test_bot_installation.py
+run "AZ Hub: журнал этапов восстановления" "$PY" tests/test_recovery_progress.py
 run "Безопасная установка бота и DKMS" "$PY" tests/test_security122.py
 run "AWG 2.0 при смене ядра" "$PY" tests/test_kmod_guard.py
 run "Ввод в мастере через терминал" "$PY" tests/test_prompt.py

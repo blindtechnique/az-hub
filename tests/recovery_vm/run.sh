@@ -46,7 +46,7 @@ reboot_vm() {
     done
     return 1
 }
-guest() { echo "$node: $1"; remote "bash /root/project/tests/recovery_vm/guest.sh $1"; }
+guest() { remote "python3 -IB /root/project/tests/recovery_vm/progress.py $node $1"; }
 for node in source destination; do
     if [[ $node == source ]]; then port=22651; else port=22652; fi
     printf '#cloud-config\ndisable_root: false\nssh_pwauth: false\nusers:\n  - name: root\n    ssh_authorized_keys:\n      - %s\n' "$(cat identity.pub)" > user-data

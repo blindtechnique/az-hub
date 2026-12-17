@@ -105,6 +105,7 @@ az-hub
 | Проверить план восстановления AWG | `awg-backup restore "$ARCHIVE" --plan` |
 | Сохранить состояние VLESS | `az-vless backup "/root/vless-$(date +%Y%m%d-%H%M%S).json"` |
 | Проверить изменения кода AntiZapret на GitHub | `az-hub --check-base-update` |
+| Проверить существующую базу и принять под управление AZ Hub (root, с подтверждением) | `az-hub --base-update adopt` |
 | Посмотреть [план обновления базы](update.md#безопасное-обновление-antizapret) | `az-hub --base-update plan` |
 | Обновить базу с подтверждением и двумя архивами | `az-hub --base-update apply` |
 | Узнать результат и путь к архивам | `az-hub --base-update status` |

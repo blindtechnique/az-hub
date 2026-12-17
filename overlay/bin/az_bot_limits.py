@@ -151,6 +151,10 @@ def confirmed(
         def authorize() -> None:
             if time.monotonic() >= record["deadline"] or grant(root, actor) != record["epoch"]:
                 raise PermissionError
+            # A role write can wait for SQLite and a restore can rebuild its
+            # plan. The owner may have changed the CLI policy in the meantime.
+            if namespace in az_approval.SCOPES:
+                az_approval.check(root, record)
 
         import az_audit
         name = request.get("op", request.get("action"))

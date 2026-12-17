@@ -69,6 +69,22 @@ class Administration(unittest.TestCase):
         service.az_schedule.main(["--approval","off"], self.root)
         self.assertNotIn("approval", self.call(42,"demote",43))
 
+    def test_require_console_approval_if_policy_changes_before_role_write(self):
+        import az_approval
+        (self.root / "etc").mkdir(exist_ok=True)
+        ticket = self.call(42, "promote", 43)["confirm"]
+        original = service.az_schedule.Schedules.clear_server_notices
+
+        def enable_approval(*args):
+            original(*args)
+            az_approval.cli(self.root, "on")
+
+        with patch.object(service.az_schedule.Schedules, "clear_server_notices",
+                          staticmethod(enable_approval)), self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, ticket)
+        self.assertEqual(self.call(42, "roster")["managers"], [42, 44])
+        self.assertIn("approval", self.call(42, "promote", 43))
+
     def test_kernel_alert_before_reboot_and_no_false_recovery(self):
         src = service.sources
         current = src.os.uname().release

@@ -37,4 +37,7 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now lab-outside
-curl --retry 4 --retry-connrefused -fsS --noproxy '*' --max-time 5 https://web.lab.test/
+curl --retry 4 --retry-connrefused -fs --noproxy '*' --max-time 5 -o /dev/null https://web.lab.test/ || {
+    rc=$?; echo "Lab HTTPS origin unavailable (curl $rc)" >&2; exit "$rc"
+}
+echo "Lab HTTPS origin ready"

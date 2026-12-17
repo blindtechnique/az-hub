@@ -398,7 +398,13 @@ install_base() {
         log "Для проверки сети нужен Python 3. Установите его через apt-get install python3 и повторите --install-base."
         return 2
     }
-    local network_plan
+    local network_plan archive importer="$REPO_DIR/overlay/bin/az_base_install.py"
+    archive="$(python3 -B "$importer" preview)" || return 2
+    if [[ "$archive" != none ]]; then
+        [[ "$archive" =~ ^[0-9a-f]{64}$ ]] || return 2
+        log "Найден штатный архив AntiZapret. Будут восстановлены ключи, клиенты, списки и пользовательские скрипты."
+        log "Используйте только доверенную копию. Выберите прежние подсети, DNS и порты. Архив останется в /root."
+    fi
     network_plan="$(python3 -B "$REPO_DIR/overlay/bin/base_network.py" preview)" || return 2
     if [[ "$network_plan" != unchanged ]]; then
         [[ "$network_plan" =~ ^[0-9a-f]{64}$ ]] || return 2
@@ -441,11 +447,12 @@ install_base() {
     local result=0
     install -Dm755 "$REPO_DIR/overlay/bin/az_base_download.py" "$tmp/az-list-bin/curl" || return 1
     python3 -B "$REPO_DIR/overlay/bin/base_network.py" apply "$network_plan" || return 2
-    AZ_BASE_SOURCE="$tmp" bash "$tmp/setup.sh" || result=$?
+    AZ_BASE_SOURCE="$tmp" AZ_BASE_IMPORT="$importer" AZ_BASE_ARCHIVE="$archive" bash "$tmp/setup.sh" || result=$?
     if [[ -n "$ssh_unit" ]] && ! systemctl is-active --quiet ssh.socket ssh.service; then
         systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }
     fi
     (( result == 0 )) || return "$result"
+    python3 -B "$importer" finish "$archive" || return 1
     report_stage base ok
     local extra_list=/root/antizapret/download/antifilter-download-domain.txt
     if [ -e "$extra_list.tmp" ] && [ ! -s "$extra_list" ]; then
