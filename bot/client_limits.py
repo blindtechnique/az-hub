@@ -5,6 +5,7 @@ import secrets
 import time
 
 from bot_keyboard import back, kb
+from message_format import heading
 from client_card import access_reason, access_text, budget_text, card_access, deletion_date, hub_profile, speed_text
 
 
@@ -30,7 +31,7 @@ def access_summary(plan):
     reason = access_reason(rule, time.time())
     lines = ["<b>Изменить доступ всей карточки?</b>",
              "Профилей вместе с устройствами — " + str(len(plan["profiles"])),
-             "Срок — " + access_text(rule),
+             "📅 " + access_text(rule),
              "Ручная пауза — " + ("включена" if rule["paused"] else "выключена")]
     if reason or plan.get("closed"):
         lines.append("Доступ закрыт по общему правилу.")
@@ -63,7 +64,7 @@ def mode_menu(card):
     key = card["id"]
     rule = card.get("access", {})
     disabled = rule.get("disabled_modes", [])
-    lines = [f"🔐 <b>Режимы доступа · {html.escape(card['name'][:120])}</b>", ""]
+    lines = [heading("🔐", "Режимы доступа", card["name"][:120]), ""]
     rows = []
     for mode, label in MODES.items():
         on = mode not in disabled
@@ -135,7 +136,7 @@ async def typed_value(text, data, state, call):
 async def menu(op, key, arg, card, *, state, input_state, call):
     if op == "speed":
         if card.get("speed_unavailable"):
-            return ("<b>Скорость · " + html.escape(card["name"][:120]) + "</b>\n\n"
+            return (heading("🚦", "Скорость", card["name"][:120]) + "\n\n"
                     + html.escape(card["speed_unavailable"])
                     + "\n\nДля общего лимита нужны все протоколы клиента.",
                     kb([[("🔄 Проверить снова", "hub:speed:"+key)], back("hub:card:"+key)]))
@@ -150,7 +151,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
         if arg:
             return await plan(op, key, arg, state, call)
         normal = card.get("normal_speed",card["speed"])
-        body = ("<b>" + html.escape(card["name"][:120]) + "</b>\n" + speed_text(normal)
+        body = (heading("🚦", "Скорость", card["name"][:120]) + "\n\n" + speed_text(normal)
                 + "\n\nСкорость делится между всеми протоколами и устройствами клиента.")
         rows = [[(n + " Мбит/с", prefix+n) for n in ("5","10","20")],
                 [("Своя скорость", prefix+"custom")]]
@@ -192,7 +193,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
             return question + " Например, 12,5.", kb([back(f"hub:budget:{key}")])
         if arg:
             return await plan(op, key, arg, state, call)
-        body = ("<b>" + html.escape(card["name"][:120]) + "</b>\n" + budget_text(quota)
+        body = (heading("📦", "Квота", card["name"][:120]) + "\n\n" + budget_text(quota)
                 +"\n\nОдна квота на все устройства и протоколы. Считаются оба направления через сервер. "
                  "Первый отсчёт начинается при включении. Продление и смена лимита сохраняют расход. "
                  "При отключённом лимите счётчик квоты стоит. Возможен перерасход между опросами.")
@@ -217,8 +218,13 @@ async def menu(op, key, arg, card, *, state, input_state, call):
     rule = card.get("access", {})
     prefix = "hub:access:" + key + ":"
     toggle = ("▶️ Снять паузу", prefix+"resume") if rule.get("paused") else ("⏸ Приостановить", prefix+"pause")
-    body = ("<b>" + html.escape(card["name"][:120]) + "</b> · " + access_text(rule)
-            + "\n" + (access_reason(rule, time.time()) or ("Общая квота исчерпана" if (card.get("budget",{}).get("exhausted") and not card["budget"].get("slowed")) else "Общей блокировки нет"))
+    reason = access_reason(rule, time.time())
+    budget = card.get("budget", {})
+    if not reason and budget.get("exhausted") and not budget.get("slowed"):
+        reason = "общая квота исчерпана"
+    status = "⏸ Доступ приостановлен · " + reason if reason else "🟢 Общей блокировки нет"
+    body = (heading("📅", "Доступ и срок", card["name"][:120]) + "\n\n" + access_text(rule)
+            + "\n" + status
             + "\n\nДля всех протоколов и устройств. Дни добавляются к оставшемуся сроку "
               "или отсчитываются с текущего момента. Продление сохраняет ручную паузу. "
               "Отдельные ограничения профилей остаются в силе.")

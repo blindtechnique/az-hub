@@ -86,7 +86,7 @@ backup|growth)
     # The VLESS sync timer must stay active while enforcing access. A periodic
     # writer can briefly hold the shared lock between the sample and backup.
     for attempt in {1..5}; do
-        if bash install.sh --backup >/root/bundle.log 2>/root/bundle.err; then break; else rc=$?; fi
+        if BACKUP_PASS=local-fixture-150 bash install.sh --backup >/root/bundle.log 2>/root/bundle.err; then break; else rc=$?; fi
         if ((attempt == 5)) || ! grep -Fxq 'Идёт другая операция. Повторите позже.' /root/bundle.err; then
             cat /root/bundle.err >&2
             exit "$rc"
@@ -95,7 +95,7 @@ backup|growth)
     done
     folder=$(tail -1 /root/bundle.log)
     [[ $folder == /var/backups/az-hub/* ]]
-    (cd "$folder"; tar cf /root/bundle.tar backup-*.tar.gz hub-*.tar.gz restore.txt)
+    (cd "$folder"; tar cf /root/bundle.tar backup-*.tar.gz.enc hub-*.tar.gz.enc restore.txt)
     tar cf /root/phone.tar -C /root old ext
     ;;
 recover)

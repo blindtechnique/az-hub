@@ -2,8 +2,8 @@
 # install.sh — установка AZ-Hub с AmneziaWG 2.0 и 3.1, Telegram-ботом и VLESS Reality.
 #
 # Выполняйте команды от root из полной копии выбранной ветки проекта.
-# На чистом VPS начните с bash install.sh --install-base, проверьте SSH
-# и перезагрузите VPS вручную. Если AntiZapret уже работает, пропустите этот шаг.
+# На чистом VPS сначала bash install.sh --check-base, установите AntiZapret, проверьте SSH
+# после перезагрузки. Если AntiZapret уже работает, пропустите этот шаг.
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
 #   --menu                      консоль AZ Hub
 #   --schedule                  расписания и отчёты
@@ -12,7 +12,10 @@
 #   --recover --plan            проверить архивы без установки
 # в любом сочетании. На действующем сервере открывается меню управления.
 #
-#   --check                     показать службы и порты без изменения сервера
+#   --check                     показать службы, порты и настройки подсетей без изменений
+#   --check-base                проверить чистый VPS до установки AntiZapret
+#   --check-base-update         сверить код AntiZapret без запуска setup.sh
+#   --install-base              установить закреплённую версию AntiZapret
 # Страница подключения (работает и без VLESS):
 #   --page                      настройка HTTPS и отдельной службы страницы
 #   --home [--on|--off]         установить или переключить заглушку на HTTPS 443
@@ -34,6 +37,7 @@
 #                      header protection. Для полного набора выберите medium или выше.
 #   --template3 Y      мимикрия отдельно для слоя 3.1
 #   --awg3-ports A,V   порты слоя 3.1 вручную (antizapret3,vpn3)
+#   --awg3-mtu N       MTU при первой установке 3.1 (1280–1420, по умолчанию 1380)
 #   --awg-ports A,V    зафиксировать порты вручную (antizapret,vpn),
 #                      по умолчанию — рандомные свободные с закреплением
 #   --awg 2|3.1|both   какие версии протокола ставить (по умолчанию спросит).
@@ -58,9 +62,9 @@
 #   --migrate          миграция со старых режимов replace/keep на parallel
 #                      (ключи клиентов сохраняются, конфиги нужно раздать заново)
 #   --install-bot [T A]  доустановить Telegram-бот ПОСЛЕ установки слоя.
-#                      Токен и chat_id можно передать аргументами или ввести
-#                      интерактивно. Повторный запуск обновляет токен/админов.
-#   --bot-token X      токен бота для --install-bot без интерактива
+#                      Введите токен скрыто или используйте --bot-token-stdin.
+#   --bot-token-stdin  прочитать одну строку со стандартного ввода для --install-bot
+#   --bot-token X      прежний способ. Токен может быть виден в списке процессов.
 #   --bot-admins X     chat_id админов через запятую. Сам по себе, без
 #                      --install-bot, меняет ТОЛЬКО список админов и
 #                      перезапускает бота — переустановка не нужна.
@@ -96,6 +100,14 @@ case "${1:-}" in
     --backup)
         shift
         exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_backup.py" bundle "$@"
+        ;;
+    --check-base-update)
+        [[ $# == 1 ]] || { echo "--check-base-update запускается отдельно" >&2; exit 2; }
+        exec python3 -IB "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_setup_runner.py" review-base
+        ;;
+    --check-base)
+        [[ $# == 1 ]] || { echo "--check-base запускается отдельно" >&2; exit 2; }
+        exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/host_guard.py" base
         ;;
     --check)
         [[ $# == 1 ]] || { echo "--check запускается отдельно" >&2; exit 2; }
@@ -148,6 +160,7 @@ REPO_URL="https://github.com/blindtechnique/az-hub"
 # An explicit channel wins. Keep the installed channel on subsequent updates.
 REPO_BRANCH="${AWG_REPO_BRANCH:-}"
 # Direct execution from a local checkout should follow that checkout.
+checkout=""
 if [[ -z "$REPO_BRANCH" && -f "${BASH_SOURCE[0]:-}" ]]; then
     checkout="$(dirname "${BASH_SOURCE[0]}")"
     if [[ -e "$checkout/.git" ]]; then
@@ -156,6 +169,10 @@ if [[ -z "$REPO_BRANCH" && -f "${BASH_SOURCE[0]:-}" ]]; then
 fi
 if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
     REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
+fi
+if [[ -z "$REPO_BRANCH" && -n "${checkout:-}" && ! -e "$checkout/.git" &&
+      -f "$checkout/overlay/bin/archive-revision.txt" && -f "$checkout/overlay/bin/component_bundle.py" ]]; then
+    REPO_BRANCH="$(python3 -IB "$checkout/overlay/bin/component_bundle.py" --archive-channel 2>/dev/null || true)"
 fi
 REPO_BRANCH="${REPO_BRANCH:-alpha}"
 [[ "$REPO_BRANCH" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || exit 2
@@ -173,7 +190,7 @@ CLI_PRESET=""; CLI_TEMPLATE=""; CLI_FP=""; CLI_PORTS=""
 CLI_PRESET3=""; CLI_TEMPLATE3=""; CLI_PORTS3=""
 # какие версии протокола поднимать: 2 | 3 | both
 CLI_AWG_VER=""
-CLI_BOT_TOKEN=""; CLI_BOT_ADMINS=""
+CLI_BOT_TOKEN=""; CLI_BOT_ADMINS=""; BOT_TOKEN_STDIN=0
 
 # ── самозагрузка (curl|bash): клонируем и re-exec, с защитой от зацикливания ──
 SELF="${BASH_SOURCE[0]:-$0}"
@@ -219,7 +236,7 @@ for arg in "$@"; do
     fi
 done
 
-CLI_TRAILERS=""; CLI_COOKIES=""
+CLI_TRAILERS=""; CLI_COOKIES=""; CLI_MTU3=""
 SETUP_MENU=0
 if [ "$#" = 0 ]; then SETUP_MENU=1; fi
 while [ $# -gt 0 ]; do
@@ -235,10 +252,18 @@ while [ $# -gt 0 ]; do
             if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then CLI_BOT_ADMINS="$1"; shift; fi ;;
         --remove-bot) REMOVE_BOT=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
-        --bot-token) CLI_BOT_TOKEN="$2"; shift 2 ;;
+        --bot-token-stdin) BOT_TOKEN_STDIN=1; shift ;;
+        --bot-token)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "Не указан токен" >&2; exit 2; }
+            CLI_BOT_TOKEN="$2"; shift 2 ;;
         --bot-admins) CLI_BOT_ADMINS="$2"; shift 2 ;;
         --awg-ports) CLI_PORTS="${2:-}"; [[ -n "$CLI_PORTS" ]] || { echo "--awg-ports требует два порта" >&2; exit 2; }; shift 2 ;;
         --awg3-ports) CLI_PORTS3="${2:-}"; [[ -n "$CLI_PORTS3" ]] || { echo "--awg3-ports требует два порта" >&2; exit 2; }; shift 2 ;;
+        --awg3-mtu)
+            [[ ${2:-} =~ ^1[0-9]{3}$ ]] && (( $2 >= 1280 && $2 <= 1420 )) || {
+                echo "--awg3-mtu ожидает число от 1280 до 1420" >&2; exit 2
+            }
+            CLI_MTU3="$2"; shift 2 ;;
         --awg31) CLI_TRAILERS=on; CLI_COOKIES=on; shift ;;
         --random-trailers|--disable-cookies)
             case "${2:-}" in on|off|omit) ;; *) echo "$1 ожидает on, off или omit" >&2; exit 2 ;; esac
@@ -270,8 +295,45 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [[ "$BOT_TOKEN_STDIN" == 1 ]]; then
+    if [[ "$INSTALL_BOT" != 1 || -n "$CLI_BOT_TOKEN" ]]; then
+        echo "Используйте --bot-token-stdin только с --install-bot и без токена в аргументах." >&2
+        exit 2
+    fi
+    if [[ "$PLAN" == 0 ]]; then
+        IFS= read -rs CLI_BOT_TOKEN || [[ -n "$CLI_BOT_TOKEN" ]] || { echo "Нет токена на stdin" >&2; exit 2; }
+        [[ "$CLI_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { echo "Неверный формат токена" >&2; exit 2; }
+    fi
+elif [[ -n "$CLI_BOT_TOKEN" ]]; then
+    echo "Токен в аргументах виден в списке процессов. Используйте скрытый ввод или --bot-token-stdin." >&2
+fi
+
 [ "$(id -u)" = 0 ] || { echo "Запускать под root (sudo)"; exit 1; }
 log() { printf '\033[1;35m[install]\033[0m %s\n' "$*"; }
+
+# Only interactive installs own a report. Child wizards append typed events.
+report_start() {
+    installer_ui || return 0
+    REPORT_TOOL="$REPO_DIR/overlay/bin/az_install_report.py"
+    if ! AZ_HUB_INSTALL_LOG="$(python3 -B "$REPORT_TOOL" start)"; then
+        log "Журнал этапов недоступен."
+        return 0
+    fi
+    export AZ_HUB_INSTALL_LOG
+    trap 'report_finish "$?"' EXIT
+}
+
+report_stage() {
+    [ -n "${REPORT_TOOL:-}" ] && [ -n "${AZ_HUB_INSTALL_LOG:-}" ] || return 0
+    python3 -B "$REPORT_TOOL" mark "$@" || log "Не удалось записать этап установки."
+}
+
+report_finish() {
+    local rc=$1
+    if [ -n "${PENDING_STATE:-}" ]; then rm -f -- "$PENDING_STATE" || true; fi
+    python3 -B "$REPORT_TOOL" finish "$rc" || log "Журнал этапов недоступен."
+    return "$rc"
+}
 
 base_installed() {
     # надёжный признак установленного AntiZapret — его ключевые файлы
@@ -284,23 +346,6 @@ layer_installed() { [ -f /etc/amnezia/amneziawg/services.env ]; }
 # зарезервировано ванилью: WG 51443/51080, «-am» редирект 52443/52080, резерв WG
 # 540/580, резерв OpenVPN 80/443/504/508, реальный OpenVPN 50080/50443, 1194, 53, 22
 RESERVED_PORTS="22 53 80 443 504 508 540 580 1194 50080 50443 51080 51443 52080 52443"
-check_new_udp_port() {
-    local listeners
-    case " $RESERVED_PORTS " in
-        *" $1 "*) echo "UDP $1 зарезервирован. Выберите другой порт." >&2; return 1 ;;
-    esac
-    if ! listeners="$(ss -Huan "sport = :$1")"; then
-        echo "Не удалось проверить UDP $1 через ss. Установка отменена." >&2
-        exit 2
-    fi
-    if [[ -n "$listeners" ]]; then
-        echo "UDP $1 уже занят. Выберите другой порт." >&2
-        return 1
-    fi
-    return 0
-}
-valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
-
 # ════════════════════════════════════════════════════════════════════════════
 #  ШАГ 1 (опционально): установка базового AntiZapret (перезагружает сервер)
 # ════════════════════════════════════════════════════════════════════════════
@@ -318,6 +363,15 @@ preflight_base() {
     fi
 }
 
+verify_base_checkout() {
+    local tmp="$1" ref="$2" tree="$3"
+    if [[ $(git -C "$tmp" rev-parse --verify 'FETCH_HEAD^{commit}') != "$ref" ||
+          $(git -C "$tmp" rev-parse --verify 'FETCH_HEAD^{tree}') != "$tree" ]]; then
+        log "Полученная ревизия или состав файлов AntiZapret отличается от проверенного. Установка остановлена."
+        return 2
+    fi
+}
+
 check_base_script() {
     bash -n "$1" || return 1
     # The pinned upstream ends in a reboot command without a final newline.
@@ -332,9 +386,25 @@ install_base() {
         log "AntiZapret уже установлен — база не нужна. Запусти без --install-base для слоя AmneziaWG."
         exit 0
     fi
+    local ref="caee9eb71f15b3ad6beba5a7a82769faa658e33f"
+    local tree="106a2c14050d744106b5832845f1549903154a37"
+    if [[ -n ${ANTIZAPRET_REF:-} && $ANTIZAPRET_REF != "$ref" ]]; then
+        log "Для установки базы разрешена только проверенная ревизия $ref. Уберите ANTIZAPRET_REF."
+        return 2
+    fi
     log "Установка базового AntiZapret (GubernievS)…"
     preflight_base
-    local network_plan
+    command -v python3 >/dev/null || {
+        log "Для проверки сети нужен Python 3. Установите его через apt-get install python3 и повторите --install-base."
+        return 2
+    }
+    local network_plan archive importer="$REPO_DIR/overlay/bin/az_base_install.py"
+    archive="$(python3 -B "$importer" preview)" || return 2
+    if [[ "$archive" != none ]]; then
+        [[ "$archive" =~ ^[0-9a-f]{64}$ ]] || return 2
+        log "Найден штатный архив AntiZapret. Будут восстановлены ключи, клиенты, списки и пользовательские скрипты."
+        log "Используйте только доверенную копию. Выберите прежние подсети, DNS и порты. Архив останется в /root."
+    fi
     network_plan="$(python3 -B "$REPO_DIR/overlay/bin/base_network.py" preview)" || return 2
     if [[ "$network_plan" != unchanged ]]; then
         [[ "$network_plan" =~ ^[0-9a-f]{64}$ ]] || return 2
@@ -345,16 +415,27 @@ install_base() {
     fi
     if [ -t 0 ]; then
         echo "Базовая установка изменит сеть, DNS и пакеты ОС. Сохраните доступ к консоли хостера."
-        ask_yn "Это чистый VPS. Установить AntiZapret?" n || return 2
+        if installer_ui; then
+            local network_note="Конфликтов IPv6 в проверенных файлах ifupdown не найдено."
+            if [ "$network_plan" != unchanged ]; then network_note="Будет создана копия ifupdown и отключён блок IPv6."; fi
+            review_install "Проверка чистого VPS" "Установить AntiZapret" \
+                "Только для чистого сервера. Изменятся сеть, DNS и пакеты ОС." "$network_note" \
+                "Проверьте SSH по IPv4 и доступ к консоли хостера. Полного отката нет." \
+                "После перезагрузки запустите установщик AZ Hub повторно." || return 2
+        else
+            ask_yn "Это чистый VPS. Установить AntiZapret?" n || return 2
+        fi
     fi
-    apt-get update
-    apt-get install -y git
-    local tmp ref ssh_unit=""
-    ref="${ANTIZAPRET_REF:-caee9eb71f15b3ad6beba5a7a82769faa658e33f}"
+    report_start
+    report_stage base
+    apt-get -o Acquire::Retries=3 update
+    apt-get -o Acquire::Retries=3 install -y git
+    local tmp ssh_unit=""
     tmp="$(mktemp -d /root/az-base.XXXXXXXX)"
     git init -q "$tmp"
     git -C "$tmp" fetch --depth 1 "$UPSTREAM_REPO" "$ref"
-    git -C "$tmp" checkout -q --detach FETCH_HEAD
+    verify_base_checkout "$tmp" "$ref" "$tree" || return 2
+    git -C "$tmp" checkout -q --detach "$ref"
     git -C "$tmp" apply --check "$REPO_DIR/patches/base-install.patch"
     git -C "$tmp" apply "$REPO_DIR/patches/base-install.patch"
     check_base_script "$tmp/setup.sh" || return 1
@@ -364,12 +445,19 @@ install_base() {
     elif systemctl is-active --quiet ssh.service; then ssh_unit=ssh.service
     fi
     local result=0
+    install -Dm755 "$REPO_DIR/overlay/bin/az_base_download.py" "$tmp/az-list-bin/curl" || return 1
     python3 -B "$REPO_DIR/overlay/bin/base_network.py" apply "$network_plan" || return 2
-    AZ_BASE_SOURCE="$tmp" bash "$tmp/setup.sh" || result=$?
+    AZ_BASE_SOURCE="$tmp" AZ_BASE_IMPORT="$importer" AZ_BASE_ARCHIVE="$archive" bash "$tmp/setup.sh" || result=$?
     if [[ -n "$ssh_unit" ]] && ! systemctl is-active --quiet ssh.socket ssh.service; then
         systemctl start "$ssh_unit" || { log "Проверь SSH в консоли хостера"; return 1; }
     fi
     (( result == 0 )) || return "$result"
+    python3 -B "$importer" finish "$archive" || return 1
+    report_stage base ok
+    local extra_list=/root/antizapret/download/antifilter-download-domain.txt
+    if [ -e "$extra_list.tmp" ] && [ ! -s "$extra_list" ]; then
+        report_stage lists warn
+    fi
     if [[ -f /var/lib/az-hub/recovery/state.json ]]; then
         log "База установлена. Дождитесь проверки ключей в мастере восстановления."
     else
@@ -393,7 +481,7 @@ ask_yn() {  # ask_yn "<вопрос>" <default: y|n> → 0 если да
     local q="$1" def="${2:-n}" a src=/dev/stdin tries=0
     has_tty && src=/dev/tty
     if [ -t 0 ] && [ "${3:-}" = suggest-yes ]; then def=y; fi
-    if [ -t 0 ] && [ -t 2 ]; then
+    if [ -t 0 ] && [ -t 2 ] && command -v python3 >/dev/null; then
         a="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" confirm "$q" "$def" < "$src")" || exit 2
         [ "$a" = y ]
         return
@@ -422,40 +510,12 @@ ask_yn() {  # ask_yn "<вопрос>" <default: y|n> → 0 если да
 
 read_choice() {
     local result
-    if [ -t 0 ] && [ -t 2 ]; then
+    if [ -t 0 ] && [ -t 2 ] && command -v python3 >/dev/null; then
         result="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" choice "Выбор" "$2")" || return 2
     else
         read -rp "Выбор [$2]: " result || return 2
     fi
     printf -v "$1" '%s' "$result"
-}
-
-# Выбор пункта меню: принимаем только перечисленные варианты.
-ask_pick() {  # ask_pick <имя_переменной> <дефолт> "<допустимые через пробел>"
-    # main already connects stdin to the terminal for interactive installs.
-    local __var="$1" def="$2" allowed="$3" v tries=0
-    while :; do
-        v=""
-        if ! read_choice v "$def"; then
-            echo "Ввод прерван. Установка отменена." >&2
-            return 2
-        fi
-        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-        [ -z "$v" ] && v="$def"
-        # Без трубы: `printf | grep -q` под pipefail отдаёт 141, когда
-        # совпадение нашлось в начале длинного вывода. Здесь список короткий и
-        # до беды не доходило, но класс тот же — и держать исключение из
-        # правила дороже, чем его убрать.
-        if [[ "$v" =~ ^[0-9]+$ ]] && case " $allowed " in *" $v "*) true ;; *) false ;; esac; then
-            printf -v "$__var" '%s' "$v"; return 0
-        fi
-        tries=$((tries + 1))
-        if [ "$tries" -ge 5 ]; then
-            echo "Пять неверных ответов. Установка отменена." >&2
-            return 2
-        fi
-        printf '    Допустимые варианты: %s. Enter — %s.\n' "$allowed" "$def" >&2
-    done
 }
 
 # Ввод с проверкой по регулярке: не пускаем дальше, пока не введено корректное.
@@ -464,7 +524,7 @@ ask_valid() {  # ask_valid <имя_переменной> "<подсказка>" 
     has_tty && src=/dev/tty
     while :; do
         v=""
-        if [ "$__var" = BOT_TOKEN ]; then
+        if [[ "$__var" = BOT_TOKEN || "$__var" = CLI_BOT_TOKEN ]]; then
             read -rsp "$q" v < "$src" || return 1
             echo >&2
         else
@@ -481,278 +541,92 @@ ask_valid() {  # ask_valid <имя_переменной> "<подсказка>" 
     done
 }
 
-parse_cli_ports() {  # "1234,5678" → AZ_PORT_CHOICE/VPN_PORT_CHOICE
-    AZ_PORT_CHOICE="${CLI_PORTS%%,*}"; VPN_PORT_CHOICE="${CLI_PORTS##*,}"
-    if [[ ! "$CLI_PORTS" =~ ^[0-9]+,[0-9]+$ ]] || ! valid_port "$AZ_PORT_CHOICE" || ! valid_port "$VPN_PORT_CHOICE" \
-        || [ "$AZ_PORT_CHOICE" = "$VPN_PORT_CHOICE" ]; then
-        log "❌ --awg-ports: нужно два разных порта 1-65535 через запятую, напр. 34567,45678"
-        exit 2
-    fi
+installer_ui() {
+    [ -t 0 ] && [ -t 2 ] && [ "${TERM:-}" != dumb ] &&
+        command -v python3 >/dev/null && [ -f "$REPO_DIR/overlay/bin/az_prompt.py" ] &&
+        [ -f "$REPO_DIR/overlay/bin/az_install.py" ] && [ -f "$REPO_DIR/overlay/bin/az_console.py" ]
 }
 
-parse_cli_ports3() {  # "1234,5678" → AZ3_PORT_CHOICE/VPN3_PORT_CHOICE
-    AZ3_PORT_CHOICE="${CLI_PORTS3%%,*}"; VPN3_PORT_CHOICE="${CLI_PORTS3##*,}"
-    if [[ ! "$CLI_PORTS3" =~ ^[0-9]+,[0-9]+$ ]] || ! valid_port "$AZ3_PORT_CHOICE" || ! valid_port "$VPN3_PORT_CHOICE" \
-        || [ "$AZ3_PORT_CHOICE" = "$VPN3_PORT_CHOICE" ]; then
-        log "❌ --awg3-ports: нужно два разных порта 1-65535 через запятую, напр. 34567,45678"
-        exit 2
-    fi
-    # Пересечение со слоем 2.0 поймать здесь дешевле, чем потом ловить
-    # «Address already in use» на старте второго интерфейса.
-    local p
-    for p in "$AZ3_PORT_CHOICE" "$VPN3_PORT_CHOICE"; do
-        if [ "$p" = "${AZ_PORT_CHOICE:-}" ] || [ "$p" = "${VPN_PORT_CHOICE:-}" ]; then
-            log "❌ порт $p уже занят слоем 2.0 — у слоёв должны быть разные порты"
-            exit 2
-        fi
-    done
+review_install() {
+    local decision
+    decision="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" review "$@")" || return 2
+    [ "$decision" = y ]
 }
 
-ask_port() {  # ask_port <подпись> <исключить> → PORT_ANSWER ("" = авто)
-    local label="$1" excl="$2" p
-    while :; do
-        read -rep "    Порт $label (Enter = авто/рандом): " p
-        [ -z "$p" ] && { PORT_ANSWER=""; return; }
-        valid_port "$p" || { echo "    Некорректный порт (1-65535)"; continue; }
-        case " $excl ${AZ_PORT_CHOICE:-} ${VPN_PORT_CHOICE:-} ${AZ3_PORT_CHOICE:-} ${VPN3_PORT_CHOICE:-} " in
-            *" $p "*) echo "    Совпадает с другим портом AWG"; continue ;;
-        esac
-        check_new_udp_port "$p" || continue
-        PORT_ANSWER="$p"; return
-    done
+install_plan() {
+    python3 -EBs "$REPO_DIR/overlay/bin/az_install_plan.py" "$@"
 }
 
-# Одно значение из сохранённого install-state.env. Читаем в подоболочке: файл
-# объявляет десяток переменных, и точка в текущей области видимости затёрла бы
-# то, что прогон уже решил.
-state_val() {  # state_val <имя ключа> → значение или пусто
-    [ -f "$STATE" ] || return 0
-    ( . "$STATE" 2>/dev/null || true; printf '%s' "${!1:-}" )
+pending_choices() {
+    FINAL_STATE="$STATE"
+    PENDING_STATE="$(mktemp /run/az-hub-install.XXXXXXXX)" || return 2
+    trap 'rm -f -- "$PENDING_STATE"' EXIT
+    STATE="$PENDING_STATE"
 }
 
 collect_choices() {
+    local existing=0 ui=0 bot=0 follow=0 draft rc=0
+    local BOT_INSTALL=0 BOT_TOKEN="" BOT_ADMINS=""
+    local -a values
     AZ_PORT_CHOICE=""; VPN_PORT_CHOICE=""; AZ3_PORT_CHOICE=""; VPN3_PORT_CHOICE=""
-    if [ -f "$STATE" ] && [ "$RECONFIGURE" != 1 ] && [ -z "$CLI_PRESET" ]; then
-        . "$STATE"
-        # порты при повторном запуске всегда берутся из services.env (закреплены) —
-        # ответы из state здесь не применяем, чтобы не «переехать» случайно.
-        #
-        # Разбор --awg-ports стоял ВЫШЕ этой ветки, а AZ_PORT_CHOICE объявлена
-        # без local: значение переживало return и уезжало вниз как --az-port,
-        # перебивая закрепление вопреки этому же комментарию. Сервер начинал
-        # слушать другой порт, а Endpoint у ВСЕХ выданных конфигов оставался
-        # прежним — regen-all его не правит. Вдобавок --plan выходит до этой
-        # функции и печатал СТАРЫЕ порты: сухой прогон и настоящий расходились.
-        if [ -n "$CLI_PORTS" ] || [ -n "$CLI_PORTS3" ]; then
-            log "--awg-ports/--awg3-ports не применены: порты закреплены в services.env."
-            log "   Сменить порт: bash install.sh --ports"
-            log "   После смены конфиги придётся раздать заново — Endpoint в них старый."
-        fi
-        log "Использую сохранённые ответы (обфускация ${AWG_PRESET:-medium}/${AWG_TEMPLATE:-default}, бот $([ "${AWG_BOT_INSTALL:-0}" = 1 ] && echo да || echo нет)). Сброс: --reconfigure"
-        return
+    if layer_installed; then existing=1; fi
+    if installer_ui; then ui=1; fi
+    if [ -f /etc/systemd/system/awg-bot.service ]; then bot=1; fi
+    if [ -x /usr/local/bin/az-vless ]; then follow=1; fi
+    draft="$(install_plan draft "$STATE" "$CLI_AWG_VER" "$CLI_PRESET" "$CLI_TEMPLATE" \
+        "$CLI_PRESET3" "$CLI_TEMPLATE3" "$CLI_FP" "$RECONFIGURE" "$existing" "$ui" \
+        "${1:-}" "$NO_BOT" "$bot" "$follow" "$RESERVED_PORTS" "$CLI_PORTS" "$CLI_PORTS3" \
+        "$CLI_TRAILERS" "$CLI_COOKIES" "$CLI_MTU3")" || rc=$?
+    if [ "$rc" = 3 ]; then
+        if [ "${1:-}" = first-menu ]; then cancelled=1; return 0; fi
+        exit 0
     fi
-    if [ -f /etc/amnezia/amneziawg/services.env ] && [ -n "$CLI_PORTS$CLI_PORTS3" ]; then
-        log "Для смены действующих портов используйте install.sh --ports"
-        exit 2
+    [ "$rc" = 0 ] || return 2
+    if [ "$draft" = reuse ]; then
+        log "Использую сохранённые ответы. Сброс через --reconfigure"
+        return 0
     fi
-    [ -n "$CLI_PORTS" ] && parse_cli_ports
-    [ -n "$CLI_PORTS3" ] && parse_cli_ports3
-    local PRESET="medium" TEMPLATE="" FP="chrome" MTU=1320 HOST="" BOT_INSTALL=0 BOT_TOKEN="" BOT_ADMINS=""
-    local PRESET3="" TEMPLATE3=""      # пусто = как у слоя 2.0
-    local AWG_VER="${CLI_AWG_VER:-}"
-    local _saved_ver; _saved_ver="$(state_val AWG_VER)"
-    # --preset означает «поменяй обфускацию», а не «пересобери сервер»: он не
-    # спрашивает ни MTU, ни домен, ни версию слоя — значит и менять её не
-    # должен. Без этого одна такая команда на 2.0-сервере доставляла весь слой
-    # 3.1, а `--plan --preset X` показывал при этом прежние слои: план выходит
-    # ДО collect_choices и читает AWG_VER из state, а прогон переспрашивал.
-    if [ -z "$AWG_VER" ] && [ -n "$CLI_PRESET" ] && [ "$RECONFIGURE" != 1 ]; then
-        AWG_VER="$_saved_ver"
-    fi
-
-    # ── версия протокола ────────────────────────────────────────────────────
-    # 2.0 работает на kernel-модуле, 3.1 на userspace. Слои независимы: разные
-    # интерфейсы, подсети и порты, поэтому «оба сразу» — рабочий вариант:
-    # клиентам со свежими приложениями выдаёшь 3.1, остальным 2.0.
-    if [ -z "$AWG_VER" ]; then
-        echo "═══════════════════════════════════════════════════════════════"
-        echo "  Какую версию AmneziaWG поднять?"
-        echo
-        echo "   1) 2.0        — как раньше: kernel-модуль, работает с любыми"
-        echo "                   клиентами AmneziaWG, включая старые."
-        echo "   2) 3.1        — отдельный профиль для новых клиентов, случайные"
-        echo "                   хвосты пакетов. Датапас userspace (amneziawg-go),"
-        echo "                   собирается из исходников. Нужны свежие клиенты."
-        echo "   3) обе сразу  — два независимых слоя."
-        echo "                   Клиент заводится в нужный одной командой."
-        # Умолчание — то, что на сервере уже стоит. Раньше здесь всегда было
-        # «обе сразу», и Enter на 2.0-сервере означал сборку Go, ещё два
-        # интерфейса, две подсети и два порта — при том что владелец пришёл
-        # сюда менять обфускацию.
-        local _def=3
-        case "$_saved_ver" in
-            2)    _def=1 ;;
-            3)    _def=2 ;;
-            both) _def=3 ;;
-        esac
-        [ -n "$_saved_ver" ] && echo "   Сейчас на сервере: $_saved_ver (Enter — оставить как есть)."
-        ask_pick VER_CHOICE "$_def" "1 2 3"
-        case "$VER_CHOICE" in 1) AWG_VER=2 ;; 2) AWG_VER=3 ;; *) AWG_VER=both ;; esac
-    fi
-    case "$AWG_VER" in 2|3|both) ;; *) log "Неизвестная версия AWG. Установка отменена."; exit 2 ;; esac
-
-    if [ -n "$CLI_PRESET" ]; then
-        # Не спрашивали — не меняем. Все диалоги — обфускация, мимикрия, браузер,
-        # MTU, домен — лежат в ветке else, которую эта ветка пропускает. Раньше
-        # сюда уезжали ЛОКАЛЬНЫЕ умолчания (TEMPLATE='', FP=chrome, MTU=1320,
-        # HOST='', PRESET3='') и ложились в state поверх ответов владельца.
-        # Сервер с мимикрией web, браузером firefox, MTU 1280 и отдельным
-        # пресетом 3.1 после одной команды `--preset paranoid` оказывался на
-        # авто/chrome/1320, а слой 3.1 переезжал на пресет слоя 2.0 — пустой
-        # PRESET3 значит «как у 2.0». Вернуть было неоткуда: и install-state.env,
-        # и obfuscation.meta уже перезаписаны.
-        #
-        # Поэтому каждое значение берётся из CLI, если оно там задано, и из
-        # сохранённого состояния, если нет. У MTU и HOST флагов нет вовсе —
-        # они приходят только из state.
-        local _v
-        PRESET="$CLI_PRESET"
-        _v="$(state_val AWG_TEMPLATE)";  TEMPLATE="${CLI_TEMPLATE:-$_v}"
-        _v="$(state_val AWG_FP)";        FP="${CLI_FP:-${_v:-chrome}}"
-        _v="$(state_val AWG_PRESET3)";   PRESET3="${CLI_PRESET3:-$_v}"
-        _v="$(state_val AWG_TEMPLATE3)"; TEMPLATE3="${CLI_TEMPLATE3:-$_v}"
-        _v="$(state_val AWG_MTU)";       MTU="${_v:-$MTU}"
-        _v="$(state_val AWG_HOST)";      HOST="${_v:-$HOST}"
-    else
-        echo "═══════════════════════════════════════════════════════════════"
-        # Preserve the answer order for older scripted installations.
-        if [ "${1:-}" != first-menu ] || [ "$AWG_VER" != 3 ]; then
-            echo "  Обфускация AmneziaWG 2.0 — интенсивность"
-            echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
-            ask_pick x 3 "1 2 3 4 5"; case "${x:-3}" in 1) PRESET=router;;2) PRESET=low;;4) PRESET=high;;5) PRESET=paranoid;;*) PRESET=medium;; esac
-        fi
-        # У слоя 3.1 свой профиль.
-        if [ "$AWG_VER" != 2 ]; then
-            echo
-            echo "  Для AWG 3.1 рекомендуем MTU 1380. Установщик задаёт его автоматически."
-            echo "  Обфускация AmneziaWG 3.1 — интенсивность"
-            echo "   1) router  2) low  3) medium [по умолч.]  4) high  5) paranoid"
-            echo "   ⚠️ router и low — БЕЗ header protection, паддинга и таймингов:"
-            echo "      Для полного набора функций 3.1 выберите medium или выше."
-            ask_pick x3 3 "1 2 3 4 5"
-            case "${x3:-3}" in 1) PRESET3=router;;2) PRESET3=low;;4) PRESET3=high;;5) PRESET3=paranoid;;*) PRESET3=medium;; esac
-            case "$PRESET3" in
-                router|low)
-                    echo "   Выбран $PRESET3: слой 3.1 будет без header protection." ;;
-            esac
-        fi
-        echo "  Для первого подключения к AWG 2.0 и 3.1 рекомендуем medium и шаблон web (3)."
-        echo "  Мимикрия (под что маскировать): 0)авто 1)quic 2)tls 3)web 4)voip 5)dns 6)mixed"
-        echo "   Вариант 0 включает автоматический выбор. Для двух версий шаблон общий."
-        ask_pick y 0 "0 1 2 3 4 5 6"; case "${y:-0}" in 1) TEMPLATE=quic;;2) TEMPLATE=tls;;3) TEMPLATE=web;;4) TEMPLATE=voip;;5) TEMPLATE=dns;;6) TEMPLATE=mixed;;*) TEMPLATE="";; esac
-        echo "  Профиль браузера: 1) chrome  2) firefox  3) safari"
-        ask_pick z 1 "1 2 3"; case "${z:-1}" in 2) FP=firefox;;3) FP=safari;;*) FP=chrome;; esac
-        echo
-        # Keep the input order for legacy scripts piping answers.
-        if [ "$AWG_VER" != 3 ] || [ ! -t 0 ]; then
-            echo "  MTU для AWG 2.0. Рекомендуем 1320 для начала."
-            echo "   1) 1320   2) 1420"
-            echo "   3) 1280 (мобильные сети)  4) свой"
-            ask_pick mt 1 "1 2 3 4"; case "${mt:-1}" in
-                2) MTU=1420;; 3) MTU=1280;;
-                4)
-                    while :; do
-                        read -rep "    Введите MTU (576–1500): " MTU || return 2
-                        if [[ "$MTU" =~ ^[1-9][0-9]{2,3}$ ]] && (( MTU >= 576 && MTU <= 1500 )); then break; fi
-                        echo "    Введите целое число от 576 до 1500." >&2
-                    done ;;
-                *) MTU=1320;;
-            esac
-        fi
-        echo
-        echo "  Домен для мимикрии I-пакетов: 1) авто (пул доступных из РФ) [реком.]"
-        echo "                                2) свой домен"
-        ask_pick dm 1 "1 2"; case "${dm:-1}" in
-            2) read -rep "    Домен для мимикрии, не адрес подключения (напр. yandex.ru): " HOST;; *) HOST="";;
-        esac
-        if [ -f /etc/amnezia/amneziawg/services.env ]; then
-            echo "  Действующие порты сохраняются. Для смены используйте пункт 7 или --ports."
-        else
-            echo "  UDP-порты AmneziaWG. Enter подберёт свободный порт."
-            if [ "$AWG_VER" != 3 ] && [ -z "$CLI_PORTS" ]; then
-                ask_port "2.0 AntiZapret (раздельный)" ""
-                AZ_PORT_CHOICE="$PORT_ANSWER"
-                ask_port "2.0 VPN (полный)" "$AZ_PORT_CHOICE"
-                VPN_PORT_CHOICE="$PORT_ANSWER"
-            fi
-            if [ "$AWG_VER" != 2 ] && [ -z "$CLI_PORTS3" ]; then
-                ask_port "3.1 AntiZapret (раздельный)" ""
-                AZ3_PORT_CHOICE="$PORT_ANSWER"
-                ask_port "3.1 VPN (полный)" "$AZ3_PORT_CHOICE"
-                VPN3_PORT_CHOICE="$PORT_ANSWER"
-            fi
-        fi
-    fi
-    if [ "$NO_BOT" = 0 ]; then
-        echo
-        if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями?" n suggest-yes; then
-            # проверяем формат: опечатка оборачивается ботом, который молча
-            # не отвечает, и причину приходится искать в журнале
-            if ask_valid BOT_TOKEN "  Токен бота (@BotFather): " '^[0-9]+:[A-Za-z0-9_-]+$' \
-                   "Формат: 123456789:AA...  (цифры, двоеточие, ключ)" \
-               && ask_valid BOT_ADMINS "  Твой chat_id (число, у @userinfobot): " '^[0-9]+(,[0-9]+)*$' \
-                   "Только число или числа через запятую, не @username."; then
-                BOT_INSTALL=1
-            else
-                log "Токен/chat_id не введены — бот пропущен"
-            fi
-        fi
-    fi
-    # The state is sourced as shell code. Never allow input to escape its quotes.
-    local value
-    for value in "$PRESET" "$TEMPLATE" "$PRESET3" "$TEMPLATE3" "$FP" "$HOST" "$MTU"; do
-        [[ "$value" =~ ^[a-zA-Z0-9._-]*$ ]] || { log "Недопустимый параметр AWG. Проверьте домен и профиль."; return 2; }
-    done
-    if [[ -n "$HOST" ]] && ! python3 - "$HOST" <<'PY'
-import re, sys
-host = sys.argv[1]
-sys.exit(not (len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
-                                     for label in host.split("."))))
-PY
-    then
-        log "Проверьте домен. Введите имя без схемы, пути и порта."
-        return 2
-    fi
+    mapfile -t values <<< "$draft"
+    [ "${#values[@]}" = 16 ] && [ "${values[15]}" = end ] || return 2
+    AZ_PORT_CHOICE="${values[8]}"; VPN_PORT_CHOICE="${values[9]}"
+    AZ3_PORT_CHOICE="${values[10]}"; VPN3_PORT_CHOICE="${values[11]}"
+    if [ -n "${values[13]}" ]; then vless="${values[13]}"; fi
+    CLI_MTU3="${values[14]}"
+    # Only this shell sees credentials. Never include a token in child arguments or drafts.
+    case "${values[12]}" in
+        existing) BOT_INSTALL=1 ;;
+        credentials)
+            ask_valid BOT_TOKEN "  › Токен @BotFather · ввод скрыт  " '^[0-9]+:[A-Za-z0-9_-]+$' \
+                "Проверьте токен Telegram." || return 2
+            ask_valid BOT_ADMINS "  › Telegram ID владельца и администраторов  " '^[1-9][0-9]*(,[1-9][0-9]*)*$' \
+                "Введите числовые ID через запятую. Первым укажите владельца." || return 2
+            BOT_INSTALL=1 ;;
+        ask)
+            if ask_yn "Установить Telegram-бот для управления клиентами, статистикой и резервными копиями?" n suggest-yes; then
+                if ask_valid BOT_TOKEN "  Токен бота (@BotFather): " '^[0-9]+:[A-Za-z0-9_-]+$' \
+                       "Формат: 123456789:AA...  (цифры, двоеточие, ключ)" \
+                   && ask_valid BOT_ADMINS "  Твой chat_id (число, у @userinfobot): " '^[0-9]+(,[0-9]+)*$' \
+                       "Только число или числа через запятую, не @username."; then
+                    BOT_INSTALL=1
+                else
+                    log "Токен/chat_id не введены — бот пропущен"
+                fi
+            fi ;;
+        skip) ;;
+        *) return 2 ;;
+    esac
     umask 077
-    if [ "${DEFER_STATE:-0}" = 1 ]; then
-        FINAL_STATE="$STATE"
-        STATE="$(mktemp /run/az-hub-install.XXXXXXXX)"
-        trap 'rm -f -- "$PENDING_STATE"' EXIT
-        PENDING_STATE="$STATE"
-    else
-        mkdir -p "$(dirname "$STATE")"
-    fi
-    cat > "$STATE" <<EOF
-AWG_PRESET='$PRESET'
-AWG_TEMPLATE='$TEMPLATE'
-AWG_PRESET3='$PRESET3'
-AWG_TEMPLATE3='$TEMPLATE3'
-AWG_FP='$FP'
-AWG_BOT_INSTALL='$BOT_INSTALL'
-AWG_BOT_TOKEN='$BOT_TOKEN'
-AWG_BOT_ADMINS='$BOT_ADMINS'
-AWG_MTU='$MTU'
-AWG_HOST='$HOST'
-AWG_VER='$AWG_VER'
-EOF
+    pending_choices || return 2
+    if [ -n "$BOT_TOKEN" ]; then CLI_BOT_TOKEN="$BOT_TOKEN"; fi
+    install_plan write "$STATE" "${values[@]:0:8}" "$BOT_INSTALL" "$BOT_ADMINS" || return 2
 }
 
 publish_choices() {
     [ -n "${PENDING_STATE:-}" ] || return 0
-    mkdir -p "$(dirname "$FINAL_STATE")"
-    install -m 600 "$PENDING_STATE" "$FINAL_STATE"
+    install_plan publish "$FINAL_STATE" "$PENDING_STATE" || return 2
     rm -f -- "$PENDING_STATE"
-    trap - EXIT
+    if [ -z "${AZ_HUB_INSTALL_LOG:-}" ]; then trap - EXIT; fi
+    PENDING_STATE=""
     STATE="$FINAL_STATE"
 }
 
@@ -760,15 +634,19 @@ setup_stats() {
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
     log "Статистика (venv + systemd timer)…"
     if [ -f "$DEST/az_geo.py" ]; then
-        python3 -IB "$DEST/az_geo.py" setup || log "Геолокация пока недоступна. Продолжаю установку."
+        report_stage geo
+        if python3 -IB "$DEST/az_geo.py" setup; then report_stage geo ok
+        else report_stage geo warn; log "Геолокация пока недоступна. Продолжаю установку."; fi
     fi
     apt-get install -y python3-venv >/dev/null 2>&1 || true
     [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
     cp "$REPO_DIR/bot/awg-stats.service" "$REPO_DIR/bot/awg-stats.timer" /etc/systemd/system/
     cp "$REPO_DIR/bot/awg-expire.service" "$REPO_DIR/bot/awg-expire.timer" /etc/systemd/system/ 2>/dev/null || true
-    "$DEST/venv/bin/python" "$DEST/awg_stats.py" init 2>/dev/null || true
+    local result=ok
+    "$DEST/venv/bin/python" "$DEST/awg_stats.py" init 2>/dev/null || result=warn
     systemctl daemon-reload
-    systemctl enable --now awg-stats.timer awg-expire.timer 2>/dev/null || true
+    systemctl enable --now awg-stats.timer awg-expire.timer 2>/dev/null || result=warn
+    report_stage stats "$result"
 }
 
 _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть установки/обновления бота
@@ -778,37 +656,10 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
         return 2
     fi
     log "Установка бота…"
-    python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
-    cp "$REPO_DIR/overlay/bin/"{az_schedule,az_reports,az_console,az_console_info,az_console_card,az_console_delivery,az_console_files,az_console_components,az_console_protocols}.py "$DEST/"
-    mkdir -p "$DEST/bot"; cp "$REPO_DIR/bot/"{backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py "$DEST/bot/"
-    [ -d "$DEST/venv" ] || python3 -m venv "$DEST/venv"
-    "$DEST/venv/bin/pip" install -q -r "$REPO_DIR/bot/requirements.txt"
-    # Переменные бота (включая токен) кладём в файл с правами 600, а не в юнит:
-    # /etc/systemd/system читается всеми, и токен оттуда утекает любому
-    # локальному пользователю.
-    # Keep the token out of subprocess arguments and replace the file atomically.
-    local envfile line
-    envfile="$(mktemp "$DEST/.bot.env.XXXXXXXX")"
-    {
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            case "$line" in
-                AWG_BOT_TOKEN=*) printf 'AWG_BOT_TOKEN=%s\n' "$token" ;;
-                AWG_BOT_ADMINS=*) printf 'AWG_BOT_ADMINS=%s\n' "$admins" ;;
-                \#*) continue ;;
-                *) printf '%s\n' "$line" ;;
-            esac
-        done < "$REPO_DIR/bot/bot.env.template"
-        echo "AWG_INSTALL_SH_URL=https://raw.githubusercontent.com/blindtechnique/az-hub/${REPO_BRANCH}/install.sh"
-    } > "$envfile"
-    mv -f "$envfile" "$DEST/bot.env"
-    cp "$REPO_DIR/bot/awg-bot.service" /etc/systemd/system/awg-bot.service
-
-    # если юнит остался от прежней версии — вычищаем из него токен
-    if grep -q '^Environment=AWG_BOT_TOKEN=' /etc/systemd/system/awg-bot.service 2>/dev/null; then
-        sed -i '/^Environment=AWG_BOT_TOKEN=/d' /etc/systemd/system/awg-bot.service
-        log "токен убран из юнита — теперь он только в $DEST/bot.env (600)"
+    printf '%s\n%s\n' "$token" "$admins" | python3 -IB "$REPO_DIR/overlay/bin/bot_upgrade.py" --install "$REPO_BRANCH" || return 1
+    if [ -f "$STATE" ] && grep -q '^AWG_BOT_TOKEN=.' "$STATE"; then
+        sed -i "s/^AWG_BOT_TOKEN=.*/AWG_BOT_TOKEN=''/" "$STATE"
     fi
-    systemctl daemon-reload; systemctl enable awg-bot; systemctl restart awg-bot
     # запомним факт установки бота в state (для --update)
     if [ -f "$STATE" ]; then
         sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='1'#" "$STATE" 2>/dev/null \
@@ -876,17 +727,20 @@ set_bot_admins() {  # set_bot_admins <chat_id через запятую>
 }
 
 setup_bot() {  # вызывается из awg_layer при первичной установке (данные из STATE)
-    [ "${AWG_BOT_INSTALL:-0}" = 1 ] || { log "Бот не выбран — пропуск"; return; }
-    local t="${AWG_BOT_TOKEN:-}" a="${AWG_BOT_ADMINS:-}"
+    [ "${AWG_BOT_INSTALL:-0}" = 1 ] || { log "Бот не выбран — пропуск"; report_stage bot skip; return; }
+    report_stage bot
+    local t="${CLI_BOT_TOKEN:-}" a="${AWG_BOT_ADMINS:-}"
     # бот мог ставиться позже через --install-bot: тогда в STATE флаг есть,
     # а токена нет — берём действующие значения оттуда, где они реально лежат
     [ -z "$t" ] && t="$(bot_prev AWG_BOT_TOKEN)"
     [ -z "$a" ] && a="$(bot_prev AWG_BOT_ADMINS)"
     if [ -z "$t" ] || [ -z "$a" ]; then
         log "Бот: нет токена/chat_id — пропуск (доустановка: bash install.sh --install-bot)"
+        report_stage bot warn
         return
     fi
     _deploy_bot "$t" "$a"
+    report_stage bot ok
 }
 
 # ── доустановка бота ОТДЕЛЬНО, после установки слоя (--install-bot) ───────────
@@ -916,9 +770,13 @@ install_bot_only() {
     fi
     if [ -z "$token" ] || [ -z "$admins" ]; then
         log "❌ Нужны и токен, и chat_id. Примеры:"
-        log "   bash install.sh --install-bot 123456:ABC 111222333"
+        log "   bash install.sh --install-bot --bot-admins 111222333"
         log "   bash install.sh --bot-admins 111222333,444555666   (только админы)"
         exit 2
+    fi
+    if installer_ui && [ -z "$CLI_BOT_TOKEN$CLI_BOT_ADMINS" ]; then
+        review_install "Telegram-бот" "Применить" "Telegram ID · $admins" \
+            "Бот и сбор статистики будут установлены или обновлены." || exit 0
     fi
     _deploy_bot "$token" "$admins"
     # статистика могла быть не поднята, если слой ставили с --no-bot — гарантируем
@@ -931,26 +789,26 @@ remove_bot_only() {
         exit 0
     fi
     log "Удаляю Telegram-бот (слой AmneziaWG и клиенты остаются)…"
-    systemctl disable --now awg-bot 2>/dev/null || true
-    rm -f /etc/systemd/system/awg-bot.service
-    systemctl daemon-reload 2>/dev/null || true
-    rm -f "$DEST/bot/"{backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_sharing,page_appearance,antizapret_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py
+    python3 -IB "$REPO_DIR/overlay/bin/bot_upgrade.py" --remove || return 1
+    rm -f "$DEST/bot/"{archive_core,archive_bridge,backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_routes,message_format,bot_info,profile_actions,legacy_clients,client_groups,registry_reader,client_sharing,page_appearance,antizapret_settings,protocol_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }
 
 awg_layer() {
-    [ -f "$STATE" ] && . "$STATE"
-    local P="${AWG_PRESET:-medium}" T="${AWG_TEMPLATE:-}" F="${AWG_FP:-chrome}"
-    # Пусто — значит слой 3.1 настраивается как 2.0. Так ведут себя установки,
-    # сделанные до появления раздельных пресетов: у них в state только AWG_PRESET.
-    local P3="${AWG_PRESET3:-}" T3="${AWG_TEMPLATE3:-}"
-    local M="${AWG_MTU:-1320}" H="${AWG_HOST:-}"
-    # В обычном прогоне --awg уже записан в state диалогом collect_choices.
-    # План идёт мимо диалога, и без этой строки он показывал бы слои из
-    # install-state.env вместо запрошенных.
-    local V="${AWG_VER:-both}"
-    case "$CLI_AWG_VER" in 2|3|both) V="$CLI_AWG_VER" ;; esac
+    local resolved
+    local -a fields
+    # Resolve preset overrides in the read-only plan just as in collect_choices.
+    local -a overrides=("" "" "" "" "")
+    if [ "$PLAN" = 1 ] && [ -n "$CLI_PRESET" ]; then
+        overrides=("$CLI_PRESET" "$CLI_TEMPLATE" "$CLI_PRESET3" "$CLI_TEMPLATE3" "$CLI_FP")
+    fi
+    resolved="$(install_plan layer "$STATE" "$CLI_AWG_VER" "${overrides[@]}")" || return 2
+    mapfile -t fields <<< "$resolved"
+    [ "${#fields[@]}" = 11 ] && [ "${fields[10]}" = end ] || return 2
+    local V="${fields[0]}" P="${fields[1]}" T="${fields[2]}" P3="${fields[3]}" T3="${fields[4]}"
+    local F="${fields[5]}" M="${fields[6]}" H="${fields[7]}"
+    local AWG_BOT_INSTALL="${fields[8]}" AWG_BOT_ADMINS="${fields[9]}"
     local version=3.1
     if [ -s /etc/amnezia/amneziawg/obfuscation3.env ] &&
        ! grep -Eq "^AWG_RandomTrailers=['\"]?on['\"]?$" /etc/amnezia/amneziawg/obfuscation3.env; then
@@ -978,14 +836,24 @@ awg_layer() {
     local -a options3=()
     [ -z "${CLI_TRAILERS:-}" ] || options3+=(--random-trailers "$CLI_TRAILERS")
     [ -z "${CLI_COOKIES:-}" ] || options3+=(--disable-cookies "$CLI_COOKIES")
-    local -a guard_lock=()
+    [ -z "${CLI_MTU3:-}" ] || options3+=(--mtu3 "$CLI_MTU3")
     local expect_fresh=0
-    if [ "$PLAN" = 0 ] && ! layer_installed; then
-        guard_lock=(flock --nonblock --close /run/az-hub-first-awg.lock)
+    if [ "$PLAN" = 0 ] && [ "$RESUMING" = 0 ] && { [ "$FIRST_INSTALL" = 1 ] || ! layer_installed; }; then
+        { exec 9>/run/az-hub-first-awg.lock; } || return 2
+        flock -n 9 || { log "Установка AWG ещё выполняется."; return 2; }
         expect_fresh=1
     fi
+    local awg_step=both
+    if [ "$V" != both ]; then awg_step="awg$V"; fi
+    if [ "$expect_fresh" = 1 ] || [ "$RESUMING" = 1 ]; then
+        report_start
+        report_stage stock found
+        if [ "$RESUMING" = 1 ]; then report_stage resume ok; fi
+        report_stage "$awg_step"
+    fi
+    AZ_FIRST_DRAFT="${PENDING_STATE:-}" AZ_RESUMING="$RESUMING" AZ_FOLLOW="${vless:-}" \
     AZ_EXPECT_FRESH="$expect_fresh" AZ_HUB_WIZARD=1 AWG_REPO_BRANCH="$REPO_BRANCH" \
-    "${guard_lock[@]}" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
+    bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --awg "$V" $rec $plan "${options3[@]}" \
         --preset "$P" ${T:+--template "$T"} --fp "$F" --mtu "$M" ${H:+--host "$H"} \
         ${AZ_PORT_CHOICE:+--az-port "$AZ_PORT_CHOICE"} \
         ${VPN_PORT_CHOICE:+--vpn-port "$VPN_PORT_CHOICE"} \
@@ -994,13 +862,30 @@ awg_layer() {
         ${VPN3_PORT_CHOICE:+--vpn3-port "$VPN3_PORT_CHOICE"}
     # план на этом кончается: ни статистику, ни бота он не трогает
     [ "$PLAN" = 1 ] && return 0
-    publish_choices
+    if [ "$RESUMING" = 1 ]; then python3 -B "$FIRST_TOOL" verify; fi
+    # Existing servers keep their saved settings until integration succeeds.
+    if [ "$expect_fresh$RESUMING" = 00 ]; then publish_choices; fi
+    report_stage "$awg_step" ok
+    report_stage stats
     setup_stats
     setup_bot
-    if [ "$expect_fresh" = 1 ]; then
-        python3 -IB "$DEST/az_ovpn_speed.py" --install || log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."
+    if [ "$expect_fresh" = 1 ] || [ "$RESUMING" = 1 ]; then
+        report_stage speed
+        if python3 -IB "$DEST/az_ovpn_speed.py" --install; then report_stage speed ok
+        else report_stage speed warn; log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."; fi
     fi
-    if [ -t 0 ]; then configure_endpoints; fi
+    report_stage save
+    publish_choices
+    report_stage save ok
+    if [ "$expect_fresh" = 1 ] || [ "$RESUMING" = 1 ]; then
+        rm -f -- "$FIRST_RECORD"
+        { exec 9>&-; } || return 2
+    fi
+    if [ -t 0 ]; then
+        report_stage address
+        configure_endpoints
+        report_stage address ok
+    fi
     echo
     log "✅ Готово. AmneziaWG работает параллельно штатным сервисам AntiZapret."
     log "   Порты AWG закреплены в /etc/amnezia/amneziawg/services.env"
@@ -1072,8 +957,6 @@ migrate_layer() {
     [ "$cur" = replace ] && log "     (меняются порт Endpoint и туннельный IP)" \
                          || log "     (меняется порт Endpoint)"
     ask_yn "Продолжить миграцию?" n || { log "Отменено"; exit 0; }
-    [ -n "$CLI_PORTS" ] && parse_cli_ports
-    [ -n "$CLI_PORTS3" ] && parse_cli_ports3
     bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --migrate \
         ${AZ_PORT_CHOICE:+--az-port "$AZ_PORT_CHOICE"} \
         ${VPN_PORT_CHOICE:+--vpn-port "$VPN_PORT_CHOICE"}
@@ -1081,6 +964,23 @@ migrate_layer() {
 
 remove_layer() {
     exec python3 -IB "$REPO_DIR/overlay/bin/az_uninstall.py"
+}
+
+installer_menu() {
+    local output=$1 default=$2 title=$3 hint=$4 answer item
+    shift 4
+    if [ -t 0 ] && [ -t 2 ] && [ "${TERM:-}" != dumb ] && command -v python3 >/dev/null && [ -f "$REPO_DIR/overlay/bin/az_console.py" ]; then
+        answer="$(python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" menu "$default" "$title" "$hint" "$@")" || return 2
+        [[ "$answer" =~ ^[0-9]+$ ]] || return 2
+        printf -v "$output" '%s' "$answer"
+    else
+        printf '\n  AZ Hub · %s\n  %s\n\n' "$title" "$hint"
+        for item in "$@"; do
+            printf '  %2s) %s\n' "${item%%:*}" "${item#*:}"
+        done
+        echo "   0) Выход"
+        read_choice "$output" "$default" || return 2
+    fi
 }
 
 menu_existing() {
@@ -1092,31 +992,31 @@ menu_existing() {
         update_layer
         exit 0
     fi
-    echo
-    echo "═══════════════════════════════════════════════════════════════"
-    echo "  AmneziaWG уже установлен. Что сделать?"
-    echo "   1) Переустановить заново (переспросить ВСЕ параметры;"
-    echo "      новая обфускация → конфиги клиентов раздать заново)"
-    echo "   2) Обновить обфускацию (новый профиль, настройки прежние;"
-    echo "      конфиги клиентов раздать заново)"
-    echo "   3) Telegram-бот: установить / обновить токен / удалить"
-    echo "   4) Безопасное обновление с бэкапом, проверкой и откатом [по умолчанию]"
-    echo "   5) Удалить AZ Hub (план, резервная копия и подтверждение)"
-    echo "   6) Адрес подключения клиентов 2.0 и 3.1 (домен или IP)"
-    echo "   7) Посмотреть или сменить UDP-порты 2.0 и 3.1"
-    echo "   8) Домен маскировки клиентов 3.1"
-    echo "   9) Добавить отдельный профиль 3.1"
-    echo "  12) Страница подключения по HTTPS"
-    echo "  13) Заглушка на HTTPS 443"
+    local m b
+    local -a items=(
+        "1:Переустановить AWG · потребуется заново выдать конфиги"
+        "2:Сменить обфускацию · потребуется заново выдать конфиги"
+        "3:Telegram-бот · установка, токен и удаление"
+        "4:Безопасное обновление с резервной копией и откатом"
+        "5:Удалить AZ Hub · сначала показать план"
+        "6:Адрес подключения AWG 2.0 и 3.1"
+        "7:UDP-порты AWG 2.0 и 3.1"
+        "8:Домен маскировки AWG 3.1"
+        "9:Добавить отдельный профиль AWG 3.1"
+    )
     if [[ -f "$REPO_DIR/vless/setup_vless.py" ]]; then
-        echo "  10) VLESS Reality · установка и настройки"
+        items+=("10:VLESS · установка и настройки")
         if [ -x /usr/local/bin/az-vless ]; then
-            echo "  11) Обновить бота, статистику и Доктор для VLESS без обновления AWG"
+            items+=("11:Обновить бота, статистику и Доктор для VLESS без обновления AWG")
         fi
     fi
-    echo "   0) Выход"
-    local m b
-    read_choice m "4"
+    items+=("12:Страница подключения по HTTPS" "13:Заглушка на HTTPS 443")
+    items+=("14:Параметры AntiZapret · только просмотр")
+    while :; do
+        installer_menu m 4 "Обслуживание" "AZ Hub уже установлен. Для обновления выберите пункт 4." "${items[@]}" || exit 2
+        [ "$m" = 14 ] || break
+        python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" base-info || exit 2
+    done
     case "${m:-4}" in
         1)
             log "⚠️ Будет сгенерирован НОВЫЙ профиль обфускации: все розданные"
@@ -1129,7 +1029,13 @@ menu_existing() {
         2)
             log "⚠️ Новый профиль обфускации с текущими настройками (пресет/шаблон/бот"
             log "   сохраняются). Розданные клиентам конфиги придётся раздать заново."
-            ask_yn "Продолжить?" n || { log "Отменено"; exit 0; }
+            if installer_ui; then
+                review_install "Новый профиль AWG" "Пересоздать профиль" \
+                    "Текущие параметры и настройки бота сохранятся." \
+                    "Прежние конфиги перестанут работать. Выдайте клиентам новые." || exit 0
+            else
+                ask_yn "Продолжить?" n || { log "Отменено"; exit 0; }
+            fi
             collect_choices   # STATE есть → ответы берутся сохранённые, без вопросов
             # Пункт обещает НОВЫЙ профиль и уже взял подтверждение. Без этого
             # флага awg_layer уходит в --reapply и молча ничего не меняет —
@@ -1139,10 +1045,14 @@ menu_existing() {
             ;;
         3)
             if [ -f /etc/systemd/system/awg-bot.service ]; then
-                echo "   1) Обновить токен/админов   2) Удалить бота   0) Назад"
-                read_choice b "1"
+                installer_menu b 1 "Telegram-бот" "Изменения затронут службу бота." \
+                    "1:Обновить настройки" "2:Удалить бота" || exit 2
                 case "${b:-1}" in
-                    2) remove_bot_only ;;
+                    2)
+                        if installer_ui; then
+                            review_install "Удаление бота" "Удалить бота" "Управление через Telegram станет недоступно." || exit 0
+                        fi
+                        remove_bot_only ;;
                     0) log "Выход" ;;
                     *) install_bot_only ;;
                 esac
@@ -1194,9 +1104,10 @@ plan_entry() {
         log "затем запусти этот же скрипт с выбранными параметрами слоя."
         return 0
     fi
-    if ! layer_installed && [ ! -f "$STATE" ]; then
-        if [ -n "$CLI_PORTS" ]; then parse_cli_ports; fi
-        if [ -n "$CLI_PORTS3" ]; then parse_cli_ports3; fi
+    if [ "$UPDATE" = 1 ]; then
+        # The updater keeps installed layers, including az-awg2 without AWG_VER.
+        bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update --plan
+        return
     fi
     awg_layer
 }
@@ -1205,33 +1116,40 @@ plan_entry() {
 # Only the first interactive installation offers a combined setup. Keep the
 # choice out of install-state.env so updates never replay the VLESS wizard.
 install_components() {
-    local choice default=3 vless=0 installed=0
+    local choice default=3 vless=0 installed=0 cancelled=0
     if [ -x /usr/local/bin/az-vless ]; then
         installed=1
         default=4
     fi
-    echo "Какие компоненты установить поверх AntiZapret?"
-    echo "  1) AmneziaWG 2.0"
-    echo "  2) AmneziaWG 3.1"
-    echo "  3) AmneziaWG 2.0 и 3.1"
-    echo "  6) Страница подключения для штатных WireGuard, AWG 1.5 и OpenVPN"
-    echo "  7) Заглушка на HTTPS 443"
+    local hint
+    local -a items=("1:AmneziaWG 2.0" "2:AmneziaWG 3.1" "3:AmneziaWG 2.0 и 3.1")
     if [ "$installed" = 1 ]; then
-        echo "  4) Настройки установленного VLESS Reality"
-        echo "  5) Бот, статистика и Доктор для VLESS"
-        echo "При добавлении AWG существующие настройки VLESS сохранятся."
+        items+=("4:Настроить VLESS" "5:Бот, статистика и Доктор для VLESS")
+        hint="VLESS установлен. Добавление AWG сохранит его настройки."
     else
-        echo "  4) Только VLESS Reality (Доктор, статистика и бот по выбору)"
-        echo "К любому варианту AWG можно добавить VLESS, Telegram-бота и общую статистику."
+        items+=("4:Только VLESS · бот и статистика по выбору")
+        hint="К AWG можно добавить VLESS, бота и статистику."
     fi
-    echo "  0) Выход"
+    hint+=$'\nСтраница подключения работает со всеми установленными протоколами.'
+    items+=("6:Страница подключения" "7:Заглушка на HTTPS 443" "8:Параметры AntiZapret · только просмотр")
     while :; do
-        read_choice choice "$default" || return 1
+        installer_menu choice "$default" "Установка поверх AntiZapret" "$hint" "${items[@]}" || return 1
         case "${choice:-$default}" in
             0) return 0 ;;
-            1) CLI_AWG_VER=2; break ;;
-            2) CLI_AWG_VER=3; break ;;
-            3) CLI_AWG_VER=both; break ;;
+            1|2|3)
+                case "${choice:-$default}" in
+                    1) CLI_AWG_VER=2 ;;
+                    2) CLI_AWG_VER=3 ;;
+                    3) CLI_AWG_VER=both ;;
+                esac
+                if [ "$installed" = 0 ] && ! installer_ui && ask_yn "Добавить VLESS Reality после установки AWG?" n suggest-yes; then
+                    vless=1
+                    log "Сначала настроим AWG. Затем откроется мастер VLESS с отдельным подтверждением."
+                fi
+                cancelled=0
+                collect_choices first-menu
+                if [ "$cancelled" = 0 ]; then break; fi
+                ;;
             4)
                 if [ "$installed" = 1 ]; then
                     exec bash "$REPO_DIR/install.sh" --vless-settings
@@ -1240,6 +1158,7 @@ install_components() {
                 ;;
             6) exec bash "$REPO_DIR/install.sh" --page ;;
             7) exec bash "$REPO_DIR/install.sh" --home ;;
+            8) python3 -B "$REPO_DIR/overlay/bin/az_prompt.py" base-info || return 2 ;;
             5) if [ "$installed" = 1 ]; then
                    exec bash "$REPO_DIR/install.sh" --vless-tools
                fi
@@ -1247,56 +1166,59 @@ install_components() {
             *) echo "Выберите один из показанных пунктов." ;;
         esac
     done
-    if [ "$installed" = 0 ] && ask_yn "Добавить VLESS Reality после установки AWG?" n suggest-yes; then
-        vless=1
-        log "Сначала настроим AWG. Затем откроется мастер VLESS с отдельным подтверждением."
-    fi
-    collect_choices first-menu
     awg_layer
-    if [ "$vless" = 1 ]; then
+    after_first_awg "$vless"
+}
+
+after_first_awg() {
+    if [ "$1" = 1 ]; then
         log "AWG установлен. Если прервёшь настройку VLESS, продолжи через пункт 10 меню."
         export AZ_VLESS_TOOLS_INSTALLED=1
-        exec bash "$REPO_DIR/install.sh" --vless
+        report_stage vless
+        bash "$REPO_DIR/install.sh" --vless
+        return
     fi
+    report_stage vless skip
     bash "$REPO_DIR/install.sh" --page --first
 }
 
+resume_first_awg() {
+    local opts rc=0 vless token_available=0 action
+    [ -t 0 ] && [ "$SETUP_MENU" = 1 ] || {
+        log "Первая установка AWG прервана. Запустите bash install.sh в терминале для продолжения."
+        return 2
+    }
+    # Keep a second invocation out until the pending state has been published.
+    { exec 9>/run/az-hub-first-awg.lock; } || return 2
+    flock -n 9 || { log "Установка AWG ещё выполняется."; return 2; }
+    [ -f "$FIRST_RECORD" ] || return 2
+    pending_choices || return 2
+    if [ -n "$(bot_prev AWG_BOT_TOKEN)" ]; then token_available=1; fi
+    opts="$(python3 -B "$FIRST_TOOL" resume-plan "$STATE" "$token_available")" || rc=$?
+    [ "$rc" != 3 ] || return 0
+    [ "$rc" = 0 ] || return 2
+    IFS=: read -r CLI_COOKIES vless action <<< "$opts"
+    [[ "$action" = ready || "$action" = token ]] || return 2
+    RESUMING=1
+    if [ "$action" = token ]; then
+        ask_valid CLI_BOT_TOKEN "  › Токен @BotFather · ввод скрыт  " '^[0-9]+:[A-Za-z0-9_-]+$' "Проверьте токен Telegram."
+    fi
+    awg_layer
+    if [ -n "$vless" ]; then after_first_awg "$vless"; fi
+}
+
 main() {
-    if [ -t 0 ] && [ -t 2 ]; then
-        echo "Enter принимает выделенный ответ. Для замены сразу введите свой. Д = да, Н = нет." >&2
-    fi
-    DEFER_STATE=0; PENDING_STATE=""
-    local item
-    for item in "$CLI_PRESET" "$CLI_PRESET3"; do
-        case "$item" in ""|router|low|medium|high|paranoid) ;; *) log "Неизвестный профиль AWG. Допустимы router, low, medium, high, paranoid."; exit 2 ;; esac
-    done
-    for item in "$CLI_TEMPLATE" "$CLI_TEMPLATE3"; do
-        case "$item" in ""|quic|tls|web|voip|dns|mixed) ;; *) log "Неизвестный шаблон AWG. Допустимы quic, tls, web, voip, dns, mixed."; exit 2 ;; esac
-    done
-    case "$CLI_FP" in ""|chrome|firefox|safari) ;; *) log "Укажите chrome, firefox или safari."; exit 2 ;; esac
-    # Validate explicit port pairs before plan, service cleanup or state writes.
-    if (( UPDATE + MIGRATE + INSTALL_BASE + UNINSTALL + INSTALL_BOT + REMOVE_BOT > 1 )); then
-        echo "Выберите одно действие установки, обновления или удаления за запуск." >&2
-        exit 2
-    fi
-    (
-        if [ -n "$CLI_PORTS" ]; then parse_cli_ports; fi
-        if [ -n "$CLI_PORTS3" ]; then parse_cli_ports3; fi
-        if ! layer_installed; then
-            for port in "${AZ_PORT_CHOICE:-}" "${VPN_PORT_CHOICE:-}" "${AZ3_PORT_CHOICE:-}" "${VPN3_PORT_CHOICE:-}"; do
-                [ -z "$port" ] || check_new_udp_port "$port" || exit 2
-            done
-        fi
-    )
-    if [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
-        if [ "$UPDATE$MIGRATE$INSTALL_BASE$UNINSTALL$INSTALL_BOT$REMOVE_BOT" != 000000 ] ||
-           { [ "$CLI_AWG_VER" != 3 ] && [ "$CLI_AWG_VER" != both ]; } ||
-           layer_installed || [ -f "$STATE" ]; then
-            echo "Опции 3.1 установщика предназначены для нового слоя с --awg 3 или --awg both." >&2
-            echo "На установленном сервере используй --update. Явный переход описан в README." >&2
-            exit 2
-        fi
-    fi
+    FIRST_INSTALL=0; PENDING_STATE=""; RESUMING=0
+    FIRST_RECORD="/etc/amnezia/amneziawg/.az-hub-first.json"
+    FIRST_TOOL="$REPO_DIR/overlay/bin/az_first_install.py"
+    local installed=0 ports end
+    if layer_installed; then installed=1; fi
+    ports="$(install_plan preflight "$STATE" "$CLI_AWG_VER" "$CLI_PRESET" "$CLI_TEMPLATE" \
+        "$CLI_PRESET3" "$CLI_TEMPLATE3" "$CLI_FP" "$CLI_PORTS" "$CLI_PORTS3" "$RESERVED_PORTS" \
+        "$installed" "$CLI_TRAILERS$CLI_COOKIES$CLI_MTU3" \
+        "$UPDATE$MIGRATE$INSTALL_BASE$UNINSTALL$INSTALL_BOT$REMOVE_BOT" "$PLAN")" || exit 2
+    IFS=: read -r AZ_PORT_CHOICE VPN_PORT_CHOICE AZ3_PORT_CHOICE VPN3_PORT_CHOICE end <<< "$ports"
+    [ "$end" = end ] || exit 2
     # При установке через bash <(curl…) stdin занят потоком скрипта, и read
     # берёт данные оттуда, а не с клавиатуры (симптом: «y» будто проигнорирован).
     # Если есть управляющий терминал и мы в интерактивном сценарии — привязываем
@@ -1311,6 +1233,10 @@ main() {
     if [ "$PLAN" = 1 ]; then
         plan_entry
         exit $?
+    fi
+    if layer_installed && [ -f "$FIRST_RECORD" ] && [ "$UPDATE$MIGRATE$INSTALL_BOT" != 000 ]; then
+        log "Сначала завершите установку AWG в терминале командой bash install.sh."
+        return 2
     fi
     if [ -f /etc/systemd/system/awg-resume.service ]; then
         log "Найден устаревший awg-resume.service. Проверьте его вручную перед установкой."
@@ -1351,12 +1277,16 @@ main() {
         log "AntiZapret не обнаружен (нет /root/antizapret/client.sh и up.sh)."
         log "Для установки AmneziaWG и VLESS Reality нужна работающая база AntiZapret."
         log ""
-        log "На чистой машине запусти bash install.sh --install-base и проверь SSH."
+        log "Для чистого VPS начни с bash install.sh --check-base. Установи AntiZapret по docs/installation.md и проверь SSH."
         log "затем, после перезагрузки:"
         log "    bash install.sh                     # выбор AWG и VLESS Reality"
         exit 1
     fi
     log "AntiZapret обнаружен"
+    if layer_installed && [ -f "$FIRST_RECORD" ]; then
+        resume_first_awg
+        return
+    fi
     # слой уже стоит, а явных флагов нет → меню вместо молчаливой переустановки
     # (раньше повторный запуск без флагов молча генерил новую обфускацию и ломал
     # все розданные клиентам конфиги). --reconfigure/--preset — осознанный выбор,
@@ -1364,7 +1294,7 @@ main() {
     if layer_installed && [ "$RECONFIGURE" = 0 ] && [ -z "$CLI_PRESET" ]; then
         menu_existing   # выполняет выбранное действие и завершает скрипт
     fi
-    if ! layer_installed && [ ! -f "$STATE" ]; then DEFER_STATE=1; fi
+    if ! layer_installed && [ ! -f "$STATE" ]; then FIRST_INSTALL=1; fi
     if [ "$SETUP_MENU" = 1 ] && [ -t 0 ] && ! layer_installed && [ ! -f "$STATE" ]; then
         install_components
         return

@@ -110,32 +110,43 @@ def stream(src, dst, digest, size):
         size -= len(block)
 
 
+def encrypt_file(packed, tmp):
+    """Seal the original tar bytes, preserving native AntiZapret compatibility."""
+    secret = os.environ.get("BACKUP_PASS", "")
+    require(secret.strip() and not any(c in secret for c in "\r\n\0"), "Проверьте пароль")
+    salt = os.urandom(32)
+    digest = mac(salt)
+    body = Path(tmp) / "body"
+    cipher(packed, body, False)
+    ready = Path(tmp) / "sealed"
+    with body.open("rb") as src, ready.open("wb") as dst:
+        dst.write(MAGIC + salt)
+        stream(src, dst, digest, body.stat().st_size)
+        dst.write(digest.digest())
+    ready.chmod(0o600)
+    return ready
+
+
 def publish(stage, output, encrypt):
     """Publish only a complete file, on the destination filesystem."""
-    target = Path(str(output) + ".enc") if encrypt else output
-    require(encrypt or target.suffix != ".enc", "Для .enc укажите --encrypt")
-    if encrypt:
-        require(not output.exists(), "По этому пути уже есть открытый архив. Выберите другое имя.")
+    require(encrypt and os.environ.get("BACKUP_PASS"), "Нужен пароль архива")
+    target = output if output.suffix == ".enc" else Path(str(output) + ".enc")
+    require(not output.exists() and not output.is_symlink() and not target.exists() and not target.is_symlink(),
+            "Выберите новое имя архива")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         packed = Path(tmp) / "packed"
         run("tar", "-czf", packed, "-C", stage, ".")
         run("tar", "-tzf", packed, stdout=subprocess.DEVNULL)
-        ready = packed
-        if encrypt:
-            salt = os.urandom(32)
-            digest = mac(salt)
-            body = Path(tmp) / "body"
-            cipher(packed, body, False)
-            ready = Path(tmp) / "sealed"
-            with body.open("rb") as src, ready.open("wb") as dst:
-                dst.write(MAGIC + salt)
-                stream(src, dst, digest, body.stat().st_size)
-                dst.write(digest.digest())
+        ready = encrypt_file(packed, tmp)
         ready.chmod(0o600)
         with ready.open("rb") as f:
             os.fsync(f.fileno())
         os.replace(ready, target)
     return target
+
+
+def encrypted_name(file):
+    return file.name.endswith((".enc", ".enc.tar.gz"))
 
 
 def decrypt(file, tmp):
@@ -194,7 +205,7 @@ def unpack(file, folder, trusted_key=None, *, project=PROJECT, roots=ROOTS):
     seen = set()
     total = 0
     with tempfile.TemporaryDirectory() as work:
-        if file.suffix == ".enc":
+        if encrypted_name(file):
             try:
                 file = decrypt(file, Path(work))
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -715,16 +726,27 @@ def apply(folder, etc, dest, args, *, finish=None):
         previous_pki.rename(PKI)
     marker = etc / ".restore-in-progress"
     vault = Path(tempfile.mkdtemp(prefix=".before-restore-", dir=dest))
+    guard = getattr(args, "restore_guard", None)
     undo = []
     for i, (_, dst) in enumerate(items):
         saved = None
         if dst.exists():
             saved = vault / str(i)
-            copy(dst, saved)
+            if guard:
+                from az_restore_guard import clone
+                clone(dst, saved)
+            else:
+                copy(dst, saved)
         undo.append((saved, dst))
     atomic(vault / "paths.json", json.dumps([[p.name if p else None, str(d)] for p, d in undo]).encode())
     log(f"Предыдущее состояние и исключённые файлы сохранены в {vault}")
-    atomic(marker, f"MARK_STARTED={int(time.time())}\nMARK_ARCHIVE={shlex.quote(str(args.file))}\n".encode())
+    note = f"MARK_STARTED={int(time.time())}\nMARK_ARCHIVE={shlex.quote(str(args.file))}\n".encode()
+    if guard:
+        from az_restore_guard import write
+        guard.arm_awg(vault, undo, note)
+        write(marker, note)
+    else:
+        atomic(marker, note)
     applied = 0
     touched = []
     def status(unit, query):
@@ -732,10 +754,18 @@ def apply(folder, etc, dest, args, *, finish=None):
     def remember(unit):
         touched.append((unit, status(unit, "is-enabled"), status(unit, "is-active")))
     try:
+        # Legacy CLI installations may contain only the standalone archive tools.
+        def check_manager():
+            if "AZ_HUB_JOB_ROLE" in os.environ:
+                import az_job_limits
+                az_job_limits.check_manager()
+
+        check_manager()
         for unit in retired:
             remember(unit)
             run("systemctl", "disable", "--now", unit)
         for src, dst in items:
+            check_manager()
             applied += 1
             replace(src, dst)
         for unit, _, _, _ in services.values():
@@ -747,6 +777,7 @@ def apply(folder, etc, dest, args, *, finish=None):
             restart_extra(plan)
         for iface, (_, port, _, _) in services.items():
             verify_live(etc, iface, port)
+        check_manager()
         if finish is not None:
             finish()
     except BaseException:
@@ -765,14 +796,20 @@ def apply(folder, etc, dest, args, *, finish=None):
             for iface, (unit, port, _, _) in services.items():
                 if status(unit, "is-active"):
                     verify_live(etc, iface, port)
-            marker.unlink()
+            if guard:
+                guard.commit_awg(undo)
+            else:
+                marker.unlink()
         if touched and not getattr(args, "hub_only", False):
             try:
                 restart_extra(local)
             except (ValueError, OSError, subprocess.CalledProcessError):
                 log("Проверьте восстановление OpenVPN, DNS и маршрутов вручную.")
         raise
-    marker.unlink()
+    if guard:
+        guard.commit_awg(items)
+    else:
+        marker.unlink()
     if args.restore_bot:
         log("bot.env восстановлен. Проверьте токен и администраторов, затем перезапустите awg-bot.")
     log("Восстановление завершено. Проверьте awg-doctor.")
@@ -819,6 +856,7 @@ def main():
             require(not (args.etc / ".restore-in-progress").exists(),
                     "Сначала завершите прерванное восстановление")
             snapshot(folder, args.etc, args.dest)
+            require(os.environ.get("BACKUP_PASS"), "Нужен пароль архива")
             if args.for_update:
                 require(not args.telegram, "Копия для отката доступна только локально")
                 import awg_rollback
@@ -841,7 +879,7 @@ def main():
             clients(probe, services)
             exports(probe / CLIENTS, args.dest, "--check-profiles" if args.for_update else "--check-tree")
             seal(folder, key)
-            print(publish(folder, output, args.encrypt or bool(os.environ.get("BACKUP_PASS"))))
+            print(publish(folder, output, True))
         else:
             unpack(args.file, folder, key if args.telegram else None)
             os.environ.pop("BACKUP_PASS", None)

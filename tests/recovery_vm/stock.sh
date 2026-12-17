@@ -40,6 +40,13 @@ for profile in wg aw; do
   "${ns[@]}" ip link del "$profile"
   echo "$profile handshake and tunnel ping OK"
 done
+# A periodic sync could repair a dropped VLESS filter before the rate test.
+# Require the same four redirects across both OpenVPN lease events.
+vless_filters() {
+  jq -ce '[.rules[] | select(.dev == "azvl-host") | .cookie] | sort | select(length == 4)' \
+    "/run/az-hub/speed/owned/$(cat /root/ext/id).json"
+}
+original_filters=$(vless_filters)
 : > /run/lab-openvpn.log
 "${ns[@]}" openvpn --config openvpn.ovpn --log /run/lab-openvpn.log --route-nopull --dev labtun --dev-type tun &
 ovpn_pid=$!
@@ -48,10 +55,13 @@ grep -q 'Initialization Sequence Completed' /run/lab-openvpn.log
 gw=$("${ns[@]}" ip -4 -o addr show dev labtun | awk '{print $4}' | cut -d/ -f1)
 "${ns[@]}" ping -I labtun -c 3 -W 2 "${gw%.*}.1" >/dev/null
 echo 'OpenVPN TLS and tunnel ping OK'
+[[ $(vless_filters) == "$original_filters" ]]
 # Sample while the management status still contains the active session.
 sleep 3
 python3 /opt/antizapret-awg/awg_stats.py quota-poll >/dev/null
 kill "$ovpn_pid"; wait "$ovpn_pid" || true; ovpn_pid=
+[[ $(vless_filters) == "$original_filters" ]]
+echo 'VLESS redirects unchanged across OpenVPN connect and disconnect'
 for name in link page; do
   field=happ
   if [[ $name == page ]]; then field=page; fi

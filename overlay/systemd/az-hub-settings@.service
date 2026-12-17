@@ -1,0 +1,33 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub protocol settings and AntiZapret list editor
+ConditionPathExists=/opt/antizapret-awg/bot.env
+
+[Service]
+StateDirectory=az-hub-audit
+StateDirectoryMode=0700
+Type=exec
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_settings.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+RestrictNamespaces=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/run/az-hub -/root/antizapret/config
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+RuntimeMaxSec=5800s
+TasksMax=32
+MemoryMax=384M
+LimitCORE=0

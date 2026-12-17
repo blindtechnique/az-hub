@@ -1,6 +1,8 @@
 """Telegram backup delivery and confirmed, two-stage recovery."""
 import asyncio
-import gzip
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
+from typing import Any
 import html
 import json
 import os
@@ -19,14 +21,20 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import FSInputFile, Message
 
 from bot_keyboard import back, kb
+from message_format import heading
 import bot_jobs
+import archive_core as core
+from archive_core import LABEL, RecoveryNotice, archive_type
 
 BACKUP_SH = os.environ.get("AWG_BACKUP_SH", "/usr/local/bin/awg-backup")
 HUB_ARCHIVES = Path("/var/backups/az-hub")
 ARCHIVE_PART = 18 * 1024 * 1024  # Each part must also fit Telegram getFile.
-LABEL = {"hub": "AZ-Hub", "stock": "AntiZapret", "awg": "Прежний AWG"}
 RESTORE_ERRORS = (OSError, ValueError, EOFError, zlib.error, tarfile.TarError, TelegramAPIError, asyncio.TimeoutError, subprocess.TimeoutExpired)
+_outgoing = ContextVar("outgoing", default=None)
 RESTORE_BACK = "archive:restore"
+CHAT_COPIES = {"archive:send": ("hub",), "archive:stock": ("stock",), "archive:both": ("stock", "hub")}
+VPS_COPIES = {"archive:create": "hub", "archive:store-stock": "stock"}
+BACKUP_ACTIONS = CHAT_COPIES.keys() | VPS_COPIES.keys()
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
@@ -40,48 +48,45 @@ def write_backup_part(source, target, size):
             size -= len(block)
 
 
-def archive_type(path):
-    # No extraction here. The selected backend verifies the local signature
-    # or issuance receipt before trusting any content.
-    with gzip.open(path, "rb") as stream:
-        size = 0
-        while chunk := stream.read(1024 * 1024):
-            size += len(chunk)
-            if size > 2 * 1024**3:
-                raise ValueError("size")
-    names = set()
-    with tarfile.open(path, "r|gz") as archive:
-        for member in archive:
-            if len(names) >= 100000:
-                raise ValueError("count")
-            names.add(Path(member.name).parts[0] if Path(member.name).parts else "")
-    if "hub" in names and "MANIFEST" in names:
-        return "hub"
-    if "amneziawg" in names and "MANIFEST" in names:
-        return "awg"
-    if {"wireguard", "easyrsa3"} <= names:
-        return "stock"
-    raise ValueError("format")
-
-
-class RecoveryNotice(ValueError):
-    pass
+async def route_archive(c: Any, action: str, state: Any, *, bot: Any,
+                        menu: Callable[..., Awaitable[Any]], key_state: Any, isolated: bool,
+                        features: Callable[[], Mapping[str, Any]]) -> Any:
+    """Only isolated handlers accept password state and resumable recovery."""
+    await state.clear()
+    if action in BACKUP_ACTIONS or (isolated and action.startswith("archive:key")):
+        async with bot_jobs.activity(bot, c.message.chat.id):
+            if isolated:
+                return await menu(c, action, state=state, key_state=key_state)
+            return await menu(c, action)
+    if isolated:
+        return await menu(c, action, resumable=c.from_user.id in features()["resumable"])
+    return await menu(c, action)
 
 
 class BackupRestore:
     def __init__(self, *, bot, run, show, component_bundle, versions, private_admin,
-                 standalone_vless, client_lock):
+                 standalone_vless, client_lock, available=None, manager=None):
         self.bot = bot
         self.run = run
         self.show = show
         self.component_bundle = component_bundle
+        self.available = available
+        self.manager = manager or (lambda uid: False)
         self.versions = versions
         self.private_admin = private_admin
         self.standalone_vless = standalone_vless
         self.client_lock = client_lock
         self._pending_restore = {}
 
+    async def allowed(self, c, permitted):
+        return await permitted() if permitted else self.private_admin(c)
+
+    def saved_path(self, path):
+        return path
+
     async def send_hub_archive(self, c, path, digest, label="AZ-Hub", *, permitted=None):
+        if path.suffix != ".enc" or not await asyncio.to_thread(core.sealed, path):
+            raise ValueError("Разрешена отправка только зашифрованных архивов")
         size = path.stat().st_size
         count = (size + ARCHIVE_PART - 1) // ARCHIVE_PART
         if not count:
@@ -93,12 +98,12 @@ class BackupRestore:
                 if count > 1:
                     part = Path(tmp, f"{path.name}.part{i+1:03}")
                     await asyncio.to_thread(write_backup_part, source, part, min(ARCHIVE_PART, size - source.tell()))
-                if not (await permitted() if permitted else self.private_admin(c)):
+                if not await self.allowed(c, permitted):
                     raise PermissionError("Administrator access revoked")
                 caption = label + " · " + path.name
                 if count > 1:
                     caption += f" · часть {i+1} из {count}\nСоберите все части по порядку перед восстановлением."
-                caption += "\nВнутри приватные ключи. Храните копию в защищённом месте."
+                caption += "\n🔐 Архив зашифрован. Храните пароль отдельно от копии."
                 caption += "\nSHA256 всего архива\n<code>" + digest + "</code>"
                 await self.bot.send_document(c if permitted else c.from_user.id, FSInputFile(part, filename=part.name),
                                         caption=caption, parse_mode="HTML", request_timeout=300)
@@ -128,30 +133,26 @@ class BackupRestore:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ("restore.txt" if set(records) == {"stock", "hub"} else "instructions.txt")
             path.write_text(text, encoding="utf-8")
-            if not (await permitted() if permitted else self.private_admin(c)):
+            if not await self.allowed(c, permitted):
                 raise PermissionError
             await self.bot.send_document(c if permitted else c.from_user.id, FSInputFile(path, filename=path.name),
                                     caption=("Сохраните restore.txt вместе с обоими архивами. Мастер сам проверит их при переносе."
                                              if path.name == "restore.txt" else "Инструкция для ручного восстановления."))
 
     async def make_archive(self, kind):
-        cmd = self.bundle_cmd("stock-backup") if kind == "stock" else self.bundle_cmd("hub-backup", "backup")
+        cmd = core.backup_command(self.bundle_cmd, kind, _outgoing.get())
         for delay in (0, 0.25, 0.5, 1, 2):
             if delay:
                 await asyncio.sleep(delay)
             rc, out, _ = await bot_jobs.finish_in_thread(self.run, cmd, timeout=300)
             if rc != os.EX_TEMPFAIL:
                 break
-        lines = out.splitlines()
-        path = Path(lines[-1]) if lines else Path()
-        prefix = "backup" if kind == "stock" else "hub"
-        if (rc or path.parent != HUB_ARCHIVES or not re.fullmatch(prefix + r"-[\w.-]+\.tar\.gz", path.name)
-                or path.is_symlink() or not path.is_file()):
-            raise ValueError("archive")
-        checksum = re.fullmatch(r"SHA256 ([0-9a-f]{64})", lines[-2]) if len(lines) >= 2 else None
-        return path, checksum[1] if checksum else ""
+        return core.backup_info(kind, rc, out, _outgoing.get() or HUB_ARCHIVES)
 
     async def scheduled(self, uid, permitted):
+        return await self.outgoing(self._scheduled, uid, permitted)
+
+    async def _scheduled(self, uid, permitted):
         records = {}
         try:
             async with bot_jobs.maintenance:
@@ -168,7 +169,18 @@ class BackupRestore:
             for path, _ in records.values():
                 path.unlink(missing_ok=True)
 
+    async def outgoing(self, action, *args):
+        with tempfile.TemporaryDirectory(prefix="az-outgoing-") as tmp:
+            scope = _outgoing.set(Path(tmp))
+            try:
+                return await action(*args)
+            finally:
+                _outgoing.reset(scope)
+
     async def deliver(self, c, kinds):
+        return await self.outgoing(self._deliver, c, kinds)
+
+    async def _deliver(self, c, kinds):
         await self.show(c, "Готовлю копии. Дождитесь отчёта о доставке.", kb([back()]))
         records, missing, report = {}, [], []
         # Both backends publish uniquely named archives. Once prepared, they can
@@ -190,8 +202,7 @@ class BackupRestore:
                 missing.append(kind)
                 report.append(f"⚠️ {LABEL[kind]} · копия не подготовлена.")
                 if kind == "stock":
-                    report.append("Проверьте штатный client.sh и поддержку unshare. Запасной вариант через SSH — "
-                                  "<code>/root/antizapret/client.sh 8</code>.")
+                    report.append("Проверьте штатный client.sh и поддержку unshare. Повторите через консоль az-hub.")
                 continue
             path, digest = records[kind]
             try:
@@ -199,8 +210,7 @@ class BackupRestore:
                 report.append(f"✅ {LABEL[kind]} · отправлено файлов {count}")
             except RESTORE_ERRORS:
                 missing.append(kind)
-                report.append(f"⚠️ {LABEL[kind]} · доставка не подтверждена. Проверьте копию на VPS.")
-            report.append("<code>" + html.escape(str(path)) + "</code>")
+                report.append(f"⚠️ {LABEL[kind]} · доставка не подтверждена. Повторите отправку.")
         if not self.private_admin(c):
             return
         try:
@@ -211,10 +221,12 @@ class BackupRestore:
         await c.message.answer("\n".join(report), parse_mode="HTML", reply_markup=kb([back("archive:save")]))
         return await self.show(c, "Отчёт о доставке отправлен ниже.", kb([back()]))
 
-    async def archive_menu(self, c, action):
+    async def archive_menu(self, c, action, *, resumable=None):
         if not self.private_admin(c):
             return
-        available = self.component_bundle().is_file()
+        if action in VPS_COPIES and not self.manager(c.from_user.id):
+            return await self.show(c, "Сохранять на VPS может владелец или суперадминистратор.", kb([back("archive:save")]))
+        available = self.available() if self.available is not None else self.component_bundle().is_file()
         rows = []
         if action.startswith(("archive:load:", "archive:apply:", "archive:check:")):
             return await self.recovery_action(c, action)
@@ -225,37 +237,41 @@ class BackupRestore:
             except RESTORE_ERRORS:
                 text = "Не удалось отправить инструкцию. Повторите позже."
             return await self.show(c, text, kb([back("archive:restore")]))
-        if action in ("archive:create", "archive:send", "archive:stock", "archive:both"):
+        if action in BACKUP_ACTIONS:
             if not available:
                 return await self.show(c, "Обновите инструменты AZ-Hub.", kb([back()]))
-            if action != "archive:create":
-                return await self.deliver(c, {"archive:send": ["hub"], "archive:stock": ["stock"],
-                                         "archive:both": ["stock", "hub"]}[action])
+            if action in CHAT_COPIES:
+                return await self.deliver(c, CHAT_COPIES[action])
+            kind = VPS_COPIES[action]
             try:
                 async with bot_jobs.maintenance:
-                    if not self.private_admin(c):
+                    if not self.private_admin(c) or not self.manager(c.from_user.id):
                         return
-                    path, _ = await self.make_archive("hub")
+                    path, _ = await self.make_archive(kind)
             except RESTORE_ERRORS:
                 return await self.show(c, "Не удалось создать копию. Проверьте сервер.", kb([back()]))
             if self.private_admin(c):
-                return await self.show(c, "✅ Копия AZ-Hub на сервере\n<code>" + html.escape(str(path)) + "</code>", kb([back()]))
+                return await self.show(c, f"✅ Копия {LABEL[kind]} на сервере\n<code>" + html.escape(str(self.saved_path(path))) + "</code>", kb([back()]))
             return
         if action == "archive:save":
-            text = ("<b>Резервная копия</b>\nПолная копия включает два архива и restore.txt для переноса на новый VPS. "
-                    "Мастер сам проверит оба архива по restore.txt. Архивы также остаются на сервере.\n\n"
-                    "В Telegram попадут приватные ключи без пароля. Штатный архив содержит ключ центра "
-                    "сертификации OpenVPN. Токен бота сохраните отдельно.")
+            text = (heading("💾", "Резервная копия") + "\n\nПолная копия включает два архива и restore.txt для переноса на новый VPS. "
+                    "Мастер сам проверит оба архива по restore.txt. При отправке в Telegram копии на VPS не сохраняются.\n\n"
+                    "🔐 Оба архива шифруются. Введите пароль при выдаче или сохраните его для своего аккаунта. "
+                    "Для личного расписания нужен сохранённый пароль. Токен бота сохраните отдельно.")
             if available:
                 rows.extend([[("📦 Оба архива и инструкция", "archive:both")],
-                             [("Только AntiZapret", "archive:stock"), ("Только AZ-Hub", "archive:send")],
-                             [("Сохранить AZ-Hub только на VPS", "archive:create")],
+                             [("Только AntiZapret", "archive:stock"), ("Только AZ-Hub", "archive:send")]])
+                if self.manager(c.from_user.id):
+                    rows.append([("На VPS · AntiZapret", "archive:store-stock"), ("На VPS · AZ Hub", "archive:create")])
+                rows.extend([[("🔐 Пароль бэкапов", "archive:key")],
                              [("🕒 Расписание копий", "schedule:menu")]])
         else:
-            text = ("<b>Восстановление</b>\nВыберите копию этого сервера. Сначала проверю файлы и покажу план. "
-                    "Для переезда, старых неподписанных или зашифрованных копий скачайте инструкцию. Пароли в чат не отправляйте.")
+            text = (heading("♻️", "Восстановление") + "\n\nВыберите копию этого сервера. Сначала проверю файлы и покажу план. "
+                    "Для .enc нужен сохранённый личный пароль. Для другого пароля, переезда или неподписанных копий используйте SSH.")
             if available:
-                if self.resume_file(c.from_user.id).is_file():
+                if resumable is None:
+                    resumable = self.resume_file(c.from_user.id).is_file()
+                if resumable:
                     rows.extend([[("Продолжить AZ-Hub", "archive:load:resume")],
                                  [("Отменить второй шаг", "archive:load:forget")]])
                 rows.extend([[("Оба архива · с перезагрузкой", "archive:load:both")],
@@ -284,36 +300,16 @@ class BackupRestore:
         actual = await asyncio.to_thread(archive_type, path)
         if actual != kind:
             raise RecoveryNotice(f"Получен архив «{LABEL[actual]}». Сейчас нужен «{LABEL[kind]}».")
-        if kind == "stock":
-            cmd = self.bundle_cmd("stock-backup", "check", path)
-        elif kind == "hub":
-            cmd = self.bundle_cmd("hub-backup", "restore", path, "--plan")
-        else:
-            cmd = [BACKUP_SH, "restore", str(path), "--telegram", "--plan"]
-        rc, out, err = await asyncio.to_thread(self.run, cmd, timeout=300)
-        if rc:
-            reason = "Проверьте подпись, совместимость и состав копии. Для переноса используйте инструкцию."
-            if kind == "stock":
-                reason = ("Принимаются только штатные копии, выданные этим сервером через AZ-Hub. "
-                          "Проверьте также, что в /root нет старого backup*.tar.gz и каталогов распаковки.")
-            raise RecoveryNotice(LABEL[kind] + " не прошёл проверку. " + reason)
-        if kind == "stock":
-            return ("AntiZapret заменит штатные ключи и настройки, выполнит скрипты из копии и перезагрузит VPS. "
-                    "Позднее отозванные ключи могут снова заработать. Текущая база будет сохранена перед заменой. "
-                    "Проверьте доступ к консоли хостера.")
-        plan = (err + "\n" + out).strip()
-        if "Подтвердите список через SSH" in plan or "Уйдут или изменятся" in plan:
-            raise RecoveryNotice("Изменятся клиенты или сроки AWG. Проверьте план и подтвердите замену через SSH.")
-        if len(plan) > 1600:
-            raise RecoveryNotice("План слишком длинный для проверки в чате. Проверьте его целиком через SSH с --plan.")
-        warning = ("Прежний формат может заменить настройки OpenVPN и перезапустить службы.\n"
-                   if kind == "awg" else "")
-        return LABEL[kind] + "\n" + warning + plan
+        cmd = core.plan_command(kind, path, self.bundle_cmd, BACKUP_SH)
+        return core.plan_text(kind, *await asyncio.to_thread(self.run, cmd, timeout=300))
+
+    async def prepare_plans(self, uid, task):
+        kind = task["next"]
+        task["plans"][kind] = await self.recovery_plan(kind, task["path"])
 
     async def review_upload(self, uid, task):
         kind = task["next"]
-        plan = await self.recovery_plan(kind, task["path"])
-        task["plans"][kind] = plan
+        await self.prepare_plans(uid, task)
         task["part"] = 0
         task["prefix"] = ""
         if task["both"] and kind == "stock":
@@ -325,9 +321,11 @@ class BackupRestore:
         task["nonce"] = secrets.token_hex(10)
         self.expire_restore(uid, task, 120)
         native = "stock" in task["plans"]
-        text = "<b>План восстановления</b>\n\n" + html.escape("\n\n".join(task["plans"].values()))
+        text = heading("♻️", "План восстановления") + "\n\n" + html.escape("\n\n".join(task["plans"].values()))
         if task["both"]:
             text += "\n\nПосле перезагрузки откройте «Восстановить → Продолжить AZ-Hub». Второй шаг потребует подтверждения."
+        if task.get("approval"):
+            text += f'\n\nСначала разрешите действие в консоли сервера\n<code>az-hub --approval {task["approval"]}</code>'
         text += "\n\nПодтверждение действует 2 минуты."
         label = "Восстановить AntiZapret и перезагрузить VPS" if native else "Применить восстановление"
         return text, kb([[(label, "archive:apply:" + task["nonce"])], back(RESTORE_BACK)])
@@ -336,16 +334,16 @@ class BackupRestore:
         return HUB_ARCHIVES / f".resume-{uid}.tar.gz"
 
     def remember_second_step(self, uid, path):
-        dest = self.resume_file(uid)
-        if dest.exists():
-            raise RecoveryNotice("Сначала завершите или отмените предыдущий перенос AZ-Hub.")
-        with tempfile.TemporaryDirectory(dir=HUB_ARCHIVES) as tmp:
-            copy = Path(tmp)/"resume"
-            with path.open("rb") as src, copy.open("xb") as dst:
-                os.fchmod(dst.fileno(), 0o600)
-                shutil.copyfileobj(src, dst)
-            dest.with_suffix(".boot").write_text(BOOT_ID.read_text())
-            os.link(copy, dest)
+        core.remember(self.resume_file(uid), path, BOOT_ID)
+
+    async def forget(self, uid):
+        self.resume_file(uid).unlink(missing_ok=True)
+        self.resume_file(uid).with_suffix(".boot").unlink(missing_ok=True)
+
+    async def load_resume(self, uid, task):
+        if self.resume_file(uid).with_suffix(".boot").read_text() == BOOT_ID.read_text():
+            raise RecoveryNotice("Сначала дождитесь перезагрузки и проверьте восстановление AntiZapret.")
+        await asyncio.to_thread(shutil.copyfile, self.resume_file(uid), task["path"])
 
     async def apply_recovery(self, c, task):
         uid = c.from_user.id
@@ -369,9 +367,7 @@ class BackupRestore:
             if not self.private_admin(c) or self._pending_restore.get(uid) is not task:
                 raise RecoveryNotice("Запрос отменён.")
             unit = "az-hub-stock-restore"
-            cmd = ["systemd-run","--unit="+unit,"--on-active=15s","--timer-property=RemainAfterElapse=no","--collect",
-                   "--setenv=AWG_CLIENT_SH_LOCK="+self.client_lock,
-                   *self.bundle_cmd("stock-backup","restore",digest)]
+            cmd = core.stock_command(self.bundle_cmd, digest, self.client_lock)
             rc, _, _ = await asyncio.to_thread(self.run, cmd, timeout=30)
             if rc:
                 raise RecoveryNotice("Запуск не подтверждён. Перед повтором проверьте systemctl status " + unit + ".timer")
@@ -399,8 +395,10 @@ class BackupRestore:
         if op == "load":
             self.drop_restore(uid)
             if value == "forget":
-                self.resume_file(uid).unlink(missing_ok=True)
-                self.resume_file(uid).with_suffix(".boot").unlink(missing_ok=True)
+                try:
+                    await self.forget(uid)
+                except RESTORE_ERRORS:
+                    return await self.show(c, "Не удалось отменить второй шаг. Проверьте состояние восстановления.", nav)
                 return await self.show(c,"Ожидание второго шага отменено. Исходные архивы сохранены.",nav)
             if value not in (*LABEL,"both","resume"):
                 return
@@ -422,9 +420,7 @@ class BackupRestore:
         task["busy"] = True
         try:
             if op == "load":
-                if self.resume_file(uid).with_suffix(".boot").read_text() == BOOT_ID.read_text():
-                    raise RecoveryNotice("Сначала дождитесь перезагрузки и проверьте восстановление AntiZapret.")
-                await asyncio.to_thread(shutil.copyfile,self.resume_file(uid),task["path"])
+                await self.load_resume(uid, task)
                 text,nav = await self.review_upload(uid,task)
             elif op == "check" and task["part"] and task["next"]:
                 text,nav = await self.review_upload(uid,task)
@@ -453,16 +449,16 @@ class BackupRestore:
         if task.get("busy"):
             return await m.answer("Дождитесь проверки предыдущего файла и повторите отправку.")
         name = m.document.file_name or ""
-        part = re.fullmatch(r"(.+\.tar\.gz)\.part([0-9]{3})",name,re.I)
+        part = re.fullmatch(r"(.+\.tar\.gz(?:\.enc)?)\.part([0-9]{3})",name,re.I)
         nav = kb([back(RESTORE_BACK)])
-        if name.lower().endswith(".enc") or (m.document.file_size or 0)>20*1024**2:
-            return await m.answer("Зашифрованные файлы и документы больше 20 МиБ восстановите через SSH. "
+        if (m.document.file_size or 0)>20*1024**2:
+            return await m.answer("Документы больше 20 МиБ восстановите через SSH. "
                                   "Инструкция доступна в меню восстановления. Пароль в чат не отправляйте.",reply_markup=nav)
         if part:
             if int(part[2]) != task["part"]+1 or (task["prefix"] and part[1]!=task["prefix"]):
                 return await m.answer(f"Нужна часть {task['part']+1:03} того же архива.",reply_markup=nav)
-        elif task["part"] or not name.lower().endswith((".tar.gz",".tgz")):
-            return await m.answer("Нужен .tar.gz или очередная часть этого же архива.",reply_markup=nav)
+        elif task["part"] or not name.lower().endswith((".tar.gz",".tgz",".tar.gz.enc",".tgz.enc")):
+            return await m.answer("Нужен .tar.gz.enc, .tar.gz или очередная часть этого же архива.",reply_markup=nav)
         task["busy"] = True
         try:
             f = await self.bot.get_file(m.document.file_id)

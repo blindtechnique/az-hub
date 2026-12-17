@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AZ Hub · Демо консоли</title>
+<title>AZ Hub 1.5.0 · Демо консоли</title>
 <link rel="icon" href="assets/az-hub.svg">
 <style>
 *{box-sizing:border-box}
@@ -31,39 +31,72 @@ footer{padding:16px 24px;background:#13252f;color:#bfd6df;font-size:15px}
 kbd{font:inherit;color:#93edcf;font-weight:700}
 #reset{color:#93edcf;border:1px solid #3c6062;border-radius:22px;padding:8px 16px;margin:18px 0}
 @media(max-width:540px){#terminal{font-size:14px}.bar,footer{padding:12px;font-size:13px;gap:7px}h2{font-size:18px}#items button{grid-template-columns:15px 25px 1fr;padding:9px 5px}header{font-size:14px;gap:10px}.dots{display:none}}
+#items button:disabled{color:#8aa2aa;cursor:default}
+#items button:disabled:hover{box-shadow:none}
+#items button:disabled[aria-current]{background:#223c41}
+#items button{min-height:34px;padding:4px 10px}
+#hint{white-space:pre-wrap;overflow-wrap:anywhere}
+#hint[data-flag=ok]::first-line{color:#a7e4c4}
+#hint[data-flag=warn]::first-line{color:#ffd984}
+#hint[data-flag=stop]::first-line{color:#ff9797}
+#hint form{display:flex;gap:12px}
+#hint input{width:65%;border:1px solid #47777b;border-radius:6px;font:inherit;background:#13252f;color:white;padding:8px}
+#hint button{color:#93edcf}
+@media(max-width:540px){#items button{padding:9px 5px}}
 </style>
 </head>
 <body>
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" alt="">AZ Hub</a><a href="demo.html">Бот</a><a href="connect.html">Подключение</a></header>
 <h1>Консоль az-hub</h1>
-<p>Откройте «Клиенты» и измените квоту Анны. Используйте стрелки или нажимайте на строки. Это сокращённый пример без подключения к серверу.</p>
+<p>Откройте «Клиенты» и измените квоту Анны. Используйте стрелки или нажимайте на строки. Неактивные пункты показаны для ориентира. Изменения действуют только в этом окне.</p>
 <main id="terminal" tabindex="-1">
-<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>AZ Hub · 1.2.0</strong></div>
+<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.5.0</strong></div>
 <section>
 <div role="status"><h2 id="name">Главное меню</h2><div id="hint"></div></div>
 <div id="items"></div>
 <noscript>Включите JavaScript для демонстрации.</noscript>
 </section>
-<footer><span><kbd>↑ ↓</kbd> Выбор</span><span><kbd>Enter</kbd> Открыть</span><span><kbd>←</kbd> Назад</span><span><kbd>0–9</kbd> Пункт</span></footer>
+<footer><span><kbd>↑ ↓</kbd> Выбор</span><span><kbd>Enter</kbd> Открыть</span><span><kbd>←</kbd> Назад</span><span><kbd>0–9</kbd> Номер <strong id="digits"></strong></span></footer>
 </main>
 <button id="reset">↺ Сбросить демо</button>
 <script>
 const $=id=>document.getElementById(id);
-let quota,days,speed,paused,active,actions,back;
-function show(title,hint,rows,parent){
-  $('name').textContent=title;
+let account,active,actions,back,digits;
+const presets=[5,10,20];
+const protocols=['WireGuard / AWG 1.5 · AntiZapret','AmneziaWG 2.0 · AntiZapret',
+  'AmneziaWG 3.1 · AntiZapret','OpenVPN','VLESS'];
+const number=n=>n.toLocaleString('ru-RU',{maximumFractionDigits:2});
+function speed(){
+  if(!account.speed)return 'без ограничений';
+  const [down,up=down]=String(account.speed).split('/');
+  return '↓ '+down+'  ↑ '+up+' Мбит/с';
+}
+const expiry=()=>account.days?new Date(Date.now()+account.days*86400000).toLocaleDateString('ru-RU',{timeZone:'UTC'})+' UTC':'без ограничения срока';
+const exhausted=()=>account.quota>0&&account.used>=account.quota;
+const stopped=()=>account.paused||(exhausted()&&!account.slow);
+const status=()=>account.paused?'Пауза':stopped()?'Квота исчерпана':exhausted()?'Снижение скорости по квоте':
+  !account.az&&!account.vpn?'Оба режима отключены':!account.az||!account.vpn?'Доступ открыт частично':'Без общей блокировки';
+const quota=()=>account.quota?number(account.used)+' ГБ из '+number(account.quota)+' ГБ · осталось '+
+  number(Math.max(0,account.quota-account.used))+' ГБ'+(account.slow?' · после исчерпания до '+account.slow+' Мбит/с':''):
+  'без лимита'+(account.used?' · учтено '+number(account.used)+' ГБ':'');
+function show(title,hint,rows,parent,selected=1,exit='Назад'){
+  $('name').textContent='AZ Hub  /  '+title;
   $('hint').textContent=hint;
+  $('hint').dataset.flag=hint.startsWith(status())?(stopped()?'stop':exhausted()||!account.az||!account.vpn?'warn':'ok'):'';
   back=parent;
-  actions=parent?[...rows,['Назад',parent]]:rows;
+  digits='';
+  actions=[...rows,[exit,parent]];
   $('items').replaceChildren(...actions.map(([label,run],i)=>{
     const el=document.createElement('button'),num=document.createElement('span');
-    num.textContent=(i===rows.length?0:i+1)+'.';
+    num.textContent=(i===rows.length?0:i+1)+'';
     el.append(num,label);
-    el.onclick=run;
+    el.disabled=!run;
+    if(!run)el.title='Недоступно в демо';
+    else el.onclick=()=>run();
     el.onfocus=()=>select(i);
     return el;
   }));
-  select(0);
+  select(selected?selected-1:rows.length);
 }
 function select(i){
   active=(i+actions.length)%actions.length;
@@ -71,49 +104,122 @@ function select(i){
     if(active===j)el.setAttribute('aria-current','true');
     else el.removeAttribute('aria-current');
   });
+  $('digits').textContent=digits;
 }
-function home(){
-  show('Главное меню','● Службы работают  ·  1 клиент  ·  2 устройства\nUbuntu 24.04   CPU 6%   Память 38%   Диск 21%',[
+function home(selected=1){
+  show('1.5.0','Ubuntu 24.04   CPU 6%   Память 38%   Диск 21%\nКлиентов 1   Устройств 2',[
     ['Клиенты',clients],
-    ['Информация о сервере',()=>info('Сервер · demo','Ubuntu 24.04 amd64\n4 vCPU · 4 ГБ ОЗУ · 40 ГБ SSD\nAZ Hub 1.2.0 · канал main')],
-    ['Диагностика',()=>info('Диагностика','✓ Интерфейсы WG и AWG доступны\n✓ OpenVPN UDP работает\n✓ VLESS · проверка Fake IP пройдена\n✓ Сроки и квоты синхронизированы')],
-    ['Компоненты',()=>info('Компоненты','● AntiZapret · WireGuard и OpenVPN\n● AmneziaWG 3.1\n● VLESS · XHTTP TLS\n● Страница подключения\n● Telegram')],
-    ['Отчёты',reports],
-    ['Обновление и канал',()=>info('Обновление и канал','Канал main · AZ Hub 1.2.0\nВ демо проверка обновлений отключена.')]
-  ]);
+    ['Информация о сервере',()=>info('Информация о сервере','Ubuntu 24.04 amd64\n4 vCPU · 4 ГБ ОЗУ · 40 ГБ SSD\nAZ Hub 1.5.0',()=>home(2))],
+    ['Диагностика',()=>info('Диагностика','Демонстрационные данные\n✓ Интерфейсы WG и AWG доступны\n✓ OpenVPN UDP работает\n✓ VLESS · проверка Fake IP пройдена',()=>home(3))],
+    ['Компоненты'],['Отчёты',reports],['Создать полный бэкап'],['Расписание копий на VPS'],
+    ['Удалить AZ Hub'],['Обновление и канал'],['Восстановить из архива'],['Telegram · администраторы и уведомления']
+  ],()=>{show('Выход','Демонстрация завершена.',[],reset,0,'Запустить снова')},selected,'Выход');
 }
-function info(label,body){show(label,body,[],home)}
+function info(label,body,previous){show(label,body,[],previous,0)}
 function reports(){
   show('Отчёты','Трафик за завершённый период по UTC',[
-    ['За вчера',()=>show('За вчера','anna   ↓ 2,1 ГБ   ↑ 120 МБ\nCPU · пик 26%   ОЗУ · пик 48%',[],reports)],
-    ['За прошлую неделю',()=>show('За прошлую неделю','anna   ↓ 14 ГБ   ↑ 1 ГБ\nCPU · пик 39%   ОЗУ · пик 51%',[],reports)]
-  ],home);
+    ['За вчера',()=>info('За вчера','Анна   ↓ 2,1 ГБ   ↑ 120 МБ\nCPU · пик 26%   ОЗУ · пик 48%',reports)],
+    ['За прошлую неделю',()=>info('За прошлую неделю','Анна   ↓ 14 ГБ   ↑ 1 ГБ\nCPU · пик 39%   ОЗУ · пик 51%',reports)],
+    ['Расписание владельца']
+  ],()=>home(5));
 }
-function clients(){show('Клиенты · 1','Страница 1 из 1',[['anna  ·  '+(paused?'пауза':'доступ открыт'),card]],home)}
-function change(prompt,fn){show('Подтверждение',prompt,[['Подтвердить',()=>{fn();card()}]],card)}
-function card(){
-  show('Клиенты / anna',(paused?'Пауза':'● Доступ открыт')+'  ·  '+days+' дн.\nОсталось '+(quota-38)+' из '+quota+' ГБ  ·  '+(speed?speed+' Мбит/с':'Без лимита скорости')+'\n↓ 35 ГБ    ↑ 3 ГБ    2 устройства',[
-    ['Протоколы',()=>show('Профили anna','Телефон · VLESS\nНоутбук · AmneziaWG 3.1',[],card)],
-    ['Продлить',()=>show('Продлить доступ','Срок увеличится для обоих устройств.',[7,30,90].map(n=>['На '+n+' дн.',()=>change('Добавить '+n+' дн.?',()=>days+=n)]),card)],
-    [paused?'Снять паузу':'Поставить на паузу',()=>change(paused?'Разрешить доступ?':'Остановить все подключения?',()=>paused=!paused)],
-    ['Пополнить квоту',()=>show('Пополнение','Текущий расход сохранится.',[10,50,100].map(n=>['+ '+n+' ГБ',()=>change('Новая квота · '+(quota+n)+' ГБ',()=>quota+=n)]),card)],
-    ['Скорость',()=>show('Скорость','Общий лимит для всех устройств.',[5,10,20,0].map(n=>[n?n+' Мбит/с':'Без ограничений',()=>change(n?'Ограничить до '+n+' Мбит/с?':'Снять лимит?',()=>speed=n)]),card)]
-  ],clients);
+function clients(){show('Клиенты · 1 · стр. 1','',[['Анна  ·  '+status(),()=>card()],['Поиск'],['Создать клиента']],()=>home())}
+function change(text,fn,index){
+  show('Подтверждение',text,[['Подтвердить',()=>{fn();card(index)}]],()=>card(index),0,'Отмена');
+}
+function access(){
+  const extend=n=>change('Добавить '+n+' дн. к сроку Анны?',()=>account.days+=n,4);
+  const pause=account.paused?'Снять паузу':'Приостановить';
+  show('Анна','Дни добавляются к оставшемуся сроку. Дата включительно, по UTC.',[
+    ...[7,30,90].map(n=>['+'+n+' дней',()=>extend(n)]),['Свой срок или дата'],
+    ['Убрать общий срок',()=>change('Убрать общий срок?',()=>account.days=0,4)],
+    [pause,()=>change(pause+' доступ для всех устройств?',()=>account.paused=!account.paused,4)]
+  ],()=>card(4));
+}
+function enterValue(title,previous,validate,apply){
+  info(title,'',previous);
+  const form=document.createElement('form'),input=document.createElement('input'),ok=document.createElement('button');
+  input.required=true;input.maxLength=12;input.autocomplete='off';input.setAttribute('aria-label',title);
+  input.oninput=()=>input.setCustomValidity('');
+  ok.textContent='Enter ↵';
+  form.append(input,ok);
+  form.onsubmit=e=>{
+    e.preventDefault();
+    const text=input.value.trim().replace(',','.');
+    if(validate(text))apply(text);
+    else{input.setCustomValidity('Проверьте значение.');input.reportValidity()}
+  };
+  $('hint').append(form);
+  input.focus();
+}
+function budget(){
+  const set=n=>change('Общий лимит · '+number(n)+' ГБ. Расход сохранится.',()=>account.quota=n,5);
+  const volume=add=>enterValue('Объём в ГБ',budget,s=>/^\d+(\.\d{1,2})?$/.test(s)&&Number(s)>0&&Number(s)<=10000,
+    s=>set((add?account.quota:0)+Number(s)));
+  const rows=[...[10,50,100].map(n=>[n+' ГБ',()=>set(n)]),['Свой объём',()=>volume(false)]];
+  if(account.quota)rows.push(['Пополнить',()=>volume(true)],['Без лимита',()=>change('Отключить квоту?',()=>{account.quota=0;account.slow=0},5)]);
+  if(account.quota||account.used)rows.push(['Обнулить расход квоты',()=>change('Обнулить расход? Статистика трафика сохранится.',()=>account.used=0,5)]);
+  if(account.quota)rows.push(['Период квоты'],['После исчерпания',afterQuota]);
+  show('Анна','Одна квота на все протоколы и устройства. '+quota(),rows,()=>card(5));
+}
+function afterQuota(){
+  show('После исчерпания квоты','Общее правило для всех устройств',[
+    ['Закрыть доступ',()=>change('Закрыть доступ при исчерпании?',()=>account.slow=0,5)],
+    ['Снизить скорость',()=>enterValue('Мбит/с в обоих направлениях',budget,s=>/^[1-9]\d*$/.test(s)&&+s<=10000,
+      s=>change('Снизить скорость до '+s+' Мбит/с?',()=>account.slow=Number(s),5))]
+  ],budget);
+}
+function rates(){
+  const set=n=>change(n?'Ограничить скорость · '+n+' Мбит/с?':'Снять лимит скорости?',()=>account.speed=n,6);
+  show('Анна','Обычная скорость всех устройств · '+speed(),[
+    ...presets.map(n=>[n+' Мбит/с',()=>set(n)]),
+    ['Своя скорость',()=>enterValue('Мбит/с · 20 или 20/5 (скачивание/отдача)',rates,
+      s=>/^[1-9]\d*(\/[1-9]\d*)?$/.test(s)&&s.split('/').every(n=>+n<=10000),set)],
+    ['Без ограничений',()=>set(0)]
+  ],()=>card(6));
+}
+function modes(){
+  const names=[['az','AntiZapret'],['vpn','Полный VPN']];
+  const hint=names.map(([m,label])=>label+(account[m]?' · включён':' · выключен')).join('\n')+
+    '\nДля всех протоколов и устройств. Ссылка сохранится.'+(stopped()?'\nДействует общая блокировка.':'');
+  const rows=names.map(([m,label])=>{
+    const action=(account[m]?'Отключить ':'Включить ')+label;
+    return [action,()=>show('Подтверждение',action+' для всех устройств клиента.\nВторой режим и ссылка останутся прежними.',
+      [['Подтвердить',()=>{account[m]=!account[m];modes()}]],modes,0,'Отмена')];
+  });
+  show('Режимы доступа · Анна',hint,rows,()=>card(3));
+}
+function card(index=1){
+  const limit=account.slow&&exhausted()?'до '+account.slow+' Мбит/с':speed();
+  show('Анна',status()+(stopped()||!account.az&&!account.vpn?'   ○ Офлайн':'   ● Онлайн')+'\nСрок   '+expiry()+'\nКвота   '+quota()+
+    '\nСкорость   '+limit+'\nВсего   ↓ 35 ГБ    ↑ 3 ГБ\nСегодня   ↓ 1,4 ГБ   ↑ 92 МБ\nIP   192.0.2.24 · Москва',[
+    ['Протоколы · '+protocols.length,()=>show('Протоколы · Анна','',protocols.map(p=>[p]).concat([['Добавить протокол']]),()=>card(),0)],
+    ['Устройства · 2',()=>info('Устройства · Анна','Телефон · VLESS\nНоутбук · AmneziaWG 3.1',()=>card(2))],
+    ['Режимы доступа',modes],['Доступ и срок',access],['Общая квота',budget],['Скорость',rates],
+    ['Статистика',()=>info('Статистика · Анна','VLESS · 23 ГБ\nAmneziaWG 3.1 · 10 ГБ\nOpenVPN · 4 ГБ\nWireGuard / AWG 1.5 · 1 ГБ\nAmneziaWG 2.0 · 0 Б',()=>card(7))],
+    ['Описание'],['Протоколы страницы подключения'],['Объединить'],['Отделить профиль'],['Обновить',()=>card(12)]
+  ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{
   if(e.ctrlKey||e.altKey||e.metaKey||e.shiftKey)return;
   const k=e.key;
-  if(k==='Enter'&&e.target.closest('a, #reset'))return;
+  if(e.target.closest('form')&&k!=='Escape'||e.target.closest('a, #reset')&&k==='Enter')return;
   if(['ArrowUp','ArrowDown','Home','End'].includes(k)){
-    select(k==='Home'?0:k==='End'?actions.length-1:active+(k==='ArrowUp'?-1:1));
-    $('items').children[active].focus();
-  }else if(k==='Enter'||k==='ArrowRight')actions[active][1]();
-  else if(['ArrowLeft','Escape','0'].includes(k))back?.();
-  else if(/^[1-9]$/.test(k))actions[Number(k)-1]?.[1]();
-  else return;
+    digits='';
+    const dir=k==='ArrowUp'||k==='End'?-1:1;
+    let i=k==='Home'?-1:k==='End'?actions.length:active;
+    do{i=(i+dir+actions.length)%actions.length}while(!actions[i][1]);
+    $('items').children[i].focus();
+  }else if(k==='Enter'||k==='ArrowRight'){
+    if(!digits||+digits<actions.length)actions[active][1]?.();
+  }else if(k==='ArrowLeft'||k==='Escape')back();
+  else if(/^[0-9]$/.test(k)||k==='Backspace'){
+    digits=k==='Backspace'?digits.slice(0,-1):(digits+k).slice(-3);
+    select(+digits>0&&+digits<actions.length?+digits-1:actions.length-1)
+  }else return;
   e.preventDefault();
 });
-function reset(){quota=100;days=30;speed=10;paused=false;home()}
+function reset(){account={quota:100,used:38,days:30,speed:10,paused:false,slow:0,az:true,vpn:true};home()}
 $('reset').onclick=reset;
 reset();
 </script>

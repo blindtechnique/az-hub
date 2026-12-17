@@ -4,6 +4,7 @@ import json
 import re
 import time
 
+import az_audit
 import az_clients as hub
 import az_console as ui
 from az_reports import volume
@@ -132,7 +133,8 @@ def apply(root, card, op, arg, title, lines=None, plan=None):
     fresh(root, card)
     if not ui.approve(title, lines):
         return None
-    return hub.request(root, op, card["id"], arg, plan["confirm"])
+    with az_audit.console(root, op, card["id"], arg):
+        return hub.request(root, op, card["id"], arg, plan["confirm"])
 
 
 def result_note(result):
@@ -244,6 +246,8 @@ def add_profile(root, card, did=""):
             if p["name"] == name and p.get("certificate_record", "V") == "V"}
     options = {k: v for k, v in ui.protocols(root).items()
                if k not in used and (not did or k in hub.DEVICE_SERVICES)}
+    if did and "ovpn" in options:
+        options["ovpn"] = "OpenVPN UDP · роутер"
     n = ui.choose("Добавить протокол · " + display, list(options.values()),
                   "" if options else "Свободных установленных протоколов нет.")
     if not n:
@@ -259,6 +263,8 @@ def add_profile(root, card, did=""):
         preset = list(PRESETS)[n-1]
         lines.append(PRESETS[preset])
     duration = "3650" if service == "ovpn" else "0"
+    if did and service == "ovpn":
+        lines.append("Отдельный сертификат на 3650 дней. Общая скорость и срок доступа задаются в карточке.")
     if service not in ("ovpn", "vanilla") and not card.get("temporary"):
         durations = {"0": "По сроку карточки", "1": "1 день", "7": "7 дней", "30": "30 дней"}
         n = ui.choose("Срок профиля", list(durations.values()),
@@ -286,8 +292,9 @@ def add_profile(root, card, did=""):
             or ui.protocols(root).get(service) != label):
         raise ValueError("План изменился. Выберите протокол заново.")
     try:
-        ui.create_profile(root, name, service, duration, preset)
-        result = hub.request(root, "attach", key, arg, plan["confirm"])
+        with az_audit.console(root, "attach", key):
+            ui.create_profile(root, name, service, duration, preset)
+            result = hub.request(root, "attach", key, arg, plan["confirm"])
     except ui.ERRORS as exc:
         raise ValueError("Проверьте список клиентов. Если профиль создан отдельно, используйте «Объединить».") from exc
     return result_note(result)

@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from collections import namedtuple
+from contextlib import closing
 from datetime import datetime, timezone
 
 DB_PATH = os.environ.get("AWG_STATS_DB", "/opt/antizapret-awg/stats.db")
@@ -123,7 +124,9 @@ def _ifaces():
     layer31 = False
     layer3 = None
     try:
-        for line in open(env, encoding="utf-8"):
+        with open(env, encoding="utf-8") as settings:
+            lines = settings.readlines()
+        for line in lines:
             line = line.strip()
             if line.startswith("LAYER31="):
                 layer31 = line.split("=", 1)[1].strip().strip("'\"") == "1"
@@ -222,16 +225,19 @@ CREATE TABLE IF NOT EXISTS vless_daily (
 """
 
 
-def db():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+def db(*, readonly=False, path=None):
+    if readonly:
+        from az_clients import stats_reader
+        return stats_reader(path or DB_PATH)
+    conn = sqlite3.connect(path or DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    with db() as c:
+def init_db(*, path=None):
+    os.makedirs(os.path.dirname(path or DB_PATH), exist_ok=True)
+    with closing(db(path=path)) as c, c:
         c.executescript(SCHEMA)
         # миграция БД прошлых версий: добавить peers.origin, если её нет
         cols = [r[1] for r in c.execute("PRAGMA table_info(peers)").fetchall()]
@@ -239,7 +245,7 @@ def init_db():
             c.execute("ALTER TABLE peers ADD COLUMN origin TEXT DEFAULT 'awg2'")
 
 
-def ingest_vless(snapshot):
+def ingest_vless(snapshot, *, staging=None):
     """One atomic checkpoint. Xray counters belong to an invocation and email,
     historical traffic belongs to the credential pair. Never modify AWG rows."""
     generation = snapshot["invocation"]
@@ -250,8 +256,8 @@ def ingest_vless(snapshot):
         raise ValueError("invalid snapshot")
     now = int(time.time())
     day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
-    init_db()
-    with db() as c:
+    init_db(path=staging)
+    with closing(db(path=staging)) as c, c:
         c.execute("UPDATE vless_clients SET active=0 WHERE active=1")
         owners = {}
         for name, user in users.items():
@@ -357,23 +363,27 @@ def vless_rows(c, today):
     return [VlessRow(*row) for row in rows]
 
 
-def vless_card(c, name):
+def vless_card(c, name, view=None):
     row = c.execute("""SELECT identity,active,seen FROM vless_clients WHERE name=?
                        ORDER BY active DESC,seen DESC,rowid DESC LIMIT 1""", (name,)).fetchone()
     if not row:
-        return f"📊 <b>{name}</b> · VLESS\nПока нет сохранённых показаний."
+        return f"📊 <b>{escape(name)}</b> · VLESS\nПока нет сохранённых показаний."
     uid, active, seen = row
     today = datetime.now(timezone.utc).date().isoformat()
-    parts = dict((mode, (up, down, day, ts)) for mode, up, down, day, ts in c.execute(
-        """SELECT mode,sum(up),sum(down),sum(CASE WHEN day=? THEN up+down ELSE 0 END),max(activity)
-           FROM vless_daily WHERE identity=? GROUP BY mode""", (today, uid)))
-    up, down, day = (sum(x[i] for x in parts.values()) for i in range(3))
-    ts = max((x[3] for x in parts.values()), default=0)
+    parts = {mode: (up, down, today_up, today_down, ts) for mode, up, down, today_up, today_down, ts in c.execute(
+        """SELECT mode,sum(up),sum(down),sum(CASE WHEN day=? THEN up ELSE 0 END),
+                  sum(CASE WHEN day=? THEN down ELSE 0 END),max(activity)
+           FROM vless_daily WHERE identity=? GROUP BY mode""", (today, today, uid))}
+    if view:
+        return view.vless(name, active, seen, parts)
+    up, down, day_up, day_down = (sum(x[i] for x in parts.values()) for i in range(4))
+    day = day_up + day_down
+    ts = max((x[4] or 0 for x in parts.values()), default=0)
     lines = [f"📊 <b>{name}</b> · VLESS" + ("" if active else " · архив"),
              f"Всего ↓{human(down)} ↑{human(up)} (Σ {human(up+down)})",
              f"Сегодня (UTC) {human(day)}", "", "↓ скачано · ↑ отправлено клиентом"]
     for mode, label in (("az", "AntiZapret"), ("vpn", "VPN (full)")):
-        u, d, _, _ = parts.get(mode, (0, 0, 0, 0))
+        u, d, *_ = parts.get(mode, (0, 0))
         lines.append(f"{label} ↓{human(d)} ↑{human(u)}")
     lines += ["", "Последний трафик " + dt(ts), "Снимок " + dt(seen)]
     return "\n".join(lines)
@@ -444,9 +454,11 @@ def parse_dump(text: str) -> list:
 
 # ── опрос ────────────────────────────────────────────────────────────────────
 
-def poll(dump_override: dict = None, *, fast=False, activity=None):
-    """Один цикл сбора. dump_override={iface: dumptext} — для тестов."""
-    init_db()
+def poll(dump_override: dict = None, *, fast=False, activity=None, staging=None):
+    """Do not acknowledge live disconnects or prune history in a restore preview."""
+    if staging is not None and not fast:
+        raise ValueError("Для восстановления нужен быстрый снимок")
+    init_db(path=staging)
     names = load_names()
     now = int(time.time())
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -457,10 +469,12 @@ def poll(dump_override: dict = None, *, fast=False, activity=None):
     if activity is not None and readable and not missing:
         activity["ovpn"] = len(sessions)
     recent = set()
-    with db() as c:
+    with closing(db(path=staging)) as c, c:
         for iface, binary, origin in IFACES:
             text = (dump_override[iface] if dump_override and iface in dump_override
                     else dump_iface(iface, binary))
+            if staging is not None and not text and os.path.exists(os.path.join("/sys/class/net", iface)):
+                raise ValueError("Не удалось сверить текущие счётчики " + iface)
             if activity is not None and text:
                 activity.setdefault("wg", 0)
             for p in parse_dump(text):
@@ -539,7 +553,7 @@ def poll(dump_override: dict = None, *, fast=False, activity=None):
                     c.execute("""INSERT INTO connections(pubkey,ts,ip,rx_start,tx_start)
                                  VALUES(?,?,?,?,?)""", (pk, now, entry["ip"], rx, tx))
                     new_ips.add(entry["ip"])
-    if DB_PATH == OVPN_EVENTS_DB:
+    if staging is None and DB_PATH == OVPN_EVENTS_DB:
         collect_ovpn_finals()
     if fast:
         return missing
@@ -789,7 +803,7 @@ def apply_ovpn_final(c, event, owners):
 
 def ingest_ovpn_final(event):
     init_db()
-    with db() as c:
+    with closing(db()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         owners = ovpn_owners()
         adopt_ovpn_owners(c, owners)
@@ -816,7 +830,7 @@ def collect_ovpn_finals(*, checkpoint=False):
             raise
         print("AZ Hub: OpenVPN certificate inventory unavailable, retrying later", file=sys.stderr)
         return 0
-    with db() as c:
+    with closing(db()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         adopt_ovpn_owners(c, owners)
         for path, event in batch:
@@ -988,7 +1002,33 @@ LAYER_TITLE = {"vanilla": "стоковый WG", "awg2": "AmneziaWG 2.0",
                "awg31": "AmneziaWG 3.1", "awg3": "AmneziaWG 3.x", "openvpn": "OpenVPN"}
 
 
-def client(name: str, origin: str = None) -> str:
+def telegram_layer(origin):
+    return "WireGuard / AWG 1.5" if origin == "vanilla" else LAYER_TITLE.get(origin, "WG/AWG")
+
+
+def telegram_peers(c, view, name, layer, rows, now, *, readonly=False):
+    marks = ",".join("?" for _ in rows)
+    keys = tuple(row[6] for row in rows)
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    today = c.execute(f"""SELECT coalesce(sum(tx),0),coalesce(sum(rx),0)
+                          FROM daily WHERE day=? AND pubkey IN ({marks})""", (day, *keys)).fetchone()
+    history = c.execute(f"""SELECT ts,ip FROM connections WHERE pubkey IN ({marks})
+                            ORDER BY ts DESC LIMIT 10""", keys).fetchall()
+    latest = max(rows, key=lambda row: row[4])
+    session = c.execute("""SELECT ts,ip,rx_start,tx_start FROM connections WHERE pubkey=?
+                           ORDER BY ts DESC LIMIT 1""", (latest[6],)).fetchone()
+
+    from functools import lru_cache
+
+    @lru_cache(maxsize=12)
+    def location(ip):
+        geo = geo_module().lookup(ip, c, cached_only=True) if readonly else geoip(ip)
+        return " · ".join(filter(None, (geo.get("isp"), geo.get("city") or geo.get("country"))))
+
+    return view.peers(name, layer, rows, today, history, location, now, ONLINE_WINDOW, session)
+
+
+def client(name: str, origin: str = None, *, view=None, readonly=False) -> str:
     """Карточка клиента: сводка по ВСЕМ его интерфейсам внутри слоя.
 
     Одно имя — это, как правило, несколько peer'ов с разными ключами. У
@@ -1000,11 +1040,12 @@ def client(name: str, origin: str = None) -> str:
     Топ-5 в информации о сервере этим не страдал, потому что считает JOIN'ом по
     всем строкам сразу.
     """
-    init_db()
+    if not readonly:
+        init_db()
     now = int(time.time())
-    with db() as c:
+    with (db(readonly=True) if readonly else db()) as c:
         if origin == "vless":
-            return vless_card(c, name)
+            return vless_card(c, name, view)
         if origin:
             prows = c.execute("""SELECT pubkey,iface,origin FROM peers
                                  WHERE name=? AND origin=? ORDER BY iface""",
@@ -1015,12 +1056,14 @@ def client(name: str, origin: str = None) -> str:
                               (name,)).fetchall()
         if not prows:
             if origin is None and c.execute("SELECT 1 FROM vless_clients WHERE name=?", (name,)).fetchone():
-                return vless_card(c, name)
+                return vless_card(c, name, view)
             # клиент может существовать в серверном конфиге, но ещё ни разу
             # не подключался — тогда его нет в БД статистики
             for pk2, (nm, ifc, org2) in load_names().items():
                 if nm == name and (origin is None or org2 == origin):
                     layer2 = LAYER_TITLE.get(org2, "AmneziaWG 2.0")
+                    if view:
+                        return f"📊 <b>{escape(name)}</b> · {layer2}\nПока нет сохранённых показаний."
                     return (f"📊 <b>{name}</b> [{ifc} · {layer2}] ⚪️\n"
                             "Клиент создан, но ещё ни разу не подключался —\n"
                             "статистика появится после первого handshake.")
@@ -1051,6 +1094,8 @@ def client(name: str, origin: str = None) -> str:
         live = max(per, key=lambda p: p[4])
         cur_ip = (live[5] or "").rsplit(":", 1)[0].strip("[]")
         layer = LAYER_TITLE.get(live[1], "AmneziaWG 2.0")
+        if view:
+            return telegram_peers(c, view, name, telegram_layer(live[1]), per, now, readonly=readonly)
         ifaces = "+".join(dict.fromkeys(p[0] for p in per))
 
         out = [f"📊 <b>{name}</b> [{ifaces} · {layer}] {'🟢 онлайн' if is_on else '⚪️ офлайн'}",
@@ -1121,8 +1166,69 @@ def _uptime():
         return "?"
 
 
-def server_info() -> str:
-    init_db()
+def telegram_inventory(c, now, root):
+    """Match the report's credential ownership, never merge people by display name."""
+    from collections import Counter, defaultdict
+    try:
+        from az_reports import inventory
+        data, cards = inventory(root)
+    except (ImportError, OSError, ValueError, KeyError):
+        return None, []
+    refs = {p["ref"]: key for key, card in cards.items() for p in card["profiles"]
+            if p.get("certificate_record", "V") == "V"}
+    owners = {pk: refs[ref] for ref, pk in data["peer_keys"].items() if ref in refs}
+    owners.update({pk: refs[ref] for pk, ref in c.execute("SELECT pubkey,ref FROM ovpn_owner") if ref in refs})
+    identities = {p["traffic_id"]: key for key, card in cards.items()
+                  for p in card["profiles"] if p["source"] == "vless"}
+    online = set()
+    totals, labels, names = Counter(), defaultdict(set), {}
+
+    def add(owner, name, proto, amount, archived):
+        if not amount:
+            return
+        key = owner if owner is not None else (proto, name)
+        names[key] = cards[owner]["name"] if owner is not None else name
+        totals[key] += amount
+        labels[key].add(proto + (" · архив" if archived else ""))
+
+    for pk, name, origin, amount, last in c.execute("""
+            SELECT p.pubkey,p.name,p.origin,t.rx_life+t.tx_life,t.last_handshake
+            FROM peers p JOIN totals t USING(pubkey)"""):
+        key = owners.get(pk)
+        if key is not None and last and 0 <= now-last < ONLINE_WINDOW:
+            online.add(key)
+        add(key, name or "Без имени", telegram_layer(origin), amount, key is None)
+    for uid, name, active, amount in c.execute("""
+            SELECT identity,name,active,sum(up+down) FROM vless_clients
+            JOIN vless_daily USING(identity) GROUP BY identity"""):
+        add(identities.get(uid), name, "VLESS", amount, not active)
+    ranking = [(names[k], ", ".join(sorted(labels[k])), n) for k, n in totals.most_common(5)]
+    counts = None if data["issues"] else (len(cards), len(refs), len(online))
+    return counts, ranking
+
+
+def telegram_server(c, view, now, cpu, memory, disk, load):
+    from pathlib import Path
+    counts, ranking = telegram_inventory(c, now, Path("/"))
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    vl = vless_rows(c, day)
+    total = c.execute("SELECT sum(rx_life+tx_life) FROM totals").fetchone()[0]
+    today = c.execute("SELECT sum(rx+tx) FROM daily WHERE day=?", (day,)).fetchone()[0]
+    stats = None
+    if vl:
+        active = [r for r in vl if r.active]
+        recent = sum(bool(r.activity and 0 <= now-r.activity < ONLINE_WINDOW) for r in active)
+        volume, daily = sum(r.up+r.down for r in vl), sum(r.today for r in vl)
+        stats = len(active), recent, daily, volume, max(r.seen for r in vl)
+        total, today = (total or 0) + volume, (today or 0) + daily
+    elif total is not None and today is None:
+        today = 0
+    return view.server(cpu, memory, disk, _uptime(), load, counts, today, total, stats, ranking)
+
+
+def server_info(*, view=None, readonly=False) -> str:
+    if not readonly:
+        init_db()
     now = int(time.time())
     load = "?"
     try:
@@ -1137,7 +1243,10 @@ def server_info() -> str:
         dpct = 100.0 * (dtot - dfree) / dtot if dtot else 0
     except Exception:  # noqa: BLE001
         dtot = dpct = 0
-    with db() as c:
+    with (db(readonly=True) if readonly else db()) as c:
+        if view:
+            disk = f"{dpct:.0f}%" if dtot else "—"
+            return telegram_server(c, view, now, cpu, (muse, mtot), disk, load)
         # Считаем людей и конфиги отдельно, и только тех, кто реально есть в
         # серверных конфигах. Раньше здесь стоял COUNT(*) по peers: он считал
         # строки, а строк у одного человека несколько (ваниль заводит клиента
@@ -1203,6 +1312,16 @@ def server_info() -> str:
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "overview"
+    view = None
+    if ((cmd == "server" and len(sys.argv) == 3) or (cmd == "client" and len(sys.argv) == 5)) and sys.argv[-1] == "--telegram":
+        # Only the bot requests HTML views. Keep standalone CLI installations independent.
+        base = os.path.dirname(os.path.realpath(__file__))
+        folder = os.path.join(base, "bot")
+        if base.endswith("/overlay/bin"):
+            folder = os.path.join(os.path.dirname(os.path.dirname(base)), "bot")
+        if os.path.isfile(os.path.join(folder, "message_format.py")):
+            sys.path[:0] = [folder, base]
+            import message_format as view
     warning = ""
     needs_vless = cmd in ("poll", "overview", "server") or (
         cmd == "client" and (len(sys.argv) == 3 or sys.argv[3:4] == ["vless"]))
@@ -1293,11 +1412,11 @@ def main():
     elif cmd == "overview":
         print(overview())
     elif cmd == "server":
-        print(server_info())
+        print(server_info(view=view))
     elif cmd == "client":
         if len(sys.argv) > 2:
             org = sys.argv[3] if len(sys.argv) > 3 else None
-            print(client(sys.argv[2], org))
+            print(client(sys.argv[2], org, view=view))
         else:
             print("Укажи имя клиента")
     elif cmd == "prune":

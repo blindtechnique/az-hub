@@ -62,7 +62,7 @@ def resources(db, now, activity):
     db.execute("DELETE FROM metrics WHERE day<?", (now // 86400 - 35,))
 
 
-def summary(tasks, start, end):
+def summary(tasks, start, end, *, view=None):
     if not tasks.path.exists():
         return []
     with tasks.connect() as db:
@@ -81,12 +81,16 @@ def summary(tasks, start, end):
             if key in rows:
                 avg, peak, _ = rows[key]
                 unit = "%" if key in ("cpu", "ram", "disk") else ""
+                if view:
+                    result.append(f"{name} · {view.number(avg)}{unit} / {view.number(peak)}{unit}")
+                    continue
                 result.append(f"{name}   {avg:.1f}{unit} / {peak:g}{unit}" if not unit else
                               f"{name}   {avg:.1f}% / {peak:.1f}%")
         if any(count * 65 < end - start for _, _, count in rows.values()):
             result.append("Часть замеров отсутствует.")
     if latest:
-        result.append(time.strftime("Последний замер · %d.%m %H:%M UTC", time.gmtime(latest)))
+        stamp = view.utc(latest) if view else time.strftime("%d.%m %H:%M UTC", time.gmtime(latest))
+        result.append("Последний замер · " + stamp)
     return result
 
 
@@ -116,7 +120,7 @@ def sample(db, now=None, activity=None):
         received, sent, start = received - r, sent - t, start + length
 
 
-def network(tasks, start, end):
+def network(tasks, start, end, *, size=volume):
     if tasks.path.exists():
         with tasks.connect() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='network'").fetchone():
@@ -125,7 +129,7 @@ def network(tasks, start, end):
                     (start // 86400, end // 86400)).fetchone()
                 if seconds:
                     suffix = " · неполные данные" if seconds < end - start else ""
-                    return f"Входящий {volume(rx)} · исходящий {volume(tx)}{suffix}"
+                    return f"Входящий {size(rx)} · исходящий {size(tx)}{suffix}"
     return "За этот период ещё нет замеров"
 
 
@@ -136,7 +140,8 @@ def inventory(root):
     return data, view
 
 
-def report(tasks, period, stamp, root=Path("/")):
+def report(tasks, period, stamp, root=Path("/"), *, view=None):
+    size = view.volume if view else volume
     import az_clients
     end = datetime.fromtimestamp(stamp, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     days = 7 if period == "weekly" else 1
@@ -146,8 +151,8 @@ def report(tasks, period, stamp, root=Path("/")):
         title += " — " + (end - timedelta(days=1)).strftime("%d.%m.%Y")
     seconds = (int(start.timestamp()), int(end.timestamp()))
     lines = [f"📊 AZ Hub · {socket.gethostname()[:64]}", f"{'Неделя' if days > 1 else 'Сутки'} · {title} UTC",
-             "", "🖥 Сервер · основной интерфейс", network(tasks, *seconds),
-             *summary(tasks, *seconds), "", "👥 Клиенты"]
+             "", "🖥 Сервер · основной интерфейс", network(tasks, *seconds, size=size),
+             *summary(tasks, *seconds, view=view), "", "👥 Клиенты"]
     info, cards = inventory(root)
     owners = {p["ref"]: key for key, card in cards.items() for p in card["profiles"]}
     peers = {pk: owners[ref] for ref, pk in info["peer_keys"].items() if ref in owners}
@@ -178,11 +183,11 @@ def report(tasks, period, stamp, root=Path("/")):
         prior = (start - timedelta(days=days)).date().isoformat()
         for table, columns in (("daily", "rx+tx"), ("vless_daily", "up+down")):
             if table in tables:
-                for day, size in db.execute(f"SELECT day,sum({columns}) FROM {table} WHERE day>=? AND day<? GROUP BY day",
+                for day, daily_bytes in db.execute(f"SELECT day,sum({columns}) FROM {table} WHERE day>=? AND day<? GROUP BY day",
                                             (prior, bounds[1])):
                     if day < bounds[0]:
                         previous_days.add(day)
-                        previous += size or 0
+                        previous += daily_bytes or 0
                     else:
                         current_days.add(day)
                 history += db.execute(f"SELECT coalesce(sum({columns}),0) FROM {table} WHERE day<?",
@@ -200,27 +205,27 @@ def report(tasks, period, stamp, root=Path("/")):
                     sent[key] += up
     orphan = by_card.pop(None, 0)
     lines += [f"С трафиком {len(by_card)} из {len(cards)}",
-              f"Всего {volume(upload + download)} · ↓ {volume(download)} · ↑ {volume(upload)}"]
+              f"Всего {size(upload + download)} · ↓ {size(download)} · ↑ {size(upload)}"]
     if previous and len(previous_days) == len(current_days) == days:
         delta = (upload + download - previous) * 100 / previous
         lines.append(f"{delta:+.0f}% к " + ("прошлой неделе" if days > 1 else "предыдущим суткам"))
     if days > 1:
-        lines.append("За всю доступную историю до конца периода · " + volume(history))
+        lines.append("За всю доступную историю до конца периода · " + size(history))
     exhausted = sum(bool(c.get("budget", {}).get("exhausted")) for c in cards.values())
     if exhausted:
         lines.append(f"Сейчас исчерпали общую квоту · {exhausted}")
     if protocols:
         lines += ["", "🔌 По протоколам"]
-    lines.extend(f"{label} · {volume(total)}  ↓ {volume(total-by_proto_up[label])}  ↑ {volume(by_proto_up[label])}"
+    lines.extend(f"{label} · {size(total)}  ↓ {size(total-by_proto_up[label])}  ↑ {size(by_proto_up[label])}"
                  for label, total in protocols.most_common())
     if by_card:
         lines += ["", "🏆 По объёму трафика"]
         for i, (key, total) in enumerate(by_card.most_common(10), 1):
-            lines.append(f"{i}. {cards[key]['name'][:56]} · {volume(total)}  ↓ {volume(total-sent[key])}  ↑ {volume(sent[key])}")
+            lines.append(f"{i}. {cards[key]['name'][:56]} · {size(total)}  ↓ {size(total-sent[key])}  ↑ {size(sent[key])}")
         if len(by_card) > 10:
             lines.append(f"Ещё клиентов с трафиком · {len(by_card)-10}")
     if orphan:
-        lines.append(f"Без текущей карточки · {volume(orphan)}")
+        lines.append(f"Без текущей карточки · {size(orphan)}")
     if info["issues"] or len(queries) != 2 or any(card["missing"] for card in cards.values()):
         lines.append("⚠️ Данные по клиентам неполные.")
     return "\n".join(lines)

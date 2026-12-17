@@ -1,0 +1,32 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub diagnostics
+ConditionPathExists=/opt/antizapret-awg/bot.env
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_doctor.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/run -/etc/amnezia/amneziawg -/root/antizapret/client -/opt/antizapret-awg
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+# Verify installed modules for the next boot without permitting module loading.
+BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+RuntimeMaxSec=265s
+TasksMax=32
+MemoryMax=384M
+LimitCORE=0

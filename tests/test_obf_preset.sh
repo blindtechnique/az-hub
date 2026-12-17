@@ -30,6 +30,10 @@ echo "── Явный --template тоже уважается ─────�
 chk "оба из командной строки" "$(run 1 high 1 tls)" "high|tls|chrome"
 chk "только шаблон" "$(run 0 '' 1 quic)" "low|quic|chrome"
 
+printf 'META_PRESET=medium\nMETA_TEMPLATE=auto\nMETA_FP=chrome\n' > "$META"
+chk "старый auto от доустановки" "$(run 1 low)" "low||chrome"
+chk "явный шаблон вместо auto" "$(run 1 low 1 web)" "low|web|chrome"
+
 rm -f "$META"
 echo
 [ "$fail" = 0 ] && echo "═══ ВСЁ ЗЕЛЁНОЕ ═══" || echo "═══ ЕСТЬ ПАДЕНИЯ ═══"

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import subprocess
 import sys
@@ -36,6 +37,7 @@ class Update(unittest.TestCase):
             self.addCleanup(az.stop)
         self.fault = ""
         for mock in (patch.object(su.host_guard, "UNITS", self.system),
+                     patch.multiple(su.host_guard, ETC=self.root / "etc", WG=self.root / "wg", STOCK_SETUP=self.root / "setup"),
                      patch.object(su.host_guard, "snapshot", return_value={"units": [], "ports": {}}),
                      patch.multiple(su, JOURNAL=self.root / "journal", ETC=self.root / "etc", DEST=self.root / "opt",
                                     UNIT=self.system / "awg-bot.service", LOCK=self.root / "lock",
@@ -46,7 +48,7 @@ class Update(unittest.TestCase):
                                     verify_live=lambda *args: self.calls.append("live")),
                      patch.dict(os.environ, AWG_REPO_BRANCH="beta", BACKUP_PASS="", AWG_LOCK=str(self.root / "lock"),
                                 AWG_UPDATE_RESULT=str(self.root / "result.json"),
-                                AWG_BACKUP_DIR=str(self.root)), patch.object(os, "geteuid", return_value=0)):
+                                AWG_BACKUP_DIR=str(self.root)), patch.object(su, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0}))):
             mock.start()
             self.addCleanup(mock.stop)
         su.ETC.mkdir()
@@ -101,6 +103,10 @@ class Update(unittest.TestCase):
             (self.local / "awg-client").unlink()
             (self.local / "awg-client").symlink_to("new")
             (self.local / "amneziawg-go").write_text("new binary")
+            if self.fault == "sockets":
+                self.running.add("az-hub-admin.socket")
+                self.running.discard("az-hub-reader.socket")
+                raise subprocess.CalledProcessError(1, args)
             if self.fault == "settings":
                 self.running.add("awg-expire.timer")
                 self.enabled.add("awg-expire.timer")
@@ -188,6 +194,14 @@ class Update(unittest.TestCase):
         self.assertEqual((su.JOURNAL / "pending.json").stat().st_mode & 0o777, 0o600)
         for suffix in (".service", ".timer"):
             self.assertEqual((self.system / (su.WATCH + suffix)).stat().st_mode & 0o777, 0o644)
+        guard = (self.system / (su.WATCH + ".service")).read_text()
+        self.assertIn("NoNewPrivileges=yes", guard)
+        self.assertIn("CapabilityBoundingSet=", guard)
+        self.assertNotIn("CAP_SYS_MODULE", guard)
+        self.assertIn("CAP_SYS_PTRACE", guard)
+        self.assertIn("SystemCallFilter=~@module ptrace process_vm_readv process_vm_writev", guard)
+        self.assertIn("ReadOnlyPaths=-/usr/lib/modules", guard)
+        self.assertNotIn("ProtectKernelModules=yes", guard)
         self.assertTrue((su.JOURNAL / "bin/safe_update.py").exists())
         self.assertIn(("enable", "--now", su.WATCH + ".timer"), self.ctl)
 
@@ -236,7 +250,7 @@ class Update(unittest.TestCase):
 
     def test_resume_rejects_changed_archive(self):
         self.interrupt()
-        backup, = self.root.glob("*/backup.tar.gz")
+        backup, = self.root.glob("*/backup.tar.gz.enc")
         backup.write_bytes(b"wrong")
         with self.assertRaises(su.UpdateFailure) as result:
             su.main("--recover")
@@ -271,7 +285,7 @@ class Update(unittest.TestCase):
     def test_success(self):
         su.main(ROOT)
         self.assertEqual(self.calls, ["backup", "update", "doctor", "live"])
-        backup, = self.root.glob("*/backup.tar.gz")
+        backup, = self.root.glob("*/backup.tar.gz.enc")
         outcome = json.loads((self.root / "result.json").read_text())
         self.assertEqual(outcome["phase"], "ok")
         self.assertEqual(outcome["backup"], str(backup))
@@ -309,6 +323,18 @@ class Update(unittest.TestCase):
         if fault != "backup":
             self.assertTrue(list(self.root.glob("*/backup.tar.gz*")))
 
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub only")
+    def test_rollback_restores_bot_sockets_before_bot(self):
+        self.running.update(("az-hub-reader.socket", "az-hub-ovpn-speed.socket"))
+        self.fails("sockets", ["backup", "update"])
+        self.assertNotIn("az-hub-admin.socket", self.running)
+        self.assertIn("az-hub-reader.socket", self.running)
+        self.assertNotIn(("stop", "az-hub-ovpn-speed.socket"), self.ctl)
+        # Arming recovery also reloads systemd, before the installer starts.
+        stopped = self.ctl.index(("stop", "az-hub-admin.socket"))
+        self.assertIn(("daemon-reload",), self.ctl[stopped + 1:self.ctl.index(("start", "awg-bot"))])
+        self.assertLess(self.ctl.index(("start", "az-hub-reader.socket")), self.ctl.index(("start", "awg-bot")))
+
     def test_settings_stats_expiry_and_timers(self):
         self.running.add("awg-stats.timer")
         self.enabled.add("awg-stats.timer")
@@ -324,6 +350,16 @@ class Update(unittest.TestCase):
         self.assertEqual(self.enabled, {"awg-stats.timer"})
         self.assertIn("awg-stats.timer", self.running)
         self.assertNotIn("awg-expire.timer", self.running)
+
+    def test_changed_stock_range_stops_before_backup_or_restart(self):
+        plan = su.ETC / "services.env"
+        plan.write_text("MODE=parallel\nAZ_DNS=10.29.8.1\n")
+        su.host_guard.WG.mkdir()
+        (su.host_guard.WG / "antizapret.conf").write_text("Address = 172.29.8.1/24\n")
+        with self.assertRaisesRegex(ValueError, "10.29.8.1"):
+            su.main(ROOT)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(plan.read_text(), "MODE=parallel\nAZ_DNS=10.29.8.1\n")
 
     def test_foreign_override_blocks_update_before_backup(self):
         path = self.system / "awg-quick@.service.d/override.conf"

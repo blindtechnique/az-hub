@@ -24,7 +24,7 @@ class Element {
   }
   hidden=true
   replaceChildren(...nodes){this.children=nodes; this.value=nodes[0]?.value||''}
-  append(node){this.children.push(node)}
+  append(...nodes){this.children.push(...nodes)}
   select(){this.selected=true}
   setAttribute(k,v){this[k]=v}
   removeAttribute(k){delete this[k]}
@@ -126,6 +126,43 @@ nodes.bundle.onchange()
 assert.equal(nodes.native.hidden,true)
 assert.equal(nodes.open.href,legacy.open.href)
 console.log('Connection page, local QR, format switching and stale QR suppression OK')
+const router=render({bundles:[
+  {format:'ovpn',mode:'az',file:'normal',keenetic:'a'.repeat(64)},
+  {format:'ovpn',mode:'vpn',file:'full',keenetic:'a'.repeat(64)},vless
+]})
+assert.equal(router.keenetic.hidden,false)
+assert.equal(router.keeneticFile.href,base+'a'.repeat(64))
+assert.equal(router.nativeFiles.children[0].href,base+'normal')
+router.keenetic.open=true
+for(const i of ['1','2']){
+ router.bundle.value=i
+ router.bundle.onchange()
+ assert.equal(router.keenetic.hidden,true)
+ assert.equal(router.keenetic.open,false)
+ assert.equal(router.keeneticFile.href,undefined)
+}
+const dedicated={format:'keenetic',mode:'az',label:'Дом',keenetic:'b'.repeat(64)}
+const only=render({bundles:[dedicated]})
+assert.equal(only.device.value,'router')
+assert.equal(only.vendorRow.hidden,true)
+assert.equal(only.routerPage.hidden,false)
+assert.equal(only.routerProfiles.children[0].children[2].href,base+dedicated.keenetic)
+assert.equal(legacy.device.children.some(o=>o.value==='router'),false)
+const mixed=render({bundles:[vless,{format:'ovpn',mode:'az',file:'normal',keenetic:'c'.repeat(64)},
+  dedicated,{...dedicated,mode:'vpn'}, {...dedicated,keenetic:'invalid'}]})
+assert.equal(mixed.bundle.children.length,2)
+mixed.device.value='router'
+mixed.device.onchange()
+assert.equal(mixed.routerProfiles.children.length,2)
+assert.equal(mixed.routerProfiles.children[0].children[0].textContent,'Дом')
+assert.equal(mixed.routerProfiles.children[1].children[2].href,base+'c'.repeat(64))
+mixed.language.onclick()
+assert.equal(mixed.routerHeading.textContent,'Router · Keenetic / Netcraze')
+mixed.device.value='Android'
+mixed.device.onchange()
+assert.equal(mixed.routerPage.hidden,true)
+assert.equal(mixed.routerProfiles.children.length,0)
+assert.equal(mixed.open.href,legacy.open.href)
 const keyOnly=render({bundles:[{format:'awg',mode:'az',amnezia:{'':'k0',testa:'k1'},variants:{testa:'k1'}}]},
   async url=>({ok:true,text:async()=>'vpn://key'+url.at(-1)}))
 assert.equal(keyOnly.nativeSingle.textContent,'AmneziaVPN')
@@ -243,3 +280,72 @@ assert.equal(render({...grant,account:{limit:0,until:0}}).totalMeter.hidden,true
 const bound=render({...vless,hwid:true,choices:[...vless.choices,...grant.choices]})
 assert.deepEqual(Array.from(bound.apps.children,x=>x.value),['happ'])
 console.log('Account balance, device selection, authorized import and QR payloads OK')
+
+const wgRouter=(format,routerWG,id)=>({format,routerWG,label:routerWG,mode:'az',file:'normal',keenetic:id.repeat(64)})
+const routes=render({bundles:[wgRouter('wg','wg','1'), wgRouter('am','1.5','2'),
+  wgRouter('awg','2.0','3'), {...wgRouter('awg','3.1','4'),mode:'vpn'},
+  {...wgRouter('awg','2.0','5'),qr:false},wgRouter('awg','3.0','6')]})
+assert.equal(routes.device.children.find(o=>o.value==='router').text,'Keenetic / Netcraze')
+const importOnly=render({bundles:[{format:'awg',mode:'az',amnezia:{'':'a'.repeat(64)},qr:false}]})
+assert.equal(importOnly.device.children.some(o=>o.value==='router'),false)
+routes.device.value='router'
+routes.device.onchange()
+assert.equal(routes.vendor.children.length,1)
+assert.equal(routes.routerShared.hidden,false)
+assert.equal(only.routerShared.hidden,true)
+assert.equal(routes.routerProfiles.children[0].children[0]['data-app'],'WireGuard')
+assert.equal(only.routerProfiles.children[0].children[0]['data-app'],'OpenVPN')
+assert.equal(routes.routerProfiles.children.length,1)
+assert.equal(routes.keeneticGuide.hidden,true)
+assert.equal(routes.routerWGGuide.hidden,false)
+for(const [level,count] of [['1',3],['2',4],['0',1]]){
+ routes.firmware.value=level
+ routes.firmware.onchange()
+ assert.equal(routes.routerProfiles.children.length,count)
+ assert.equal(routes.routerFull.hidden,level!=='2')
+ assert.equal(routes.routerProfiles.children[count-1].children[2].href,base+String(count).repeat(64))
+}
+routes.firmware.value='2'
+routes.firmware.onchange()
+assert.equal(routes.routerProfiles.children[3].children[0]['data-app'],'AmneziaWG')
+routes.language.onclick()
+assert.equal(routes.firmware.value,'2')
+assert.equal(routes.routerProfiles.children[3].children[2].textContent,'Download .conf')
+console.log('Keenetic / Netcraze firmware and router grants OK')
+
+const matrix=render({bundles:[
+ {...wgRouter('wg','wg','1'),routers:{mikrotik:'d'.repeat(64),'mikrotik-routes':'7'.repeat(64),openwrt:'e'.repeat(64),tplink:'f'.repeat(64)}},
+ {...wgRouter('awg','3.1','2'),routers:{openwrt:'a'.repeat(64),tplink:'a'.repeat(64)}},
+ {...wgRouter('awg','2.0','3'),mode:'vpn',routers:{openwrt:'b'.repeat(64)}},
+ {...wgRouter('am','1.5','4'),qr:false,routers:{openwrt:'c'.repeat(64)}},
+ {format:'ovpn',mode:'vpn',file:'normal',label:'VPN',routers:{tplink:'9'.repeat(64),mikrotik:'8'.repeat(64)}}
+]})
+matrix.device.value='router'
+matrix.device.onchange()
+assert.deepEqual(Array.from(matrix.vendor.children,o=>o.value),['Keenetic / Netcraze','MikroTik / RouterOS','OpenWrt','TP-Link'])
+const switchVendor=name=>{matrix.vendor.value=name;matrix.vendor.onchange()}
+const files=()=>Array.from(matrix.routerProfiles.children,c=>c.children[2].href.slice(base.length))
+switchVendor('OpenWrt')
+assert.deepEqual(files(),['e'.repeat(64)])
+assert.deepEqual(Array.from(matrix.firmware.children,o=>o.value),['0','2.0','3.1'])
+for(const [v,id] of [['2.0','b'],['3.1','a']]){
+ matrix.firmware.value=v
+ matrix.firmware.onchange()
+ assert.deepEqual(files(),['e'.repeat(64),id.repeat(64)])
+}
+matrix.language.onclick()
+assert.equal(matrix.firmware.value,'3.1')
+switchVendor('TP-Link')
+assert.equal(matrix.firmwareRow.hidden,true)
+assert.deepEqual(files(),['f'.repeat(64),'9'.repeat(64)])
+assert.equal(matrix.vendorOVPN.hidden,false)
+assert.equal(matrix.vendorFull.hidden,false)
+switchVendor('MikroTik / RouterOS')
+assert.deepEqual(files(),['d'.repeat(64),'8'.repeat(64)])
+assert.equal(matrix.routerProfiles.children[0].children[3].href,base+'7'.repeat(64))
+assert.equal(matrix.routerProfiles.children[1].children.length,3)
+switchVendor('OpenWrt')
+assert.equal(matrix.firmware.value,'0')
+assert.equal(matrix.vendorOVPN.hidden,true)
+assert.deepEqual(files(),['e'.repeat(64)])
+console.log('Router platform, firmware, authorization and download routing OK')

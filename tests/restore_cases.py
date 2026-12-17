@@ -20,8 +20,8 @@ class Restore(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.r = Path(tmp.name)
-        self.d = self.r / "dest"
-        self.e = self.r / "etc"
+        self.d = getattr(self, "hub_dest", self.r / "dest")
+        self.e = getattr(self, "hub_etc", self.r / "etc")
         self.s = self.e / "services.env"
         self.marker = self.e / ".restore-in-progress"
         self.file = self.r / "snapshot.tar.gz"
@@ -33,8 +33,8 @@ class Restore(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.r) + ":" + os.environ["PATH"],
                         AWG_LOCK=str(self.lock), LOG=str(self.log), ETC=str(self.e))
         for d in (self.d, self.e, self.az, self.knot, self.r / "obfuscation"):
-            d.mkdir()
-        for name in ("awg_archive.py", "awg_rollback.py", "awg_state.py", "awg-backup.sh", CLI):
+            d.mkdir(parents=True, exist_ok=True)
+        for name in ("awg_archive.py", "awg_rollback.py", "az_bot_runtime.py", "awg_state.py", "awg-backup.sh", CLI):
             text = (BIN / name).read_text()
             if name == "awg_rollback.py":
                 text = text.replace("/usr/local/bin", str(self.r / "usr/local/bin"))
@@ -45,6 +45,8 @@ class Restore(unittest.TestCase):
                              ("/etc/wireguard/ips", self.r / "ips")]:
                 text = text.replace(old, str(new))
             (self.d / name).write_text(text)
+        if AZ:
+            shutil.copyfile(BIN / "az_kmod.py", self.d / "az_kmod.py")
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
         (self.d / "awg-knot-view.sh").write_text("exit 0\n")
@@ -91,9 +93,25 @@ esac''')
         p.chmod(0o700)
 
     def call(self, name, *args, fail=False):
-        p = subprocess.run(["bash", self.d / name, *args], cwd=self.r, env=self.env,
+        # Legacy fixture consumers examine, tamper with and restore the original gzip bytes.
+        legacy = AZ and name == "awg-backup.sh" and args[0] == "backup" and "--encrypt" not in args
+        env = self.env
+        if legacy:
+            target = self.r / "issued.tar.gz"
+            args = ("backup", target, *args[2:])
+            env = dict(self.env, BACKUP_PASS="fixture-only-secret")
+        p = subprocess.run(["bash", self.d / name, *args], cwd=self.r, env=env,
                            capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=15, umask=0o022)
         self.assertEqual(p.returncode != 0, fail, p.stdout + p.stderr)
+        if legacy and not fail:
+            sealed = Path(str(target) + ".enc")
+            self.assertFalse(target.exists())
+            subprocess.run(["python3", "-B", "-c",
+                "import awg_archive as a, sys, tempfile; from pathlib import Path; "
+                "tmp=tempfile.TemporaryDirectory(); "
+                "a.decrypt(Path(sys.argv[1]), Path(tmp.name)).replace(sys.argv[2])",
+                sealed, self.file], cwd=self.d, env=env, check=True)
+            sealed.unlink()
         return p
 
     def restore(self, *args, **kw):
@@ -259,6 +277,22 @@ esac''')
         self.restore(fail=True)
         self.assertFalse(self.marker.exists())
         self.assertIn("LAYER3=1", self.s.read_text())
+
+    def test_restore_keeps_private_modes_and_base_choices(self):
+        choices = ("BASE_AZ_IP=10.29.8.1\nBASE_VPN_IP=10.28.8.1\n"
+                   "BASE_ALTERNATIVE_CLIENT_IP=n\nBASE_ALTERNATIVE_FAKE_IP=y\n")
+        self.s.write_text(self.s.read_text() + choices)
+        private = (self.s, self.conf, self.e / "obfuscation.env", self.profile)
+        for path in private:
+            path.chmod(0o600)
+        expected = {p: p.read_bytes() for p in private}
+        self.file = self.r / "protected.tar.gz"
+        self.call("awg-backup.sh", "backup", self.file)
+        self.s.write_text(self.s.read_text().replace(choices, ""))
+        self.restore("--telegram")
+        for path, data in expected.items():
+            self.assertEqual(path.read_bytes(), data, path.name)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path.name)
 
     def test_signed_restore_and_roster(self):
         original = self.profile.read_bytes()

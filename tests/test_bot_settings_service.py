@@ -1,0 +1,309 @@
+"""Focused broker tests on synthetic roles, list files and command records."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"overlay/bin"))
+import az_bot_settings as service
+import aiogram_stub
+aiogram_stub.install()
+import protocol_settings as ui
+
+
+class JobPermissions(unittest.TestCase):
+    def test_list_refresh_repairs_only_generated_dns_zones(self):
+        from az_job_limits import refresh_lists
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generated = root/"root/antizapret/result"
+            target = root/"etc/knot-resolver"
+            for directory in (generated, target):
+                directory.mkdir(parents=True)
+                for name in ("proxy", "deny", "secret", "warp"):
+                    path = directory/(name+".rpz")
+                    path.write_bytes(b"same" if directory == generated or name != "deny" else b"diff")
+                    path.chmod(0o600)
+            os.link(target/"warp.rpz", target/"other")
+            with patch.object(os, "umask") as mask, patch.object(os, "execv") as start:
+                refresh_lists(root)
+            mask.assert_called_once_with(0o022)
+            start.assert_called_once_with("/bin/bash", ["bash", str(generated.parent/"doall.sh")])
+            for path in (generated/"proxy.rpz", target/"proxy.rpz"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            for path in (target/"deny.rpz", target/"warp.rpz", target/"secret.rpz", generated/"secret.rpz"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_openvpn_menu_ids_and_package_scope(self):
+        from az_job_limits import patch_script
+        modern = """if [[ "$1" =~ ^[1-4]$ ]]; then
+    echo '1) None 3) Strong 4) Error-Free'
+fi
+apt-get update
+apt-get install -f -y
+apt-get dist-upgrade -y --fix-missing -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+apt-get install -y openvpn curl
+    apt-get autoremove --purge -y
+apt-get clean
+make install
+"""
+        for choice, expected in zip("012", "134"):
+            script, n = patch_script(modern, choice)
+            self.assertEqual(n, expected)
+            self.assertIn("apt-get --no-remove install -y openvpn curl", script)
+            self.assertIn("make install", script)
+            for unsafe in ("dist-upgrade", "autoremove", "install -f", "apt-get clean"):
+                self.assertNotIn(unsafe, script)
+            self.assertEqual(patch_script('if [[ "$1" =~ ^[0-2]$ ]]; then', choice)[1], choice)
+        for source, choice in ((modern, "3"), ("unknown", "1"), (modern + "apt-get upgrade", "1")):
+            with self.assertRaises(ValueError):
+                patch_script(source, choice)
+
+    def test_background_job_denies_stale_grant_before_and_after_command(self):
+        job = dict(actor=42, op="certificate", value="", epoch="valid")
+        with patch.object(service,"access",side_effect=["revoked","valid","revoked"]), \
+                patch.object(service.subprocess,"run") as run:
+            with self.assertRaises((ValueError, PermissionError)):
+                service.execute(job)
+            run.assert_not_called()
+            with self.assertRaises((ValueError, PermissionError)):
+                service.execute(job)
+            run.assert_called_once()
+
+    def test_vless_job_filters_private_fields_and_uses_bound_nonce(self):
+        job = dict(actor=44, op="vless", value=["--primary","tcp"], epoch=[1,2])
+        nonce = "f"*32
+        response = dict(titles={"az":"Test"}, private_key="secret", nonce=nonce,
+                        certificate=dict(domain="example.test", key="secret"), notes=["info"])
+        with patch.object(service,"access",return_value=[1,2]), patch.object(service.subprocess,"run") as run:
+            run.return_value.stdout = json.dumps(response).encode()
+            view = service.execute(job)
+            self.assertNotIn("secret",json.dumps(view))
+            self.assertEqual(view["nonce"],nonce)
+            self.assertEqual(run.call_args.args[0][-2:],["--prepare","44"])
+            run.return_value.stdout = json.dumps(dict(titles={},result="secret")).encode()
+            view = service.execute(dict(job,nonce=nonce))
+            self.assertNotIn("secret",json.dumps(view))
+            self.assertEqual(run.call_args.args[0][2:],["--confirm",nonce,"--admin","44"])
+            run.reset_mock()
+            with self.assertRaises(ValueError):
+                service.execute(dict(job,nonce="expired"))
+            run.assert_not_called()
+
+    def test_limits_for_writes(self):
+        import az_job_limits as limits
+        with patch.object(service.subprocess, "run") as run:
+            run.return_value.stdout = b"{}"
+            for op in ("vless", "awg", "patch", "dco", "refresh"):
+                service.launch({"op":op})
+                cmd = run.call_args.args[0]
+                self.assertIn("--property=NoNewPrivileges=yes", cmd)
+                self.assertIn("--property=ProtectKernelModules=yes", cmd)
+                self.assertEqual("CAP_SYS_ADMIN" in str(cmd), op == "vless")
+                self.assertEqual("CAP_NET_ADMIN" in str(cmd), op in ("vless","awg","refresh"))
+                self.assertNotIn("CAP_SYS_PTRACE", str(cmd))
+                if op == "dco":
+                    self.assertIn("--property=LogsDirectory=az-hub-dco", cmd)
+                    self.assertIn("--property=ReadWritePaths=/etc/openvpn/server", cmd)
+            run.reset_mock()
+            with self.assertRaises(ValueError):
+                service.launch({"op":"prune"})
+            run.assert_not_called()
+        with self.assertRaises(ValueError):
+            limits.properties("other")
+
+    def test_certificate_status_has_no_capabilities(self):
+        with patch.object(service.subprocess, "run") as run:
+            run.return_value.stdout = b"{}"
+            service.launch({"op": "certificate"})
+            cmd = run.call_args.args[0]
+            for option in ("CapabilityBoundingSet=", "NoNewPrivileges=yes", "ProtectSystem=strict",
+                           "RestrictNamespaces=yes", "ReadWritePaths=-/run/az-vless.lock"):
+                self.assertIn("--property=" + option, cmd)
+            self.assertEqual(cmd[-1], "--execute")
+            self.assertNotIn("certificate", cmd)
+
+
+class Settings(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root/"opt/antizapret-awg"
+        self.base.mkdir(parents=True)
+        self.env = self.base/"bot.env"
+        self.env.write_text("AWG_BOT_ADMINS=42,43,44\n")
+        self.env.chmod(0o600)
+        self.roles = self.base/".bot-superadmins.json"
+        self.roles.write_text(json.dumps(dict(owner=42,ids=[44])))
+        self.roles.chmod(0o600)
+        self.config = self.root/"root/antizapret/config"
+        self.config.mkdir(parents=True)
+        self.which = "include-hosts"
+        self.path = self.config/"include-hosts.txt"
+        self.path.write_text("first\nold\n")
+        self.path.chmod(0o640)
+        self.services = self.root/service.SERVICES.relative_to("/")
+        self.services.parent.mkdir(parents=True)
+        self.services.write_text("LAYER2=1\nLAYER3=1\n")
+        self.stub(service.lists,"CONFIG",self.config)
+        self.jobs = self.stub(service,"launch",return_value={"ok":True})
+        self.stub(service,"count",return_value=3)
+
+    def stub(self,obj,name,*args,**kwargs):
+        p = patch.object(obj,name,*args,**kwargs)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def call(self,actor,op,value="",confirm=""):
+        raw = json.dumps(dict(actor=actor,op=op,value=value,confirm=confirm)).encode()
+        return service.respond(self.root,raw)
+
+    def test_denied_actors_and_request_schema(self):
+        for op,value in (("patch","1"),("dco","n"),("awg",["2","","",""]),
+                         ("vless",["--rotate-keys"]),("certificate","")):
+            with self.assertRaises(PermissionError):
+                self.call(43,op,value)
+        with self.assertRaises(PermissionError):
+            self.call(45,"read",self.which)
+        for op,value in (("read","../include-hosts"),("edit",["include-ips","a\0b"]),
+                         ("clear","other"),("dco","yes"),("patch","-1"),("exec",""),
+                         ("awg",["2","medium","auto","on"]),("awg",["3","bad","auto",""]),
+                         ("awg",["31","medium","tls",""]),("refresh","other")):
+            with self.assertRaises(ValueError):
+                self.call(42,op,value)
+        with self.assertRaises(ValueError):
+            service.decode(b'{"op":"read","actor":42,"actor":43,"value":"include-ips","confirm":""}')
+        with self.assertRaises(ValueError):
+            service.decode(b'{"op":"refresh","actor":42,"path":"x","value":"","confirm":""}')
+        client, server = socket.socketpair()
+        with client,server,patch.object(service,"respond") as responder:
+            service.serve(server,os.geteuid()+1,self.root)
+            responder.assert_not_called()
+        self.jobs.assert_not_called()
+
+    def test_admin_lists_cross_role_change_clear_replay(self):
+        self.assertIn("first",self.call(43,"read",self.which)["text"])
+        first = self.call(43,"clear",self.which)
+        self.assertEqual(first["count"],2)
+        result = self.call(44,"edit",[self.which,"first\nnew\n-old"])
+        self.assertEqual(result,dict(added=1,removed=1))
+        with self.assertRaises(PermissionError):
+            self.call(43,"clear",self.which,first["confirm"])
+        self.assertEqual(self.path.read_text(),"first\nnew\n")
+        token = self.call(43,"clear",self.which)["confirm"]
+        with self.assertRaises((ValueError,OSError)):
+            self.call(44,"clear",self.which,token)
+        with self.assertRaises(ValueError):
+            self.call(43,"clear","exclude-hosts",token)
+        self.assertTrue(self.call(43,"clear",self.which,token)["ok"])
+        self.assertEqual(self.path.read_bytes(),b"")
+        self.assertEqual(self.path.stat().st_mode & 0o777,0o640)
+        self.call(43,"edit",[self.which,"again"])
+        with self.assertRaises((ValueError,OSError)):
+            self.call(43,"clear",self.which,token)
+        self.assertEqual(self.path.read_text(),"again\n")
+        self.assertTrue(self.call(43,"refresh")["ok"])
+
+    def test_warp_lists_are_independent_and_protected(self):
+        for which in ("include-warp-hosts","exclude-warp-hosts"):
+            path = self.config/(which+".txt")
+            path.write_text("# preserved\nold.test\n")
+            path.chmod(0o640)
+            self.call(43,"edit",[which,"-old.test\nExample.org\nсайт.рф"])
+            self.assertEqual(self.call(44,"read",which)["text"],"# preserved\nexample.org\nxn--80aswg.xn--p1ai")
+            for bad in ("ok.test\nhttps://bad", "foo..bar", "a/path"):
+                with self.assertRaises(ValueError):
+                    self.call(43,"edit",[which,bad])
+            self.assertNotIn("ok.test",path.read_text())
+            plan = self.call(43,"clear",which)
+            self.assertEqual(plan["count"],3)
+            self.call(42,"edit",[which,"new.test"])
+            with self.assertRaises((ValueError,OSError)):
+                self.call(43,"clear",which,plan["confirm"])
+            with self.assertRaises(PermissionError):
+                self.call(45,"edit",[which,"unauthorized.test"])
+            self.assertIn("new.test",path.read_text())
+            self.call(43,"clear",which,self.call(43,"clear",which)["confirm"])
+            self.assertEqual(path.read_bytes(),b"")
+            self.assertEqual(path.stat().st_mode & 0o777,0o640)
+        self.assertEqual(self.path.read_text(),"first\nold\n")
+        with self.assertRaises(ValueError):
+            self.call(42,"edit",["exclude-warp-hosts","."])
+        self.call(42,"edit",["include-warp-hosts","."])
+        self.assertEqual(self.call(43,"read","include-warp-hosts")["text"],".")
+        self.jobs.assert_not_called()
+
+    def test_symlinks_and_revoked_before_write(self):
+        other = self.config/"exclude-hosts.txt"
+        other.symlink_to(self.path)
+        with self.assertRaises(OSError):
+            self.call(43,"read","exclude-hosts")
+        with self.assertRaises(OSError):
+            self.call(43,"edit",["exclude-hosts","new"])
+        original = service.lists.replace_list
+        def revoke(*args):
+            self.env.write_text("AWG_BOT_ADMINS=42,44\n")
+            return original(*args)
+        with patch.object(service.lists,"replace_list",side_effect=revoke), self.assertRaises(PermissionError):
+            self.call(43,"edit",[self.which,"new"])
+        self.assertEqual(self.path.read_text(),"first\nold\n")
+        self.assertFalse(list(self.config.glob(".az-list-*")))
+
+    def test_awg_plan_role_stamp_expiry_and_replay(self):
+        req = ["2","medium","auto",""]
+        ticket = self.call(44,"awg",req)["confirm"]
+        self.services.write_text("LAYER2=1\n")
+        with self.assertRaises(ValueError):
+            self.call(44,"awg",req,ticket)
+        ticket = self.call(44,"awg",req)["confirm"]
+        self.roles.write_text("{}")
+        with self.assertRaises(PermissionError):
+            self.call(44,"awg",req,ticket)
+        ticket = self.call(42,"awg",req)["confirm"]
+        with patch("az_bot_limits.time.monotonic",return_value=float("inf")), self.assertRaises(PermissionError):
+            self.call(42,"awg",req,ticket)
+        self.jobs.assert_not_called()
+        ticket = self.call(42,"awg",req)["confirm"]
+        self.call(42,"awg",req,ticket)
+        with self.assertRaises((ValueError,OSError)):
+            self.call(42,"awg",req,ticket)
+        self.jobs.assert_called_once()
+
+    def test_vless_only_known_forms_and_no_cli_ticket(self):
+        for args in (["--yes"],["--confirm","a"*32],["--prepare","42"],["--title=name","--yes"],
+                     ["--shared-443","x"],["--primary","tls","--existing"],["--host=abc\nxyz"]):
+            with self.assertRaises(ValueError):
+                self.call(42,"vless",args)
+        self.jobs.assert_not_called()
+        for args in (["--port","443","--xhttp-port","8443","--primary","tcp"],
+                     ["--port","0","--xhttp-port","0","--xhttp-tls-port","443","--primary","tls"],
+                     ["--title="],["--happ-az-flag=🇨🇿"],["--disable-reality"],
+                     ["--sniffing","auto","--existing"],["--shared-443","keep"]):
+            service.vless_options(args)
+        args = ["--update-hours=7"]
+        self.jobs.side_effect = [{"nonce":"b"*32,"port":443},{"port":443},{"port":443}]
+        data = self.call(44,"vless",args)
+        self.assertNotIn("nonce",data)
+        with self.assertRaises(ValueError):
+            self.call(44,"vless",["--rotate-keys"],data["confirm"])
+        self.call(44,"vless",args,data["confirm"])
+        self.assertEqual(self.jobs.call_args.args[0]["nonce"],"b"*32)
+        with self.assertRaises((ValueError,OSError)):
+            self.call(44,"vless",args,data["confirm"])
+        self.assertNotIn("confirm",self.call(44,"vless",args))
+
+    def test_no_local_fallback(self):
+        with patch.object(ui.bot_admins,"request_actor",return_value=43), \
+                patch.object(ui,"SOCKET",str(self.root/"missing.sock")), \
+                patch.object(service.lists,"update",side_effect=AssertionError), self.assertRaises(PermissionError):
+            asyncio.run(ui.call("edit",[self.which,"new"]))
+
+
+if __name__=="__main__":
+    unittest.main()

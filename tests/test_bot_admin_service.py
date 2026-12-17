@@ -1,0 +1,450 @@
+"""Synthetic ACLs, scheduler state and local-only notification sources."""
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"overlay/bin"))
+import az_bot_admin as service
+import aiogram_stub
+aiogram_stub.install()
+import bot_admins
+import registry_reader
+
+
+class Administration(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root/service.BASE
+        self.base.mkdir(parents=True)
+        (self.root/"run").mkdir()
+        self.tasks = service.az_schedule.Schedules(self.root/"var/lib/az-hub-schedules")
+        self.env = self.base/"bot.env"
+        self.state = self.base/"install-state.env"
+        for p in (self.env, self.state):
+            p.write_text("AWG_BOT_ADMINS=42,43,44\nAWG_BOT_TOKEN=secret-fixture\n")
+            p.chmod(0o600)
+        self.roles = self.base/".bot-superadmins.json"
+        service.store.write_json(self.roles, dict(owner=42,ids=[44]))
+        self.key = "a"*20
+        self.card = dict(id=self.key, name="example", profiles=[],
+                         access={}, budget=dict(limit=100,used=82))
+
+    def call(self, actor, op, value=None, token=""):
+        raw = json.dumps(dict(actor=actor,op=op,value=value,token=token)).encode()
+        return service.respond(self.root,raw)
+
+    def change(self, actor, op, target):
+        ticket = self.call(actor, op, target)["confirm"]
+        return self.call(actor, op, target, ticket)
+
+    def test_independent_approval_once_and_stale_challenge(self):
+        import az_approval
+        (self.root/"etc").mkdir(exist_ok=True)
+        old = self.call(42, "promote", 43)
+        self.assertNotIn("approval", old)
+        service.az_schedule.main(["--approval","on"], self.root)
+        with self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, old["confirm"])
+        first = self.call(42, "promote", 43)
+        with self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, first["confirm"])
+        second = self.call(42, "promote", 43)
+        with self.assertRaises(ValueError):
+            az_approval.cli(self.root, first["approval"])
+        with patch("builtins.input", return_value=second["approval"]):
+            service.az_schedule.main(["--approval", second["approval"]], self.root)
+        with self.assertRaises(ValueError):
+            az_approval.cli(self.root, second["approval"])
+        self.assertIn(43, self.call(42,"promote",43,second["confirm"])["managers"])
+        with self.assertRaises((OSError,ValueError)):
+            self.call(42,"promote",43,second["confirm"])
+        service.az_schedule.main(["--approval","off"], self.root)
+        self.assertNotIn("approval", self.call(42,"demote",43))
+
+    def test_require_console_approval_if_policy_changes_before_role_write(self):
+        import az_approval
+        (self.root / "etc").mkdir(exist_ok=True)
+        ticket = self.call(42, "promote", 43)["confirm"]
+        original = service.az_schedule.Schedules.clear_server_notices
+
+        def enable_approval(*args):
+            original(*args)
+            az_approval.cli(self.root, "on")
+
+        with patch.object(service.az_schedule.Schedules, "clear_server_notices",
+                          staticmethod(enable_approval)), self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, ticket)
+        self.assertEqual(self.call(42, "roster")["managers"], [42, 44])
+        self.assertIn("approval", self.call(42, "promote", 43))
+
+    def test_kernel_alert_before_reboot_and_no_false_recovery(self):
+        src = service.sources
+        current = src.os.uname().release
+        target = "9.0.1-test"
+        failed = src.subprocess.CalledProcessError(1, "modinfo", stderr="modinfo: ERROR: Module amneziawg not found.")
+        unknown = src.subprocess.CalledProcessError(1, "modinfo", stderr="Permission denied")
+        result = failed
+
+        def probe(*args):
+            if args[-2] == target and result:
+                raise result
+            return ""
+
+        with (patch.object(Path, "resolve", return_value=Path("/boot/vmlinuz-" + target)),
+              patch.object(Path, "is_dir", return_value=True),
+              patch.object(src, "run", side_effect=probe)):
+            events = src.modules()
+            self.assertFalse(events["kernel", current][0])
+            self.assertTrue(events["kernel", target][0])
+            self.assertIn("Перед перезагрузкой", events["kernel", target][1])
+            self.assertIn("DKMS", events["kernel", target][1])
+            result = unknown
+            self.assertNotIn(("kernel", target), src.modules())
+            result = None
+            self.assertFalse(src.modules()["kernel", target][0])
+
+    def test_module_check_uses_read_only_index_under_systemd(self):
+        src = service.sources
+        with (patch.dict(src.os.environ, AZ_HUB_MODINFO_VIEW="1"),
+              patch.object(src, "run") as run, patch.object(Path, "is_dir", return_value=True) as available):
+            result = src.modules()
+            self.assertFalse(result["kernel", src.os.uname().release][0])
+            self.assertEqual(run.call_args.args[:3], ("modinfo", "-b", "/run/az-hub-bot-ipc/kmod"))
+            run.reset_mock()
+            available.side_effect = lambda: False
+            with patch.object(Path, "glob", return_value=[Path("test-awg.conf")]):
+                self.assertEqual(src.modules(), {})
+            run.assert_not_called()
+
+    def test_audit_history_roles_and_retention(self):
+        import az_audit
+        self.assertEqual(self.call(42, "history", 0)["rows"], [])
+        with self.assertRaises((ValueError, PermissionError)):
+            self.call(43, "history", 0)
+        with self.assertRaises(ValueError):
+            self.call(42, "history", True)
+        with patch.object(az_audit, "LIMIT", 9):
+            for _ in range(10):
+                self.call(43, "threshold", 15)
+            with self.assertRaises(PermissionError), az_audit.action(self.root, 43, "export", "secret-fixture"):
+                raise PermissionError
+            self.change(42, "promote", 43)
+            last = self.call(44, "history", 0)
+            self.assertTrue(last["more"])
+            self.assertEqual(last["rows"][0][1:], [42, "Повышение администратора", "43", "принято"])
+            self.assertEqual(last["rows"][1][1:], [43, "Выдача конфигурации", "", "отказ"])
+            self.assertEqual(len(self.call(42, "history", 7)["rows"]), 2)
+        file = self.root / "var/lib/az-hub-audit/actions.db"
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b"secret-fixture", file.read_bytes())
+        with self.assertRaises(ValueError), az_audit.action(self.root, 42, "secret-fixture"):
+            self.fail("unexpected action")
+
+    def test_cli_audit_keeps_only_safe_arguments(self):
+        import az_audit
+        import contextlib
+        import io
+        with az_audit.console(self.root, "access", self.key, "mode-vpn-off"):
+            pass
+        with az_audit.console(self.root, "describe", self.key, "private description"):
+            pass
+        with az_audit.console(self.root, "speed", self.key, "https://private"):
+            pass
+        view = self.call(42, "history", 0)
+        self.assertEqual(view["rows"][0][1], 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            service.az_schedule.main(["--audit"], self.root)
+        self.assertIn("CLI",out.getvalue())
+        self.assertIn("mode-vpn-off",out.getvalue())
+        self.assertNotIn("private",out.getvalue())
+        self.assertNotIn(self.key,out.getvalue())
+
+    def test_history_menu_navigation(self):
+        event = SimpleNamespace(from_user=SimpleNamespace(id=42))
+        show = AsyncMock()
+        menu = bot_admins.AdminMenu(AsyncMock(), {42,43,44},42,None,lambda _:True,show,None)
+        for _ in range(8):
+            self.call(43,"threshold",20)
+        with (patch.object(bot_admins,"isolated",return_value=True),
+              patch.object(bot_admins,"personal",side_effect=self.call),
+              patch.object(bot_admins.AdminMenu,"label",new=AsyncMock(return_value="@operator")),
+              patch.object(bot_admins.AdminMenu,"managers",return_value={42,44}),
+              patch.object(bot_admins,"kb",side_effect=lambda rows:rows)):
+            asyncio.run(menu.menu(event,AsyncMock(),"admins:history:0"))
+            self.assertIn("@operator",show.await_args.args[1])
+            self.assertIn("admins:history:7",str(show.await_args.args[2]))
+            asyncio.run(menu.menu(event,AsyncMock(),"admins:history:7"))
+            self.assertIn("admins:history:0",str(show.await_args.args[2]))
+            self.assertIn("admins:list",str(show.await_args.args[2]))
+            event.from_user.id=43
+            asyncio.run(menu.menu(event,AsyncMock(),"admins:history:0"))
+            self.assertEqual(show.await_count,2)
+
+    def test_strict_requests(self):
+        for raw in (b'{}',b'{"op":"set","op":"options","value":null,"actor":42,"token":""}',
+                    b'{"op":"server","actor":42,"value":null,"target":43,"token":""}', b' '*4097):
+            with self.assertRaises(ValueError):
+                service.decode(raw)
+        for args in ((True,"roster"),(42,"add",True),(42,"remove",-1),(42,"remove",2**52),
+                     (42,"promote",43,"f"*63),(42,"set",["disk",1]),(42,"set",["new",True]),
+                     (43,"options",42),(43,"threshold",0),(43,"threshold",True),(43,"threshold",100),
+                     (42,"take",["warning","../file","x","0"*64]),(42,"run","ls")):
+            with self.assertRaises(ValueError):
+                self.call(*args)
+
+    def test_owner_self_and_regular_admin_protected(self):
+        for args in ((44,"remove",42),(42,"demote",42),(44,"demote",44),(42,"add",43),
+                     (43,"promote",43),(43,"add",47),(43,"set",["created",True]),
+                     (43,"set",["ssh",False]),(43,"set",["services",False]),(43,"geo"),
+                     (43,"server"),(44,"clients"),(43,"roster"),(45,"options")):
+            with self.assertRaises((ValueError, PermissionError)):
+                self.call(*args)
+        roster = self.call(42,"roster")
+        stamp = roster.pop("generation")
+        self.assertRegex(stamp, r"^[a-f0-9]{64}$")
+        self.assertEqual(roster, dict(owner=42,admins=[42,43,44],managers=[42,44]))
+        self.assertEqual(self.call(42, "roster")["generation"], stamp)
+        replacement = self.roles.with_suffix(".replacement")
+        replacement.write_bytes(self.roles.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(self.roles)
+        self.assertNotEqual(self.call(42, "roster")["generation"], stamp)
+        self.assertNotIn("secret", str(roster))
+
+    def test_bound_and_single_use(self):
+        token=self.call(44,"add",45)["confirm"]
+        for args in ((42,"add",45),(44,"add",46),(44,"remove",43)):
+            with self.assertRaises((ValueError,OSError)):
+                self.call(*args, token)
+        self.call(44,"add",45,token)
+        self.assertEqual(self.env.read_bytes(), self.state.read_bytes())
+        self.assertEqual(self.env.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises((ValueError,OSError)):
+            self.call(44,"add",45,token)
+        self.assertEqual(self.call(42,"roster")["admins"],[42,43,44,45])
+
+    def test_changed_delegation_deadline_and_restored_role(self):
+        token=self.call(44,"promote",43)["confirm"]
+        self.change(42,"demote",44)
+        with self.assertRaises(PermissionError):
+            self.call(44,"promote",43,token)
+        self.change(42,"promote",44)
+        with self.assertRaises(ValueError):
+            self.call(44,"promote",43,token)
+        token=self.call(42,"remove",43)["confirm"]
+        with patch("az_bot_limits.time.monotonic",return_value=float("inf")),self.assertRaises(PermissionError):
+            self.call(42,"remove",43,token)
+        self.assertEqual(self.call(42,"roster")["managers"],[42,44])
+
+    def test_regrant_during_notification_write_wait(self):
+        from contextlib import contextmanager
+        original = service.az_schedule.Schedules.connect
+
+        @contextmanager
+        def delayed(tasks):
+            with original(tasks) as db:
+                if op == "set":
+                    for ids in ([], [44]):
+                        service.store.write_json(self.roles, dict(owner=42, ids=ids))
+                else:
+                    tmp = self.env.with_suffix(".new")
+                    tmp.write_bytes(self.env.read_bytes())
+                    tmp.chmod(0o600)
+                    tmp.replace(self.env)
+                yield db
+
+        for op, value in (("set", ["ssh", False]), ("threshold", 72)):
+            with self.subTest(op=op), patch.object(service.az_schedule.Schedules, "connect", delayed):
+                with self.assertRaises((ValueError, PermissionError)):
+                    self.call(44, op, value)
+        with self.tasks.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM notice_options WHERE uid=44").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM notice_threshold WHERE uid=44").fetchone())
+
+    def test_demote_remove_readd_and_cli(self):
+        self.call(44,"set",["quota",False])
+        self.call(44,"threshold",37)
+        self.call(44,"set",["ssh",False])
+        self.tasks.change("report",44,"both")
+        self.tasks.change("personal",44,"monthly")
+        self.tasks.change("report",42,"daily")
+        self.change(42,"demote",44)
+        self.assertEqual(service.store.personal_threshold(self.tasks,44),(37,True))
+        self.assertEqual(service.store.options(self.tasks,44),{"quota":False})
+        with self.tasks.connect() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT kind,period FROM jobs WHERE uid=44")],
+                             [("personal","monthly")])
+        self.change(42,"remove",44)
+        with self.assertRaises(PermissionError):
+            self.call(44,"options")
+        self.change(42,"add",44)
+        self.assertEqual(self.call(44,"options")["settings"],{})
+        self.assertEqual(self.call(44,"threshold")["percent"],10)
+        with self.tasks.connect() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT kind,uid FROM jobs")],[("report",42)])
+
+    def test_personal_threshold_and_fresh_card(self):
+        self.call(43,"threshold",20)
+        service.store.personal_threshold(self.tasks,44,90)
+        def read(root, op, key=""):
+            return dict(clients=[self.card]) if op=="list" else self.card
+        with patch.object(service.az_clients,"request",side_effect=read):
+            batch=self.call(42,"clients")["events"]
+            self.assertEqual([r[0] for r in batch],[43,44])
+            self.assertNotIn("example",str(batch))
+            self.call(43,"threshold",10)
+            self.assertFalse(self.call(43,"take",batch[0][1:]))
+            self.card["budget"]["used"]=0
+            self.assertFalse(self.call(44,"take",batch[1][1:]))
+            self.card["budget"]["used"]=100
+            row=self.call(42,"clients")["events"][0]
+            self.assertEqual(row[1],"quota")
+            event=self.call(42,"take",row[1:])
+            self.assertIn("приостановлен",event["body"])
+            self.assertEqual(event["key"],self.key)
+            self.assertFalse(self.call(42,"take",row[1:]))
+
+    def test_doctor_incidents_are_personal_durable_and_claimed_once(self):
+        src = service.sources
+        self.enterContext(patch.object(src, "health", return_value={}))
+        self.enterContext(patch.object(src, "ssh_events", return_value=[]))
+
+        def report(*errors):
+            rows = [dict(status="SECTION", text="Ванильный AntiZapret"),
+                    dict(status="OK", text="AntiZapret на месте"),
+                    dict(status="WARN", text="warning")]
+            rows += [dict(status="FAIL", text=s) for s in errors]
+            rows.append(dict(status="SECTION", text="VLESS Reality"))
+            src.publish_doctor(self.root, dict(problems=len(errors), checks=rows))
+            return [r for r in self.call(42, "server")["events"] if r[1] == "doctor"]
+
+        def take(row):
+            return self.call(row[0], "take", row[1:])["body"]
+
+        self.assertTrue(self.call(42, "monitor")["enabled"])
+        for uid in (43, 44):
+            with self.assertRaises(ValueError):
+                self.call(uid, "monitor")
+        with self.assertRaises(PermissionError):
+            self.call(43, "set", ["doctor", False])
+        self.assertFalse(report())
+        self.call(44, "set", ["doctor", False])
+        first, = report("IP forwarding выключен · test-secret")
+        self.assertEqual(first[0], 42)
+        self.assertNotIn("test-secret", (self.root/src.DOCTOR_SNAPSHOT).read_text())
+        self.assertIn("Пересылка IP", take(first))
+        self.assertFalse(self.call(42, "take", first[1:]))
+        self.assertFalse(report("IP forwarding выключен · другое время"))
+        with self.tasks.connect() as db:
+            db.execute("UPDATE notice_seen SET created=0 WHERE kind='doctor'")
+        self.assertFalse(report("IP forwarding выключен"))
+        more, = report("IP forwarding выключен", "нет client.sh")
+        body = take(more)
+        self.assertNotIn("Пересылка IP", body)
+        self.assertIn("Скрипт", body)
+        less, = report("нет client.sh")
+        self.assertIn("Осталось", take(less))
+        restored, = report()
+        self.assertIn("устранены", take(restored))
+        self.assertFalse(report())
+        self.call(44, "set", ["doctor", True])
+        again = report("IP forwarding выключен")
+        self.assertEqual({row[0] for row in again}, {42,44})
+        self.call(42, "set", ["doctor", False])
+        self.assertFalse(self.call(42, "take", next(r for r in again if r[0]==42)[1:]))
+        self.change(42, "demote", 44)
+        with self.assertRaises(PermissionError):
+            take(next(r for r in again if r[0]==44))
+        self.assertFalse(self.call(42, "monitor")["enabled"])
+        self.assertFalse(report())
+
+    def test_doctor_stale_or_partial_reports_do_not_resolve(self):
+        src = service.sources
+        rows = [dict(status="SECTION", text="VLESS Reality"),
+                dict(status="FAIL", text="DNS не подтверждён")]
+        path = self.root/src.DOCTOR_SNAPSHOT
+        src.publish_doctor(self.root, dict(problems=1, checks=rows))
+        first = path.read_bytes()
+        with self.tasks.connect() as db:
+            src.doctor_events(db, {42}, int(time.time()), self.root)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notice_queue").fetchone()[0], 1)
+        for error in ("Нет ответа за 35 секунд", "Не удалось прочитать диагностику VLESS",
+                      "Нет результата диагностики VLESS"):
+            src.publish_doctor(self.root, dict(problems=1, checks=rows[:1]+[dict(status="FAIL",text=error)]))
+            self.assertEqual(path.read_bytes(), first)
+        for data in (None, {}, dict(checks=[],problems=0), dict(checks=rows,problems=0),
+                     dict(checks=rows[:1],problems=0), dict(checks=[dict(status="OK",text="partial")],problems=0),
+                     dict(checks=rows+[None],problems=1)):
+            src.publish_doctor(self.root, data)
+            self.assertEqual(path.read_bytes(), first)
+        for raw in ("{}", "invalid", '{"time":1,"issues":[]}', '{"time":true,"issues":[]}'):
+            path.write_text(raw)
+            with self.tasks.connect() as db:
+                src.doctor_events(db, {42}, int(time.time()), self.root)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM notice_queue").fetchone()[0], 1)
+
+    def test_ssh_opt_out_revoke_and_no_duplicate(self):
+        self.call(44,"set",["ssh",False])
+        with self.tasks.connect() as db:
+            db.execute("INSERT INTO notice_state VALUES ('ssh',?)",(int(time.time())-10,))
+            service.sources.queue(db,44,"created","event","fixture",self.key)
+        with patch.object(service.sources,"health",return_value={}), \
+                patch.object(service.sources,"ssh_events",return_value=[("cursor","signed-in")]):
+            rows=self.call(42,"server")["events"]
+        self.assertEqual(sorted((r[0],r[1]) for r in rows),[(42,"ssh"),(44,"created")])
+        login=next(r for r in rows if r[0]==42)
+        self.assertNotIn("signed-in",str(rows))
+        self.assertEqual(self.call(42,"take",login[1:])["body"],"signed-in")
+        self.assertFalse(self.call(42,"take",login[1:]))
+        self.change(42,"demote",44)
+        with self.assertRaises(PermissionError):
+            self.call(44,"take",next(r for r in rows if r[0]==44)[1:])
+
+    def test_lost_reply_reload_without_repeating_removal(self):
+        ticket = self.call(42, "remove", 44)["confirm"]
+        calls = []
+        def lost_reply(uid, op, value=None, token=""):
+            calls.append(op)
+            data = self.call(uid, op, value, token)
+            if op == "remove":
+                raise OSError("connection closed after commit")
+            return data
+        admins = {42, 43, 44}
+        fsm = Mock()
+        fsm.get_context.return_value.clear = AsyncMock()
+        edits = {44: "pending"}
+        with patch.object(bot_admins, "request_actor", return_value=42), \
+                patch.object(bot_admins, "exchange", side_effect=lost_reply), \
+                patch.dict(bot_admins.os.environ, AZ_HUB_BOT_ISOLATED="1"), \
+                patch.dict(bot_admins._grants, {44: object()}), \
+                self.assertRaisesRegex(ValueError, "актуальный список"):
+            asyncio.run(bot_admins.change(self.base, 42, admins, 42, 44, False, ticket=ticket,
+                        dp=SimpleNamespace(fsm=fsm), bot=Mock(), archives=Mock(), edits=edits))
+        self.assertEqual(calls, ["remove", "roster"])
+        self.assertEqual(admins, {42, 43})
+        self.assertNotIn(44, edits)
+        fsm.get_context.return_value.clear.assert_awaited_once()
+
+    def test_no_actor_or_missing_service(self):
+        with patch.object(bot_admins,"request_actor",return_value=43), \
+                patch.object(registry_reader,"exchange",side_effect=OSError):
+            with self.assertRaises(PermissionError):
+                bot_admins.personal(44,"threshold",40)
+            with self.assertRaises(ValueError):
+                bot_admins.personal(43,"threshold",40)
+        with patch.object(bot_admins,"exchange",return_value={"owner":99}):
+            with self.assertRaises(PermissionError):
+                asyncio.run(bot_admins.startup(42,{42}))
+
+
+if __name__=="__main__":
+    unittest.main()

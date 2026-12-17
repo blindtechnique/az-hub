@@ -5,8 +5,6 @@ import os
 from pathlib import Path
 import shlex
 
-import bot_jobs
-from bot_keyboard import back, kb
 
 
 def obf_env(services_env) -> dict:
@@ -162,7 +160,19 @@ def read_profile(run, obf_sh, services_env, version):
 
 async def menu(c, d, *, show, run, layers_available, primary_version, has_parallel31,
                layer_client_count, obf_apply_cmd, obf_result, start_bg_unit, watch_unit,
-               log_tail, log_dir, obf_sh, services_env):
+               log_tail, log_dir, obf_sh, services_env, view=None, prepare=None):
+    from bot_keyboard import back, kb
+    import bot_jobs
+
+    async def current(version):
+        if view is not None:
+            try:
+                return (await view("view", kind=version))["text"]
+            except ValueError as exc:
+                return str(exc)
+        _, out, err = await bot_jobs.shared_read(asyncio.to_thread, read_profile, run, obf_sh, services_env, version)
+        return out or err
+
     # ── перенастройка обфускации кнопками (порты и клиентские ключи не меняются)
     #    reconf:*  — слой 2.0, reconf3:* — слой 3.0. Шаги и вид меню одинаковые.
     if d == "reconf:preset":
@@ -192,6 +202,8 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
                               [("paranoid", f"{p}:p:paranoid")], back("component:3" if p == "reconf3" else "component:2")]))
     if d.startswith("reconf:p:") or d.startswith("reconf3:p:"):
         p, _, preset = d.split(":", 2)
+        if preset not in OBF_PRESETS:
+            return
         return await show(c, f"Пресет <b>{preset}</b>. Мимикрия:",
                           kb([[("авто", f"{p}:t:{preset}:auto"),
                                ("quic", f"{p}:t:{preset}:quic"),
@@ -222,7 +234,10 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
             go = f"{p}:go:{preset}:{tpl}"
             btn, home = "✅ Да, сменить профиль", f"{p}:p:{preset}"
         ver, other = ("3.x (antizapret3 и vpn3)", "2.0") if v3 else ("2.0", "3.x")
-        n = await bot_jobs.shared_read(asyncio.to_thread, layer_client_count, v3)
+        if prepare:
+            go, n = await prepare("3" if v3 else "2", preset, tpl, mode)
+        else:
+            n = await bot_jobs.shared_read(asyncio.to_thread, layer_client_count, v3)
         who = (f"<b>{n}</b>" if n is not None
                else "<b>не удалось определить</b> — проверь <code>awg-client list</code>")
         if mode:
@@ -271,7 +286,7 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
         logf = f"{log_dir}/awg-obf-reconf.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, unit, obf_apply_cmd(v3, preset, tpl, mode), logf)
         if rc != 0:
-            return await show(c, f"❌ {html.escape(err)[:400]}", kb([back("component:3" if v3 else "component:2")]))
+            return await show(c, f"❌ {html.escape(err[:400])}", kb([back("component:3" if v3 else "component:2")]))
         title = (f"🛠 <b>Меняю профиль {ver} на {preset}/{tpl}…</b>" if preset
                  else f"🎲 <b>Перевыпускаю сигнатуры слоя {ver}…</b>")
         await watch_unit(c, unit, logf, title, "", back_cb="component:3" if v3 else "component:2")
@@ -287,19 +302,22 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
             return await show(c, "Отдельный слой 3.1 не установлен", kb([back("component:list")]))
         action = d.split(":", 1)[1]
         if action == "show":
-            _, out, err = await bot_jobs.shared_read(asyncio.to_thread, read_profile, run, obf_sh, services_env, "31")
+            profile = await current("31")
             rows = [[(p, "parallel31:ask:" + p)] for p in OBF_PRESETS]
             rows.append([("Обновить сигнатуры", "parallel31:ask:keep")])
             rows.append(back("component:list"))
             return await show(c, "<b>Отдельный слой 3.1</b>\n<code>" +
-                              html.escape((out or err)[:3300]) + "</code>\nВыберите новый пресет", kb(rows))
+                              html.escape(profile[:3300]) + "</code>\nВыберите новый пресет", kb(rows))
         step, _, preset = action.partition(":")
         if preset not in (*OBF_PRESETS, "keep"):
             return
         if step == "ask":
+            go = "parallel31:go:" + preset
+            if prepare:
+                go, _ = await prepare("31", "" if preset == "keep" else preset, "", "")
             return await show(c, "Изменится только отдельный профиль 3.1. "
                               "Всем его клиентам нужно будет заново импортировать конфиги.",
-                              kb([[("Да, сменить профиль 3.1", "parallel31:go:" + preset)],
+                              kb([[("Да, сменить профиль 3.1", go)],
                                   back("parallel31:show")]))
         if step != "go":
             return
@@ -307,7 +325,7 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
         logf = f"{log_dir}/awg-obf-reconf.log"
         rc, _, err = await asyncio.to_thread(start_bg_unit, "awg-obf-reconf", cmd, logf)
         if rc:
-            return await show(c, html.escape(err)[:400], kb([back("parallel31:show")]))
+            return await show(c, html.escape(err[:400]), kb([back("parallel31:show")]))
         await watch_unit(c, "awg-obf-reconf", logf, "Обновляю отдельный профиль 3.1", "", back_cb="parallel31:show")
         bot_jobs.invalidate_reads()
         outcome = await asyncio.to_thread(obf_result)
@@ -337,7 +355,7 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
         return await show(c, "🛡 Обфускация:", kb(rows))
     if d in ("obf:show", "obf:show:3"):
         v3 = d.endswith(":3")
-        rc, out, err = await bot_jobs.shared_read(asyncio.to_thread, read_profile, run, obf_sh, services_env, "3" if v3 else "2")
+        profile = await current("3" if v3 else "2")
         head = f"🛡 <b>AmneziaWG {primary_version()}</b>\n" if v3 else ""
-        return await show(c, f"{head}<code>{html.escape((out or err)[:3500])}</code>",
+        return await show(c, f"{head}<code>{html.escape(profile[:3500])}</code>",
                           kb([back("component:3" if v3 else "component:2")]))

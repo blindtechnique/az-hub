@@ -8,5 +8,6 @@ server {
         root /var/www/az-acme;
         try_files $uri =404;
     }
+    include /opt/az-hub-page/[r]eading.conf;
     location / { return 404; }
 }

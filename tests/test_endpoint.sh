@@ -140,6 +140,16 @@ else
         *) bad "неожиданный адрес: [$got]" ;;
     esac
 
+    cat > "$S/curl" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *"--connect-timeout 3 --max-time 8 "*) echo 203.0.113; exit 28 ;;
+    *) echo missing-deadline ;;
+esac
+STUB
+    got="$(PATH="$S:$PATH"; eval "$SH"; server_host)"
+    [ -z "$got" ] && ok "таймаут ipify не оставляет частичный адрес" || bad "ответ ipify при ошибке принят" "$got"
+
     # А ОБЪЯВЛЕННЫЙ приватный адрес оспаривать нельзя: домашний сервер в своей
     # же локалке — законный случай, и подмена его на внешний всё бы сломала.
     mkdir -p "$WORK/az"

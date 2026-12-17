@@ -395,6 +395,34 @@ def validate_profile(text, label):
             bad()
 
 
+def mobile_copy(raw):
+    """Cap only the client MTU. Never mutate the authoritative config or peer."""
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    validate_profile(text, "AWG")
+    lines = raw.splitlines(keepends=True)
+    headers = [line.strip().lower() for line in raw.removeprefix(b"\xef\xbb\xbf").splitlines()]
+    sections = [(i, line) for i, line in enumerate(headers) if line.startswith(b"[")]
+    if [section for _, section in sections] != [b"[interface]", b"[peer]"]:
+        raise ValueError("Ожидается один интерфейс и одно подключение AWG.")
+    interface, peer = sections[0][0], sections[1][0]
+    config = parse_conf(text)
+    if not (config["interface"].get("PrivateKey") and config["peer"].get("Endpoint")
+            and config["peer"].get("PublicKey")):
+        raise ValueError("Неполный профиль AWG.")
+    mtu = [i for i, line in enumerate(lines) if re.match(rb"(?i)^[ \t]*mtu\b", line)]
+    if not mtu:
+        ending = b"\r\n" if lines[interface].endswith(b"\r\n") else b"\n"
+        lines.insert(interface + 1, b"MTU = 1280" + ending)
+    else:
+        pos = mtu[0]
+        field = re.fullmatch(rb"[ \t]*MTU[ \t]*=[ \t]*([0-9]{3,5})[ \t]*(?:\r?\n)?", lines[pos])
+        if len(mtu) != 1 or not interface < pos < peer or not field or not 576 <= int(field[1]) <= 65535:
+            raise ValueError("Проверьте MTU в исходном профиле AWG.")
+        if int(field[1]) > 1280:
+            lines[pos] = lines[pos][:field.start(1)] + b"1280" + lines[pos][field.end(1):]
+    return b"".join(lines)
+
+
 def verify_uri(uri, text, label):
     try:
         data = decode_vpn_uri(uri)
@@ -637,12 +665,24 @@ def main():
     ap.add_argument("--all", action="store_true", help="всё сразу")
     ap.add_argument("--print-uri", action="store_true", help="печатать URI в stdout")
     ap.add_argument("--snapshot", action="store_true", help="проверенный комплект для выдачи")
+    ap.add_argument("--mobile", action="store_true", help="мобильная копия AWG для --snapshot")
     args = ap.parse_args()
+    if args.mobile and not args.snapshot:
+        ap.error("--mobile требует --snapshot")
     if args.snapshot:
         if not args.name or Path(args.name).name != args.name:
             ap.error("Некорректное имя")
+        raw = Path(args.conf).read_bytes()
+        if args.mobile:
+            if Path(args.outdir).resolve() == Path(args.conf).resolve().parent:
+                ap.error("Для мобильной копии выберите отдельный каталог")
+            original = raw
+            raw = mobile_copy(original)
+            if raw == original:
+                print("MTU_UNCHANGED")
+            args.name += "-mobile"
         with ExitStack() as undo:
-            publish(Path(args.outdir) / (args.name + "-am.conf"), Path(args.conf).read_bytes(), undo)
+            publish(Path(args.outdir) / (args.name + "-am.conf"), raw, undo)
             undo.pop_all()
         return
 
@@ -693,7 +733,7 @@ def main():
 
     # .conf и .vpn уже на диске — клиент НЕ полусоздан, поэтому вызывающему коду
     # умирать нельзя. Но код возврата обязан быть ненулевым: на нём висят фолбэк
-    # run_export() на системный python3 и подсказка «pip install segno» в боте.
+    # run_export() на системный python3 и подсказка «apt install python3-segno» в боте.
     if qr_missing:
         sys.exit(3)
 

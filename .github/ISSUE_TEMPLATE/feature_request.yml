@@ -1,0 +1,26 @@
+name: Предложение
+description: Сценарий использования и предлагаемое улучшение
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Для уязвимостей используйте [закрытую форму](https://github.com/blindtechnique/az-hub/security/advisories/new).
+        Уберите персональные данные, токены, ключи, ссылки и QR. Не прикладывайте архивы и конфиги.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу нужно решить
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Как это должно работать
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Что важно сохранить при обновлении
+    validations:
+      required: false

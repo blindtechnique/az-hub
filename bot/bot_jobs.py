@@ -1,16 +1,118 @@
 """Scheduling for operations that share server locks or export files."""
 import asyncio
+import logging
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError
 
 
 maintenance = asyncio.Lock()
 _wg_exports = WeakValueDictionary()
 ACTIVITY_DELAY = 1.0
 ACTIVITY_INTERVAL = 4.0
+
+
+CARD_INTERVAL = 3.0
+CARD_WINDOW = 60.0
+
+
+@dataclass
+class _Visit:
+    uid: int
+    task: asyncio.Task | None = None
+
+
+_visits: dict[int, _Visit] = {}
+_visit = ContextVar("card_visit", default=None)
+
+
+@asynccontextmanager
+async def navigation(uid: int):
+    """A private chat has at most one live card, even across old menu messages."""
+    visit = _Visit(uid)
+    previous = _visits.get(uid)
+    _visits[uid] = visit
+    token = _visit.set(visit)
+    try:
+        if previous and previous.task:
+            previous.task.cancel()
+            await asyncio.gather(previous.task, return_exceptions=True)
+        yield
+    finally:
+        _visit.reset(token)
+        if visit.task is None and _visits.get(uid) is visit:
+            del _visits[uid]
+
+
+def current_visit(allowed=None):
+    visit = _visit.get()
+    return visit is None or (_visits.get(visit.uid) is visit and (allowed is None or allowed(visit.uid)))
+
+
+async def edit_screen(message, text, markup, allowed):
+    """Retry the exact same edit once. Never rerun the handler or resend a message."""
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(0.5)
+            if not current_visit(allowed) or not allowed(message.chat.id):
+                return False
+        try:
+            await message.edit_text(text, parse_mode="HTML", reply_markup=markup,
+                                    disable_web_page_preview=True, request_timeout=8)
+            return True
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            if not attempt:
+                raise
+            # The first edit might already be visible. No fallback send.
+            break
+        except (TelegramNetworkError, TimeoutError):
+            continue
+    logging.getLogger(__name__).warning("Telegram не подтвердил обновление экрана")
+    return False
+
+
+def watch_card(message, text, read, allowed):
+    """Keep the original grant and reader actor. Never send a replacement message."""
+    visit = _visit.get()
+    if not visit or not current_visit() or visit.task or message.chat.id != visit.uid:
+        return
+
+    async def refresh(previous):
+        try:
+            async with asyncio.timeout(CARD_WINDOW):
+                while True:
+                    await asyncio.sleep(CARD_INTERVAL)
+                    if not current_visit(allowed):
+                        return
+                    body, markup = await read()
+                    if not current_visit(allowed):
+                        return
+                    if body != previous:
+                        if not await edit_screen(message, body, markup, allowed):
+                            return
+                        previous = body
+        except Exception:  # noqa: BLE001
+            # A timeout, revoked grant, missing card or Telegram error ends this visit.
+            # Do not expose private card data in error logs.
+            return
+        finally:
+            if current_visit():
+                del _visits[visit.uid]
+
+    visit.task = asyncio.create_task(refresh(text))
+
+
+async def stop_cards():
+    tasks = [visit.task for visit in _visits.values() if visit.task]
+    _visits.clear()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @dataclass
@@ -25,10 +127,10 @@ _indicators = WeakKeyDictionary()
 PRESENCE_TTL = 4.0
 
 
-async def shared_read(reader, *args, presence_ref=None):
+async def shared_read(reader, *args, presence_ref=None, actor=None):
     """Share overlapping reads. Only live indicators may outlast a request."""
     loop = asyncio.get_running_loop()
-    scope = (reader, args, presence_ref)
+    scope = (reader, args, presence_ref, actor)
     if presence_ref:
         recent = _indicators.setdefault(loop, {})
         if scope in recent:

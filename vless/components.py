@@ -19,6 +19,10 @@ import management
 import profiles
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bot"))
+import hub_update
+import az_job_limits
+
 STORE = Path("/var/lib/az-hub/components")
 LOCK = Path("/run/az-hub-components.lock")
 WEB_LOCK = Path("/run/az-hub-web-install.lock")
@@ -237,6 +241,7 @@ def active():
 
 
 def start(bundle, request):
+    check(request.get("kind") in LABEL, "Неизвестный компонент.")
     check(not active(), "Установка уже выполняется.")
     check(0 <= time.time() - request["issued"] <= 120, "Подтверждение устарело. Откройте план заново.")
     job = secrets.token_hex(10)
@@ -251,7 +256,7 @@ def start(bundle, request):
                 "--quiet",
                 "--collect",
                 "--unit=" + UNIT,
-                "--property=UMask=0077",
+                *hub_update.job_properties(request["kind"]),
                 "--property=Type=exec",
                 "--property=StandardOutput=append:" + str(folder / "install.log"),
                 "--property=StandardError=inherit",
@@ -277,6 +282,9 @@ def worker(bundle, job):
     folder = STORE / job
     try:
         request = json.loads((folder / "request.json").read_text())
+        if "role" in request:
+            os.environ["AZ_HUB_JOB_ROLE"] = request["role"]
+        az_job_limits.check_manager()
         with ExitStack() as stack:
             if request["kind"].startswith("awg"):
                 lock = stack.enter_context(awg.aw.LOCK.open("a"))
@@ -297,11 +305,16 @@ def worker(bundle, job):
                     shutil.copy2(path, target)
             title = LABEL[current["kind"]]
             status("running", "Устанавливается " + title, job)
+            az_job_limits.check_manager()
             if "awg" in current:
                 awg.install(current["awg"])
             else:
                 for cmd in current["commands"]:
-                    run(cmd)
+                    az_job_limits.check_manager()
+                    try:
+                        run(cmd)
+                    finally:
+                        az_job_limits.check_manager()
                 if current["kind"] == "home":
                     import page_style
                     check(page_style.read()["public"], "Заглушка не включена.")
@@ -314,6 +327,8 @@ def worker(bundle, job):
 
         traceback.print_exc()
         hint = str(exc) if isinstance(exc, Refused) else "Установка прервана."
+        if isinstance(exc, az_job_limits.Revoked):
+            hint = "Права изменились. Проверьте состояние компонента и запросите новый план."
         status("error", hint + "\nПроверьте журнал на сервере " + str(folder / "install.log"), job)
         raise
 

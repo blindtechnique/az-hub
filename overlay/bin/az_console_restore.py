@@ -11,6 +11,8 @@ import tempfile
 
 import az_console as ui
 import az_stock as stock
+import awg_archive
+import hub_update as hub
 import restore_guide
 import update_recovery as recovery
 from az_console_maintenance import BUNDLE, PATH
@@ -130,7 +132,7 @@ def native(files):
     if "hub" in files:
         print("  Затем откройте az-hub → Восстановить из архива → Продолжить AZ Hub.", flush=True)
     sp.run(["systemd-run", "--quiet", "--collect", "--unit=az-hub-stock-restore", "-p", "Type=exec",
-            "-p", "UMask=0077", "--", "/usr/bin/python3", "-IB", BUNDLE, "stock-backup",
+            *hub.job_properties("restore"), "--", "/usr/bin/python3", "-IB", BUNDLE, "stock-backup",
             "restore-pair" if "hub" in files else "restore-safe", digest], check=True)
     print("  Запуск принят. Журнал · journalctl -u az-hub-stock-restore")
     return 10
@@ -163,12 +165,16 @@ def restore(kind, source, resume=False):
     with tempfile.TemporaryDirectory(dir=BACKUPS) as tmp:
         files = prepare(kind, source, Path(tmp))
         password = ""
-        if any(path.suffix == ".enc" for path in files.values()):
+        if any(map(awg_archive.encrypted_name, files.values())):
             if not os.isatty(0):
                 raise ValueError("Для ввода пароля нужен интерактивный терминал.")
             password = getpass.getpass("Пароль архива · ")
             if not password:
                 return
+        if "stock" in files and awg_archive.encrypted_name(files["stock"]):
+            private = Path(tmp) / "native"
+            private.mkdir(mode=0o700)
+            files["stock"] = stock.open_stock(files["stock"], private, password)
         lines = review(files, password)
         if not review_pages(lines):
             return
@@ -191,7 +197,8 @@ def restore(kind, source, resume=False):
                 return native(files)
             if kind == "awg":
                 print("  Страховочная копия AWG", flush=True)
-                print("\n".join(checked(["bash", BUNDLE.parent / "awg-backup.sh", "backup"])))
+                from az_schedule import server_password
+                print("\n".join(checked(["bash", BUNDLE.parent / "awg-backup.sh", "backup"], server_password())))
             print("\n".join(checked(command(kind, files[kind], True), password)))
             if resume:
                 shutil.rmtree(PENDING)

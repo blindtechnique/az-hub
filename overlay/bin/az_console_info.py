@@ -39,18 +39,33 @@ def version(root):
     rev = read(base / (".layer-rev" if layer else ".hub-rev"))
     if not re.fullmatch("[0-9a-f]{7,40}", rev):
         return branch if branch in ("main", "alpha") else "локальная сборка"
-    label = rev[:12]
-    with suppress(OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+    label = build_label(base, rev, branch)
+    if not label and branch == "alpha":
+        marker = base / (".layer-rev" if layer else ".hub-rev")
+        with suppress(OSError, OverflowError):
+            label = time.strftime("%Y%m%d%H%M UTC · установка", time.gmtime(marker.stat().st_mtime))
+    label = label or rev[:12]
+    return label + (" · " + branch if branch in ("main", "alpha") else "")
+
+
+def build_label(base, rev, branch):
+    if not re.fullmatch("[0-9a-f]{7,40}", rev):
+        return None
+    with suppress(OSError, ValueError, TypeError, zipfile.BadZipFile):
         with zipfile.ZipFile(base / "components.pyz") as bundle:
-            info = bundle.getinfo("revision.txt")
-            if info.file_size < 128:
+            for filename in ("revision.txt", "installed-revision.txt"):
+                if filename not in bundle.namelist():
+                    continue
+                info = bundle.getinfo(filename)
+                if info.file_size >= 128:
+                    continue
                 sha, stamp, tag = bundle.read(info).decode("ascii").splitlines()
                 if re.fullmatch("[0-9a-f]{40}", sha) and sha.startswith(rev):
                     if branch == "main" and re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-                        label = tag
-                    elif branch == "alpha" and re.fullmatch(r"\d{12}", stamp):
-                        label = stamp + " UTC"
-    return label + (" · " + branch if branch in ("main", "alpha") else "")
+                        return tag
+                    if branch == "alpha" and re.fullmatch(r"\d{12}", stamp):
+                        return stamp + " UTC"
+    return None
 
 
 def online(root, data, cards, now):

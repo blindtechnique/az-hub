@@ -120,13 +120,16 @@
 +curl -fL --retry 4 --retry-delay 2 --connect-timeout 30 https://swupdate.openvpn.net/repos/repo-public.gpg | gpg --yes --dearmor -o /etc/apt/keyrings/openvpn-repo-public.gpg
  echo "deb [signed-by=/etc/apt/keyrings/openvpn-repo-public.gpg] https://build.openvpn.net/debian/openvpn/release/2.7 $CODENAME main" > /etc/apt/sources.list.d/openvpn-aptrepo.list
  
-@@ -537,5 +444,4 @@
- apt-get install -y $INSTALL git openvpn iptables easy-rsa gawk knot-resolver idn sipcalc python3-pip wireguard diffutils socat lua-cqueues ipset irqbalance unattended-upgrades jq iproute2 nftables
+@@ -535,7 +442,6 @@
+ 	INSTALL="-t $CODENAME-backports linux-image-$ARCH linux-headers-$ARCH"
+ fi
+-apt-get install -y $INSTALL git openvpn iptables easy-rsa gawk knot-resolver idn sipcalc python3-pip wireguard diffutils socat lua-cqueues ipset irqbalance unattended-upgrades jq iproute2 nftables
++apt-get -o Acquire::Retries=3 install -y $INSTALL git openvpn iptables easy-rsa gawk knot-resolver idn sipcalc python3-pip wireguard diffutils socat lua-cqueues ipset irqbalance unattended-upgrades jq iproute2 nftables
  systemctl disable --now openvpn
 -apt-get autoremove --purge -y
  apt-get clean
  
-@@ -545,16 +451,22 @@
+@@ -545,41 +451,25 @@
  
  # Клонируем репозиторий и устанавливаем dnslib
 -rm -rf /tmp/dnslib
@@ -157,31 +160,40 @@
 +cp /etc/knot-resolver/custom*.lua /etc/knot-resolver/renumber*.lua ${AZ_BASE_SOURCE:?}/stage/setup/etc/knot-resolver/ || true
  
  # Восстанавливаем из бэкапа пользовательские настройки и обработчики custom*.sh, пользователей OpenVPN и WireGuard
-@@ -570,10 +482,10 @@
- rm -f /root/backup*.tar.gz || true
- 
+-if [[ -e /root/backup*.tar.gz ]]; then
+-	rm -rf /root/easyrsa3
+-	rm -rf /root/wireguard
+-	rm -rf /root/config
+-	rm -rf /root/knot-resolver
+-	rm -rf /root/custom
+-fi
+-
+-tar -xzf /root/backup*.tar.gz || true
+-rm -f /root/backup*.tar.gz || true
+-
 -mkdir -p /tmp/antizapret/setup/etc/openvpn/easyrsa3
 -cp -r /root/easyrsa3/* /tmp/antizapret/setup/etc/openvpn/easyrsa3/ || true
 -cp /root/wireguard/* /tmp/antizapret/setup/etc/wireguard/ || true
 -cp /root/config/* /tmp/antizapret/setup/root/antizapret/config/ || true
 -cp /root/knot-resolver/* /tmp/antizapret/setup/etc/knot-resolver/ || true
 -cp /root/custom/* /tmp/antizapret/setup/root/antizapret/ || true
-+mkdir -p ${AZ_BASE_SOURCE:?}/stage/setup/etc/openvpn/easyrsa3
-+cp -r /root/easyrsa3/* ${AZ_BASE_SOURCE:?}/stage/setup/etc/openvpn/easyrsa3/ || true
-+cp /root/wireguard/* ${AZ_BASE_SOURCE:?}/stage/setup/etc/wireguard/ || true
-+cp /root/config/* ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/config/ || true
-+cp /root/knot-resolver/* ${AZ_BASE_SOURCE:?}/stage/setup/etc/knot-resolver/ || true
-+cp /root/custom/* ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/ || true
+-
+-rm -rf /root/easyrsa3
+-rm -rf /root/wireguard
+-rm -rf /root/config
+-rm -rf /root/knot-resolver
+-rm -rf /root/custom
++python3 -B "${AZ_BASE_IMPORT:?}" stage "${AZ_BASE_ARCHIVE:?}" "${AZ_BASE_SOURCE:?}/stage/setup"
  
- rm -rf /root/easyrsa3
-@@ -651,5 +563,5 @@
+ # Сохраняем настройки
+@@ -651,5 +541,5 @@
  VPN_OUT_IP=$VPN_OUT_IP
  CLIENT_IP=
 -FAKE_IP=" > /tmp/antizapret/setup/root/antizapret/setup
 +FAKE_IP=" > ${AZ_BASE_SOURCE:?}/stage/setup/root/antizapret/setup
  
  # Создаем папки для кэша Knot Resolver
-@@ -659,8 +571,13 @@
+@@ -659,8 +549,13 @@
  
  # Выставляем разрешения
 -find /tmp/antizapret -type f -exec chmod 644 {} +
@@ -199,7 +211,7 @@
 +unset stage_etc
  chown -R knot-resolver:knot-resolver /var/cache/knot-resolver
  chown -R knot-resolver:knot-resolver /var/cache/knot-resolver2
-@@ -669,7 +586,7 @@
+@@ -669,7 +564,7 @@
  # Копируем нужное, удаляем не нужное
  rm -rf /root/antizapret
 -cp -r /tmp/antizapret/setup/* /
@@ -210,7 +222,8 @@
 +rm -rf ${AZ_BASE_SOURCE:?}/stage
  
  # Настраиваем DNS в AntiZapret VPN
-@@ -718,5 +635,11 @@
+@@ -717,9 +612,15 @@
+ 
  # Изменяем поведение Knot Resolver
 -sed -i '/function policy\.PASS(state, _)/,/^end$/s/return state/return nil/' /usr/lib/knot-resolver/kres_modules/policy.lua
 -sed -i -z -E 's/policy\.DENY_MSG\([^)]*kres\.extended_error\.NOTSUP[^)]*\)/policy.DENY/g' /usr/lib/knot-resolver/kres_modules/policy.lua
@@ -222,9 +235,13 @@
 +fi
 +sed -i '/function policy\.PASS(state, _)/,/^end$/s/return state/return nil/' "$policy_file"
 +sed -i -z -E 's/policy\.DENY_MSG\([^)]*kres\.extended_error\.NOTSUP[^)]*\)/policy.DENY/g' "$policy_file"
-
+ 
  # Загружаем и создаем списки исключений
-@@ -779,6 +702,4 @@
+-/root/antizapret/doall.sh
++PATH="${AZ_BASE_SOURCE:?}/az-list-bin:$PATH" /root/antizapret/doall.sh
+ 
+ # Настраиваем сервера OpenVPN и WireGuard/AmneziaWG для первого запуска
+@@ -779,6 +680,4 @@
  fi
  
 -# Перезагружаем

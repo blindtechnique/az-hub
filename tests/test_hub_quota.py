@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -80,7 +81,7 @@ class Budget(unittest.TestCase):
         data = b"".join(event.get(k, "").encode() + b"\0" for k in events.FIELDS)
         path.write_bytes(data)
         with patch.object(events, "STATE", folder.parent), patch.object(stats, "OVPN_EVENTS_DB", stats.DB_PATH):
-            with stats.db() as writer:
+            with closing(stats.db()) as writer, writer:
                 writer.execute("BEGIN IMMEDIATE")
                 with patch.object(stats, "db", lambda: sqlite3.connect(stats.DB_PATH, timeout=0)):
                     with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
@@ -166,7 +167,7 @@ class Budget(unittest.TestCase):
             self.index.write_text(valid.replace("V\t", "R\t"))
             self.assertEqual(stats.collect_ovpn_finals(checkpoint=True), 1)
             self.assertFalse(path.exists())
-            with stats.db() as db:
+            with closing(stats.db()) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM totals").fetchone()[0], 0)
 
     def test_disconnect_chain_preserves_panel_arguments_and_status_on_failure(self):
@@ -223,14 +224,14 @@ class Budget(unittest.TestCase):
         row = self.session(1001, 50, 20, start=event["time_unix"])
         self.poll(row)
         # A previous collector stored the entire OpenVPN 2.7 Real Address.
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             db.execute("UPDATE ovpn_sessions SET session=replace(session,'1.2.3.4:', 'udp4:1.2.3.4:')")
         self.assertEqual(stats.ingest_ovpn_final(event), 130)
         self.poll(dict(row, remote="udp4:"+row["remote"]))
         self.poll(row)
         self.assertEqual(stats.ingest_ovpn_final(event), 0)
         self.assertEqual(next(iter(self.show()["traffic"].values()))["total"], 200)
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             self.assertEqual(db.execute("SELECT count(*) FROM ovpn_sessions").fetchone()[0], 1)
 
     def test_disconnect_validation_and_certificate_reissue(self):
@@ -267,7 +268,7 @@ class Budget(unittest.TestCase):
             self.apply("budget","+2")
             self.assertEqual(self.show()["budget"]["limit"],3*quota.GIB)
             stale = self.call("budget",self.key,"+1")["confirm"]
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',1000,10)")
             db.execute("INSERT INTO daily VALUES('AAA','2026-03-01',23,20)")
             db.execute("UPDATE totals SET rx_life=rx_life+80 WHERE pubkey LIKE 'ovpn:%'")
@@ -426,6 +427,155 @@ class Budget(unittest.TestCase):
             self.call(*args, token)
         self.assertEqual(self.show()["budget"], dict(limit=5*quota.GIB//2, used=200, exhausted=False))
 
+    def test_top_up_and_billing_interleavings(self):
+        # Use the actual registry locks and SQLite collector. Pause after a
+        # snapshot is read, before its watermark can reach the registry.
+        self.apply("budget", "1")
+        self.poll(self.session(1, 120, 80))
+        self.refresh()
+        read = quota.totals
+        for first in ("billing", "topup"):
+            with self.subTest(first=first):
+                before = self.show()["budget"]
+                base = before["used"]
+                args = ("budget", self.key, "+0.5")
+                token = self.call(*args)["confirm"]
+                self.poll(self.session(1, base, 100))
+                ready, proceed, submitted = (threading.Event() for _ in range(3))
+
+                def snapshot(*a, **kw):
+                    result = read(*a, **kw)
+                    if not ready.is_set():
+                        ready.set()
+                        self.assertTrue(proceed.wait(10))
+                    return result
+
+                def topup():
+                    submitted.set()
+                    return self.call(*args, token)
+
+                with patch.object(quota, "totals", snapshot), ThreadPoolExecutor(2) as pool:
+                    first_job = pool.submit(self.refresh if first == "billing" else topup)
+                    try:
+                        self.assertTrue(ready.wait(10))
+                        # Another 150 bytes are committed while the lock is held.
+                        self.poll(self.session(1, base + 90, 160))
+                        if first == "billing":
+                            second_job = pool.submit(topup)
+                            self.assertTrue(submitted.wait(10))
+                        else:
+                            # Non-blocking refresh defers to the next tick.
+                            self.refresh()
+                    finally:
+                        proceed.set()
+                    first_job.result(timeout=10)
+                    result = (second_job if first == "billing" else first_job).result(timeout=10)
+                    self.assertTrue(result["saved"])
+                for _ in range(2):
+                    self.refresh()
+                    self.assertEqual(self.show()["budget"], dict(
+                        used=base + 250, limit=before["limit"] + quota.GIB // 2, exhausted=False))
+                with self.assertRaisesRegex(ValueError, "Карточка изменилась"):
+                    self.call(*args, token)
+
+    def test_merge_pending_bytes_and_unlimited_history(self):
+        wire, proxy = self.ids["wire"], self.ids["proxy"]
+        uid = self.call("show", proxy)["profiles"][0]["traffic_id"]
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',1000,1000)")
+            db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)", (uid, "az", "2026-01-02", 400, 500, 0))
+        self.apply("budget", "3")
+        self.apply("budget", "7", wire)
+        self.poll(self.session(1, 70, 30))
+        self.refresh()
+        plan = self.call("merge", self.key, wire)
+        self.poll(self.session(1, 120, 80))
+        with closing(stats.db()) as db, db:
+            db.execute("UPDATE totals SET tx_life=1500 WHERE pubkey='AAA'")
+        self.call("merge", self.key, wire, plan["confirm"])
+        self.assertNotIn(wire, hub.load(self.path))
+        self.assertEqual(self.show()["budget"], dict(limit=3*quota.GIB, used=700, exhausted=False))
+        # An unlimited primary inherits the active quota, but its prior
+        # 900 bytes must never be charged to that quota.
+        self.apply("merge", self.key, proxy)
+        self.key = proxy
+        self.refresh()
+        self.assertEqual(self.show()["budget"], dict(limit=3*quota.GIB, used=700, exhausted=False))
+        self.poll(self.session(1, 150, 100))
+        with closing(stats.db()) as db, db:
+            db.execute("UPDATE totals SET rx_life=1100 WHERE pubkey='AAA'")
+            db.execute("UPDATE vless_daily SET down=down+150 WHERE identity=?", (uid,))
+        for _ in range(2):
+            self.refresh()
+            self.assertEqual(self.show()["budget"]["used"], 1000)
+        self.assertEqual(len(hub.load(self.path)[proxy]["budget"]["marks"]), 3)
+
+    def test_recovered_offsets_are_per_credential_and_survive_reset(self):
+        self.apply("merge", self.ids["proxy"])
+        self.apply("budget", "1")
+        uid = next(r["traffic_id"] for r in self.show()["profiles"] if r["source"] == "vless")
+        self.poll(self.session(1, 120, 80))
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)", (uid, "az", "2026-01-02", 400, 500, 0))
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 1100)
+        # One credential is behind, the other has unbilled traffic.
+        with closing(stats.db()) as db, db:
+            db.execute("UPDATE totals SET rx_life=10,tx_life=20")
+            db.execute("UPDATE vless_daily SET up=up+50")
+        groups = hub.load(self.path)
+        inventory = hub.inspect(self.root, with_peer_keys=True)
+        args = (self.root, groups, inventory, Path(stats.DB_PATH), lambda _: None)
+        self.assertEqual(quota.reconcile_restore(*args), 1)
+        self.assertEqual(quota.reconcile_restore(*args), 0)
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 1150)
+        with closing(stats.db()) as db, db:
+            db.execute("UPDATE vless_daily SET up=100")
+        self.assertEqual(quota.reconcile_restore(self.root, hub.load(self.path), *args[2:]), 1)
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 1150)
+        self.apply("budget", "reset")
+        with closing(stats.db()) as db, db:
+            db.execute("UPDATE totals SET rx_life=rx_life+20")
+            db.execute("UPDATE vless_daily SET down=down+40")
+        for _ in range(2):
+            self.refresh()
+            self.assertEqual(self.show()["budget"]["used"], 60)
+
+    def test_two_distinct_topups_and_return_from_unlimited(self):
+        self.apply("budget", "1")
+        self.poll(self.session(1, 150, 100))
+        self.apply("budget", "+1")
+        self.apply("budget", "+1")
+        self.assertEqual(self.show()["budget"], dict(limit=3*quota.GIB, used=250, exhausted=False))
+        self.apply("budget", "0")
+        self.poll(self.session(1, 450, 450))
+        self.refresh()
+        self.apply("budget", "4")
+        self.poll(self.session(1, 500, 500))
+        for _ in range(2):
+            self.refresh()
+            self.assertEqual(self.show()["budget"], dict(limit=4*quota.GIB, used=350, exhausted=False))
+
+    def test_merge_exhaustion_and_stale_topup(self):
+        wire = self.ids["wire"]
+        self.apply("budget", "1")
+        self.apply("budget", "2", wire)
+        self.poll(self.session(1, quota.GIB // 2, 0))
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',?,1)", (quota.GIB // 2,))
+        self.refresh()
+        old = self.call("budget", self.key, "+1")["confirm"]
+        self.apply("merge", wire)
+        with self.assertRaisesRegex(ValueError, "Карточка изменилась"):
+            self.call("budget", self.key, "+1", old)
+        self.refresh()
+        self.assertTrue(hub.closed(self.show()))
+        self.apply("budget", "+1")
+        self.refresh()
+        self.assertEqual(self.show()["budget"], dict(used=quota.GIB + 1, limit=2*quota.GIB, exhausted=False))
+
     def test_sessions_and_reissue(self):
         one,two=self.session(1,100,200),self.session(2,50,5)
         self.poll(one,two)
@@ -442,7 +592,7 @@ class Budget(unittest.TestCase):
 
     def test_legacy_handover(self):
         self.poll(self.session(1,100,200))
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             for t in ("ovpn_sessions","ovpn_started","ovpn_owner"):
                 db.execute("DELETE FROM "+t)
         self.poll(self.session(1,105,205))
@@ -453,14 +603,14 @@ class Budget(unittest.TestCase):
         self.apply("merge",self.ids["proxy"])
         identity=next(r["traffic_id"] for r in self.show()["profiles"] if r["source"]=="vless")
         self.poll(self.session(1,100,100))
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',100,200)")
             db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)",(identity,"az","2026-01-02",100,200,0))
         self.assertNotIn("budget",self.show())
         self.apply("budget","0,000001")
         self.assertEqual(self.show()["budget"]["used"],0)
         self.poll(self.session(1,400,200))
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             db.execute("UPDATE totals SET rx_life=300,tx_life=400 WHERE pubkey='AAA'")
             db.execute("INSERT INTO vless_daily VALUES(?,?,?,?,?,?)",(identity,"vpn","2026-01-03",150,150,0))
         self.refresh()
@@ -483,11 +633,37 @@ class Budget(unittest.TestCase):
         self.assertEqual(self.show()["budget"]["used"],0)
         self.assertEqual(sum(r["total"] for r in self.show()["traffic"].values()),2400)
 
+    def test_isolated_grouping_quota_and_pause(self):
+        import az_bot_profiles as worker
+        env = self.path.parent/"bot.env"
+        env.write_text("AWG_BOT_ADMINS=42,43\n")
+        env.chmod(0o600)
+        def call(op, arg, confirm=""):
+            request = dict(actor=43, op=op, key=self.key, arg=arg, confirm=confirm)
+            return worker.change(self.root, json.dumps(request).encode())
+        self.apply("budget", "1")
+        self.poll(self.session(1,30,40))
+        self.apply("budget", "2", self.ids["wire"])
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',4,5)")
+        self.refresh()
+        plan = call("merge", self.ids["wire"])
+        self.assertEqual(plan["budget_merge"]["used"], 79)
+        self.assertNotIn("marks", plan["budget_merge"])
+        call("merge", self.ids["wire"], plan["confirm"])
+        wire = next(r["ref"][:20] for r in self.show()["profiles"] if r["source"]=="wg/vpn")
+        plan = call("detach", wire)
+        self.assertTrue(plan["pause_detached"])
+        call("detach", wire, plan["confirm"])
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 79)
+        self.assertTrue(hub.closed(next(c for c in self.call("list")["clients"] if c["name"]=="wire")))
+
     def test_merge_and_split(self):
         self.apply("budget","1")
         self.poll(self.session(1,30,40))
         self.apply("budget","2",self.ids["wire"])
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',4,5)")
         self.apply("merge",self.ids["wire"])
         self.refresh()
@@ -501,7 +677,7 @@ class Budget(unittest.TestCase):
     def test_firewall_and_release(self):
         self.key=self.ids["wire"]
         self.apply("budget","0.000001")
-        with stats.db() as db:
+        with closing(stats.db()) as db, db:
             db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',1000,100)")
         calls=[]
         def nft(*args,**kw):

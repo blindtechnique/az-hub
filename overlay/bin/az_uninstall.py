@@ -21,6 +21,7 @@ sys.path[:0] = [str(SRC / "overlay/bin"), str(SRC / "vless")]
 import az_access
 import az_backup as backup
 import az_clients as clients
+import az_kmod
 import az_ovpn_events as events
 import az_ovpn_speed as speed
 import safe_update
@@ -150,9 +151,18 @@ class Plan:
                 self.units[name] = str(path)
 
     def common(self):
+        import az_bot_runtime
+        for name in az_bot_runtime.UNITS:
+            self.unit(name, (SRC / "overlay/systemd" / name).read_bytes())
         for path in sorted((SRC / "bot").glob("awg-*.*")):
             if path.suffix in (".service", ".timer"):
-                self.unit(path.name, path.read_bytes())
+                current = SYSTEM / path.name
+                if path.name == "awg-bot.service" and current.is_file():
+                    require(az_bot_runtime.matches(path.read_text(), current.read_text()),
+                            f"Проверьте изменённую службу {current}")
+                    self.unit(path.name, current.read_bytes())
+                else:
+                    self.unit(path.name, path.read_bytes())
         for ext, text in az_access.timer_units().items():
             self.unit(az_access.UNIT + "." + ext, text)
         for ext, text in zip((".service", ".timer"), safe_update.recovery_units()):
@@ -166,8 +176,8 @@ class Plan:
             self.add(speed.HOOK, speed.CLIENT)
         else:
             self.add(speed.HOOK)
-        self.unit(speed.UNIT + ".socket", speed.LISTENER)
-        self.unit(speed.UNIT + "@.service", speed.WORKER)
+        self.unit(speed.UNIT + ".socket", speed.LISTENER, speed.OLD_LISTENER)
+        self.unit(speed.UNIT + "@.service", speed.WORKER, speed.OLD_WORKER)
 
     def exports(self, folder, service, server):
         """Retire only exports belonging to this server and one of its peers."""
@@ -297,7 +307,7 @@ class Plan:
                 self.add(page.page_style.FRONT, front)
             self.add(page.BASE)
             self.add(page.https.SITE.with_name("az-http.conf"),
-                     (SRC / "vless/subscription-http.conf.in").read_text().replace("HOST_NAME", host))
+                     *page.http_sites(host))
             self.add(page.LOCATION, (SRC / "vless/page-nginx.conf").read_bytes() + b"\n" +
                      (SRC / "vless/home-nginx.conf").read_bytes())
             self.add(page.BASE.parent / "guard/standalone.conf",
@@ -319,6 +329,12 @@ class Plan:
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or hub.page.exists()
                 or str(SYSTEM / "awg-bot.service") in self.files or (DEST / ".layer-rev").is_file()):
             return
+        for hook in az_kmod.hooks(SYSTEM.parent.parent):
+            if exists(hook):
+                if not hook.is_symlink() and hook.is_file() and hook.read_bytes() == az_kmod.HOOK:
+                    self.add(hook, az_kmod.HOOK)
+                else:
+                    self.notes.append(f"Сохранить сторонний файл {hook}")
         updater = BIN / "az-awg2-update"
         if exists(updater):
             if stamp(updater) in (backup.digest(SRC / "update.sh"),
@@ -330,7 +346,7 @@ class Plan:
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or (DEST / ".layer-rev").is_file()
                 or str(SYSTEM / "awg-bot.service") in self.files):
             for name in ("az_clients", "az_access", "az_quota", "az_speed", "az_queues",
-                         "az_ovpn_speed", "az_vless_speed", "az_share"):
+                         "az_ovpn_speed", "az_vless_speed", "az_share", "az_router"):
                 path = DEST / (name + ".py")
                 source = SRC / "overlay/bin" / path.name
                 if path.is_file() and path.read_bytes() == source.read_bytes():
@@ -440,15 +456,18 @@ HOOK = ("\n# AntiZapret-AWG: самовосстановление слоя Amnez
 CUSTOM = Path("/root/antizapret/custom-up.sh")
 
 
-def verify(folder):
+def verify(folder, password=""):
+    import az_stock
     import restore_guide
     receipt = folder / "restore.txt"
     hashes = [stamp(receipt)]
     for name, digest, count in restore_guide.read(receipt).values():
         path = folder / name
         require(count == 1 and stamp(path) == digest, f"Не совпала SHA256 {name}")
-        with tarfile.open(path, "r:gz") as archive:
-            require(archive.next() is not None, "Пустой архив " + name)
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = az_stock.open_stock(path, Path(tmp), password)
+            with tarfile.open(plain, "r:gz") as archive:
+                require(archive.next() is not None, "Пустой архив " + name)
         hashes.append(digest)
     return hashes
 
@@ -702,15 +721,16 @@ def main(args):
     az_stock.private_directory(STORE)
     check_filesystem(plan)
     try:
-        folder = backup.bundle(hub)
+        password = az_stock.password()
+        folder = backup.bundle(hub, password)
     except backup.BackupBusy as exc:
         raise ValueError("Штатная копия занята. Повторите после завершения операции AntiZapret.") from exc
-    hashes = verify(folder)
+    hashes = verify(folder, password)
     print("Оба архива проверены. Скопируйте комплект за пределы сервера до подтверждения.")
     if not confirm(CONFIRM):
         print("Удаление отменено. Резервные копии сохранены.")
         return
-    require(verify(folder) == hashes, "Изменились архивы или инструкция")
+    require(verify(folder, password) == hashes, "Изменились архивы или инструкция")
     require(vars(discover(hub)) == vars(plan), "План изменился. Просмотрите его заново")
     stage = Path(tempfile.mkdtemp(prefix=".uninstall-", dir=STORE))
     apply(plan, stage, hub)

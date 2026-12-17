@@ -20,10 +20,14 @@ def main():
 
     with Path('/root/wizard-' + sys.argv[1] + '.log').open('w') as log:
         proc.logfile_read = log
+        answer("Пароль AZ-Hub", "local-fixture-150")
         if first:
             answer('Enter для продолжения без других замен', '')
             answer(r'архивы доверенные.*?\[да/Н\]', 'да')
-            answer('Это чистый VPS. Установить AntiZapret', '\x15д')
+            if proc.expect(["Проверка чистого VPS", "Это чистый VPS. Установить AntiZapret"]) == 0:
+                proc.sendline("1")
+            else:
+                proc.sendline("\x15д")
             for value in Path('/root/base-answers').read_text().splitlines():
                 answer(r'(?i)\[(?:[0-9]+-[0-9]+|y/n)\]: |press Enter to skip: |Custom Cloudflare WARP endpoint \(ip:port\): ', '\x15' + value)
         else:

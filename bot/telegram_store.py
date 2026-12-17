@@ -13,18 +13,22 @@ PERSONAL = {"expiry":"До остановки · 24 ч", "deletion":"До уда
 AUDIT = {"created":"Создание клиентов", "deleted":"Удаление клиентов", "ssh":"Вход по SSH"}
 SERVER = {"services":"Службы", "sync":"Сверка доступа", "boot":"Перезагрузка",
           "disk":"Заполнение диска", "cert":"Срок сертификатов", "kernel":"Модуль AWG",
-          "geo":"Обновление геобазы"}
+          "geo":"Обновление геобазы", "doctor":"Доктор · критические ошибки"}
 CATEGORIES = {**PERSONAL, **AUDIT, **SERVER}
 
 
-def options(tasks, uid, kind=None, enabled=None):
+def options(tasks, uid, kind=None, enabled=None, *, authorize=None):
     if kind is not None and kind not in CATEGORIES:
         raise ValueError("Категория недоступна")
     with tasks.connect() as db:
         if kind is not None:
+            if authorize is not None:
+                authorize()
             db.execute("INSERT OR REPLACE INTO notice_options VALUES (?,?,?)", (uid, kind, enabled))
             if not enabled:
                 db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=?", (uid, kind))
+                if kind == "doctor":
+                    db.execute("DELETE FROM notice_seen WHERE uid=? AND kind='doctor'", (uid,))
         return {r["kind"]: bool(r["enabled"]) for r in db.execute(
             "SELECT kind,enabled FROM notice_options WHERE uid=?", (uid,))}
 
@@ -34,11 +38,13 @@ def threshold(db, uid):
     return row[0] if row else DEFAULT_REMAINING
 
 
-def personal_threshold(tasks, uid, value=None):
+def personal_threshold(tasks, uid, value=None, *, authorize=None):
     with tasks.connect() as db:
         if value is not None:
             if type(value) is not int or not 1 <= value <= 99:
                 raise ValueError("Недопустимый процент")
+            if authorize is not None:
+                authorize()
             db.execute("INSERT OR REPLACE INTO notice_threshold VALUES (?,?)", (uid, value))
         return threshold(db, uid), allowed(db, uid, "warning")
 

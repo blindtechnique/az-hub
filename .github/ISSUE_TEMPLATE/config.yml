@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Сообщить об уязвимости приватно
+    url: https://github.com/blindtechnique/az-hub/security/advisories/new
+    about: Отправьте сведения сопровождающему через закрытую форму GitHub.

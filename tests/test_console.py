@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import sqlite3
 import subprocess
@@ -27,6 +28,29 @@ from test_vless import bot
 
 
 class Console(unittest.TestCase):
+    def test_settings_share_job_limits(self):
+        import az_console_protocols as pr
+        import az_job_limits
+        with patch.object(pr.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            for unit, op in (("az-doall","refresh"), ("az-patch-openvpn","patch"),
+                             ("az-dco","dco"), ("az-hub-awg-profile","awg")):
+                pr.job(unit, ["test"])
+                args = run.call_args.args[0]
+                self.assertTrue(set(az_job_limits.properties(op)) <= set(args))
+
+    def test_page_skips_redundant_app_choice(self):
+        import az_console_delivery as delivery
+        card = {"id": "test", "name": "example"}
+        data = dict(shared=False, options={"p": "AWG"}, awg_options=["p"],
+                    awg_allowed={"p": ["amnezia"]}, awg_apps="both")
+        with patch.object(delivery, "pick", return_value=["p"]), patch.object(ui, "choose") as choose, \
+                patch.object(hub, "request", side_effect=[data, ValueError("preview")]) as request:
+            with self.assertRaisesRegex(ValueError, "preview"):
+                delivery.page(self.root, card)
+            request.assert_called_with(self.root, "share", "test", "p")
+            choose.assert_not_called()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -112,6 +136,36 @@ class Console(unittest.TestCase):
             decoded = subprocess.run(["zbarimg","-q","--raw","-"],input=png,capture_output=True,check=True)
             self.assertEqual(decoded.stdout.strip().decode(),url)
         self.assertIsNone(files.qr("x"*5000))
+
+    def test_awg31_direct_qr_uses_current_native_profile(self):
+        import az_console_files as files
+        row = dict(source="awg3/antizapret", name="phone", version="3.1", label="AWG 3.1 · AntiZapret")
+        raw = b"[Interface]\nPrivateKey = secret\n[Peer]\n"
+        with patch.object(files, "fresh"), patch.object(files.hub, "inspect", return_value={"issues": []}), \
+                patch.object(files.share, "allowed", return_value=True), \
+                patch.object(files.share, "source", return_value=("id", raw, 0)) as source, \
+                patch.object(files, "qr", return_value=([[1]], b"png")) as qr, \
+                patch.object(files, "display", return_value=""), \
+                patch.object(ui, "choose", side_effect=[3, 0, 0]) as choose:
+            files.profile(self.root, {}, row, "AWG 3.1", "")
+        self.assertIn("Показать QR", choose.call_args_list[0].args[1][2])
+        self.assertIn("Сохранить QR в PNG", choose.call_args_list[1].args[1])
+        self.assertEqual(source.call_count, 2)
+        qr.assert_called_once_with(raw.decode())
+        self.assertNotIn("secret", sys.stdout.getvalue())
+
+    def test_qr_amnezia_uri_and_long_awg(self):
+        import az_console_files as files
+        import importlib.util
+        with patch.object(ui, "choose", side_effect=[2, 0]), \
+                patch.object(files, "qr", return_value=([[1]], b"png")) as qr, \
+                patch.object(files, "display", return_value=""):
+            files.output(self.root, "AmneziaVPN", "demo.vpn", b"vpn://payload")
+        qr.assert_called_once_with("vpn://payload")
+        if not any(importlib.util.find_spec(m) for m in ("segno", "qrcode")):
+            self.skipTest("Нужна библиотека QR")
+        payload = "[Interface]\n# " + "x"*3200 + "\nPrivateKey = test\n[Peer]\nPublicKey = test\n"
+        self.assertIsNotNone(files.qr(payload))
 
     def test_confirm_cancel_pause_extend_and_manual_quota(self):
         old = self.v.read_bytes()
@@ -247,6 +301,21 @@ class Console(unittest.TestCase):
         (self.base / ".hub-rev").write_text("b"*40)
         self.assertEqual(ui.info.version(self.root),"b"*12+" · main")
 
+    def test_alpha_bot_and_console_after_partial_upgrade(self):
+        import az_bot_reader
+        import zipfile
+        (self.base / ".hub-rev").write_text("a"*12)
+        (self.base / ".hub-channel").write_text("alpha")
+        with zipfile.ZipFile(self.base / "components.pyz","w") as archive:
+            archive.writestr("revision.txt","b"*40+"\n202612151234\n-\n")
+            archive.writestr("installed-revision.txt","a"*40+"\n202612121926\n-\n")
+        label = "202612121926 UTC · alpha"
+        self.assertEqual(ui.info.version(self.root),label)
+        self.assertIn(label,az_bot_reader.versions(self.root)["text"])
+        (self.base / ".hub-rev").write_text("c"*12)
+        self.assertIn("установка",ui.info.version(self.root))
+        self.assertNotIn("c"*12,az_bot_reader.versions(self.root)["text"])
+
     def test_navigation_without_bot(self):
         proc = self.root / "proc"
         proc.mkdir()
@@ -259,7 +328,7 @@ class Console(unittest.TestCase):
             ui.console(self.tasks, self.root)
             run.assert_not_called()
         text = sys.stdout.getvalue()
-        self.assertNotIn("\x1b[2J",text)
+        self.assertNotIn("\x1b[", text)
         for part in ("Аптайм   1 д 1 ч 2 мин","RAM   1 МБ / 2 МБ","az-vless.service","Информация о сервере"):
             self.assertIn(part,text)
 
@@ -330,6 +399,62 @@ class Console(unittest.TestCase):
                 self.assertEqual(settings.call_args.args[1:],("--confirm","opaque","--admin",pr.ADMIN))
         self.assertNotIn("opaque",sys.stdout.getvalue())
 
+    def test_stock_summary_reads_config_not_shell(self):
+        import az_console_protocols as pr
+        base = self.root/"root/antizapret"
+        base.mkdir(parents=True,exist_ok=True)
+        setup = base/"setup"
+        marker = self.root/"unexpected"
+        (base/"result").mkdir()
+        blocked = base/"result/drop-ips.txt"
+        blocked.write_text("172.16.0.0/12\n")
+        setup.write_text("CLIENT_ISOLATION=n\nALTERNATIVE_CLIENT_IP=y\nALTERNATIVE_FAKE_IP=n\nCLIENT_IP=172\n"
+                         "ANTIZAPRET_WARP=3\nVPN_WARP=2\nDNS_WARP=y\nWIREGUARD_ENABLE=y\n"
+                         "OPENVPN_TCP_ENABLE=n\nOPENVPN_UDP_ENABLE=y\nWARP_MTU=1320\n"
+                         f"MTU=$(touch {marker})\nVPN_WARP_PRIVATE_KEY=secret\n")
+        wg = self.root/"etc/wireguard/antizapret.conf"
+        wg.parent.mkdir(parents=True,exist_ok=True)
+        wg.write_text("[Interface]\nAddress = 172.29.8.1/24\nListenPort = 51515\nPrivateKey = secret\n")
+        ov = self.root/"etc/openvpn/server/vpn-udp.conf"
+        ov.parent.mkdir(parents=True,exist_ok=True)
+        ov.write_text("server 172.28.0.0 255.255.248.0\nport 50123\n")
+        view = pr.base_summary(self.root)
+        for text in ("172.30.0.0/15","172.29.8.0/24","172.28.0.0/21","51515","50123",
+                     "TCP выкл.","WARP · 1320","домены AntiZapret и списки","полный VPN — весь трафик"):
+            self.assertIn(text,view)
+        self.assertNotIn("secret",view)
+        self.assertNotIn("touch",view)
+        self.assertIn("Изоляция клиентов от сервера · выкл.",view)
+        self.assertIn("172.28.0.0/15 входит в запрет",view)
+        blocked.write_text("10.0.0.0/8\n")
+        self.assertIn("нет единого запрета",pr.base_summary(self.root))
+        setup.write_text("CLIENT_ISOLATION=y\n")
+        self.assertIn("Изоляция клиентов от сервера · вкл.",pr.base_summary(self.root))
+        self.assertFalse(marker.exists())
+        setup.write_text("ALTERNATIVE_FAKE_IP=y\nFAKE_IP=198.18\n")
+        self.assertIn("198.18.0.0/15",pr.base_summary(self.root))
+
+    def test_console_stock_warp_and_return(self):
+        import az_console_protocols as pr
+        base = self.root/"root/antizapret"
+        directory = base/"config"
+        directory.mkdir(parents=True,exist_ok=True)
+        (base/"doall.sh").touch()
+        with patch("builtins.input",side_effect=["4","1","Example.org","1","5","1","сайт.рф","1",
+                                                  "6","0","7","0","0"]), patch.object(pr,"job") as launch:
+            pr.stock(self.root)
+            launch.assert_not_called()
+        self.assertEqual((directory/"include-warp-hosts.txt").read_text(),"example.org\n")
+        self.assertEqual((directory/"exclude-warp-hosts.txt").read_text(),"xn--80aswg.xn--p1ai\n")
+        with patch("builtins.input",side_effect=["4","4","0","5","4","1","7","1","0"]), \
+                patch.object(pr,"job",return_value="OK") as launch:
+            pr.stock(self.root)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[1][-1],"--refresh-lists")
+            self.assertTrue(launch.call_args.args[1][-2].endswith("az_job_limits.py"))
+        self.assertEqual((directory/"include-warp-hosts.txt").read_text(),"example.org\n")
+        self.assertFalse((directory/"exclude-warp-hosts.txt").read_bytes())
+
     def test_component_stock_and_openvpn_confirm(self):
         import az_console_protocols as pr
         stock = self.root/"root/antizapret"
@@ -350,6 +475,30 @@ class Console(unittest.TestCase):
                 self.assertRaises(ValueError):
             pr.edit_list(self.root,"include-hosts")
         self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4","0"]):
+            self.assertFalse(pr.edit_list(self.root,"include-hosts"))
+        self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"approve",return_value=False) as ask:
+            pr.edit_list(self.root,"include-hosts")
+            self.assertEqual(ask.call_args.args[0],path.name)
+            self.assertIn("строки · 1",ask.call_args.args[1][0])
+        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"confirm",return_value=True), \
+             patch.object(ui.time,"monotonic",side_effect=[1,122]), self.assertRaises(ValueError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        path.write_text("before.example\n")
+        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"approve",side_effect=changed), \
+             self.assertRaises(ValueError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4","1"]), patch.object(pr.os,"replace",side_effect=OSError), \
+             self.assertRaises(OSError):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_text(),"changed.example\n")
+        with patch("builtins.input",side_effect=["4","1"]):
+            pr.edit_list(self.root,"include-hosts")
+        self.assertEqual(path.read_bytes(),b"")
+        self.assertEqual(path.stat().st_mode & 0o777,0o640)
         (stock/"openvpn-dco.sh").touch()
         with patch("builtins.input",side_effect=["1","2","0","0"]), patch.object(pr,"job") as job:
             pr.openvpn(self.root)
@@ -472,6 +621,19 @@ class Console(unittest.TestCase):
         self.assertFalse(self.card()["devices"])
         self.assertEqual(json.loads(self.v.read_bytes()),original)
 
+    def test_router_device_uses_card_duration_without_extra_prompt(self):
+        import az_console_card as cards
+        did = "a"*12
+        card = self.card()
+        card["devices"] = {did:dict(label="Дом",refs=[])}
+        with patch.object(cards.ui,"protocols",return_value={"ovpn":"OpenVPN"}), \
+                patch.object(cards.ui,"choose",return_value=1) as choose, \
+                patch.object(cards,"apply",return_value=None) as apply:
+            cards.add_profile(self.root,card,did)
+        choose.assert_called_once()
+        self.assertIn("OpenVPN UDP · роутер",choose.call_args.args[1])
+        self.assertEqual(apply.call_args.args[2:4],("device-issue",did+" ovpn 3650 default"))
+
     def test_protocol_attachment_and_recheck(self):
         import az_console_card as cards
         path = self.root / "etc/amnezia/amneziawg/antizapret-awg.conf"
@@ -562,7 +724,7 @@ class Console(unittest.TestCase):
             result = ui.choose("202612141200 UTC · alpha", ["Клиенты", "Telegram · администраторы и уведомления"],
                                "Службы\nСтатистика")
         self.assertEqual(result, 2)
-        frame = sys.stdout.getvalue().split("\033[2J\033[H")[-1]
+        frame = re.sub(r"\033\[[KJ]", "", sys.stdout.getvalue().split("\033[H")[-1])
         self.assertIn("202612141200 UTC · alpha", frame)
         self.assertIn("›  2   Telegram", frame)
         self.assertIn("администраторы", frame)
@@ -578,13 +740,44 @@ class Console(unittest.TestCase):
                 patch.object(ui, "keypress", side_effect=["next", "]", "prev", "[", "\r"]), \
                 patch.object(ui.shutil, "get_terminal_size", return_value=os.terminal_size((32, 12))):
             self.assertFalse(ui.confirm("План", text))
-        frames = sys.stdout.getvalue().split("\033[2J\033[H")[1:]
+        frames = sys.stdout.getvalue().split("\033[H")[1:]
         self.assertIn("Проверка 0", frames[0])
         self.assertIn("Проверка 12", frames[2])
         self.assertEqual(frames[0], frames[-1])
         for frame in frames:
             self.assertIn("Отмена", frame)
             self.assertIn("PgUp", frame)
+
+    def test_menu_screen_survives_navigation_and_interrupts(self):
+        for end in ("q", EOFError, KeyboardInterrupt):
+            with self.subTest(end=end), contextlib.redirect_stdout(io.StringIO()) as output, \
+                    patch.object(ui, "terminal", return_value=True), \
+                    patch.object(ui, "dashboard", return_value=""), \
+                    patch.object(ui, "keypress", side_effect=["down", "up", end]):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                saved = termios.tcgetattr(slave)
+                with os.fdopen(slave, "r") as stream, patch.object(sys, "stdin", stream):
+                    if end == "q":
+                        ui.console(self.tasks, self.root)
+                    else:
+                        with self.assertRaises(end):
+                            ui.console(self.tasks, self.root)
+                    self.assertEqual(termios.tcgetattr(slave), saved)
+                data = output.getvalue()
+                self.assertTrue(data.startswith("\033[?1049h"))
+                self.assertTrue(data.endswith("\033[?1049l"))
+                self.assertEqual(data.count("\033[?1049"), 2)
+                self.assertEqual(data.count("\033[H"), 3)
+                self.assertEqual(data.count("\033[J"), 3)
+                self.assertNotIn("\033[2J", data)
+
+    def test_doctor_is_scrollable_outside_menu(self):
+        with patch.object(ui, "terminal", return_value=True), patch.object(ui, "dashboard", return_value=""), \
+                patch.object(ui, "choose", side_effect=[3, 0]), patch("builtins.input", return_value=""), \
+                patch.object(ui.subprocess, "run", side_effect=lambda *a, **kw: print("doctor")):
+            ui.console(self.tasks, self.root)
+        self.assertIn("\033[?1049ldoctor\n\033[?1049h", sys.stdout.getvalue())
 
     def test_real_arrow_keys_and_terminal_restore(self):
         master, slave = pty.openpty()
@@ -653,6 +846,10 @@ class Console(unittest.TestCase):
         report = az_reports.report(self.tasks,"daily",now,self.root)
         for label in ("+50%", "OpenVPN · сессии   3.0 / 4","RAM","Диск","one · 150 Б  ↓ 130 Б  ↑ 20 Б"):
             self.assertIn(label,report)
+        import message_format
+        telegram = az_reports.report(self.tasks, "daily", now, self.root, view=message_format)
+        for label in ("+50%", "OpenVPN · сессии · 3 / 4", "Последний замер · ", "one · 150 Б  ↓ 130 Б  ↑ 20 Б"):
+            self.assertIn(label, telegram)
         with contextlib.closing(sqlite3.connect(self.base / "stats.db")) as db, db:
             db.execute("DELETE FROM vless_daily WHERE day=?", (today,))
         self.assertNotIn("-100%", az_reports.report(self.tasks,"daily",now,self.root))

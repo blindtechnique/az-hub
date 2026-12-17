@@ -122,6 +122,43 @@ class Maintenance(unittest.TestCase):
                     menu.worker(dict(plan, issued=issued))
                 main.assert_not_called()
 
+    def test_base_check_returns_to_updates_without_install(self):
+        import az_setup_runner as runner
+        setup = self.d / "setup"
+        setup.write_text("ALTERNATIVE_CLIENT_IP=y\n")
+        report = dict(state="unavailable", settings={}, reference=runner.BASE_COMMIT)
+        with patch.object(menu, "STOCK_SETUP", setup), patch.object(menu, "launch") as launch, \
+                patch.object(menu, "plan_update") as plan, patch.object(runner, "review_base", return_value=report), \
+                patch.object(ui, "choose", side_effect=[4, 0, 0, 0]) as choose:
+            menu.updates()
+            self.assertEqual(choose.call_args_list[0].args[1][3], "Проверить код AntiZapret")
+            self.assertIn("Ничего не изменено", choose.call_args_list[1].args[2])
+            self.assertEqual(choose.call_args_list[2].kwargs["default"], 4)
+            setup.unlink()
+            menu.updates()
+            self.assertEqual(len(choose.call_args_list[-1].args[1]), 3)
+            plan.assert_not_called()
+            launch.assert_not_called()
+
+    def test_base_backup_preserves_only_contention_code(self):
+        for rc, expected in ((menu.os.EX_TEMPFAIL, menu.os.EX_TEMPFAIL), (1, 1), (2, 1)):
+            with self.subTest(rc=rc), patch.object(menu.os,"geteuid",return_value=0), \
+                    patch.object(tx, "backup", side_effect=menu.sp.CalledProcessError(rc,["backup"])):
+                self.assertEqual(menu.main(["base-backup"]),expected)
+
+    def test_base_update_explicit_confirmation(self):
+        import az_base_update as base
+        setup = self.d / "setup"
+        setup.touch()
+        with (patch.object(menu, "STOCK_SETUP", setup), patch.object(base, "launch", return_value=0) as launch,
+              patch.object(base, "status", return_value="OK"), patch.object(base, "plan", return_value=("digest", ["plan"])),
+              patch.object(ui, "choose", side_effect=[5, 2, 0, 5, 2, 0, 0]),
+              patch.object(ui, "approve", side_effect=[False, True])):
+            menu.updates()
+            launch.assert_not_called()
+            menu.updates()
+            launch.assert_called_once_with("digest", wait=True)
+
     def test_update_result_with_verified_archive_path(self):
         menu.STATUS.write_text(json.dumps(dict(display="1.2.3", target="main", phase="rolled_back",
                                                time=42, sha=self.target, backup="/saved", step="tools")))
@@ -165,6 +202,27 @@ class Maintenance(unittest.TestCase):
         restore.resume_file().write_bytes(b"changed")
         with self.assertRaises(ValueError):
             restore.resume_file()
+
+    def test_transient_unit_limits(self):
+        import az_base_update as base
+        with patch.object(menu.sp, "run") as run, patch.object(menu, "result", return_value=""):
+            run.return_value.returncode = 0
+            menu.launch({})
+            with patch.object(restore.stock, "stage", return_value="digest"):
+                restore.native({"stock": self.file})
+            base.launch("b"*64, wait=True)
+            self.assertEqual(run.call_count, 3)
+            for call, kind in zip(run.call_args_list, ("update", "restore", "base")):
+                args = call.args[0]
+                self.assertIn("--property=NoNewPrivileges=yes", args)
+                self.assertEqual({a for a in args if str(a).startswith("--property=")}, set(menu.hub.job_properties(kind)))
+                self.assertEqual("CAP_NET_ADMIN" in str(args), kind != "base")
+                self.assertEqual("CAP_SYS_PTRACE" in str(args), kind == "update")
+                self.assertNotIn("CAP_SYS_BOOT", str(args))
+            self.assertIn("--wait", args)
+            self.assertTrue(any(str(a).startswith("ExecStopPost=") for a in args))
+        with self.assertRaises(ValueError):
+            menu.hub.job_properties("other")
 
     def test_stock_profiles_change_after_export(self):
         files = set(stock.REQUIRED) | {"easyrsa3/pki/index.txt", "easyrsa3/pki/serial",

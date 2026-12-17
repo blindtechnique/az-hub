@@ -109,6 +109,7 @@ class ClientPresets(unittest.TestCase):
                 path.write_text("# awg-client-preset = " + key if key else "[Interface]")
                 asyncio.run(bot.profile_delivery().send_snapshot(42, "vpn", "phone", str(path), "", ""))
                 caption = send.await_args.kwargs["caption"]
+                self.assertIn("📄 phone · AmneziaWG 2.0 · Полный VPN", caption)
                 self.assertIn(label, caption)
                 self.assertNotRegex(caption, r"(?i)test[abc]")
 
@@ -163,6 +164,41 @@ class ClientPresets(unittest.TestCase):
             import shutil
             if shutil.which("zbarimg") and importlib.util.find_spec("segno"):
                 self.assertEqual(photos, [raw.rstrip()])
+
+    def test_mobile_snapshot_preserves_original(self):
+        import runpy
+        exporter = Path(client_testa.__file__).with_name("awg-export.py")
+        api = runpy.run_path(str(exporter))
+        raw = (b"[Interface]\nPrivateKey = selected\nAddress = 10.1.0.2/32\nMTU = 1320\n"
+               b"[Peer]\nPublicKey = server\nEndpoint = example.org:45994\nPersistentKeepalive = 15\n")
+        received = []
+        async def document(chat, path, **kwargs):
+            received.append((Path(path).name, Path(path).read_bytes(), kwargs["caption"]))
+        with (tempfile.TemporaryDirectory() as root, patch.object(bot, "CLIENT_DIR", root),
+              patch.object(bot, "EXPORT_PY", str(exporter)),
+              patch.object(bot.profile_files, "FSInputFile", side_effect=lambda path, **kw: path),
+              patch.object(bot.bot, "send_document", document),
+              patch.object(bot.bot, "send_photo", AsyncMock(), create=True) as photo,
+              patch.object(bot.bot, "send_message", AsyncMock()) as message):
+            directory = Path(root) / "vpn"
+            directory.mkdir()
+            path = directory / "vpn-demo-am.conf"
+            path.write_bytes(raw)
+            asyncio.run(bot.profile_delivery().send_awg_files(42, "vpn", "demo", mobile=True))
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(list(directory.iterdir()), [path])
+            filename, content, caption = received[0]
+            self.assertIn("-mobile", filename)
+            self.assertIn("Мобильный", caption)
+            self.assertEqual(content, raw.replace(b"1320", b"1280"))
+            photo.assert_awaited_once()
+            uri = message.await_args.args[1].split("<code>")[1].split("</code>")[0]
+            api["verify_uri"](uri, content.decode(), "mobile")
+            self.assertIn("mobile", api["decode_vpn_uri"](uri)["description"])
+            path.write_bytes(content)
+            asyncio.run(bot.profile_delivery().send_awg_files(42, "vpn", "demo", mobile=True))
+            self.assertIn("Повторный импорт не нужен", received[-1][2])
+            self.assertEqual(received[-1][1], content)
 
     def test_long_testa_qr(self):
         import importlib.util

@@ -1,0 +1,18 @@
+# Managed by AZ Hub Telegram
+[Unit]
+StopWhenUnneeded=yes
+Description=AZ Hub administrator and notification socket
+
+[Socket]
+# Workers may start before speed accounting creates its private runtime directory.
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /run/az-hub
+ExecStartPre=/usr/bin/touch /run/az-hub-components.lock
+ListenStream=/run/az-hub-bot-ipc/admin.sock
+Accept=yes
+SocketUser=root
+SocketGroup=az-hub-bot
+SocketMode=0660
+DirectoryMode=0711
+MaxConnections=4
+Backlog=16
+RemoveOnStop=yes

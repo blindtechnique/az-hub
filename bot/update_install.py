@@ -49,6 +49,10 @@ def command(*args, capture=False, **kwargs):
     return (result.stdout or "").strip()
 
 
+class PageUnavailable(ValueError):
+    """The existing page service must work before the update starts."""
+
+
 def verify_plan(plan):
     require(plan["target"] in hub.CHANNELS and re.fullmatch("[a-f0-9]{40}", plan["sha"]),
             "Неверная версия")
@@ -61,8 +65,16 @@ def verify_plan(plan):
     require(BOT_UNIT.is_file() == bot_expected(plan), "Изменилась установка бота")
     if hub.STATE.exists() != hub.CURRENT.is_symlink():
         raise ValueError("Неполная установка VLESS")
-    if hub.PAGE.exists() and page_configured() and not (hub.APP / "page_server.py").is_file():
-        raise ValueError("Неполная установка страницы")
+    if hub.PAGE.exists() and page_configured():
+        if not (hub.APP / "page_server.py").is_file():
+            raise PageUnavailable("Неполная установка страницы")
+        # Disabled issuance can still serve existing links. Check the same
+        # prerequisites as update_web before touching VLESS or arming rollback.
+        try:
+            for mode in ("is-active", "is-enabled"):
+                command("systemctl", mode, "--quiet", recovery.SOCKET)
+        except (OSError, sp.SubprocessError) as exc:
+            raise PageUnavailable("Проверьте службу страницы") from exc
     if bot_expected(plan):
         command("systemctl", "is-active", "--quiet", "awg-bot")
 
@@ -70,6 +82,14 @@ def verify_plan(plan):
 def verify_admin(plan):
     if isinstance(plan, ConsolePlan):
         require(os.geteuid() == 0 and BOT_UNIT.is_file() == plan["bot"], "Проверьте права и установку бота")
+        return
+    if "epoch" in plan:
+        # The isolated broker validated the delegation before spawning us.
+        # Check again under the update lock, including after checkout/backup.
+        if __name__ == "__main__" and str(hub.DEST) not in sys.path:
+            sys.path.insert(0, str(hub.DEST))
+        from az_bot_components import manager
+        require(manager(hub.DEST.parent.parent, plan["actor"]) == plan["epoch"], "Права изменились")
         return
     text = (hub.DEST / "bot.env").read_text()
     matches = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
@@ -98,6 +118,7 @@ def checkout(repo, plan):
     require(command("git", "-C", repo, "rev-parse", "HEAD", capture=True) == plan["sha"],
             "Ревизия изменилась, повторите проверку")
     if plan["target"] == "main":
+        hub.verify_release(repo, ref)
         # The installer records the update channel from the checked-out branch.
         command("git", "-C", repo, "checkout", "-b", "main")
     require(command("git", "-C", repo, "branch", "--show-current", capture=True) == plan["target"],
@@ -105,16 +126,26 @@ def checkout(repo, plan):
 
 
 def backup(repo):
-    result = command("/usr/bin/python3", "-B", repo / "overlay/bin/az_backup.py", "bundle", capture=True)
+    # Prefer the installed writer when switching to an older channel.
+    writer = repo / "overlay/bin/az_backup.py"
+    if "--for-update" in writer.read_text():
+        cmd = ("-B", writer)
+    else:
+        cmd = ("-IB", hub.DEST / "components.pyz", "hub-backup")
+    result = command("/usr/bin/python3", *cmd, "bundle", "--for-update", capture=True)
     folder = Path(result.splitlines()[-1])
     require(folder.parent == BACKUPS and folder.name.startswith("set-") and not folder.is_symlink(),
             "Не найден комплект")
     guide = (folder / "restore.txt").read_text()
-    archives = list(folder.glob("*.tar.gz"))
+    archives = list(folder.glob("*.tar.gz.enc"))
+    require(not any(folder.glob("*.tar.gz")), "Обнаружена незашифрованная копия")
     require(len(archives) == 2, "Ожидаются два архива")
     require(sum(path.name.startswith("hub-") for path in archives) == 1, "Проверьте состав копии")
     for path in archives:
+        require(not path.is_symlink() and path.is_file(), "Проверьте файл архива")
         with path.open("rb") as stream:
+            require(stream.read(10) == b"AWG-ENC-1\n", "Неизвестный формат копии")
+            stream.seek(0)
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         kind = "hub" if path.name.startswith("hub-") else "stock"
         require(f"AZH1 {kind} {digest} 1 {path.name}" in guide.splitlines(), "Проверка комплекта не прошла")
@@ -220,6 +251,8 @@ def update_web(page, undo):
         paths = {page.APP / site, *page.home_site.changes(page.page_style.HOME, None),
                  *page.guide_assets(), page.LOCATION, page.APP / "nginx.conf",
                  page.https.SITE, page.page_style.FRONT}
+        if policy.get("managed"):
+            paths.update(page.managed_http(policy["base"]))
         with changes(page, paths, undo, policy.get("managed")):
             page.refresh_home(policy)
 
@@ -289,6 +322,7 @@ def transaction(repo, work, plan, report, module, page, status=None):
                 undo.journal.save(step=step, has_vless=True)
             report(step, folder)
             update_vless(module, undo)
+            verify_admin(plan)
         step = "web"
         if undo.journal:
             undo.journal.save(step=step)
@@ -303,6 +337,8 @@ def transaction(repo, work, plan, report, module, page, status=None):
         report(step, folder)
         management(repo, plan, work, undo.journal, page)
     except (Exception, SystemExit) as exc:
+        if isinstance(exc, PageUnavailable):
+            step = "page_check"
         print("Update failed", step, type(exc).__name__, flush=True)
         if undo.journal and step == "tools" and undo.journal.data["awg"]:
             # A killed native worker may have left an installer child and a
@@ -346,6 +382,13 @@ def transaction(repo, work, plan, report, module, page, status=None):
     report("ok", folder)
     if undo.journal:
         undo.journal.finish()
+    # The native installers defer collection while our rollback is armed.
+    cleaner = repo / "overlay/bin/az_bot_envs.py"
+    if undo.journal and cleaner.is_file() and (hub.DEST / "bot-envs/.verified.json").is_file():
+        try:
+            sp.run([sys.executable, "-IB", cleaner], timeout=30, check=True)
+        except (OSError, sp.SubprocessError):
+            print("Очистка bot-envs отложена", file=sys.stderr)
     return 0
 
 
@@ -368,7 +411,8 @@ def main(plan, status):
         with LOCK.open("a") as lock, tempfile.TemporaryDirectory(prefix="az-hub-update-") as tmp:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lock_fd = lock.fileno()
-            if recovery.pending() or (recovery.AWG / "pending.json").exists():
+            if (recovery.pending() or (recovery.AWG / "pending.json").exists()
+                    or Path("/var/lib/az-hub-base-update/pending.json").exists()):
                 report("recovery_failed")
                 return 3
             if sp.run(["systemctl", "is-active", "--quiet", "az-hub-component"]).returncode == 0:
@@ -383,6 +427,9 @@ def main(plan, status):
             import manage
             import page_setup
             return transaction(repo, work, plan, report, manage, page_setup, status)
+    except PageUnavailable:
+        report("aborted", step="page_check")
+        return 1
     except BlockingIOError:
         report("aborted", step="busy")
         return 1

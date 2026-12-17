@@ -66,14 +66,13 @@ def page(root, card):
     arg = ",".join(selected)
     awg = set(selected).intersection(data["awg_options"])
     if awg:
-        allowed = {"awg", "amnezia"}
-        for k in awg:
-            allowed.intersection_update(data["awg_allowed"].get(k, ("awg", "amnezia")))
+        rules = [data["awg_allowed"].get(k, ("awg", "amnezia")) for k in awg]
+        allowed = set.intersection(*(set(rule) for rule in rules))
         apps = [k for k in AWG if k == "both" or k in allowed]
-        if len(apps) > 1:
+        if len(apps) > 1 and any(len(rule) > 1 for rule in rules):
             old = data["awg_apps"]
-            pos = ui.choose("Приложения AWG", ["Все разрешённые"] + [AWG[k] for k in apps[1:]],
-                            "Ограничения отдельных профилей сохраняются.",
+            pos = ui.choose("Приложения AWG для этой ссылки", ["Все разрешённые"] + [AWG[k] for k in apps[1:]],
+                            "Права профилей сохраняются. Только AmneziaVPN скрывает .conf и копии AWG для роутера.",
                             default=apps.index(old)+1 if old in apps else 1)
             if not pos:
                 return ""

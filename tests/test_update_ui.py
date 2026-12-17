@@ -151,8 +151,8 @@ class UpdateUI(unittest.TestCase):
             b.archives._pending_restore[22] = dict(tmp=tmp, timer=asyncio.get_running_loop().call_later(90, lambda: None))
 
             async def make(kind):
-                path = self.root / (kind + ".tar.gz")
-                path.write_bytes(b"fixture")
+                path = self.root / (kind + ".tar.gz.enc")
+                path.write_bytes(b"AWG-ENC-1\nfixture")
                 return path, "a" * 64
 
             async def send(uid, file, **kwargs):
@@ -333,6 +333,8 @@ class UpdateUI(unittest.TestCase):
             updates.start_update(b.run, b.unit_active)
             args = run.call_args.args[0]
             self.assertEqual(args[0], "systemd-run")
+            self.assertIn("--property=NoNewPrivileges=yes", args)
+            self.assertIn("CAP_SYS_PTRACE", str(args))
             self.assertIn(f"EnvironmentFile={self.root}/bot.env", args)
             self.assertEqual(args[-1], "--update-worker")
             self.assertEqual(Path(args[-2]).resolve(), Path(b.__file__).resolve())
@@ -371,6 +373,9 @@ class UpdateUI(unittest.TestCase):
         text = (ROOT / "install.sh").read_text()
         fn = text[text.index(name + "() {"):].split("\n}", 1)[0] + "\n}"
         (self.root / "update.sh").write_text('[[ $1 == beta ]] && exit 2\nexit 99\n')
+        if AZ:
+            fn = "\n".join(text[text.index(helper + "() {"):].split("\n}", 1)[0] + "\n}"
+                           for helper in ("read_choice", "installer_menu")) + "\n" + fn
         master, slave = pty.openpty()
         try:
             os.write(master, b"4\n")

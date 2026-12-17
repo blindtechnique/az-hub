@@ -265,6 +265,16 @@ class Access(unittest.TestCase):
             self.apply("retain")
             self.assertNotIn("temporary",hub.load(self.path)[self.a])
 
+    def test_prune_limits(self):
+        import az_job_limits
+        props = az_job_limits.properties("prune")
+        self.assertIn("--property=NoNewPrivileges=yes", props)
+        self.assertIn("--property=RestrictNamespaces=mnt net", props)
+        caps, = [p for p in props if p.startswith("--property=CapabilityBoundingSet=")]
+        self.assertIn("CAP_NET_ADMIN", caps)
+        for cap in ("CAP_SYS_BOOT", "CAP_SYS_PTRACE", "CAP_SYS_MODULE", "CAP_SETFCAP"):
+            self.assertNotIn(cap, caps)
+
     def test_prune_checks_identity_and_grace(self):
         self.apply("temporary:1",key=self.b)
         self.apply("1")
@@ -296,7 +306,6 @@ class Access(unittest.TestCase):
         self.assertTrue(access.sync(self.root,foreign)["errors"])
 
     def test_mode_policy_across_protocols_and_devices(self):
-        import json
         # Add separate AZ and VPN peers alongside the two pre-existing peers.
         for i, path in enumerate(("wireguard/antizapret", "amnezia/amneziawg/antizapret-awg",
                                   "amnezia/amneziawg/vpn-awg", "amnezia/amneziawg/vpn-awg31")):

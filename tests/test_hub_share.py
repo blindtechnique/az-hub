@@ -57,6 +57,28 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_page_only_cli_confirms_share_and_records_audit(self):
+        import sqlite3
+        from contextlib import closing
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "vless"), *sys.path]):
+            import page_setup
+        tools = self.root / "opt/antizapret-awg"
+        tools.mkdir(parents=True, exist_ok=True)
+        for path, (data, _) in page_setup.files({"managed": False}).items():
+            if path.parent == page_setup.TOOLS:
+                (tools / path.name).write_bytes(data)
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        cli = [sys.executable, "-IB", tools / "az_clients.py", "--root", self.root]
+        options = json.loads(subprocess.check_output([*cli, "options", self.id]))["options"]
+        self.assertTrue(options)
+        cmd = [*cli, "share", self.id, ",".join(options)]
+        token = json.loads(subprocess.check_output(cmd))["confirm"]
+        result = json.loads(subprocess.check_output([*cmd, "--confirm", token]))
+        self.assertEqual(result["url"], self.call("link")["url"])
+        with closing(sqlite3.connect(self.root / "var/lib/az-hub-audit/actions.db")) as db:
+            self.assertEqual(db.execute("SELECT actor,action,status FROM actions").fetchall(),
+                             [(0, "share", "ok")])
+
     def test_console_page_address_and_export_policy(self):
         import az_console as ui
         import az_console_delivery as delivery
@@ -235,12 +257,20 @@ class Grants(unittest.TestCase):
             self.put("etc/antizapret-vless/feed.json",m.build(c,[c["fake"]],None,verify=False)[m.FEED].decode())
         save()
         self.call("attach",arg,plan["confirm"])
-        items = self.call("options")["options"]
+        options = self.call("options")
+        items = options["options"]
+        scope_ids, = options["vless_groups"]
+        self.assertEqual(set(scope_ids), {k for k,label in items.items() if "VLESS" in label})
+        with self.assertRaises(ValueError):
+            self.call("share", ",".join(scope_ids))
         token = self.issue(",".join(k for k,label in items.items() if "WireGuard" in label or "+" in label))
         before = self.page(token)
         self.assertEqual(len(before["bundles"]),2)
         for mode, other in (("vpn","az"),("az","vpn")):
             self.apply("access", "mode-"+mode+"-off")
+            stale = self.call("options")
+            self.assertFalse(any("VLESS" in s for s in stale["visible"]))
+            self.assertFalse(any("+" in s for s in stale["options"].values()))
             # The old broad subscription must disappear even before Xray catches up.
             if other == "az":
                 self.assertEqual(len(self.page(token)["bundles"]),1)
@@ -250,7 +280,12 @@ class Grants(unittest.TestCase):
             save()
             page = self.page(token)
             self.assertEqual(len(page["bundles"]),2 if other == "az" else 1)
-            self.assertFalse(any("+" in s for s in self.call("options")["options"].values()))
+            opts = self.call("options")
+            self.assertTrue(any("+" in s for s in opts["current"]))
+            self.assertEqual([s for s in opts["visible"] if "VLESS" in s],
+                             ["alex · VLESS · " + share.MODES[other]])
+            self.assertFalse(any("+" in s for s in opts["options"].values()))
+            self.assertEqual(len(opts["visible"]), len(page["bundles"]))
             vl, = [b for b in page["bundles"] if "choices" in b]
             self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
             self.apply("access", "mode-"+mode+"-on")
@@ -264,6 +299,9 @@ class Grants(unittest.TestCase):
         pages = {"/"+scope: dict(_ref="ref", _scope=scope, client="alex", expires=0,
                                  choices=[] if scope=="vpn" else [["singbox","tcp","az","scoped"]])
                  for scope in ("az","both","vpn")}
+        row.update(service="vless", label="VLESS")
+        options = share.choices(self.root, dict(profiles=[row]), pages, [])
+        self.assertEqual([s["mode"] for s in options.values()], ["az"])
         for scope in pages:
             digest, content, _ = share.source(self.root, row, "vless", scope[1:], pages)
             self.assertEqual(digest, hub.fingerprint(scope))
@@ -366,6 +404,7 @@ class Grants(unittest.TestCase):
         self.assertEqual(self.cards()[0]["missing"],1)
         available = self.call("options")["options"]
         self.assertEqual(set(available),set(options)-{missing})
+        self.assertEqual(self.call("options")["visible"], list(available.values()))
         with self.assertRaises(ValueError):
             self.call("share",missing)
         kept, = available
@@ -509,6 +548,88 @@ class Grants(unittest.TestCase):
         self.apply("unshare")
         self.server.write_bytes(saved)
         self.assertIsNone(self.get(token))
+
+    def legacy_awg_page(self):
+        self.put("etc/az-hub/page.json",json.dumps(dict(enabled=True,base="https://example.org/connect")))
+        self.put("etc/amnezia/amneziawg/obfuscation3.env","AWG_RandomTrailers=on\n")
+        self.put("etc/amnezia/amneziawg/antizapret-awg3.conf","[Peer]\n# alex\nPublicKey = "+self.pub+"\n")
+        raw = self.raw.replace("[Peer]", "S3 = 15\nS4 = 20\nRandomTrailers = true\n[Peer]\nEndpoint = vpn.example:444\nPublicKey = "+self.pub)
+        conf = self.put("opt/antizapret-awg/clients/antizapret3/antizapret3-alex-am.conf",raw)
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        ref = self.call("show")["profiles"][0]["ref"]
+        self.apply("wg-policy",ref+":amnezia:off")
+        with patch("client_testa.new_initial",return_value=b"old"):
+            token = self.issue()
+        # Even if the current policy is later relaxed, this URL remains capped.
+        self.apply("wg-policy",ref+":awg,amnezia:on")
+        path = self.root/hub.STORE
+        groups = hub.load(path)
+        item, = groups[self.id]["share"]["items"]
+        del item["variants"]["testa"]
+        hub.save(path, groups)
+        return token, path, conf
+
+    def test_isolated_startup_repairs_only_quic(self):
+        import configparser
+        repo = Path(__file__).resolve().parents[1]
+        name = "az-hub-quic-repair.service"
+        bot = configparser.ConfigParser()
+        bot.read(repo/"bot/az-hub-bot-isolated.service")
+        self.assertIn(name,bot["Unit"]["Wants"].split())
+        for field in ("Requires","After"):
+            self.assertNotIn(name,bot["Unit"].get(field,"").split())
+        service = configparser.ConfigParser(strict=False)
+        service.read(repo/"overlay/systemd"/name)
+        unit = service["Service"]
+        self.assertEqual(unit["Type"],"oneshot")
+        self.assertTrue(unit.getboolean("PrivateNetwork"))
+        self.assertEqual(unit["StandardInput"],"data")
+        request = json.loads(unit["StandardInputText"])
+        self.assertEqual(request,{"op":"repair-quic"})
+        token, path, conf = self.legacy_awg_page()
+        original = conf.read_bytes()
+        before = hub.load(path)
+        def get(key):
+            return share.resolve(self.root,key,standalone=True)
+        old, = json.loads(get(token)[1])["bundles"]
+        old_files = {k:get(k) for k in old["amnezia"].values()}
+        with patch("client_testa.new_initial",return_value=b"new"):
+            self.assertEqual(hub.request(self.root,**request),{"repaired":1})
+            saved = path.stat().st_ino, path.read_bytes()
+            self.assertEqual(hub.request(self.root,**request),{"repaired":0})
+            self.assertEqual(saved,(path.stat().st_ino, path.read_bytes()))
+        page, = json.loads(get(token)[1])["bundles"]
+        self.assertFalse(page["qr"])
+        self.assertNotIn("file",page)
+        self.assertTrue(get(page["amnezia"]["testa"])[1].startswith(b"vpn://"))
+        self.assertEqual(old_files,{k:get(k) for k in old_files})
+        self.assertIsNone(self.get(token))
+        after = hub.load(path)
+        item, = after[self.id]["share"]["items"]
+        raw = item["variants"].pop("testa")["token"]
+        self.assertIsNone(get(raw))
+        self.assertEqual(after,before)
+        self.assertEqual(conf.read_bytes(),original)
+
+    def test_quic_repair_skips_changed_source_incomplete_or_revoked_grant(self):
+        token, path, conf = self.legacy_awg_page()
+        def unchanged():
+            before = path.read_bytes()
+            with patch.object(share,"alternatives",side_effect=AssertionError):
+                self.assertEqual(hub.request(self.root,"repair-quic")["repaired"],0)
+            self.assertEqual(path.read_bytes(),before)
+        original = conf.read_bytes()
+        conf.write_bytes(original+b"# updated\n")
+        unchanged()
+        conf.write_bytes(original)
+        for missing in ("variants","file","digest","ref"):
+            groups = hub.load(path)
+            item, = groups[self.id]["share"]["items"]
+            del item[missing]
+            self.assertEqual(share.repair_quic(self.root, groups, hub.inspect(self.root)),0)
+        self.apply("unshare")
+        unchanged()
+        self.assertIsNone(share.resolve(self.root,token,standalone=True))
 
     def test_awg_presets_and_expiry(self):
         self.put("etc/amnezia/amneziawg/obfuscation3.env","AWG_RandomTrailers=on\n")

@@ -14,7 +14,15 @@ uname() { echo 6.8.0-90-generic; }
 dpkg() { echo amd64; }
 dpkg-query() { [[ $* == *linux-image-* ]] && echo "${images:-}"; }
 apt-get() { echo "$*" >>"$work/packages"; [[ $* != *"${fail:-NO_MATCH}"* ]]; }
-modinfo() { [[ -f "$work/built" ]]; }
+OVERLAY="$PWD/overlay"
+python3() {
+    if [[ "$2" == "$OVERLAY/bin/az_install_checks.py" ]]; then
+        command python3 "$@"
+        return
+    fi
+    [[ "$1" == -IB && "$2" == "$OVERLAY/bin/az_kmod.py" && "$3" == --prepare && "$4" == "$next" ]] || exit 1
+    [[ -f "$work/built" ]]
+}
 
 [[ $(header_packages ubuntu 6.8.0-1010-aws) == linux-headers-aws ]]
 [[ $(header_packages debian 6.12.57+deb13-cloud-amd64) == linux-headers-cloud-amd64 ]]

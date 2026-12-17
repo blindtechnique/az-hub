@@ -20,6 +20,13 @@ COMPONENTS = {
 }
 
 
+def page_has_base():
+    try:
+        return bool(json.loads(Path("/etc/az-hub/page.json").read_bytes()).get("base"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def home_installed():
     try:
         style = json.loads(Path("/etc/az-hub/appearance.json").read_bytes())
@@ -41,6 +48,7 @@ class Inventory:
     home: bool
     wireguard: bool
     openvpn: bool
+    existing_https: bool = False
 
     def buttons(self):
         entries = []
@@ -93,11 +101,16 @@ async def call_installer(bundle, op, **params):
 async def preview(message, state, kind, value, *, call):
     await state.clear()
     nav = back("component:list")
+    nonce = secrets.token_hex(12)
+    await state.update_data(component_preview=nonce)
     try:
         plan = await call("plan", kind=kind, value=value)
     except ValueError as exc:
+        if (await state.get_data()).get("component_preview") != nonce:
+            return
         return await message.answer(html.escape(str(exc)), reply_markup=kb([nav]))
-    nonce = secrets.token_hex(12)
+    if (await state.get_data()).get("component_preview") != nonce:
+        return
     text = plan.pop("text")
     await state.update_data(component_pending=(nonce, int(time.time()), plan))
     return await message.answer(
@@ -136,7 +149,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
             installed = inventory()
             if kind not in installed.missing():
                 raise ValueError("Компонент уже установлен или недоступен.")
-            if kind in ("page", "home") and (Path("/etc/az-subscription/base").is_file() or (kind == "home" and installed.page)):
+            if kind in ("page", "home") and (installed.existing_https or installed.page):
                 return await preview(c.message, state, kind, "", call=call)
             if kind == "home":
                 prompt = "Введите домен заглушки, например site.example.org. Потребуются HTTPS 443 и TCP 80 для сертификата."
@@ -180,7 +193,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
         return await show(c, html.escape(str(exc)), kb([nav]))
 
 
-async def menu(c, action, installed, *, owner, bundle, show, home_menu):
+async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None):
     entries = installed.buttons()
     if not owner:
         if action != "component:list":
@@ -200,21 +213,22 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu):
         if stock:
             text.append("Штатные протоколы · " + ", ".join(stock))
         rows = [[entry] for entry in entries]
-        if owner:
-            if bundle.is_file():
-                missing = installed.missing()
-                text.append(
-                    "Перед установкой бот покажет план." if missing else "Все компоненты установлены."
-                )
-                rows.extend([("➕ " + COMPONENTS[k], "component:add:" + k)] for k in missing)
-                rows.append([("📋 Результат установки", "component:status")])
-            else:
-                text.append(
-                    "Обновите инструменты из каталога AZ-Hub · <code>bash install.sh --page-tools</code>"
-                )
+        if available is None:
+            available = bundle.is_file()
+        if available:
+            missing = installed.missing()
+            text.append(
+                "Перед установкой бот покажет план." if missing else "Все компоненты установлены."
+            )
+            rows.extend([("➕ " + COMPONENTS[k], "component:add:" + k)] for k in missing)
+            rows.append([("📋 Результат установки", "component:status")])
+        else:
+            text.append(
+                "Обновите инструменты из каталога AZ-Hub · <code>bash install.sh --page-tools</code>"
+            )
         return await show(c, "\n".join(text), kb(rows + [back()]))
     if action not in {cb for _, cb in entries}:
-        return await show(c, "Компонент недоступен.", kb([back()]))
+        return await show(c, "Компонент недоступен.", kb([back("component:list")]))
     if action == "component:home":
         return await home_menu(c)
     if action == "component:page":
@@ -227,7 +241,7 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu):
             "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
             "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
         )
-        rows = [[("🎨 Оформление", "style:menu")]] if owner else []
+        rows = [[("🎨 Оформление", "style:menu")]]
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""

@@ -142,10 +142,13 @@ def vless(root):
 
 
 def job(unit, command):
+    import az_job_limits
+    action = {"az-patch-openvpn": "patch", "az-dco": "dco", "az-doall": "refresh",
+              "az-hub-awg-profile": "awg"}[unit]
     # The worker finishes even if the SSH session goes away.
     print("  Выполняется…", flush=True)
     proc = subprocess.run(["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--unit=" + unit,
-                           "--property=UMask=0077", "--property=StandardOutput=null",
+                           *az_job_limits.properties(action), "--property=StandardOutput=null",
                            "--property=StandardError=null", *command],
                           stdin=subprocess.DEVNULL, capture_output=True, env={"PATH": PATH})
     if proc.returncode:
@@ -168,11 +171,134 @@ def openvpn(root):
         value = select(title, options)
         if value and ui.approve(title, [options[value], "Запустится штатный скрипт AntiZapret.",
                                         "Возможен короткий перерыв соединений OpenVPN."]):
-            note = job(unit, ["/bin/bash", str(base/script), value])
+            cmd = (["/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
+                    "--openvpn-patch", value] if unit == "az-patch-openvpn"
+                   else ["/bin/bash", str(base/script), value])
+            note = job(unit, cmd)
 
 
 LISTS = {"include-hosts":"Домены через туннель", "exclude-hosts":"Домены мимо туннеля",
-         "include-ips":"IP и сети через туннель"}
+         "include-ips":"IP и сети через туннель",
+         "include-warp-hosts":"WARP · направлять домены через WARP",
+         "exclude-warp-hosts":"WARP · исключения для доменов"}
+
+
+def base_settings(root):
+    # Never source setup or echo its contents. It also contains private keys.
+    path = root/"root/antizapret/setup"
+    rules = {"CLIENT_ISOLATION": "[yn]", "OPENVPN_UDP_ENABLE": "[yn]", "OPENVPN_TCP_ENABLE": "[yn]", "WIREGUARD_ENABLE": "[yn]",
+             "ANTIZAPRET_WARP": "[1-4]", "VPN_WARP": "[1-3]", "DNS_WARP": "[yn]",
+             "ALTERNATIVE_CLIENT_IP": "[yn]", "ALTERNATIVE_FAKE_IP": "[yn]",
+             "CLIENT_IP": "[0-9]{1,3}", "FAKE_IP": r"[0-9]{1,3}\.[0-9]{1,3}",
+             "WARP_MTU": "[0-9]{4}", "MTU": "[0-9]{4}"}
+    result = {}
+    if path.resolve() == path and path.is_file() and path.stat().st_size <= 262144:
+        for line in path.read_text(errors="replace").splitlines():
+            key, _, value = line.partition("=")
+            if key in rules:
+                value = value.strip().strip("\"'")
+                result[key] = value if key not in result and re.fullmatch(rules[key], value) else ""
+    return result
+
+
+def warp_modes(values):
+    modes = {"1":"выкл.", "2":"весь трафик", "3":"по спискам"}
+    az = {**modes, "3":"домены AntiZapret и списки", "4":"по спискам"}
+    return ("WARP · AntiZapret — " + az.get(values.get("ANTIZAPRET_WARP"), "нет данных") +
+            "\nWARP · полный VPN — " + modes.get(values.get("VPN_WARP"), "нет данных"))
+
+
+def blocked_client_pool(root, prefix):
+    """Report coverage in the parsed stock list, not the live firewall."""
+    path = root/"root/antizapret/result/drop-ips.txt"
+    try:
+        pool = ipaddress.IPv4Network(prefix+".28.0.0/15")
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 4*1024*1024:
+            return "нет данных"
+        with path.open() as src:
+            for line in src:
+                value = line.partition("#")[0].strip()
+                if value and pool.subnet_of(ipaddress.IPv4Network(value, strict=False)):
+                    return f"{pool} входит в запрет"
+    except (OSError,ValueError):
+        return "нет данных"
+    return f"нет единого запрета для {pool}"
+
+
+def base_summary(root):
+    values = base_settings(root)
+    lines = ["По файлам конфигурации. Работа служб не проверяется."]
+    if not values:
+        lines.append("Настройки setup недоступны.")
+    client = values.get("ALTERNATIVE_CLIENT_IP")
+    prefix = "10" if client == "n" else (values.get("CLIENT_IP") or "172") if client == "y" else ""
+    fake = values.get("ALTERNATIVE_FAKE_IP")
+    subnet = ((values.get("FAKE_IP") or "198.18") if fake == "y" else
+              prefix + ".30" if prefix and fake == "n" else "")
+    try:
+        network = ipaddress.IPv4Network(subnet + ".0.0/15")
+    except ValueError:
+        network = "нет данных"
+    lines.append(f"Fake IP · {network}")
+    flags = [("UDP", "OPENVPN_UDP_ENABLE"), ("TCP", "OPENVPN_TCP_ENABLE"), ("WG", "WIREGUARD_ENABLE")]
+    states = {"y":"вкл.", "n":"выкл."}
+    lines.append("OpenVPN " + "   ".join(f"{name} {states.get(values.get(key), '—')}" for name, key in flags))
+    isolation = states.get(values.get("CLIENT_ISOLATION"), "нет данных")
+    lines.append("Изоляция клиентов от сервера · " + isolation)
+    lines.append("Пересылка · drop-ips.txt · " + blocked_client_pool(root, prefix))
+    lines.append(warp_modes(values))
+    dns = {"y":"вкл.", "n":"выкл."}.get(values.get("DNS_WARP"), "нет данных")
+    lines.append(f"DNS через WARP · {dns}")
+    lines.append("MTU · " + (values.get("MTU") or "—") + "   WARP · " + (values.get("WARP_MTU") or "—"))
+    for mode, title in (("antizapret", "AntiZapret"), ("vpn", "Полный VPN")):
+        lines.extend(("", title))
+        profiles = []
+        for proto in ("udp", "tcp", "wg"):
+            wg = proto == "wg"
+            path = (root/f"etc/wireguard/{mode}.conf" if wg else
+                    root/f"etc/openvpn/server/{mode}-{proto}.conf")
+            if not path.is_file() or path.resolve() != path:
+                continue
+            label = "WG / AWG 1.5" if wg else "OpenVPN "+proto.upper()
+            flag = "WIREGUARD_ENABLE" if wg else "OPENVPN_"+proto.upper()+"_ENABLE"
+            if values.get(flag) == "n":
+                label += " (выкл.)"
+            try:
+                with path.open(errors="replace") as src:
+                    text = src.read(65536)
+                match = re.search(r"(?im)^[ \t]*Address\s*=\s*([0-9./]+)" if wg else
+                                  r"(?m)^[ \t]*server[ \t]+([0-9.]+)[ \t]+([0-9.]+)",text)
+                port = re.search(r"(?im)^[ \t]*ListenPort\s*=\s*(\d{1,5})\b" if wg else
+                                 r"(?m)^[ \t]*port[ \t]+(\d{1,5})\b", text)
+                net = ipaddress.IPv4Network("/".join(match.groups()), strict=False) if match else "нет данных"
+                suffix = f" · порт {int(port[1])}" if port and 0 < int(port[1]) <= 65535 else ""
+                profiles.append(f"{label} · {net}{suffix}")
+            except (ValueError, OSError):
+                profiles.append(label + " · проверьте конфигурацию")
+        lines.extend(profiles or ["Конфигураций OpenVPN и WG не найдено."])
+    return "\n".join(lines)
+
+
+def stock(root):
+    base = root/"root/antizapret"
+    entries = {**LISTS, "info":"Параметры AntiZapret"}
+    script = base/"doall.sh"
+    if script.is_file() and script.resolve() == script:
+        entries["refresh"] = "Обновить списки"
+    note = ""
+    while True:
+        action = select("AntiZapret", entries, warp_modes(base_settings(root))+"\n"+note)
+        if not action:
+            return
+        note = ""
+        if action in LISTS:
+            note = edit_list(root,action)
+        elif action == "info":
+            ui.choose("Параметры AntiZapret", [], base_summary(root))
+        elif ui.approve("Обновить списки", ["Штатный doall.sh скачает списки и применит правила."]):
+            note = job("az-doall", ["/usr/bin/flock","-n","/run/az-hub-components.lock",
+                                    "/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
+                                    "--refresh-lists"])
 
 
 def list_value(key, text):
@@ -181,7 +307,9 @@ def list_value(key, text):
             return str(ipaddress.ip_network(text, strict=True)) if "/" in text else str(ipaddress.ip_address(text))
         except ValueError:
             raise ValueError("Укажите один IP или адрес сети с префиксом.") from None
-    domain = text.rstrip(".").encode("idna").decode().lower()
+    if key == "include-warp-hosts" and text == ".":
+        return text
+    domain = text.removesuffix(".").encode("idna").decode().lower()
     if len(domain) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s)
                                     for s in domain.split(".")):
         raise ValueError("Проверьте доменное имя. Введите его без https и пути.")
@@ -189,13 +317,15 @@ def list_value(key, text):
 
 
 def edit_list(root, key):
+    if key not in LISTS:
+        raise ValueError("Список недоступен.")
     directory = root / "root/antizapret/config"
     path = directory / (key+".txt")
     if path.resolve() != path or (path.exists() and not path.is_file()):
         raise ValueError("Проверьте путь списка.")
     raw = path.read_bytes() if path.exists() else b""
     lines = raw.decode("utf8").splitlines(keepends=True)
-    pos = ui.choose(LISTS[key], ["Добавить запись", "Удалить запись", "Посмотреть список"],
+    pos = ui.choose(LISTS[key], ["Добавить запись", "Удалить запись", "Посмотреть список", "Очистить файл"],
                     f"{path.name} · строк {len(lines)}")
     if not pos:
         return ""
@@ -211,53 +341,59 @@ def edit_list(root, key):
             if not step:
                 return ""
             page += step
-    value = input("  Одна запись · Enter для отмены › ").strip()
-    if not value:
-        return ""
-    if pos == 1:
-        value = list_value(key, value)
-        if any(s.strip() == value for s in lines):
-            return "Запись уже есть."
-        new = raw + (b"\n" if raw and not raw.endswith(b"\n") else b"") + (value + "\n").encode()
+    if pos == 4:
+        if not raw:
+            return "Файл уже пуст."
+        new = b""
+        change = f"Очистить файл целиком? Будут удалены все строки · {len(lines)}"
     else:
-        new = "".join(v for v in lines if v.strip() != value).encode()
-        if new == raw:
-            return "Запись не найдена."
-    if not ui.approve(path.name, [("Добавить " if pos == 1 else "Удалить ") + ui.clean(value),
-                                  "Для применения отдельно выберите «Обновить списки»."]):
-        return ""
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
-        temp = Path(tmp.name)
-        tmp.write(new)
-    try:
-        if path.resolve() != path or (path.read_bytes() if path.exists() else b"") != raw:
-            raise ValueError("Список изменился. Откройте его заново.")
-        if path.exists():
-            meta = path.stat()
-            os.chown(temp, meta.st_uid, meta.st_gid)
-            temp.chmod(meta.st_mode & 0o777)
+        value = input("  Одна запись · Enter для отмены › ").strip()
+        if not value:
+            return ""
+        if pos == 1:
+            value = list_value(key, value)
+            if any(s.strip() == value for s in lines):
+                return "Запись уже есть."
+            new = raw + (b"\n" if raw and not raw.endswith(b"\n") else b"") + (value + "\n").encode()
         else:
-            temp.chmod(0o644)
-        os.replace(temp, path)
+            new = "".join(v for v in lines if v.strip() != value).encode()
+            if new == raw:
+                return "Запись не найдена."
+        change = ("Добавить " if pos == 1 else "Удалить ") + ui.clean(value)
+        if key == "include-warp-hosts" and pos == 1 and value == ".":
+            change = "Направлять все домены через WARP, кроме исключений?"
+    if not ui.approve(path.name, [change, "Для применения отдельно выберите «Обновить списки»."]):
+        return ""
+    # Cooperate with the bot without creating a lockfile in AntiZapret.
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _save_list(path, new, raw)
     finally:
-        temp.unlink(missing_ok=True)
+        os.close(fd)
     return "Сохранено. Для применения обновите списки."
 
 
-def stock(root):
-    note = ""
-    while True:
-        op = select("AntiZapret", {**LISTS, "update":"Обновить списки"}, note)
-        if not op:
-            return
-        if op == "update":
-            script = root / "root/antizapret/doall.sh"
-            if not script.is_file():
-                raise ValueError("Штатный скрипт обновления не найден.")
-            if ui.approve("Обновить списки", ["Запустить doall.sh из установленного AntiZapret?"]):
-                note = job("az-doall", ["/bin/bash", str(script)])
-        else:
-            note = edit_list(root, op)
+def _save_list(path, new, raw):
+    if path.resolve() != path or (path.read_bytes() if path.exists() else b"") != raw:
+        raise ValueError("Список изменился. Откройте его заново.")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            tmp.write(new)
+            tmp.flush()
+            if path.exists():
+                meta = path.stat()
+                if meta.st_nlink != 1:
+                    raise ValueError("Проверьте тип файла списка.")
+                os.fchown(tmp.fileno(), meta.st_uid, meta.st_gid)
+                os.fchmod(tmp.fileno(), meta.st_mode & 0o777)
+            else:
+                os.fchmod(tmp.fileno(), 0o644)
+            os.fsync(tmp.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 LAYERS = {"awg2": ("", "antizapret-awg", "vpn-awg"),

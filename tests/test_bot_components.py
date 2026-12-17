@@ -44,6 +44,7 @@ class Components(unittest.TestCase):
                 STATE=r / "state",
             ),
             patch.multiple(a, WG=r / "wg", BASE=r / "base"),
+            patch.object(a.az_kmod, "hooks", return_value=a.az_kmod.hooks(r / "etc")),
             patch.multiple(
                 a.aw,
                 ETC=r / "etc",
@@ -116,6 +117,8 @@ class Components(unittest.TestCase):
             self.assertIn("1.1.1.1,1.0.0.1", one["text"])
             self.assertIn("10.60.8.1", one["text"])
             a.install(one["awg"])
+            for hook in a.az_kmod.hooks():
+                self.assertEqual(hook.is_file(), first == "awg2")
             for p in a.aw.ETC.glob("*.conf"):
                 with p.open("a") as f:
                     f.write("[Peer]\nPublicKey = retained\n")
@@ -123,6 +126,8 @@ class Components(unittest.TestCase):
             two = c.plan(self.bundle, second, "other.example.org")
             self.assertEqual(two["digest"], c.plan(self.bundle, second, two["value"])["digest"])
             a.install(two["awg"])
+            for hook in a.az_kmod.hooks():
+                self.assertEqual(hook.read_bytes(), a.az_kmod.HOOK)
             self.assertTrue(all(p.read_bytes() == v for p, v in before.items()))
             state = a.aw.read_state(a.aw.ETC / "services.env")
             self.assertEqual((state["LAYER2"], state["LAYER3"]), ("1", "1"))
@@ -148,6 +153,7 @@ class Components(unittest.TestCase):
         with patch.object(a.sp, "run"), self.assertRaisesRegex(RuntimeError, "second unit"):
             a.install(c.plan(self.bundle, "awg2", "vpn.example.org")["awg"])
         self.assertEqual(path.read_text(), original)
+        self.assertFalse(any(hook.exists() for hook in a.az_kmod.hooks()))
         self.assertFalse(self.active)
         self.assertFalse(list(a.aw.ETC.glob("*.conf")))
         self.assertFalse((a.aw.ETC / "obfuscation.env").exists())
@@ -176,6 +182,27 @@ class Components(unittest.TestCase):
                 c.plan(self.bundle, "page", "attacker.example.org")
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "awg2", "--help 22 23")
+
+    def test_component_units_have_bounded_rights(self):
+        for kind in ("page", "home", "vless", "awg31", "awg2"):
+            with self.subTest(kind=kind), patch.object(c, "active", return_value=False), patch.object(c.sp, "run") as run:
+                c.STORE.mkdir(parents=True, exist_ok=True)
+                c.start(self.bundle, dict(kind=kind, issued=int(time.time())))
+                args = run.call_args.args[0]
+                self.assertIn("--property=NoNewPrivileges=yes", args)
+                self.assertIn("--property=PrivateTmp=yes", args)
+                self.assertIn("--property=UMask=0077", args)
+                caps, = [a.split("=", 2)[2].split() for a in args if a.startswith("--property=CapabilityBoundingSet=")]
+                self.assertEqual("CAP_SYS_MODULE" in caps, kind == "awg2")
+                self.assertEqual("CAP_SYS_ADMIN" in caps, kind not in ("page", "home"))
+                self.assertNotIn("CAP_SYS_PTRACE", caps)
+                self.assertNotIn("CAP_SYS_BOOT", caps)
+                self.assertEqual("--property=ProtectKernelModules=yes" in args, kind != "awg2")
+        with patch.object(c.sp, "run") as run:
+            for kind in ("update", "base", "restore", "--property=CAP_SYS_ADMIN"):
+                with self.assertRaises(ValueError):
+                    c.start(self.bundle, dict(kind=kind, issued=int(time.time())))
+            run.assert_not_called()
 
     def test_stale_and_concurrent(self):
         plan = c.request(self.bundle, dict(op="plan", kind="awg2", value="vpn.example.org"))
@@ -438,8 +465,46 @@ class Components(unittest.TestCase):
                 self.assertFalse((self.root / "unknown.txt").exists())
                 await click(42, "azcfg:edit:include-hosts")
                 self.assertIn("alpha", show.await_args.args[1])
-                await click(42, "azcfg:clear:include-hosts")
+                async def prompt():
+                    await click(42, "azcfg:clear:include-hosts")
+                    self.assertIn("include-hosts.txt", show.await_args.args[1])
+                    self.assertIn(str(len(path.read_bytes().splitlines())), show.await_args.args[1])
+                    return show.await_args.args[2].inline_keyboard[0][0].callback_data
+
+                key = await prompt()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(bot.requires_manager(key))
+                await click(43, key)
+                self.assertEqual(path.read_bytes(), before)
+                await click(42, "azcfg:edit:include-hosts")
+                await click(42, key)
+                self.assertEqual(path.read_bytes(), before)
+                key = await prompt()
+                await add(43, "other")
+                changed = path.read_bytes()
+                await click(42, key)
+                self.assertEqual(path.read_bytes(), changed)
+                key = await prompt()
+                with patch.object(az.time, "monotonic", return_value=time.monotonic() + 121):
+                    await click(42, key)
+                self.assertEqual(path.read_bytes(), changed)
+                key = await prompt()
+                with patch.object(az.os, "replace", side_effect=OSError("disk full")):
+                    await click(42, key)
+                self.assertEqual(path.read_bytes(), changed)
+                self.assertFalse(list(self.root.glob(".az-list-*")))
+                key = await prompt()
+                with patch.object(bot, "is_admin", side_effect=[True, True, False]):
+                    await click(42, key)
+                self.assertEqual(path.read_bytes(), changed)
+                path.chmod(0o640)
+                key = await prompt()
+                await click(42, key)
                 self.assertEqual(path.read_bytes(), b"")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                path.write_bytes(changed)
+                await click(42, key)
+                self.assertEqual(path.read_bytes(), changed)
                 start.assert_not_called()
         asyncio.run(exercise())
 
@@ -462,6 +527,10 @@ class Components(unittest.TestCase):
                   patch.object(bot, "unit_active", return_value=False),
                   patch.object(bot, "log_tail", return_value="")):
                 self.assertEqual(await click("component:list"), ["azcfg:menu","menu:main"])
+                for key in ("include-warp-hosts", "exclude-warp-hosts"):
+                    with patch("antizapret_settings.CONFIG", self.root):
+                        self.assertEqual(await click("azcfg:edit:"+key),
+                                         ["azcfg:add:"+key,"azcfg:clear:"+key,"azcfg:menu"])
                 self.assertEqual(await click("azcfg:doall"), ["azcfg:menu"])
                 start.reset_mock()
                 for action in ("azcfg:openvpn", "azcfg:patchset:0", "azcfg:dcoset:y", "upd:doall"):
@@ -474,7 +543,8 @@ class Components(unittest.TestCase):
                 self.assertIn("azcfg:openvpn", await click("component:list"))
                 self.assertEqual(await click("azcfg:menu"), [
                     "azcfg:edit:include-hosts", "azcfg:edit:exclude-hosts",
-                    "azcfg:edit:include-ips", "azcfg:doall", "component:list"])
+                    "azcfg:edit:include-ips", "azcfg:edit:include-warp-hosts",
+                    "azcfg:edit:exclude-warp-hosts", "azcfg:doall", "component:list"])
                 self.assertEqual(await click("azcfg:openvpn"), [
                     "azcfg:patch", "azcfg:dco", "component:list"])
                 for action, parent in (("azcfg:doall", "azcfg:menu"), ("upd:doall", "upd:menu")):

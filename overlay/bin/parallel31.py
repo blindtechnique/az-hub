@@ -101,8 +101,8 @@ def occupied_ports(old):
 def port_input(label, default, used):
     while True:
         raw = (az_prompt.choice(f"{label}, UDP", default) if str(default).isdigit()
-               else input(f"{label}, UDP [Enter — {default}] ").strip())
-        if not raw:
+               else az_prompt.field(f"{label}, UDP", default))
+        if not raw or raw == default:
             return default
         if re.fullmatch(r"[1-9][0-9]{0,4}", raw) and int(raw) <= 65535:
             if raw == default or int(raw) not in used:
@@ -188,23 +188,23 @@ def deploy(stack, dest, bindir):
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
+        "awg_archive.py", "awg_rollback.py", "az_kmod.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
         "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py", "az_geo.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_clients.py", "az_share.py",
+        "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_clients.py", "az_share.py", "az_router.py",
         "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
         "client-awg.sh",
         "client_testa.py",
-        "awg-doctor-deep.py",
+        "awg-doctor-deep.py", "awg-doctor-vless.py",
         "awg-knot-view.sh",
         "awg-reintegrate.sh",
         "awg2-verify-profile.py",
         "awg-upstream-check.sh",
-        "az_setup_runner.py",
+        "az_setup_runner.py", "az_base_update.py",
     ]
     for name in names:
         replace(stack, dest / name, (ROOT / "bin" / name).read_bytes(), 0o755)
@@ -218,11 +218,10 @@ def deploy(stack, dest, bindir):
     replace(stack, dest / "awg_obfuscate.py",
             (ROOT / "obfuscation/awg_obfuscate.py").read_bytes(), 0o755)
 
-    if shutil.which("git"):
-        rev = subprocess.run(["git", "-C", ROOT.parent, "rev-parse", "HEAD"],
-                             capture_output=True, text=True)
-        if rev.returncode == 0:
-            replace(stack, dest / ".layer-rev", rev.stdout.encode(), 0o644)
+    from component_bundle import revision
+    label = revision(ROOT.parent)
+    if label:
+        replace(stack, dest / ".layer-rev", label.splitlines()[0] + b"\n", 0o644)
 
 
 def branch_name():
@@ -258,6 +257,8 @@ def prepare_runtime(stack, dest, units, bindir):
 
 def choose(title, choices, default):
     values = list(choices)
+    if az_prompt.interactive():
+        return az_prompt.select_value(title, values, default)
     print(title)
     for index, value in enumerate(values, 1):
         print(f"  {index}) {value}")
@@ -285,7 +286,8 @@ def options(args):
                      ["on", "off"], "on")
     host = args.host31
     if host is None and interactive:
-        host = input("Адрес подключения задаётся дальше.\nДомен для мимикрии 3.1 [Enter — авто] ").strip()
+        host = az_prompt.field("Домен для мимикрии 3.1 · Enter для автовыбора",
+                               hint="Адрес подключения задаётся дальше.")
     if host:
         host = client_mimic.domain(host)
     return preset, "" if template == "auto" else template, fp, cookies, host or ""
@@ -388,7 +390,16 @@ def configure_ports(args, etc=ETC, dest=DEST):
     print("Старые порты перестанут принимать подключения AWG. Правила внешнего firewall останутся прежними.")
     print("Сохранённые файлы, ссылки и QR обновятся. На устройствах смените порт или импортируйте файл заново.")
     print("Если SSH идёт через этот VPN, используйте прямое подключение к VPS.")
-    if not bot_upgrade.yes("Переключить указанные интерфейсы и закрыть их прежние порты?"):
+    if az_prompt.interactive():
+        preview = [f"{iface} · UDP {previous} → {new} · файлов {len(files)}"
+                   for iface, _, previous, new, files in changes]
+        preview.extend(["Проверьте прямой SSH и откройте новые порты у провайдера.",
+                        "Старые порты отключатся. Файлы, ссылки и QR на сервере обновятся.",
+                        "На устройствах смените порт или импортируйте файл заново."])
+        approved = az_prompt.review("Смена портов AWG", preview, "Переключить порты")
+    else:
+        approved = bot_upgrade.yes("Переключить указанные интерфейсы и закрыть их прежние порты?")
+    if not approved:
         print("Изменений нет.")
         return
     with ExitStack() as stack:
@@ -416,11 +427,12 @@ def configure_ports(args, etc=ETC, dest=DEST):
 
 def refresh_bot_code(dest, stack):
     # Older bots show only the AntiZapret host. Refresh code without editing
-    # bot.env, administrator IDs or systemd settings.
+    # bot.env or administrator IDs. Keep the frontend and workers together.
     deploy_updater(stack, dest, BIN)
     script = dest / "bot/awg_bot.py"
     if (UNITS / "awg-bot.service").is_file() and script.is_file():
         edits = bot_upgrade.bot_files(ROOT.parent, dest)
+        edits += bot_upgrade.isolated_files(dest, UNITS, edits)
         if any(not path.is_file() or path.read_bytes() != content for path, content, _ in edits):
             bot_upgrade.apply(edits, stack, replace, run)
 
@@ -433,7 +445,7 @@ def refresh_client_tools(dest, stack):
             protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
     for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
-                 "awg-doctor-deep.py", "awg3-uapi.py", "client_testa.py"):
+                 "awg-doctor-deep.py", "awg-doctor-vless.py", "awg3-uapi.py", "client_testa.py"):
         source = ROOT / "bin" / name
         target = dest / name
         if not target.exists() or target.read_bytes() != source.read_bytes():
@@ -459,7 +471,13 @@ def configure_mimic(args, etc=ETC, dest=DEST):
         return
     if not sys.stdin.isatty():
         raise ValueError("Для смены маскировки требуется подтверждение в терминале")
-    raw = input("Новый домен, auto (случайный), profile (исходные пакеты) или Enter для выхода ").strip()
+    if az_prompt.interactive():
+        raw = az_prompt.select_value("Маскировка AWG 3.1", ("domain", "auto", "profile"), "domain",
+                                     labels=("Указать домен", "Случайный домен", "Исходный профиль"))
+        if raw == "domain":
+            raw = az_prompt.field("Новый домен")
+    else:
+        raw = input("Новый домен, auto (случайный), profile (исходные пакеты) или Enter для выхода ").strip()
     if not raw:
         return
     if raw.lower() == "profile":
@@ -478,7 +496,13 @@ def configure_mimic(args, etc=ETC, dest=DEST):
     files = regular
     update = files and bot_upgrade.yes(f"Обновить также сохранённые файлы 3.1 ({len(files)}), ссылки и QR?")
     print("Прежние клиенты смогут подключаться. Для новой маскировки импортируйте обновлённый файл.")
-    if not bot_upgrade.yes("Применить выбор для AWG 3.1?"):
+    if az_prompt.interactive():
+        approved = az_prompt.review("Проверка маскировки AWG 3.1", [
+            host or "Исходный профиль", f"Обновить файлов · {len(files) if update else 0}",
+            "Прежние клиенты сохранят доступ. Для новой маскировки нужен повторный импорт."])
+    else:
+        approved = bot_upgrade.yes("Применить выбор для AWG 3.1?")
+    if not approved:
         print("Изменений нет.")
         return
     fields = {prefix + "HOST": host}
@@ -492,6 +516,18 @@ def configure_mimic(args, etc=ETC, dest=DEST):
         replace(stack, services, merge_state(services.read_text(), fields).encode())
         stack.pop_all()
     print("Маскировка для выдачи 3.1 сохранена.")
+
+
+def endpoint_summary(fields, rewrites):
+    lines = []
+    for key, address in fields.items():
+        version = "2.0" if key == "AWG_ENDPOINT2" else "3.1"
+        lines.append(f"Адрес AWG {version} · {address or 'из AntiZapret'}")
+    for clients, address in rewrites:
+        lines.append(f"Обновить файлов · {len(clients)} · {address or 'адрес из AntiZapret'}")
+    if rewrites:
+        lines.append("Для смены адреса на устройстве повторно импортируйте конфиг.")
+    return lines
 
 
 def configure_endpoints(args, etc=ETC, dest=DEST):
@@ -508,6 +544,9 @@ def configure_endpoints(args, etc=ETC, dest=DEST):
         print("Только план. Файлы не изменены.")
         return
     if not (fields or rewrites):
+        return
+    if interactive and az_prompt.interactive() and not az_prompt.review(
+            "Адреса подключения AWG", endpoint_summary(fields, rewrites)):
         return
     with ExitStack() as stack:
         refresh_client_tools(dest, stack)
@@ -558,6 +597,10 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
         fields, rewrites = client_endpoints.choose(args, old, endpoint_slot(old, etc), dest, interactive)
         if not args.plan:
             edits = bot_upgrade.prepare(dest, units, interactive, branch_name())
+            if interactive and az_prompt.interactive() and not az_prompt.review(
+                    "Обслуживание AWG 3.1", ["Ключи, порты и профили сохраняются.",
+                    "Обновятся инструменты управления.", *endpoint_summary(fields, rewrites)]):
+                return
             with ExitStack() as stack:
                 deploy(stack, dest, bindir)
                 if fields:
@@ -610,6 +653,16 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
             print("Будет установлен amneziawg-go.")
         return
     edits = bot_upgrade.prepare(dest, units, interactive, branch_name())
+    if interactive and az_prompt.interactive():
+        preview = [f"{svc} · UDP {port} · {net}" for svc, _, _, port, net in targets]
+        preview.extend([f"Профиль · {preset} · MTU {mtu}", f"Шаблон · {template or 'авто'} · {fp}",
+                        f"Домен имитации · {host or 'авто'}", f"DisableCookies · {cookies}",
+                        *endpoint_summary(fields, rewrites),
+                        "Действующие туннели сохранятся. Возможна короткая пауза DNS."])
+        if not shutil.which("amneziawg-go"):
+            preview.append("Будет установлен amneziawg-go.")
+        if not az_prompt.review("Проверка AWG 3.1", preview, "Добавить AWG 3.1"):
+            return
     profile = gen.generate(preset=preset, template=template, fp=fp, custom_host=host,
                            mtu=mtu, random_trailers="on", disable_cookies=cookies)
     native = gen.to_interface_block(profile, v3=False)
@@ -747,6 +800,10 @@ def main():
                         stack.pop_all()
                 else:
                     operation(args)
+                import az_bot_envs
+                az_bot_envs.collect(DEST, UNITS / "awg-bot.service")
+    except az_prompt.Cancelled:
+        print("Действие отменено.")
     except (EOFError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Ошибка настройки AWG: {exc}\n")
 

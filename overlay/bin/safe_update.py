@@ -154,6 +154,19 @@ ConditionPathExists=!{JOURNAL}/manual
 [Service]
 Type=oneshot
 UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+ProtectKernelLogs=yes
+# Doctor reads module metadata after rollback. Keep it visible but read-only.
+ReadOnlyPaths=-/usr/lib/modules
+# ss -p needs access to other services' /proc/<pid>/fd for the pre-update port check.
+SystemCallFilter=~@module ptrace process_vm_readv process_vm_writev
+ProtectClock=yes
+LockPersonality=yes
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws
+RestrictNamespaces=mnt net
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_KILL CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE
 ExecStart=/usr/bin/python3 -EsB {JOURNAL}/bin/safe_update.py --automatic
 """
     timer = f"""[Unit]
@@ -170,7 +183,7 @@ WantedBy=timers.target
     return service, timer
 
 
-def arm(target, before, protected):
+def arm(target, before, protected, *, server_key=False):
     # Freeze the *local* recovery code. Never execute scripts supplied by an imported archive.
     for directory in (BIN, BIN.parent / "obfuscation"):
         out = JOURNAL / directory.name
@@ -192,7 +205,7 @@ def arm(target, before, protected):
         path.chmod(0o644)  # Public systemd definitions contain no credentials.
     run("systemctl", "daemon-reload")
     (JOURNAL / "manual").unlink(missing_ok=True)
-    data = dict(archive=str(target), digest=digest(target), before=before, protected=protected,
+    data = dict(archive=str(target), digest=digest(target), before=before, protected=protected, server_key=server_key,
                 lock=os.readlink(f"/proc/self/fd/{public_fd}"),
                 original=sorted(p.name for p in ETC.iterdir()),
                 result=os.environ.get("AWG_UPDATE_RESULT"))
@@ -283,6 +296,9 @@ def resume(automatic):
         if scratch.exists():
             shutil.rmtree(scratch)
         check(digest(target) == data["digest"], "Архив изменён")
+        if target.suffix == ".enc" and data.get("server_key"):
+            from az_schedule import server_password
+            os.environ["BACKUP_PASS"] = server_password(JOURNAL.parent / "az-hub-schedules", create=False)
         if target.suffix == ".enc" and not os.environ.get("BACKUP_PASS"):
             check(not automatic and sys.stdin.isatty(), "Для восстановления нужен пароль архива")
             import getpass
@@ -353,15 +369,21 @@ def update(repo, folder):
     check(not any((ETC / name).exists() for name in (".restore-in-progress", ".migrate-in-progress")),
           "Сначала завершите восстановление или миграцию")
     host_guard.check_dropins()
+    host_guard.check_awg_base()
     bot_active = active("awg-bot") if UNIT.is_file() else None
     print("1/3 Создаю и проверяю резервную копию", flush=True)
     target = folder / "backup.tar.gz"
-    run("bash", BIN / "awg-backup.sh", "backup", target, "--include-legacy-bot", "--for-update")
-    if os.environ.get("BACKUP_PASS"):
-        target = Path(str(target) + ".enc")
+    server_key = not os.environ.get("BACKUP_PASS")
+    if server_key:
+        from az_schedule import server_password
+        os.environ["BACKUP_PASS"] = server_password(JOURNAL.parent / "az-hub-schedules")
     with workspace() as stage:
-        archive.unpack(target, stage, DEST / ".backup-signing-key")
-        os.environ.pop("BACKUP_PASS", None)
+        try:
+            run("bash", BIN / "awg-backup.sh", "backup", target, "--include-legacy-bot", "--for-update")
+            target = Path(str(target) + ".enc")
+            archive.unpack(target, stage, DEST / ".backup-signing-key")
+        finally:
+            os.environ.pop("BACKUP_PASS", None)
         config = stage / "amneziawg"
         services = archive.validate(config, archive.env(config / "services.env"))
         if bot_active is not None:
@@ -372,7 +394,7 @@ def update(repo, folder):
         entries = rollback.load(stage, DEST)
         before = rollback.status(services, active, bot_active)
         protected = host_guard.snapshot()
-        arm(target, before, protected)
+        arm(target, before, protected, server_key=server_key)
         try:
             checkpoint()
             expire(stage, services, entries, live=True)
@@ -400,6 +422,8 @@ def update(repo, folder):
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc, protected)
     finish(committed=True)
+    import az_bot_envs
+    az_bot_envs.collect(DEST, UNIT)
     report("ok", target)
     print(f"Обновление и проверка прошли успешно. Резервная копия — {target}")
 

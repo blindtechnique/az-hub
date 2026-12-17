@@ -83,6 +83,16 @@ ConditionPathExists=!{ROOT}/manual
 [Service]
 Type=oneshot
 UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+LockPersonality=yes
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws
+RestrictNamespaces=mnt net
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_KILL CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 TimeoutStartSec=15min
 ExecStart=/usr/bin/python3 -IB {ROOT}/recover.py --automatic
 StandardOutput=append:/var/log/az-awg-update.log
@@ -231,10 +241,17 @@ def restore_vless(item):
     check(CURRENT.is_symlink() and current.parent == CURRENT.parent and old.parent == CURRENT.parent
           and not old.is_symlink() and release(old) == item["files"], "Проверьте исходную версию VLESS")
     live = release(current)
-    if live != item["files"]:
+    # Older installs bundled setup helpers that manage.py update does not
+    # copy. A completed rollback can therefore have the exact old runtime
+    # without these helpers. Never relax checks on the saved source or payload.
+    helpers = {"home_site.py", "management.py", "component_awg.py", "page_setup.py",
+               "https_reinstall.py", "components.py", "page_server.py"}
+    runtime = {name: sha for name, sha in item["files"].items() if name not in helpers}
+    restored = live == item["files"] or ({"xray", "manage.py"} <= runtime.keys() and live == runtime)
+    if not restored:
         check(all(live.get(name) == sha for name, sha in item["new"].items()),
               "Установлена другая версия VLESS")
-    if live != item["files"] or VLESS_PENDING.exists():
+    if not restored or VLESS_PENDING.exists():
         # manage.update takes its own lock, honours pending revocations and
         # renders old code from live state. Never restore an old users database.
         run("/usr/bin/python3", "-B", old / "manage.py", "update", "--xray",

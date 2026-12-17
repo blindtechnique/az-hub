@@ -18,12 +18,19 @@ class Tools(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         r = self.r = Path(tmp.name)
+        sys.path.insert(0, str(m.ROOT / "overlay/bin"))
+        import az_bot_runtime
+        sys.path.pop(0)
+        for name, result in (("account", None), ("frontend", "frontend-" + "0"*64), ("verify_frontend", None)):
+            mocked = patch.object(az_bot_runtime, name, return_value=result)
+            mocked.start()
+            self.addCleanup(mocked.stop)
         self.calls = []
         self.fail = False
         self.states = {}
         for p in [patch.multiple(m, DEST=r/"dest", UNITS=r/"units", BIN=r/"bin",
                                  AWG=r/"services.env", LOCK=r/"lock", BACKUPS=r/"backups",
-                                 ctl=self.ctl, smoke=lambda py: True),
+                                 ctl=self.ctl, prepare_bot=lambda: m.DEST / "venv/bin/python"),
                   patch.object(m.time, "sleep"), patch.object(m, "credentials", return_value=b"secret")]:
             p.start()
             self.addCleanup(p.stop)
@@ -94,7 +101,7 @@ class Tools(unittest.TestCase):
     def test_main_live_and_repeat(self):
         self.legacy("main")
         protected = [m.AWG, m.DEST/".layer-branch", m.DEST/"install-state.env",
-                     m.UNITS/m.BOT, m.UNITS/"awg-expire.timer"]
+                     m.UNITS/"awg-expire.timer"]
         before = [p.read_bytes() for p in protected]
         self.apply()
         self.apply()
@@ -107,6 +114,10 @@ class Tools(unittest.TestCase):
         help_text = subprocess.check_output([console, "--help"], cwd=self.r, text=True)
         self.assertIn("--schedule", help_text)
         self.assertIn("--menu", help_text)
+        self.assertIn("User=az-hub-bot", (m.UNITS/m.BOT).read_text())
+        self.assertIn("AWG_BOT_ADMINS=42", (m.DEST/"bot.env").read_text())
+        self.assertNotIn("secret", (m.UNITS/m.BOT).read_text())
+        self.assertTrue((m.UNITS/"az-hub-admin.socket").is_file())
         self.assertIn("vl:menu", (m.DEST/"bot/awg_bot.py").read_text())
         for module in (m.ROOT / "bot").glob("*.py"):
             installed = m.DEST / "bot" / module.name
@@ -127,6 +138,7 @@ class Tools(unittest.TestCase):
     def test_standalone(self):
         self.apply()
         self.assertTrue((m.DEST/".vless-tools").exists())
+        self.assertTrue((m.DEST / "awg-doctor-vless.py").is_file())
         self.assertFalse((m.UNITS/m.BOT).exists())
         self.assertEqual(self.states[m.TIMER], ("enabled", "active"))
         self.assertFalse(m.AWG.exists())
@@ -163,6 +175,8 @@ class Tools(unittest.TestCase):
             self.apply(bot=True)
         self.assertFalse((m.DEST/"bot.env").exists())
         self.assertFalse((m.UNITS/m.BOT).exists())
+        self.assertFalse(list(m.UNITS.glob("az-hub-*")))
+        self.assertFalse(list(m.DEST.glob("az_bot_*.py")))
         self.assertEqual(self.states[m.BOT], ("disabled", "inactive"))
         self.assertEqual(self.states[m.TIMER], ("disabled", "inactive"))
 
@@ -195,9 +209,16 @@ class Tools(unittest.TestCase):
         self.legacy("main")
         unit = m.UNITS/m.BOT
         original = unit.read_bytes()
-        with patch.object(m, "smoke", side_effect=lambda p: "vless-bot-venv" in p.parts):
+        runtime = m.DEST / "bot-envs" / ("cpython-312-" + "0"*64) / "bin/python"
+        with patch.object(m, "prepare_bot", side_effect=ValueError("bad hash")):
+            with self.assertRaisesRegex(ValueError, "bad hash"):
+                self.apply()
+        self.assertEqual(unit.read_bytes(), original)
+        with patch.object(m, "prepare_bot", return_value=runtime):
             self.apply()
-        self.assertEqual(unit.read_bytes(), original.replace(b"/venv/bin/", b"/vless-bot-venv/bin/"))
+            self.apply()
+        self.assertIn(str(runtime.parents[1]), unit.read_text())
+        self.assertIn("User=az-hub-bot", unit.read_text())
         self.assertEqual(self.calls.count(("restart", m.BOT)), 1)
 
 

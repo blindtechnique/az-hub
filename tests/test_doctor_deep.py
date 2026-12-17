@@ -66,6 +66,73 @@ class FakeOS:
         return subprocess.CompletedProcess(args, rc, out, "secret-do-not-print")
 
 
+class VlessReport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.doctor = root / "awg-doctor.sh"
+        self.output = root / "output"
+        scripts = ROOT / "overlay/bin"
+        src = (scripts / self.doctor.name).read_text()
+        src = src.replace("/usr/local/bin/az-vless", str(root / "ctl"))
+        src = src.replace("/etc/antizapret-vless/state.json", str(root / "state.json"))
+        self.doctor.write_text(src)
+        (root / "state.json").write_text("{}")
+        helper = "awg-doctor-vless.py"
+        (root / helper).write_bytes((scripts / helper).read_bytes())
+        ctl = root / "ctl"
+        ctl.write_text('#!/bin/sh\n[ "$*" = "doctor --domain example.org" ] || exit 1\n'
+                       'cat "$(dirname "$0")/output"\n')
+        ctl.chmod(0o700)
+
+    def invoke(self, rc):
+        result = subprocess.run(["bash", str(self.doctor), "--json", "--strict", "--vless-only",
+                                 "--vless-domain", "example.org"], capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, rc, result.stderr)
+        self.assertNotIn("do-not-print", result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_timeout_and_service_fallback(self):
+        spec = importlib.util.spec_from_file_location("vless_report", self.doctor.with_name("awg-doctor-vless.py"))
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        probe.STATE = self.doctor.with_name("state.json")
+        probe.STATE.write_text('{"port":0,"xhttp_port":8443}')
+        with patch.object(probe.subprocess, "check_output") as run, \
+                patch.object(probe.subprocess, "run") as systemctl, patch("builtins.print") as output:
+            run.side_effect = subprocess.TimeoutExpired("ctl", 35)
+            probe.check("ctl", "")
+            output.assert_called_once_with("FAIL|Нет ответа за 35 секунд. Повторите az-vless doctor")
+            systemctl.assert_not_called()
+            run.side_effect = subprocess.CalledProcessError(1, "ctl", stderr=b"do-not-print")
+            systemctl.return_value.returncode = 0
+            probe.check("ctl", "example.org")
+            units = [call.args[0][-1] for call in systemctl.call_args_list]
+            self.assertIn("az-vless-xhttp.socket", units)
+            self.assertNotIn("az-vless-entry.socket", units)
+            self.assertTrue(output.call_args.args[0].startswith("FAIL|Проверка с доменом"))
+            self.assertNotIn("do-not-print", str(output.call_args_list))
+
+    def test_domain_and_warp(self):
+        self.output.write_text(json.dumps(dict(port=443, az="10.0.1.0/24", vpn="10.0.2.0/24",
+                                               fake="198.18.0.0/15", dns="udp+tcp", mapping="tcp-ok",
+                                               token="do-not-print", xhttp_port=8443,
+                                               warp=dict(policies=[dict(mode="az", route_and_nat=True)]))))
+        result = self.invoke(0)
+        self.assertEqual(result["problems"], 0)
+        messages = [row["text"] for row in result["checks"] if row["status"] == "OK"]
+        self.assertIn("TCP через Fake IP проверен", messages)
+        self.assertIn("Маршрут и NAT WARP подтверждены · AntiZapret", messages)
+        self.assertTrue(any("8443" in text for text in messages))
+
+    def test_malformed_report_never_leaks_output(self):
+        self.output.write_text('{"port":443,"token":"do-not-print"}')
+        result = self.invoke(1)
+        self.assertEqual(result["problems"], 1)
+        self.assertTrue(result["checks"][-1]["text"].startswith("Не удалось прочитать диагностику VLESS"))
+
+
 class DeepTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -271,6 +338,7 @@ class DeepTest(unittest.TestCase):
         install = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
         doctor = (ROOT / "overlay/bin/awg-doctor.sh").read_text()
         self.assertIn('"$OVERLAY/bin/awg-doctor-deep.py"', install)
+        self.assertIn('"$OVERLAY/bin/awg-doctor-vless.py"', install)
         self.assertIn('python3 "$deep_impl" "$DOC_SVC"', doctor)
         for service in ('vpn', 'vpn3', 'vpn31', 'antizapret', 'antizapret3', 'antizapret31'):
             self.assertIn(f'probe_tunnel {service} ', doctor)

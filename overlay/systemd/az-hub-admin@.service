@@ -1,0 +1,38 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub administrator roles and notifications
+ConditionPathExists=/opt/antizapret-awg/bot.env
+
+[Service]
+StateDirectory=az-hub-audit
+Type=exec
+ExecStartPre=+/usr/bin/touch /run/az-hub-components.lock
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_admin.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+StateDirectory=az-hub-schedules
+StateDirectoryMode=0700
+ReadWritePaths=/run/az-hub /run/az-hub-components.lock /opt/antizapret-awg -/var/lib/az-hub/geo
+# modinfo needs the module index. Keep module loading forbidden.
+BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules
+Environment=AZ_HUB_MODINFO_VIEW=1
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+RuntimeMaxSec=150s
+TasksMax=32
+MemoryMax=384M
+LimitCORE=0

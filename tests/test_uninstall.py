@@ -44,6 +44,19 @@ class Uninstall(unittest.TestCase):
             path.write_text("MODE=parallel\n")
             u.check_awg_mode(hub)
 
+    def test_kernel_hooks_only_owned_scripts(self):
+        etc = self.root / "etc"
+        own, foreign = u.az_kmod.hooks(etc)
+        u.az_kmod.install([own, foreign])
+        foreign.write_text("# local changes")
+        hub = SimpleNamespace(awg=True, reg=self.root/"registry", db=self.root/"stats.db")
+        with patch.multiple(u, SYSTEM=etc/"systemd/system", DEST=self.root/"opt", BIN=self.root/"bin"), \
+                patch.object(u.safe_update.rollback, "targets", return_value=[]):
+            self.plan.tools(hub)
+        self.assertIn(str(own), self.plan.files)
+        self.assertNotIn(str(foreign), self.plan.files)
+        self.assertEqual(foreign.read_text(), "# local changes")
+
     def test_move_only_confirmed_files_and_restore(self):
         template = "awg-quick@.service.d/override.conf"
         data = (ROOT / "overlay/systemd" / template).read_bytes()
@@ -166,6 +179,7 @@ class Uninstall(unittest.TestCase):
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(patch.object(u.os, "geteuid", return_value=0))
             stack.enter_context(patch("az_stock.private_directory"))
+            stack.enter_context(patch("az_stock.password", return_value="demo-passphrase"))
             stack.enter_context(patch.object(u, "STORE", self.root))
             stack.enter_context(patch.object(u, "PENDING", self.root / ".pending"))
             tty = stack.enter_context(patch.object(sys.stdin, "isatty", return_value=True))

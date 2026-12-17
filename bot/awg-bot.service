@@ -1,24 +1,57 @@
 [Unit]
-Description=AntiZapret-AWG Telegram bot
-After=network-online.target antizapret.service
-Wants=network-online.target
+Description=AZ Hub Telegram frontend
+# Run page repair in parallel so polling never waits for the registry lock.
+Wants=network-online.target az-hub-quic-repair.service
+Requires=az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket
+After=network-online.target antizapret.service az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket
 
 [Service]
-Type=simple
-# Токен — это фактически пароль от сервера, а юниты в /etc/systemd/system
-# читаются всеми (права 644). Поэтому все переменные, включая токен, вынесены
-# в отдельный файл с правами 600 — его создаёт установщик.
-#
-# Бот пока работает от root: он дёргает client.sh ванили, правит конфиги в
-# /etc/amnezia/amneziawg и перезапускает юниты. Понижение до отдельного
-# пользователя требует перевода всех этих вызовов на sudo с точечными
-# правилами — это отдельный шаг, чтобы не сломать функциональность.
-EnvironmentFile=/opt/antizapret-awg/bot.env
-ExecStart=/opt/antizapret-awg/venv/bin/python /opt/antizapret-awg/bot/awg_bot.py
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=45
 Restart=always
 RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
+LimitCORE=0
+User=az-hub-bot
+Group=az-hub-bot
+EnvironmentFile=/opt/antizapret-awg/bot.env
+Environment=AZ_HUB_BOT_ISOLATED=1
+# Only immutable code and pinned dependencies are visible inside the namespace.
+BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@SOURCE@:/run/az-hub-frontend
+BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@RUNTIME@:/run/az-hub-frontend/venv
+# Check the private mount inside the namespace. Override any legacy mode in bot.env.
+ExecStartPre=/usr/bin/test -x /run/az-hub-frontend/venv/bin/python
+ExecStart=/usr/bin/env AZ_HUB_BOT_ISOLATED=1 /run/az-hub-frontend/venv/bin/python -IB /run/az-hub-frontend/bot/awg_bot.py
+WorkingDirectory=/run/az-hub-frontend
+StateDirectory=az-hub-bot
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @reboot @swap @module @raw-io @debug
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/opt/antizapret-awg -/opt/antizapret-vless -/etc/antizapret-vless -/etc/az-hub -/etc/openvpn -/etc/wireguard -/etc/amnezia -/run/openvpn-server -/run/systemd/private -/run/dbus -/var/backups/az-hub -/var/lib/az-hub -/var/lib/az-hub-schedules
+TasksMax=64
+MemoryMax=384M
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target

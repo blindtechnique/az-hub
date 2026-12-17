@@ -14,7 +14,7 @@ case "${1:-}" in
     backup|restore) ;;
     *) awk 'NR==1||/^# *SPDX-/{next} /^#/{sub(/^# ?/,"");print;next} {exit}' "$0"; exit 0 ;;
 esac
-if [[ " $* " == *" --encrypt "* || ( "$1" == restore && " $* " == *".enc "* ) ]]; then
+if [[ "$1" == backup || " $* " == *" --encrypt "* || ( "$1" == restore && " $* " == *".enc "* ) ]]; then
     if [[ -z ${BACKUP_PASS:-} && -t 0 ]]; then
         read -rsp "Пароль архива: " BACKUP_PASS || exit 2
         echo >&2

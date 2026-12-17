@@ -411,7 +411,7 @@ class Feed(Response):
                 return self.send_error(404)
             if name == b"page\n":
                 return self.send_page(json.loads(body))
-            if not re.fullmatch(rb"[A-Za-z0-9_.@-]+\.(?:conf|ovpn|vpn)\n", name):
+            if not re.fullmatch(rb"[A-Za-z0-9_.@-]+(?:\.(?:conf|ovpn|vpn)|-mikrotik-routes\.txt)\n", name):
                 return self.send_error(404)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")

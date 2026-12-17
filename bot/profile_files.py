@@ -114,8 +114,76 @@ class ProfileDelivery:
     client_dir: str
     vanilla_dir: str
     ovpn_dir: str
+    services: dict | None = None
 
-    async def send_awg_files(self, chat: int, svc: str, name: str):
+    async def send_created_files(self, chat, svc, name, files):
+        """Send a verified delivery payload using only private temporary files."""
+        import base64
+        from vless_delivery import qr_png
+        for item in files:
+            if not self.is_admin(chat):
+                return
+            mode, fmt = item["mode"], item["fmt"]
+            label = {"az":"AntiZapret", "vpn":"Полный VPN"}[mode]
+            with tempfile.TemporaryDirectory() as tmp:
+                if fmt == "routes":
+                    path = Path(tmp, f"az-wg-{name}-mikrotik-routes.txt")
+                    path.write_text(item["text"], encoding="ascii")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=(
+                        f"📡 {name} · MikroTik · маршруты WireGuard AntiZapret\n"
+                        "Перед импортом проверьте шлюз, существующие маршруты и пересечения с LAN."))
+                    continue
+                mobile = bool(item.get("mobile"))
+                suffix = ("-keenetic" if item.get("routerWG") else "-keenetic-udp" if item.get("keenetic")
+                          else "-mobile" if mobile else "")
+                if item.get("vendor"):
+                    suffix = "-" + item["vendor"] + ("-udp" if fmt == "ovpn" else "")
+                path = Path(tmp, f"{mode}-{name}{suffix}" + (".ovpn" if fmt == "ovpn" else f"-{fmt}.conf"))
+                path.write_bytes(item["text"].encode())
+                if item.get("vendor"):
+                    proto = {"wg": "WireGuard", "ovpn": "OpenVPN UDP"}.get(fmt, "AWG "+item["version"])
+                    caption = (f"📡 {name} · {proto} · {label}\n{item['routerName']} · {item['firmware']}"
+                               "\nКлюч общий с исходным профилем. Используйте один экземпляр за раз.")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=caption)
+                    continue
+                if item.get("routerWG"):
+                    proto = "WireGuard" if fmt == "wg" else "AWG " + item["routerWG"]
+                    caption = (f"📡 {name} · {proto} · {label}\nKeenetic / Netcraze · {item['firmware']}"
+                               "\nИмпортируйте в WireGuard. Проверьте DNS и маршруты из AllowedIPs."
+                               "\nКлюч общий с исходным профилем. Используйте один экземпляр за раз.")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=caption)
+                    continue
+                if fmt in ("wg", "ovpn"):
+                    proto = "WireGuard" if fmt == "wg" else "OpenVPN"
+                    caption = f"📄 {name} · {proto} · {label}"
+                    if item.get("keenetic"):
+                        caption += (" · Keenetic / Netcraze UDP\nВключите получение маршрутов. DNS на роутере — 1.1.1.1 и 8.8.8.8."
+                                    "\nКлюч общий с исходным профилем. Используйте один экземпляр за раз.")
+                    await self.bot.send_document(chat, FSInputFile(path), caption=caption)
+                    continue
+                qr, vpn = Path(tmp, "profile.png"), Path(tmp, "profile.vpn")
+                if item.get("uri"):
+                    vpn.write_text(item["uri"], encoding="ascii")
+                try:
+                    qr.write_bytes(base64.b64decode(item["qr"], validate=True) if item.get("qr") else
+                                   await asyncio.to_thread(qr_png, item["text"]))
+                except (ImportError, ValueError):
+                    pass
+                if fmt == "awg":
+                    await self.send_snapshot(chat, svc, name, str(path), str(qr), str(vpn),
+                                             mobile=mobile, unchanged=item.get("unchanged", False))
+                    continue
+                await self.bot.send_document(chat, FSInputFile(path), caption=f"📄 {name} · AmneziaWG 1.5 · {label}")
+                if qr.exists():
+                    await self.bot.send_photo(chat, FSInputFile(qr), caption=f"📱 {name} · {label} · QR для AmneziaWG")
+                else:
+                    await self.bot.send_message(chat, f"ℹ️ {label} · Для импорта используйте файл .conf.")
+                uri = item.get("uri", "")
+                for start in range(0, len(uri), 3800):
+                    await self.bot.send_message(chat, f"{name} · {label} · AmneziaVPN\n<code>{html.escape(uri[start:start+3800])}</code>",
+                                                parse_mode="HTML")
+
+    async def send_awg_files(self, chat: int, svc: str, name: str, *, mobile=False):
         # Use one private snapshot throughout asynchronous delivery. Historical
         # QR paths can be ambiguous even when the original .conf is correct.
         original = Path(self.client_dir) / svc / f"{svc}-{name}-am.conf"
@@ -123,14 +191,18 @@ class ProfileDelivery:
             await self.bot.send_message(chat, "Конфиг клиента не найден. Обновите список.")
             return False
         with tempfile.TemporaryDirectory() as tmp:
-            base = os.path.join(tmp, f"{svc}-{name}")
+            base = os.path.join(tmp, f"{svc}-{name}" + ("-mobile" if mobile else ""))
             conf = base + "-am.conf"
-            rc, _, _ = await asyncio.to_thread(self.run, [sys.executable, self.exporter, original.as_posix(), "--name", f"{svc}-{name}",
-                            "--outdir", tmp, "--snapshot"])
+            cmd = [sys.executable, self.exporter, original.as_posix(), "--name", f"{svc}-{name}",
+                   "--outdir", tmp, "--snapshot"]
+            if mobile:
+                cmd.append("--mobile")
+            rc, out, _ = await asyncio.to_thread(self.run, cmd)
             if rc or not os.path.isfile(conf) or not os.path.isfile(base + ".vpn"):
                 await self.bot.send_message(chat, "Не удалось проверить экспорт. Запустите awg-client repair-exports.")
                 return False
-            await self.send_snapshot(chat, svc, name, conf, base + ".conf.png", base + ".vpn")
+            await self.send_snapshot(chat, svc, name, conf, base + ".conf.png", base + ".vpn",
+                                     mobile=mobile, unchanged=mobile and "MTU_UNCHANGED" in out)
 
     async def send_qr_series(self, chat, uri, name):
         try:
@@ -147,9 +219,14 @@ class ProfileDelivery:
                 image = Path(tmp) / f"amnezia-{i}.png"
                 await asyncio.to_thread(save_part, part, image)
                 await self.bot.send_photo(chat, FSInputFile(image),
-                                     caption=f"{name} · AmneziaVPN · QR {i}/{len(parts)}. Сканируй по порядку в одном сеансе.")
+                                     caption=f"{name} · AmneziaVPN · QR {i}/{len(parts)}. Сканируйте по порядку в одном сеансе.")
 
-    async def send_snapshot(self, chat, svc, name, conf, qr, vpn):
+    async def send_snapshot(self, chat, svc, name, conf, qr, vpn, *, mobile=False, unchanged=False):
+        note = ""
+        if mobile:
+            name += " · Мобильный"
+            note = ("\nMTU уже 1280 или ниже. Повторный импорт не нужен." if unchanged else
+                    "\nMTU 1280. Ключ общий. Включайте только один из двух профилей.")
         if os.path.exists(conf):
             with open(conf, encoding="utf-8") as stream:
                 markers = {line.strip() for line in stream if line.lstrip().startswith("# awg-client-preset")}
@@ -157,7 +234,8 @@ class ProfileDelivery:
                                if "# awg-client-preset = " + key in markers), " · Стандартный")
             await self.bot.send_document(
                 chat, FSInputFile(conf, filename=f"{name}.conf"),
-                caption=f"📄 {svc}/{name} — AmneziaWG" + preset + endpoint_note(conf)
+                caption=f"📄 {name} · {(self.services or {}).get(svc, 'AmneziaWG')}" + preset + endpoint_note(conf)
+                        + note
                         + (profile_note(conf) if svc_is_v3(svc) else ""))
         # getsize > 0 — страховка от битого нулевого PNG: send_photo на пустом файле
         # роняет хендлер целиком, и пользователь остаётся с «⏳ Создаю…» навсегда.
@@ -168,7 +246,7 @@ class ProfileDelivery:
             original = os.path.isfile(conf) and os.path.getsize(conf) > 2953
             try:
                 await self.bot.send_photo(chat, FSInputFile(qr),
-                                     caption=f"{name} · 📱 QR — отсканируй в приложении AmneziaWG")
+                                     caption=f"📱 {name} · QR для AmneziaWG")
             except TelegramBadRequest:
                 original = True
             if original:
@@ -182,13 +260,13 @@ class ProfileDelivery:
         else:
             # Молча пропасть QR не должен: экспортёр теперь не падает на слишком
             # длинном конфиге, а просто не делает картинку — объясняем, что дальше.
-            await self.bot.send_message(chat, "Для AmneziaWG импортируй файл .conf. Одиночный QR создать не удалось.")
+            await self.bot.send_message(chat, "Для AmneziaWG импортируйте файл .conf. Одиночный QR создать не удалось.")
         if os.path.exists(vpn):
             with open(vpn, encoding="utf-8") as stream:
                 uri = stream.read().strip()
             if len(uri) + len(name) + 13 > 4096:
                 await self.bot.send_document(chat, FSInputFile(vpn, filename=f"{name}-vpn.txt"),
-                                        caption=f"{name} · 🔗 Скопируй ссылку vpn:// целиком из файла в AmneziaVPN.")
+                                        caption=f"{name} · 🔗 Скопируйте ссылку vpn:// целиком из файла в AmneziaVPN.")
             else:
                 await self.bot.send_message(chat, f"{html.escape(name)} · AmneziaVPN\n<code>{html.escape(uri)}</code>", parse_mode="HTML")
             if not native_qr and os.path.isfile(conf):
@@ -230,7 +308,7 @@ class ProfileDelivery:
                             path = Path(tmp, f"{mode}-{vanilla_file_base(name)}-wg.conf")
                             path.write_bytes(text.encode())
                             await self.bot.send_document(chat, FSInputFile(path),
-                                                    caption=f"{name} · WireGuard · {label}", protect_content=False)
+                                                    caption=f"📄 {name} · WireGuard · {label}", protect_content=False)
                 await self._deliver_vanilla_wg(chat, name)
 
     async def _deliver_vanilla_wg(self, chat: int, name: str):
@@ -253,20 +331,19 @@ class ProfileDelivery:
             confs = _find_all()
 
         sent = 0
-        for svc, label in (("antizapret", "AntiZapret (split)"), ("vpn", "Полный VPN")):
+        for svc, label in (("antizapret", "AntiZapret"), ("vpn", "Полный VPN")):
             conf = confs.get(svc)
             if not conf:
                 continue
             sent += 1
             await self.bot.send_document(chat, FSInputFile(conf, filename=os.path.basename(conf)),
-                                    caption=f"📄 {name} · {label} · AmneziaWG 1.5")
+                                    caption=f"📄 {name} · AmneziaWG 1.5 · {label}")
             # сгенерировать QR (.png) и vpn:// (.vpn + -vpn.png) рядом с конфигом
             base = os.path.splitext(conf)[0]                 # …/svc-name-(host)-am
             qr = base + ".conf.png"
             rc, elog, uri = await bot_jobs.finish_in_thread(self.run_export, conf, os.path.basename(base), os.path.dirname(conf))
             if rc != 0 and not os.path.exists(qr) and uri is None:
-                hint = ("нет модуля QR — выполните: "
-                        "<code>/opt/antizapret-awg/venv/bin/pip install segno</code>"
+                hint = ("Проверьте окружение бота и повторите установку через AZ Hub."
                         if "ModuleNotFoundError" in elog or "ImportError" in elog else "")
                 await self.bot.send_message(
                     chat, f"⚠️ {label}: QR/URI не сгенерированы. {hint}\n"
@@ -278,7 +355,7 @@ class ProfileDelivery:
             else:
                 await self.bot.send_message(
                     chat, f"ℹ️ {label}: QR не сгенерирован — конфиг не влезает в "
-                          f"QR-код. Используй файл .conf или ссылку vpn:// ниже.")
+                          f"QR-код. Используйте файл .conf или ссылку vpn:// ниже.")
             if uri is not None:
                 for chunk in (uri[i:i + 3800] for i in range(0, len(uri), 3800)):
                     await self.bot.send_message(chat, f"{html.escape(name)} · {html.escape(label)} · AmneziaVPN\n<code>{html.escape(chunk)}</code>",
@@ -297,7 +374,7 @@ class ProfileDelivery:
 
     async def send_ovpn_files(self, chat: int, name: str):
         sent = 0
-        for sub, label in (("antizapret", "split-routing"), ("vpn", "полный туннель")):
+        for sub, label in (("antizapret", "AntiZapret"), ("vpn", "Полный VPN")):
             conf = find_vanilla_file(self.ovpn_dir, sub, name, ".ovpn")
             if conf:
                 await self.bot.send_document(chat, FSInputFile(conf, filename=os.path.basename(conf)),

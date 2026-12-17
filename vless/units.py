@@ -102,6 +102,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindReadOnlyPaths=-/root/antizapret/client/wireguard -/root/antizapret/client/amneziawg -/root/antizapret/client/openvpn
+BindReadOnlyPaths=-/root/antizapret/setup -/root/antizapret/result/mikrotik-wireguard-routes.txt -/root/antizapret/result/tp-link-openvpn-routes.txt
 PrivateTmp=yes
 RuntimeMaxSec=10
 """,

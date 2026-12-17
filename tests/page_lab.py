@@ -127,9 +127,12 @@ esac
                 return sp.check_output(["curl","-qsS","--resolve","page.test:443:127.0.0.1",
                                         "-w","%{http_code}","https://page.test"+path])
             original = get()
-            assert original.endswith(b"200") and get("/connect/invalid").endswith(b"404")
+            assert original.endswith(b"200")
+            missing = (p.APP/"public-404.html").read_bytes() + b"404"
+            for url in ("/connect/invalid", "/missing", "/read/unknown", "/?invalid"):
+                assert get(url) == missing, url
             run(*cli,"--off")
-            assert get().endswith(b"404")
+            assert get().endswith(b"404") and get("/missing") != missing
             run(*cli,"--on")
             assert get() == original
             run(*cmd,"--yes")

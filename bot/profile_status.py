@@ -1,18 +1,10 @@
 """Live profile status for client cards and detailed OpenVPN statistics."""
 import asyncio
 import html
-import time
+from message_format import presence as status_text, traffic, utc
 
 import bot_jobs
-
-
-def human_bytes(n: int) -> str:
-    f = float(n)
-    for u in ("B", "KB", "MB", "GB", "TB"):
-        if f < 1024 or u == "TB":
-            return f"{int(f)}B" if u == "B" else f"{f:.1f}{u}"
-        f /= 1024
-    return f"{f:.1f}TB"
+import registry_reader
 
 
 def ovpn_snapshot():
@@ -39,26 +31,44 @@ async def ovpn_sessions(name):
 
 
 async def ovpn_status(name: str) -> str:
-    sessions = await ovpn_sessions(name)
-    name = html.escape(name)
-    if sessions is None:
-        return "OpenVPN · статус недоступен"
-    if not sessions:
-        return (f"📄 <b>{name}</b> · OpenVPN ⚪️ офлайн\n"
-                "Активных сессий нет. Накопленный трафик доступен в карточке клиента.")
-    total_rx = sum(row[3] for row in sessions)
-    total_tx = sum(row[4] for row in sessions)
-    out = [f"📄 <b>{name}</b> · OpenVPN 🟢 онлайн",
-           f"Трафик сессий: ↓{human_bytes(total_rx)} ↑{human_bytes(total_tx)}", ""]
-    for tunnel, ip, since, rx, tx in sessions:
+    if registry_reader.enabled():
+        try:
+            info = await registry_reader.profile("ovpn", name)
+        except (OSError, ValueError, KeyError, TypeError, asyncio.TimeoutError):
+            info = {}
+        if info.get("online") is None:
+            return "⚪ Статус OpenVPN недоступен"
+        if not info["online"]:
+            return status_text(False)
+        sessions = info["sessions"]
+        count = info["session_count"]
+        down, up = info["session_down"], info["session_up"]
+    else:
+        sessions = await ovpn_sessions(name)
+        if sessions is None:
+            return "⚪ Статус OpenVPN недоступен"
+        if not sessions:
+            return status_text(False)
+        count = len(sessions)
+        down = sum(row[3] for row in sessions)
+        up = sum(row[4] for row in sessions)
+    out = [status_text(True), f"Активные сессии    {traffic(down, up)}"]
+    visible = sessions[:8]
+    for tunnel, ip, since, received, sent in visible:
         if since.isdecimal() and len(since) <= 10:
-            since = time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(int(since)))
-        out.append(f"🔌 {html.escape(tunnel)} · <code>{html.escape(ip)}</code> · с {html.escape(since)}\n"
-                   f"    ↓{human_bytes(rx)} ↑{human_bytes(tx)}")
+            since = utc(int(since))
+        out.append(f"🔌 {html.escape(tunnel[:45])} · <code>{html.escape(ip[:64])}</code> · с {html.escape(since[:40])}")
+        if count > 1:
+            out.append(traffic(received, sent))
+    if len(visible) < count:
+        out.append(f"Показано сессий · {len(visible)} из {count}")
     return "\n".join(out)
 
 
 async def presence(row, info, vl_call):
+    if registry_reader.enabled():
+        # Isolated callers supply preloaded data via card_statuses or device_presence.
+        return registry_reader.status(row, info, {})
     addresses = list(info.get("recent", []))
     online = info.get("online")
     if row["service"] == "vless" and row["name"]:
@@ -83,6 +93,9 @@ async def presence(row, info, vl_call):
 
 async def card_statuses(card, card_presence, timeout):
     traffic = card.get("traffic", {})
+    if registry_reader.enabled():
+        live = await registry_reader.indicators(card)
+        return [registry_reader.status(p, traffic.get(p["ref"], {}), live) for p in card["profiles"]]
     slots = asyncio.Semaphore(3)
 
     async def presence(row):

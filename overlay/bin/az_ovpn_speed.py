@@ -62,7 +62,7 @@ if msg[3] and msg[4] and msg[5] == addr:
     ident = hashlib.sha256(f"{msg[3]}/{number}".encode()).hexdigest()
     sys.exit(int((root / ("limited-" + ident)).exists()))
 """
-LISTENER = f"""[Unit]
+OLD_LISTENER = f"""[Unit]
 Description=AZ Hub OpenVPN address events
 [Socket]
 ListenStream={SOCKET}
@@ -74,7 +74,14 @@ RemoveOnStop=yes
 [Install]
 WantedBy=sockets.target
 """
-WORKER = f"""[Unit]
+# OpenVPN drops privileges to nobody. Give only that UID permission to
+# connect, never ownership of the socket or access for all of nogroup.
+LISTENER = OLD_LISTENER.replace("SocketUser=nobody", f"""SocketUser=root
+StandardInput=data
+StandardInputText=a {SOCKET} - - - - u:nobody:-w-
+ExecStartPost=/usr/bin/systemd-tmpfiles --create -
+ExecStartPost=/usr/bin/setpriv --reuid=nobody --regid=nogroup --clear-groups /usr/bin/test -w {SOCKET}""")
+_WORKER_BASE = f"""[Unit]
 Description=AZ Hub OpenVPN speed event
 [Service]
 ExecStart=/usr/bin/python3 -IB {BASE}/az_ovpn_speed.py
@@ -85,8 +92,23 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/run
+"""
+OLD_WORKER = _WORKER_BASE + """ReadWritePaths=/run
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+RuntimeMaxSec=8
+"""
+# Queue ownership is shared with the reconciler and must survive an event process.
+WORKER = _WORKER_BASE + """RuntimeDirectory=az-hub/speed
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/az-hub-ovpn-speed
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+LimitCORE=0
+CapabilityBoundingSet=CAP_NET_ADMIN
 RuntimeMaxSec=8
 """
 
@@ -174,15 +196,19 @@ def old_hook(path):
             "cf24c32b182ad261294abf2d0f5f129559d50fd79bdff05eaf4d8655556477bf")
 
 
-def write_hook(body):
+def write_managed(path, body):
     import tempfile
-    with tempfile.NamedTemporaryFile(dir=HOOK.parent, delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(body)
-        os.fchmod(tmp.fileno(), 0o755)
+        os.fchmod(tmp.fileno(), 0o755 if path == HOOK else 0o644)
     try:
-        os.replace(tmp.name, HOOK)
+        os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def write_hook(body):
+    write_managed(HOOK, body)
 
 
 def configure(action, *, quiet=False):
@@ -210,12 +236,30 @@ def configure(action, *, quiet=False):
             if path.read_text() not in [override(p) for p in PROGRAMS]:
                 raise ValueError("Чужая настройка " + str(path))
             files[path] = path.read_text()
+    listener = SYSTEM / (UNIT + ".socket")
+    worker = SYSTEM / (UNIT + "@.service")
+    upgrade_worker = worker.is_file() and not worker.is_symlink() and worker.read_text() == OLD_WORKER
+    migrate = listener.is_file() and not listener.is_symlink() and listener.read_text() == OLD_LISTENER
     for path, body in files.items():
-        if path.is_symlink() or path.parent.is_symlink() or (path.exists() and
-                (path.stat().st_uid or path.stat().st_mode & 0o022 or (path.read_text() != body and not old_hook(path)))):
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("Чужая настройка " + str(path))
+        if not path.exists():
+            continue
+        known = (path.read_text() == body or old_hook(path) or (migrate and path == listener)
+                 or (upgrade_worker and path == worker))
+        if path.stat().st_uid or path.stat().st_mode & 0o022 or not known:
             raise ValueError("Чужая настройка " + str(path))
     if action == "enable":
         created = []
+        replaced = False
+        worker_replaced = False
+        unit = UNIT + ".socket"
+        if migrate:
+            def check_state(query):
+                return subprocess.run(["systemctl", query, "--quiet", unit], timeout=10,
+                                      capture_output=True).returncode == 0
+            was_active = check_state("is-active")
+            was_enabled = check_state("is-enabled")
         previous = HOOK.read_bytes() if old_hook(HOOK) else None
         try:
             for path, body in files.items():
@@ -228,16 +272,33 @@ def configure(action, *, quiet=False):
                     os.fchmod(f.fileno(), 0o755 if path == HOOK else 0o644)
             if previous is not None:
                 write_hook(CLIENT.encode())
+            if upgrade_worker:
+                write_managed(worker, WORKER.encode())
+                worker_replaced = True
+            if migrate:
+                write_managed(listener, LISTENER.encode())
+                replaced = True
             systemctl("daemon-reload")
             for dev in devs:
                 text = subprocess.check_output(["systemctl", "show", "openvpn-server@"+dev,
                                                 "-p", "ExecStart", "--value"], timeout=4, text=True)
                 if f" --config {dev}.conf --learn-address {HOOK} ;" not in text:
                     raise ValueError("Другие настройки изменяют запуск OpenVPN " + dev)
+            if replaced:
+                systemctl("try-restart", UNIT+".socket")
             systemctl("enable", "--now", UNIT+".socket")
         except Exception:
             if previous is not None:
                 write_hook(previous)
+            if worker_replaced:
+                write_managed(worker, OLD_WORKER.encode())
+                systemctl("daemon-reload")
+            if replaced:
+                write_managed(listener, OLD_LISTENER.encode())
+                systemctl("daemon-reload")
+                if not was_enabled:
+                    systemctl("disable", unit)
+                systemctl("restart" if was_active else "stop", unit)
             if SYSTEM/(UNIT+".socket") in created:
                 subprocess.run(["systemctl", "disable", "--now", UNIT+".socket"], timeout=15, capture_output=True)
             for path in reversed(created):
@@ -453,7 +514,8 @@ def event(peer, dev, action, address, name, number, assigned):
         changed.add(guard.read_text())
     if not changed:
         return True
-    failed = queues.sync(groups, cards, interfaces, only=changed)
+    failed = queues.sync(groups, cards, interfaces, only=changed,
+                         lease=(dev, ix, address, data["owners"].get(address)))
     if guard.exists():
         card = cards.get(guard.read_text(), {})
         return any(r["source"] == "openvpn" and r["certificate_record"] == "V"

@@ -115,6 +115,30 @@ class Inventory(unittest.TestCase):
                     send.assert_awaited_once()
         asyncio.run(exercise())
 
+    def test_page_scope_choices_are_per_profile_and_skip_redundant_controls(self):
+        opts = dict(shared=True, current=["alex · VLESS · Полный VPN"], visible=[],
+                    options={"a":"alex · AZ","b":"alex · VPN","c":"alex · AWG","d":"second · AZ"},
+                    vless_groups=[["a","b"]], awg_options=["c"], awg_allowed={"c":["amnezia"]})
+        async def exercise():
+            with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(return_value=opts)) as call,
+                  patch.object(bot, "show", AsyncMock()) as show):
+                buttons, data, click, _ = self.navigation(show)
+                text = await click("hub:sharing:id")
+                self.assertNotIn("Полный VPN", text)
+                self.assertNotIn("Отправить ссылку и QR", buttons)
+                self.assertIn("Отозвать общую ссылку", buttons)
+                await click(buttons["Выбрать протоколы для страницы"])
+                for key in ("a", "c", "d", "b"):
+                    await click("hub:toggle:id:" + key)
+                self.assertEqual(data["share_selection"][1], ["c", "d", "b"])
+                self.assertFalse(any(v.startswith("hub:awgapps:") for v in buttons.values()))
+                del opts["options"]["b"]
+                text = await click(buttons["Проверить выбор · 3"])
+                self.assertIn("Профили изменились", text)
+                self.assertTrue(all(entry.args[0] == "options" for entry in call.await_args_list))
+        asyncio.run(exercise())
+
     def test_shared_page_selection_and_delivery(self):
         async def exercise():
             state = AsyncMock()
@@ -244,9 +268,14 @@ class Inventory(unittest.TestCase):
 
                 buttons = await click("sharing:" + key)
                 buttons = await click(buttons["Выбрать протоколы для страницы"])
+                self.assertEqual(buttons["⬅️ Назад"], "hub:sharing:" + key)
                 self.assertEqual(sum(v.startswith("hub:toggle:") for v in buttons.values()), 2)
                 self.assertFalse(any("Полный VPN" in label for label in buttons))
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
+                self.assertIn("для этой ссылки", display.await_args.args[1])
+                buttons = await click(next(v for v in buttons.values() if v.endswith(":amnezia")))
+                self.assertIn("для роутера", display.await_args.args[1])
+                buttons = await click(next(v for v in buttons.values() if v.endswith(":both")))
                 buttons = await click(buttons["Проверить выбор · 1"])
                 self.assertIn("🔗 Сохранить прежнюю ссылку", buttons)
                 buttons = await click(buttons["🔄 Создать новую ссылку"])
@@ -278,8 +307,10 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(conf.read_text(), raw)
                 buttons = await click("choose:" + key)
                 buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
-                self.assertIn("AmneziaVPN", buttons)
-                self.assertNotIn("AmneziaWG", buttons)
+                # Only one representation remains. Name it without a redundant picker.
+                self.assertIn("Приложения AWG · AmneziaVPN", display.await_args.args[1])
+                self.assertNotIn("AmneziaWG", display.await_args.args[1])
+                self.assertFalse(any(action.startswith("hub:awgapps:") for action in buttons.values()))
                 buttons = await click(buttons["Проверить выбор · 1"])
                 buttons = await click(buttons["🔗 Сохранить прежнюю ссылку"])
                 self.assertIn("Все, у кого есть прежняя ссылка", display.await_args.args[1])
@@ -910,11 +941,11 @@ class Inventory(unittest.TestCase):
             for i, (service, label, mode) in enumerate(
                 (s, l, m) for s, l in (("vanilla","WG"), ("antizapret","AWG 2.0"), ("antizapret3","AWG 3.1"))
                 for m in ("AntiZapret","VPN"))]
-        profiles.extend([dict(name="alex",service="ovpn",label="OpenVPN",ref="6"*32,expires="361211000000Z"),
+        profiles.extend([dict(name="alex",service="ovpn",label="OpenVPN",ref="6"*32,expires="361211000000Z", certificate_record="V"),
                          dict(name="alex",service="vless",label="VLESS",ref="7"*32,expires=end),
                          dict(name="azd1",service="vless",label="VLESS",ref="8"*32,expires=end,device="d")])
         card = dict(self.call("show",key), profiles=profiles, names=["alex"], name="alex", mode_access=True,
-                    devices={"d": {"label":"Phone"}}, access={"until": end, "disabled_modes":["vpn"]},
+                    devices={"d": {"label":"Phone", "refs":["8"*32]}}, access={"until": end, "disabled_modes":["vpn"]},
                     delete_at=end+259200)
         current = card_actions(card, page_available=True)
         future = card_actions(card, page_available=True, speed_action="speed:demo")
@@ -941,6 +972,27 @@ class Inventory(unittest.TestCase):
                 self.assertIn("⚪ Phone · VLESS",buttons)
                 self.assertIn("⏸ AmneziaWG 3.1 · Полный VPN",buttons)
                 self.assertEqual(list(buttons)[-2:],["➕ Добавить протокол","⬅️ Назад"])
+                with (patch.object(bot.profile_status, "ovpn_status", AsyncMock(return_value="live")),
+                      patch.object(bot, "stats", return_value="history")):
+                    for label in ("⚪ OpenVPN", "⏸ AmneziaWG 3.1 · Полный VPN"):
+                        profile = buttons[label]
+                        await click(profile)
+                        await click(buttons["ℹ️ Информация"])
+                        await click(buttons["🔄 Обновить"])
+                        self.assertEqual(buttons["⬅️ Назад"], profile)
+                        await click(buttons["⬅️ Назад"])
+                        self.assertEqual(buttons["⬅️ Назад"], "hub:protocols:" + key)
+                        await click(buttons["⬅️ Назад"])
+                with (patch.object(bot, "vl_call", AsyncMock(return_value={"azd1": 0})),
+                      patch.object(bot, "stats", return_value="history")):
+                    await click(buttons["⚪ Phone · VLESS"])
+                    self.assertEqual(buttons["⬅️ Назад"], "hub:protocols:" + key)
+                    await click("hub:phone:" + key + ":d")
+                    await click(buttons["VLESS"])
+                    self.assertEqual(buttons["⬅️ Назад"], "hub:phone:" + key + ":d")
+                    await click(buttons["⬅️ Назад"])
+                    self.assertIn("Включить HWID", buttons)
+                await click("hub:protocols:" + key)
                 await click(buttons["⚪ OpenVPN"])
                 self.assertEqual(buttons["⬅️ Назад"],"hub:protocols:"+key)
                 await click(buttons["⬅️ Назад"])
@@ -1090,31 +1142,149 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(stats.geoip("1.1.1.1")["city"], "")
                 lookup.assert_called_once()
 
-    def test_geo_bad_second_download_preserves_pair(self):
-        import hashlib
+    def geo_source(self):
+        import gzip
         from unittest.mock import MagicMock
-        assets = [dict(name=n, size=len(n), digest="sha256:"+hashlib.sha256(n.encode()).hexdigest(),
-                       browser_download_url="https://github.com/P3TERX/GeoLite.mmdb/releases/download/example/"+n)
-                  for n in az_geo.FILES]
+        self.enterContext(patch.dict(os.environ, AZ_GEO_LOOKUP="1"))
+        self.enterContext(patch.object(az_geo, "CONFIG", self.root))
+        self.enterContext(patch.object(az_geo, "DATA", self.root/"db"))
+        clock = self.enterContext(patch.object(az_geo, "time", wraps=time))
+        clock.gmtime.side_effect = lambda *args: time.gmtime(*args or (1736899200,))
         def fetch(url, timeout):
-            if url == az_geo.RELEASE:
-                return io.BytesIO(json.dumps(dict(assets=assets)).encode())
-            return io.BytesIO(url.split("/")[-1].encode())
+            self.assertRegex(url, r"^https://download\.db-ip\.com/free/dbip-(city|asn)-lite-\d{4}-\d{2}\.mmdb\.gz$")
+            return io.BytesIO(gzip.compress(url.encode()))
         def reader(path):
             ctx = MagicMock()
-            ctx.__enter__.return_value.metadata.return_value.database_type = Path(path).stem
+            db = ctx.__enter__.return_value
+            kind = Path(path).stem.split("-")[1]
+            raw = Path(path).read_text()
+            db.metadata.return_value.database_type = ("DBIP-City-Lite" if kind=="City" else
+                                                       "DBIP-ASN-Lite (compat=GeoLite2-ASN)")
+            db.metadata.return_value.build_epoch = 1735689600 if "2025-01" in raw else 1733011200
+            db.get.return_value = (dict(country={}, city={"names":{"ru":"Город"}}) if kind=="City" else
+                                   dict(autonomous_system_number=1, autonomous_system_organization="Оператор"))
             return ctx
-        with patch.dict(os.environ,AZ_GEO_LOOKUP="1"), patch.object(az_geo,"CONFIG",self.root), \
-                patch.object(az_geo,"DATA",self.root/"db"), patch.object(az_geo,"get",side_effect=fetch), \
-                patch.object(az_geo,"reader",return_value=SimpleNamespace(open_database=reader)):
-            az_geo.update()
-            previous = az_geo.generation()
-            assets[1]["digest"] = "sha256:" + "0"*64
-            with self.assertRaisesRegex(ValueError,"SHA256"):
+        mm = SimpleNamespace(open_database=reader)
+        self.enterContext(patch.object(az_geo, "reader", return_value=mm))
+        return self.enterContext(patch.object(az_geo, "get", side_effect=fetch)), mm
+
+    def test_geo_bad_second_download_preserves_pair(self):
+        import gzip
+        source, _ = self.geo_source()
+        az_geo.update()
+        previous = az_geo.generation()
+        checked = az_geo.stamp("checked")
+        files = self.snapshot()
+        fetch = source.side_effect
+        for broken in (b"not gzip", gzip.compress(b"partial")[:-3], gzip.compress(b"2024-12")):
+            def bad(url, timeout):
+                return io.BytesIO(broken) if "asn-" in url else fetch(url, timeout)
+            source.side_effect = bad
+            with patch.object(az_geo, "already_installed", return_value=False), \
+                    self.assertRaises((ValueError, EOFError, OSError)):
                 az_geo.update()
-            self.assertEqual(az_geo.generation(),previous)
-            for name in az_geo.FILES:
-                self.assertEqual((previous/name).read_text(),name)
+            self.assertEqual(az_geo.generation(), previous)
+            self.assertEqual(az_geo.stamp("checked"), checked)
+            self.assertEqual(list(az_geo.DATA.glob("db-*")), [previous])
+            for n in az_geo.FILES:
+                self.assertEqual((previous/n).read_bytes(), files[previous/n][0])
+            self.assertEqual(az_geo.lookup("8.8.8.8")["city"], "Город")
+
+    def test_geo_monthly_pair_skips_download_and_repairs_corruption(self):
+        source, _ = self.geo_source()
+        az_geo.update()
+        self.assertIn("DB-IP Lite · 2025-01", az_geo.status())
+        self.assertEqual(az_geo.lookup("1.1.1.1")["isp"], "Оператор")
+        previous = az_geo.generation()
+        az_geo.update()
+        self.assertEqual(source.call_count, 2)
+        (previous/az_geo.FILES[0]).write_bytes(b"corrupted")
+        az_geo.update()
+        self.assertNotEqual(previous, az_geo.generation())
+        self.assertEqual(source.call_count, 4)
+
+    def test_geo_first_month_404_only_retries_complete_previous_release(self):
+        source, _ = self.geo_source()
+        fetch = source.side_effect
+        def not_yet(url, timeout):
+            if "asn-lite-2025-01" in url:
+                raise az_geo.urllib.error.HTTPError(url, 404, "pending", {}, None)
+            return fetch(url, timeout)
+        source.side_effect = not_yet
+        az_geo.update()
+        old = az_geo.generation()
+        self.assertEqual(az_geo.installed_month(old), "2024-12")
+        self.assertTrue(all(b"2024-12" in (old/name).read_bytes() for name in az_geo.FILES))
+        with self.assertRaises(az_geo.urllib.error.HTTPError):
+            az_geo.update()
+        self.assertEqual(old, az_geo.generation())
+        source.side_effect = fetch
+        az_geo.update()
+        self.assertEqual(az_geo.installed_month(az_geo.generation()), "2025-01")
+
+    def test_geo_rejects_bad_type_empty_lookup_or_oversized_content(self):
+        _, mm = self.geo_source()
+        original = mm.open_database
+        for problem in ("type", "empty", "limit"):
+            def invalid(path):
+                ctx = original(path)
+                db = ctx.__enter__.return_value
+                if problem == "type":
+                    db.metadata.return_value.database_type = "GeoLite2-City"
+                elif problem == "empty":
+                    db.get.return_value = None
+                return ctx
+            with patch.object(mm, "open_database", side_effect=invalid), \
+                    patch.object(az_geo, "MAX_BYTES", 1 if problem=="limit" else 512), \
+                    self.assertRaises(ValueError):
+                az_geo.update()
+            self.assertFalse((az_geo.DATA/"current").exists())
+
+    def test_geo_change_of_mode_and_disk_full_before_commit(self):
+        self.geo_source()
+        az_geo.update()
+        old = az_geo.generation()
+        write = az_geo.write
+        for error in ("space", "disabled"):
+            def intercept(path, value):
+                if error == "space" and path.name=="current":
+                    raise OSError("no space")
+                if error == "disabled" and path.name=="release":
+                    write(az_geo.CONFIG/"geo-mode", "off")
+                write(path, value)
+            with patch.object(az_geo, "already_installed", return_value=False), \
+                    patch.object(az_geo, "write", side_effect=intercept), self.assertRaises((OSError,ValueError)):
+                az_geo.update()
+            self.assertEqual(az_geo.generation(), old)
+            self.assertEqual(list(az_geo.DATA.glob("db-*")), [old])
+
+    def test_geo_concurrent_reader_reopens_the_whole_pair(self):
+        old, new = self.root/"old", self.root/"new"
+        with patch.object(az_geo,"generation",side_effect=[old,new]), \
+                patch.object(az_geo,"read_pair",side_effect=[FileNotFoundError(), {"isp":"updated"}]) as read:
+            self.assertEqual(az_geo.local("8.8.8.8"), {"isp":"updated"})
+            self.assertEqual([a.args[0] for a in read.call_args_list], [old,new])
+
+    def test_geo_dbip_identifies_updater_only_to_publisher(self):
+        with patch.object(az_geo.urllib.request, "build_opener") as build:
+            for kind in ("city", "asn"):
+                url = az_geo.DBIP + f"dbip-{kind}-lite-2026-12.mmdb.gz"
+                az_geo.get(url, 30)
+                call = build.return_value.open.call_args
+                req = call.args[0]
+                self.assertEqual(req.full_url, url)
+                self.assertEqual(call.kwargs["timeout"], 30)
+                self.assertIn("AZ-Hub", req.get_header("User-agent"))
+                self.assertIn("github.com/blindtechnique/az-hub", req.get_header("User-agent"))
+            az_geo.get("https://ipinfo.io/8.8.8.8/json", 4)
+            self.assertFalse(build.return_value.open.call_args.args[0].has_header("User-agent"))
+
+    def test_geo_cross_origin_redirect_and_http_are_forbidden(self):
+        req = az_geo.urllib.request.Request(az_geo.DBIP+"dbip-city-lite-2025-01.mmdb.gz")
+        for url in ("http://download.db-ip.com/free/x", "https://example.org/x",
+                    "https://download.db-ip.com.example.org/free/x"):
+            with self.assertRaises(ValueError):
+                az_geo.SecureRedirect().redirect_request(req, None, 302, "", {}, url)
 
     def test_geo_calendar_manual_check_and_failure(self):
         import calendar
@@ -1133,6 +1303,7 @@ class Inventory(unittest.TestCase):
               patch.object(az_geo,"DATA",data), patch.object(az_geo,"local",return_value={}),
               patch.object(az_geo.time,"time",return_value=start+1) as now,
               patch.object(az_geo.subprocess, "run") as run):
+            (data/"current").write_text("db-fixture")
             mark("current", start-day)
             mark("checked", start)
             self.assertEqual(az_geo.next_check(), start+7*day)
@@ -1252,6 +1423,45 @@ class Inventory(unittest.TestCase):
             asyncio.run(bot.hub_menu(None, state, action))
             self.assertEqual(len(self.call("list")["clients"]), 1)
 
+    def test_registry_owns_old_lists_and_never_retries_a_write(self):
+        chat = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat, answer=AsyncMock())
+        state = AsyncMock()
+        state.get_data.return_value = {}
+
+        async def click(action):
+            cb.data = action
+            await bot.on_cb(cb, state)
+            return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+
+        async def scenario():
+            for old in ("vl:menu", "vl:page:2", "legacy:list:0", "clients:list:0", "clients:menu"):
+                buttons = await click(old)
+                self.assertIn("hub:new", buttons)
+                self.assertIn("hub:search", buttons)
+                self.assertFalse(any(x.startswith(("vl:", "legacy:")) for x in buttons))
+            self.assertIn("hub:begin:permanent", await click("vl:add"))
+            legacy.assert_not_called()
+            listing.side_effect = OSError("down")
+            self.assertEqual(await click("vl:menu"), ["clients:menu", "menu:main"])
+            for op in ("sharing", "link"):
+                buttons = await click("hub:" + op + ":id")
+                self.assertIn("hub:card:id", buttons)
+                self.assertEqual("hub:" + op + ":id" in buttons, op == "sharing")
+                self.assertNotIn("vl:menu", buttons)
+            self.assertEqual(registry.await_count, 2)
+            with patch.object(bot, "hub_script", return_value=self.root / "absent"):
+                self.assertIn("vl:add", await click("vl:menu"))
+                legacy.assert_awaited_once()
+
+        with (patch.object(bot, "hub_script", return_value=Path(hub.__file__)),
+              patch.object(bot, "is_admin", return_value=True),
+              patch.object(bot, "show", AsyncMock()) as show,
+              patch.object(bot, "browse_list", AsyncMock(return_value=dict(clients=[], issues=[]))) as listing,
+              patch.object(bot, "hub_call", AsyncMock(side_effect=OSError("down"))) as registry,
+              patch.object(bot, "vl_call", AsyncMock(return_value={})) as legacy):
+            asyncio.run(scenario())
+
     def test_creation_offers_new_profile_and_delete_rechecks_key(self):
         a, b = self.pair()
         vl = next(c for c in (a,b) if c["profiles"][0]["service"] == "vless")
@@ -1344,6 +1554,13 @@ class Inventory(unittest.TestCase):
             self.assertNotIn("➕ Добавить устройство", buttons)
             await click(buttons["Личный"])
             await click(buttons["➕ Добавить протокол"])
+            with patch.object(hub.access_module(), "router_certificate"):
+                text = await click(buttons["OpenVPN UDP · роутер"])
+            self.assertIn("Отдельный ключ OpenVPN UDP", text)
+            self.assertTrue(data["hub_pending"][4].endswith(" ovpn 3650 default"))
+            await click(buttons["⬅️ Назад"])
+            await click(buttons["Личный"])
+            await click(buttons["➕ Добавить протокол"])
             await click(buttons["VLESS"])
             await click(buttons["1 день"])
             self.assertFalse(calls)
@@ -1383,7 +1600,7 @@ class Inventory(unittest.TestCase):
 
         with patch.object(bot, "hub_script", return_value=Path(__file__)), \
                 patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)), \
-                patch.object(bot, "installed_profiles", return_value={"vless": "VLESS"}), \
+                patch.object(bot, "installed_profiles", return_value={"vless": "VLESS", "ovpn": "OpenVPN"}), \
                 patch.object(bot, "vl_call", AsyncMock(return_value={"online": False})), \
                 patch.object(hub, "device_command", side_effect=protocol), patch.object(bot, "show", AsyncMock()) as show:
             asyncio.run(exercise(show))

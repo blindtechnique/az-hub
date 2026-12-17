@@ -1,0 +1,18 @@
+# Managed by AZ Hub Telegram
+[Unit]
+StopWhenUnneeded=yes
+Description=AZ Hub backups and recovery socket
+
+[Socket]
+# Create the machine key outside the worker's read-only system namespace.
+# A missing key must only prevent saving passwords, never legacy recovery.
+ExecStartPre=-/usr/bin/systemd-creds setup
+ListenStream=/run/az-hub-bot-ipc/archive.sock
+Accept=yes
+SocketUser=root
+SocketGroup=az-hub-bot
+SocketMode=0660
+DirectoryMode=0711
+MaxConnections=4
+Backlog=16
+RemoveOnStop=yes

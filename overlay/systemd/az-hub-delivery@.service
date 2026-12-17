@@ -1,0 +1,42 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub profile delivery, connection pages and individual VLESS settings
+ConditionPathExists=/opt/antizapret-awg/bot.env
+
+[Service]
+StateDirectory=az-hub-audit
+StateDirectoryMode=0700
+Type=exec
+ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_delivery.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_ADMIN
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+PrivateTmp=yes
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/root/antizapret/client
+BindReadOnlyPaths=-/root/antizapret/setup -/root/antizapret/result/mikrotik-wireguard-routes.txt -/root/antizapret/result/tp-link-openvpn-routes.txt
+ProtectSystem=strict
+RuntimeDirectory=az-vless-confirm
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/opt/antizapret-awg /run/az-hub -/run/az-vless.lock -/etc/antizapret-vless -/etc/az-hub
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+# az-vless validates its backend and DNS inside the private transit and client networks.
+IPAddressAllow=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+RuntimeMaxSec=100s
+TimeoutStopSec=10s
+TasksMax=32
+MemoryMax=384M
+LimitCORE=0

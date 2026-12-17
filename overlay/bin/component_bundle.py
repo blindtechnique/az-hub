@@ -40,14 +40,40 @@ with tempfile.TemporaryDirectory(prefix="az-components-") as tmp:
 """
 
 
-def revision(root):
+def archive_info(root):
+    """git archive expands the placeholder. A plain source copy has no inferred SHA."""
+    path = root / "overlay/bin/archive-revision.txt"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 8192:
+        return ""
+    return path.read_text(errors="replace").strip()
+
+
+def archive_channel(root):
+    # A Git archive has no trustworthy branch name. New standalone distributions
+    # default to stable. Explicit and previously installed channels take precedence.
+    return "main" if re.fullmatch(r"[a-f0-9]{40}\n[0-9]{1,11}", archive_info(root)) else ""
+
+
+def revision(root, ref="HEAD"):
     """Keep local version display independent of GitHub. Never copy arbitrary ref names."""
-    if not (root / ".git").exists():
+    if ref != "HEAD" and not re.fullmatch("[0-9a-f]{7,40}", ref):
         return None
     try:
-        log = subprocess.run(["git", "log", "-1", "--decorate=short", "--format=%H%n%ct%n%D"],
-                             cwd=root, capture_output=True, check=True, timeout=3, text=True)
-        sha, ts, refs = log.stdout.split("\n", 2)
+        if (root / ".git").exists():
+            log = subprocess.run(["git", "log", "-1", "--decorate=short", "--format=%H%n%ct%n%D", ref, "--"],
+                                 cwd=root, capture_output=True, check=True, timeout=3, text=True)
+            data = log.stdout
+        else:
+            if ref != "HEAD":
+                return None
+            saved = root / "revision.txt"
+            if saved.is_file() and not saved.is_symlink() and saved.stat().st_size <= 128:
+                payload = saved.read_bytes()
+                if re.fullmatch(rb"[a-f0-9]{40}\n[0-9]{12}\n(?:-|v[0-9]+\.[0-9]+\.[0-9]+)\n", payload):
+                    return payload
+                return None
+            data = archive_info(root)
+        sha, ts, refs = (data.rstrip("\n") + "\n").split("\n", 2)
         if re.fullmatch("[a-f0-9]{40}", sha):
             stamp = time.strftime("%Y%m%d%H%M", time.gmtime(int(ts)))
             tags = re.findall(r"(?:^|, )tag: (v[0-9]+\.[0-9]+\.[0-9]+)(?=,|$)", refs.strip())
@@ -58,13 +84,14 @@ def revision(root):
     return None
 
 
-def build(root):
+def build(root, installed=""):
     paths = [
         root / name
         for name in (
             "install.sh",
             "update.sh",
             "patches/antizapret-awg-integration.sh",
+            "patches/base-install.patch",
             "patches/kmod-udp-tunnel-sig.py",
             "bot/awg-expire.service",
             "bot/awg-expire.timer",
@@ -75,6 +102,7 @@ def build(root):
         "overlay/bin/*.sh",
         "overlay/obfuscation/*.py",
         "overlay/systemd/*.service",
+        "overlay/systemd/*.socket",
         "overlay/systemd/*.service.d/*.conf",
         "bot/hub_update.py",
         "bot/telegram_store.py",
@@ -104,6 +132,11 @@ def build(root):
     label = revision(root)
     if label:
         files["revision.txt"] = label
+    # A bot-only update can ship a newer CLI while the installed layer stays put.
+    if installed and not (label or b"").startswith(installed.encode()):
+        previous = revision(root, installed)
+        if previous:
+            files["installed-revision.txt"] = previous
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         for name in sorted(files):
@@ -112,6 +145,13 @@ def build(root):
 
 
 if __name__ == "__main__":
+    root = Path(__file__).resolve().parents[2]
+    if sys.argv[1:] == ["--revision"]:
+        print((revision(root) or b"")[:12].decode("ascii"))
+        sys.exit()
+    if sys.argv[1:] == ["--archive-channel"]:
+        print(archive_channel(root))
+        sys.exit()
     dest = Path(sys.argv[1])
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
         f.write(build(Path(__file__).resolve().parents[2]))

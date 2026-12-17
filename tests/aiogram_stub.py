@@ -70,6 +70,10 @@ class TelegramAPIError(Exception):
     pass
 
 
+class TelegramNetworkError(TelegramAPIError):
+    pass
+
+
 class TelegramBadRequest(TelegramAPIError):
     def __init__(self, *a, **k):
         super().__init__("stub")
@@ -117,7 +121,8 @@ def install():
         "aiogram.fsm.state": dict(State=State, StatesGroup=StatesGroup),
         "aiogram.fsm.storage": {},
         "aiogram.fsm.storage.memory": dict(MemoryStorage=MemoryStorage),
-        "aiogram.exceptions": dict(TelegramAPIError=TelegramAPIError, TelegramBadRequest=TelegramBadRequest),
+        "aiogram.exceptions": dict(TelegramAPIError=TelegramAPIError, TelegramBadRequest=TelegramBadRequest,
+                                   TelegramNetworkError=TelegramNetworkError),
         "aiogram.types": dict(Message=Message, FSInputFile=FSInputFile, BufferedInputFile=FSInputFile,
                               CallbackQuery=CallbackQuery, BotCommand=BotCommand,
                               InlineKeyboardMarkup=InlineKeyboardMarkup,

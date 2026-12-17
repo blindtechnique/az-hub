@@ -53,6 +53,67 @@ management /run/openvpn-server/vpn-udp.sock unix
             self.client["certificate_record"] = "R"
             self.assertIn("сертификата", speed.details(Path("/"), card, None)["speed_unavailable"])
 
+    def test_listener_upgrade_and_rollback(self):
+        unit = ov.UNIT + ".socket"
+        listener = ov.SYSTEM / unit
+        listener.parent.mkdir()
+        hook = self.root / "hook"
+        command = f"openvpn --config {self.dev}.conf --learn-address {hook} ;"
+        with (patch.object(ov, "HOOK", hook), patch.object(ov.os, "geteuid", return_value=0),
+              patch.object(ov, "program", return_value="openvpn"),
+              patch.object(ov.subprocess, "check_output", return_value=command),
+              patch.object(ov.subprocess, "run") as query,
+              patch.object(ov, "systemctl") as ctl):
+            listener.write_text(ov.OLD_LISTENER + "# custom")
+            with self.assertRaisesRegex(ValueError, "Чужая настройка"):
+                ov.configure("enable", quiet=True)
+            ctl.assert_not_called()
+            self.assertFalse(hook.exists())
+            listener.write_text(ov.OLD_LISTENER)
+            worker = ov.SYSTEM / (ov.UNIT + "@.service")
+            worker.write_text(ov.OLD_WORKER + "# custom")
+            with self.assertRaisesRegex(ValueError, "Чужая настройка"):
+                ov.configure("enable", quiet=True)
+            worker.write_text(ov.OLD_WORKER)
+            # Fake ownership only on runners without root.
+            import os
+            stat = Path.stat
+            def owned(path, *args, **kwargs):
+                info = stat(path, *args, **kwargs)
+                if path.is_relative_to(self.root) and info.st_uid != 0:
+                    return os.stat_result((*info[:4], 0, *info[5:]))
+                return info
+            with patch.object(Path, "stat", owned):
+                for code, action in ((0, "restart"), (1, "stop")):
+                    query.return_value.returncode = code
+                    def fail_acl(op, *args):
+                        if op == "enable":
+                            raise ValueError("ACL")
+                    ctl.reset_mock()
+                    ctl.side_effect = fail_acl
+                    with self.assertRaisesRegex(ValueError, "ACL"):
+                        ov.configure("enable", quiet=True)
+                    self.assertEqual(listener.read_text(), ov.OLD_LISTENER)
+                    ctl.assert_any_call(action, unit)
+                    if code:
+                        ctl.assert_any_call("disable", unit)
+                    self.assertFalse(hook.exists())
+                    self.assertEqual(worker.read_text(), ov.OLD_WORKER)
+                ctl.side_effect = None
+                ov.configure("enable", quiet=True)
+                self.assertEqual(listener.read_text(), ov.LISTENER)
+                self.assertEqual(worker.read_text(), ov.WORKER)
+                self.assertNotIn("ReadWritePaths=/run\n", ov.WORKER)
+                self.assertIn("RuntimeDirectoryPreserve=yes", ov.WORKER)
+                self.assertEqual([x for x in ov.WORKER.splitlines() if x.startswith("CapabilityBoundingSet=")],
+                                 ["CapabilityBoundingSet=CAP_NET_ADMIN"])
+                self.assertIn("SocketUser=root", ov.LISTENER)
+                self.assertIn("u:nobody:-w-", ov.LISTENER)
+                ctl.reset_mock()
+                # A second installation must not interrupt the running listener.
+                ov.configure("enable", quiet=True)
+                self.assertNotIn("try-restart", [c.args[0] for c in ctl.call_args_list])
+
     def test_setup_only_restarts_running_instances_without_hook(self):
         state = {self.dev: (15, False), "antizapret-tcp": (0, False), "vpn-tcp": (16, True)}
         for dev in state:
@@ -157,9 +218,43 @@ management /run/openvpn-server/vpn-udp.sock unix
             queues.store(path, dict(self.data,pid=os.getppid()))
             ov.event(os.getpid(),dev,"update","10.28.0.3","second","02","10.28.0.3")
             self.assertEqual(sync.call_args.kwargs["only"], {"a"*20, "b"*20})
+            self.assertEqual(sync.call_args.kwargs["lease"], (dev, 11, "10.28.0.3", ["second", 2]))
             self.assertEqual(json.loads(path.read_bytes())["owners"]["10.28.0.3"],["second",2])
             ov.event(os.getpid(),dev,"delete","10.28.0.3","","","")
             self.assertNotIn("10.28.0.3",json.loads(path.read_bytes())["owners"])
+
+    def test_lease_change_preserves_verified_vless_and_other_sessions(self):
+        key = "a"*20
+        card = dict(id=key, profiles=[self.client, dict(source="vless", ref="b"*64)])
+        group = dict(speed=dict(down=8, up=4), refs=[r["ref"] for r in card["profiles"]])
+        keep = [[speed.VLESS_DEV, 8, 4, "10.29.240.3"], [speed.VLESS_DEV, 8, 4, "10.28.240.3"],
+                [self.dev, 11, 4, "10.28.0.7"]]
+        addr = [self.dev, 11, 4, "10.28.0.3"]
+        path = queues.file(key)
+        queues.store(path, dict(profiles=speed.identity(card), selectors=sorted(keep)))
+
+        def update(binding, targets):
+            self.assertEqual(speed.identity(binding), speed.identity(card))
+            self.assertTrue(all(t in targets for t in keep))
+            queues.store(path, dict(json.loads(path.read_bytes()), selectors=targets))
+            return True
+
+        def event(owner):
+            return queues.sync({key:group}, {key:card}, {}, only={key},
+                               lease=(self.dev, 11, addr[-1], owner))
+
+        with (patch.object(queues, "index", return_value=11),
+              patch.object(queues, "healthy", return_value=True),
+              patch.object(queues, "live_subset", side_effect=AssertionError("full sync in lease worker")),
+              patch.object(queues, "detach", side_effect=AssertionError("unrelated filters removed")),
+              patch.object(queues, "update_addresses", side_effect=update)):
+            for owner, expected in ((["first",43981], keep+[addr]), (None, keep),
+                                    (["first",43981], keep+[addr]), (["first",2], keep)):
+                self.assertEqual(event(owner), [])
+                self.assertEqual(json.loads(path.read_bytes())["selectors"], sorted(expected))
+            group["refs"] = ["c"*64]
+            self.assertEqual(event(["first",43981]), [key])
+            self.assertEqual(json.loads(path.read_bytes())["selectors"], sorted(keep))
 
     def test_partial_previous_card_does_not_block_unrelated_new_owner(self):
         import os

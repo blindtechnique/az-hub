@@ -2,18 +2,12 @@
 import html
 import time
 
+from message_format import address_lines, heading, presence as status_text, traffic as traffic_line, utc, volume as card_bytes
+
 
 def hub_profile(row):
     archive = " · архив" if row.get("certificate_record", "V") != "V" else ""
     return (row["name"] or "Без имени") + " · " + row["label"] + archive
-
-
-def card_bytes(value):
-    n = float(value)
-    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"):
-        if n < 1024 or unit == "ПБ":
-            return f"{n:.1f}".removesuffix(".0").replace(".", ",") + " " + unit
-        n /= 1024
 
 
 def card_age(seen, now):
@@ -71,8 +65,8 @@ def card_traffic(profiles, traffic, *, compact=False):
         return []
     for title, prefix in (("Всего", ""), ("Сегодня", "today_")):
         if all(prefix + "up" in item and prefix + "down" in item for item in counters):
-            down, up = (card_bytes(sum(item[prefix + k] for item in counters)) for k in ("down", "up"))
-            lines.append(f"{title}    ↓ {down}    ↑ {up}")
+            down, up = (sum(item[prefix + k] for item in counters) for k in ("down", "up"))
+            lines.append(f"{title}    {traffic_line(down, up)}")
     if not compact:
         lines.append("<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>")
         lines.append("")
@@ -81,13 +75,12 @@ def card_traffic(profiles, traffic, *, compact=False):
 
 
 def deletion_date(stamp):
-    return time.strftime("%d.%m.%Y %H:%M UTC",time.gmtime(stamp))
+    return utc(stamp)
 
 
 def access_text(rule):
     end = rule.get("until", 0)
-    date = time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(end)) if end else ""
-    return "до " + date if end else "без общего срока"
+    return "До " + utc(end) if end else "Без ограничения срока"
 
 
 def access_reason(rule, now):
@@ -122,7 +115,7 @@ def budget_text(q):
     extra = ""
     if q.get("period"):
         label = {"day":"Сутки","week":"Неделя","month":"Месяц"}[q["period"]]
-        extra = "\n" + label + " · сброс " + time.strftime("%d.%m.%Y %H:%M UTC",time.gmtime(q["next_reset"]))
+        extra = "\n" + label + " · сброс " + utc(q["next_reset"])
         if limit != q["base_limit"]:
             extra += "\nСледующая квота · " + card_bytes(q["base_limit"])
     if q.get("throttle"):
@@ -178,7 +171,7 @@ def render_protocols(card, presence, now, hold):
     if hold:
         lines.append("⏸ Доступ приостановлен · " + hold)
     if rule.get("until"):
-        lines.append("📅 Общий срок — " + access_text(rule))
+        lines.append("📅 " + access_text(rule))
     if card.get("access_warning"):
         lines.append("⚠️ " + html.escape(card["access_warning"]))
     if not rows:
@@ -197,7 +190,7 @@ def render_protocols(card, presence, now, hold):
 
 
 def card_heading(card):
-    return ["👤 <b>" + html.escape(card["name"][:120]) + "</b>", ""]
+    return [heading("👤", card["name"][:120]), ""]
 
 
 def render_stats(card, profiles, addresses, now):
@@ -283,12 +276,9 @@ def render_card(card, presence, *, page_available, view="card"):
         lines.append("Лимит " + card_bytes(limited[0]["limit_bytes"]) + " · VLESS")
     elif limited:
         lines.append("Отдельные лимиты VLESS · см. «Протоколы»")
-    if any(states):
-        lines.append("🟢 Онлайн")
-    elif None in states:
-        lines.append("⚪ Активность известна не для всех подключений" if len(states) > 1 else "⚪ Активность неизвестна")
-    else:
-        lines.append("⚪ Офлайн")
+    online = True if any(states) else None if None in states else False
+    lines.append("⚪ Активность известна не для всех подключений"
+                 if online is None and len(states) > 1 else status_text(online))
     if notes:
         lines.extend(["", notes, "<i>" + ("Видно на странице подключения" if card["public"] else
                                          "Только для администратора") + "</i>"])
@@ -341,6 +331,6 @@ def append_addresses(lines, addresses, now, *, compact):
         lines.extend(["", "🌐 <b>Последний IP</b>" if compact else "🌐 <b>Последние IP</b>"])
     for ip in sorted(addresses, key=lambda k: addresses[k]["rank"], reverse=True)[:1 if compact else 5]:
         live, seen = addresses[ip]["rank"]
-        location = html.escape(addresses[ip]["location"][:100])
-        lines.extend(["<code>" + html.escape(ip) + "</code>",
-                      (location + " · " if location else "") + ("сейчас" if live else card_age(seen, now)), ""])
+        when = "сейчас" if live else card_age(seen, now)
+        lines.extend(address_lines(ip, addresses[ip]["location"], when))
+        lines.append("")

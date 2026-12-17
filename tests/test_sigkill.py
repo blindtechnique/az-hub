@@ -6,6 +6,7 @@ Run the systemd variant on a disposable Linux runner as root.
 """
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import signal
 import subprocess
@@ -15,7 +16,7 @@ import unittest
 
 if sys.argv[1:2] == ["--resume"]:
     sys.path.insert(0, str(Path(sys.argv[2]) / "journal/bin"))
-    import safe_update  # load the journal copy before importing the fixture
+    import safe_update  # noqa: F401 - load the journal copy before importing the fixture
 
 import test_safe_update as fixture
 su = fixture.su
@@ -39,7 +40,7 @@ def resume(root):
     try:
         # Mirror the non-root fixture only in the isolated unit test.
         from unittest.mock import patch
-        with patch.object(os, "geteuid", return_value=0):
+        with patch.object(su, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})):
             su.main("--automatic")
     except su.UpdateFailure as exc:
         if exc.code != 2:

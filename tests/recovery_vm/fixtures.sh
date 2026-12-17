@@ -13,9 +13,12 @@ cat > pebble.json <<'JSON'
 JSON
 # feed.lab.test resolves to the guest NIC for client probes and HTTP-01.
 systemd-run --unit=lab-acme -p Environment=PEBBLE_VA_NOSLEEP=1 /root/pebble -config /root/pebble.json
-curl -fsS --noproxy '*' --cacert lab.pem --retry 8 --retry-connrefused --retry-delay 1 \
+curl -fs --noproxy '*' --cacert lab.pem --retry 8 --retry-connrefused --retry-delay 1 \
     --resolve feed.lab.test:15000:127.0.0.1 https://feed.lab.test:15000/roots/0 \
-    -o /usr/local/share/ca-certificates/recovery-issuer.crt
+    -o /usr/local/share/ca-certificates/recovery-issuer.crt || {
+    rc=$?; echo "Lab ACME root unavailable (curl $rc)" >&2; exit "$rc"
+}
+echo "Lab ACME ready"
 update-ca-certificates >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends certbot >/root/lab-certbot.log 2>&1
 echo 'server = https://feed.lab.test:14000/dir' >> /etc/letsencrypt/cli.ini

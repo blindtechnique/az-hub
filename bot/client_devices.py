@@ -4,6 +4,7 @@ import secrets
 import time
 
 from bot_keyboard import back, kb
+from message_format import address_lines, heading, presence as status_text
 from client_card import card_age, card_traffic, deletion_date
 
 
@@ -27,7 +28,7 @@ async def plan(state, key, op, arg, call):
     nonce = secrets.token_hex(8)
     await state.clear()
     await state.update_data(hub_pending=(nonce, time.monotonic() + 120, op, key, arg, result["confirm"]))
-    return html.escape(result["title"]), kb([[("Подтвердить", "hub:apply:" + nonce)], back("hub:devices:" + key)])
+    return heading("📱", "Подтверждение") + "\n\n" + html.escape(result["title"]), kb([[("Подтвердить", "hub:apply:" + nonce)], back("hub:devices:" + key)])
 
 
 async def typed_value(text, pending, state, call):
@@ -47,11 +48,10 @@ def device_list(card, page):
     key = card["id"]
     devices = card.get("devices", {})
     home = "hub:devices:" + key
-    limit = card.get("device_limit") or "без ограничений"
-    text = (f"📱 <b>Устройства · {html.escape(card['name'][:80])}</b>\n\n"
-            f"Зарегистрировано {len(devices)} · лимит {limit}\n"
-            "Лимит учитывает только карточки устройств. Старые профили работают отдельно. "
-            "Смена IP не расходует место. Копии скачанного ключа не различаются.")
+    limit = card.get("device_limit")
+    count = f"{len(devices)} из {limit}" if limit else f"{len(devices)} · без лимита"
+    text = (heading("📱", "Устройства", card["name"][:80]) + f"\n\nЗарегистрировано · {count}\n\n"
+            "<i>Смена IP и старые профили не занимают места. Копии одного ключа не различаются.</i>")
     last_page = max(0, (len(devices) - 1) // PAGE_SIZE)
     page = max(0, min(int(page or 0), last_page))
     start = page * PAGE_SIZE
@@ -72,7 +72,9 @@ def device_list(card, page):
 
 async def device_card(card, did, device, presence):
     key = card["id"]
-    lines = ["📱 <b>" + html.escape(device["label"]) + "</b>"]
+    lines = [heading("📱", device["label"], card["name"][:80])]
+    now = int(time.time())
+    has_vless = False
     rows = []
     profiles = []
     traffic = card.get("traffic", {})
@@ -81,31 +83,32 @@ async def device_card(card, did, device, presence):
             continue
         profiles.append(dict(row, protocol=html.escape(row["label"])))
         online, recent = await presence(row, traffic.get(row["ref"], {}))
-        status = "🟢 Онлайн" if online else "⚪ Офлайн" if online is False else "Нет данных об активности"
-        lines.extend(["", "<b>" + html.escape(row["label"]) + "</b> · " + status])
+        lines.extend(["", "<b>" + html.escape(row["label"]) + "</b> · " + status_text(online)])
         if recent:
             last = max(recent, key=lambda a: (bool(a.get("live")), a.get("seen") or 0))
-            when = "сейчас" if last.get("live") else card_age(last.get("seen") or 0, int(time.time()))
-            lines.append(html.escape(" · ".join(filter(None, [last["ip"], last.get("location"), when]))))
-        rows.append([(row["label"], f"hub:open:{key}:{row['ref'][:20]}")])
+            when = "сейчас" if last.get("live") else card_age(last.get("seen") or 0, now)
+            lines.extend(address_lines(last["ip"], last.get("location"), when))
+        rows.append([(row["label"], f"hub:dopen:{key}:{row['ref'][:20]}")])
         if row["service"] == "vless":
             mode = row.get("hwid")
             binding = {"bound": "привязан", "waiting": "ожидается первый запрос"}.get(mode, "выключен")
             lines.append("HWID · " + binding)
-            lines.append("Привязка проверяет обновления подписки. Приложение должно передавать X-HWID. "
-                         "JSON с сайта при привязке недоступен. Для замены ключей отзовите устройство.")
+            has_vless = True
             prefix = f"hub:dhwid:{key}:{did}:"
             rows.append([("Сбросить HWID",prefix+"reset"),("Отключить",prefix+"off")] if mode else
                         [("Включить HWID",prefix+"bind")])
     if profiles:
-        lines.extend(card_traffic(profiles, traffic))
+        lines.extend(card_traffic(profiles, traffic, compact=True))
+        if has_vless:
+            lines.extend(["", "<i>HWID проверяется при обновлении подписки VLESS. Нужна поддержка X-HWID. "
+                          "При привязке JSON на сайте недоступен. Для замены ключей отзовите устройство.</i>"])
     else:
-        lines.append("Добавьте протокол для выпуска отдельного ключа.")
-    if len(device["refs"]) != len(profiles):
-        lines.append("Часть профилей отсутствует. Проверьте диагностику.")
+        lines.extend(["", "Добавьте протокол для выпуска отдельного ключа."])
+    if device.get("profile_count", len(device.get("refs", ()))) != len(profiles):
+        lines.append("⚠️ Часть профилей отсутствует. Проверьте диагностику.")
         rows.append([("Отвязать отсутствующие записи",f"hub:dclean:{key}:{did}")])
     if device.get("pending"):
-        lines.append("Выпуск был прерван. Проверьте результат перед продолжением.")
+        lines.append("⚠️ Выпуск был прерван. Проверьте результат перед продолжением.")
         rows.append([("Проверить выпуск",f"hub:drecover:{key}:{did}")])
     rows.extend([
         [("➕ Добавить протокол", f"hub:dissue:{key}:{did}")],

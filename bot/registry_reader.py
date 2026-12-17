@@ -1,0 +1,378 @@
+"""Socket clients for registry reads and confirmed changes in isolated mode. No local CLI fallback."""
+import asyncio
+import errno
+import threading
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+import json
+import os
+import secrets
+import socket
+import struct
+
+import bot_jobs
+
+from client_card import render_card
+from client_list import hub_list
+
+SOCKET = "/run/az-hub-bot-ipc/registry.sock"
+PROFILES_SOCKET = "/run/az-hub-bot-ipc/profiles.sock"
+LIMITS_SOCKET = "/run/az-hub-bot-ipc/limits.sock"
+MAX_REPLY = 1024 * 1024
+# systemd counts a worker until it exits, even after it has sent the response.
+# Keep two of the eight slots free for teardown and overlapping requests.
+_read_slots = threading.BoundedSemaphore(6)
+
+
+_context: ContextVar[dict] = ContextVar("registry_features", default={})
+_delivery: ContextVar[dict | None] = ContextVar("delivery_scope", default=None)
+
+
+_actor: ContextVar[int | None] = ContextVar("registry_actor", default=None)
+
+
+@contextmanager
+def reading_as(uid):
+    """Bind reads (including work in asyncio.to_thread) to the current administrator."""
+    if type(uid) is not int or not 0 < uid < 2**52:
+        raise PermissionError
+    token = _actor.set(uid)
+    try:
+        yield
+    finally:
+        _actor.reset(token)
+
+
+def isolated():
+    return os.environ.get("AZ_HUB_BOT_ISOLATED") == "1"
+
+
+def enabled():
+    return isolated() or os.environ.get("AZ_HUB_BOT_READER") == "1"
+
+
+def features():
+    return _context.get()
+
+
+def refresh_roles(roster):
+    # The same callback redraws the list after a successful change.
+    _context.set(dict(features(), role_owner=roster["owner"],
+                      delegates=[x for x in roster["managers"] if x != roster["owner"]]))
+
+
+class Restricted(Exception):
+    """No direct privileged fallback in the isolated service."""
+
+
+def needs_worker(action):
+    if action in ("azcfg:menu", "azcfg:openvpn", "azcfg:patch", "azcfg:dco",
+                  "obf:show", "obf:show:3", "parallel31:show"):
+        return False
+    # Never acknowledge a change to an isolated copy as a server change.
+    return action.startswith((
+        "azcfg:", "component:install:",
+        "obf:", "reconf:", "reconf3:", "parallel31:",
+    ))
+
+
+async def middleware(handler, event, data):
+    from bot_keyboard import kb, back
+    message = getattr(event, "message", None) or event
+    try:
+        try:
+            values = await snapshot("features")
+        except (OSError, ValueError):
+            if message is not event:
+                await event.answer()
+            return await message.answer("Служба чтения недоступна. Повторите позже.", reply_markup=kb([back()]))
+        token = _context.set(values)
+        # The same per-update scope is inherited by asyncio.to_thread.
+        scope = _delivery.set({})
+        try:
+            return await handler(event, data)
+        finally:
+            _delivery.reset(scope)
+            _context.reset(token)
+    except Restricted:
+        text = "Тестовый запуск без root. Для этого действия нужна служба управления."
+        if message is not event:
+            return await message.edit_text(text, reply_markup=kb([back()]))
+        return await message.answer(text, reply_markup=kb([back()]))
+
+
+def report(*args):
+    if args == ("server",):
+        return fetch("overview")["text"]
+    if len(args) != 3 or args[0] != "client":
+        raise ValueError
+    _, name, origin = args
+    services = {"openvpn": ("ovpn",), "vless": ("vless",), "vanilla": ("vanilla",),
+                "awg2": ("antizapret", "vpn"), "awg3": ("antizapret3", "vpn3"),
+                "awg31": ("antizapret31", "vpn31")}
+    for card in fetch("list")["clients"]:
+        for row in card["profiles"]:
+            if row["name"] == name and row["service"] in services.get(origin, ()):
+                return fetch("profile", row["ref"])["text"]
+    raise ValueError
+
+
+def fetch(op, key=""):
+    if op in ("list", "features", "vless", "overview", "versions") and not key:
+        request = {"op": op}
+    elif op in ("show", "profile") and key:
+        request = {"op": op, "key": key}
+    else:
+        raise ValueError("Запрос к службе чтения не поддерживается")
+    actor = _actor.get()
+    if actor is None:
+        raise PermissionError
+    deadline = time.monotonic() + 2
+    if not _read_slots.acquire(timeout=2):
+        raise TimeoutError("Служба чтения занята")
+    try:
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Служба чтения занята")
+            try:
+                return exchange(SOCKET, dict(request, actor=actor), remaining)
+            except OSError as exc:
+                if attempt or exc.errno not in (errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN):
+                    raise
+                time.sleep(0.05)
+    finally:
+        _read_slots.release()
+
+
+COMPONENT_SOCKET = "/run/az-hub-bot-ipc/components.sock"
+
+
+def component(actor, op, **params):
+    if op == "plan":
+        request = dict(op=op, kind=params["kind"], value=params["value"])
+    elif op == "start":
+        request = dict(op=op, confirm=params["confirm"])
+    elif op == "view":
+        request = dict(op=op, kind=params["kind"])
+    elif op == "status":
+        request = dict(op=op)
+    elif op == "appearance" and params.get("key") == "public":
+        request = dict(op="home", enabled=params["value"],
+                       confirm=params["revision"] if params.get("apply") else "")
+    else:
+        raise Restricted()
+    try:
+        timeout = {"plan":205, "start":255, "home":100}.get(request["op"], 50)
+        result = exchange(COMPONENT_SOCKET, dict(request, actor=actor), timeout)
+    except (OSError, ValueError):
+        raise ValueError("Служба компонентов не ответила. Проверьте результат перед повтором.") from None
+    if result.get("error") == "validation":
+        raise ValueError(result["message"])
+    if op == "appearance" and not params.get("apply"):
+        result["revision"] = result.pop("confirm")
+    return result
+
+
+PROFILE_OPS = {
+    "merge", "detach", "forget",
+    "profile-new", "profile-attach", "profile-delete", "device-add", "device-limit", "device-rename",
+    "device-issue", "device-hwid", "device-revoke", "device-clean", "device-recover",
+}
+
+
+DELIVERY_SOCKET = "/run/az-hub-bot-ipc/delivery.sock"
+PAGE_OPS = {"options", "link", "share", "share-keep", "unshare", "wg-policy", "describe", "publish", "hide"}
+_pending: dict[int, tuple[str, tuple[str, str, str], str]] = {}
+
+
+async def guard_delivery(make_request, bot, method):
+    """Stop multipart sends when the ACL changes even if the UI has a stale admin list."""
+    scope = _delivery.get()
+    if scope and method.__api_method__ in ("sendMessage", "sendDocument", "sendPhoto"):
+        from bot_admins import Revoked
+        actor = scope["actor"]
+        if actor != method.chat_id:
+            raise Revoked()
+        try:
+            request = dict(actor=actor, op="recheck", key=scope["grant"], arg="", confirm="")
+            result = await asyncio.to_thread(exchange, DELIVERY_SOCKET, request, 6)
+        except (OSError, ValueError):
+            raise Revoked() from None
+        if result.get("valid") is not True:
+            raise Revoked()
+    return await make_request(bot, method)
+
+
+def deliver(actor, op, key="", arg="", confirm=""):
+    try:
+        result = exchange(DELIVERY_SOCKET, dict(actor=actor, op=op, key=key, arg=arg, confirm=confirm), 95)
+    except (OSError, ValueError):
+        result = {}
+    if result.get("error") == "validation" and isinstance(result.get("message"), str):
+        raise ValueError(result["message"])
+    if "payload" in result and result.get("grant"):
+        scope = _delivery.get()
+        if scope is not None:
+            scope.update(actor=actor, grant=result["grant"])
+        result = result["payload"]
+    if not result or result.get("error") or (confirm and op != "appearance" and result.get("saved") is not True):
+        if confirm:
+            raise ValueError("Результат не подтверждён. Проверьте настройки перед повтором.")
+        raise ValueError("Не удалось выполнить выдачу. Проверьте доступ и обновите карточку.")
+    return result
+
+
+def cancel_vless(actor):
+    _pending.pop(actor, None)
+
+
+async def vless_delivery(actor, args):
+    op = args[0]
+    try:
+        if op in ("export", "subscriptions"):
+            return await asyncio.to_thread(deliver, actor, op, args[1], json.dumps(args[2:]))
+        if (op == "prepare" and ((len(args) == 4 and args[1] in ("rotate", "reset-quota"))
+                                 or (len(args) == 5 and args[1] in ("renew", "quota", "transport", "page-policy")))
+                and args[3] == str(actor)):
+            params = (args[1], args[2], args[4] if len(args) == 5 else "")
+            plan = await asyncio.to_thread(deliver, actor, *params)
+            # Telegram callback_data is limited to 64 bytes. Never accept a raw
+            # az-vless confirm token supplied by an old message.
+            nonce = secrets.token_hex(16)
+            _pending[actor] = (nonce, params, plan["confirm"])
+            return nonce
+        if op == "confirm" and len(args) == 3 and args[2] == str(actor):
+            pending = _pending.get(actor)
+            if pending and pending[0] == args[1]:
+                del _pending[actor]
+                try:
+                    return await asyncio.to_thread(deliver, actor, *pending[1], pending[2])
+                finally:
+                    bot_jobs.invalidate_reads()
+            raise ValueError
+    except (ValueError, KeyError):
+        raise RuntimeError("VLESS") from None
+    raise Restricted()
+
+
+def change_profile(actor, op, key, arg, confirm):
+    request = dict(actor=actor, op=op, key=key, arg=arg, confirm=confirm)
+    try:
+        result = exchange(PROFILES_SOCKET, request, 890 if confirm else 20)
+    except (OSError, ValueError):
+        result = {}
+    if result.get("error") == "validation" and isinstance(result.get("message"), str):
+        raise ValueError(result["message"])
+    if confirm:
+        if result.get("saved") is not True or "id" not in result:
+            raise ValueError("Результат не подтверждён. Проверьте карточку перед повтором.")
+    elif not result.get("confirm"):
+        raise ValueError("Не удалось подготовить изменение. Проверьте данные и обновите карточку.")
+    return result
+
+
+def change_limits(actor, op, key, arg, confirm):
+    # Never cache, retry or coalesce a plan or its confirmation.
+    request = dict(actor=actor, op=op, key=key, arg=arg, confirm=confirm)
+    try:
+        result = exchange(LIMITS_SOCKET, request, 80 if confirm else 15)
+    except (OSError, ValueError):
+        result = {}
+    if result.get("error") == "validation" and isinstance(result.get("message"), str):
+        raise ValueError(result["message"])
+    if confirm:
+        if result != {"saved": True, "id": key}:
+            raise ValueError("Не удалось подтвердить результат. Проверьте карточку перед повтором.")
+    elif not result.get("confirm"):
+        raise ValueError("Не удалось подготовить изменение. Проверьте значение и обновите карточку.")
+    return result
+
+
+def exchange(path, request, timeout):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        conn.connect(path)
+        _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != 0:
+            raise PermissionError("Не удалось проверить службу реестра")
+        conn.sendall(json.dumps(request).encode())
+        conn.shutdown(socket.SHUT_WR)
+        buf = bytearray()
+        while len(buf) <= MAX_REPLY:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if not buf and path == SOCKET:
+            raise ConnectionResetError(errno.ECONNRESET, "Нет ответа службы реестра")
+        if not 0 < len(buf) <= MAX_REPLY:
+            raise ValueError("Нет ответа службы реестра")
+        result = json.loads(buf)
+        if not isinstance(result, dict) or result.get("error") == "unavailable":
+            raise ValueError("Реестр временно недоступен")
+        return result
+
+
+async def snapshot(op, key=""):
+    return await bot_jobs.shared_read(asyncio.to_thread, fetch, op, key, actor=_actor.get())
+
+
+async def browse(page=0, query="", parent=""):
+    data = await snapshot("list")
+    return hub_list(data, page=page, query=query, parent=parent)
+
+
+async def profile(service, name):
+    """Resolve legacy detail buttons without passing arbitrary names to the service."""
+    inventory = await snapshot("list")
+    matches = [(c["id"], p["ref"]) for c in inventory["clients"] for p in c["profiles"]
+               if p["name"] == name and p["service"] == service]
+    if len(matches) != 1:
+        raise ValueError("Профиль недоступен")
+    key, ref = matches[0]
+    detail = await snapshot("show", key)
+    if not any(p["ref"] == ref and p["service"] == service and p["name"] == name for p in detail["profiles"]):
+        raise ValueError("Профиль изменился")
+    return detail["traffic"][ref]
+
+
+async def vless_online(name):
+    info = await profile("vless", name)
+    data = dict(online=info.get("online"), addresses=[], total=info.get("address_count", 0))
+    for item in info["recent"]:
+        provider, _, city = item.get("location", "").partition(" · ")
+        row = dict(ip=item["ip"], provider=provider, city=city, seen=item.get("seen", 0))
+        if item.get("live"):
+            data["addresses"].append(dict(row, modes=item["modes"]))
+        elif not data["online"] and row["seen"] and "last_seen" not in data:
+            data["last_seen"] = row
+    return data
+
+
+async def indicators(card):
+    """One read per card, including all devices. Never probe locally on failure."""
+    try:
+        data = await asyncio.wait_for(snapshot("show", card["id"]), timeout=1.5)
+        return data["traffic"]
+    except (OSError, ValueError, KeyError, TypeError, asyncio.TimeoutError):
+        return {}
+
+
+def status(row, history, indicators):
+    info = indicators.get(row["ref"][:20])
+    if info is None:
+        return None, [dict(a, live=False) for a in history.get("recent", [])]
+    return info.get("online"), info.get("recent", [])
+
+
+async def device_presence(row, info):
+    # Both values come from the same projected show response.
+    return info.get("online"), info.get("recent", [])
+
+
+async def card(key, *, page_available=False, view="card"):
+    data = await snapshot("show", key)
+    statuses = [status(p, {}, data["traffic"]) for p in data["profiles"]]
+    return render_card(data, statuses, page_available=page_available, view=view)

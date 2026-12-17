@@ -22,7 +22,7 @@ def targets(dest):
     # Include destinations that do not exist yet, so a failed first upgrade
     # also removes newly deployed files. Leave unrelated /opt contents alone.
     names = {"bot/awg_bot.py", "bot/client_card.py", "bot/client_creation.py", "bot/client_list.py", "bot/client_limits.py",
-             "bot/profile_files.py", "bot/profile_status.py", "bot/client_sharing.py", "bot/page_appearance.py", "bot/antizapret_settings.py", "bot/awg_settings.py", "bot/vless_settings.py", "bot/vless_clients.py", "bot/bot_updates.py", "bot/hub_update.py", "bot/update_install.py", "bot/update_recovery.py", "bot/vless_delivery.py", "bot/backup_restore.py", "bot/bot_schedule.py", "bot/bot_notifications.py", "bot/notify_sources.py", "bot/telegram_store.py", "bot/bot_admins.py", "components.pyz", "bot/bot_components.py", "bot/bot_doctor.py", "bot/bot_jobs.py", "bot/bot_keyboard.py", "bot/client_devices.py", "bot.env", "install-state.env", "expiry.tsv"}
+             "bot/profile_files.py", "bot/profile_status.py", "bot/client_routes.py", "bot/message_format.py", "bot/bot_info.py", "bot/profile_actions.py", "bot/legacy_clients.py", "bot/client_groups.py", "bot/registry_reader.py", "bot/client_sharing.py", "bot/page_appearance.py", "bot/antizapret_settings.py", "bot/protocol_settings.py", "bot/awg_settings.py", "bot/vless_settings.py", "bot/vless_clients.py", "bot/bot_updates.py", "bot/hub_update.py", "bot/update_install.py", "bot/update_recovery.py", "bot/vless_delivery.py", "bot/archive_core.py", "bot/archive_bridge.py", "bot/dialog_storage.py", "bot/backup_restore.py", "bot/bot_schedule.py", "bot/bot_notifications.py", "bot/notify_sources.py", "bot/telegram_store.py", "bot/bot_admins.py", "components.pyz", "bot/bot_components.py", "bot/bot_doctor.py", "bot/bot_jobs.py", "bot/bot_keyboard.py", "bot/client_devices.py", "bot.env", "install-state.env", "expiry.tsv"}
     names.update((".layer-branch", ".layer-rev") if AZ else (".branch", ".rev", ".url", "install.sh"))
     for directory in (BIN, BIN.parent / "obfuscation"):
         names.update(p.name for p in directory.iterdir() if p.suffix in (".py", ".sh"))
@@ -31,6 +31,11 @@ def targets(dest):
     units = {"awg-bot.service", "awg3@.service", "awg-stats.service", "awg-expire.service", *TIMERS}
     paths = {dest / name for name in names} | {LOCAL / name for name in commands}
     if AZ:
+        from az_bot_runtime import UNITS
+        from az_kmod import hooks
+        paths.update(hooks(SYSTEM.parent.parent))
+        units.update(UNITS)
+        units.update(("az-hub-access.timer", "az-hub-access.service", "az-hub-access.boot.service"))
         if not os.path.lexists(LOCAL / "az-hub") or (LOCAL / "az-hub").is_symlink():
             paths.add(LOCAL / "az-hub")
         units.update(("awg-reintegrate.service", "awg-quick@.service.d/override.conf",
@@ -106,14 +111,20 @@ def enabled(unit):
 
 def status(services, active, bot_active):
     switches = (*TIMERS, "awg-reintegrate.service") if AZ else TIMERS
+    triggers = list(TIMERS)
+    if AZ and bot_active is not None:
+        # Removing the unit file does not close an already listening socket.
+        # These static sockets are pulled in by awg-bot.service, not enabled.
+        from az_bot_runtime import UNITS
+        triggers.extend(name for name in UNITS if name.endswith(".socket"))
     return ({name: enabled(name) for name in switches},
-            {name: active(name) for name in TIMERS},
+            {name: active(name) for name in triggers},
             {unit: active(unit) for unit, _, _, _ in services.values()}, bot_active)
 
 
 def restore(stage, etc, dest, entries, before, active, run):
     """Attempt independent repairs even if one service cannot be restarted."""
-    switches, timers, tunnels, bot = before
+    switches, triggers, tunnels, bot = before
     errors = []
 
     def attempt(fn, *args):
@@ -127,7 +138,7 @@ def restore(stage, etc, dest, entries, before, active, run):
 
     if bot is not None and active("awg-bot"):
         ctl("stop", "awg-bot")
-    for unit in timers:
+    for unit in triggers:
         if active(unit):
             ctl("stop", unit)
     # Remove newly enabled links while the new unit files still exist.
@@ -161,12 +172,12 @@ def restore(stage, etc, dest, entries, before, active, run):
             ctl("restart", unit)
         elif active(unit):
             ctl("stop", unit)
-    for unit, running in timers.items():
+    for unit, running in triggers.items():
         if running:
             ctl("start", unit)
     if bot:
         ctl("start", "awg-bot")
-    for unit, running in {**timers, **tunnels}.items():
+    for unit, running in {**triggers, **tunnels}.items():
         if active(unit) != running:
             errors.append(f"Не восстановлено состояние {unit}")
     if bot is not None and active("awg-bot") != bot:

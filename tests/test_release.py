@@ -37,14 +37,23 @@ class Release(unittest.TestCase):
 
     def test_atomic_failure(self):
         self.file.write_bytes(b"previous")
-        with patch.dict(os.environ, PATH="/missing"), self.assertRaises(OSError):
+        with self.assertRaisesRegex(ValueError, "пароль"):
             ar.publish(self.src, self.file, False)
+        with patch.dict(os.environ, BACKUP_PASS="test"), self.assertRaisesRegex(ValueError, "имя"):
+            ar.publish(self.src, self.file, True)
         self.assertEqual(self.file.read_bytes(), b"previous")
         self.file.unlink()
+        with patch.dict(os.environ, PATH="/missing", BACKUP_PASS="test"), self.assertRaises(OSError):
+            ar.publish(self.src, self.file, True)
         with patch.dict(os.environ, BACKUP_PASS="test"), patch.object(ar, "cipher", side_effect=OSError):
             with self.assertRaises(OSError):
                 ar.publish(self.src, self.file, True)
         self.assertEqual(list(self.root.iterdir()), [self.src])
+
+    def legacy_plain(self):
+        # Build a historical fixture independently of the encrypted-only writer.
+        with tarfile.open(self.file, "w:gz") as tar:
+            tar.add(self.src, arcname=".")
 
     def test_authenticated_and_legacy(self):
         with patch.dict(os.environ, BACKUP_PASS="test"):
@@ -57,7 +66,7 @@ class Release(unittest.TestCase):
             out.write_bytes(data)
             with self.assertRaises(SystemExit):
                 ar.unpack(out, self.root / "bad")
-            ar.publish(self.src, self.file, False)
+            self.legacy_plain()
             ar.cipher(self.file, out, False)
             ar.unpack(out, self.root / "legacy")
 
@@ -74,7 +83,7 @@ class Release(unittest.TestCase):
 
     def test_wrong_project_and_shell(self):
         (self.src / "MANIFEST").write_text("other backup old")
-        ar.publish(self.src, self.file, False)
+        self.legacy_plain()
         with self.assertRaises(ValueError):
             ar.unpack(self.file, self.root / "wrong")
         path = self.src / "services.env"

@@ -1,0 +1,16 @@
+# Managed by AZ Hub Telegram
+[Unit]
+StopWhenUnneeded=yes
+Description=AZ Hub geolocation socket
+
+[Socket]
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /etc/az-hub /var/lib/az-hub/geo
+ListenStream=/run/az-hub-bot-ipc/geo.sock
+Accept=yes
+SocketUser=root
+SocketGroup=az-hub-bot
+SocketMode=0660
+DirectoryMode=0711
+MaxConnections=4
+Backlog=16
+RemoveOnStop=yes

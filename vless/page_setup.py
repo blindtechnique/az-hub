@@ -20,6 +20,7 @@ SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC.parent / "overlay/bin"))
 import host_guard
 import az_prompt
+import az_install_report as report
 APP = Path("/opt/az-hub-page")
 TOOLS = Path("/opt/antizapret-awg")
 POLICY = Path("/etc/az-hub/page.json")
@@ -51,6 +52,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindReadOnlyPaths=-/root/antizapret/client/wireguard -/root/antizapret/client/amneziawg -/root/antizapret/client/openvpn
+BindReadOnlyPaths=-/root/antizapret/setup -/root/antizapret/result/mikrotik-wireguard-routes.txt -/root/antizapret/result/tp-link-openvpn-routes.txt
 PrivateTmp=yes
 UMask=0077
 RuntimeMaxSec=12
@@ -91,6 +93,24 @@ def managed_site(base, body):
     raise ValueError("Сайт nginx изменён вручную. Для своего nginx используйте --external-base")
 
 
+HTTP_GUIDE = b"    include /opt/az-hub-page/[r]eading.conf;\n"
+
+
+def http_sites(host: str) -> tuple[bytes, bytes]:
+    site = (SRC/"subscription-http.conf.in").read_bytes().replace(b"HOST_NAME", host.encode("ascii"))
+    return site, site.replace(HTTP_GUIDE, b"")
+
+
+def managed_http(base: str) -> dict[Path, bytes]:
+    """Migrate only the exact old AZ Hub ACME listener, never a custom site."""
+    path = https.SITE.with_name("az-http.conf")
+    host = urlsplit(base).hostname
+    if not host or path.is_symlink() or not path.is_file():
+        return {}
+    site, legacy = http_sites(host)
+    return {path: site} if path.read_bytes() == legacy else {}
+
+
 def guide_assets():
     return {APP/"reading.conf": home_site.routes(),
             APP/"reading-unix.conf": home_site.routes(private=True),
@@ -106,15 +126,20 @@ def files(policy):
         if name in page_style.SITES and (APP/name).exists() and page_style.HOME.is_file() and page_style.read()["site"] == name:
             continue
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
-    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "client_testa.py", "awg-export.py"):
+    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_router.py", "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()
         result[APP/name] = (data, 0o644)
-        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py"):
+        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_router.py"):
             result[TOOLS/name] = (data, 0o755)
+    # Confirmed CLI writes use the audit journal even without the Telegram bot.
+    result[TOOLS/"az_job_limits.py"] = ((SRC.parent/"overlay/bin/az_job_limits.py").read_bytes(), 0o644)
+    result[TOOLS/"az_audit.py"] = ((SRC.parent/"overlay/bin/az_audit.py").read_bytes(), 0o644)
+    result[TOOLS/"az_approval.py"] = ((SRC.parent/"overlay/bin/az_approval.py").read_bytes(), 0o644)
     result[APP/"nginx.conf"] = ((SRC/"page-nginx.conf").read_bytes(), 0o644)
     result.update({k: (v, 0o644) for k, v in guide_assets().items()})
     home = result[APP/"home-nginx.conf"][0]
     if policy["managed"]:
+        result.update({k: (v, 0o644) for k, v in managed_http(policy["base"]).items()})
         result[LOCATION] = (result[APP/"nginx.conf"][0] + b"\n" + home, 0o644)
         result[APP/"nginx.conf"] = (result[APP/"nginx.conf"][0] + b"\n" + GUIDE_INCLUDE, 0o644)
         result[https.SITE] = (managed_site(policy["base"], https.SITE.read_bytes()), 0o644)
@@ -254,6 +279,7 @@ def managed_guide(policy):
     host = urlsplit(policy["base"]).hostname
     before, after = page_style.front_plan(host, True, installing=True)
     assets = guide_assets()
+    assets.update(managed_http(policy["base"]))
     # On a shared port, even old VLESS versions already include this file.
     # Home-only installations must not implicitly enable /connect/.
     extra = APP/"nginx.conf"
@@ -368,16 +394,38 @@ def home_main(argv):
     require(not (args.off and host), "Для выключения используйте --home --off без домена.")
     print("Заглушка на HTTPS 443 ·", "включена" if active else "выключена" if installed else "не установлена")
     print("Обычный сайт без ссылок и данных клиентов. При первом включении шаблон выбирается случайно.")
-    wanted = args.on or (not args.off and (args.plan or yes("Включить заглушку?", active or not installed)))
+    visual = az_prompt.interactive() and not (args.plan or args.on or args.off)
+    if visual:
+        wanted = az_prompt.select_value("Публичная главная", (True, False), active or not installed,
+                                        "HTTPS · TCP 443. Страницы клиентов и подписки сохраняются.",
+                                        labels=("Включить заглушку", "Выключить заглушку"))
+    else:
+        wanted = args.on or (not args.off and (args.plan or yes("Включить заглушку?", active or not installed)))
     if not wanted:
         if active and not args.plan:
+            if visual and not az_prompt.review("Публичная главная", [
+                    "Отключить только публичный сайт. VLESS и подписки продолжат работу."], "Выключить"):
+                return
             set_home(False)
         print("Заглушка выключена." if not args.plan else "План отключения заглушки.")
         return
     if not policy.get("base") and not host and not (args.plan or args.on):
-        host = input("Домен заглушки (Enter — отложить) ").strip().lower()
+        host = az_prompt.field("Домен заглушки (Enter — отложить)").lower()
         if not host:
             print("Установку можно продолжить через bash install.sh --home")
+            return
+    if visual:
+        domain = urlsplit(policy["base"]).hostname if policy.get("base") else host
+        lines = [f"Публичный сайт · https://{domain}/", "TCP 443 · без данных клиентов"]
+        if not policy.get("base") or (policy.get("managed") and not https.SITE.exists()):
+            home_install(host, plan=True)
+            lines.append("Для выпуска сертификата нужны TCP 80 и согласие с условиями Let's Encrypt.")
+            if not policy.get("base") and page_style.VLESS.exists():
+                if 443 in page_style.reality_ports(json.loads(page_style.VLESS.read_bytes())):
+                    lines.append("REALITY остаётся на 443. HTTPS также займёт 8443.")
+        if policy.get("managed") is False:
+            lines.append("Конфигурацию внешнего nginx нужно подключить вручную.")
+        if not az_prompt.review("Проверка сайта", lines, "Включить заглушку"):
             return
     if installed and policy.get("base"):
         print("Адрес · https://" + urlsplit(policy["base"]).hostname + "/")
@@ -396,7 +444,7 @@ def home_main(argv):
                 set_home(True)
             print("Заглушка включена ·", page_style.action({})["root"])
         return
-    if args.plan or (not args.on and (not policy.get("base") or (policy.get("managed") and not https.SITE.exists()))):
+    if args.plan or (not visual and not args.on and (not policy.get("base") or (policy.get("managed") and not https.SITE.exists()))):
         home_install(host, plan=True)
         if args.plan or not yes("Настроить HTTPS и включить заглушку?"):
             return
@@ -438,14 +486,28 @@ def main():
     parser.add_argument("--plan",action="store_true")
     args = parser.parse_args()
     old = config()
+    report.mark("page")
     if args.first and old:
+        report.mark("page", "keep")
         print("Сохранён прежний выбор страницы подключения.")
         return
     require(args.plan or os.geteuid()==0,"Нужен root")
-    if args.off or (not args.yes and not args.plan and not yes(
-            "Включить выдачу страниц подключения по HTTPS?", old.get("enabled",True))):
+    visual = az_prompt.interactive() and not (args.yes or args.plan or args.off)
+    if visual:
+        enabled = az_prompt.select_value("Страница подключения", (True, False), old.get("enabled", True),
+                                         "Ранее выданные ссылки и подписки сохранятся.",
+                                         labels=("Включить выдачу по HTTPS", "Отключить новую выдачу"))
+    else:
+        enabled = not args.off and (args.yes or args.plan or yes(
+            "Включить выдачу страниц подключения по HTTPS?", old.get("enabled", True)))
+    if not enabled:
+        if visual and not az_prompt.review("Страница подключения",
+                                          ["Новые страницы не выдаются. Прежние ссылки сохранятся."],
+                                          "Отключить выдачу"):
+            return
         if not args.plan:
             management.replace(POLICY,encode(dict(old,enabled=False)),0o600)
+        report.mark("page", "off")
         print("Новые страницы отключены. Ранее выданные ссылки и подписки сохраняются.")
         if not (args.off or args.plan or args.no_home or old) and sys.stdin.isatty():
             home_main([])
@@ -472,11 +534,12 @@ def main():
             print("Продолжение настройки HTTPS с подтверждением условий Let's Encrypt.")
     else:
         fresh = True
-        host = args.host or ("" if args.yes or args.plan else input(
-            "Домен страницы (Enter — отложить до появления домена) ").strip().lower())
+        host = args.host or ("" if args.yes or args.plan else az_prompt.field(
+            "Домен страницы (Enter — отложить до появления домена)").lower())
         if not host:
             require(not args.yes and not args.plan,"Укажите --host или --external-base")
-            management.replace(POLICY,encode(dict(enabled=False)),0o600)
+            if not visual:
+                management.replace(POLICY,encode(dict(enabled=False)),0o600)
             print("Когда появится домен, выполните bash install.sh --page")
             return
         port = args.port or (8443 if args.yes or args.plan else int(az_prompt.choice("TCP-порт HTTPS", "8443")))
@@ -500,26 +563,62 @@ def main():
             files(policy)
         print((SRC/"page-nginx.conf").read_text() if external else "Без изменения VPN и клиентов")
         return
+    home_choice = None
+    if visual:
+        if fresh:
+            run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port),"--plan")
+        preview = [f"Адрес · {display}", "Ссылки и профили клиентов сохраняются."]
+        if fresh:
+            preview.extend([f"HTTPS · TCP {port} · DNS и TCP 80 для выпуска сертификата",
+                            "Установка nginx и Certbot означает согласие с условиями Let's Encrypt."])
+        if external:
+            preview.append("Свой nginx · подключите nginx.conf вручную.")
+        if not args.no_home and not old.get("base") and not page_style.CONFIG.exists():
+            home_choice = az_prompt.select_value("Публичная главная", (True, False), not external,
+                                                "Отдельный сайт на HTTPS 443. Данные клиентов останутся закрыты.",
+                                                labels=("Включить заглушку", "Пропустить"))
+            preview.append("Заглушка · " + ("включить на 443" if home_choice else "пропустить"))
+            if home_choice and external:
+                preview.append("Для главной подключите также home-nginx.conf.")
+        preview.append("Для загрузки иконок может потребоваться пакет python3-pil.")
+        if not az_prompt.review("Проверка страницы", preview, "Настроить страницу"):
+            return
     if fresh:
-        if not args.yes and not yes("Настроить HTTPS?"):
+        if not visual and not args.yes and not yes("Настроить HTTPS?"):
             management.replace(POLICY,encode(dict(old,enabled=False)),0o600)
             return
+        report.mark("https")
         run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port))
+        report.mark("https", "ok")
+    page_result = "warn" if external else "ok"
+    from az_job_limits import check_manager
+    check_manager()
     # An optional image codec must never block existing pages or VPN access.
     if sp.run(["/usr/bin/python3", "-IB", "-c", "import PIL.Image"], capture_output=True).returncode:
         result = sp.run(["apt-get", "install", "-y", "--no-upgrade", "--no-install-recommends", "python3-pil"],
                         env=dict(os.environ, NEEDRESTART_MODE="l", DEBIAN_FRONTEND="noninteractive"))
         if result.returncode:
+            page_result = "warn"
             print("Загрузка иконок недоступна. Для неё установите python3-pil.")
+    check_manager()
     deploy(policy)
+    report.mark("page", page_result)
     if not args.no_home and not old.get("base") and not page_style.CONFIG.exists():
         try:
-            if args.yes:
+            if home_choice is not None:
+                if home_choice:
+                    report.mark("home")
+                    set_home(True)
+                    report.mark("home", "ok")
+                else:
+                    report.mark("home", "skip")
+            elif args.yes:
                 if not external:
                     set_home(True)
             else:
                 public_home(first=True)
         except (ValueError, OSError, sp.SubprocessError) as exc:
+            report.mark("home", "warn")
             print("Личная страница установлена. Проверьте публичную главную отдельно.", exc, file=sys.stderr)
             print("Повторить настройку можно через bash install.sh --home", file=sys.stderr)
     if external:
@@ -541,7 +640,13 @@ if __name__ == "__main__":
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     raise ValueError("Уже выполняется настройка HTTPS. Повторите позже.") from None
-                main()
+                with report.session(az_prompt.interactive() and not sys.argv[1:]):
+                    try:
+                        main()
+                    except az_prompt.Cancelled:
+                        print("Настройка отменена.")
+    except az_prompt.Cancelled:
+        print("Настройка отменена.")
     except (KeyboardInterrupt,EOFError,ValueError,OSError,sp.SubprocessError) as exc:
         label = "Заглушка" if "--home" in sys.argv else "Страница подключения"
         sys.exit(f"{label}: {exc}")

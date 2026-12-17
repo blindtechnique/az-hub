@@ -26,7 +26,6 @@ extractWireGuardConfig и serversUiController::hasSplitTunnelingFromAllowedIps),
 import glob
 import json
 import os
-import subprocess
 import sys
 
 CLIENT_DIR = os.environ.get("AWG_CLIENT_DIR", "/opt/antizapret-awg/clients")

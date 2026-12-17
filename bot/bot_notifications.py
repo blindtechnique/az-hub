@@ -1,33 +1,44 @@
 """Personal notification settings and deduplicated Telegram delivery."""
 import asyncio
 import hashlib
+import json
+from pathlib import Path
 import re
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
-from pathlib import Path
 
+import message_format
 import bot_schedule
 import bot_updates
 from bot_keyboard import back, kb
 import notify_sources as sources
 
-from telegram_store import PERSONAL, AUDIT, SERVER, CATEGORIES, allowed, threshold
+from telegram_store import PERSONAL, AUDIT, SERVER, CATEGORIES
 import telegram_store
 
 
 def options(uid, kind=None, enabled=None):
+    import bot_admins
+    if bot_admins.isolated():
+        if kind is None:
+            return bot_admins.personal(uid, "options")["settings"]
+        return bot_admins.personal(uid, "set", [kind, enabled])["settings"]
     return telegram_store.options(bot_schedule.tasks, uid, kind, enabled)
 
 
 def personal_threshold(uid, value=None):
+    import bot_admins
+    if bot_admins.isolated():
+        result = bot_admins.personal(uid, "threshold", value)
+        return result["percent"], result["enabled"]
     return telegram_store.personal_threshold(bot_schedule.tasks, uid, value)
 
 
 def threshold_view(percent, enabled, saved=False):
-    text = ("<b>Остаток трафика</b>\n" + ("✅ Сохранено\n" if saved else "")
+    text = (message_format.heading("📦", "Остаток трафика") + "\n\n" + ("✅ Сохранено\n" if saved else "")
             + f"Ваш порог · {percent}%\nКогда останется столько или меньше, бот предупредит один раз за период."
             + " При исчерпании действует отдельное уведомление.")
     if not enabled:
@@ -45,7 +56,7 @@ async def typed_threshold(message, state, private_admin):
         return await message.answer("Введите целое число от 1 до 99.", reply_markup=kb([back("notify:threshold")]))
     try:
         percent, enabled = await asyncio.to_thread(personal_threshold, message.from_user.id, int(value))
-    except (OSError, sqlite3.Error):
+    except (OSError, ValueError, sqlite3.Error):
         return await message.answer("Не удалось сохранить порог.", reply_markup=kb([back("notify:threshold")]))
     await state.clear()
     if private_admin(message):
@@ -59,10 +70,11 @@ def button(kind, settings, label=None):
              f"notify:set:{kind}:{int(not on)}")]
 
 
-async def menu(c, data, *, owner, private_admin, show, call, card_view, state, input_state):
+async def menu(c, data, *, owner, private_admin, show, show_card, state, input_state):
     if not private_admin(c):
         return
     uid = c.from_user.id
+    import registry_reader
     mine = uid in bot_updates.managers(owner, {owner, uid})
     parts = data.split(":")
     try:
@@ -81,19 +93,28 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
                               kb([[("👥 Клиенты", "clients:menu")], back()]))
         if len(parts) == 3 and parts[1] == "card" and re.fullmatch(r"[a-f0-9]{20}", parts[2]):
             try:
-                card = await call("show", parts[2])
-                content = await card_view(card)
+                return await show_card(c, parts[2])
             except ValueError:
                 content = ("Карточка больше недоступна. Возможно, клиента удалили или объединили.",
                            kb([[("👥 Клиенты", "clients:menu")], back()]))
             if private_admin(c):
                 return await show(c, *content)
             return
-        if data in ("notify:release:0", "notify:release:1"):
-            if not mine or not bot_updates.current_manager(uid, {uid}):
+        if data in ("notify:base:0", "notify:base:1"):
+            if not mine or not registry_reader.isolated():
                 return
-            bot_updates.write_json(bot_updates.alert_path(uid),
-                                   dict(bot_updates.alerts(uid), enabled=parts[2]=="1"))
+            await bot_updates.remote_call(uid, "base-alerts", "on" if parts[2]=="1" else "off")
+            data = "notify:server"
+        if data in ("notify:release:0", "notify:release:1"):
+            if not mine:
+                return
+            if registry_reader.isolated():
+                await bot_updates.remote_call(uid, "alerts", "on" if parts[2]=="1" else "off")
+            else:
+                if not bot_updates.current_manager(uid, {uid}):
+                    return
+                bot_updates.write_json(bot_updates.alert_path(uid),
+                                       dict(bot_updates.alerts(uid), enabled=parts[2]=="1"))
             data = "notify:server"
         if len(parts) == 4 and parts[1] == "set":
             kind, value = parts[2:]
@@ -109,9 +130,13 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
             return
         if data == "notify:server":
             rows = [button(k, settings) for k in SERVER]
-            enabled = bot_updates.alerts(uid).get("enabled", True)
+            enabled = ((await bot_updates.remote_call(uid, "alerts"))["enabled"]
+                       if registry_reader.isolated() else bot_updates.alerts(uid).get("enabled", True))
             rows.append([(("🔔 " if enabled else "🔕 ")+"Релизы main", f"notify:release:{int(not enabled)}")])
-            return await show(c, "<b>Сервер</b>\nВаши уведомления о событиях на этом VPS.",
+            if registry_reader.isolated() and not registry_reader.features().get("standalone"):
+                enabled = (await bot_updates.remote_call(uid, "base-alerts"))["enabled"]
+                rows.append([(("🔔 " if enabled else "🔕 ")+"Версии AntiZapret", f"notify:base:{int(not enabled)}")])
+            return await show(c, message_format.heading("🖥", "Сервер") + "\n\nВаши уведомления о событиях на этом VPS.",
                               kb(rows+[back("notify:menu")]))
         percent, _ = await asyncio.to_thread(personal_threshold, uid)
         if not private_admin(c):
@@ -122,7 +147,7 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
         if mine:
             rows += [button(k, settings) for k in AUDIT]
             rows.append([("🖥 Сервер", "notify:server"), ("📊 Отчёты", "schedule:report")])
-        body = "<b>Уведомления</b>\n🔔 Включено   🔕 Выключено\nНастройки действуют только для вас."
+        body = message_format.heading("🔔", "Уведомления") + "\n\n🔔 Включено   🔕 Выключено\nНастройки действуют только для вас."
         if mine:
             body += "\nСоздание и удаление — только действия других администраторов."
         return await show(c, body, kb(rows+[back()]))
@@ -130,10 +155,7 @@ async def menu(c, data, *, owner, private_admin, show, call, card_view, state, i
         return await show(c, "Не удалось открыть уведомления. Повторите позже.", kb([back()]))
 
 
-def queue(db, owner, kind, stamp, body, key="", now=None):
-    if allowed(db, owner, kind):
-        db.execute("INSERT OR IGNORE INTO notice_queue VALUES (?,?,?,?,?,?)",
-                   (owner, kind, stamp, body, key, int(time.time() if now is None else now)))
+queue = sources.queue
 
 
 async def audit(event, kind, name, key, *, owner, service=""):
@@ -162,64 +184,19 @@ async def audit(event, kind, name, key, *, owner, service=""):
         print("Не удалось записать событие клиента", file=sys.stderr)
 
 
-def minimum_threshold(card):
-    q = card["budget"]
-    # Round up so an actual balance of 10.01% cannot trigger a 10% alert.
-    return ((q["limit"]-q["used"])*100 + q["limit"]-1)//q["limit"]
+minimum_threshold = sources.minimum_threshold
+seen = sources.seen
 
 
 def pending_cards(cards, admins, now):
-    candidates = []
-    with bot_schedule.tasks.connect() as db:
-        # Only clear a long-lived quota marker on a real reset. A partial
-        # inventory (e.g. unavailable VLESS) need not mean a client was removed.
-        prior = {row["entity"] for row in db.execute(
-            "SELECT DISTINCT entity FROM notice_seen WHERE kind IN ('quota','warning')")}
-        levels = {uid: threshold(db, uid) for uid in admins}
-        highest = max(levels.values(), default=sources.DEFAULT_REMAINING)
-        for card in cards:
-            current = sources.card_events(card, now, highest)
-            key = card["id"]
-            q = card.get("budget", {})
-            if key in prior:
-                prior.discard(key)
-                if not q.get("limit") or not q["used"]:
-                    db.execute("DELETE FROM notice_seen WHERE entity=? AND kind IN ('quota','warning')", (key,))
-            for (kind, key), (stamp, _) in current.items():
-                for uid in admins:
-                    if kind == "warning" and minimum_threshold(card) > levels[uid]:
-                        continue
-                    if allowed(db, uid, kind) and not seen(db, uid, kind, key, stamp):
-                        candidates.append((uid,kind,key,stamp))
-        db.executemany("DELETE FROM notice_seen WHERE entity=? AND kind IN ('quota','warning') AND created<?",
-                       [(key, now-30*sources.DAY) for key in prior])
-    return candidates
-
-
-def seen(db, uid, kind, key, stamp):
-    return db.execute("SELECT 1 FROM notice_seen WHERE uid=? AND kind=? AND entity=? AND stamp=?",
-                      (uid,kind,key,stamp)).fetchone()
+    return sources.pending_cards(bot_schedule.tasks, cards, admins, now)
 
 
 def claim(uid, owner, kind, key, stamp, queued, minimum=None):
     ids = bot_updates.configured_ids()
     if not ids or uid not in ids or (kind not in PERSONAL and (ids[0] != owner or uid not in bot_updates.managers(owner, ids))):
         return False
-    with bot_schedule.tasks.connect() as db:
-        if not allowed(db, uid, kind):
-            return False
-        if kind == "warning" and (minimum is None or minimum > threshold(db, uid)):
-            return False
-        if queued and not db.execute("DELETE FROM notice_queue WHERE uid=? AND kind=? AND stamp=?",
-                                     (uid,kind,stamp)).rowcount:
-            return False
-        if queued:
-            key = stamp
-        if seen(db,uid,kind,key,stamp):
-            return False
-        db.execute("INSERT OR REPLACE INTO notice_seen VALUES (?,?,?,?,?)",
-                   (uid,kind,key,stamp,int(time.time())))
-        return True
+    return sources.claim_event(bot_schedule.tasks, uid, kind, key, stamp, queued, minimum)
 
 
 async def deliver(bot, admins, owner, uid, kind, key, stamp, body, *, queued=False, minimum=None):
@@ -227,12 +204,20 @@ async def deliver(bot, admins, owner, uid, kind, key, stamp, body, *, queued=Fal
         return
     if uid not in admins:
         return
+    await send_notice(bot, uid, owner, kind, key, body)
+
+
+async def send_notice(bot, uid, owner, kind, key, body):
     rows = []
-    if key or kind in ("created", "deleted"):
+    if kind == "doctor":
+        rows = [[("🩺 Открыть диагностику", "doctor:run")]]
+    elif kind == "geo":
+        rows = [[("🌍 Геолокация", "geo:status")]]
+    elif key or kind in ("created", "deleted"):
         rows = [[("👤 Открыть карточку", "notify:card:"+key if key else "notify:missing")]]
     try:
-        sent = await bot.send_message(uid, f"{socket.gethostname()[:64]} · AZ Hub\n{body}",
-                                      reply_markup=kb(rows) if rows else None, parse_mode=None)
+        text = message_format.headings(f"🖥 AZ Hub · {socket.gethostname()[:64]}\n\n{body}")
+        sent = await bot.send_message(uid, text, reply_markup=kb(rows) if rows else None, parse_mode="HTML")
         # Telegram acceptance is distinct from a reservation in notice_seen.
         # Log only the role and category, never IDs, names, IPs or callbacks.
         if getattr(getattr(sent, "chat", None), "id", None) == uid:
@@ -267,50 +252,39 @@ async def clients(bot, admins, owner, call):
 
 
 def server_events(owner, now, managers=None):
-    recipients = {owner} if managers is None else managers
-    tasks = bot_schedule.tasks
-    with tasks.connect() as db:
-        state = {r["name"]:r["value"] for r in db.execute("SELECT * FROM notice_state")}
-        ssh_on = any(allowed(db, uid, "ssh") for uid in recipients)
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    start = max(int(state.get("ssh",now)),now-sources.DAY)
-    ssh = []
-    if ssh_on and start < now:
-        try:
-            ssh = sources.ssh_events(start,now)
-        except (OSError, subprocess.SubprocessError):
-            now_ssh = start
-        else:
-            now_ssh = now
-    else:
-        now_ssh = now
-    status = sources.health(now)
-    with tasks.connect() as db:
-        def save(key, val):
-            db.execute("INSERT OR REPLACE INTO notice_state VALUES (?,?)", (key,str(val)))
-        def broadcast(kind, stamp, body):
-            for uid in recipients:
-                queue(db, uid, kind, stamp, body, now=now)
+    return sources.server_events(bot_schedule.tasks, owner, now, managers)
 
-        db.execute("DELETE FROM notice_queue WHERE created<?", (now-sources.DAY,))
-        db.execute("DELETE FROM notice_seen WHERE created<? AND kind NOT IN ('quota','warning')",
-                   (now-7*sources.DAY,))
-        if state.get("boot",boot) != boot:
-            broadcast("boot",boot,"🔄 Сервер перезагружен · " + sources.utc(now))
-        save("boot",boot)
-        save("ssh",now_ssh)
-        for cursor, body in ssh:
-            broadcast("ssh",cursor,body)
-        for (kind,unit),(failed,label) in status.items():
-            name = kind+":"+unit
-            value = "bad" if failed else "ok"
-            if state.get(name,"ok") != value:
-                prefix = "⚠️ Проверьте" if failed else "✅ Снова в норме"
-                broadcast(kind,f"{name}:{now}:{value}",f"{prefix} · {label}\n{sources.utc(now)}")
-            if state.get(name) != value:
-                save(name,value)
-        return [dict(row) for row in db.execute("SELECT * FROM notice_queue ORDER BY created")
-                if row["uid"] in recipients]
+
+def monitor_once(owner, admins):
+    import bot_admins
+    import bot_doctor
+    import registry_reader
+    if owner not in admins:
+        return
+    if registry_reader.isolated():
+        if bot_admins.exchange(owner, "monitor")["enabled"] and owner in admins:
+            registry_reader.exchange("/run/az-hub-bot-ipc/doctor.sock",
+                                     dict(actor=owner, op="run", domain=""), 255)
+        return
+    if not bot_updates.current_owner(owner, admins):
+        return
+    if sources.doctor_enabled(bot_schedule.tasks, bot_updates.managers(owner, admins)):
+        proc = subprocess.run([bot_doctor.DOCTOR, "--json"], check=True, timeout=240,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        sources.publish_doctor(Path("/"), json.loads(proc.stdout))
+
+
+async def doctor_loop(owner, admins):
+    import bot_jobs
+    # Let the VPN services settle after boot. Never build a backlog of probes.
+    await asyncio.sleep(60)
+    while True:
+        try:
+            if not bot_jobs.maintenance.locked():
+                await bot_jobs.diagnose(monitor_once, owner, admins)
+        except Exception as exc:
+            print("Фоновая диагностика AZ Hub", type(exc).__name__, file=sys.stderr)
+        await asyncio.sleep(sources.DOCTOR_INTERVAL)
 
 
 async def loop(bot, admins, owner, call):
@@ -328,4 +302,35 @@ async def loop(bot, admins, owner, call):
             await clients(bot,admins,owner,call)
         except Exception as exc:
             print("События клиентов",type(exc).__name__,file=sys.stderr)
+        await asyncio.sleep(60)
+
+
+async def isolated_tick(bot, admins, owner, op):
+    import bot_admins
+    batch = await asyncio.to_thread(bot_admins.exchange, owner, op)
+    last_send = {}
+    for uid, kind, key, stamp, epoch in batch["events"]:
+        if uid not in admins:
+            continue
+        if uid in last_send:
+            await asyncio.sleep(max(0, last_send[uid] + 1 - time.monotonic()))
+        if uid not in admins:
+            continue
+        try:
+            event = await asyncio.to_thread(bot_admins.exchange, uid, "take", [kind, key, stamp, epoch])
+        except (ValueError, OSError):
+            continue
+        if not event or uid not in admins:
+            continue
+        await send_notice(bot, uid, owner, kind, event["key"], event["body"])
+        last_send[uid] = time.monotonic()
+
+
+async def isolated_loop(bot, admins, owner):
+    while True:
+        for op in ("server", "clients"):
+            try:
+                await isolated_tick(bot, admins, owner, op)
+            except Exception as exc:
+                print("Уведомления AZ Hub", op, type(exc).__name__, file=sys.stderr)
         await asyncio.sleep(60)

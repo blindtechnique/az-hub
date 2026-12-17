@@ -1,0 +1,266 @@
+"""Only the installed component bundle can plan and launch an additive install."""
+import json
+import os
+from pathlib import Path
+from typing import Any, Callable
+import pwd
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE/"bot" if (HERE/"bot").is_dir() else HERE.parents[1]/"bot"))
+import hub_update
+import telegram_store
+from az_bot_limits import Authorize, Outcome, confirmed, grant
+from az_bot_reader import Payload, features, fields, serve_request, unique_fields
+
+MAX_REQUEST = 4096
+KINDS = {"awg2", "awg31", "vless", "page", "home"}
+BASE = Path("opt/antizapret-awg")
+HEX = re.compile("[0-9a-f]{64}")
+
+
+class Refused(ValueError):
+    """Fixed operator-facing messages. Never return arbitrary subprocess output."""
+
+
+def require(ok: object) -> None:
+    if not ok:
+        raise ValueError
+
+
+def decode(raw: bytes) -> tuple[int, Payload]:
+    require(0 < len(raw) <= MAX_REQUEST)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    require(type(data) is dict)
+    actor = data.pop("actor")
+    require(type(actor) is int and 0 < actor < 2**52)
+    op = data["op"]
+    if op == "plan":
+        require(data.keys() == {"op","kind","value"} and data["kind"] in KINDS)
+        value = data["value"]
+        require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
+    elif op == "view":
+        require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
+    elif op == "start":
+        require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str and HEX.fullmatch(data["confirm"]))
+    elif op == "home":
+        require(data.keys() == {"op","enabled","confirm"} and type(data["enabled"]) is bool)
+        require(type(data["confirm"]) is str and (data["confirm"] == "" or HEX.fullmatch(data["confirm"])))
+    else:
+        require(data == {"op":"status"})
+    return actor, data
+
+
+def manager(root: Path, actor: int) -> list[int]:
+    """Check both the permanent owner and the exact generation of a delegation."""
+    base = root/BASE
+    epoch = grant(root, actor)
+    ids = telegram_store.configured_ids(base)
+    if not ids or actor not in ids:
+        raise PermissionError
+    if actor != ids[0]:
+        path = base/".bot-superadmins.json"
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size > 65536):
+                raise PermissionError
+            if actor not in hub_update.managers(base, ids[0], ids):
+                raise PermissionError
+            after = path.lstat()
+        except OSError as exc:
+            raise PermissionError from exc
+        if ((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size) !=
+                (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_size)):
+            raise PermissionError
+    if grant(root, actor) != epoch:
+        raise PermissionError
+    if actor != ids[0]:
+        epoch.extend((info.st_ino, info.st_ctime_ns))
+    return epoch
+
+
+def invoke(root: Path, op: str, **args: object) -> Payload:
+    bundle = root/BASE/"components.pyz"
+    require(bundle.is_file() and not bundle.is_symlink())
+    command = ["/usr/bin/python3", "-IB", str(bundle)]
+    if op == "plan" and args.get("kind") in ("awg2", "awg31", "vless"):
+        # nft list ruleset requires NET_ADMIN even for read-only NAT checks.
+        # Keep the broker and every other preview capability-free. The bundle
+        # only receives the validated plan on stdin and checks NAT again at apply.
+        command = [
+            "/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+            "--property=CapabilityBoundingSet=CAP_NET_ADMIN",
+            "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+            "--property=ProtectSystem=strict", "--property=ProtectHome=read-only",
+            "--property=InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow",
+            "--property=RestrictNamespaces=yes", "--property=PrivateDevices=yes",
+            "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
+            "--property=ProtectControlGroups=yes", "--property=ProtectKernelLogs=yes",
+            "--property=RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            "--property=UMask=0077", "--property=LimitCORE=0", "--property=RuntimeMaxSec=180",
+            "--property=TasksMax=48", "--property=MemoryMax=384M", "--", *command,
+        ]
+    proc = subprocess.run(
+        command,
+        input=json.dumps(dict(op=op, **args)).encode(), check=True, capture_output=True,
+        env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+        timeout=195 if op == "plan" else 45)
+    result = json.loads(proc.stdout, object_pairs_hook=unique_fields)
+    require(type(result) is dict)
+    if "error" in result:
+        error = result["error"]
+        if error in {
+            "Проверьте номер порта.", "Для HTTPS нужен домен.", "Выберите другой порт HTTPS.",
+            "Для REALITY и HTTPS нужны разные порты.", "Введите домен заглушки.",
+            "Введите адрес входа и, при необходимости, два UDP-порта.",
+            "Введите домен и, при необходимости, порт HTTPS.", "Нет A-записи домена.",
+            "Введите адрес, порт REALITY и при необходимости порт HTTPS.",
+            "Эта версия уже установлена", "Остались файлы этой версии. Перезапись запрещена.",
+            "Проверьте свободные UDP-порты, подсети и файлы действующего AWG.",
+            "Проверьте свободные порты.", "Проверьте DNS и настройки домена.",
+            "Проверьте конфигурацию nginx и действующий HTTPS.", "Проверьте доступность цели REALITY.",
+            "Выдача уже включена.", "Для внешнего nginx используйте мастер в CLI.",
+            "Обнаружен существующий сайт. Для своего nginx используйте мастер в CLI.",
+            "Установка уже выполняется.", "Настройки изменились. Откройте меню заново.",
+            "Дождитесь восстановления AZ Hub. Проверьте результат обновления.",
+        } or re.fullmatch(r"Занят TCP [0-9]{1,5}", error):
+            raise Refused(error)
+        raise Refused("Проверьте параметры и состояние компонента. Подробности доступны в консоли.")
+    return result
+
+
+def present(root: Path, kind: str) -> bool:
+    state = features(root)
+    if kind == "awg31":
+        return state["parallel31"] or state["third_version"] == "3.1"
+    return state[kind]
+
+
+def home(root: Path, enabled: bool, saved: Any, check: Callable[[], None]) -> tuple[Payload, list[object]]:
+    if not present(root, "home"):
+        raise Refused("Сначала установите заглушку в разделе «Компоненты».")
+    args = dict(key="public", value=enabled)
+    info = invoke(root, "appearance", **args)
+    stamp = [info["revision"], info["root"], info["managed"]]
+    if saved:
+        if stamp != saved:
+            raise Refused("Настройки изменились. Откройте меню заново.")
+        check()
+        info = invoke(root, "appearance", **args, apply=True, revision=info["revision"])
+    result = dict(settings={"public":info["settings"]["public"]}, managed=info["managed"], root=info["root"])
+    return result, stamp
+
+
+def view(root: Path, kind: str) -> Payload:
+    state = features(root)
+    if kind == "vless":
+        require(state["vless"])
+        cmd = ["/usr/local/bin/az-vless", "settings"]
+    else:
+        require(state[{"2":"awg2", "3":"third_version", "31":"parallel31"}[kind]])
+        flags = {"2":[], "3":["--v3"], "31":["--v31"]}[kind]
+        cmd = ["/usr/local/bin/awg-obfuscation", *flags, "--show"]
+    proc = subprocess.run(cmd, check=True, timeout=15, stdin=subprocess.DEVNULL, capture_output=True,
+                          env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
+    if kind != "vless":
+        return dict(text=proc.stdout.decode()[:3500])
+    # Settings are only for a manager opening the full settings screen. Never
+    # expand the capability flags that every administrator uses for delivery.
+    return vless_summary(json.loads(proc.stdout, object_pairs_hook=unique_fields))
+
+
+def vless_summary(data: Payload) -> Payload:
+    result = fields(data, "host port sni base xhttp_port primary tls_port shared_443 advertised_base "
+                    "advertised_tls_port automatic_title sid_label old_ids reserve update_hours "
+                    "public_key key_days next_keys sid_days next_rotation clients fingerprint "
+                    "happ_fingerprint sniffing can_disable_reality")
+    result["titles"] = fields(data["titles"], "az both")
+    result["happ_flags"] = fields(data.get("happ_flags", {}), "az vpn")
+    for key in ("old_ports", "old_sni"):
+        items = data.get(key, [])
+        require(type(items) is list and all(type(v) in (str,int) for v in items))
+        result[key] = items
+    return result
+
+
+def respond(root: Path, raw: bytes) -> Payload:
+    actor, data = decode(raw)
+    epoch = manager(root, actor)
+    op = data["op"]
+
+    def check() -> None:
+        if manager(root, actor) != epoch:
+            raise PermissionError
+
+    if op == "view":
+        result = view(root, data["kind"])
+        check()
+        return result
+
+    if op == "status":
+        result = invoke(root, "status")
+        check()
+        require(result["state"] in ("running","idle","ok","error"))
+        return dict(state=result["state"], message=result["message"][:1500])
+
+    # The frontend only retains a one-use ticket. Canonical ports, digest and
+    # issue time stay in the root-owned ticket, never supplied by Telegram.
+    request = dict(action="install" if op != "home" else "home", epoch=epoch)
+    if op == "home":
+        request["enabled"] = data["enabled"]
+
+    def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
+        def approve() -> None:
+            if authorize is None:
+                raise PermissionError
+            authorize()
+            check()
+
+        if op == "home":
+            result, stamp = home(root, data["enabled"], saved, approve)
+            check()
+            return result if saved else (result, stamp)
+        source = saved or data
+        kind = source["kind"]
+        if present(root, kind):
+            raise Refused("Компонент уже установлен. Откройте список заново.")
+        plan = invoke(root, "plan", kind=kind, value=source["value"])
+        require(plan["kind"] == kind and HEX.fullmatch(plan["digest"]))
+        canonical = dict(kind=kind, value=plan["value"], digest=plan["digest"])
+        check()
+        if not saved:
+            return dict(text=plan["text"]), dict(canonical, issued=int(time.time()))
+        if any(saved[k] != v for k,v in canonical.items()):
+            raise Refused("План изменился. Откройте его заново.")
+        approve()
+        from az_job_limits import delegation
+        result = invoke(root, "start", issued=saved["issued"], role=delegation(actor, epoch), **canonical)
+        require(re.fullmatch("[a-f0-9]{20}",result["job"]))
+        return dict(started=True)
+
+    result = confirmed(root, "components", actor, request, data.get("confirm",""), perform)
+    check()
+    return result
+
+
+def reply(root: Path, raw: bytes) -> Payload:
+    try:
+        return respond(root, raw)
+    except Refused as exc:
+        return dict(error="validation", message=str(exc))
+
+
+def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
+    serve_request(conn, uid, root, reply, MAX_REQUEST)
+
+
+if __name__ == "__main__":
+    with socket.socket(fileno=0) as accepted:
+        serve(accepted, pwd.getpwnam("az-hub-bot").pw_uid)

@@ -72,14 +72,17 @@ class Schedules:
             db.execute("""CREATE TABLE IF NOT EXISTS notice_queue (
                 uid INTEGER, kind TEXT, stamp TEXT, body TEXT, card TEXT, created INTEGER, PRIMARY KEY(uid,kind,stamp))""")
             db.execute("CREATE TABLE IF NOT EXISTS notice_state (name TEXT PRIMARY KEY,value TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS archive_keys (uid INTEGER PRIMARY KEY, credential BLOB NOT NULL)")
             yield db
 
-    def change(self, kind, uid, mode, now=None):
+    def change(self, kind, uid, mode, now=None, *, authorize=None):
         if kind not in HOURS or (uid != 0 if kind == "vps" else uid <= 0):
             raise ValueError("Проверьте адресата")
         now = time.time() if now is None else now
         wanted = periods(kind, mode)
         with self.connect() as db:
+            if authorize is not None:
+                authorize()
             for period in ("daily", "weekly", "monthly"):
                 if period in wanted:
                     # Reopening an existing choice does not discard its history.
@@ -96,6 +99,7 @@ class Schedules:
 
     @staticmethod
     def clear_notices(db, uid):
+        db.execute("DELETE FROM archive_keys WHERE uid=?", (uid,))
         db.execute("DELETE FROM notice_options WHERE uid=?", (uid,))
         db.execute("DELETE FROM notice_threshold WHERE uid=?", (uid,))
         db.execute("DELETE FROM notice_seen WHERE uid=?", (uid,))
@@ -119,7 +123,7 @@ class Schedules:
         if self.path.exists():
             with self.connect() as db:
                 known = db.execute("SELECT uid FROM notice_options UNION SELECT uid FROM notice_seen "
-                                   "UNION SELECT uid FROM notice_queue UNION SELECT uid FROM notice_threshold").fetchall()
+                                   "UNION SELECT uid FROM notice_queue UNION SELECT uid FROM notice_threshold UNION SELECT uid FROM archive_keys").fetchall()
                 for row in known:
                     if row["uid"] not in admins:
                         self.clear_notices(db, row["uid"])
@@ -167,6 +171,36 @@ class Schedules:
                        dict(job, result="готово" if ok else "ошибка"))
 
 
+def server_password(directory=STATE, *, create=True):
+    """The host schedule is independent of every Telegram account and its lifetime."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = directory.lstat()
+    if directory.is_symlink() or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError("Проверьте каталог расписаний")
+    path = directory / "vps-password"
+    if create and not path.exists():
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=directory) as out:
+            out.write(secrets.token_urlsafe(32).encode())
+            out.flush()
+            os.fsync(out.fileno())
+            with contextlib.suppress(FileExistsError):
+                os.link(out.name, path)
+                fd = os.open(directory, os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+    st = path.lstat()
+    if (path.is_symlink() or not path.is_file() or st.st_uid != os.geteuid()
+            or st.st_mode & 0o077 or not 1 <= st.st_size <= 512):
+        raise PermissionError("Проверьте пароль копий VPS")
+    value = path.read_text().rstrip("\r\n")
+    if not value.strip() or any(c in value for c in "\r\n\0"):
+        raise ValueError("Проверьте пароль копий VPS")
+    return value
+
+
 def run_vps(tasks, base=BASE):
     for job in tasks.due(True):
         if not tasks.claim(job):
@@ -196,7 +230,21 @@ def tick(activity=None):
     tasks = Schedules()
     if tasks.due(True):
         subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block",
-                        "--unit=az-hub-scheduled-backup", "/usr/bin/python3", "-IB",
+                        "--unit=az-hub-scheduled-backup",
+                        # az_stock uses a private bind mount for native client.sh.
+                        "--property=CapabilityBoundingSet=CAP_SYS_ADMIN", "--property=RestrictNamespaces=mnt",
+                        "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes",
+                        "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs",
+                        "--property=BindReadOnlyPaths=/root/antizapret",
+                        "--property=StateDirectory=az-hub-schedules", "--property=StateDirectoryMode=0700",
+                        "--property=ReadWritePaths=/run /var/backups /opt/antizapret-awg -/etc/az-hub",
+                        "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/run/systemd/private "
+                        "-/run/dbus -/run/az-hub-bot-ipc -/run/credentials",
+                        "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
+                        "--property=ProtectControlGroups=yes", "--property=RestrictSUIDSGID=yes",
+                        "--property=RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+                        "--property=IPAddressDeny=any", "--property=LimitCORE=0", "--property=UMask=0077",
+                        "/usr/bin/python3", "-IB",
                         BASE / "az_schedule.py", "run-vps"], timeout=5, check=True)
     with tasks.connect() as db:
         # Local console reports need history even on hosts without Telegram.
@@ -232,6 +280,8 @@ def configure(tasks, base, kind, mode):
     if mode != "off" and not all((base / name).is_file() for name in
                                  ("az_schedule.py", "az_reports.py", "components.pyz")):
         raise ValueError("Сначала обновите инструменты AZ Hub на этом сервере.")
+    if kind == "vps" and mode != "off":
+        server_password(tasks.directory)
     tasks.change(kind, uid, mode)
 
 
@@ -250,6 +300,11 @@ def main(argv, root=Path("/")):
         program = (["-IB", str(here / "az_uninstall.py")] if (here / "az_uninstall.py").is_file()
                    else ["-IB", str(here / "components.pyz"), "uninstall"])
         os.execv("/usr/bin/python3", ["python3", *program, *argv[1:]])
+    options.add_argument("--base-update", choices=("adopt", "plan", "apply", "status", "recover"),
+                         help="Обновление AntiZapret с резервной копией и восстановлением")
+    options.add_argument("--check-base-update", action="store_true", help="Проверить код AntiZapret без установки")
+    options.add_argument("--approval", help="Подтверждения ролей и восстановления · on | off | status | номер запроса")
+    options.add_argument("--audit", action="store_true", help="Журнал действий администраторов, UTC")
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
     options.add_argument("--ovpn-speed", choices=("status", "enable", "disable"),
                          help="Сопоставление адресов OpenVPN для ограничения скорости")
@@ -258,6 +313,27 @@ def main(argv, root=Path("/")):
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.approval is not None:
+        import az_approval
+        return az_approval.cli(root, args.approval)
+    if args.base_update:
+        import az_base_update
+        return az_base_update.cli(root, args.base_update)
+    if args.check_base_update:
+        from az_setup_runner import show_review
+        raise SystemExit(show_review(root))
+    if args.audit:
+        if not (root/"var/lib/az-hub-audit/actions.db").exists():
+            print("Пока нет записей.")
+            return
+        import az_audit
+        for offset in range(0, az_audit.LIMIT, az_audit.PAGE):
+            data = az_audit.page(root, offset)
+            for row in data["rows"]:
+                print(" · ".join(str(item) for item in [row[0], row[1] or "CLI", *row[2:]] if item))
+            if not data["more"]:
+                break
+        return
     if args.ovpn_speed:
         import az_ovpn_speed
         return az_ovpn_speed.configure(args.ovpn_speed)
@@ -272,7 +348,9 @@ def main(argv, root=Path("/")):
     if len(args.schedule) == 2 and args.schedule[0] in ("vps", "report"):
         if args.schedule[0] == "report" and args.schedule[1] != "off" and not bot_installed(root):
             raise ValueError("Для отправки отчётов нужен установленный Telegram-бот.")
-        configure(tasks, base, *args.schedule)
+        import az_audit
+        with az_audit.console(root, args.schedule[0], value=args.schedule[1]):
+            configure(tasks, base, *args.schedule)
     elif args.schedule not in ([], ["status"]):
         cli.error("Проверьте параметры расписания. Справка доступна с --schedule --help")
     print(status(tasks, base))

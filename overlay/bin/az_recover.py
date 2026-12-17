@@ -1,5 +1,6 @@
 """Interactive disaster recovery from a trusted pair of exports. No Telegram dependency."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import getpass
 import gzip
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 
 import az_backup as backup
 import az_geo
+import az_stock
 import awg_archive as awg
 import recovery_info as info
 import restore_guide
@@ -55,7 +57,7 @@ def stock_keys(path):
 
 
 def select(home, explicit, pattern):
-    files = [explicit] if explicit else sorted(home.glob(pattern))
+    files = [explicit] if explicit else sorted(p for p in home.glob(pattern) if p.name.endswith((".tar.gz", ".tar.gz.enc")))
     require(len(files) == 1 and not files[0].is_symlink() and files[0].is_file(),
             "Укажите ровно один файл через --stock и --hub. Сначала соедините части архива")
     return files[0].absolute()
@@ -132,6 +134,14 @@ def steps(stage, work, changes, keep):
         args = ["--vless", "--download", "--restore", str(work / "empty.json"), "--accept-clients"]
         commands.extend([("Проверка VLESS", args + ["--plan"]), ("VLESS", args)])
     if page.get("base"):
+        if not page.get("managed"):
+            # Reject an unsupported external proxy layout before installing the base.
+            # Rewriting a published URL here would invalidate previously issued links.
+            base = page["base"]
+            require(isinstance(base, str) and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?/connect", base)
+                    and urlsplit(base).hostname and urlsplit(base).port != 0,
+                    "Для автоматического переноса внешней страницы нужен HTTPS-адрес с путём /connect. "
+                    "Проверьте исходную настройку прокси. Ссылки не изменены.")
         args = address(page["base"]) if page.get("managed") else ["--external-base", page["base"]]
         commands.append(("Страница", ["--page", "--yes", *args]))
     if page and not page.get("enabled"):
@@ -166,12 +176,41 @@ def yes(prompt):
         print("Введите да или нет.")
 
 
+def copy_stream(inp, out):
+    os.fchmod(out.fileno(), 0o600)
+    shutil.copyfileobj(inp, out)
+    out.flush()
+    os.fsync(out.fileno())
+
+
 def private_copy(src, dst):
     with src.open("rb") as inp, dst.open("xb") as out:
-        os.fchmod(out.fileno(), 0o600)
-        shutil.copyfileobj(inp, out)
-        out.flush()
-        os.fsync(out.fileno())
+        copy_stream(inp, out)
+
+
+@contextmanager
+def install_archive(source, target, expected, *, temporary):
+    """Expose decrypted stock data only while the native installer needs it."""
+    if target.exists() or not temporary:
+        if not target.exists():
+            private_copy(source, target)
+        check(target, expected)
+        yield
+        return
+    with source.open("rb") as inp, target.open("xb") as out:
+        try:
+            copy_stream(inp, out)
+            check(target, expected)
+            yield
+        finally:
+            # The installer normally consumes the file. Never unlink a replacement.
+            try:
+                current = target.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if os.path.samestat(current, os.fstat(out.fileno())):
+                    target.unlink()
 
 
 def project_copy(src, dest):
@@ -180,6 +219,11 @@ def project_copy(src, dest):
         shutil.copytree(src / name, dest / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv", "bot.env"))
     for name in ("install.sh", "update.sh", "LICENSE", "README.md"):
         shutil.copy2(src / name, dest / name)
+    # Persist the installing tree's identity before reboot, independently of the backup.
+    from component_bundle import revision
+    label = revision(src)
+    if label:
+        (dest / "revision.txt").write_bytes(label)
 
 
 def checkpoint(work, state, **values):
@@ -248,7 +292,7 @@ def pause_stats(root, call):
 
 
 
-def advance(root, work, state, keys, commands, empty, password, call=run, ask=confirm):
+def advance(root, work, state, keys, commands, empty, password, call=run, ask=confirm, plain=None):
     script = ["bash", str(work / "project/install.sh")]
     boot = (root / "proc/sys/kernel/random/boot_id").read_text().strip()
     phase = state["phase"]
@@ -257,15 +301,14 @@ def advance(root, work, state, keys, commands, empty, password, call=run, ask=co
         ask("База не найдена. Проверили причину остановки и готовы повторить установку?")
         phase = "base"
     if phase == "base":
-        source = work / state["stock"]
+        source = plain or work / state["stock"]
         target = root / "root" / state["target"]
         clean(root, target)
         require(not (root / "run/reboot-required").exists(), "Сначала перезагрузите ОС и повторите мастер")
-        if not target.exists():
-            private_copy(source, target)
-        check(target, state["sums"]["stock"])
-        checkpoint(work, state, phase="installing", boot=boot)
-        call(script + ["--install-base"], True)
+        expected = backup.digest(plain) if plain else state["sums"]["stock"]
+        with install_archive(source, target, expected, temporary=plain is not None):
+            checkpoint(work, state, phase="installing", boot=boot)
+            call(script + ["--install-base"], True)
         verify_base(root, keys)
         checkpoint(work, state, phase="reboot")
         phase = "reboot"
@@ -278,7 +321,7 @@ def advance(root, work, state, keys, commands, empty, password, call=run, ask=co
         print("Проверьте SSH во втором окне и перезагрузите VPS вручную. После входа выполните\n" + RESUME)
         return
     verify_base(root, keys)
-    verify_peers(root, work / state["stock"])
+    verify_peers(root, plain or work / state["stock"])
     require(phase in ("reboot", "components", "migrate", "finish"), "Проверьте состояние восстановления")
     if phase != "finish":
         ask("После перезагрузки SSH и AntiZapret работают, DNS готов. Продолжить?")
@@ -350,7 +393,7 @@ def advance(root, work, state, keys, commands, empty, password, call=run, ask=co
 def inputs(args, home, scratch):
     guide = args.guide or home / "restore.txt"
     if args.manual or not (args.guide or guide.exists() or guide.is_symlink()):
-        files = dict(stock=select(home, args.stock, "backup*.tar.gz"), hub=select(home, args.hub, "hub*.tar.gz*"))
+        files = dict(stock=select(home, args.stock, "backup*.tar.gz*"), hub=select(home, args.hub, "hub*.tar.gz*"))
         sums = {}
         for k, path in files.items():
             value = getattr(args, k + "_sha256") or input(f"SHA256 {path.name} из сохранённой инструкции ")
@@ -415,12 +458,17 @@ def recover(args, root, call, scratch):
     else:
         files, sums = inputs(args, home, scratch)
     password = os.environ.pop("BACKUP_PASS", "")
-    if files["hub"].suffix == ".enc" and not password:
+    if any(map(awg.encrypted_name, files.values())) and not password:
         password = getpass.getpass("Пароль AZ-Hub ")
         require(password, "Нужен пароль")
     with tempfile.TemporaryDirectory(prefix="az-check-") as temp:
         stage = Path(temp) / "snapshot"
-        keys = pair(files["stock"], files["hub"], stage, sums, password)
+        plain = None
+        if awg.encrypted_name(files["stock"]):
+            check(files["stock"], sums["stock"])
+            plain = az_stock.open_stock(files["stock"], Path(temp), password)
+        checked = dict(sums, stock=backup.digest(plain)) if plain else sums
+        keys = pair(plain or files["stock"], files["hub"], stage, checked, password)
         if not state:
             maps = list(args.map_host)
             keep = args.keep_links
@@ -435,9 +483,9 @@ def recover(args, root, call, scratch):
                     urls = [urlsplit(obj.get("base", "")).hostname for obj in (v, page)]
                     if not any(host in changes for host in urls):
                         keep = yes("Вернуть прежние ссылки и публичные описания?")
-            state_new = dict(phase="base", sums=sums, maps=maps, keep=keep, stock="stock.tar.gz",
+            state_new = dict(phase="base", sums=sums, maps=maps, keep=keep, stock="stock.tar.gz.enc" if plain else "stock.tar.gz",
                              branch=os.environ.get("AWG_REPO_BRANCH", "alpha"),
-                             hub="hub.tar.gz" + (".enc" if files["hub"].suffix == ".enc" else ""),
+                             hub="hub.tar.gz" + (".enc" if awg.encrypted_name(files["hub"]) else ""),
                              target=files["stock"].name if files["stock"].parent == home and
                              files["stock"].match("backup*.tar.gz") else "backup-recovery.tar.gz")
         selected = state or state_new
@@ -467,7 +515,7 @@ def recover(args, root, call, scratch):
         print("Для продолжения после перезагрузки или обрыва SSH\n" + RESUME, flush=True)
         print("На время переноса статистика приостанавливается. При отмене см.", work / "project/docs/hub-backup.md")
         os.environ["AWG_REPO_BRANCH"] = selected["branch"]
-        advance(root, work, selected, keys, commands, empty, password, call)
+        advance(root, work, selected, keys, commands, empty, password, call, plain=plain)
 
 
 if __name__ == "__main__":
