@@ -1,12 +1,12 @@
 # Документация и разработка
 
-Стабильная версия находится в `main`. Новые функции проходят проверку в [ветке alpha](https://github.com/blindtechnique/az-hub/tree/alpha).
+Стабильные версии [публикуются в Releases](https://github.com/blindtechnique/az-hub/releases) из `main`. Для воспроизведения выпуска используйте его тег. Новые функции проходят проверку в [ветке alpha](https://github.com/blindtechnique/az-hub/tree/alpha).
 
 - [Справочник AmneziaWG](awg.md) и [руководство VLESS](vless-reference.md).
 - [Что проверяет Доктор](../CONSISTENCY.md) и [совместимость версий AmneziaWG](../tests/interop/README.md).
 - [История изменений](../CHANGELOG.md) и [порядок выпуска](../RELEASE.md).
 
-Для локальной проверки на отдельном Linux-стенде запустите `bash tests/run.sh`. При каждом пуше в `main` или `alpha` отдельно запускается [сетевой стенд GitHub Actions](https://github.com/blindtechnique/az-hub/actions/workflows/alpha-network.yml). Он проверяет работу AWG во время изменений VLESS, маршруты и восстановление DNS. См. [стенд AWG](../tests/interop/README.md) и [проверки VLESS](vless-reference.md#проверки).
+На отдельном Linux-стенде подготовьте эталонные версии и запустите `bash tests/run.sh`. В GitHub Actions [Network lab](../.github/workflows/alpha-network.yml) проверяет маршруты, DNS и работу AWG при изменениях VLESS. [Archive recovery](../tests/recovery_vm/README.md) проверяет восстановление из двух зашифрованных архивов и подключение со старыми профилями после перезагрузки. Сверяйте [запуски по веткам](../RELEASE.md#автоматические-проверки) и [проверки VLESS](vless-reference.md#проверки).
 
 <details>
 <summary>Как подготовить эталонные версии для локальной проверки миграции</summary>
