@@ -514,7 +514,8 @@ def event(peer, dev, action, address, name, number, assigned):
         changed.add(guard.read_text())
     if not changed:
         return True
-    failed = queues.sync(groups, cards, interfaces, only=changed)
+    failed = queues.sync(groups, cards, interfaces, only=changed,
+                         lease=(dev, ix, address, data["owners"].get(address)))
     if guard.exists():
         card = cards.get(guard.read_text(), {})
         return any(r["source"] == "openvpn" and r["certificate_record"] == "V"

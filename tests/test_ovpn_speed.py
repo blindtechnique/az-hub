@@ -218,9 +218,43 @@ management /run/openvpn-server/vpn-udp.sock unix
             queues.store(path, dict(self.data,pid=os.getppid()))
             ov.event(os.getpid(),dev,"update","10.28.0.3","second","02","10.28.0.3")
             self.assertEqual(sync.call_args.kwargs["only"], {"a"*20, "b"*20})
+            self.assertEqual(sync.call_args.kwargs["lease"], (dev, 11, "10.28.0.3", ["second", 2]))
             self.assertEqual(json.loads(path.read_bytes())["owners"]["10.28.0.3"],["second",2])
             ov.event(os.getpid(),dev,"delete","10.28.0.3","","","")
             self.assertNotIn("10.28.0.3",json.loads(path.read_bytes())["owners"])
+
+    def test_lease_change_preserves_verified_vless_and_other_sessions(self):
+        key = "a"*20
+        card = dict(id=key, profiles=[self.client, dict(source="vless", ref="b"*64)])
+        group = dict(speed=dict(down=8, up=4), refs=[r["ref"] for r in card["profiles"]])
+        keep = [[speed.VLESS_DEV, 8, 4, "10.29.240.3"], [speed.VLESS_DEV, 8, 4, "10.28.240.3"],
+                [self.dev, 11, 4, "10.28.0.7"]]
+        addr = [self.dev, 11, 4, "10.28.0.3"]
+        path = queues.file(key)
+        queues.store(path, dict(profiles=speed.identity(card), selectors=sorted(keep)))
+
+        def update(binding, targets):
+            self.assertEqual(speed.identity(binding), speed.identity(card))
+            self.assertTrue(all(t in targets for t in keep))
+            queues.store(path, dict(json.loads(path.read_bytes()), selectors=targets))
+            return True
+
+        def event(owner):
+            return queues.sync({key:group}, {key:card}, {}, only={key},
+                               lease=(self.dev, 11, addr[-1], owner))
+
+        with (patch.object(queues, "index", return_value=11),
+              patch.object(queues, "healthy", return_value=True),
+              patch.object(queues, "live_subset", side_effect=AssertionError("full sync in lease worker")),
+              patch.object(queues, "detach", side_effect=AssertionError("unrelated filters removed")),
+              patch.object(queues, "update_addresses", side_effect=update)):
+            for owner, expected in ((["first",43981], keep+[addr]), (None, keep),
+                                    (["first",43981], keep+[addr]), (["first",2], keep)):
+                self.assertEqual(event(owner), [])
+                self.assertEqual(json.loads(path.read_bytes())["selectors"], sorted(expected))
+            group["refs"] = ["c"*64]
+            self.assertEqual(event(["first",43981]), [key])
+            self.assertEqual(json.loads(path.read_bytes())["selectors"], sorted(keep))
 
     def test_partial_previous_card_does_not_block_unrelated_new_owner(self):
         import os

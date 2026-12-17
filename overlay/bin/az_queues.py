@@ -507,7 +507,24 @@ def live_subset(card, group, interfaces, cache):
     return binding, targets, partial
 
 
-def sync(groups, cards, interfaces, *, only=None):
+def lease_targets(card, group, state, lease):
+    """Change one OpenVPN address without re-discovering unrelated interfaces."""
+    import az_ovpn_speed as ov
+    dev, ix, address, owner = lease
+    registered = set(group["refs"])
+    binding = dict(id=card["id"], profiles=[dict(ref=ref) for ref in registered])
+    if (dev not in ov.TUNNELS or index(dev) != ix or card.get("deleting")
+            or state["profiles"] != speed.identity(binding)):
+        raise ValueError("Изменилась привязка скорости OpenVPN")
+    targets = [t for t in state["selectors"] if (t[0], t[3]) != (dev, address)]
+    if owner and any(r["source"] == "openvpn" and r["ref"] in registered
+                     and r["certificate_record"] == "V"
+                     and [r["name"], ov.serial(r["serial"])] == owner for r in card["profiles"]):
+        targets.append([dev, ix, 4, address])
+    return binding, sorted(targets)
+
+
+def sync(groups, cards, interfaces, *, only=None, lease=None):
     """Retire changed identities before assigning any address to a new owner."""
     directory = speed.DIRECTORY
     pending = {}
@@ -543,6 +560,23 @@ def sync(groups, cards, interfaces, *, only=None):
             if not wanted:
                 detach(key)
                 continue
+            if lease is not None and key in owned:
+                # The OpenVPN worker cannot enter the Xray namespace. A lease
+                # is not evidence that a different protocol lost its routes.
+                # Leave repairs and clearing partial status to the full sync.
+                state = json.loads(file(key).read_bytes())
+                card, targets = lease_targets(cards[key], groups[key], state, lease)
+                old = state["selectors"]
+                kept = [t for t in old if t in targets]
+                if kept != old and not update_addresses(card, kept):
+                    raise ValueError("Не удалось снять адрес OpenVPN")
+                if not healthy(card, kept, filters_cache):
+                    raise ValueError("Проверьте очереди скорости OpenVPN")
+                if kept != targets:
+                    moved[key] = (card, targets)
+                if state.get("partial"):
+                    errors.add(key)
+                continue
             card = cards[key]
             pair = speed.desired(groups[key])
             if key not in owned and (directory / (key+".json")).exists():
@@ -577,7 +611,7 @@ def sync(groups, cards, interfaces, *, only=None):
             pending[key] = (card, targets, pair)
         except ERRORS:
             errors.add(key)
-            if key in owned and not verified:
+            if key in owned and not verified and lease is None:
                 try:
                     detach(key)
                 except ERRORS:
