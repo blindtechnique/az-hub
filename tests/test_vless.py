@@ -222,6 +222,23 @@ class Profiles(unittest.TestCase):
         self.assertNotIn(rule, host + fence)
         self.assertEqual(p.server(self.c)["dns"], p.az_dns(p.addr(self.c, "az", 1)))
 
+    def test_full_vpn_can_reach_only_the_configured_warp_mapping_pool(self):
+        for pool in ("198.18.0.0/15", "10.77.0.0/16"):
+            with self.subTest(pool=pool):
+                c = dict(self.c, fake=pool)
+                out = {o["tag"]: o for o in p.server(c)["outbounds"]}
+                allow = dict(action="allow", ip=[pool])
+                dns = dict(action="allow", ip=[p.addr(c, "az", 1) + "/32"], port=53)
+                self.assertEqual(out["vpn"]["settings"]["finalRules"], [allow])
+                self.assertEqual(out["vpn"]["sendThrough"], p.addr(c, "vpn"))
+                self.assertNotIn("streamSettings", out["vpn"])
+                self.assertEqual(out["az"]["settings"]["finalRules"], [dns, allow])
+                self.assertEqual(out["az-dns"]["settings"]["finalRules"], [dns])
+                host, _, fence = n.guards(c)
+                for rules in (host, fence):
+                    self.assertIn(f"ip daddr {pool} drop", rules)
+                    self.assertIn(f"ip daddr {{ {n.PRIVATE} }} drop", rules)
+
     def test_dns_foreign_unit_is_preserved_before_package_changes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(m, "UNIT", Path(tmp)), \
                 patch.object(m.subprocess, "run") as run:

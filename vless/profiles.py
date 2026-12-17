@@ -341,7 +341,8 @@ def xhttp_profile(profile, port, tls_host=None):
 def server(c):
     clients, rules = [], [rule("az-dns", inboundTag=["resolver"])]
     # Xray 26 blocks private and benchmarking destinations by default for
-    # remote users. Only the actual AZ pool and its DNS need exceptions.
+    # remote users. Selective WARP also returns mapped addresses in full VPN.
+    # The post-DNAT fence still drops unmapped and private destinations.
     allow_dns = dict(action="allow", ip=[addr(c, "az", 1) + "/32"], port=53)
     for mode in MODES:
         # The authenticated email is assigned by the server. Keep routing
@@ -375,7 +376,8 @@ def server(c):
                            dict(protocol="freedom", tag="az", sendThrough=addr(c, "az"),
                                 streamSettings=dict(sockopt=dict(domainStrategy="ForceIPv4")),
                                 settings=dict(finalRules=[allow_dns, dict(action="allow", ip=[c["fake"]])])),
-                           dict(protocol="freedom", tag="vpn", sendThrough=addr(c, "vpn"))],
+                           dict(protocol="freedom", tag="vpn", sendThrough=addr(c, "vpn"),
+                                settings=dict(finalRules=[dict(action="allow", ip=[c["fake"]])]))],
                 routing=dict(rules=rules))
 
 
