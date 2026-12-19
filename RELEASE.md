@@ -51,6 +51,12 @@
 | [Release checks](.github/workflows/release-checks.yml) | PR, push в `main` и `beta`, теги `v*`, вручную, по понедельникам в 03:17 UTC | Совместимость AWG, восстановление после SIGKILL, сборка DKMS |
 | [Xray upstream review](.github/workflows/xray-watch.yml) | Вручную и по понедельникам в 06:17 UTC | [Ревизия и бюллетени Xray](#сопровождение-сборки-xray) |
 
+### Обновление GitHub Actions
+
+В каждом workflow оставляйте только `contents: read`, отключайте сохранение учётных данных в checkout и [закрепляйте внешние Actions по полному SHA коммита](https://docs.github.com/en/actions/reference/security/secure-use). Версию указывайте в комментарии рядом с SHA. Локальная проверка доступна через `python3 tests/test_workflows.py`.
+
+После попадания [конфигурации](.github/dependabot.yml) в основную ветку Dependabot еженедельно проверяет [ветку `alpha`](https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file#target-branch). Перед слиянием PR проверьте изменения Action и сверьте SHA с тегом в исходном репозитории. Например, для checkout выполните `git ls-remote --tags https://github.com/actions/checkout.git 'refs/tags/v5.1.0' 'refs/tags/v5.1.0^{}'`. Для аннотированного тега берите строку с `^{}`. Обновите все вызовы одной версии и проверьте результат CI.
+
 ### Локальная проверка
 
 Работайте на отдельном Linux-стенде. Подготовьте [два эталонных коммита AZ-AWG2](docs/development.md) и зависимости из CI. Проверяйте всё дерево. Первая команда выводит файлы с CRLF, при чистой проверке список пуст.
@@ -72,6 +78,8 @@ bash tests/run.sh
 - `tests/kernel-build.sh` предназначен только для чистого контейнера Ubuntu с DKMS и заголовками. Матрица собирает две ревизии и проверяет vermagic. Загрузку модуля и обновление пакетов в установленной системе проверяйте отдельно.
 
 ## Публикация
+
+Для следующих выпусков рекомендуем [неизменяемые релизы GitHub](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases). Владелец включает режим в настройках репозитория до публикации. Проверьте тег, архив и `SHA256SUMS` ещё в черновике. После публикации убедитесь, что у выпуска есть отметка Immutable. Для исправления файлов потребуется новый выпуск. Включение режима не защищает ранее опубликованный v1.5.0 задним числом.
 
 Назначьте тег проверенному коммиту `main`. Проверьте повторный запуск Release checks на теге. Для сборки вложений из корня репозитория в Bash задайте версию без `v` и полный проверенный SHA. В примере для 1.5.0 используется существующий тег. Для нового выпуска замените обе переменные.
 

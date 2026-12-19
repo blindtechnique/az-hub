@@ -61,10 +61,18 @@ def set_expiry(path, name, svc, end):
 
 
 def remove_peer(path, pub):
-    text = path.read_text(encoding="utf-8")
-    blocks = re.split(r"(?m)(?=^[ \t]*\[Peer\][ \t]*(?:#.*)?$)", text)
-    key = re.compile(r"(?m)^[ \t]*PublicKey[ \t]*=[ \t]*" + re.escape(pub) + r"[ \t]*(?:#.*)?$")
-    atomic(path, (blocks[0] + "".join(b for b in blocks[1:] if not key.search(b))).encode())
+    text = path.read_bytes().decode("utf-8")
+    blocks = re.split(r"(?m)(?=^[ \t]*\[Peer\][ \t]*(?:#.*)?\r?$)", text)
+    key = re.compile(r"(?m)^[ \t]*PublicKey[ \t]*=[ \t]*" + re.escape(pub) + r"[ \t]*(?:#.*)?\r?$")
+    kept = [blocks[0]]
+    for i, block in enumerate(blocks[1:], 1):
+        if not key.search(block):
+            kept.append(block)
+        elif i == len(blocks) - 1 and kept[-1].endswith("\n\n"):
+            # client-awg adds one LF before its peer. Undo that separator too
+            # so repeated temporary Doctor probes leave the original bytes.
+            kept[-1] = kept[-1][:-1]
+    atomic(path, "".join(kept).encode())
 
 
 

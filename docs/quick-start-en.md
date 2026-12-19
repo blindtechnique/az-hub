@@ -1,6 +1,6 @@
 # AZ Hub quick start
 
-AZ Hub manages OpenVPN, WireGuard, AmneziaWG and VLESS clients on an AntiZapret server. The console and Telegram bot use Russian. The commands below use the stable `main` branch.
+AZ Hub manages OpenVPN, WireGuard, AmneziaWG and VLESS clients on an AntiZapret server. The console and Telegram bot use Russian. The default commands use the stable `main` branch.
 
 ## Before you start
 
@@ -15,6 +15,21 @@ cd /root/az-hub && bash install.sh
 ```
 
 Review the components and port changes before accepting. A service restart may interrupt connections.
+
+### Install a specific release
+
+For a first installation on an existing AntiZapret server, use this block instead of the previous one to install exactly v1.5.0. Use a fresh directory. If the commit check fails, the installer will not run.
+
+```bash
+apt-get update && apt-get install -y git &&
+git clone --depth 1 --branch v1.5.0 --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-1.5.0 &&
+cd /root/az-hub-1.5.0 &&
+test "$(git rev-parse HEAD)" = a493b501f5ed9fb7302860455828fb905925bc06 &&
+git switch -c main &&
+bash install.sh
+```
+
+The v1.5.0 installer reads the branch name. Creating a local `main` branch keeps the verified commit checked out and selects published stable releases for future updates.
 
 ## New server
 

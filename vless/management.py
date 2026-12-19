@@ -224,10 +224,11 @@ def install(args, *, setup_speed=False):
         files[DEST / ".vless-tools"] = (b"standalone\n", 0o600)
         label = bundle["revision"](ROOT)
         if label:
-            channel = os.environ.get("AWG_REPO_BRANCH") or bundle["archive_channel"](ROOT)
-            if not channel and (ROOT / ".git").exists():
-                channel = sp.run(["git", "-C", ROOT, "branch", "--show-current"],
-                                 capture_output=True, text=True, timeout=10).stdout.strip()
+            channel = os.environ.get("AWG_REPO_BRANCH") or bundle["checkout_channel"](ROOT)
+            saved = DEST / ".hub-channel"
+            if not channel and saved.is_file():
+                channel = saved.read_text().strip()
+            channel = channel or bundle["archive_channel"](ROOT)
             if channel in ("main", "alpha"):
                 files[DEST / ".hub-channel"] = ((channel + "\n").encode(), 0o600)
                 files[DEST / ".hub-rev"] = (label.splitlines()[0] + b"\n", 0o600)

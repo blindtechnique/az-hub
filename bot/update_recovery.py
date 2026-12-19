@@ -25,6 +25,27 @@ def run(*args, **kwargs):
     sp.run(args, check=True, stdin=sp.DEVNULL, **kwargs)
 
 
+def check_vless(runner):
+    # Let sync take the lock between doctor calls. The last probe at +21s
+    # covers one 15s timer interval, 1s accuracy and 5s of startup slack.
+    delays = (0, 1, 2, 4, 6, 8)
+    for attempt, delay in enumerate(delays, 1):
+        if delay:
+            time.sleep(delay)
+        try:
+            runner("/usr/local/bin/az-vless", "doctor", stdout=sp.DEVNULL,
+                   stderr=sp.PIPE, timeout=120)
+            return
+        except sp.CalledProcessError as exc:
+            reason = exc.stderr or ""
+            if isinstance(reason, bytes):
+                reason = reason.decode(errors="replace")
+            if (attempt == len(delays) or exc.returncode != 1
+                    or reason.strip() != "Не подтверждено поколение Xray"):
+                print(reason.strip(), file=sys.stderr)
+                raise
+
+
 def sync(folder):
     fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
     try:
@@ -64,6 +85,12 @@ def read(path):
 
 def signature(item):
     return None if item is None else [digest(item[0]), item[1]]
+
+
+def file_change(previous, target):
+    return {"old": signature(previous),
+            "content": base64.b64encode(previous[0]).decode() if previous else None,
+            "allowed": [signature(target)]}
 
 
 def release(root):
@@ -166,11 +193,10 @@ class Journal:
             if previous == target:
                 continue
             key = str(path)
-            entry = self.data["files"].setdefault(key, {
-                "old": signature(previous),
-                "content": base64.b64encode(previous[0]).decode() if previous else None,
-                "allowed": [],
-            })
+            if key not in self.data["files"]:
+                self.data["files"][key] = file_change(previous, target)
+                continue
+            entry = self.data["files"][key]
             check(signature(previous) == entry["old"] or signature(previous) in entry["allowed"],
                   f"Файл изменился во время обновления {path}")
             entry["allowed"].append(signature(target))
@@ -235,12 +261,22 @@ def restore_files(data):
         run("systemctl", "restart", "awg-bot")
 
 
-def restore_vless(item):
+def check_vless_source(item):
     old = Path(item["old"])
-    current = CURRENT.resolve(strict=True)
-    check(CURRENT.is_symlink() and current.parent == CURRENT.parent and old.parent == CURRENT.parent
-          and not old.is_symlink() and release(old) == item["files"], "Проверьте исходную версию VLESS")
+    check(not old.is_symlink() and release(old) == item["files"]
+          and not any((old / name).is_symlink() for name in item["files"]),
+          "Проверьте исходную версию VLESS")
+    return old
+
+
+def vless_rollback_plan(item, link):
+    """Validate both generations before either rollback path touches shared HTTPS."""
+    current = link.resolve(strict=True)
+    check(link.is_symlink() and current.parent == link.parent
+          and Path(item["old"]).parent == link.parent, "Проверьте исходную версию VLESS")
+    old = check_vless_source(item)
     live = release(current)
+    check(not any((current / name).is_symlink() for name in live), "Проверьте текущую версию VLESS")
     # Older installs bundled setup helpers that manage.py update does not
     # copy. A completed rollback can therefore have the exact old runtime
     # without these helpers. Never relax checks on the saved source or payload.
@@ -251,6 +287,13 @@ def restore_vless(item):
     if not restored:
         check(all(live.get(name) == sha for name, sha in item["new"].items()),
               "Установлена другая версия VLESS")
+    return old, restored
+
+
+def restore_vless(item, *, files=None):
+    old, restored = vless_rollback_plan(item, CURRENT)
+    if files is not None:
+        restore_files(files)
     if not restored or VLESS_PENDING.exists():
         # manage.update takes its own lock, honours pending revocations and
         # renders old code from live state. Never restore an old users database.
@@ -287,11 +330,12 @@ def recover(automatic):
         journal.report("recovering")
         done = committed(data)
         if not done:
-            restore_files(data)
             if data.get("vless"):
-                restore_vless(data["vless"])
+                restore_vless(data["vless"], files=data)
+            else:
+                restore_files(data)
         if data.get("has_vless"):
-            run("/usr/local/bin/az-vless", "doctor", stdout=sp.DEVNULL, timeout=120)
+            check_vless(run)
         if data.get("page"):
             run("systemctl", "is-active", "--quiet", SOCKET)
         if data.get("bot", True):

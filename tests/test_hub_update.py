@@ -514,6 +514,114 @@ class Unified(unittest.TestCase):
             self.assertEqual(self.exercise()[0], 0)
             self.assertEqual(page.page_style.HOME.read_text(), "custom")
 
+    def test_doctor_retries_only_unconfirmed_generation(self):
+        error = "Не подтверждено поколение Xray\n"
+        def failed(message):
+            return subprocess.CalledProcessError(1, ["doctor"], stderr=message)
+        with patch.object(recovery.time, "sleep") as sleep:
+            worker = Mock(side_effect=[failed(error), failed(error.encode()), None])
+            recovery.check_vless(worker)
+            self.assertEqual(worker.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            for failure, count in ((failed(error), 6), (failed("nginx"), 1),
+                                   (failed(error + "nginx"), 1),
+                                   (subprocess.CalledProcessError(-9, ["doctor"], stderr=error), 1),
+                                   (subprocess.TimeoutExpired("doctor", 120), 1)):
+                worker = Mock(side_effect=failure)
+                with self.assertRaises(type(failure)) as caught:
+                    recovery.check_vless(worker)
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(worker.call_count, count)
+                self.assertTrue(all(call.args[-1] == "doctor" for call in worker.call_args_list))
+
+    def test_doctor_waits_for_one_sync_cycle_without_repeating_update(self):
+        error = subprocess.CalledProcessError(1, ["doctor"], stderr="Не подтверждено поколение Xray")
+        worker = Mock(side_effect=[error] * 5 + [None])
+        with patch.object(recovery.time, "sleep") as sleep, patch.object(tx, "command", worker):
+            tx.check_vless()
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4, 6, 8])
+        self.assertEqual(worker.call_count, 6)
+        self.assertTrue(all(call.args == ("/usr/local/bin/az-vless", "doctor")
+                            for call in worker.call_args_list))
+
+    def test_vless_shared_nginx_rollback_before_old_renderer(self):
+        old = hub.CURRENT.resolve()
+        (old / "xray").write_bytes(b"fixture")
+        sha = recovery.digest(b"fixture")
+        new = self.root / "release-new"
+        new.mkdir()
+        for name in manage.FILES:
+            shutil.copyfile(manage.SRC / name, new / name)
+        shutil.copyfile(old / "xray", new / "xray")
+        site = self.root / "az-tls.conf"
+        hub.STATE.write_text('{"tls_port":8443,"shared_443":"on"}')
+        undo = tx.Undo()
+        undo.journal = recovery.Journal(dict(files={}, managed=False))
+
+        def apply(src, *args):
+            if src == old:
+                self.assertEqual(recovery.read(site), (b"legacy", 0o640))
+            else:
+                self.assertIn(str(site), undo.journal.data["files"])
+                recovery.atomic(site, b"current", 0o644)
+            hub.CURRENT.unlink()
+            hub.CURRENT.symlink_to(old if src == old else new)
+
+        with patch.object(tx, "check_vless"), patch.object(tx, "vless_code", side_effect=apply), \
+                patch.object(manage.disconnect, "BINARY", sha), patch.object(recovery, "run"), \
+                patch.object(recovery, "ROOT", self.root), \
+                patch.multiple(manage.subscription_port, SITE=site, transport=lambda c: (b"legacy", b"current")):
+            recovery.atomic(site, b"legacy", 0o640)
+            tx.update_vless(manage, undo)
+            self.assertTrue(undo.journal.data["managed"])
+            (new / "xray").write_bytes(b"unrelated")
+            with self.assertRaisesRegex(ValueError, "VLESS"):
+                undo[-1]()
+            self.assertEqual(site.read_bytes(), b"current")
+            self.assertEqual(hub.CURRENT.resolve(), new)
+            recovery.run.assert_not_called()
+            shutil.copyfile(old / "xray", new / "xray")
+            site.write_bytes(b"local edit")
+            with self.assertRaises(ValueError):
+                undo[-1]()
+            self.assertEqual(site.read_bytes(), b"local edit")
+            self.assertEqual(hub.CURRENT.resolve(), new)
+            site.write_bytes(b"current")
+            undo.pop()()
+            self.assertEqual(hub.CURRENT.resolve(), old)
+            recovery.run.assert_any_call("nginx", "-t")
+            recovery.run.assert_any_call("systemctl", "reload", "nginx")
+            site.unlink()
+            site.symlink_to(old / "xray")
+            with self.assertRaises(ValueError):
+                tx.vless_site_change(manage)
+
+    def test_vless_interruption_before_release_switch_recovers_pending(self):
+        old = hub.CURRENT.resolve()
+        (old / "xray").write_bytes(b"fixture")
+        pending = hub.STATE.with_name("pending.json")
+        undo = tx.Undo()
+        desired = b'{"revoked":true,"usage":123}'
+
+        def apply(src, binary, digest):
+            if src == manage.SRC:
+                pending.write_bytes(desired)
+                raise subprocess.CalledProcessError(-9, ["manage.py"])
+            self.assertEqual((src, binary), (old, old / "xray"))
+            self.assertEqual(pending.read_bytes(), desired)
+            pending.replace(hub.STATE)
+
+        with patch.object(tx, "check_vless"), patch.object(tx, "vless_code", side_effect=apply) as code, \
+                patch.object(manage.disconnect, "BINARY", recovery.digest(b"fixture")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                tx.update_vless(manage, undo)
+            self.assertEqual(hub.CURRENT.resolve(), old)
+            undo[-1]()
+            undo[-1]()
+            self.assertFalse(pending.exists())
+            self.assertEqual(hub.STATE.read_bytes(), desired)
+            self.assertEqual(code.call_count, 2)
+
     def test_vless_unchanged_skip_and_revert_against_current_state(self):
         old = hub.CURRENT.resolve()
         binary = old/"xray"
@@ -521,6 +629,9 @@ class Unified(unittest.TestCase):
         sha = hashlib.sha256(binary.read_bytes()).hexdigest()
         new = self.root/"release-new"
         new.mkdir()
+        for name in manage.FILES:
+            shutil.copyfile(manage.SRC / name, new / name)
+        shutil.copyfile(binary, new / "xray")
         undo = []
         commands = []
 
@@ -746,6 +857,28 @@ class InterruptedUpdate(unittest.TestCase):
         with self.assertRaises(ValueError):
             recovery.restore_vless(item)
         recovery.run.assert_not_called()
+
+    def test_damaged_vless_source_cannot_replace_live_site(self):
+        old, new = self.root / "previous", self.root / "new"
+        for path in (old, new):
+            path.mkdir()
+            (path / "xray").write_bytes(b"binary")
+            (path / "manage.py").write_text(path.name)
+        recovery.CURRENT.symlink_to(new)
+        self.journal.save(vless=dict(old=str(old), files=recovery.release(old), new=recovery.release(new)),
+                          managed=True, has_vless=True)
+        (old / "manage.py").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "VLESS"):
+            recovery.main(True)
+        self.assertEqual(self.phase(), "recovery_failed")
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertTrue(recovery.pending())
+        recovery.main(True)
+        recovery.run.assert_not_called()
+        (old / "manage.py").write_text(old.name)
+        recovery.main(False)
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.path.read_bytes(), b"old")
 
     def test_rebuild_old_vless_code_from_live_state(self):
         old, new = self.root / "previous", self.root / "new"

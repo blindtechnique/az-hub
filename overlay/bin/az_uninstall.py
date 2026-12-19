@@ -165,8 +165,9 @@ class Plan:
                     self.unit(path.name, path.read_bytes())
         for ext, text in az_access.timer_units().items():
             self.unit(az_access.UNIT + "." + ext, text)
-        for ext, text in zip((".service", ".timer"), safe_update.recovery_units()):
-            self.unit(safe_update.WATCH + ext, text)
+        for ext, text, legacy in zip((".service", ".timer"), safe_update.recovery_units(),
+                                     safe_update.recovery_units(legacy=True)):
+            self.unit(safe_update.WATCH + ext, text, legacy)
         for dev in events.TUNNELS:
             if exists(events.dropin(dev)) or exists(speed.dropin(dev)):
                 self.add(events.dropin(dev), events.settings(dev))
@@ -245,9 +246,13 @@ class Plan:
         self.notes.append("Сохранить общие пакеты, модуль ядра и настройки Knot без подтверждённого авторства")
 
     def https(self, hub):
+        import https_socket
         import page_setup as page
         import units
         import network
+        for path, data, _ in https_socket.artifacts(SYSTEM):
+            self.add(path, data)
+        self.add(*safe_update.legacy_https_drop(SYSTEM))
         if hub.v.exists():
             self.vless = True
             for name, body in units.units(backup.read(hub.v)).items():
@@ -331,8 +336,9 @@ class Plan:
             return
         for hook in az_kmod.hooks(SYSTEM.parent.parent):
             if exists(hook):
-                if not hook.is_symlink() and hook.is_file() and hook.read_bytes() == az_kmod.HOOK:
-                    self.add(hook, az_kmod.HOOK)
+                expected, _ = az_kmod.hook_spec(hook)
+                if not hook.is_symlink() and hook.is_file() and hook.read_bytes() == expected:
+                    self.add(hook, expected)
                 else:
                     self.notes.append(f"Сохранить сторонний файл {hook}")
         updater = BIN / "az-awg2-update"
