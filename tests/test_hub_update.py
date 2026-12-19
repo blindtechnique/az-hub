@@ -106,6 +106,63 @@ class Unified(unittest.TestCase):
         self.assertIn("CapabilityBoundingSet=", text)
         self.assertNotIn("CAP_SYS_MODULE", text)
         self.assertNotIn("CAP_SYS_PTRACE", text)
+        order = "After=antizapret.service nginx.service az-vless-sync.service az-hub-page.socket awg-bot.service"
+        self.assertIn(order, text.splitlines())
+        self.assertIn("After=network-online.target az-awg2-recover.service", text.splitlines())
+        self.assertEqual([s for s in text.splitlines() if s.startswith(("Requires=", "Wants="))],
+                         ["Wants=network-online.target"])
+        self.assertNotIn("az-vless.service", text)
+        self.assertNotIn(order, (units / (recovery.WATCH+".timer")).read_text())
+
+    def test_legacy_recovery_order_only_for_matching_forward_update(self):
+        units = self.root / "watch-units"
+        (units/"timers.target.wants").mkdir(parents=True)
+        with patch.object(recovery, "UNITS", units), patch.object(recovery, "run"):
+            recovery.install_watch()
+        unit = units / (recovery.WATCH+".service")
+        current = unit.read_bytes()
+        legacy = b"".join(line for line in current.splitlines(True) if not line.startswith(b"After=antizapret"))
+        unit.write_bytes(legacy)
+        pending = self.root / "pending.json"
+        frozen = pending.with_name("recover.py")
+        frozen.write_bytes(b"old coordinator")
+
+        def upgrade():
+            return manage.service_files.order_legacy_recovery(units, manage.SRC, pending)
+
+        def arm(step, sha):
+            pending.write_text(json.dumps(dict(step=step, vless=dict(new={"manage.py": sha}))))
+
+        self.assertFalse(upgrade())
+        digest = hashlib.sha256((manage.SRC/"manage.py").read_bytes()).hexdigest()
+        for step, sha in (("web", digest), ("vless", "0"*64)):
+            arm(step, sha)
+            self.assertFalse(upgrade())
+            self.assertEqual(unit.read_bytes(), legacy)
+        arm("vless", digest)
+        record = pending.read_bytes()
+        unit.write_bytes(legacy + b"# local changes\n")
+        self.assertFalse(upgrade())
+        self.assertEqual(unit.read_bytes(), legacy + b"# local changes\n")
+        other = self.root / "foreign"
+        other.write_bytes(legacy)
+        unit.unlink()
+        unit.symlink_to(other)
+        self.assertFalse(upgrade())
+        self.assertEqual(other.read_bytes(), legacy)
+        unit.unlink()
+        unit.write_bytes(legacy)
+        unit.chmod(0o666)
+        with self.assertRaises(ValueError):
+            upgrade()
+        self.assertEqual(unit.read_bytes(), legacy)
+        unit.chmod(0o644)
+        self.assertTrue(upgrade())
+        self.assertEqual(unit.read_bytes(), current)
+        self.assertFalse(upgrade())
+        self.assertEqual(pending.read_bytes(), record)
+        self.assertEqual(frozen.read_bytes(), b"old coordinator")
+
     def test_upstream_only_queries_antizapret(self):
         cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=11)))
         payload = dict(antizapret=dict(known=True, remote="abcdef"), layer=dict(branch="alpha"))
