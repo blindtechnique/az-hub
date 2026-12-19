@@ -114,6 +114,19 @@ class Unified(unittest.TestCase):
         self.assertNotIn("az-vless.service", text)
         self.assertNotIn(order, (units / (recovery.WATCH+".timer")).read_text())
 
+    def test_stop_watch_persists_removal_with_or_without_wants_directory(self):
+        units = self.root / "watch-units"
+        wants = units / "timers.target.wants"
+        units.mkdir()
+        for present in (False, True):
+            if present:
+                wants.mkdir()
+            with patch.object(recovery, "UNITS", units), patch.object(recovery, "run") as run, \
+                    patch.object(recovery, "sync", wraps=recovery.sync) as synced:
+                recovery.stop_watch()
+                run.assert_called_once_with("systemctl", "disable", "--now", recovery.WATCH + ".timer")
+                self.assertEqual([c.args[0] for c in synced.call_args_list], [wants, units])
+
     def test_legacy_recovery_order_only_for_matching_forward_update(self):
         units = self.root / "watch-units"
         (units/"timers.target.wants").mkdir(parents=True)

@@ -575,6 +575,14 @@ def old_update_context(lock=Path("/run/az-hub-components.lock")):
     return False
 
 
+def sync_path(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def bundle(hub, password=None, *, old_update=False):
     import az_stock
     import restore_guide
@@ -610,10 +618,17 @@ def bundle(hub, password=None, *, old_update=False):
         folder.mkdir(mode=0o700)
         for kind, src in (("stock",stock), ("hub",archive)):
             os.link(src, folder / names[kind])
+            # A hard link alone does not persist the archive's data. The
+            # updater can lose power as soon as this bundle is returned.
+            sync_path(folder / names[kind])
         with (folder / "restore.txt").open("x", encoding="utf-8") as out:
             os.fchmod(out.fileno(), 0o600)
             out.write(guide)
+            out.flush()
+            os.fsync(out.fileno())
+        sync_path(folder)
         folder.rename(target)
+        sync_path(hub.store)
     print("Сохраните все три файла вне VPS. На новом сервере положите их в /root.")
     print(target)
     return target

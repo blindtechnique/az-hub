@@ -150,6 +150,12 @@ WantedBy=timers.target
 def stop_watch():
     try:
         run("systemctl", "disable", "--now", WATCH + ".timer")
+        # systemctl may remove the wants directory with its last symlink.
+        try:
+            sync(UNITS / "timers.target.wants")
+        except FileNotFoundError:
+            pass
+        sync(UNITS)
     except (OSError, sp.CalledProcessError):
         print("Проверьте таймер", WATCH, flush=True)
 

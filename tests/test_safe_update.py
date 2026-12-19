@@ -379,6 +379,34 @@ class Update(unittest.TestCase):
             self.interrupt()
         self.assertIn(su.JOURNAL, synced)
 
+    def test_timer_removal_synced_after_commit_and_rollback(self):
+        su.JOURNAL.mkdir()
+        wants = self.system / "timers.target.wants"
+        wants.mkdir()
+        events = []
+        sync = su.sync_dir
+
+        def remember(folder):
+            sync(folder)
+            events.append(folder)
+
+        def disable(*args):
+            self.assertEqual(args, ("systemctl", "disable", "--now", su.WATCH + ".timer"))
+            link.unlink()
+            if not committed:
+                wants.rmdir()
+            events.append("disabled")
+
+        for committed in (True, False):
+            with self.subTest(committed=committed):
+                (su.JOURNAL / "pending.json").write_text("{}")
+                link = wants / (su.WATCH + ".timer")
+                link.symlink_to(self.system / link.name)
+                events.clear()
+                with patch.object(su, "sync_dir", remember), patch.object(su, "run", disable):
+                    su.finish(committed)
+                self.assertEqual(events, [su.JOURNAL, "disabled"] + ([wants] if committed else []) + [self.system])
+
     def test_resume_after_crash_and_second_interruption(self):
         self.interrupt()
         with self.assertRaisesRegex(RuntimeError, "завершите откат"):
