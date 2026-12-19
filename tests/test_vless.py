@@ -2538,7 +2538,8 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 install()
             activate.assert_called_once()
 
-    def test_rollback(self):
+    @contextlib.contextmanager
+    def rollback_fixture(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             paths = dict(ETC=root, STATE=root/"state", SERVER=root/"server", FEED=root/"feed",
@@ -2551,20 +2552,111 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                   patch.object(https.page_style, "FRONT", root/"homepage.conf"),
                   patch.object(https, "SITE", root/"subscriptions.conf"),
                   patch.object(m, "reserve"), patch.object(n, "down"),
+                  patch.object(m, "checkpoint_traffic", return_value=None) as checkpoint,
                   patch.object(n, "discover", return_value=[self.c["fake"]]),
                   patch.object(n, "present", return_value=(False,)*3), patch.object(m, "activate") as activate):
                 m.apply(self.c, root/"release", fresh=True)
                 prepare.assert_called_once_with()
-                before = {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
-                self.assertEqual(m.STATE.stat().st_mode & 0o777, 0o600)
-                changed = copy.deepcopy(self.c)
+                checkpoint.reset_mock()
+                yield root, system, activate, checkpoint
+
+    def test_rollback(self):
+        with self.rollback_fixture() as (root, system, activate, _):
+            before = {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
+            self.assertEqual(m.STATE.stat().st_mode & 0o777, 0o600)
+            changed = copy.deepcopy(self.c)
+            changed["users"]["bob"] = p.new_user()
+            activate.side_effect = [ValueError("startup"), None]
+            with self.assertRaisesRegex(ValueError, "startup"):
+                m.apply(changed, root/"next")
+            self.assertEqual(m.CURRENT.readlink(), root/"release")
+            self.assertEqual(before, {f: f.read_bytes() for f in root.rglob("*") if f.is_file()})
+            self.assertNotIn("awg", str(system.call_args_list))
+
+    def test_failed_xray_keeps_usage_with_original_credentials_and_limit(self):
+        up = "user>>>alice@az>>>traffic>>>uplink"
+        down = "user>>>alice@vpn>>>traffic>>>downlink"
+        run = "a"*32
+        self.u["quota"] = m.meter("alice", 100000, (run, {up: 100, down: 500}))
+        self.u["quota"].update(up=7, down=11)
+        first = (run, {up: 150, down: 600})
+        final = (run, {up: 468, down: 34268})
+        for action in ("upgrade", "reset", "remove", "raise"):
+            with self.subTest(action=action), self.rollback_fixture() as (root, _, activate, checkpoint):
+                changed = m.read()
                 changed["users"]["bob"] = p.new_user()
+                changed["users"]["alice"]["page_json"] = False
+                user = changed["users"]["alice"]
+                if action == "reset":
+                    user["quota"] = m.meter("alice", 100000, first)
+                elif action == "remove":
+                    user.pop("quota")
+                elif action == "raise":
+                    user["quota"]["limit"] *= 2
+                checkpoint.return_value = final
                 activate.side_effect = [ValueError("startup"), None]
-                with self.assertRaisesRegex(ValueError, "startup"):
+                with patch.object(m, "quota_sample", return_value=first), self.assertRaisesRegex(ValueError, "startup"):
                     m.apply(changed, root/"next")
-                self.assertEqual(m.CURRENT.readlink(), root/"release")
-                self.assertEqual(before, {f: f.read_bytes() for f in root.rglob("*") if f.is_file()})
-                self.assertNotIn("awg", str(system.call_args_list))
+                restored = m.read()
+                expected = copy.deepcopy(self.c)
+                q = expected["users"]["alice"]["quota"]
+                q.update(up=375, down=33779, raw=[468, 0, 0, 34268])
+                self.assertEqual(restored, expected)
+                self.assertEqual(activate.call_args.args[0], expected)
+                self.assertFalse((root/"pending.json").exists())
+                feed = json.loads(m.FEED.read_bytes())
+                self.assertEqual(feed[m.mobile_path(restored, self.u, "vpn")]["usage"], m.usage(q))
+                with patch.object(m, "quota_sample", return_value=("b"*32, {up: 92, down: 8442})):
+                    m.collect_quotas(restored)
+                    m.collect_quotas(restored)
+                self.assertEqual(m.usage(restored["users"]["alice"]["quota"]),
+                                 dict(up=467, down=42221, limit=100000))
+
+    def test_rollback_does_not_reopen_user_exhausted_during_failed_increase(self):
+        key = "user>>>alice@vpn>>>traffic>>>downlink"
+        self.u["quota"] = m.meter("alice", 10, ("a"*32, {}))
+        self.c["users"]["bob"] = p.new_user()
+        with self.rollback_fixture() as (root, _, activate, _):
+            changed = m.read()
+            changed["users"]["alice"]["quota"]["limit"] = 100
+            activate.side_effect = [ValueError("timeout"), None]
+            with patch.object(m, "quota_sample", return_value=("a"*32, {key: 10})), self.assertRaisesRegex(ValueError, "timeout"):
+                m.apply(changed, root/"next")
+            self.assertFalse(p.active(m.read()["users"]["alice"]))
+            accounts = m.accounts(json.loads(m.SERVER.read_bytes()))
+            self.assertEqual(set(accounts), {"bob@vpn", "bob@az"})
+            self.assertNotIn("/"+self.u["token"], json.loads(m.FEED.read_bytes()))
+
+    def test_bad_final_sample_does_not_discard_earlier_usage_or_prevent_rollback(self):
+        key = "user>>>alice@vpn>>>traffic>>>downlink"
+        self.u["quota"] = m.meter("alice", 100, ("a"*32, {}))
+        with self.rollback_fixture() as (root, _, activate, checkpoint):
+            checkpoint.return_value = ("a"*32, {key: -1})
+            activate.side_effect = [ValueError("startup"), None]
+            with (patch.object(m, "quota_sample", return_value=("a"*32, {key: 42})),
+                  contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaisesRegex(ValueError, "startup")):
+                m.apply(m.read(), root/"next")
+            self.assertIn("некорректный снимок", log.getvalue())
+            self.assertEqual(m.read()["users"]["alice"]["quota"]["down"], 42)
+            self.assertEqual(m.CURRENT.readlink(), root/"release")
+            self.assertFalse((root/"pending.json").exists())
+
+    def test_rollback_charges_late_traffic_once_even_if_reactivation_fails(self):
+        key = "user>>>alice@vpn>>>traffic>>>downlink"
+        self.u["quota"] = m.meter("alice", 1000, ("a"*32, {}))
+        self.c["tls_port"] = 8443
+        with patch.object(https, "transport", return_value=(None, b"start")), patch.object(https, "reload_site"), \
+                patch.object(https, "check_tls") as tls, self.rollback_fixture() as (root, _, activate, checkpoint):
+            checkpoint.side_effect = [("a"*32, {key: 100}), ("b"*32, {key: 70})]
+            activate.side_effect = [None, ValueError("reactivation")]
+            tls.side_effect = ValueError("bad TLS")
+            with patch.object(https, "transport", return_value=(None, b"new")), \
+                    patch.object(m, "quota_sample", return_value=("a"*32, {key: 100})), \
+                    self.assertRaisesRegex(ValueError, "reactivation"):
+                m.apply(m.read(), root/"next")
+            pending = json.loads((root/"pending.json").read_bytes())
+            self.assertEqual(pending, m.read())
+            self.assertEqual(pending["users"]["alice"]["quota"]["down"], 170)
 
     @contextlib.contextmanager
     def request_unit_fixture(self):

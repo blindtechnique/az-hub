@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -214,9 +215,44 @@ class Update(unittest.TestCase):
         self.assertEqual((service.replace(line, "After=network-online.target"), timer),
                          su.recovery_units(legacy=True))
 
+    def shared_https(self):
+        guard = su.https_guard_module()
+        guard.PRIVATE = self.root / "private"
+        guard.HELPER = guard.PRIVATE / "https_socket.py"
+        guard.PRIVATE.mkdir(mode=0o700)
+        web = guard.PRIVATE / "web"
+        web.mkdir()
+        web.chmod(0o755)
+        self.listener = web / "https.sock"
+        self.server = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.server.bind(str(self.listener))
+        self.server.listen()
+        self.protected = {"units": ["nginx.service", su.host_guard.ENTRY_SOCKET], "ports": {},
+                          "entry": ["tcp 0.0.0.0:443"]}
+        su.host_guard.snapshot.return_value = self.protected
+        self.enterContext(patch.object(su, "https_guard_module", return_value=guard))
+        self.enterContext(patch.object(guard, "managed_site", return_value=True))
+        # Model only these root-owned paths, also on an unprivileged CI runner.
+        original = Path.lstat
+        self.temporary, _ = su.legacy_https_drop(self.system)
+        self.permanent = self.system / guard.DROP_IN
+        self.owners = dict.fromkeys((guard.PRIVATE, web, self.listener, guard.HELPER,
+                                     self.temporary.parent, self.temporary, self.permanent), 0)
+
+        def metadata(path):
+            st = original(path)
+            if path not in self.owners:
+                return st
+            return SimpleNamespace(st_uid=self.owners[path], st_mode=st.st_mode, st_nlink=st.st_nlink,
+                                   st_ino=st.st_ino, st_dev=st.st_dev, st_ctime_ns=st.st_ctime_ns)
+
+        self.enterContext(patch.object(Path, "lstat", metadata))
+        return guard
+
     @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
     def test_standalone_update_guards_legacy_https_only_while_pending(self):
-        protected = {"units": ["nginx.service"], "entry": ["tcp 0.0.0.0:443"]}
+        guard = self.shared_https()
+        protected = self.protected
         su.JOURNAL.mkdir()
         directory = self.system / "nginx.service.d"
         temporary = directory / "az-hub-update-https.conf"
@@ -230,10 +266,16 @@ class Update(unittest.TestCase):
         self.assertIn(f"{helper} --pending", temporary.read_text())
         su.legacy_https_guard()
         self.assertFalse(temporary.exists())
-        permanent.write_text("already guarded")
+        permanent.write_text("foreign")
+        with self.assertRaisesRegex(RuntimeError, "чужой"):
+            su.legacy_https_guard(protected)
+        self.assertEqual(permanent.read_text(), "foreign")
+        for path, data, mode in guard.artifacts(self.system):
+            path.write_bytes(data)
+            path.chmod(mode)
         su.legacy_https_guard(protected)
         self.assertFalse(temporary.exists())
-        self.assertEqual(permanent.read_text(), "already guarded")
+        self.assertEqual(permanent.read_bytes(), guard.CONFIG)
         permanent.unlink()
         temporary.write_text("foreign")
         with self.assertRaises(RuntimeError):
@@ -241,6 +283,78 @@ class Update(unittest.TestCase):
         su.legacy_https_guard()
         self.assertEqual(temporary.read_text(), "foreign")
         self.assertFalse(self.ctl)
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_commit_keeps_https_guard_and_live_socket(self):
+        guard = self.shared_https()
+        original = self.listener.stat()
+        finish = su.finish
+
+        def cut(committed):
+            self.assertTrue(committed)
+            self.assertTrue((su.JOURNAL / "pending.json").is_file())
+            self.assertTrue(self.temporary.is_file())
+            for path, data, mode in guard.artifacts(self.system):
+                self.assertTrue(guard.matches(path, data))
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+            finish(committed)
+            raise SystemExit(137)
+
+        with patch.object(su, "finish", cut), self.assertRaises(SystemExit):
+            su.main(ROOT)
+        self.assertFalse((su.JOURNAL / "pending.json").exists())
+        self.assertFalse(self.temporary.exists())
+        self.assertEqual(self.permanent.read_bytes(), guard.CONFIG)
+        self.assertNotIn(("restart", "nginx"), self.ctl)
+        guard.cleanup(guard.PRIVATE, guard.managed_site)
+        self.assertTrue(os.path.samestat(original, self.listener.stat()))
+        self.server.close()
+        guard.cleanup(guard.PRIVATE, guard.managed_site)
+        self.assertFalse(self.listener.exists())
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_guard_interrupted_publish_rolls_back_only_new_files(self):
+        guard = self.shared_https()
+        guard.HELPER.write_bytes(Path(guard.__file__).read_bytes())
+        install = guard.install
+
+        def cut(*args):
+            self.assertTrue(install(*args))
+            raise SystemExit(137)
+
+        with patch.object(guard, "install", cut), self.assertRaises(SystemExit):
+            su.main(ROOT)
+        self.assertTrue(self.permanent.exists() and self.temporary.exists())
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--automatic")
+        self.assertEqual(result.exception.code, 2)
+        self.assertFalse(self.permanent.exists() or self.temporary.exists())
+        self.assertEqual(guard.HELPER.read_bytes(), Path(guard.__file__).read_bytes())
+        self.assertTrue(self.listener.is_socket())
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_guard_refuses_foreign_paths(self):
+        guard = self.shared_https()
+        su.JOURNAL.mkdir()
+        directory = self.temporary.parent
+        directory.mkdir()
+        for path in (directory, guard.PRIVATE, self.listener):
+            self.owners[path] = 1000
+            with self.assertRaises(RuntimeError):
+                su.legacy_https_guard(self.protected)
+            self.owners[path] = 0
+        foreign = self.root / "foreign"
+        foreign.write_bytes(b"untouched")
+        guard.HELPER.symlink_to(foreign)
+        with self.assertRaisesRegex(RuntimeError, "чужой"):
+            su.legacy_https_guard(self.protected)
+        self.assertTrue(guard.HELPER.is_symlink())
+        self.assertFalse(self.temporary.exists() or self.permanent.exists())
+        self.assertEqual(foreign.read_bytes(), b"untouched")
+        guard.HELPER.unlink()
+        guard.managed_site.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "общего HTTPS"):
+            su.legacy_https_guard(self.protected)
 
     def test_recovery_paths_synced_before_pending_is_published(self):
         wants = self.system / "timers.target.wants"

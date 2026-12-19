@@ -436,7 +436,8 @@ def record_traffic(c, retiring=False):
     raw = json.loads(query("ip", "netns", "exec", net.NS, XR, "api", "statsquery",
                            "--server=127.0.0.1:10085"))
     p.require(invocation() == run, "Xray перезапустился во время опроса")
-    snapshot = traffic_snapshot(c, run, {r["name"]: int(r.get("value", 0)) for r in raw.get("stat") or []})
+    values = {r["name"]: int(r.get("value", 0)) for r in raw.get("stat") or []}
+    snapshot = traffic_snapshot(c, run, values)
     if retiring:
         for user in snapshot["users"].values():
             user["active"] = False
@@ -444,13 +445,14 @@ def record_traffic(c, retiring=False):
                             capture_output=True, timeout=4)
     p.require(result.returncode == 0 and result.stdout.strip() == b"saved",
               "Не удалось сохранить статистику VLESS. Проверьте версию слоя AWG и доступ к базе")
+    return run, values
 
 
 def checkpoint_traffic(c, retiring=False):
     if c is None or not STATS.is_file():
         return
     try:
-        record_traffic(c, retiring)
+        return record_traffic(c, retiring)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         # Accounting must never prevent expiry, rollback or a service restart.
         print("Пропущен снимок статистики VLESS", file=sys.stderr)
@@ -738,11 +740,13 @@ def switch_release(release):
 def apply(c, release=None, fresh=False, recovering=False, periodic=False, *, resuming_install=False):
     old = None if fresh or recovering else read()
     project_access(c)
-    if not fresh and not recovering:
+    sample = None
+    if old and any("quota" in u for cfg in (c, old) for u in cfg["users"].values()):
         # Also checkpoint before a planned Xray restart. A missed sample must
         # not prevent revocation or recovery of other accounts.
         try:
-            collect_quotas(c)
+            sample = quota_sample()
+            access.collect_quotas(c, lambda: sample)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             print("Пропущен опрос лимитов VLESS. Повтор при следующей синхронизации.", file=sys.stderr)
     if any("quota" in u for u in c["users"].values()):
@@ -771,7 +775,8 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False, *, res
         # live. Persist the new ACL before doing any fallible network work.
         write(pending, encode(c))
     try:
-        _apply(c, old, release, fresh, recovering, periodic, revoking, pending, resuming_install=resuming_install)
+        _apply(c, old, release, fresh, recovering, periodic, revoking, pending,
+               resuming_install=resuming_install, sample=sample)
     except BaseException:
         if revoking or recovering:
             # Never report or leave a failed withdrawal as a successful grant.
@@ -829,7 +834,36 @@ def _refresh_live(c, old, files, changed, target, pending, binary, *, periodic, 
             write(FEED, files[FEED])
 
 
-def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, resuming_install=False):
+def _rollback_usage(old, samples, before, changed, nets):
+    # Replay verified counters against the original cursors. The failed
+    # request may have reset, raised or even removed an individual quota.
+    if not any("quota" in u for u in old["users"].values()):
+        return
+    active = {name for name, u in old["users"].items() if p.active(u)}
+    for sample in samples:
+        if sample is not None:
+            try:
+                access.collect_quotas(old, lambda sample=sample: sample)
+            except (ValueError, KeyError, TypeError):
+                # Bad counters must not strand the failed configuration.
+                print("Пропущен некорректный снимок лимитов при откате VLESS.", file=sys.stderr)
+    if encode(old) == before[STATE]:
+        return
+    restored = {STATE: encode(old)}
+    paths = [STATE]
+    if "transit" in old:
+        restored = build(old, nets, XR, verify=False)
+        paths.append(FEED)
+        if any(not p.active(old["users"][name]) for name in active):
+            # A failed increase must not reopen an exhausted account.
+            paths.append(SERVER)
+    for path in paths:
+        before[path] = restored[path]
+        if path not in changed:
+            changed.append(path)
+
+
+def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, resuming_install=False, sample=None):
     nets = net.discover(c, check_port=fresh or (not recovering and set(p.public_ports(c)) - set(p.public_ports(old))))
     binary = (release or CURRENT) / "xray"
     files = build(c, nets, binary, verify=not periodic)
@@ -888,9 +922,11 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
     # Record intent before publishing any file. A killed writer leaves the
     # desired state available to sync. A revocation is never rolled back.
     write(pending, encode(c))
+    samples = [sample]
+    activated = False
     try:
         if not fresh:
-            checkpoint_traffic(old)
+            samples.append(checkpoint_traffic(old))
             # During first sync keep requests already queued by systemd. The
             # worker cannot read any credentials until pending.json is gone.
             waiting = (periodic and bool(c["base"]) and guarded_feed()
@@ -909,6 +945,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
         if site in changed or ((recovering or resuming_install) and site in files):
             subscription_port.reload_site()
         activate(c, rebuild=bool(release))
+        activated = True
         if (site in changed or resuming_install) and c.get("tls_port"):
             if switching or c.get("shared_443"):
                 subscription_port.verify_switch(c)
@@ -918,6 +955,8 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
         durable(pending)
         checkpoint_traffic(c)
     except BaseException:
+        if activated and old and not revoking:
+            samples.append(checkpoint_traffic(c))
         with contextlib.suppress(Exception):
             close_access()
         if recovering or revoking or resuming_install:
@@ -929,6 +968,9 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
             with contextlib.suppress(Exception):
                 system("stop", NETWORK)
                 net.down()
+        if old:
+            _rollback_usage(old, samples, before, changed, nets)
+            write(pending, encode(old))
         service_files.publish(changed, before, mode=file_mode, write=write, rollback=True)
         if release:
             point(CURRENT, previous)
@@ -943,7 +985,6 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
             release_reservation()
             system("daemon-reload")
         else:
-            write(pending, encode(old))
             # Pre-transit releases cannot safely reopen with the old topology.
             if "transit" in old:
                 activate(old, rebuild=bool(release))
@@ -1279,7 +1320,10 @@ def main(a):
             return
         cmd = a.cmd
     if cmd == "update":
-        apply(c, stage(a.xray, a.sha256), recovering=recovering)
+        release = stage(a.xray, a.sha256)
+        if service_files.order_legacy_recovery(UNIT, SRC):
+            system("daemon-reload")
+        apply(c, release, recovering=recovering)
     elif cmd == "settings":
         settings(c, a)
     elif cmd == "remove":

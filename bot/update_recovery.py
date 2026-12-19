@@ -103,6 +103,7 @@ def install_watch():
         "service": f"""[Unit]
 Description=Recover interrupted AZ Hub update
 After=network-online.target az-awg2-recover.service
+After=antizapret.service nginx.service az-vless-sync.service az-hub-page.socket awg-bot.service
 Wants=network-online.target
 ConditionPathExists={ROOT}/pending.json
 ConditionPathExists=!{ROOT}/manual
