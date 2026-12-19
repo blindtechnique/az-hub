@@ -148,6 +148,8 @@ def conflicts():
 
 
 def awg(kind):
+    # Keep the migration fixture on alpha even when /work is a tagged checkout.
+    os.environ["AWG_REPO_BRANCH"] = "alpha"
     ports = "25001,25002" if kind == "awg31" else "25101,25102"
     if kind == "awg2":
         # No kernel modules on Docker Desktop. awg-quick falls back to the installed Go engine.

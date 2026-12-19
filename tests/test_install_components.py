@@ -120,7 +120,8 @@ class Components(unittest.TestCase):
         else:
             folder = Path("overlay/bin")
             (self.root / folder).mkdir(parents=True)
-            for name in ("az_install_checks", "az_install_state", "az_install", "az_prompt", "az_install_plan"):
+            for name in ("az_install_checks", "az_install_state", "az_install", "az_prompt",
+                         "az_install_plan", "component_bundle"):
                 path = folder / (name + ".py")
                 (self.root / path).write_bytes((ROOT / path).read_bytes())
         (self.root / "patches").mkdir()
@@ -237,11 +238,22 @@ main
         self.assertEqual(channel(), "alpha")
         saved = self.root / "opt/antizapret-awg/.layer-branch"
         saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.with_name(".hub-channel").write_text("main\n")
+        self.assertEqual(channel(), "main")
         saved.write_text("alpha\n")
         self.assertEqual(channel(), "alpha")
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.root, check=True)
         self.assertEqual(channel(), "main")
         self.assertEqual(channel("alpha"), "alpha")
+        for args in (("-c", "user.name=Lab", "-c", "user.email=lab@example.invalid",
+                      "-c", "commit.gpgsign=false", "commit", "-qm", "test", "--allow-empty"),
+                     ("tag", "v1.5.0"), ("checkout", "-q", "--detach", "v1.5.0")):
+            subprocess.run(["git", *args], cwd=self.root, check=True)
+        self.assertEqual(channel(), "main")
+        self.assertEqual(channel("alpha"), "alpha")
+        self.assertEqual(subprocess.check_output(["git", "branch", "--show-current"], cwd=self.root), b"")
+        subprocess.run(["git", "switch", "-qc", "alpha"], cwd=self.root, check=True)
+        self.assertEqual(channel(), "alpha")
 
     def test_invalid_args_stop_before_plan_or_install(self):
         for args in (("--awg", "3.2"), ("--awg", "3.2", "--plan"),

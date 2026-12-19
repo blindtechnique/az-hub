@@ -24,6 +24,18 @@ class Release(unittest.TestCase):
         (self.src / "MANIFEST").write_text(ar.PROJECT + " backup old\n")
         self.file = self.root / "backup.tar.gz"
 
+    def test_temporary_peer_does_not_accumulate_blank_lines(self):
+        path = self.root / "server.conf"
+        for original in (b"[Interface]\n", b"[Interface]\r\n",
+                         b"[Interface]\n\n[Peer]\nPublicKey = keep\n\n\n"):
+            path.write_bytes(original)
+            for _ in range(2):
+                path.write_bytes(path.read_bytes() + b"\n[Peer]\n# probe\nPublicKey = test\n")
+                state.remove_peer(path, "test")
+                self.assertEqual(path.read_bytes(), original)
+            state.remove_peer(path, "absent")
+            self.assertEqual(path.read_bytes(), original)
+
     def test_expiry(self):
         for bad in ("", "typo", "0s", "-2d", "1+1h", "999999999999d"):
             with self.assertRaises(ValueError):

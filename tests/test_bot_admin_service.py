@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"overlay/bin"))
 import az_bot_admin as service
+import az_kmod
 import aiogram_stub
 aiogram_stub.install()
 import bot_admins
@@ -89,18 +90,22 @@ class Administration(unittest.TestCase):
         src = service.sources
         current = src.os.uname().release
         target = "9.0.1-test"
-        failed = src.subprocess.CalledProcessError(1, "modinfo", stderr="modinfo: ERROR: Module amneziawg not found.")
-        unknown = src.subprocess.CalledProcessError(1, "modinfo", stderr="Permission denied")
+        failed = src.subprocess.CompletedProcess([], 1, "", "modinfo: ERROR: Module amneziawg not found.")
+        unknown = src.subprocess.CompletedProcess([], 1, "", "Permission denied")
         result = failed
 
-        def probe(*args):
-            if args[-2] == target and result:
-                raise result
-            return ""
+        def probe(args, **kw):
+            if args[0] == "dpkg-query":
+                return src.subprocess.CompletedProcess([], 1, "installed\n", "")
+            version = args[args.index("-k")+1]
+            if version == target and result:
+                return result
+            return src.subprocess.CompletedProcess([], 0, version + " SMP", "")
 
-        with (patch.object(Path, "resolve", return_value=Path("/boot/vmlinuz-" + target)),
+        with (patch.object(az_kmod, "targets", return_value=[current, target]),
+              patch.object(az_kmod, "check_load_plan"),
               patch.object(Path, "is_dir", return_value=True),
-              patch.object(src, "run", side_effect=probe)):
+              patch.object(az_kmod.sp, "run", side_effect=probe)):
             events = src.modules()
             self.assertFalse(events["kernel", current][0])
             self.assertTrue(events["kernel", target][0])
@@ -108,16 +113,57 @@ class Administration(unittest.TestCase):
             self.assertIn("DKMS", events["kernel", target][1])
             result = unknown
             self.assertNotIn(("kernel", target), src.modules())
+            result = src.subprocess.CompletedProcess([], 0, current + " SMP", "")
+            self.assertIn("не соответствует", src.modules()["kernel", target][1])
             result = None
             self.assertFalse(src.modules()["kernel", target][0])
 
+    def test_owner_receives_blocked_load_and_recovery_only_once(self):
+        src = service.sources
+        now = int(time.time())
+        version = src.os.uname().release
+        with (patch.object(az_kmod, "observations") as observe,
+              patch.object(Path, "is_dir", return_value=True),
+              patch.object(src, "health", side_effect=lambda _: src.modules()),
+              patch.object(src, "ssh_events", return_value=[])):
+            def poll(i, reason):
+                observe.return_value = [(version, reason)]
+                return src.server_events(self.tasks, 42, now + 60*i, root=self.root)
+
+            reason = "загрузка модуля отключена в modprobe.d"
+            rows = poll(0, reason)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["uid"], rows[0]["kind"]), (42, "kernel"))
+            self.assertIn(reason, rows[0]["body"])
+            self.assertIn("Перед перезагрузкой", rows[0]["body"])
+            self.assertEqual(poll(1, reason), rows)
+            self.assertEqual(poll(2, None), rows)
+            recovered = poll(3, "")
+            self.assertEqual(len(recovered), 2)
+            self.assertIn("Снова в норме", recovered[-1]["body"])
+            self.assertEqual(poll(4, ""), recovered)
+
+    def test_disabled_kernel_layer_does_not_notify_for_a_still_loaded_driver(self):
+        state = self.root / "services.env"
+        state.write_text("LAYER2=0\nLAYER3=1\n")
+        with (patch.object(az_kmod, "STATE", state), patch.object(Path, "is_dir", return_value=True),
+              patch.object(az_kmod, "observations") as observe):
+            self.assertEqual(service.sources.modules(), {})
+            observe.assert_not_called()
+
     def test_module_check_uses_read_only_index_under_systemd(self):
         src = service.sources
+        current = src.os.uname().release
         with (patch.dict(src.os.environ, AZ_HUB_MODINFO_VIEW="1"),
-              patch.object(src, "run") as run, patch.object(Path, "is_dir", return_value=True) as available):
+              patch.object(az_kmod, "targets", return_value=[current]),
+              patch.object(az_kmod, "check_load_plan") as plan,
+              patch.object(az_kmod.sp, "run", return_value=src.subprocess.CompletedProcess([], 0, current, "")) as run,
+              patch.object(Path, "is_dir", return_value=True) as available):
             result = src.modules()
-            self.assertFalse(result["kernel", src.os.uname().release][0])
-            self.assertEqual(run.call_args.args[:3], ("modinfo", "-b", "/run/az-hub-bot-ipc/kmod"))
+            self.assertFalse(result["kernel", current][0])
+            self.assertEqual(run.call_args_list[0].args[0][:3], ["modinfo", "-b", "/run/az-hub-bot-ipc/kmod"])
+            self.assertEqual(run.call_args_list[1].args[0][:2], ["dpkg-query", "-W"])
+            plan.assert_called_once_with(current, az_kmod.VIEW)
             run.reset_mock()
             available.side_effect = lambda: False
             with patch.object(Path, "glob", return_value=[Path("test-awg.conf")]):

@@ -30,6 +30,9 @@ class Delivery(unittest.TestCase):
             (self.repo / name).touch()
         for name in (".gitattributes", "overlay/bin/archive-revision.txt", "overlay/bin/component_bundle.py"):
             shutil.copyfile(ROOT / name, self.repo / name)
+        if bundle.archive_channel(ROOT) and not (ROOT / ".git").exists():
+            # Running from a release tarball, Git already expanded the template.
+            (self.repo / "overlay/bin/archive-revision.txt").write_text("$Format:%H%n%ct$\n")
         self.name = "remove-hosts.txt"
         self.source = self.repo / lists.LISTS / self.name
         self.source.parent.mkdir(parents=True)
@@ -41,6 +44,19 @@ class Delivery(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repo, *args])
 
+    def test_detached_release_channel_requires_one_exact_stable_tag(self):
+        self.git("tag", "v1.5.0-rc.1")
+        self.git("checkout", "-q", "--detach")
+        self.assertEqual(bundle.checkout_channel(self.repo), "")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "tag", "-a", "v1.5.0", "-m", "stable")
+        self.assertEqual(bundle.checkout_channel(self.repo), "main")
+        self.git("tag", "v1.5.1")
+        self.assertEqual(bundle.checkout_channel(self.repo), "")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "untagged")
+        self.assertEqual(bundle.checkout_channel(self.repo), "")
+
     def test_project_copy_keeps_revision_after_reboot(self):
         self.git("tag", "v1.5.0")
         label = bundle.revision(self.repo)
@@ -50,9 +66,11 @@ class Delivery(unittest.TestCase):
         az_recover.project_copy(self.repo, target)
         self.assertFalse((target / ".git").exists())
         self.assertEqual(bundle.revision(target), label)
+        self.assertEqual(bundle.archive_channel(target), "main")
         self.assertIsNone(bundle.revision(target, "a" * 12))
         (target / "revision.txt").write_text("bad label")
         self.assertIsNone(bundle.revision(target))
+        self.assertEqual(bundle.archive_channel(target), "")
         (target / "revision.txt").unlink()
         self.assertIsNone(bundle.revision(target))
 
@@ -74,6 +92,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(actual.strip(), label[:12])
         az_recover.project_copy(target, self.root / "resumed")
         self.assertEqual(bundle.revision(self.root / "resumed"), label)
+        self.assertEqual(bundle.archive_channel(self.root / "resumed"), "main")
 
     def transfer(self, code, payload="partial", origin=lists.PREFIX, name="remove-hosts.txt"):
         curl = self.root / "curl"

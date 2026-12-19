@@ -130,6 +130,17 @@ cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
 </div>
 </details>
 <details>
+<summary>Установить именно v1.5.0 на готовый AntiZapret</summary>
+<div class="inside"><p>Для первой установки выберите этот блок вместо предыдущего. Нужен новый каталог. Перед запуском мастера команда проверит коммит тега. Локальная ветка main останется на этом коммите и задаст стабильный канал обновлений для v1.5.0.</p>
+<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
+git clone --depth 1 --branch v1.5.0 --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-1.5.0 &amp;&amp;
+cd /root/az-hub-1.5.0 &amp;&amp;
+test "$(git rev-parse HEAD)" = a493b501f5ed9fb7302860455828fb905925bc06 &amp;&amp;
+git switch -c main &amp;&amp;
+bash install.sh</code></pre></div>
+</div>
+</details>
+<details>
 <summary>У меня чистый VPS</summary>
 <div class="inside"><p>Сначала проверьте SSH по IPv4 и доступ к консоли хостера. AntiZapret отключает IPv6 и может автоматически перезагрузить VPS. Команда ниже скачивает AZ Hub и проверяет сервер до установки базы.</p>
 <div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git python3 &amp;&amp;

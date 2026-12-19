@@ -163,12 +163,17 @@ REPO_BRANCH="${AWG_REPO_BRANCH:-}"
 checkout=""
 if [[ -z "$REPO_BRANCH" && -f "${BASH_SOURCE[0]:-}" ]]; then
     checkout="$(dirname "${BASH_SOURCE[0]}")"
-    if [[ -e "$checkout/.git" ]]; then
+    if [[ -e "$checkout/.git" && -f "$checkout/overlay/bin/component_bundle.py" ]]; then
+        REPO_BRANCH="$(python3 -IB "$checkout/overlay/bin/component_bundle.py" --checkout-channel)"
+    elif [[ -e "$checkout/.git" ]]; then
         REPO_BRANCH="$(git -C "$checkout" branch --show-current 2>/dev/null || true)"
     fi
 fi
 if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
     REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
+fi
+if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.hub-channel ]]; then
+    REPO_BRANCH="$(cat /opt/antizapret-awg/.hub-channel)"
 fi
 if [[ -z "$REPO_BRANCH" && -n "${checkout:-}" && ! -e "$checkout/.git" &&
       -f "$checkout/overlay/bin/archive-revision.txt" && -f "$checkout/overlay/bin/component_bundle.py" ]]; then

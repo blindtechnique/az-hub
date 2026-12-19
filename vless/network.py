@@ -40,8 +40,8 @@ def save_owner(owner, phase):
     os.replace(f.name, OWNER)
 
 
-def run(*args, data=None):
-    p = subprocess.run(args, input=data, capture_output=True, text=True, timeout=30)
+def run(*args, data=None, timeout=30):
+    p = subprocess.run(args, input=data, capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         raise ValueError(f"Ошибка {Path(args[0]).name} {args[1]} (код {p.returncode})")
     return p.stdout

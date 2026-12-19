@@ -22,13 +22,13 @@ jobs:
       matrix:
         case: [standard, custom]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Fetch the original VLESS migration fixture
         run: git fetch --no-tags --depth=1 https://github.com/blindtechnique/az-awg2.git e032ef6b0ab5688e63691d4e7938d4906e7b5983
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26.x'
           cache: false
