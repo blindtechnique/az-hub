@@ -295,6 +295,14 @@ def rollback_https_guard(missing):
             sync_dir(path.parent)
 
 
+def sync_recovery_timer():
+    # systemctl may create or remove the wants directory along with the link.
+    wants = rollback.SYSTEM / "timers.target.wants"
+    if wants.is_dir():
+        sync_dir(wants)
+    sync_dir(rollback.SYSTEM)
+
+
 def arm(target, before, protected, *, server_key=False):
     # Freeze the *local* recovery code. Never execute scripts supplied by an imported archive.
     for directory in (BIN, BIN.parent / "obfuscation"):
@@ -331,10 +339,7 @@ def arm(target, before, protected, *, server_key=False):
     sync_dir(target.parent.parent)
     sync_dir(JOURNAL.parent)
     run("systemctl", "enable", "--now", WATCH + ".timer")
-    wants = rollback.SYSTEM / "timers.target.wants"
-    if wants.is_dir():
-        sync_dir(wants)
-    sync_dir(rollback.SYSTEM)
+    sync_recovery_timer()
     archive.atomic(JOURNAL / "pending.json", json.dumps(data).encode())
     sync_dir(JOURNAL)
     return missing
@@ -355,7 +360,11 @@ def finish(committed=False):
     sync_dir(JOURNAL)
     try:
         legacy_https_guard()
+    except (OSError, RuntimeError) as exc:
+        print(f"Проверьте временную настройку nginx — {exc}", file=sys.stderr)
+    try:
         run("systemctl", "disable", "--now", WATCH + ".timer")
+        sync_recovery_timer()
     except (OSError, RuntimeError, subprocess.CalledProcessError):
         print(f"Отключите {WATCH}.timer вручную. Завершённая операция не повторится.", file=sys.stderr)
 
