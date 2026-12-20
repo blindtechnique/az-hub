@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - name: Fetch the original VLESS migration fixture
         run: git fetch --no-tags --depth=1 https://github.com/blindtechnique/az-awg2.git e032ef6b0ab5688e63691d4e7938d4906e7b5983
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
           cache: false
