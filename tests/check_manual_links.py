@@ -1,6 +1,7 @@
 """Check relative links in user manuals and the two legacy entry points offline."""
 from functools import lru_cache
 from html.parser import HTMLParser
+import os
 from pathlib import Path
 import re
 from urllib.parse import unquote, urlsplit
@@ -37,7 +38,34 @@ class PagesLinks(HTMLParser):
                 self.links.append(link.removeprefix("https://github.com/blindtechnique/az-hub/blob/main/docs/"))
 
 
+def check_release_summary():
+    """Keep the quick starts in sync with both published histories."""
+    stable = (os.environ.get("GITHUB_REF") == "refs/heads/main"
+              or os.environ.get("GITHUB_BASE_REF") == "main")
+    releases = []
+    for guide in ("CHANGELOG.md", "docs/release-notes.md"):
+        text = (ROOT / guide).read_text(encoding="utf-8")
+        headings = re.findall(r"^## (.+)$", text, re.MULTILINE)
+        if not stable and headings[:1] == ["Не выпущено"]:
+            headings.pop(0)
+        match = re.fullmatch(r"(\d+\.\d+\.\d+) — (\d{4}-\d{2}-\d{2})", next(iter(headings), ""))
+        if not match:
+            raise SystemExit(f"{guide}: expected a dated release heading")
+        releases.append(match.groups())
+    if releases[0] != releases[1]:
+        raise SystemExit("CHANGELOG.md and docs/release-notes.md disagree on the latest release")
+    version = releases[0][0]
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    if re.findall(r"^## Что изменилось в (.+)$", readme, re.MULTILINE) != [version]:
+        raise SystemExit(f"README.md: update the summary for {version}")
+    home = (ROOT / "docs/index.html").read_text(encoding="utf-8")
+    for marker in ('<title>AZ Hub ', '<span class="version">AZ Hub ', '<footer><span>AZ Hub · '):
+        if not re.search(re.escape(marker + version) + r"(?=[ <])", home):
+            raise SystemExit(f"docs/index.html: expected {version} after {marker}")
+
+
 def check():
+    check_release_summary()
     count = 0
     errors = []
     for path in [*(ROOT / name for name in GUIDES), *sorted((ROOT / "docs").glob("*.md"))]:

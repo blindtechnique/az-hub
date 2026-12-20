@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AZ Hub 1.5.0 · Управление VPN на сервере AntiZapret</title>
+<title>AZ Hub 1.5.1 · Управление VPN на сервере AntiZapret</title>
 <link rel="icon" href="assets/az-hub.svg">
 <meta name="description" content="AZ Hub объединяет OpenVPN, WireGuard, AmneziaWG и VLESS на вашем сервере AntiZapret. Одна карточка клиента, общая квота и личная ссылка для всех устройств.">
 <style>
@@ -87,7 +87,7 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <main id="top">
 <div class="hero">
 <div>
-<p class="kicker"><span class="version">AZ Hub 1.5.0</span> Telegram · SSH</p>
+<p class="kicker"><span class="version">AZ Hub 1.5.1</span> Telegram · SSH</p>
 <h1>Все VPN-профили<br>в одной карточке</h1>
 <p class="lead">AZ Hub — расширение для вашего сервера AntiZapret. К действующим профилям OpenVPN и WireGuard можно добавить AmneziaWG и VLESS. Срок, квота и скорость задаются для клиента сразу по всем протоколам. Списки доменов, DNS и маршруты WARP по-прежнему обслуживает AntiZapret.</p>
 <a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Попробовать демо →</a>
@@ -127,17 +127,6 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
 git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &amp;&amp;
 cd /root/az-hub &amp;&amp; bash install.sh</code></pre></div>
-</div>
-</details>
-<details>
-<summary>Установить именно v1.5.0 на готовый AntiZapret</summary>
-<div class="inside"><p>Для первой установки выберите этот блок вместо предыдущего. Нужен новый каталог. Перед запуском мастера команда проверит коммит тега. Локальная ветка main останется на этом коммите и задаст стабильный канал обновлений для v1.5.0.</p>
-<div class="shell"><div class="bar">SSH · root<button hidden aria-live="polite">Копировать</button></div><pre><code>apt-get update &amp;&amp; apt-get install -y git &amp;&amp;
-git clone --depth 1 --branch v1.5.0 --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-1.5.0 &amp;&amp;
-cd /root/az-hub-1.5.0 &amp;&amp;
-test "$(git rev-parse HEAD)" = a493b501f5ed9fb7302860455828fb905925bc06 &amp;&amp;
-git switch -c main &amp;&amp;
-bash install.sh</code></pre></div>
 </div>
 </details>
 <details>
@@ -191,7 +180,7 @@ cd /root/az-hub-migration &amp;&amp; bash install.sh --update --plan</code></pre
 </div>
 </section>
 </main>
-<footer><span>AZ Hub · 1.5.0 · GPLv3</span><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/quick-start-en.md" lang="en">English quick start</a><a href="#top">Наверх ↑</a></footer>
+<footer><span>AZ Hub · 1.5.1 · GPLv3</span><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/quick-start-en.md" lang="en">English quick start</a><a href="#top">Наверх ↑</a></footer>
 <script>
 const migration=document.getElementById('migration')
 document.querySelector('a[href="#migration"]').addEventListener('click',()=>{migration.open=true})

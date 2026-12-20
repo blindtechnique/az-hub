@@ -16,20 +16,7 @@ cd /root/az-hub && bash install.sh
 
 Review the components and port changes before accepting. A service restart may interrupt connections.
 
-### Install a specific release
-
-For a first installation on an existing AntiZapret server, use this block instead of the previous one to install exactly v1.5.0. Use a fresh directory. If the commit check fails, the installer will not run.
-
-```bash
-apt-get update && apt-get install -y git &&
-git clone --depth 1 --branch v1.5.0 --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-1.5.0 &&
-cd /root/az-hub-1.5.0 &&
-test "$(git rev-parse HEAD)" = a493b501f5ed9fb7302860455828fb905925bc06 &&
-git switch -c main &&
-bash install.sh
-```
-
-The v1.5.0 installer reads the branch name. Creating a local `main` branch keeps the verified commit checked out and selects published stable releases for future updates.
+To install a specific release, follow the [tag and commit verification instructions](installation.md#установка-по-тегу) in Russian.
 
 ## New server
 
@@ -47,9 +34,9 @@ After the base installation and reboot, reconnect over IPv4 and verify AntiZapre
 cd /root/az-hub && bash install.sh
 ```
 
-## Upgrading to 1.5.0
+## Upgrading AZ Hub
 
-Keep both archives, all parts and `restore.txt` off the server. Store the password separately. Automatic server backups use a separate password. Check the [migration steps](update.md#переход-с-121-на-150) and [backup guide](hub-backup.md#какой-пароль-понадобится) before switching servers.
+Keep both archives, all parts and `restore.txt` off the server. Store the password separately. Automatic server backups use a separate password. Check the [update guide](update.md#обновление) and [backup guide](hub-backup.md#какой-пароль-понадобится) before switching servers.
 
 ## First client
 
