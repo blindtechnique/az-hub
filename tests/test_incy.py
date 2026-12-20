@@ -152,18 +152,86 @@ class Incy(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.lab.get(self.key)
 
-    def test_http_and_head(self):
+    def respond(self, key, method, standalone=False):
         original = share.resolve
-        def respond(key,method):
-            reader,writer = socket.socketpair()
-            with reader, patch.object(sys,"path",list(sys.path)), patch.object(
-                    share,"resolve",side_effect=lambda root,token,standalone: original(self.root,token,standalone)):
-                worker=threading.Thread(target=feed.share_worker,args=(writer,))
-                worker.start()
-                headers,body=fetch({"_share_channel":reader},key,method)
-                worker.join(5)
-                self.assertFalse(worker.is_alive())
-                return headers,body
+        reader, writer = socket.socketpair()
+        with reader, patch.object(sys, "path", list(sys.path)), patch.object(
+                share, "resolve", side_effect=lambda root, token, standalone: original(self.root, token, standalone)):
+            worker = threading.Thread(target=feed.share_worker, args=(writer, standalone))
+            worker.start()
+            headers, body = fetch({"_share_channel": reader}, key, method)
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            return headers, body
+
+    def title(self, headers):
+        raw, = (line.split(b": ", 1)[1] for line in headers.splitlines() if line.startswith(b"Profile-Title:"))
+        return base64.b64decode(raw[7:], validate=True).decode() if raw.startswith(b"base64:") else raw.decode()
+
+    def test_happ_and_incy_share_name_without_reissuing_urls(self):
+        original = self.build()
+        group = m.mobile_path(self.cfg, self.user, "app-happ-both")[1:]
+        before = self.respond(self.key, "GET")
+        self.assertEqual(self.title(before[0]), "sub.example · alex + VPN")
+        self.cfg["title"] = "NL Ourservice"
+        data = self.build()
+        self.assertEqual(data["groups"].keys(), original["groups"].keys())
+        self.assertEqual(self.lab.page(self.page)["incy"], self.key)
+        headers, body = self.respond(self.key, "GET")
+        self.assertEqual(body, before[1])
+        self.assertEqual(self.title(headers), "NL Ourservice · alex+VPN")
+        for method in ("HEAD", "GET"):
+            self.assertEqual(self.title(self.respond(self.key, method)[0]), self.title(headers))
+            self.assertEqual(self.title(fetch(data, group, method)[0]), self.title(headers))
+        self.assertEqual(fetch(data, group, "GET")[1], fetch(original, group, "GET")[1])
+        self.cfg["title"] = ""
+        self.build()
+        self.assertEqual(self.title(self.respond(self.key, "GET")[0]), self.title(before[0]))
+
+    def test_scoped_clients_and_transports(self):
+        self.cfg["users"]["other"] = m.p.new_user()
+        self.cfg["title"] = "Сервер"
+        data = self.build()
+        for target, label in (("app-happ-az", "Сервер · alex"), ("app-happ-vpn", "Сервер · alex · VPN"),
+                              ("happ-az", "Сервер · alex"), ("happ", "Сервер · alex + VPN"),
+                              ("xhttp-happ-az", "Сервер · alex · XHTTP"),
+                              ("tls-happ-az", "Сервер · alex · TLS"), ("app-v2rayng-az", "Сервер")):
+            key = m.mobile_path(self.cfg, self.user, target)[1:]
+            self.assertEqual(self.title(fetch(data, key, "HEAD")[0]), label)
+        other = m.mobile_path(self.cfg, self.cfg["users"]["other"], "app-happ-az")[1:]
+        self.assertEqual(self.title(fetch(data, other, "HEAD")[0]), "Сервер · other")
+        selection = self.awg + "," + self.az
+        self.call("share-keep", selection, self.call("share", selection)["keep_confirm"])
+        self.assertEqual(self.title(self.respond(self.key, "HEAD")[0]), "Сервер · alex")
+
+    def test_standalone_awg_title_follows_vless_setting_or_local_default(self):
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, title="Page", base="https://elsewhere.example/connect")))
+        self.cfg["title"] = "NL Ourservice"
+        self.build()
+        page = self.lab.issue(self.awg)
+        key = json.loads(share.resolve(self.root, page, standalone=True)[1])["incy"]
+        def name():
+            return self.title(self.respond(key, "HEAD", standalone=True)[0])
+        self.assertEqual(name(), "NL Ourservice · alex")
+        (self.root / "etc/antizapret-vless/state.json").unlink()
+        self.file.unlink()
+        self.assertEqual(name(), "Page · alex")
+
+    def test_long_titles_keep_client_tail_and_never_exceed_25(self):
+        for kind in ({}, {"xhttp": True}, {"tls": True}):
+            for scope in ("az", "both", "vpn"):
+                left, right = [m.p.titles({"title": "Сервер" * 4}, client="client" * 5 + n, **kind)[scope]
+                               for n in ("1", "2")]
+                self.assertNotEqual(left, right)
+                self.assertLessEqual(len(left), 25)
+                self.assertIn(" · ", left)
+                self.assertTrue(left.startswith("С"))
+        titles = m.p.titles({"title": "NL Ourservice"}, client="dimka")
+        self.assertEqual(titles["az"], "NL Ourservice · dimka")
+        self.assertEqual(titles["both"], "NL Ourservice · dimka+VPN")
+
+    def test_http_and_head(self):
+        respond = self.respond
         self.cfg["update_hours"] = 11
         self.build()
         headers,body=respond(self.key,"GET")

@@ -90,6 +90,11 @@ def settings(root, standalone=None, *, snapshot=None):
     url = urlsplit(base)
     require(url.scheme == "https" and url.hostname and not url.query and not url.fragment,
             "Настройте страницу через bash install.sh --page")
+    if snapshot is not None:
+        # Page branding remains independent. Use the same title as Happ even
+        # if this particular grant contains only an AWG profile.
+        snapshot["server"] = (state.get("title") or urlsplit(state.get("base", "")).hostname
+                              or config.get("title") or url.hostname)
     return base, config.get("title") or state.get("title") or url.hostname, feed.get("pages", {})
 
 

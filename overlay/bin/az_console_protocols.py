@@ -71,7 +71,7 @@ def fields(s, group):
                 result["disable-reality"] = "Отключить REALITY, оставить XHTTP TLS"
         return result
     if group == "feed":
-        return {"title": "Название подписки", "update-hours": "Интервал обновления, ч",
+        return {"title": "Название сервера", "update-hours": "Интервал обновления, ч",
                 "happ-az-flag": "Значок AntiZapret", "happ-vpn-flag": "Значок полного VPN"}
     if group == "defaults":
         return {"fingerprint":"uTLS", "happ-fingerprint":"uTLS Happ", "sniffing":"Sniffing"}
@@ -93,7 +93,9 @@ def arguments(s, key, title):
         hint = "0 отключает вход" if key.endswith("port") and key != "subscription-port" else ""
         if key.endswith("days"):
             hint = "0 отключает автосмену"
-        if key.endswith("flag") or key == "title":
+        if key == "title":
+            hint = "до 25 символов, «-» для домена"
+        elif key.endswith("flag"):
             hint = "минус для сброса"
         value = input("  " + title + (" · " + hint if hint else "") + " · Enter для отмены › ").strip()
     if not value:
@@ -122,7 +124,8 @@ def vless(root):
         group = list(groups)[pos-1]
         rows = fields(s, group)
         flags = s["happ_flags"]
-        hint = {"inputs":overview(s), "feed":[s["titles"]["az"], s["titles"]["both"],
+        hint = {"inputs":overview(s), "feed":["Happ и INCY · " + s["titles"]["az"] + " · имя клиента",
+                     "v2rayNG с полным VPN · " + s["titles"]["both"],
                      "Значки · " + (flags.get("az") or "—") + " / " + (flags.get("vpn") or "—")],
                 "defaults":[f'uTLS · {s["fingerprint"]}   Happ · {s["happ_fingerprint"]}', "Sniffing · " + s["sniffing"]],
                 "keys":[f'Автосмена через каждые N дней · Short ID {s["sid_days"]}, ключи {s["key_days"]}',

@@ -1696,6 +1696,10 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
         args = m.parser().parse_args(["settings", "--title", "Моя подписка"])
         c = options.change(self.c, args, 1000)
         self.assertEqual(p.titles(c)["both"], "Моя подписка + VPN")
+        self.assertIn("Happ и INCY", " ".join(options.impact(self.c, c, args)["notes"]))
+        for value in ("", "-"):
+            reset = m.parser().parse_args(["settings", "--title", value])
+            self.assertEqual(p.titles(options.change(c, reset, 1000)), p.titles(self.c))
         self.assertEqual(len(p.titles(dict(c, title="x"*25))["both"]), 25)
         for bad in ("x"*26, "header\r\nInjected", "x\x00y"):
             args.title = bad
@@ -2212,6 +2216,26 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":alice"))
                 self.assertEqual(call.await_args.args, ("subscriptions", "alice", "--happ", scope))
                 self.assertEqual(send.await_args.args[-1], scope)
+
+    def test_bot_subscription_server_name(self):
+        chat = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=chat, from_user=chat, answer=AsyncMock(), delete=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=chat)
+        state = AsyncMock()
+        info = options.summary(dict(self.c, title="Прага & NL"))
+        with (patch.object(bot, "vl_call", AsyncMock(return_value=info)) as call,
+              patch.object(bot, "show", AsyncMock()) as show, patch.object(bot, "is_admin", return_value=True)):
+            asyncio.run(bot.vl_menu(cb, state, "settings"))
+            self.assertIn("Happ и INCY · Прага &amp; NL · имя клиента", show.await_args.args[1])
+            buttons = {b.callback_data: b.text for row in show.await_args.args[2].inline_keyboard for b in row}
+            self.assertEqual(buttons["vl:field:title"], "Название сервера")
+            asyncio.run(bot.vl_menu(cb, state, "field:title"))
+            self.assertIn("25 символов", show.await_args.args[1])
+            state.get_data.return_value = dict(field="title")
+            for value, expected in (("А" * 25, "А" * 25), ("-", "")):
+                msg.text = value
+                asyncio.run(bot.vl_setting_input(msg, state))
+                call.assert_awaited_with("settings", "--title=" + expected, "--prepare", "42")
 
     def test_xhttp_bot_navigation_and_settings(self):
         chat = SimpleNamespace(type="private", id=42)

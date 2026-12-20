@@ -272,7 +272,7 @@ class Response(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def send_profile(self, profile, target, expires, titles=None, usage=None, scope=None):
+    def send_profile(self, profile, target, expires, titles=None, usage=None, scope=None, *, client="", kind=""):
         plain = target == "vpn"
         body = base64.b64encode(profile.encode()) if plain else json.dumps(profile).encode()
         self.send_response(200)
@@ -282,6 +282,9 @@ class Response(BaseHTTPRequestHandler):
         if target or titles:
             both = target == "happ" and len(profile) > 1
             names = titles or {"az": "AntiZapret", "both": "AntiZapret + VPN", "vpn": "VPN"}
+            if client and target in ("happ", "incy"):
+                from profiles import titles as client_titles
+                names = client_titles({"title": names["az"]}, client=client, xhttp=kind == "xhttp", tls=kind == "tls")
             title = names[scope or ("vpn" if plain else "both" if both else "az")]
             if not title.isascii() or title.lower().startswith("base64:"):
                 title = "base64:" + base64.b64encode(title.encode()).decode("ascii")
@@ -404,7 +407,7 @@ class Feed(Response):
             if not authorized(self):
                 return self.send_error(404)
             return self.send_profile(render(self.server, group), group["target"], group["expires"],
-                                     self.server["titles"], group.get("usage"), group["scope"])
+                                     self.server["titles"], group.get("usage"), group["scope"], client=group.get("client", ""))
         download = self.server.get("downloads", {}).get(self.path)
         if download:
             if download.get("group", download.get("source")) in self.server.get("_bindings", {}):
@@ -442,8 +445,9 @@ class Feed(Response):
                 if not result["profiles"] or (result["expires"] and result["expires"] <= time.time()):
                     return self.send_error(404)
                 return self.send_profile(result["profiles"], "incy", result["expires"],
-                                         {"az": "AZ Hub · INCY", "update_hours": result["update_hours"]},
-                                         result["usage"])
+                                         {"az": result.get("server") or "AZ Hub · INCY",
+                                          "update_hours": result["update_hours"]},
+                                         result["usage"], result.get("scope"), client=result.get("client", ""))
             if not re.fullmatch(rb"[A-Za-z0-9_.@-]+(?:\.(?:conf|ovpn|vpn)|-mikrotik-routes\.txt)\n", name):
                 return self.send_error(404)
             self.send_response(200)
@@ -465,9 +469,12 @@ class Feed(Response):
             return
         if not authorized(self):
             return self.send_error(404)
-        titles = self.server.get("tls_titles" if item.get("tls_host") else "xhttp_titles" if item.get("xhttp_port") else "titles")
+        kind = "tls" if item.get("tls_host") else "xhttp" if item.get("xhttp_port") else ""
+        client = item.get("client", "") if item.get("target") == "happ" else ""
+        titles = self.server.get("titles" if client or not kind else kind + "_titles")
+        scope = "vpn" if item.get("target") == "happ" and "uid" not in item else item.get("scope")
         self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles,
-                          item.get("usage"), "vpn" if item.get("target") == "happ" and "uid" not in item else item.get("scope"))
+                          item.get("usage"), scope, client=client, kind=kind)
 
 
 def preview(path):

@@ -421,6 +421,16 @@ class Console(unittest.TestCase):
                     cm.icon(self.root,path)
             call.assert_not_called()
 
+    def test_subscription_server_name(self):
+        import az_console_protocols as pr
+        data = dict(port=443, xhttp_port=0, tls_port=0)
+        label = pr.fields(data, "feed")["title"]
+        self.assertEqual(label, "Название сервера")
+        for value, expected in (("NL 01", ["--title=NL 01"]), ("-", ["--title="]), ("", [])):
+            with patch("builtins.input", return_value=value) as ask:
+                self.assertEqual(pr.arguments(data, "title", label), expected)
+                self.assertIn("25 символов", ask.call_args.args[0])
+
     def test_component_vless_confirm_uses_nonce_not_replayed_flags(self):
         import az_console_protocols as pr
         data = dict(nonce="opaque",host="example.org",clients=2,port=443,xhttp_port=0,tls_port=0,base="",

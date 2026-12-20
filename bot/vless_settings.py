@@ -23,7 +23,8 @@ VL_FIELDS = {
     "happ-vpn-flag": "Значок полного VPN в Happ, подписке и ссылке vless://. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
     "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
     "update-hours": "Интервал обновления подписок в целых часах от 1 до 8760",
-    "title": "Название подписки до 25 символов. Для возврата к домену отправьте один знак минус",
+    "title": ("Название сервера для подписок, до 25 символов. "
+              "В Happ и INCY имя клиента добавится автоматически. Для возврата к домену отправьте «-»"),
     "host": "Публичный адрес выдачи", "port": "TCP-порт REALITY", "sni": "Домен SNI",
     "sid-days": "Интервал смены Short ID в днях от 1 до 3650, либо 0 для отключения",
 }
@@ -40,10 +41,10 @@ def vl_overview(info):
              f"TCP Reality · {info['port'] or 'выключен'}",
              f"Прежние порты · {names(info['old_ports'])}",
              f"Прежние SNI · {names(info['old_sni'])}",
-             "Подписка · " + info["titles"]["az"] + (" (авто)" if info["automatic_title"] else ""),
+             "Happ и INCY" + (" (авто)" if info["automatic_title"] else "") + " · " + info["titles"]["az"] + " · имя клиента",
              "Значок AntiZapret · " + (info.get("happ_flags", {}).get("az") or "нет"),
              "Значок VPN (full) · " + (info.get("happ_flags", {}).get("vpn") or "нет"),
-             "С полным VPN · " + info["titles"]["both"],
+             "v2rayNG с полным VPN · " + info["titles"]["both"],
              f"Обновление подписок · каждые {info['update_hours']} ч",
              f"Клиентов · {info['clients']}",
              "", "Публичный ключ REALITY", info["public_key"],
@@ -149,7 +150,7 @@ class Settings:
                 [("Новый Short ID", "vl:newid"), ("Автосмена", "vl:field:sid-days")],
                 [("Ключи REALITY", "vl:keys")],
                 [("Значок AntiZapret", "vl:field:happ-az-flag"), ("Значок VPN", "vl:field:happ-vpn-flag")],
-                [("Название подписки", "vl:field:title"), ("Интервал", "vl:field:update-hours")],
+                [("Название сервера", "vl:field:title"), ("Интервал", "vl:field:update-hours")],
                 [("Статус HTTPS подписки", "vl:cert:status")],
                 [("Отключить прежние значения", "vl:history")],
                 [("🩺 Диагностика", "vl:doctor")], back("component:list") if self.hub else back("vl:menu")]))

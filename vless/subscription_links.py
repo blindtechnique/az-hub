@@ -111,7 +111,7 @@ def app_groups(c, data):
         data["ng_vpn"] = ng_vpn(c, {"vpn": ""})
     if "mobile" not in data:
         data["happ_vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), options.flags(c)["vpn"])
-    for user in c["users"].values():
+    for name, user in c["users"].items():
         if not p.active(user):
             continue
         for app in ("happ", "v2rayng"):
@@ -124,6 +124,8 @@ def app_groups(c, data):
                     continue
                 group = dict(target=app, scope=modes[0] if len(modes) == 1 else scope, expires=p.deadline(user),
                              profiles=[], **profile_options(user))
+                if app == "happ":
+                    group["client"] = name
                 if "quota" in user:
                     group["usage"] = usage(user["quota"])
                 for mode in modes:
@@ -297,7 +299,7 @@ def mobile_feed(c, classic, feed):
         return
     templates["vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), flags["vpn"])
     feed["mobile"] = templates
-    for user in c["users"].values():
+    for name, user in c["users"].items():
         if "/" + user["token"] not in feed:
             continue
         for target in SUBSCRIPTIONS:
@@ -307,6 +309,7 @@ def mobile_feed(c, classic, feed):
             if key in user.get("transport", {}):
                 item["transport"] = user["transport"][key]
             if target == "happ":
+                item["client"] = name
                 feed[happ_az_path(c, user)] = dict(item, happ_fingerprint=user.get("happ_fingerprint", "firefox"))
                 item["vpn"] = user["vpn"]
                 # Old accounts and their URLs retain their original TLS settings.

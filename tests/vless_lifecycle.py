@@ -434,14 +434,16 @@ def exercise(tmp, ips, sessions, app_dns):
     assert b"dns-from-json-enable: true" in head
     assert get(keys["happ"], "HEAD").endswith(b"\r\n\r\n")
     assert b"404" in get("happ-" + token)
-    assert b"Profile-Title: sub.example\r\n" in head
+    def named(value):
+        return b"Profile-Title: base64:" + base64.b64encode(value.encode()) + b"\r\n"
+    assert named("sub.example · alice") in head + b"\r\n"
     restricted, = json.loads(body)
     assert first["vpn"]["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"].encode() not in body
     both = json.loads(run(ctl, "subscriptions", "alice", "--happ", "both"))
     full_key = both["happ"].rsplit("/", 1)[1]
     assert full_key != keys["happ"]
     combined = get(full_key)
-    assert b"Profile-Title: sub.example + VPN" in combined
+    assert named("sub.example · alice + VPN") in combined
     az, vpn = json.loads(combined.split(b"\r\n\r\n", 1)[1])
     assert restricted == az
     assert [az["remarks"], vpn["remarks"]] == ["AntiZapret", "VPN (full)"]
@@ -468,10 +470,10 @@ def exercise(tmp, ips, sessions, app_dns):
         assert json.loads(payload)["remarks"] == "AntiZapret"
     renamed, same = get(keys["happ"]).split(b"\r\n\r\n", 1)
     assert b"Profile-Update-Interval: 1" in renamed
-    assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in renamed and same == body
-    assert b"Profile-Title: base64:" + base64.b64encode((title + " + VPN").encode()) in get(full_key, "HEAD")
+    assert named(title[:16].rstrip() + "… · alice") in renamed + b"\r\n" and same == body
+    assert named(title[:10].rstrip() + "… · alice + VPN") in get(full_key, "HEAD")
     run(ctl, "settings", "--title", "", "--update-hours", "6")
-    assert b"Profile-Title: sub.example" in get(keys["happ"])
+    assert named("sub.example · alice") in get(keys["happ"])
     assert invocation.read_text() == before_export
     for mode, profile in (("az", az), ("vpn", vpn)):
         expected = copy.deepcopy(first[mode]["outbounds"][0])

@@ -26,7 +26,9 @@ def arguments(a, install=False):
     a.add_argument("--happ-flag", help="Один значок для обеих строк Happ, например CZ. Минус убирает флаг")
     a.add_argument("--happ-az-flag", help="Значок AntiZapret в Happ, например EE или 🇪🇪")
     a.add_argument("--happ-vpn-flag", help="Значок VPN (full) в Happ, например RU или 🇷🇺")
-    a.add_argument("--title", help="Название подписки до 25 символов. Пустая строка возвращает домен")
+    a.add_argument("--title", type=lambda value: "" if value.strip() == "-" else value,
+                   help="Название сервера для подписок, до 25 символов. В Happ и INCY имя клиента "
+                        "добавится автоматически. Минус или пустая строка возвращает домен")
     a.add_argument("--fingerprint", choices=p.FINGERPRINTS, help="uTLS обычных профилей и v2rayNG")
     a.add_argument("--happ-fingerprint", choices=p.FINGERPRINTS, help="uTLS подписки Happ")
     a.add_argument("--sniffing", choices=p.SNIFFING, help="Анализ трафика в клиентских JSON")
@@ -248,7 +250,8 @@ def impact(old, c, a):
     if a.update_hours is not None:
         notes.append("Интервал вступит в силу при следующем обновлении подписки. Телефон может отложить фоновое обновление.")
     if a.title is not None:
-        notes.append("Название обновится при загрузке подписки, если приложение принимает заголовок Profile-Title. Ссылки сохраняются.")
+        notes.append("К названию сервера в Happ и INCY добавится имя клиента. "
+                     "Обновите подписку для получения нового заголовка Profile-Title. Ссылки сохраняются.")
     if flags(old) != flags(c):
         notes.append("Обновите подписку в Happ для смены значков. Адреса и маршруты остаются прежними.")
     if a.rotate_sid:

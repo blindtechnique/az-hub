@@ -86,12 +86,27 @@ def transports(u):
     return defaults
 
 
-def titles(c, *, xhttp=False, tls=False):
+def titles(c, *, xhttp=False, tls=False, client=""):
     name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
 
     def fit(suffix):
         limit = 25 - len(suffix)
-        return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
+        if not client:
+            return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
+        # The complete Profile-Title must fit in 25 characters. Keep the end
+        # of long client names so similarly named devices remain distinguishable.
+        if suffix == " + VPN" and limit < len(name) + 3 + len(client) <= limit + 2:
+            suffix = "+VPN"
+            limit = 25 - len(suffix)
+        room = limit - len(" · ")
+        client_room = room - min(len(name), room // 2, 6)
+        label = client
+        if len(client) > client_room:
+            head = client_room // 2
+            label = client[:head] + "…" + client[-(client_room - head - 1):]
+        width = room - len(label)
+        server = name if len(name) <= width else name[:width-1].rstrip() + "…"
+        return f"{server} · {label}{suffix}"
 
     suffix = " · TLS" if tls else " · XHTTP" if xhttp else ""
     return dict(az=fit(suffix), both=fit(" + VPN" + suffix), vpn=fit(" · VPN" + suffix))

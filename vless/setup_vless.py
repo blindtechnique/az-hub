@@ -144,7 +144,7 @@ def install():
         az_flag = flag_input("Флаг AntiZapret в Happ (например CZ). Нажмите Enter, чтобы пропустить →")
         extra.extend(["--happ-az-flag", az_flag, "--happ-vpn-flag",
                       flag_input("Флаг VPN (full) в Happ. Enter сохраняет выбор выше, минус убирает флаг →", az_flag)])
-        extra.extend(["--title", ask("Название подписки до 25 символов, Enter для домена")])
+        extra.extend(["--title", ask("Название сервера для подписок, до 25 символов, Enter для домена")])
         _, port, _, xp, *selection = transports()
         xhttp = int(xp)
         extra.extend(["--xhttp-port", xp, *selection])
@@ -272,7 +272,7 @@ def configure():
     choices = [("Интервал обновления подписки в часах", "update-hours"),
                ("Значок AntiZapret в Happ, код страны, флаг или минус", "happ-az-flag"),
                ("Значок VPN (full) в Happ, код страны, флаг или минус", "happ-vpn-flag"),
-               ("Название подписки, Enter для домена", "title"), ("Адрес выдачи", "host"), ("TCP-порт", "port"), ("SNI", "sni"),
+               ("Название сервера для подписок, Enter для домена", "title"), ("Адрес выдачи", "host"), ("TCP-порт", "port"), ("SNI", "sni"),
                ("uTLS обычных профилей", "fingerprint"),
                ("uTLS Happ", "happ-fingerprint"),
                ("Sniffing", "sniffing"), ("Новый Short ID", "rotate-sid"),

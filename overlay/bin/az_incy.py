@@ -52,6 +52,8 @@ class Subscription:
         self.vless = []
         self.awg = []
         self.expiry = []
+        self.client = ""
+        self.modes = set()
 
     def add(self, snapshot, row, bundle, mode, content):
         fmt = bundle.get("format")
@@ -64,6 +66,11 @@ class Subscription:
             self.vless.append(group)
         else:
             return
+        # Use the first admitted VLESS name to match its Happ subscription.
+        # Never include names from rejected or unshared sibling profiles.
+        if not self.client or (not fmt and len(self.vless) == 1):
+            self.client = row["name"]
+        self.modes.update(("az", "vpn") if mode == "both" else (mode,))
         if bundle.get("expires"):
             self.expiry.append(bundle["expires"])
 
@@ -87,4 +94,6 @@ class Subscription:
         elif len(self.vless) == 1 and not self.awg:
             usage = self.vless[0].get("usage")
         hours = snapshot["feed"]["titles"].get("update_hours", 6) if self.vless else 6
-        return dict(profiles=profiles, expires=min(self.expiry, default=0), usage=usage, update_hours=hours)
+        scope = "both" if len(self.modes) > 1 else next(iter(self.modes))
+        return dict(profiles=profiles, expires=min(self.expiry, default=0), usage=usage, update_hours=hours,
+                    server=snapshot["server"], client=self.client, scope=scope)
