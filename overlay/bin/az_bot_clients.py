@@ -1,5 +1,5 @@
 """Client-only projections and one-use invitations, served by the isolated admin worker."""
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 import fcntl
 import os
 from pathlib import Path
@@ -103,7 +103,7 @@ def settings(db: sqlite3.Connection, bot: int, op: str, enabled: bool, epoch: st
     return dict(enabled=enabled, intake=bool(nonce), revision=registry.fingerprint(bot, acl, epoch, nonce)[:20])
 
 
-def identity(root: Path, bot: int) -> int:
+def configured_bot(root: Path) -> tuple[int, int]:
     base = root / registry.STORE.parent
     ids = telegram_store.configured_ids(base)
     if not ids:
@@ -111,8 +111,16 @@ def identity(root: Path, bot: int) -> int:
     grant(root, ids[0])
     env = (base / "bot.env").read_text()
     tokens = re.findall(r"""(?m)^AWG_BOT_TOKEN=['"]?([0-9]+):""", env)
-    require(tokens == [str(bot)] and env.count("AWG_BOT_TOKEN=") == 1)
-    return int(ids[0])
+    require(len(tokens) == 1 and env.count("AWG_BOT_TOKEN=") == 1)
+    bot = int(tokens[0])
+    require(0 < bot < 2**52 and str(bot) == tokens[0])
+    return int(ids[0]), bot
+
+
+def identity(root: Path, bot: int) -> int:
+    owner, configured = configured_bot(root)
+    require(configured == bot)
+    return owner
 
 
 def snapshot(card: Payload, group: Payload) -> str:
@@ -304,7 +312,14 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
     return dict(saved=True)
 
 
-def respond(root: Path, uid: int, op: str, value: list) -> Payload:
+def console_settings(root: Path, op: str, expected: str) -> Payload:
+    """Local settings only. The IPC actor and audit source cannot be supplied by a client."""
+    require(op in SETTINGS)
+    owner, bot = configured_bot(root)
+    return respond(root, owner, op, [bot, "", expected], console=True)
+
+
+def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False) -> Payload:
     validate(op, value)
     bot, key, expected = value
     owner = identity(root, bot)
@@ -316,8 +331,10 @@ def respond(root: Path, uid: int, op: str, value: list) -> Payload:
         write = op == "approve"
         for stream in (actions, lock):
             fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-        audit = (az_audit.action(root, uid, "tg-" + op, key)
-                 if admin and op not in ("status", "settings", "grants") else nullcontext())
+        audit: AbstractContextManager[object] = nullcontext()
+        if admin and op not in ("status", "settings", "grants"):
+            audit = (az_audit.console(root, "tg-" + op) if console
+                     else az_audit.action(root, uid, "tg-" + op, key))
         with audit, database(root) as db:
             row = db.execute("SELECT * FROM portal WHERE bot=?", (bot,)).fetchone()
             enabled = bool(row and row["enabled"])
