@@ -607,7 +607,7 @@ PYBOOT
     local branch rev
     branch="${AWG_REPO_BRANCH:-}"
     if [ -z "$branch" ] && [ -e "$OVERLAY/../.git" ]; then
-        branch="$(git -C "$OVERLAY/.." branch --show-current 2>/dev/null || true)"
+        branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --checkout-channel)"
     fi
     if [ -z "$branch" ]; then
         branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --archive-channel)"

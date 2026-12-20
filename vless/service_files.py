@@ -1,5 +1,7 @@
 """Plan owned VLESS units and publish files without touching unrelated services."""
 from collections.abc import Callable, Collection, Mapping
+import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -35,6 +37,32 @@ def write(path: Path, data: bytes, mode: int = 0o600) -> None:
         durable(path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def order_legacy_recovery(directory: Path, source: Path,
+                          pending: Path = Path("/var/lib/az-hub/update/pending.json")) -> bool:
+    """Order the already armed 1.5.0 watchdog before publishing the first new VLESS release."""
+    # The installed coordinator freezes recover.py and writes its own service
+    # before it invokes this checkout. Only amend that exact service, and only
+    # for the forward leg of its recorded update. Never replace frozen code.
+    unit = directory / "az-hub-update-recover.service"
+    if not pending.is_file() or pending.is_symlink() or unit.is_symlink() or not unit.is_file():
+        return False
+    raw = unit.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "277119138f9dec61ab87e475f46473119e20dc674805a271dc990b690ff8abcd":
+        return False
+    data = json.loads(pending.read_bytes())
+    target = data.get("vless", {}).get("new", {}).get("manage.py")
+    if data.get("step") != "vless" or target != hashlib.sha256((source / "manage.py").read_bytes()).hexdigest():
+        return False
+    st = unit.lstat()
+    p.require(st.st_uid == os.geteuid() and st.st_mode & 0o7777 == 0o644 and not unit.is_symlink()
+              and unit.read_bytes() == raw, "Проверьте службу восстановления AZ Hub")
+    # After= only orders jobs already in the boot transaction. It must not
+    # activate optional components or wait for the Xray we may have to repair.
+    extra = b"After=antizapret.service nginx.service az-vless-sync.service az-hub-page.socket awg-bot.service\n"
+    write(unit, raw.replace(b"Wants=network-online.target", extra + b"Wants=network-online.target"), 0o644)
+    return True
 
 
 def point(path: Path, target: Path | None) -> None:

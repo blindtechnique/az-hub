@@ -21,8 +21,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 </div>
 
-> [!IMPORTANT]
-> Это ветка разработки **alpha**. Для рабочего сервера доступна [стабильная версия](https://github.com/blindtechnique/az-hub/tree/main). Перед обновлением сохраните копию вне VPS.
+> Перед обновлением действующего сервера сохраните резервную копию вне VPS.
 
 ## Быстрый старт
 
@@ -38,7 +37,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh
 ```
 
@@ -48,7 +47,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git python3 &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --check-base
 ```
 
@@ -68,7 +67,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --recover
 ```
 
@@ -97,13 +96,13 @@ cd /root/az-hub-migration && bash install.sh --safe-update && awg-doctor
 
 Обе исходные ветки переходят на стабильную `main`. Для тестового канала замените `--branch main` на `--branch alpha`. Если уже установлен VLESS, [обновите его отдельно](docs/update.md#3-обновите-vless-если-он-установлен).
 
-## Что меняется в 1.5.0
+## Что изменилось в 1.5.1
 
-- **Бот** работает от отдельного пользователя. Владелец и суперадмины могут открыть [журнал действий](docs/clients.md#журнал-действий). Для смены ролей и восстановления из бота можно [включить подтверждение через SSH](docs/threat-model.md#дополнительное-подтверждение-из-консоли).
-- **Роутеры** получают файлы для Keenetic / Netcraze, MikroTik / RouterOS, OpenWrt и TP-Link. Выбор зависит от прошивки и прав ссылки. [Таблица совместимости](docs/clients.md#профили-для-роутеров).
-- **Обслуживание** включает [оповещения Доктора](docs/operations.md#диагностика) и [локальную геолокацию DB-IP](docs/operations.md#геолокация-клиентов). При ошибке загрузки рабочая пара баз сохраняется.
+- **VLESS.** При обновлении AZ Hub [ждёт готовности Xray](docs/vless.md#проверка-после-перезагрузки). Если Xray не запустился, при откате сохраняется расход по индивидуальной квоте клиента.
+- **Восстановление.** После [обрыва обновления](docs/update.md#если-обновление-прервалось) AZ Hub дожидается запуска AntiZapret, прежде чем проверять службы.
+- **Telegram-бот.** Если сборка окружения бота прервалась, после отката можно [повторить исходную команду](docs/awg.md#если-обновление-прервалось). Установщик заново соберёт незавершённое окружение.
 
-[Что ещё изменилось](CHANGELOG.md)
+[Все изменения](CHANGELOG.md) · [Как обновить AZ Hub](docs/update.md#обновление)
 
 ## Управление сервером
 

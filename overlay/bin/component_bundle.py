@@ -51,7 +51,31 @@ def archive_info(root):
 def archive_channel(root):
     # A Git archive has no trustworthy branch name. New standalone distributions
     # default to stable. Explicit and previously installed channels take precedence.
-    return "main" if re.fullmatch(r"[a-f0-9]{40}\n[0-9]{1,11}", archive_info(root)) else ""
+    if (root / ".git").exists():
+        return ""
+    if re.fullmatch(r"[a-f0-9]{40}\n[0-9]{1,11}", archive_info(root)):
+        return "main"
+    # A component bundle or recovery copy can retain an exact release tag.
+    return release_channel(root) if (root / "revision.txt").is_file() else ""
+
+
+def release_channel(root):
+    # revision() rejects ambiguous tags and ignores prereleases. Publishing
+    # and validating a later main update still goes through hub_update.
+    label = revision(root)
+    return "main" if label and label.splitlines()[-1] != b"-" else ""
+
+
+def checkout_channel(root):
+    """A named branch wins. A detached release tag only selects the update channel."""
+    if not (root / ".git").exists():
+        return ""
+    try:
+        branch = subprocess.run(["git", "branch", "--show-current"], cwd=root,
+                                capture_output=True, check=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return branch or release_channel(root)
 
 
 def revision(root, ref="HEAD"):
@@ -121,6 +145,7 @@ def build(root, installed=""):
     files = {p.relative_to(root).as_posix(): p.read_bytes() for p in paths}
     for name in (
         "vless/components.py",
+        "vless/https_socket.py",
         "vless/manage.py",
         "vless/page_setup.py",
         "overlay/bin/parallel31.py",
@@ -151,6 +176,9 @@ if __name__ == "__main__":
         sys.exit()
     if sys.argv[1:] == ["--archive-channel"]:
         print(archive_channel(root))
+        sys.exit()
+    if sys.argv[1:] == ["--checkout-channel"]:
+        print(checkout_channel(root))
         sys.exit()
     dest = Path(sys.argv[1])
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
