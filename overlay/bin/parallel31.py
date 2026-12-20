@@ -4,6 +4,7 @@ import argparse
 import signal
 import shutil
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -241,14 +242,26 @@ def stage_engine(stack, bindir):
             replace(stack, bindir / "amneziawg-go", candidate.read_bytes(), 0o755)
 
 
+def sync_template(stack, units, *, install=False):
+    """Refresh only the stock pre-hardening unit. Never restart a tunnel."""
+    template = units / "awg3@.service"
+    if template.is_symlink():
+        return
+    if template.exists():
+        legacy = "533a0a52af0026af5e46e5fa6d6b210687132b5879b0dbfe1542220ed8034163"
+        if not template.is_file() or hashlib.sha256(template.read_bytes()).hexdigest() != legacy:
+            return
+    elif not install:
+        return
+    stack.callback(run, "systemctl", "daemon-reload")
+    replace(stack, template, (ROOT / "systemd/awg3@.service").read_bytes(), 0o644)
+    run("systemctl", "daemon-reload")
+
+
 def prepare_runtime(stack, dest, units, bindir):
     # Keep running processes intact. Roll back the binary if either new unit fails.
     stage_engine(stack, bindir)
-    template = units / "awg3@.service"
-    if not template.exists():
-        stack.callback(run, "systemctl", "daemon-reload")
-        replace(stack, template, (ROOT / "systemd/awg3@.service").read_bytes(), 0o644)
-        run("systemctl", "daemon-reload")
+    sync_template(stack, units, install=True)
     doctor = bindir / "awg-doctor"
     if not os.path.lexists(doctor):
         doctor.symlink_to(dest / "awg-doctor.sh")
@@ -795,6 +808,7 @@ def main():
                 if args.refresh_bot:
                     edits = bot_upgrade.prepare(DEST, UNITS, sys.stdin.isatty() and not args.defaults, branch_name())
                     with ExitStack() as stack:
+                        sync_template(stack, UNITS)
                         deploy_updater(stack, DEST, BIN)
                         bot_upgrade.apply(edits, stack, replace, run)
                         stack.pop_all()

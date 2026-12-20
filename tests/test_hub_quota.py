@@ -72,6 +72,31 @@ class Budget(unittest.TestCase):
                      bytes_received="120", bytes_sent="80")
         return dict(event, **fields)
 
+    def test_restricted_spool_never_takes_event_data_or_ignores_failure(self):
+        import os
+        import az_job_limits
+        command = az_job_limits.ovpn_finals_command(checkpoint=True)
+        self.assertIn("--property=CapabilityBoundingSet=CAP_DAC_OVERRIDE", command)
+        self.assertIn("--property=RestrictAddressFamilies=AF_UNIX", command)
+        self.assertIn("--property=IPAddressDeny=any", command)
+        self.assertIn("--property=ProtectSystem=strict", command)
+        self.assertIn("--property=ReadWritePaths=/opt/antizapret-awg /var/lib/az-hub-ovpn", command)
+        self.assertEqual(command[-1], "--checkpoint")
+        self.assertNotIn("--checkpoint", az_job_limits.ovpn_finals_command(checkpoint=False))
+        with (patch.dict(os.environ, AZ_HUB_RESTRICTED_WORKER="stats"),
+              patch.object(stats, "DB_PATH", stats.OVPN_EVENTS_DB),
+              patch.object(events, "STATE", self.root / "events"),
+              patch.object(events, "pending", side_effect=AssertionError),
+              patch.object(subprocess, "check_output", return_value=b"2\n") as call):
+            self.assertEqual(stats.collect_ovpn_finals(), 0)
+            call.assert_not_called()
+            events.STATE.mkdir()
+            self.assertEqual(stats.collect_ovpn_finals(checkpoint=True), 2)
+            call.assert_called_once_with(command, timeout=9)
+            call.side_effect = subprocess.CalledProcessError(1, command)
+            with self.assertRaises(subprocess.CalledProcessError):
+                stats.collect_ovpn_finals()
+
     def test_disconnect_spool_busy_commit_retry_and_duplicate(self):
         self.apply("budget", "1")
         folder = self.root / "events/vpn-udp"
@@ -509,6 +534,60 @@ class Budget(unittest.TestCase):
             self.refresh()
             self.assertEqual(self.show()["budget"]["used"], 1000)
         self.assertEqual(len(hub.load(self.path)[proxy]["budget"]["marks"]), 3)
+
+    def test_recover_paid_disconnect_live_tail_and_unseen_session(self):
+        self.apply("budget", "1")
+        closed = self.disconnect()
+        active = self.session(1002, 10, 10, start=closed["time_unix"])
+        self.poll(active)
+        with closing(sqlite3.connect(":memory:")) as archive:
+            with closing(stats.db()) as db:
+                db.backup(archive)
+            self.poll(dict(active, rx=45, tx=25))
+            self.assertEqual(stats.ingest_ovpn_final(closed), 200)
+            self.apply("budget", "+1")
+            self.assertEqual(self.show()["budget"]["used"], 270)
+            groups = hub.load(self.path)
+            self.assertNotIn("1.2.3.4", json.dumps(groups))
+            self.assertNotIn("ovpn", self.show()["budget"])
+            with closing(stats.db()) as db:
+                archive.backup(db)
+
+        def replay(_):
+            self.poll(dict(active, rx=50, tx=35))
+
+        args = (self.root, groups, hub.inspect(self.root, with_peer_keys=True), Path(stats.DB_PATH), replay)
+        self.assertEqual(quota.reconcile_restore(*args), 1)
+        self.assertEqual(quota.reconcile_restore(*args), 0)
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 285)
+        self.assertEqual(stats.ingest_ovpn_final(closed), 0)
+        self.assertEqual(stats.ingest_ovpn_final(dict(closed, trusted_port="1002")), 115)
+        # A distinct event with exactly the same timestamp must still count.
+        self.assertEqual(stats.ingest_ovpn_final(dict(closed, trusted_port="1003")), 200)
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 600)
+        self.assertEqual(stats.ingest_ovpn_final(closed), 0)
+        self.refresh()
+        self.assertEqual(self.show()["budget"]["used"], 600)
+
+    def test_session_checkpoints_follow_metered_ref_and_expire(self):
+        self.apply("budget", "1")
+        stats.ingest_ovpn_final(self.disconnect())
+        self.refresh()
+        before = hub.load(self.path)[self.key]["budget"]["ovpn"]
+        ref, = before
+        self.apply("merge", self.ids["wire"])
+        q = hub.load(self.path)[self.key]["budget"]
+        self.assertEqual(before, q["ovpn"])
+        for invalid in ([], {"other": {}}, {ref: {"0"*64: [1, -1, "", 2]}}, {ref: {"bad": []}}):
+            with self.assertRaises(ValueError):
+                quota.validate(dict(q, ovpn=invalid))
+        with closing(stats.db()) as db, db:
+            db.execute("UPDATE ovpn_sessions SET seen=0")
+        self.refresh()
+        self.assertNotIn("ovpn", hub.load(self.path)[self.key]["budget"])
+        self.assertEqual(self.show()["budget"]["used"], 200)
 
     def test_recovered_offsets_are_per_credential_and_survive_reset(self):
         self.apply("merge", self.ids["proxy"])

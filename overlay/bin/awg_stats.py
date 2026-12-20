@@ -707,6 +707,38 @@ def adopt_ovpn_owners(c, owners):
             c.execute("INSERT OR IGNORE INTO ovpn_owner VALUES(?,?)",(pk,owners[name][0]))
 
 
+def ovpn_cursor(ref, pk, remote, since):
+    """Same identity for a management sample and its final disconnect."""
+    import hashlib
+    identity = json.dumps([pk.split(":")[1], ovpn_remote(remote), since])
+    return "quota:" + ref + ":" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def ovpn_checkpoints(c, refs, now):
+    """Mirror only recent metered cursors. No addresses or client names enter the registry."""
+    owners = {pk: ref for pk, ref in c.execute("SELECT pubkey,ref FROM ovpn_owner") if ref in refs}
+    out = {}
+    # A restored cursor supersedes an older raw session in the archived DB
+    # until the first matching live sample or disconnect consumes it.
+    for session, rx, tx, cid, seen in c.execute(
+            "SELECT session,rx,tx,cid,seen FROM ovpn_sessions WHERE seen>=? ORDER BY session LIKE 'quota:%', seen",
+            (now - 172800,)):
+        if session.startswith("quota:"):
+            _, ref, token = session.split(":")
+            if ref not in refs:
+                continue
+        else:
+            pk, remote, since = json.loads(session)
+            if pk not in owners:
+                continue
+            ref = owners[pk]
+            token = ovpn_cursor(ref, pk, remote, since).rsplit(":", 1)[1]
+        # Avoid rewriting the registry every idle poll. The disconnect
+        # acceptance window is 24 h, well inside the two-day retention.
+        out.setdefault(ref, {})[token] = [rx, tx, cid or "", seen - seen % 300]
+    return out
+
+
 def ovpn_samples(c, entries, now, *, owners=None):
     live_poll = owners is None
     if live_poll:
@@ -740,6 +772,12 @@ def ovpn_samples(c, entries, now, *, owners=None):
             old = c.execute("SELECT rx,tx,cid FROM ovpn_sessions WHERE session=?", (legacy,)).fetchone()
             if old:
                 c.execute("DELETE FROM ovpn_sessions WHERE session=?", (legacy,))
+        if name in owners:
+            saved = ovpn_cursor(ref, pk, remote, entry["since"])
+            cursor = c.execute("SELECT rx,tx,cid FROM ovpn_sessions WHERE session=?", (saved,)).fetchone()
+            if cursor:
+                old = cursor
+                c.execute("DELETE FROM ovpn_sessions WHERE session=?", (saved,))
         if old is None:
             # One-time handover of the last pre-upgrade snapshot. A new session starts at zero.
             prior = c.execute("SELECT last_rx,last_tx,last_handshake,endpoint FROM totals WHERE pubkey=?",(pk,)).fetchone()
@@ -830,6 +868,12 @@ def collect_ovpn_finals(*, checkpoint=False):
     if folder not in sys.path:
         sys.path.insert(0, folder)
     import az_ovpn_events
+    if os.environ.get("AZ_HUB_RESTRICTED_WORKER") and DB_PATH == OVPN_EVENTS_DB:
+        if not az_ovpn_events.STATE.is_dir():
+            return 0
+        import az_job_limits
+        cmd = az_job_limits.ovpn_finals_command(checkpoint=checkpoint)
+        return int(subprocess.check_output(cmd, timeout=9))
     batch = list(az_ovpn_events.pending())
     if not batch:
         return 0

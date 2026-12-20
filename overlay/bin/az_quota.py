@@ -62,6 +62,16 @@ def validate(q):
             or any(not re.fullmatch("[0-9a-f]{64}",r) or not isinstance(uid,str)
                    or not re.fullmatch("[0-9a-f]{64}",uid) for r,uid in q["vless"].items())):
         raise ValueError("Повреждена общая квота")
+    cursors = q.get("ovpn", {})
+    if not isinstance(cursors, dict) or not cursors.keys() <= q["marks"].keys():
+        raise ValueError("Повреждена привязка счётчиков OpenVPN")
+    for rows in cursors.values():
+        if not isinstance(rows, dict) or any(
+                not re.fullmatch("[0-9a-f]{64}", token) or not isinstance(row, list) or len(row) != 4
+                or not isinstance(row[2], str) or not re.fullmatch("[0-9]{0,20}", row[2])
+                or any(type(n) is not int or not 0 <= n <= MAX for n in (row[0], row[1], row[3]))
+                for token, row in rows.items()):
+            raise ValueError("Повреждён счётчик сеанса OpenVPN")
 
 
 def sample(root, *, checkpoint=True):
@@ -77,7 +87,7 @@ def sample(root, *, checkpoint=True):
         raise ValueError("Нет свежего снимка трафика. Проверьте сборщик статистики") from None
 
 
-def totals(root, groups, inventory, *, starts=None, recent=None, database=None):
+def totals(root, groups, inventory, *, starts=None, recent=None, database=None, cursors=None):
     """Read one consistent snapshot. Resolve even recently removed keys from their saved identifiers."""
     wanted = {r for g in groups.values() for r in g["refs"]}
     identities = {r:uid for g in groups.values() for r,uid in g["budget"]["vless"].items()}
@@ -111,6 +121,9 @@ def totals(root, groups, inventory, *, starts=None, recent=None, database=None):
                             sums[ref] = n
                             period_bytes(ref, pk)
             ovpn = {row["ref"] for row in inventory["records"] if row["source"] == "openvpn"}
+            if cursors is not None and wanted.intersection(ovpn | missing):
+                from awg_stats import ovpn_checkpoints
+                cursors.update(ovpn_checkpoints(db, wanted.intersection(ovpn | missing), int(time.time())))
             for ref in wanted.intersection(ovpn | missing):
                 row = db.execute("""SELECT sum(rx_life+tx_life) FROM ovpn_owner
                                     JOIN totals USING(pubkey) WHERE ref=?""", (ref,)).fetchone()
@@ -139,15 +152,42 @@ def totals(root, groups, inventory, *, starts=None, recent=None, database=None):
     return sums,identities
 
 
+def add_offsets(db, gaps):
+    db.execute("CREATE TABLE IF NOT EXISTS quota_offsets (ref TEXT PRIMARY KEY, carry INTEGER NOT NULL CHECK(carry>=0))")
+    db.executemany("INSERT INTO quota_offsets VALUES (?,?) ON CONFLICT(ref) DO UPDATE SET carry=carry+excluded.carry", gaps)
+
+
 def reconcile_restore(root, groups, inventory, database, sample_live):
     """Align an explicitly restored empty DB to the surviving registry, under writer locks."""
     active = {k:g for k,g in groups.items() if g.get("budget", {}).get("limit")}
     marks = {ref:g["budget"]["marks"].get(ref, 0) for g in active.values() for ref in g["refs"]}
     if not any(marks.values()):
         return 0
+    # Older archives can predate disconnect accounting. Upgrade the staging
+    # copy only, before reading ownership or seeding paid session cursors.
+    from awg_stats import init_db
+    init_db(path=database)
     sums, _ = totals(root, active, inventory, database=database)
     if not any(mark > sums.get(ref, 0) for ref, mark in marks.items()):
         return 0
+    # Restore paid OpenVPN sessions BEFORE sampling live counters. Otherwise
+    # a retry after recovery is charged again, and an unbilled tail can be
+    # swallowed by the gap left by unrelated, already closed sessions.
+    now = int(time.time())
+    recovered = {}
+    rows = []
+    for group in active.values():
+        for ref, sessions in group["budget"].get("ovpn", {}).items():
+            if ref not in group["refs"] or marks[ref] <= sums.get(ref, 0):
+                continue
+            for token, cursor in sessions.items():
+                if cursor[3] >= now - 172800:
+                    rows.append(("quota:" + ref + ":" + token, *cursor))
+                    recovered[ref] = marks[ref] - sums.get(ref, 0)
+    if rows:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.executemany("INSERT OR REPLACE INTO ovpn_sessions VALUES(?,?,?,?,?)", rows)
+            add_offsets(db, recovered.items())
     # A running interface can replay bytes since the archive. Bring cursors
     # up to date first, then bridge only the remaining gap for each credential.
     sample_live(database)
@@ -155,9 +195,8 @@ def reconcile_restore(root, groups, inventory, database, sample_live):
     gaps = [(ref, mark - sums.get(ref, 0)) for ref, mark in marks.items() if mark > sums.get(ref, 0)]
     if gaps:
         with contextlib.closing(sqlite3.connect(database)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS quota_offsets (ref TEXT PRIMARY KEY, carry INTEGER NOT NULL CHECK(carry>=0))")
-            db.executemany("INSERT INTO quota_offsets VALUES (?,?) ON CONFLICT(ref) DO UPDATE SET carry=carry+excluded.carry", gaps)
-    return len(gaps)
+            add_offsets(db, gaps)
+    return len(recovered) + len(gaps)
 
 
 def account(root,groups,inventory,*,baseline=(),rollover=True):
@@ -175,12 +214,14 @@ def account(root,groups,inventory,*,baseline=(),rollover=True):
     today = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
     starts = {r:(start,today) for k,(start,_) in due.items() for r in active[k]["refs"]}
     recent = {}
-    sums,ids = (totals(root,active,inventory,starts=starts,recent=recent) if due else totals(root,active,inventory))
+    cursors = {}
+    sums,ids = totals(root, active, inventory, starts=starts, recent=recent, cursors=cursors)
     changed = False
     for key,group in active.items():
         q = group["budget"]
         marks = {r:q["marks"][r] for r in group["refs"] if r in q["marks"]}
         vless = {r:ids[r] for r in group["refs"] if r in ids}
+        sessions = {r:rows for r,rows in q.get("ovpn", {}).items() if r in marks and r not in sums}
         if key in due:
             q.update(limit=q["base_limit"],used=0,next_reset=due[key][1])
             changed = True
@@ -190,6 +231,9 @@ def account(root,groups,inventory,*,baseline=(),rollover=True):
                 continue
             current = sums[ref]
             previous = marks.get(ref,0)
+            rows = q.get("ovpn", {}).get(ref) if current < previous else cursors.get(ref)
+            if rows:
+                sessions[ref] = rows
             if ref not in baseline:
                 delta = max(0,current-previous)
                 # Clip the first delta after downtime to this UTC period only.
@@ -197,6 +241,14 @@ def account(root,groups,inventory,*,baseline=(),rollover=True):
             # Lifetime totals already handle daemon restarts. A temporarily older
             # database snapshot must not both refund and then charge the same bytes.
             marks[ref] = max(previous,current)
+        if sessions != q.get("ovpn", {}):
+            if sessions:
+                # Never persist an invalid cursor from an older database.
+                validate(dict(q, marks=marks, ovpn=sessions))
+                q["ovpn"] = sessions
+            else:
+                q.pop("ovpn", None)
+            changed = True
         if (marks,vless,used)!=(q["marks"],q["vless"],q["used"]):
             q.update(marks=marks,vless=vless,used=used)
             changed = True
@@ -276,6 +328,8 @@ def change(root,groups,inventory,card,value,confirm):
         group.pop("budget",None)
     elif limit and old.get("limit") and value != "reset":
         group["budget"] = dict(limit=limit,used=used,marks=old["marks"],vless=old["vless"],**options)
+        if old.get("ovpn"):
+            group["budget"]["ovpn"] = old["ovpn"]
     else:
         group["budget"] = dict(limit=limit,used=used,marks={},vless={},**options)
         if limit:

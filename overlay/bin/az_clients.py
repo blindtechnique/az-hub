@@ -510,9 +510,9 @@ def change(groups, view, op, key, arg="", confirm=""):
         q = dict(owner_budget if (owner_budget or {}).get("limit") else other_budget or owner_budget)
         if target:
             q["used"] = plan["budget_merge"]["used"]
-        for field in ("marks","vless"):
+        for field in ("marks","vless","ovpn"):
             q[field] = {r:v for original in (owner_budget,other_budget) if original
-                        for r,v in original[field].items() if r in refs}
+                        for r,v in original.get(field, {}).items() if r in refs}
         policy["budget"] = q
     groups[key] = dict(groups.get(key, {}) if keep else {}, refs=refs, description=note, public=public, generation=secrets.token_hex(12))
     groups[key].update(policy)

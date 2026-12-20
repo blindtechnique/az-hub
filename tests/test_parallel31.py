@@ -18,6 +18,27 @@ import parallel31 as p
 
 
 class Independent(unittest.TestCase):
+    def test_refresh_managed_template_without_restart_and_undo(self):
+        from contextlib import ExitStack
+        current = (ROOT / "systemd/awg3@.service").read_bytes()
+        original = current[:current.index(b"NoNewPrivileges=")] + current[current.index(b"Type=exec"):]
+        path = self.units / "awg3@.service"
+        with patch.object(p, "run") as run:
+            with ExitStack() as stack:
+                p.sync_template(stack, self.units)
+                self.assertFalse(path.exists())
+                path.write_bytes(original + b"# local\n")
+                p.sync_template(stack, self.units)
+                self.assertEqual(path.read_bytes(), original + b"# local\n")
+                run.assert_not_called()
+                path.write_bytes(original)
+                p.sync_template(stack, self.units)
+                p.sync_template(stack, self.units)
+                self.assertEqual(path.read_bytes(), current)
+                run.assert_called_once_with("systemctl", "daemon-reload")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual([x.args for x in run.call_args_list], [("systemctl", "daemon-reload")]*2)
+
     def test_follow_inherited_dns_only_while_managed(self):
         from ipaddress import ip_network
         old = dict(VPN3_DNS="1.1.1.1,1.0.0.1", VPN3_DNS_AUTO="1.1.1.1,1.0.0.1")

@@ -71,6 +71,9 @@ def properties(operation: str) -> list[str]:
 # The socket readers must not be able to enter a namespace themselves. Only
 # the fixed CLI subprocess gets the permissions needed by ip netns exec.
 _JOB_CAPS = {
+    # OpenVPN creates 0600 records inside nobody's 0700 queue. Do not
+    # grant a persistent DAC bypass to stats, access or the bot workers.
+    "ovpn-finals": ("DAC_OVERRIDE",),
     "counters": ("SYS_ADMIN",),
     "speed": ("SYS_ADMIN", "NET_ADMIN"),
     "vless-edit": ("SYS_ADMIN", "NET_ADMIN", "NET_RAW"),
@@ -78,6 +81,7 @@ _JOB_CAPS = {
     "restore": (*_FILES, "SETUID", "SETGID", "NET_ADMIN", "NET_RAW", "SYS_ADMIN"),
 }
 _JOB_WRITE = {
+    "ovpn-finals": "/opt/antizapret-awg /var/lib/az-hub-ovpn",
     "counters": "/opt/antizapret-awg -/run/az-vless.lock",
     "speed": "/run",
     "vless-edit": "/opt/antizapret-awg /run -/etc/antizapret-vless -/var/lib/az-hub-hwid",
@@ -98,19 +102,23 @@ def _needs_hwid_header() -> bool:
 
 def _isolated(job: str, timeout: int, *, hwid: bool = False) -> list[str]:
     caps = _JOB_CAPS[job]
+    spool = job == "ovpn-finals"
     header = hwid and _needs_hwid_header()
     if header:
         caps = (*caps, "NET_BIND_SERVICE")
     settings = [
         "Type=exec", "NoNewPrivileges=yes", "PrivateTmp=yes", "LimitCORE=0", "UMask=0077",
         "CapabilityBoundingSet=" + " ".join("CAP_" + c for c in caps),
-        "RestrictNamespaces=mnt net", "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+        "RestrictNamespaces=yes" if spool else "RestrictNamespaces=mnt net",
+        "RestrictAddressFamilies=AF_UNIX" if spool else "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
         "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
         "ProtectClock=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes",
-        "ProtectHome=read-only", "ProtectSystem=strict", "ReadWritePaths=" + _JOB_WRITE[job],
+        "ProtectHome=yes" if spool else "ProtectHome=read-only", "ProtectSystem=strict", "ReadWritePaths=" + _JOB_WRITE[job],
         "ReadOnlyPaths=/run/systemd -/run/udev -/run/dbus",
-        "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow -/run/credentials",
-        "SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
+        "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow -/run/credentials"
+        + (" -/opt/antizapret-awg/bot.env -/etc/az-hub" if spool else ""),
+        "SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap"
+        + (" @mount" if spool else ""),
         "SystemCallErrorNumber=EPERM", "TasksMax=96", "MemoryMax=512M", f"RuntimeMaxSec={timeout}",
     ]
     if header:
@@ -125,10 +133,20 @@ def _isolated(job: str, timeout: int, *, hwid: bool = False) -> list[str]:
     if job == "diagnose":
         settings.extend(("ProtectKernelTunables=yes",
                          "BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules"))
+    if spool:
+        settings.extend(("ProtectKernelTunables=yes", "PrivateDevices=yes", "IPAddressDeny=any"))
     if job in ("counters", "speed"):
         settings.extend(("ProtectKernelTunables=yes", "IPAddressDeny=any", "IPAddressAllow=localhost"))
     return ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
             "--description=AZ Hub " + job, *("--property=" + p for p in settings)]
+
+
+def ovpn_finals_command(*, checkpoint: bool) -> list[str]:
+    """Fixed one-shot under the caller's snapshot lock. No user paths or event data."""
+    code = ("import sys; sys.path.insert(0, '/opt/antizapret-awg'); import awg_stats; "
+            "print(awg_stats.collect_ovpn_finals(checkpoint=len(sys.argv)>1))")
+    return [*_isolated("ovpn-finals", 7), "--", "/usr/bin/python3", "-IBc", code,
+            *(["--checkpoint"] if checkpoint else [])]
 
 
 def vless_addresses() -> list[str]:
