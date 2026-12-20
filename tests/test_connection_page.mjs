@@ -130,16 +130,13 @@ const router=render({bundles:[
   {format:'ovpn',mode:'az',file:'normal',keenetic:'a'.repeat(64)},
   {format:'ovpn',mode:'vpn',file:'full',keenetic:'a'.repeat(64)},vless
 ]})
-assert.equal(router.keenetic.hidden,false)
-assert.equal(router.keeneticFile.href,base+'a'.repeat(64))
+assert.equal(router.keenetic,undefined)
 assert.equal(router.nativeFiles.children[0].href,base+'normal')
-router.keenetic.open=true
 for(const i of ['1','2']){
  router.bundle.value=i
  router.bundle.onchange()
- assert.equal(router.keenetic.hidden,true)
- assert.equal(router.keenetic.open,false)
- assert.equal(router.keeneticFile.href,undefined)
+ assert.equal(router.routerPage.hidden,true)
+ assert.equal(router.routerProfiles.children.length,0)
 }
 const dedicated={format:'keenetic',mode:'az',label:'Дом',keenetic:'b'.repeat(64)}
 const only=render({bundles:[dedicated]})
@@ -366,3 +363,36 @@ for(const version of ['3.1','2.0','1.5','3.1']){
   }
 }
 console.log('Pages demo offers variants only for AWG 3.1 and resets the download on switch')
+function checkRouterGuide(nodes, prefix) {
+  for(const platform of ['Android','iOS','Windows','macOS','Linux']){
+    nodes.device.value=platform
+    nodes.device.onchange()
+    for(const [mode,file] of [['AntiZapret','sample.ovpn'],['Полный VPN','full.ovpn']]){
+      nodes.bundle.value=nodes.bundle.children.find(o=>o.text==='OpenVPN · '+mode).value
+      nodes.bundle.onchange()
+      assert.equal(nodes.native.hidden,false)
+      assert.equal(nodes.nativeFiles.children[0].href,prefix+file)
+      assert.equal(nodes.keenetic,undefined)
+      assert.equal(nodes.routerPage.hidden,true)
+      assert.equal(nodes.routerProfiles.children.length,0)
+    }
+    nodes.device.value='router'
+    nodes.device.onchange()
+    nodes.vendor.value='Keenetic / Netcraze'
+    nodes.vendor.onchange()
+    assert.equal(nodes.routerPage.hidden,false)
+    assert.equal(nodes.keeneticGuide.hidden,false)
+    assert.equal(nodes.native.hidden,true)
+    assert.ok(nodes.routerProfiles.children.some(row=>row.children[2].href===prefix+'6'.padStart(64,'0')))
+    nodes.vendor.value='OpenWrt'
+    nodes.vendor.onchange()
+    assert.equal(nodes.keeneticGuide.hidden,true)
+  }
+}
+checkRouterGuide(demo,'https://demo.invalid/az-hub/')
+checkRouterGuide(render({bundles:[
+  {label:'OpenVPN · AntiZapret',format:'ovpn',mode:'az',file:'sample.ovpn',
+    keenetic:'6'.padStart(64,'0'),routers:{openwrt:'7'.repeat(64)}},
+  {label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',file:'full.ovpn'}
+]}),base)
+console.log('OpenVPN setup for Keenetic / Netcraze stays in Router on all five app platforms')
