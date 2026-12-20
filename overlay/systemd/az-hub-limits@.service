@@ -1,7 +1,7 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub confirmed client limits
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
@@ -25,8 +25,9 @@ ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 # The speed reconciler also uses runtime locks outside /run/az-hub.
-ReadWritePaths=/opt/antizapret-awg /run
+ReadWritePaths=/var/lib/az-hub/state /run
 ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
 ProtectKernelLogs=yes
 ProtectClock=yes

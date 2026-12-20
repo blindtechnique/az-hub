@@ -8,7 +8,7 @@ import az_share as share
 from az_console_card import apply, fresh
 
 APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN",
-        "happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box"}
+        "happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box", "incy": "INCY"}
 AWG = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
 VL = ("happ", "v2rayng", "singbox")
 
@@ -145,6 +145,8 @@ def policy(root, card, row):
     hint = "Права клиента по ссылке. Администратор сможет сохранить файлы отдельно."
     if vl and state["hwid"]:
         hint += "\nПри HWID доступен только Happ без скачивания JSON."
+    elif vl and state.get("native_apps"):
+        hint += "\nHapp разрешает подписку INCY. Для ключа AmneziaVPN также разрешите скачивание JSON."
     selected = pick(name, entries, current + (["files"] if files else []), "Сохранить", hint)
     if selected is None:
         return ""

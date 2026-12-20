@@ -96,6 +96,7 @@ az-hub
 | Задача | Команда |
 |---|---|
 | Проверить [расписания копий и отчётов](hub-backup.md#расписания) | `bash install.sh --schedule status` |
+| Показать [постоянные ID сервера, клиентов и устройств](clients-reference.md#постоянные-идентификаторы) в JSON | `az-hub --identities` или `bash install.sh --identities` |
 | [Общая статистика](operations.md#статистика) | `python3 /opt/antizapret-awg/awg_stats.py overview` |
 | [Доктор](operations.md#диагностика) | `awg-doctor` |
 | Сохранить AntiZapret, AZ Hub и инструкцию | `bash install.sh --backup` |

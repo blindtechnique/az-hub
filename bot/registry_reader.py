@@ -20,6 +20,7 @@ SOCKET = "/run/az-hub-bot-ipc/registry.sock"
 PROFILES_SOCKET = "/run/az-hub-bot-ipc/profiles.sock"
 LIMITS_SOCKET = "/run/az-hub-bot-ipc/limits.sock"
 MAX_REPLY = 1024 * 1024
+CARD_READ_TIMEOUT = 2.5  # Includes service activation, inventory and the 1.5s Xray probe.
 # systemd counts a worker until it exits, even after it has sent the response.
 # Keep two of the eight slots free for teardown and overlapping requests.
 _read_slots = threading.BoundedSemaphore(6)
@@ -128,7 +129,7 @@ def fetch(op, key=""):
     actor = _actor.get()
     if actor is None:
         raise PermissionError
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + (CARD_READ_TIMEOUT if op == "show" else 2)
     if not _read_slots.acquire(timeout=2):
         raise TimeoutError("Служба чтения занята")
     try:
@@ -354,7 +355,7 @@ async def vless_online(name):
 async def indicators(card):
     """One read per card, including all devices. Never probe locally on failure."""
     try:
-        data = await asyncio.wait_for(snapshot("show", card["id"]), timeout=1.5)
+        data = await asyncio.wait_for(snapshot("show", card["id"]), timeout=CARD_READ_TIMEOUT)
         return data["traffic"]
     except (OSError, ValueError, KeyError, TypeError, asyncio.TimeoutError):
         return {}
@@ -375,4 +376,5 @@ async def device_presence(row, info):
 async def card(key, *, page_available=False, view="card"):
     data = await snapshot("show", key)
     statuses = [status(p, {}, data["traffic"]) for p in data["profiles"]]
-    return render_card(data, statuses, page_available=page_available, view=view)
+    return render_card(data, statuses, page_available=page_available, view=view,
+                       checking=bot_jobs.checking_activity())

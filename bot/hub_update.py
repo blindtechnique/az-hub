@@ -4,6 +4,7 @@ from functools import lru_cache
 from http.client import HTTPException
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import urllib.request
@@ -38,6 +39,8 @@ def job_properties(kind: str) -> list[str]:
         # dpkg, package maintainer scripts, service accounts and HTTPS validation.
         caps.extend(("SETFCAP", "SETPCAP", "SYS_CHROOT", "AUDIT_WRITE", "MKNOD",
                      "NET_BIND_SERVICE", "SYS_RESOURCE"))
+    if kind in ("restore", "base", "home"):
+        properties.append("ReadOnlyPaths=-/opt/antizapret-awg")
     if kind == "base":
         # The encrypted stock backup privately bind-mounts its staging directory.
         caps.append("SYS_ADMIN")
@@ -59,10 +62,26 @@ def job_properties(kind: str) -> list[str]:
     return ["--property=" + p for p in properties]
 
 
+def state_dir(root: Path) -> Path:
+    """The isolated frontend has no access to the server's state."""
+    root = Path(root)
+    if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1" or root.parts[-2:] != ("opt", "antizapret-awg"):
+        return root
+    marker = root / ".state-v1"
+    if marker.is_symlink():
+        raise ValueError("Проверьте маркер состояния")
+    if marker.is_file():
+        state = root.parent.parent / "var/lib/az-hub/state"
+        if state.is_symlink() or state.parent.is_symlink() or not state.is_dir():
+            raise ValueError("Проверьте каталог данных")
+        return state
+    return root
+
+
 def managers(root, owner, admins):
     """The first bot.env account is permanent. Delegations are local to this owner."""
     result = {owner} if owner and owner in admins else set()
-    path = root / ".bot-superadmins.json"
+    path = state_dir(root) / ".bot-superadmins.json"
     try:
         if result and not path.is_symlink() and not path.stat().st_mode & 0o077:
             record = json.loads(path.read_bytes())
@@ -150,7 +169,7 @@ def read(path):
 
 
 def channel(dest, default):
-    return read(dest / ".layer-branch") or read(dest / ".hub-channel") or default
+    return read(dest / ".layer-branch") or read(state_dir(dest) / ".hub-channel") or default
 
 
 def revision_file(dest):
@@ -295,10 +314,13 @@ def legacy_release(tag):
 
 
 def switch_blocker(dest, tag):
-    """Releases through 1.1.1 reject newer access rules or silently ignore them."""
+    """Block downgrades that cannot read the active state or access policy."""
+    if (dest / ".state-v1").exists() and tuple(map(int, tag.removeprefix("v").split("."))) <= (1, 5, 1):
+        return "Этот релиз не поддерживает отдельный каталог данных AZ Hub."
     if not legacy_release(tag):
         return ""
     try:
+        dest = state_dir(dest)
         registry = dest / "client-registry.json"
         if registry.is_symlink() or STATE.is_symlink() or (dest / "bot.env").is_symlink():
             raise ValueError

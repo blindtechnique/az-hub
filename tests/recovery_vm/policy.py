@@ -9,6 +9,9 @@ HUB = Path('/opt/antizapret-awg')
 PHONE = Path('/root/ext')
 sys.path.insert(0, str(HUB))
 import az_clients
+import az_paths
+
+STATE = Path('/var/lib/az-hub/state')
 
 
 def request(action, *args):
@@ -62,17 +65,20 @@ def snapshot():
     vless = json.loads(Path('/etc/antizapret-vless/state.json').read_bytes())['users']['labxt']
     traffic = {ref: [s.get('up', 0), s.get('down', 0)] for ref, s in card['traffic'].items()}
     # Persist the actual daily rows so a UTC date change between VMs is harmless.
-    with sqlite3.connect(f'file:{HUB}/stats.db?mode=ro', uri=True) as db:
+    with sqlite3.connect(f'file:{STATE}/stats.db?mode=ro', uri=True) as db:
         assert db.execute('pragma integrity_check').fetchall() == [('ok',)]
         daily = {t: sorted(list(row) for row in db.execute('SELECT * FROM ' + t))
                  for t in ('daily', 'vless_daily')}
     return dict(profiles=profiles, speed=card['speed'], access=card['access'], budget=card['budget'],
-                traffic=traffic, daily=daily, awg_expiry=(HUB/'expiry.tsv').read_text(),
+                traffic=traffic, daily=daily, awg_expiry=(STATE/'expiry.tsv').read_text(),
                 vless={k: vless[k] for k in ('az', 'vpn', 'expires')},
                 personal={k: vless['quota'][k] for k in ('up', 'down', 'limit')})
 
 
 def main(stage):
+    assert az_paths.data(HUB) == STATE
+    stale = [p.name for p in HUB.iterdir() if az_paths.managed(p.name) or p.name.startswith('.before-restore-')]
+    assert not stale, ('Mutable files in the application directory', stale)
     if stage == 'setup':
         setup()
         return

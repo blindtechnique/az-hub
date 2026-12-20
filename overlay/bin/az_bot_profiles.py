@@ -16,8 +16,9 @@ import sys
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients as hub
+import az_identity
 from az_bot_limits import Authorize, Outcome, confirmed
-from az_bot_reader import Payload, fields, serve_request, unique_fields
+from az_bot_reader import CODE, Payload, fields, serve_request, unique_fields
 
 
 MAX_REQUEST = 2048
@@ -92,10 +93,12 @@ def decode(raw: bytes) -> tuple[int, Payload, str]:
     actor = data.pop("actor")
     require(type(actor) is int and 0 < actor < 2**52 and all(type(s) is str for s in data.values()))
     token = data.pop("confirm")
-    require(re.fullmatch("(?:[0-9a-f]{64})?", token))
     op, key, arg = data["op"], data["key"], data["arg"]
+    require(not token or re.fullmatch("[0-9a-f]{20}" if op == "my-hwid" else "[0-9a-f]{64}", token))
     require(key == "" if op in ("profile-new", "profile-delete") else re.fullmatch("[0-9a-f]{20}", key))
-    if op in GROUPS:
+    if op == "my-hwid":
+        require(re.fullmatch("[1-9][0-9]{0,15}:[0-9a-f]{12}", arg))
+    elif op in GROUPS:
         require(arg == "" if op == "forget" else re.fullmatch("[0-9a-f]{20}", arg))
         require(op != "merge" or key != arg)
     elif op in DEVICES:
@@ -198,10 +201,8 @@ def register(
         hub.attach(groups, view, key, json.dumps([name, svc]), digest)
     else:
         key = rows[0][0]
-        if svc == "vanilla":
-            other = rows[1][0]
-            plan = hub.change(groups, view, "merge", key, other, "")
-            hub.change(groups, view, "merge", key, other, plan["confirm"])
+        # check_pair verified both stock WG modes. All rows are fresh and unowned.
+        groups[key] = az_identity.issued([row["ref"] for _, row in rows])
         if term:
             access = hub.access_module()
             card = hub.cards(inventory, groups)[key]
@@ -334,8 +335,9 @@ def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> Non
     """Use only the verified action and locally configured recipients."""
     import az_schedule
     base = root / hub.STORE.parent
-    if str(base / "bot") not in sys.path:
-        sys.path.insert(0, str(base / "bot"))
+    modules = str(root / CODE / "bot")
+    if modules not in sys.path:
+        sys.path.insert(0, modules)
     import telegram_store
     import hub_update
     ids = telegram_store.configured_ids(base)
@@ -360,6 +362,10 @@ def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> Non
 
 def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
+    if request["op"] == "my-hwid":
+        import az_bot_hwid
+        bot, tag = request["arg"].split(":")
+        return az_bot_hwid.reset(root, int(bot), actor, request["key"], tag, token)
     if request["op"] == "rq-apply":
         import az_bot_decisions
         return az_bot_decisions.change(root, actor, request, token, "profiles", execute)

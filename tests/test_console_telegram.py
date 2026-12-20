@@ -170,6 +170,18 @@ class ConsoleTelegram(unittest.TestCase):
         self.assertEqual(store.alerts(self.base, 77), dict(owner=77, enabled=False, last="v1.2.0"))
         self.assertTrue(store.alerts(self.base, 42)["enabled"])
 
+    def test_role_change_job_cannot_write_programs(self):
+        self.run.return_value.returncode = 0
+        with (patch.object(tg, "revision", return_value="offline"),
+              patch.object(tg, "validate_role"), patch.object(tg.os, "geteuid", return_value=0),
+              patch.object(ui, "approve", return_value=True), patch("builtins.input")):
+            tg.role(Path("/"), 99, "test", "promote")
+        command = self.run.call_args.args[0]
+        self.assertIn("--unit=az-hub-admin-change", command)
+        self.assertIn("--property=ReadOnlyPaths=/opt/antizapret-awg", command)
+        self.assertEqual(command[-1], "telegram-role")
+        self.assertEqual(json.loads(self.run.call_args.kwargs["input"])["uid"], 99)
+
     def test_owner_protected_and_stale_plan_refused(self):
         for op in ("add", "remove", "demote", "promote"):
             with self.assertRaises(ValueError):

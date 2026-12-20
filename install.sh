@@ -94,7 +94,7 @@ done
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
-    --menu|--schedule)
+    --menu|--schedule|--identities)
         exec python3 -IB "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_schedule.py" "$@"
         ;;
     --backup)
@@ -172,8 +172,10 @@ fi
 if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.layer-branch ]]; then
     REPO_BRANCH="$(cat /opt/antizapret-awg/.layer-branch)"
 fi
-if [[ -z "$REPO_BRANCH" && -s /opt/antizapret-awg/.hub-channel ]]; then
-    REPO_BRANCH="$(cat /opt/antizapret-awg/.hub-channel)"
+DATA_DIR=/opt/antizapret-awg
+if [[ -f "$DATA_DIR/.state-v1" ]]; then DATA_DIR=/var/lib/az-hub/state; fi
+if [[ -z "$REPO_BRANCH" && -s "$DATA_DIR/.hub-channel" ]]; then
+    REPO_BRANCH="$(cat "$DATA_DIR/.hub-channel")"
 fi
 if [[ -z "$REPO_BRANCH" && -n "${checkout:-}" && ! -e "$checkout/.git" &&
       -f "$checkout/overlay/bin/archive-revision.txt" && -f "$checkout/overlay/bin/component_bundle.py" ]]; then
@@ -185,7 +187,7 @@ export AWG_REPO_BRANCH="$REPO_BRANCH"
 echo "Канал установки: $REPO_BRANCH" >&2
 UPSTREAM_REPO="https://github.com/GubernievS/AntiZapret-VPN.git"
 DEST="/opt/antizapret-awg"
-STATE="/opt/antizapret-awg/install-state.env"
+STATE="$DATA_DIR/install-state.env"
 
 INSTALL_BASE=0; NO_BOT=0; RECONFIGURE=0; UPDATE=0; MIGRATE=0; PLAN=0
 INSTALL_BOT=0; REMOVE_BOT=0; UNINSTALL=0
@@ -642,6 +644,9 @@ publish_choices() {
 }
 
 setup_stats() {
+    AWG_REPO_BRANCH="$REPO_BRANCH" python3 -IB "$REPO_DIR/overlay/bin/az_paths.py" --deploy || return 1
+    DATA_DIR=/var/lib/az-hub/state
+    STATE="$DATA_DIR/install-state.env"
     python3 -B "$REPO_DIR/overlay/bin/component_bundle.py" "$DEST/components.pyz" || return 1
     log "Статистика (venv + systemd timer)…"
     if [ -f "$DEST/az_geo.py" ]; then
@@ -666,7 +671,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
         err "Проверь формат токена и списка администраторов"
         return 2
     fi
-    if installer_ui && [ ! -e /etc/systemd/system/awg-bot.service ] && [ ! -e "$DEST/bot.env" ] \
+    if installer_ui && [ ! -e /etc/systemd/system/awg-bot.service ] && [ ! -e "$DATA_DIR/bot.env" ] \
             && [ "$OFFER_BOT_APPROVAL" = 1 ]; then
         python3 -IB "$REPO_DIR/overlay/bin/az_approval.py" --offer || return 1
     fi
@@ -694,7 +699,7 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
 # не срабатывало никогда: _deploy_bot как раз вычищает эти строки из юнита.
 bot_prev() {  # bot_prev <имя переменной>
     local key="$1" v=""
-    [ -f "$DEST/bot.env" ] && v="$(sed -n "s/^${key}=//p" "$DEST/bot.env" 2>/dev/null | head -1)"
+    [ -f "$DATA_DIR/bot.env" ] && v="$(sed -n "s/^${key}=//p" "$DATA_DIR/bot.env" 2>/dev/null | head -1)"
     if [ -z "$v" ] && [ -f "$STATE" ]; then
         v="$(sed -n "s/^${key}=//p" "$STATE" 2>/dev/null | head -1)"
         v="${v%\'}"; v="${v#\'}"      # в STATE значения записаны в одинарных кавычках
@@ -720,15 +725,15 @@ set_bot_admins() {  # set_bot_admins <chat_id через запятую>
             err "Пример: bash install.sh --bot-admins 111222333,444555666"
             exit 2 ;;
     esac
-    if [ -f "$DEST/bot.env" ] && grep -q '^AWG_BOT_ADMINS=' "$DEST/bot.env"; then
-        sed -i "s#^AWG_BOT_ADMINS=.*#AWG_BOT_ADMINS=${admins}#" "$DEST/bot.env"
-        log "Обновлён $DEST/bot.env"
+    if [ -f "$DATA_DIR/bot.env" ] && grep -q '^AWG_BOT_ADMINS=' "$DATA_DIR/bot.env"; then
+        sed -i "s#^AWG_BOT_ADMINS=.*#AWG_BOT_ADMINS=${admins}#" "$DATA_DIR/bot.env"
+        log "Обновлён $DATA_DIR/bot.env"
     elif grep -q '^Environment=AWG_BOT_ADMINS=' "$unit" 2>/dev/null; then
         sed -i "s#^Environment=AWG_BOT_ADMINS=.*#Environment=AWG_BOT_ADMINS=${admins}#" "$unit"
         systemctl daemon-reload
         log "Обновлён $unit (раскладка до переноса токена в bot.env)"
     else
-        err "не нашёл, где заданы админы: ни $DEST/bot.env, ни Environment= в юните"
+        err "не нашёл, где заданы админы: ни $DATA_DIR/bot.env, ни Environment= в юните"
         exit 1
     fi
     # STATE держим в согласии: из него setup_bot берёт значения при переустановке

@@ -80,7 +80,8 @@ class Budget(unittest.TestCase):
         self.assertIn("--property=RestrictAddressFamilies=AF_UNIX", command)
         self.assertIn("--property=IPAddressDeny=any", command)
         self.assertIn("--property=ProtectSystem=strict", command)
-        self.assertIn("--property=ReadWritePaths=/opt/antizapret-awg /var/lib/az-hub-ovpn", command)
+        self.assertIn("--property=ReadWritePaths=/var/lib/az-hub/state /var/lib/az-hub-ovpn", command)
+        self.assertIn("--property=ReadOnlyPaths=/opt/antizapret-awg", command)
         self.assertEqual(command[-1], "--checkpoint")
         self.assertNotIn("--checkpoint", az_job_limits.ovpn_finals_command(checkpoint=False))
         with (patch.dict(os.environ, AZ_HUB_RESTRICTED_WORKER="stats"),
@@ -714,6 +715,12 @@ class Budget(unittest.TestCase):
 
     def test_isolated_grouping_quota_and_pause(self):
         import az_bot_profiles as worker
+        import az_paths
+        # STORE is resolved at import, but the worker checks the test root's marker.
+        if hub.STORE.parent == az_paths.REL:
+            code = az_paths.code(self.path.parent)
+            code.mkdir(parents=True)
+            (code / az_paths.MARKER).write_text("1\n")
         env = self.path.parent/"bot.env"
         env.write_text("AWG_BOT_ADMINS=42,43\n")
         env.chmod(0o600)

@@ -233,11 +233,17 @@ class Transaction(unittest.TestCase):
             base.guard(self.root, True)
             text = guard.read_text()
             self.assertIn("NoNewPrivileges=yes", text)
+            protection = "ReadOnlyPaths=-/opt/antizapret-awg\n"
+            self.assertIn(protection, text)
             self.assertNotIn("CAP_NET_ADMIN", text)
             legacy = text[:text.index("NoNewPrivileges=")] + text[text.index("ExecStart="):]
-            guard.write_text(legacy)
-            base.guard(self.root, True)
-            self.assertEqual(guard.read_text(), text)
+            for old in (legacy, text.replace(protection, "")):
+                guard.write_text(old)
+                base.guard(self.root, True)
+                self.assertEqual(guard.read_text(), text)
+            guard.write_text(text.replace("ReadOnlyPaths=", "ReadWritePaths="))
+            with self.assertRaises(base.Stop):
+                base.guard(self.root, True)
             guard.write_text(legacy + "Environment=FOREIGN=1\n")
             with self.assertRaises(base.Stop):
                 base.guard(self.root, False)

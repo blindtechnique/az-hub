@@ -4,7 +4,7 @@
 # Что переживает обновление само:
 #   * серверное состояние AmneziaWG — /etc/amnezia/amneziawg/ (конфиги, ключи,
 #     obfuscation.env, services.env);
-#   * наш overlay и клиенты — /opt/antizapret-awg/ (вне /root/antizapret);
+#   * код /opt/antizapret-awg/ и данные /var/lib/az-hub/state/ вне /root/antizapret;
 #   * systemd-юниты и drop-in'ы в /etc/systemd/system/.
 #
 # Что сбрасывает ручной `setup.sh` (rm -rf /root/antizapret) и что чиним здесь:

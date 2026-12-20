@@ -54,12 +54,19 @@ STEPS = {"page_check": "Проверьте установку страницы �
          "tools": "Проверьте журнал обновления AWG и общих инструментов."}
 
 
+def status_path(path):
+    # A detached update can migrate data or roll back while this process lives.
+    # Preserve custom paths outside the installation.
+    path = Path(path)
+    return str(hub_update.state_dir(path.parent) / path.name)
+
+
 def save_update(data):
-    write_json(UPDATE_STATUS, dict(data, time=int(time.time())))
+    write_json(status_path(UPDATE_STATUS), dict(data, time=int(time.time())))
 
 
 def read_update():
-    return read_json(UPDATE_STATUS)
+    return read_json(status_path(UPDATE_STATUS))
 
 
 def update_text(data, unit_active):
@@ -91,7 +98,8 @@ def update_text(data, unit_active):
 def start_update(run, unit_active, plan=None):
     # A separate service keeps the running Python process alive when the bot
     # is replaced or rolled back. systemd also rejects concurrent starts.
-    if not (UPDATE_ROOT / "bot.env").is_file():
+    config = hub_update.state_dir(UPDATE_ROOT) / "bot.env"
+    if not config.is_file():
         return "Не найден bot.env. Сначала обновите сервер по SSH."
     if unit_active(UPDATE_UNIT):
         return "Обновление уже выполняется. Откройте результат через несколько минут."
@@ -110,7 +118,7 @@ def start_update(run, unit_active, plan=None):
         encoded = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode()
         extra.append("--setenv=AZ_HUB_UPDATE_PLAN=" + encoded)
     rc, _, _ = run(["systemd-run", "--collect", "--unit=" + UPDATE_UNIT, *extra, *hub_update.job_properties("update"),
-                    "-p", "Type=exec", "-p", f"EnvironmentFile={UPDATE_ROOT}/bot.env",
+                    "-p", "Type=exec", "-p", f"EnvironmentFile={config}",
                     "-p", "StandardOutput=append:" + UPDATE_LOG,
                     "-p", "StandardError=append:" + UPDATE_LOG,
                     "--", sys.executable, str(Path(__file__).resolve().with_name("awg_bot.py")), "--update-worker"], timeout=30)
@@ -134,7 +142,7 @@ def legacy_update_source():
 def run_update(*, authorize=None):
     # Credentials are read by systemd, never passed on the command line or to git.
     env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
-    env["AWG_UPDATE_RESULT"] = UPDATE_STATUS
+    env["AWG_UPDATE_RESULT"] = status_path(UPDATE_STATUS)
 
     def execute(args):
         if authorize is not None:
@@ -148,7 +156,7 @@ def run_update(*, authorize=None):
         env.pop("AWG_UPDATE_RESULT", None)
         env["GIT_TERMINAL_PROMPT"] = "0"
         return execute(["/usr/bin/python3", "-IB", str(Path(__file__).with_name("update_install.py")),
-                        json.dumps(plan), UPDATE_STATUS])
+                        json.dumps(plan), status_path(UPDATE_STATUS)])
     if INSTALL_SH_URL.startswith(OFFICIAL) and INSTALL_SH_URL.endswith("/install.sh"):
         # Prefer the channel recorded by the last installation over an old bot URL.
         branch_file = UPDATE_ROOT / ".layer-branch"
@@ -178,7 +186,7 @@ def managers(owner, admins):
         ctx = registry_reader.features()
         delegated = ctx.get("delegates", []) if owner and ctx.get("role_owner") == owner else []
         return {owner, *delegated}.intersection(admins)
-    return hub_update.managers(UPDATE_ROOT, owner, admins)
+    return hub_update.managers(hub_update.state_dir(UPDATE_ROOT), owner, admins)
 
 
 def configured_managers():
@@ -275,7 +283,7 @@ async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
 
 async def report_pending(bot, admins):
     """Finish reports written by older versions without duplicating successful sends."""
-    record = await asyncio.to_thread(read_json, STATUS_FILE)
+    record = await asyncio.to_thread(read_json, status_path(STATUS_FILE))
     messages = {
         "ok": "✅ <b>AZ-Hub обновлён</b>, бот перезапущен. Клиенты и обфускация не менялись.",
         "fail": "❌ <b>Обновление AZ-Hub не удалось.</b> Лог: /var/log/az-awg-update.log",
@@ -288,7 +296,7 @@ async def report_pending(bot, admins):
         pending = None
 
     def checkpoint(remaining):
-        current = read_json(STATUS_FILE)
+        current = read_json(status_path(STATUS_FILE))
         if current != record:
             return  # Do not overwrite another job's status.
         if remaining:
@@ -296,7 +304,7 @@ async def report_pending(bot, admins):
         else:
             record.pop("awg_pending", None)
             record.update(awg_reported=True, awg_upd=None)
-        write_json(STATUS_FILE, record)
+        write_json(status_path(STATUS_FILE), record)
 
     await notify_update(bot, admins, text, pending=pending, checkpoint=checkpoint)
 

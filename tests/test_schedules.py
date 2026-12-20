@@ -30,7 +30,7 @@ class Cases(unittest.TestCase):
         self.root = Path(tmp.name)
         self.tasks = schedule.Schedules(self.root / schedule.STATE.relative_to("/"))
         self.base = self.root / schedule.BASE.relative_to("/")
-        self.base.mkdir(parents=True)
+        self.base.mkdir(mode=0o700, parents=True)
         for name in ("az_schedule.py", "az_reports.py", "components.pyz"):
             (self.base / name).touch()
         (self.base / "bot.env").write_text("AWG_BOT_ADMINS='42,99'\n")
@@ -191,6 +191,37 @@ class Cases(unittest.TestCase):
                       "ProtectHome=tmpfs", "BindReadOnlyPaths=/root/antizapret", "IPAddressDeny=any"):
                 self.assertIn("--property=" + p, cmd)
             self.assertNotIn("bot.env", str(run.call_args))
+            self.assertIn("--property=ReadOnlyPaths=/opt/antizapret-awg", cmd)
+            writable = [str(x) for x in cmd if str(x).startswith("--property=ReadWritePaths=")]
+            self.assertNotIn("/opt/antizapret-awg", " ".join(writable))
+            self.assertIn("/var/lib/az-hub/state", " ".join(writable))
+
+    def test_report_owner_in_state_programs_remain_in_opt(self):
+        import az_paths
+        unit = self.root / "etc/systemd/system/awg-bot.service"
+        unit.parent.mkdir(parents=True)
+        unit.touch()
+        (self.base / "bot").mkdir()
+        (self.base / "bot/awg_bot.py").touch()
+        env = self.base / "bot.env"
+        env.write_text("AWG_BOT_ADMINS=42,99\nAWG_BOT_TOKEN=42:offline\n")
+        env.chmod(0o600)
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.main(["--schedule", "report", "weekly"], self.root)
+        az_paths.activate(self.base)
+        self.assertTrue(schedule.bot_installed(self.root))
+        self.assertEqual(schedule.owner_id(self.base), 42)
+        self.assertIn("понедельникам", schedule.status(self.tasks, self.base))
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.main(["--schedule", "report", "daily"], self.root)
+        self.assertIn("Ежедневно", self.tasks.describe("report", 42))
+        self.assertFalse(env.exists())
+        az_paths.revert(self.base)
+        self.assertTrue(env.is_file())
+        self.assertTrue(schedule.bot_installed(self.root))
+        self.assertIn("Ежедневно", schedule.status(self.tasks, self.base))
+        (self.base / "bot/awg_bot.py").unlink()
+        self.assertFalse(schedule.bot_installed(self.root))
 
     def test_failed_job_does_not_repeat_or_advance_another_admin(self):
         self.tasks.change("personal", 42, "daily", self.start)

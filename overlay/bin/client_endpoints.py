@@ -119,6 +119,9 @@ def choose(args, state, slot31, dest, interactive):
 
 
 def client_files(dest, service):
+    if (dest / ".state-v1").is_file():
+        import az_paths
+        dest = az_paths.data(dest)
     folder = dest / "clients" / service
     if folder.is_symlink():
         raise ValueError(f"Проверьте ссылку {folder}")

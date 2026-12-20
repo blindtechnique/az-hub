@@ -435,7 +435,7 @@ def schedule(force=False):
                         "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
                         "--property=ProtectControlGroups=yes", "--property=RestrictNamespaces=yes",
                         "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
-                        "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/opt/antizapret-awg/bot.env "
+                        "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/opt/antizapret-awg/bot.env -/var/lib/az-hub/state "
                         "-/etc/antizapret-vless -/etc/amnezia -/etc/openvpn -/etc/wireguard -/etc/letsencrypt "
                         "-/run/az-hub-bot-ipc -/run/systemd/private -/run/dbus -/var/lib/az-hub-schedules "
                         "-/var/backups -/opt/antizapret-awg/clients -/opt/antizapret-awg/client-registry.json "

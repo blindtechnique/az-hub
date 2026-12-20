@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import az_clients as registry
+import az_incy
 import az_router
 
 MODES = {"az": "AntiZapret", "vpn": "Полный VPN", "both": "AntiZapret + полный VPN"}
@@ -41,7 +42,7 @@ def preferences(root):
     return json.loads(read(root, PAGE)) if (root / PAGE).exists() else {}
 
 
-def settings(root, standalone=None):
+def settings(root, standalone=None, *, snapshot=None):
     config = preferences(root)
     if standalone is None:
         standalone = bool(config.get("base"))
@@ -53,11 +54,26 @@ def settings(root, standalone=None):
         if not standalone:
             raise ValueError("Настройте страницу через bash install.sh --page") from exc
     base = state.get("base", "").rstrip("/")
+    if snapshot is not None and feed.get("groups"):
+        directory = root / "etc/antizapret-vless"
+        ready = not (directory / "pending.json").exists()
+        if standalone:
+            # /connect is also available before VLESS has recovered after a reboot.
+            # The isolated /my worker has no VLESS code on its import path.
+            try:
+                boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                active = json.loads(read(root, "etc/antizapret-vless/active.json"))
+                ready = ready and bool(boot) and active.get("boot") == boot
+            except ERRORS:
+                ready = False
+        snapshot.update(feed=feed, users=state.get("users", {}), ready=ready)
     if standalone and base:
         # VLESS JSON is served by the subscription handler even for /connect pages.
         downloads = ("https://" + urlsplit(base).hostname + "/az"
                      if state.get("shared_443") in ("on", "only") else base)
         for page in feed.get("pages", {}).values():
+            for key, token in page.get("amneziaFiles", {}).items():
+                page["amneziaFiles"][key] = downloads + "/" + token
             for row in page.get("combined", []):
                 for file in row[4]:
                     file[2] = downloads + "/" + file[2]
@@ -758,7 +774,8 @@ def resolve(root, token, standalone=False, *, groups=None):
         grant = group.get("share")
         if not grant or bool(grant.get("standalone")) != standalone:
             continue
-        landing = secrets.compare_digest(grant["token"], token)
+        subscription = secrets.compare_digest(az_incy.token(grant), token)
+        landing = subscription or secrets.compare_digest(grant["token"], token)
         policies = group.get("wg_delivery", {})
         items = grant["items"] if landing else [
             i for i in grant["items"] if token in downloads(i, standalone, policies.get(i["ref"]))]
@@ -766,7 +783,12 @@ def resolve(root, token, standalone=False, *, groups=None):
             continue
         require(not registry.closed(group))
         disabled = group.get("access", {}).get("disabled_modes", [])
-        _, title, pages = settings(root, standalone)
+        snapshot = {}
+        _, title, pages = settings(root, standalone, snapshot=snapshot if landing else None)
+        if subscription and snapshot.get("ready") is False and any(i["fmt"] == "vless" for i in items):
+            # A partial 200 would make the client remove profiles during a reboot.
+            return "retry", b""
+        incy = az_incy.Subscription()
         inventory = registry.inspect(root, with_peer_keys=landing)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
                    if allowed(r, inventory["issues"])}
@@ -837,12 +859,13 @@ def resolve(root, token, standalone=False, *, groups=None):
                         return amnezia(content, filename[:-5], fmt == "am")
                     return filename, content
                 if fmt == "vless":
-                    bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined") if k in content}
+                    bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined", "amneziaFiles") if k in content}
                     mode = vless_mode(bundle, mode, disabled)
                     if not mode:
                         continue
                     if row.get("hwid"):
                         bundle["hwid"] = True
+                        bundle.pop("amneziaFiles", None)
                 else:
                     bundle = dict(expires=expiry, file=item["file"], format=fmt, mode=mode,
                                   variants={k:v["token"] for k,v in item.get("variants",{}).items()})
@@ -891,11 +914,20 @@ def resolve(root, token, standalone=False, *, groups=None):
                     bundle["expires"] = min(bundle.get("expires") or end, end)
                 bundles.append(bundle)
                 names.append(row["name"])
+                incy.add(snapshot, row, bundle, mode, content)
             except ERRORS:
                 continue
         if landing and bundles:
+            if subscription:
+                if not incy:
+                    return None
+                account = account_summary(root, group, inventory)
+                return "incy", json.dumps(incy.response(snapshot, account)).encode()
             page = dict(title=title, client=" / ".join(dict.fromkeys(names)), bundles=bundles,
                         account=account_summary(root, group, inventory))
+            if incy and incy.awg:
+                page["incy"] = az_incy.token(grant)
+                page["incyVless"] = bool(incy.vless)
             if group["public"]:
                 page["description"] = group["description"]
             return "", json.dumps(page).encode()

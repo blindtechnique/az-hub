@@ -293,6 +293,23 @@ class ArchiveService(unittest.TestCase):
         with job.tasks.connect() as db:
             self.assertIsNone(db.execute("SELECT 1 FROM jobs WHERE uid=44").fetchone())
 
+    def test_archive_acl_moves_but_executes_only_installed_bundle(self):
+        state = self.root / "var/lib/az-hub/state"
+        state.mkdir(mode=0o700, parents=True)
+        marker = self.base / ".state-v1"
+        marker.write_bytes(b"1\n")
+        marker.chmod(0o600)
+        self.env.rename(state / self.env.name)
+        self.roles.rename(state / self.roles.name)
+        (state / "components.pyz").write_text("never execute")
+        job = self.make(44, "make", "hub", "store")
+        self.assertIn(str(self.base / "components.pyz"), job.bundle("hub-backup"))
+        with self.assertRaises(PermissionError):
+            self.make(43, "make", "hub", "store")
+        (state / self.roles.name).unlink()
+        with self.assertRaises(PermissionError):
+            job.authorize()
+
     def test_roles_and_schedules(self):
         for uid in (42,43,44):
             for kind in ("stock","hub"):

@@ -27,7 +27,7 @@ ROLES = {"owner": "Владелец", "super": "Суперадмин", "admin": 
 def roster(root):
     if not schedule.bot_installed(root):
         raise ValueError("Telegram-бот не установлен или не настроен.")
-    base = root / schedule.BASE.relative_to("/")
+    base = hub_update.state_dir(root / schedule.BASE.relative_to("/"))
     ids = store.configured_ids(base)
     if not ids or len(ids) != len(set(ids)) or not all(0 < uid < 2**52 for uid in ids):
         raise ValueError("Проверьте список администраторов.")
@@ -60,7 +60,7 @@ def username(token, uid):
 
 
 def labels(root, ids):
-    env = root / schedule.BASE.relative_to("/") / "bot.env"
+    env = hub_update.state_dir(root / schedule.BASE.relative_to("/")) / "bot.env"
     token = re.findall(r"""(?m)^AWG_BOT_TOKEN=['"]?([0-9]+:[\w-]+)['"]?$""", env.read_text())
     if root != Path("/") or len(token) != 1:
         return {uid: f"Telegram ID {uid}" for uid in ids}
@@ -77,7 +77,7 @@ def service_state():
 
 
 def revision(root):
-    base = root / schedule.BASE.relative_to("/")
+    base = hub_update.state_dir(root / schedule.BASE.relative_to("/"))
     files = [base / "bot.env", base / ".bot-superadmins.json", base / "install-state.env"]
     return hashlib.sha256(b"\0".join(p.read_bytes() if p.exists() else b"" for p in files)).hexdigest()
 
@@ -93,7 +93,7 @@ def validate_role(root, plan):
 
 
 def change_role(root, tasks, plan):
-    base = root / schedule.BASE.relative_to("/")
+    base = hub_update.state_dir(root / schedule.BASE.relative_to("/"))
     uid, action = plan["uid"], plan["action"]
     validate_role(root, plan)
     active = service_state() == "active"
@@ -149,7 +149,9 @@ def role(root, uid, name, action):
     validate_role(root, plan)
     if root != Path("/") or os.geteuid():
         raise ValueError("Требуется локальная консоль root.")
+    from az_job_limits import code_paths
     job = sp.run(["systemd-run", "--quiet", "--collect", "--wait", "--pipe", "--unit=az-hub-admin-change",
+                  "--property=" + code_paths(),
                   "-p", "UMask=0077", "--", "/usr/bin/python3", "-IB", schedule.BASE / "components.pyz",
                   "telegram-role"], input=json.dumps(plan), text=True, capture_output=True)
     if job.returncode:
@@ -185,7 +187,7 @@ def delivery(root, tasks, uid, expected, kind, name):
 
 
 def notifications(root, tasks, uid, expected, name):
-    base = root / schedule.BASE.relative_to("/")
+    base = hub_update.state_dir(root / schedule.BASE.relative_to("/"))
     cats = {}
     for key, title in store.PERSONAL.items():
         cats[key] = title

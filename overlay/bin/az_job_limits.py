@@ -7,6 +7,10 @@ import re
 from pathlib import Path
 
 
+def code_paths() -> str:
+    return "ReadOnlyPaths=/opt/antizapret-awg"
+
+
 class Revoked(PermissionError):
     """Stop at a safe boundary without killing package managers or rollback."""
 
@@ -65,6 +69,8 @@ def properties(operation: str) -> list[str]:
         settings.extend(("ProtectSystem=strict", "ReadWritePaths=/etc/openvpn/server",
                          "LogsDirectory=az-hub-dco", "LogsDirectoryMode=0700",
                          "ProtectKernelTunables=yes"))
+    else:
+        settings.append(code_paths())
     return ["--property=" + p for p in settings]
 
 
@@ -81,12 +87,12 @@ _JOB_CAPS = {
     "restore": (*_FILES, "SETUID", "SETGID", "NET_ADMIN", "NET_RAW", "SYS_ADMIN"),
 }
 _JOB_WRITE = {
-    "ovpn-finals": "/opt/antizapret-awg /var/lib/az-hub-ovpn",
-    "counters": "/opt/antizapret-awg -/run/az-vless.lock",
+    "ovpn-finals": "/var/lib/az-hub/state /var/lib/az-hub-ovpn",
+    "counters": "/var/lib/az-hub/state -/run/az-vless.lock",
     "speed": "/run",
-    "vless-edit": "/opt/antizapret-awg /run -/etc/antizapret-vless -/var/lib/az-hub-hwid",
-    "diagnose": "/run -/etc/amnezia/amneziawg -/root/antizapret/client -/opt/antizapret-awg",
-    "restore": "/opt/antizapret-awg /run /var/backups -/etc/az-hub -/etc/antizapret-vless "
+    "vless-edit": "/var/lib/az-hub/state /run -/etc/antizapret-vless -/var/lib/az-hub-hwid",
+    "diagnose": "/run -/etc/amnezia/amneziawg -/root/antizapret/client -/var/lib/az-hub/state",
+    "restore": "/var/lib/az-hub/state /run /var/backups -/etc/az-hub -/etc/antizapret-vless "
                "-/etc/amnezia/amneziawg -/etc/openvpn -/root/antizapret/client -/var/lib/az-hub-hwid",
 }
 
@@ -116,7 +122,7 @@ def _isolated(job: str, timeout: int, *, hwid: bool = False) -> list[str]:
         "ProtectHome=yes" if spool else "ProtectHome=read-only", "ProtectSystem=strict", "ReadWritePaths=" + _JOB_WRITE[job],
         "ReadOnlyPaths=/run/systemd -/run/udev -/run/dbus",
         "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow -/run/credentials"
-        + (" -/opt/antizapret-awg/bot.env -/etc/az-hub" if spool else ""),
+        + (" -/var/lib/az-hub/state/bot.env -/etc/az-hub" if spool else ""),
         "SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap"
         + (" @mount" if spool else ""),
         "SystemCallErrorNumber=EPERM", "TasksMax=96", "MemoryMax=512M", f"RuntimeMaxSec={timeout}",
@@ -133,6 +139,8 @@ def _isolated(job: str, timeout: int, *, hwid: bool = False) -> list[str]:
     if job == "diagnose":
         settings.extend(("ProtectKernelTunables=yes",
                          "BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules"))
+    if job != "speed":
+        settings.append(code_paths())
     if spool:
         settings.extend(("ProtectKernelTunables=yes", "PrivateDevices=yes", "IPAddressDeny=any"))
     if job in ("counters", "speed"):

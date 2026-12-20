@@ -1,7 +1,7 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub protocol settings and AntiZapret list editor
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
@@ -21,6 +21,7 @@ RestrictNamespaces=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 ReadWritePaths=/run/az-hub -/root/antizapret/config
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 ProtectKernelLogs=yes

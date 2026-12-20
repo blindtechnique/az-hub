@@ -106,6 +106,8 @@ def output(root, title, filename, raw, *, address=False, show_qr=False):
     opts = {"show": "Показать ссылку"} if address else {"save": "Сохранить файл"}
     if address or filename.endswith(".conf") or (filename.endswith(".vpn") and raw.startswith(b"vpn://")):
         opts.update(qr="Показать QR", png="Сохранить QR в PNG")
+    if filename.endswith(".vpn") and raw.startswith(b"vpn://"):
+        opts["show"] = "Показать ключ"
     hint = "Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале." if address else (
         "Файлы с ключами останутся в /root до удаления.")
     pos = 1
@@ -144,6 +146,11 @@ def link(root, title, url):
     output(root, title, "az-hub-link", url.encode(), address=True)
 
 
+def native_access(state):
+    return (state.get("native_apps") and state.get("hwid") is False and "happ" in state["page_policy"][0]
+            and not any(state.get(k) for k in ("paused", "expired", "exhausted")))
+
+
 def subscriptions(root, card, row):
     name = row["name"]
     state = info(root, name)
@@ -152,10 +159,14 @@ def subscriptions(root, card, row):
     items = [(app, mode) for app in VL if app in allowed and (not state["hwid"] or app == "happ")
              for mode in ("az", "both", "vpn") if (mode in modes or mode == "both" and len(modes) == 2)
              and (app != "singbox" or mode == "az" and state["tcp"])]
+    if native_access(state):
+        items.extend(("incy", mode) for app, mode in tuple(items) if app == "happ")
     if not items or not state["pages"]:
         raise ValueError("Нет доступных подписок. Проверьте права клиента и режимы.")
-    pos = ui.choose("Подписки · " + name, [APPS[a] + " · " + share.MODES[m] for a,m in items],
-                    "Все совместимые транспорты." + (" Включена привязка HWID." if state["hwid"] else ""))
+    hint = "Все совместимые транспорты." + (" Включена привязка HWID." if state["hwid"] else "")
+    if native_access(state):
+        hint += "\nВ INCY здесь только VLESS. Для общей подписки с AWG откройте страницу подключения."
+    pos = ui.choose("Подписки · " + name, [APPS[a] + " · " + share.MODES[m] for a,m in items], hint)
     if pos:
         app, mode = items[pos-1]
         result = vless(root, "subscriptions", name, "--app", app, "--access", mode)
@@ -174,12 +185,23 @@ def vless_file(root, card, row):
     kind = transports[pos-1]
     items = [(a, m) for a in (*VL, "v2rayng-tun") if a != "singbox" or kind == "tcp"
              for m in (("az", "vpn") if a in ("happ", "v2rayng") else ("az",))]
+    if native_access(state) and state["page_policy"][1]:
+        items.extend(("amnezia", m) for m in state["enabled_modes"])
     labels = [FILES[a] + " · " + share.MODES[m] + ("" if m in state["enabled_modes"] else " · выключен")
               for a,m in items]
-    pos = ui.choose(TRANSPORTS[kind][0], labels, "Экспорт JSON не включает отключённый режим.")
+    hint = "Экспорт JSON не включает отключённый режим."
+    if any(a == "amnezia" for a, _ in items):
+        hint += "\nКлюч AmneziaVPN импортируется один раз и не обновляется автоматически."
+    pos = ui.choose(TRANSPORTS[kind][0], labels, hint)
     if pos:
         app, mode = items[pos-1]
         data = vless(root, "export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
+        if app == "amnezia":
+            if not isinstance(data, str) or not re.fullmatch(r"vpn://[A-Za-z0-9_-]+={0,2}", data):
+                raise ValueError("Не удалось подготовить ключ AmneziaVPN.")
+            fresh(root, card)
+            filename = f"{mode}-{kind}-{app}-{name}.vpn"
+            return output(root, filename, filename, data.encode("ascii"))
         if not isinstance(data, (dict, list)) or not data:
             raise ValueError("Не удалось подготовить JSON.")
         fresh(root, card)

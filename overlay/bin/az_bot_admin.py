@@ -16,6 +16,7 @@ from az_bot_components import BASE, manager, require
 from az_bot_limits import Authorize, Outcome, confirmed, grant
 from az_bot_reader import Payload, serve_request, unique_fields
 import az_clients
+import az_paths
 import az_schedule
 import hub_update
 import notify_sources as sources
@@ -66,7 +67,7 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
 
 
 def roster(root: Path) -> Payload:
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     ids = store.configured_ids(base)
     require(ids and len(ids) == len(set(ids)) and all(valid_id(x) for x in ids))
     grant(root, ids[0])
@@ -93,7 +94,7 @@ def generation(base: Path) -> list[list[int] | None]:
 
 
 def roles(root: Path, tasks: az_schedule.Schedules, actor: int, op: str, target: int, ticket: str) -> Payload:
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     manager(root, actor)
 
     def commit(root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
@@ -147,6 +148,10 @@ def scan(root: Path, tasks: az_schedule.Schedules, uid: int, op: str) -> Payload
     if op == "clients":
         cards = az_clients.request(root, "list")["clients"]
         pending = sources.pending_cards(tasks, cards, current["admins"], now)
+        with tasks.connect() as db:
+            pending += [(r["uid"], "hwid", r["card"], r["stamp"]) for r in db.execute(
+                "SELECT uid,card,stamp FROM notice_queue WHERE kind='hwid' ORDER BY created")
+                        if r["uid"] in current["admins"]]
     else:
         recipients = set(current["managers"])
         if root == Path("/"):
@@ -160,7 +165,7 @@ def scan(root: Path, tasks: az_schedule.Schedules, uid: int, op: str) -> Payload
                                       "Если база уже была установлена, она продолжает использоваться.")
                 az_geo.write(az_geo.DATA/"alerted", incident)
         rows = sources.server_events(tasks, uid, now, recipients, root=root)
-        pending = [(r["uid"], r["kind"], "", r["stamp"]) for r in rows[:30]]
+        pending = [(r["uid"], r["kind"], "", r["stamp"]) for r in rows if r["kind"] != "hwid"][:30]
     # Queue entries carry no names, addresses or bodies before the last rights check.
     epochs = {}
     batch = []
@@ -177,13 +182,14 @@ def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -
     kind, key, stamp, expected = value
     require(epoch(root, uid, kind) == expected)
     minimum = None
-    queued = kind not in store.PERSONAL
+    queued = kind not in store.PERSONAL or kind == "hwid"
     if queued:
         with tasks.connect() as db:
             row = db.execute("SELECT body,card FROM notice_queue WHERE uid=? AND kind=? AND stamp=?",
                              (uid, kind, stamp)).fetchone()
             if not row:
                 return {}
+            require(kind != "hwid" or row["card"] == key)
             body, key = row
             require(not key or re.fullmatch("[0-9a-f]{20}", key))
     else:

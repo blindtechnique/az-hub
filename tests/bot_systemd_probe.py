@@ -26,6 +26,7 @@ def limits():
     for name in ("CapEff","CapBnd","CapAmb","CapPrm"):
         assert not int(status[name], 16), name
     for path in ("/root/az-lab-secret", "/run/az-hub/isolated-lab.env", "/opt/antizapret-awg/bot.env", "/opt/antizapret-awg/stats.db",
+                 "/var/lib/az-hub/state/bot.env", "/var/lib/az-hub/state/stats.db", "/var/lib/az-hub/state/client-registry.json",
                  "/etc/wireguard/antizapret.conf","/etc/antizapret-vless/state.json", "/run/az-hub-root-marker"):
         try:
             with open(path, "rb"):

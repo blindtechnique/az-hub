@@ -21,11 +21,14 @@ import test_hub_share
 import az_bot_reader
 import az_bot_limits
 import az_bot_profiles
+import az_bot_requests
 import az_clients as hub
 import az_console
 import bot_admins
 import bot_jobs
 import client_portal
+import client_hwid
+import test_client_hwid
 import client_requests
 import registry_reader
 
@@ -67,14 +70,15 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         protocols, _ = client_portal._card(data, "profiles", 0)
         self.assertIn("✅ VLESS · AntiZapret", protocols)
         self.assertIn("Полный VPN · режим выключен", protocols)
-        first, rows = client_portal._card(data, "devices", 0)
-        self.assertEqual(first.count("&lt;phone&gt;"), 7)
-        self.assertEqual(rows[0][0][1], "mine:devices:" + data["handle"] + ":1")
-        last, rows = client_portal._card(data, "devices", 1)
-        self.assertEqual(last.count("&lt;phone&gt;"), 1)
-        self.assertEqual(rows[0][0][1], "mine:devices:" + data["handle"] + ":0")
+        devices = dict(name=data["name"], items={str(i):dict(label=s) for i,s in enumerate(data["devices"])})
+        _, rows = client_hwid.listing(devices, data["handle"], 0)
+        self.assertEqual([r[0][0] for r in rows[:-2]], ["📱 <phone>"] * 7)
+        self.assertEqual(rows[-2][0][1], "mine:devices:" + data["handle"] + ":1")
+        _, rows = client_hwid.listing(devices, data["handle"], 1)
+        self.assertEqual([r[0][0] for r in rows[:-2]], ["📱 <phone>"])
+        self.assertEqual(rows[-2][0][1], "mine:devices:" + data["handle"] + ":0")
         with self.assertRaises(ValueError):
-            client_portal._card(data, "devices", 2)
+            client_hwid.listing(devices, data["handle"], 2)
 
     async def test_real_private_routes_and_delivery_guards(self):
         temp = tempfile.TemporaryDirectory()
@@ -109,6 +113,12 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             if path == registry_reader.DELIVERY_SOCKET:
                 self.assertIn(uid, app.ADMINS)
                 return az_bot_delivery.respond(root, json.dumps(req).encode())
+            if op == "my-hwid":
+                self.assertEqual(path, registry_reader.PROFILES_SOCKET)
+                try:
+                    return az_bot_profiles.change(root, json.dumps(req).encode())
+                except PermissionError:
+                    raise ValueError("unavailable") from None
             if op == "rq-apply":
                 self.assertIn(uid, app.ADMINS)
                 handler = {registry_reader.LIMITS_SOCKET: az_bot_limits,
@@ -121,6 +131,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(path.endswith("/admin.sock"))
             if uid not in app.ADMINS:
                 self.assertIn(op, ("tg-claim", "tg-mine", "tg-card", "tg-page", "tg-files", "tg-file",
+                                   "tg-devices", "tg-hwid-cancel",
                                    "tg-rq-menu", "tg-rq-submit", "tg-rq-cancel", "tg-rq-result"))
             if revoked and op == "tg-card":
                 revoked = False
@@ -401,6 +412,27 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Клиент отменил заявку", stale.text)
             last = next(m for m in reversed(sent) if m.chat_id == uid)
             self.assertIn("Отменена" if uid == 79 else "Отклонена", last.text)
+
+        # Two applicants opened the menu while there was still one free place.
+        with patch.object(az_bot_requests, "PUBLIC_OPEN", 1):
+            first = await click(82, await feed(82), "📝 Заявка на доступ")
+            second = await click(83, await feed(83), "📝 Заявка на доступ")
+            plan = await click(83, second, "Запросить доступ")
+            pending = await click(82, await click(82, first, "Запросить доступ"), "Отправить заявку")
+            before = len(sent)
+            for denied in (await click(83, plan, "Отправить заявку"), await click(83, second, "Запросить доступ")):
+                self.assertIn("Очередь на первый доступ заполнена", denied.text)
+                self.assertNotIn("Запросить доступ", buttons(denied))
+                self.assertIn("🔄 Обновить", buttons(denied))
+                self.assertEqual(buttons(denied)["⬅️ Назад"], "mine:list:0")
+            self.assertFalse(any(m.chat_id in app.ADMINS for m in sent[before:]))
+            with patch.object(az_bot_requests, "PUBLIC_PER_USER_DAY", 1):
+                cancelled = await click(82, pending, "Отменить · Первый доступ")
+                self.assertIn("лимит заявок", cancelled.text)
+                self.assertIn("UTC", cancelled.text)
+                self.assertNotIn("Запросить доступ", buttons(cancelled))
+            free = await click(83, denied, "🔄 Обновить")
+            self.assertIn("Запросить доступ", buttons(free))
         self.assertEqual(app.ADMINS, {42, 43, 44})
         self.assertEqual(env.read_bytes(), original)
 
@@ -523,6 +555,50 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await feed(81, callback=download)).text, client_portal.UNAVAILABLE)
             self.assertEqual(sum(m.__api_method__ == "sendDocument" for m in sent), count)
             self.assertEqual(app.ADMINS, {42, 43, 44})
+
+        # A device is selectable only inside its current binding. The administrative callback
+        # namespace stays inaccessible even to a user who has the personal reset button.
+        clock.monotonic = lambda: time.monotonic() + 12
+        phone = test_client_hwid.add_device(root, fixture.id, "Phone <1>")
+        devices = await click(81, mine, "📱 Устройства")
+        detail = await click(81, devices, "📱 Phone <1>")
+        self.assertIn("Phone &lt;1&gt;", detail.text)
+        self.assertNotIn("Сбросить HWID", buttons(detail))
+        self.assertNotIn(phone, str(buttons(detail)))
+        self.assertEqual((await click(72, devices, "📱 Phone <1>")).text, client_portal.UNAVAILABLE)
+        admin = await feed(43, callback="hub:tg:" + fixture.id)
+        consent = await click(43, admin, "⬜ Сброс HWID · запрещён")
+        self.assertIsNone(await click(81, consent, "Разрешить сброс HWID"))
+        await click(43, consent, "Разрешить сброс HWID")
+        detail = await click(81, devices, "📱 Phone <1>")
+        check = await click(81, detail, "Сбросить HWID")
+        self.assertIn("24 часа", check.text)
+        with patch.object(hub, "device_command", side_effect=test_client_hwid.command) as writes:
+            cancelled = await click(81, check, "Отмена")
+            check = await click(81, cancelled, "Сбросить HWID")
+            self.assertEqual((await click(72, check, "Подтвердить сброс")).text, client_portal.UNAVAILABLE)
+            writes.assert_not_called()
+            applied = await click(81, check, "Подтвердить сброс")
+            self.assertIn("Привязка HWID сброшена", applied.text)
+            self.assertIn("Следующий сброс", applied.text)
+            self.assertNotIn("Сбросить HWID", buttons(applied))
+            await click(81, check, "Подтвердить сброс")
+            writes.assert_called_once()
+            clock.monotonic = lambda: time.monotonic() + 16
+            loss = await click(81, applied, "Сообщить о потере устройства")
+            self.assertIn("все ключи", loss.text)
+            await click(81, loss, "Отправить заявку")
+            notice = next(m for m in reversed(sent) if m.chat_id == 43)
+            self.assertIn("Phone &lt;1&gt;", notice.text)
+            item = await click(43, notice, "Открыть заявку")
+            preview = await click(43, item, "Проверить отзыв")
+            self.assertIn("Phone &lt;1&gt;", preview.text)
+            self.assertIn("Будут отозваны · VLESS", preview.text)
+            writes.assert_called_once()
+            done = await click(43, preview, "Отозвать ключи устройства")
+            self.assertEqual(buttons(done)["➕ Добавить устройство"], "hub:dadd:" + fixture.id)
+            self.assertEqual(writes.call_count, 2)
+            self.assertEqual(fixture.call("link")["url"], "https://example.org/az/" + token)
 
 
 if __name__ == "__main__":

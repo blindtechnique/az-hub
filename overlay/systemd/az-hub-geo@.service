@@ -1,7 +1,7 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub geolocation settings
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
@@ -19,6 +19,7 @@ InaccessiblePaths=-/etc/shadow -/etc/gshadow
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 ConfigurationDirectory=az-hub
 ConfigurationDirectoryMode=0700
 StateDirectory=az-hub/geo

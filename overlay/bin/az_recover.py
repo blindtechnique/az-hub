@@ -240,7 +240,7 @@ def clean(root, stock):
     h = backup.Hub(root)
     home = root / "root"
     for path in [home / name for name in ROOTS | {"antizapret"}] + [
-            h.dest, h.etc, h.v.parent, h.page.parent, root / "etc/az-subscription",
+            h.code, root / "var/lib/az-hub/state", h.etc, h.v.parent, h.page.parent, root / "etc/az-subscription",
             root / "etc/wireguard/antizapret.conf", root / "etc/openvpn/easyrsa3",
             root / "etc/systemd/system/awg-stats.timer", root / "opt/antizapret-vless"]:
         require(not path.exists() and not path.is_symlink(), f"На цели уже есть {path}. Нужен чистый VPS")

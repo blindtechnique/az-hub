@@ -71,7 +71,7 @@ async def authorized(bot, method):
         if document:
             if op != "file" or len(args) != 1:
                 raise bot_admins.Revoked()
-        elif op not in ("mine", "card", "page", "files", "rq-menu", "rq-result") or args:
+        elif op not in ("mine", "card", "devices", "page", "files", "rq-menu", "rq-result") or args:
             raise bot_admins.Revoked()
         current = await _read(bot, uid, op, key, *args)
         if document:
@@ -138,9 +138,7 @@ def _card(data, view, index):
             if profile.get("limit_bytes"):
                 line += "\n" + limit
             details.append(line)
-    if view in ("profiles", "devices"):
-        if view == "devices":
-            details = ["📱 " + escape(label[:128]) for label in data["devices"]] or ["Нет отдельных устройств"]
+    if view == "profiles":
         shown, rows = _pages(details, index, f"mine:{view}:{handle}:")
         return "\n\n".join([title, *shown]), rows + [back("mine:card:" + handle)]
     status = ("⏸ Доступ приостановлен · " + hold if hold else
@@ -169,6 +167,9 @@ def _card(data, view, index):
 
 
 async def _client(bot, uid, action, message_id, *, start=False, sender_name=""):
+    if action.startswith(("mine:devices:", "mine:h:")):
+        import client_hwid
+        return await client_hwid.client(bot, uid, action, message_id)
     if action.startswith(("mine:file:", "mine:files:")):
         import client_downloads
         return await client_downloads.client(bot, uid, action, message_id)
@@ -192,7 +193,7 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name=""):
         rows = [[(item["name"][:60], "mine:card:" + item["handle"])] for item in part]
         return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите карточку.", rows + nav,
                                message_id=message_id, proof=("mine", "", result["stamp"]))
-    match = re.fullmatch(r"mine:(card|page|profiles|devices):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
+    match = re.fullmatch(r"mine:(card|page|profiles):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
     if not match:
         raise ValueError
     view, key, index = match.groups()
@@ -350,8 +351,8 @@ async def admin_card(c, key, arg, panel):
         text = ("💬 <b>Одноразовое приглашение</b>\n\n" + url + "\n\nДо " + utc(invite["expires"]) +
                 "\nПередайте клиенту только ссылку. После запуска бота сверьте Telegram ID и подтвердите привязку.")
         return await panel.show(c, text, kb([[("Проверить привязку", base)], to_card]))
-    if action and action not in ("ask-unlink", "ask-allow"):
-        if action not in ("approve", "unlink", "cancel", "allow", "deny"):
+    if action and action not in ("ask-unlink", "ask-allow", "ask-hwid"):
+        if action not in ("approve", "unlink", "cancel", "allow", "deny", "hwid-on", "hwid-off"):
             raise ValueError("Откройте карточку заново.")
         result = await _admin(c, panel, action, key, revision)
         if result.get("notify"):
@@ -376,10 +377,15 @@ async def admin_card(c, key, arg, panel):
         lines.append(f"Telegram ID · <code>{uid}</code>")
         if label.startswith("@") and re.fullmatch("@[A-Za-z0-9_]+", label):
             lines.append(label)
-    if action in ("ask-unlink", "ask-allow"):
+    if action in ("ask-unlink", "ask-allow", "ask-hwid"):
         if not info.get("uid") or revision != info["revision"]:
             raise ValueError("Привязка изменилась. Откройте карточку заново.")
-        if action == "ask-unlink":
+        if action == "ask-hwid":
+            lines.append("\nРазрешить сброс HWID подписки VLESS в /my? Один сброс за 24 часа на всю карточку. "
+                         "Следующее приложение с прежней ссылкой сможет занять привязку. "
+                         "Скачанные ключи продолжат работать.")
+            button("Разрешить сброс HWID", "hwid-on")
+        elif action == "ask-unlink":
             lines.append("\nЗакрыть доступ через бота? Уже полученные ссылки и ключи продолжат работать.")
             button("Подтвердить отвязку", "unlink")
         else:
@@ -392,6 +398,10 @@ async def admin_card(c, key, arg, panel):
         if info.get("downloads"):
             lines.append("Для /my выбраны файлы.")
         rows.append([("📥 Файлы в /my", "give:edit:" + key)])
+        if info.get("hwid_reset"):
+            button("✅ Сброс HWID · разрешён", "hwid-off")
+        else:
+            button("⬜ Сброс HWID · запрещён", "ask-hwid")
         if info["shared"]:
             if info["allowed"]:
                 lines.append("Ссылка доступна. Запрет новой выдачи сохранит уже полученную ссылку.")

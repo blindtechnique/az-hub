@@ -24,7 +24,7 @@ class Administration(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.base = self.root/service.BASE
-        self.base.mkdir(parents=True)
+        self.base.mkdir(mode=0o700, parents=True)
         (self.root/"run").mkdir()
         self.tasks = service.az_schedule.Schedules(self.root/"var/lib/az-hub-schedules")
         self.env = self.base/"bot.env"
@@ -45,6 +45,57 @@ class Administration(unittest.TestCase):
     def change(self, actor, op, target):
         ticket = self.call(actor, op, target)["confirm"]
         return self.call(actor, op, target, ticket)
+
+    def test_migrated_grants_notifications_and_update_results(self):
+        import az_bot_clients as portal
+        import az_bot_reader as reader
+        import az_bot_updates as broker
+        import bot_updates as ui
+
+        # A long-lived update process can outlive the change of directory.
+        status = "az-update-status.json.safe"
+        self.enterContext(patch.multiple(ui, UPDATE_ROOT=self.base, UPDATE_STATUS=str(self.base / status)))
+        (self.base / ".layer-branch").write_text("alpha")
+        (self.base / "components.pyz").touch()
+        (self.base / "awg-selftest.py").touch()
+        ui.save_update({"phase": "starting"})
+        self.env.write_text(self.env.read_text().replace("secret-fixture", "123:fixture"))
+        data = service.az_paths.activate(self.base)
+        self.assertEqual(data, self.root / "var/lib/az-hub/state")
+        before = {p.name: p.read_bytes() for p in self.base.iterdir()}
+
+        self.assertEqual(portal.configured_bot(self.root), (42, 123))
+        self.assertEqual(self.call(42, "roster")["managers"], [42, 44])
+        self.assertEqual(self.change(44, "add", 45)["admins"], [42, 43, 44, 45])
+        self.assertIn(45, ui.configured_ids())
+        self.assertIn("42,43,44,45", (data / self.state.name).read_text())
+        self.assertEqual(self.change(42, "promote", 45)["managers"], [42, 44, 45])
+        info = reader.features(self.root)
+        self.assertEqual(info["delegates"], [44, 45])
+        self.assertTrue(info["bundle"] and info["selftest"])
+        self.assertEqual(broker.source(self.base)[0], "alpha")
+
+        (self.root / "run/az-hub").mkdir(exist_ok=True)
+        for op in ("alerts", "base-alerts"):
+            request = json.dumps(dict(actor=45, op=op, value="off", token="")).encode()
+            self.assertFalse(broker.respond(self.root, request)["enabled"])
+        self.assertEqual(ui.alert_path(45), data / ".release-alerts-45.json")
+        self.assertFalse(ui.alerts(45)["base_enabled"])
+        self.assertFalse(ui.alerts(45)["enabled"])
+        self.assertEqual(ui.read_update()["phase"], "starting")
+        ui.save_update({"phase": "ok"})
+        self.assertEqual(json.loads((data / status).read_text())["phase"], "ok")
+        service.store.write_json(data / broker.PENDING, {})
+        self.assertTrue(reader.features(self.root)["update_pending"])
+        self.change(42, "remove", 45)
+        with self.assertRaises(PermissionError):
+            reader.grant(self.root, 45)
+        self.assertFalse((data / ".release-alerts-45.json").exists())
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.base.iterdir()})
+        service.az_paths.revert(self.base)
+        self.assertEqual(portal.configured_bot(self.root), (42, 123))
+        self.assertEqual(ui.read_update()["phase"], "ok")
+        self.assertEqual(self.call(42, "roster")["managers"], [42, 44])
 
     def test_installer_preserves_policy_and_all_five_categories(self):
         import az_approval

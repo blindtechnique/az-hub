@@ -20,7 +20,7 @@ extractWireGuardConfig и serversUiController::hasSplitTunnelingFromAllowedIps),
 чтобы такие вещи ловились до того, как дойдут до пользователя.
 
     awg-selftest.py <клиентский .conf> [ещё .conf ...]
-    awg-selftest.py --all          # все конфиги из /opt/antizapret-awg/clients
+    awg-selftest.py --all          # все конфиги из каталога клиентов
 """
 
 import glob
@@ -28,7 +28,8 @@ import json
 import os
 import sys
 
-CLIENT_DIR = os.environ.get("AWG_CLIENT_DIR", "/opt/antizapret-awg/clients")
+DATA = "/var/lib/az-hub/state" if os.path.isfile("/opt/antizapret-awg/.state-v1") else "/opt/antizapret-awg"
+CLIENT_DIR = os.environ.get("AWG_CLIENT_DIR", os.path.join(DATA, "clients"))
 # экспортёр ищем рядом со скриптом (репозиторий, до установки), иначе в /opt
 _SIBLING = os.path.join(os.path.dirname(os.path.abspath(__file__)), "awg-export.py")
 EXPORT = os.environ.get("AWG_EXPORT_PY") or (

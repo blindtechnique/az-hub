@@ -22,6 +22,7 @@ import az_access
 import az_backup as backup
 import az_clients as clients
 import az_kmod
+import az_paths
 import az_ovpn_events as events
 import az_ovpn_speed as speed
 import safe_update
@@ -86,7 +87,7 @@ def stamp(path):
 def inventory(root):
     data = clients.inspect(root)
     require(not data["issues"], "Неполная инвентаризация клиентов. Проверьте диагностику AZ Hub")
-    groups = clients.load(root / clients.STORE)
+    groups = clients.load(az_paths.data(root / "opt/antizapret-awg") / clients.STORE.name)
     cards = clients.cards(data, groups)
     stock, layer = [], []
     for row in data["records"]:
@@ -165,6 +166,10 @@ class Plan:
                     self.unit(path.name, path.read_bytes())
         for ext, text in az_access.timer_units().items():
             self.unit(az_access.UNIT + "." + ext, text)
+        for path in az_access.code_dropins(SYSTEM):
+            policy = az_access.existing_policy(path)
+            if policy is not None:
+                self.add(path, policy)
         for ext, text, legacy in zip((".service", ".timer"), safe_update.recovery_units(),
                                      safe_update.recovery_units(legacy=True)):
             self.unit(safe_update.WATCH + ext, text, legacy)
@@ -348,10 +353,11 @@ class Plan:
                 self.add(updater)
             else:
                 self.notes.append(f"Сохранить изменённый {updater}")
+        self.data_files(hub)
         # A page-only install uses just a small subset of the shared helpers.
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or (DEST / ".layer-rev").is_file()
                 or str(SYSTEM / "awg-bot.service") in self.files):
-            for name in ("az_clients", "az_access", "az_quota", "az_speed", "az_queues",
+            for name in ("az_paths", "az_identity", "az_clients", "az_access", "az_quota", "az_speed", "az_queues",
                          "az_ovpn_speed", "az_vless_speed", "az_share", "az_router"):
                 path = DEST / (name + ".py")
                 source = SRC / "overlay/bin" / path.name
@@ -359,10 +365,28 @@ class Plan:
                     self.add(path, source.read_bytes())
             return
         for path in sorted(set(safe_update.rollback.targets(DEST)) | {DEST / "hub_update.py"}):
-            if path.is_relative_to(DEST):
-                self.add(path, mutable=path.name == "expiry.tsv")
-        for path in (hub.reg, DEST / "access-status.json", hub.db):
+            if (path.is_relative_to(DEST) and path != DEST / az_paths.MARKER
+                    and not (path.parent == DEST and az_paths.managed(path.name))):
+                self.add(path)
+
+    def data_files(self, hub):
+        state = az_paths.data(DEST)
+        if state != DEST:
+            marker = DEST / az_paths.MARKER
+            require(marker.stat().st_mode & 0o777 == 0o600, f"Проверьте права {marker}")
+            self.add(marker, b"1\n")
+        for path in (hub.reg, state / "access-status.json", state / "expiry.tsv", hub.db):
             self.add(path, mutable=True)
+        # Never move an entire data directory. Exported profiles are checked
+        # against peers separately. Keep undo vaults, unrelated files and
+        # writer locks in place. SQLite sidecars are collected after stop.
+        if state.exists():
+            for path in sorted(state.iterdir()):
+                name = path.name
+                if (not az_paths.managed(name) or name == "clients" or name.startswith(".before-restore-")
+                        or name.endswith(".lock") or name.startswith("stats.db-") or str(path) in self.mutable):
+                    continue
+                self.add(path)
 
     def dependencies(self):
         if str(SYSTEM / "awg3@.service") in self.files:
@@ -423,7 +447,7 @@ def check_awg_mode(hub):
 
 
 def discover(hub):
-    for path in (safe_update.JOURNAL / "pending.json", hub.v.parent / "pending.json",
+    for path in (hub.code / az_paths.TRANSFER, safe_update.JOURNAL / "pending.json", hub.v.parent / "pending.json",
                  hub.etc / ".restore-in-progress", hub.etc / ".migrate-in-progress",
                  Path("/var/lib/az-hub/recovery/state.json"), SYSTEM / "awg-resume.service"):
         require(not exists(path), f"Сначала завершите установку, обновление или восстановление ({path})")
@@ -656,7 +680,7 @@ def apply(plan, folder, hub):
             require(not any(Path("/sys/class/net", i).exists() for i in plan.interfaces),
                     "Не все интерфейсы AZ Hub остановлены")
             require(not any(active(u) for u in plan.units), "Остались работающие службы AZ Hub")
-            for name in [*plan.mutable, *(str(hub.db) + ext for ext in ("-wal", "-shm") if str(hub.db) in plan.mutable)]:
+            for name in [*plan.mutable, *(str(hub.db) + ext for ext in ("-wal", "-shm", "-journal") if str(hub.db) in plan.mutable)]:
                 path = Path(name)
                 if exists(path):
                     state["files"][name] = stamp(path)

@@ -17,7 +17,7 @@ import az_share
 import az_router
 from az_bot_components import manager
 from az_bot_limits import Authorize, Outcome, confirmed, grant
-from az_bot_reader import Payload, fields, serve_request, unique_fields
+from az_bot_reader import CODE, Payload, fields, serve_request, unique_fields
 
 
 NO_VENDOR = "Нет совместимого файла. Проверьте протокол, UDP-профиль, DNS и маршруты сервера."
@@ -72,14 +72,14 @@ def flags(op: str, arg: str) -> list[str]:
         ok = (not args or
               (transport in TRANSPORTS[1:] and args in (["--android", "happ"], ["--android", "v2rayng"])) or
               (transport and len(args) == 4 and args[0] == "--file-app" and args[2] == "--mode"
-               and (args[1] in (*APPS, "v2rayng-tun") and args[3] == "az"
-                    or args[1] in APPS[:2] and args[3] == "vpn")))
+               and (args[1] in (*APPS, "v2rayng-tun", "amnezia") and args[3] == "az"
+                    or args[1] in (*APPS[:2], "amnezia") and args[3] == "vpn")))
     else:
         ok = (not args or (not transport and args == ["--vpn-only"]) or
               (len(args) == 2 and args[0] == "--happ" and args[1] in ("az", "both")) or
               (transport in TRANSPORTS[1:] and len(args) == 2 and args[0] == "--v2rayng"
                and args[1] in ("both", "vpn")) or
-              (not transport and len(args) == 4 and args[0] == "--app" and args[1] in APPS
+              (not transport and len(args) == 4 and args[0] == "--app" and args[1] in (*APPS, "incy")
                and args[2] == "--access" and args[3] in ("az", "vpn", "both")))
     require(ok)
     return ([transport] if transport else []) + args
@@ -201,7 +201,15 @@ def export(root: Path, op: str, key: str, arg: str) -> Payload:
         result = initial_vless(key)
     else:
         args = flags(op, arg)
-        result = vless_data(op, key, *args)
+        if args[1:3] == ["--file-app", "amnezia"]:
+            # The CLI returns a JSON string for this one-shot key. Keep the
+            # authenticated socket's payload a mapping, as for other exports.
+            uri = vless(op, key, *args)
+            if not isinstance(uri, str) or not re.fullmatch(r"vpn://[A-Za-z0-9_-]+={0,2}", uri):
+                raise ValueError
+            result = {"amnezia": uri}
+        else:
+            result = vless_data(op, key, *args)
         if op == "subscriptions":
             names = (args[1],) if args[:1] == ["--app"] else (*APPS, "v2rayng-tun", "vpn")
             result = {k:result[k] for k in names if isinstance(result.get(k), str)}
@@ -326,7 +334,7 @@ def appearance(root: Path, actor: int, request: Payload, token: str) -> Payload:
 
     def call(**params: object) -> Payload:
         check()
-        bundle = root / hub.STORE.parent / "components.pyz"
+        bundle = root / CODE / "components.pyz"
         proc = subprocess.run(["/usr/bin/python3", "-IB", str(bundle)], env=ENV, check=True, timeout=40,
                               input=json.dumps(dict(params, op=request["op"])).encode(), capture_output=True)
         check()

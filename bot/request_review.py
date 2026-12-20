@@ -58,6 +58,9 @@ def detail(item, actor):
                 rows.append([(label, f"rq:term:{rid}:{svc}")])
             if not item["protocols"]:
                 text += "\nНет доступных протоколов."
+        elif item["kind"] == "lost":
+            text += "\n\nКлиент просит отозвать ключи потерянного устройства и выдать замену."
+            rows.append([("Проверить отзыв", "rq:plan:" + rid)])
         else:
             rows.append([("Проверить изменение", "rq:plan:" + rid)])
         rows.append([(CLOSE["decline"], "rq:ask:" + rid + ":decline")])
@@ -77,6 +80,9 @@ def preview(data):
         if days:
             lines.append("Временная карточка будет удалена через 3 дня после истечения срока.")
         lines.append("Карточка будет привязана к этому Telegram ID. После создания выберите файлы или страницу.")
+    elif data["kind"] == "lost":
+        lines += [escape(plan["title"]), "Будут отозваны · " + escape(", ".join(data["protocols"])),
+                  "Ключи других устройств сохранятся. Новое устройство добавляется отдельно."]
     elif data["kind"] == "protocol":
         lines.append("Прежние ссылки сохранят свой набор протоколов.")
     elif data["kind"] == "budget":
@@ -129,6 +135,9 @@ async def navigate(c, state, action, panel, pending):
             result = await write(actor, pending["profiles"], rid, pending["arg"], pending["confirm"])
         await notify_client(panel.bot, result)
         rows = [[("👤 Карточка клиента", "hub:card:" + result["card"])]] if result.get("card") else []
+        if result.get("revoked"):
+            return ("✅ Ключи потерянного устройства отозваны. Добавьте устройство и выдайте новые ключи.",
+                    [[("➕ Добавить устройство", "hub:dadd:" + result["card"])], *rows, back(HOME)])
         if result.get("issued"):
             await state.update_data(offer=dict(rid=rid, actor=actor, uid=result["notify"], key=result["card"],
                                                issued=result["issued"]))
@@ -161,11 +170,13 @@ async def navigate(c, state, action, panel, pending):
         if step == "term":
             text = summary(item) + "\n\nСрок · " + escape(item["protocols"][option])
             return text, [[(label, f"rq:plan:{rid}:{option}.{days}")] for days, label in DAYS.items()] + [to_item]
-        profiles = item["kind"] in ("new", "protocol")
+        profiles = item["kind"] in ("new", "protocol", "lost")
         arg = f"{panel.bot.id}:{option or ''}"
         data = await write(actor, profiles, rid, arg)
         plan.update(op="apply", profiles=profiles, arg=arg, confirm=data["confirm"])
         text, label = preview(data), "✅ Подтвердить"
+        if item["kind"] == "lost":
+            label = "Отозвать ключи устройства"
         if item["kind"] == "new":
             to_item = back(f"rq:term:{rid}:" + option.split(".")[0])
     await state.update_data(client_decision=plan)

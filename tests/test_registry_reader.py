@@ -157,6 +157,54 @@ class RegistryReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(reader.profile("ovpn", "unknown"))
 
+    def test_vless_response_after_old_deadline_and_fast_openvpn(self):
+        full = self.merged()
+        ref = next(p["ref"] for p in full["profiles"] if p["service"] == "vless")
+        ovpn = next(p["ref"] for p in full["profiles"] if p["service"] == "ovpn")
+        def delayed(name):
+            time.sleep(1.1)
+            return xray(name)
+        def delayed_openvpn():
+            time.sleep(.8)
+            return self.openvpn()
+        with patch.object(live, "live_sources", return_value=(delayed_openvpn, delayed)):
+            data = live.attach(self.root, full, service.card_view(full))
+        self.assertTrue(data["traffic"][ref[:20]]["online"])
+        self.assertTrue(data["traffic"][ovpn[:20]]["online"])
+        self.assertNotIn("client_id", data)
+        self.assertGreater(reader.CARD_READ_TIMEOUT, live.PROBE_BUDGET)
+        with patch.object(live, "live_sources", return_value=(self.openvpn, xray)):
+            start = time.monotonic()
+            data = live.attach(self.root, full, service.card_view(full))
+            self.assertLess(time.monotonic()-start, 1)
+        self.assertTrue(data["traffic"][ref[:20]]["online"])
+
+    def test_checking_only_while_pending_and_never_overrides_online(self):
+        import bot_jobs
+        data = service.card_view(az_clients.request(self.root, "show", self.key))
+        async def draw():
+            return (await reader.card(self.key))[0]
+        async def visit():
+            first, second = data["traffic"].values()
+            first["online"], second["online"] = False, None
+            with patch.object(reader, "fetch", return_value=data):
+                async with bot_jobs.navigation(42):
+                    self.assertIn("⚪️ <i>Проверка</i>", await draw())
+                    first["online"] = True
+                    self.assertIn("🟢 Онлайн", await draw())
+                    first["online"] = second["online"] = False
+                    self.assertIn("⚪ Офлайн", await draw())
+                    second["online"] = None
+                    bot_jobs._visits[42].checking_until = 0
+                    self.assertIn("Активность неизвестна", await draw())
+                    self.assertNotIn("Проверка", await draw())
+                self.assertNotIn("Офлайн", await draw())
+                data.update(missing=1, missing_labels=["AWG 2.0 · AntiZapret"])
+                self.assertIn("⚠️ Профиль не найден · AWG 2.0 · AntiZapret", await draw())
+                data["missing_labels"] = []
+                self.assertIn("⚠️ На сервере не найден 1 профиль", await draw())
+        asyncio.run(visit())
+
     def test_probe_timeout_keeps_history_and_other_protocol(self):
         full = self.merged()
         ref = next(p["ref"] for p in full["profiles"] if p["service"] == "vless")
@@ -236,6 +284,11 @@ class RegistryReader(unittest.TestCase):
             profile.primary.return_value = "tcp"
             profile.page_policy.return_value = {}
             view = service.read_view(self.root, raw)
+            self.assertFalse(view["alex"]["native_apps"])
+            native = self.root/"opt/antizapret-vless/current/amnezia.py"
+            native.parent.mkdir(parents=True, exist_ok=True)
+            native.write_text("raise AssertionError('do not run the exporter in the reader')")
+            self.assertTrue(service.read_view(self.root, raw)["alex"]["native_apps"])
         self.assertEqual(view["alex"]["enabled_modes"], ["az"])
         self.assertTrue(view["alex"]["hwid"])
         self.assertNotIn("private-test", json.dumps(view))
@@ -338,7 +391,8 @@ class RegistryReader(unittest.TestCase):
                 with patch.object(reader, "fetch", side_effect=OSError):
                     text, _ = await bot.hub_card(full)
                     self.assertNotIn("Офлайн", text)
-                    self.assertIn("не для всех", text)
+                    self.assertIn("Активность неизвестна", text)
+                    self.assertNotIn("не для всех", text)
                     self.assertIn("недоступен", await bot.profile_status.ovpn_status("alex"))
                     with self.assertRaises(OSError):
                         await bot.vl_call("online", "alex")
@@ -472,6 +526,8 @@ with socket.socket(socket.AF_UNIX) as conn:
         writer = sqlite3.connect(path)
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute("CREATE TABLE counter(value INTEGER)")
+        writer.execute("CREATE TABLE peers(name TEXT, pubkey TEXT)")
+        writer.execute("INSERT INTO peers VALUES('alex','historical')")
         writer.execute("INSERT INTO counter VALUES(41)")
         writer.commit()
         self.assertTrue(Path(str(path)+"-wal").exists())
@@ -495,6 +551,13 @@ with socket.socket(socket.AF_UNIX) as conn:
             writer.close()
         with patch.object(sqlite3, "connect", side_effect=sealed):
             check()
+            target = self.root / az_clients.STORE.parent / "stats.db"
+            shutil.copyfile(path, target)
+            card = dict(names=["alex"], profiles=[])
+            group = dict(refs=[az_clients.fingerprint("awg2/antizapret", "historical")])
+            self.assertEqual(az_clients.missing_peer_labels(self.root, card, group), ["AWG 2.0 · AntiZapret"])
+            Path(str(target)+"-wal").touch()
+            self.assertEqual(az_clients.missing_peer_labels(self.root, card, group), [])
             with self.assertRaises(sqlite3.OperationalError), az_clients.stats_reader(path):
                 Path(str(path)+"-wal").touch()
 
@@ -593,7 +656,7 @@ with socket.socket(socket.AF_UNIX) as conn:
         def fetch(op, key):
             reads.append((op, key, reader._actor.get(), bot.bot_admins.request_actor()))
             n = 1024 if len(reads) <= 2 else 2048
-            full["traffic"][ref] = dict(total=n, down=n, up=0)
+            full["traffic"][ref] = dict(total=n, down=n, up=0, online=None if len(reads) <= 2 else True)
             return service.card_view(full)
 
         async def exercise(bot):
@@ -625,6 +688,9 @@ with socket.socket(socket.AF_UNIX) as conn:
                     self.assertNotIn(42, jobs._visits)
                     self.assertEqual(reads, [("show", self.key, 42, 42)] * 3)
                     first, last = m.edit_text.await_args_list
+                    self.assertIn("⚪️ <i>Проверка</i>", first.args[0])
+                    self.assertNotIn("Проверка", last.args[0])
+                    self.assertIn("🟢 Онлайн", last.args[0])
                     self.assertIn("1 КБ", first.args[0])
                     self.assertIn("2 КБ", last.args[0])
                     self.assertIn("reply_markup", last.kwargs)

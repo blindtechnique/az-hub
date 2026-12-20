@@ -58,6 +58,62 @@ class Uninstall(unittest.TestCase):
         self.assertNotIn(str(foreign), self.plan.files)
         self.assertEqual(foreign.read_text(), "# local changes")
 
+    def test_access_code_policies_retire_with_their_services(self):
+        with patch.object(u, "SYSTEM", self.root), patch.object(u.events, "TUNNELS", ()), \
+                patch.object(u.speed, "HOOK", self.root / "no-hook"), patch.object(u.az_access, "run"):
+            u.az_access.install_timer(self.root)
+            policies = list(u.az_access.code_dropins(self.root))
+            other = policies[0].with_name("local.conf")
+            other.write_text("# local")
+            self.plan.common()
+            self.assertTrue(all(str(p) in self.plan.files for p in policies))
+            self.assertNotIn(str(other), self.plan.files)
+            policies[0].write_text("# local replacement")
+            with self.assertRaises(ValueError):
+                u.Plan().common()
+
+    def test_retire_state_files_without_foreign_data_and_restore_layout(self):
+        code = self.root / "opt/antizapret-awg"
+        code.mkdir(parents=True)
+        marker = code / ".state-v1"
+        marker.write_bytes(b"1\n")
+        marker.chmod(0o600)
+        state = self.root / "var/lib/az-hub/state"
+        state.mkdir(mode=0o700, parents=True)
+        known = ("bot.env", "install-state.env", ".backup-signing-key", ".hub-channel",
+                 ".bot-superadmins.json", ".release-alerts.json", ".release-alerts-123.json")
+        mutable = ("client-registry.json", "stats.db", "access-status.json", "expiry.tsv")
+        untouched = ("private.txt", "client-registry.lock", "client-registry.actions.lock",
+                     "clients/untracked/file.conf", ".before-restore-demo/paths.json")
+        for name in known + mutable + untouched:
+            path = state / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+            path.chmod(0o600)
+        hub = u.RemovalHub(self.root)
+        with patch.object(u, "DEST", code):
+            self.plan.data_files(hub)
+        self.assertEqual(set(self.plan.mutable), {str(state / name) for name in mutable})
+        self.assertEqual(set(self.plan.files), {str(marker), *(str(state / name) for name in known)})
+        u.relocate(self.files, self.plan.files)
+        self.assertFalse(marker.exists())
+        self.assertTrue(all(not (state / name).exists() for name in known))
+        self.assertTrue(all((state / name).read_text() == name for name in untouched))
+        u.restore_files(self.files, self.plan.files)
+        self.assertEqual(u.RemovalHub(self.root).dest, state)
+        self.assertTrue(all((state / name).read_text() == name for name in known))
+        with patch.object(u, "DEST", code):
+            marker.chmod(0o644)
+            with self.assertRaises(ValueError):
+                u.Plan().data_files(hub)
+            marker.chmod(0o600)
+            marker.write_bytes(b"unknown")
+            with self.assertRaises(ValueError):
+                u.Plan().data_files(hub)
+            (code / u.az_paths.TRANSFER).touch()
+            with self.assertRaisesRegex(ValueError, "завершите"):
+                u.discover(hub)
+
     def test_move_only_confirmed_files_and_restore(self):
         template = "awg-quick@.service.d/override.conf"
         data = (ROOT / "overlay/systemd" / template).read_bytes()

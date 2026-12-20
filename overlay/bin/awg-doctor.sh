@@ -20,6 +20,8 @@ set -uo pipefail
 AWG_DIR=/etc/amnezia/amneziawg
 SERVICES="$AWG_DIR/services.env"
 DEST=/opt/antizapret-awg
+DATA="$DEST"
+if [ -f "$DEST/.state-v1" ]; then DATA=/var/lib/az-hub/state; fi
 DEEP=0; JSON=0; STRICT=0
 VL_ONLY=0; VL_DOMAIN=""
 
@@ -778,10 +780,10 @@ check_iface() {  # check_iface <имя> <порт> <слой>
     ok "$i: клиентов $peers"
 }
 
-check_plan "$LAYER2" "${AZ_IFACE:-antizapret-awg}" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
-check_plan "$LAYER2" "${VPN_IFACE:-vpn-awg}" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
-check_plan "$LAYER3" "${AZ3_IFACE:-antizapret-awg3}" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
-check_plan "$LAYER3" "${VPN3_IFACE:-vpn-awg3}" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
+check_plan "$LAYER2" "${AZ_IFACE:-antizapret-awg}" "$DATA/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
+check_plan "$LAYER2" "${VPN_IFACE:-vpn-awg}" "$DATA/clients/vpn" "${VPN_IFACE:-vpn-awg}"
+check_plan "$LAYER3" "${AZ3_IFACE:-antizapret-awg3}" "$DATA/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
+check_plan "$LAYER3" "${VPN3_IFACE:-vpn-awg3}" "$DATA/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
 if [ "$LAYER2" = 1 ]; then
     head_ "Слой AmneziaWG 2.0 (kernel-модуль)"
     check_kmod
@@ -805,14 +807,14 @@ if [ "$LAYER2" = 1 ]; then
     # awg-quick@, который берёт всё из .conf. Пишет этот файл только
     # build_iface3, поэтому у интерфейсов 2.0 его не бывает ни на одном
     # исправном сервере — и проверка, заданная им, жаловалась на всех подряд.
-    check_ports "${AZ_IFACE:-antizapret-awg}" "${AZ_PORT:-}" "$DEST/clients/antizapret" AZ_PORT
-    check_ports "${VPN_IFACE:-vpn-awg}" "${VPN_PORT:-}" "$DEST/clients/vpn" VPN_PORT
-    check_client_hosts "${AWG_ENDPOINT2:-$AZ_HOST}" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
-    check_client_hosts "${AWG_ENDPOINT2:-$AZ_HOST}" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
-    check_peers "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
-    check_peers "$AWG_DIR/${VPN_IFACE:-vpn-awg}.conf" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
-    check_client_mtu "${MTU:-}" "$DEST/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
-    check_client_mtu "${MTU:-}" "$DEST/clients/vpn" "${VPN_IFACE:-vpn-awg}"
+    check_ports "${AZ_IFACE:-antizapret-awg}" "${AZ_PORT:-}" "$DATA/clients/antizapret" AZ_PORT
+    check_ports "${VPN_IFACE:-vpn-awg}" "${VPN_PORT:-}" "$DATA/clients/vpn" VPN_PORT
+    check_client_hosts "${AWG_ENDPOINT2:-$AZ_HOST}" "$DATA/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
+    check_client_hosts "${AWG_ENDPOINT2:-$AZ_HOST}" "$DATA/clients/vpn" "${VPN_IFACE:-vpn-awg}"
+    check_peers "$AWG_DIR/${AZ_IFACE:-antizapret-awg}.conf" "$DATA/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
+    check_peers "$AWG_DIR/${VPN_IFACE:-vpn-awg}.conf" "$DATA/clients/vpn" "${VPN_IFACE:-vpn-awg}"
+    check_client_mtu "${MTU:-}" "$DATA/clients/antizapret" "${AZ_IFACE:-antizapret-awg}"
+    check_client_mtu "${MTU:-}" "$DATA/clients/vpn" "${VPN_IFACE:-vpn-awg}"
 fi
 
 if [ "$LAYER3" = 1 ]; then
@@ -827,14 +829,14 @@ if [ "$LAYER3" = 1 ]; then
     check_live "${VPN3_IFACE:-vpn-awg3}" "$AWG_DIR/${VPN3_IFACE:-vpn-awg3}.conf"
     check_iface_env "${AZ3_IFACE:-antizapret-awg3}" "${AZ3_SUBNET:-}" "${AZ3_PORT:-}" "" ""
     check_iface_env "${VPN3_IFACE:-vpn-awg3}" "${VPN3_SUBNET:-}" "${VPN3_PORT:-}" "" ""
-    check_ports "${AZ3_IFACE:-antizapret-awg3}" "${AZ3_PORT:-}" "$DEST/clients/antizapret3" AZ3_PORT
-    check_ports "${VPN3_IFACE:-vpn-awg3}" "${VPN3_PORT:-}" "$DEST/clients/vpn3" VPN3_PORT
-    check_client_hosts "${AWG_ENDPOINT3:-$AZ_HOST}" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
-    check_client_hosts "${AWG_ENDPOINT3:-$AZ_HOST}" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
-    check_peers "$AWG_DIR/${AZ3_IFACE:-antizapret-awg3}.conf" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
-    check_peers "$AWG_DIR/${VPN3_IFACE:-vpn-awg3}.conf" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
-    check_client_mtu "${MTU3:-}" "$DEST/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
-    check_client_mtu "${MTU3:-}" "$DEST/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
+    check_ports "${AZ3_IFACE:-antizapret-awg3}" "${AZ3_PORT:-}" "$DATA/clients/antizapret3" AZ3_PORT
+    check_ports "${VPN3_IFACE:-vpn-awg3}" "${VPN3_PORT:-}" "$DATA/clients/vpn3" VPN3_PORT
+    check_client_hosts "${AWG_ENDPOINT3:-$AZ_HOST}" "$DATA/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
+    check_client_hosts "${AWG_ENDPOINT3:-$AZ_HOST}" "$DATA/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
+    check_peers "$AWG_DIR/${AZ3_IFACE:-antizapret-awg3}.conf" "$DATA/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
+    check_peers "$AWG_DIR/${VPN3_IFACE:-vpn-awg3}.conf" "$DATA/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
+    check_client_mtu "${MTU3:-}" "$DATA/clients/antizapret3" "${AZ3_IFACE:-antizapret-awg3}"
+    check_client_mtu "${MTU3:-}" "$DATA/clients/vpn3" "${VPN3_IFACE:-vpn-awg3}"
     # Параметры 3.0 живут только в памяти демона — спрашиваем через UAPI.
     # Но их отсутствие само по себе НЕ поломка: пресеты router и low объявлены
     # без header protection, паддинга и таймингов. Раньше доктор в обоих случаях
@@ -895,7 +897,7 @@ if [ "$LAYER3" = 1 ]; then
             # После ручной миграции сервер уже может быть исправен, пока
             # выданные конфиги всё ещё содержат прежний набор полей.
             stale=0
-            for cfg in "$DEST/clients/$client_service"/*-am.conf; do
+            for cfg in "$DATA/clients/$client_service"/*-am.conf; do
                 [ -f "$cfg" ] || continue
                 got="$(sed -n "s/^${pair%:*} *= *//p" "$cfg")"
                 if [ "$got" != "$want" ]; then stale=$((stale + 1)); fi
@@ -946,7 +948,7 @@ fi
 head_ "Профиль обфускации"
 inspect31() {
     local iface="$1" svc="$2" subnet="$3" port="$4" port_key="$5"
-    local dir="$DEST/clients/$svc" profile="$AWG_DIR/obfuscation31.env"
+    local dir="$DATA/clients/$svc" profile="$AWG_DIR/obfuscation31.env"
     local f expected actual mismatch=0 key
     check_plan 1 "$iface" "$dir" "$iface"
     check_iface "$iface" "$port" 3

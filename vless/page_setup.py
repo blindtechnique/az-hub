@@ -19,6 +19,7 @@ import subscription_port as https
 SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC.parent / "overlay/bin"))
 import host_guard
+import az_paths
 import az_prompt
 import az_install_report as report
 APP = Path("/opt/az-hub-page")
@@ -121,18 +122,21 @@ def guide_assets():
 def files(policy):
     result = {UNITS / SOCKET: (SOCKET_UNIT, 0o644),
               UNITS / "az-hub-page@.service": (SERVICE, 0o644)}
-    for name in ("page_server.py", "feed.py", *page_style.SITES, "connect.html", "lean-qr.js", "page_style.py"):
+    for name in ("page_server.py", "feed.py", "profiles.py", *page_style.SITES, "connect.html", "lean-qr.js", "page_style.py"):
         # Retain the baseline for --home --on to detect a hand-edited public.html.
         if name in page_style.SITES and (APP/name).exists() and page_style.HOME.is_file() and page_style.read()["site"] == name:
             continue
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
-    for name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_router.py", "client_testa.py", "awg-export.py"):
+    shared = ("az_paths.py", "az_identity.py", "az_clients.py", "az_access.py", "az_quota.py",
+              "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_incy.py", "az_router.py")
+    for name in (*shared, "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()
         result[APP/name] = (data, 0o644)
-        if name in ("az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_router.py"):
+        if name in shared:
             result[TOOLS/name] = (data, 0o755)
     # Confirmed CLI writes use the audit journal even without the Telegram bot.
     result[TOOLS/"az_job_limits.py"] = ((SRC.parent/"overlay/bin/az_job_limits.py").read_bytes(), 0o644)
+    result[TOOLS/"az_state_readers.py"] = ((SRC.parent/"overlay/bin/az_state_readers.py").read_bytes(), 0o644)
     result[TOOLS/"az_audit.py"] = ((SRC.parent/"overlay/bin/az_audit.py").read_bytes(), 0o644)
     result[TOOLS/"az_approval.py"] = ((SRC.parent/"overlay/bin/az_approval.py").read_bytes(), 0o644)
     result[APP/"nginx.conf"] = ((SRC/"page-nginx.conf").read_bytes(), 0o644)
@@ -164,6 +168,23 @@ def check(base):
                 b"x-az-page: 1" in response.stdout.lower()):
             return
     raise ValueError("Проверка HTTPS страницы не прошла")
+
+
+def prepare_data():
+    # Called only by the direct installer. The combined updater deploys the
+    # web files first and performs the switch later, under its own journal.
+    if (TOOLS.parts[-2:] != ("opt", "antizapret-awg") or az_paths.data(TOOLS) != TOOLS
+            or management.AWG.exists()
+            or any((UNITS / name).exists() for name in (management.BOT, "awg-stats.service"))
+            or any((TOOLS / name).exists() for name in (".layer-rev", ".layer-branch"))):
+        return
+    import fcntl
+    with management.LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not management.existing_layout(TOOLS):
+            az_paths.activate(TOOLS)
+        elif TOOLS == az_paths.PROGRAM:
+            az_paths.deploy()
 
 
 def deploy(policy):
@@ -601,6 +622,7 @@ def main():
             page_result = "warn"
             print("Загрузка иконок недоступна. Для неё установите python3-pil.")
     check_manager()
+    prepare_data()
     deploy(policy)
     report.mark("page", page_result)
     if not args.no_home and not old.get("base") and not page_style.CONFIG.exists():

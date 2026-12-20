@@ -92,7 +92,7 @@ def verify_admin(plan):
         from az_bot_components import manager
         require(manager(hub.DEST.parent.parent, plan["actor"]) == plan["epoch"], "Права изменились")
         return
-    text = (hub.DEST / "bot.env").read_text()
+    text = (hub.state_dir(hub.DEST) / "bot.env").read_text()
     matches = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
     require(len(matches) == 1, "Проверьте администраторов")
     ids = [int(x) for x in matches[0][1].split(",") if x.strip()]
@@ -427,9 +427,12 @@ def main(plan, status):
         if folder:
             data["backup"] = str(folder)
         try:
-            with tempfile.NamedTemporaryFile("w", dir=status.parent, delete=False) as f:
+            target = recovery.status_path(status)
+            if target is None:
+                return
+            with tempfile.NamedTemporaryFile("w", dir=target.parent, delete=False) as f:
                 json.dump(data, f)
-            os.replace(f.name, status)
+            os.replace(f.name, target)
         except OSError:
             # Even a full status volume must not prevent a rollback.
             print("Status write failed", flush=True)

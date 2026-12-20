@@ -20,6 +20,7 @@ import archive_core as core
 import az_schedule
 import az_audit
 import az_reports
+import az_paths
 import hub_update
 import message_format
 import restore_guide
@@ -109,7 +110,8 @@ class Worker:
         validate(req)
         self.root, self.req = root, req
         self.uid, self.op, self.kind = req["actor"], req["op"], req["kind"]
-        self.base = root/"opt/antizapret-awg"
+        self.code = root / "opt/antizapret-awg"
+        self.base = az_paths.data(self.code)
         self.store = root/"var/backups/az-hub"
         self.boot = root/"proc/sys/kernel/random/boot_id"
         self.resume = self.store/f".resume-{self.uid}.tar.gz"
@@ -136,7 +138,7 @@ class Worker:
             self.job()
 
     def bundle(self, *args: object) -> list[str]:
-        return ["/usr/bin/python3", "-IB", str(self.base/"components.pyz"), *map(str, args)]
+        return ["/usr/bin/python3", "-IB", str(self.code/"components.pyz"), *map(str, args)]
 
     def key(self) -> bytes | None:
         with self.tasks.connect() as db:

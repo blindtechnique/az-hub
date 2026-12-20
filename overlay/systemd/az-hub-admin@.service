@@ -1,7 +1,7 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub administrator roles and notifications
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
@@ -21,9 +21,10 @@ InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshad
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 StateDirectory=az-hub-schedules
 StateDirectoryMode=0700
-ReadWritePaths=/run/az-hub /run/az-hub-components.lock /opt/antizapret-awg -/var/lib/az-hub/geo
+ReadWritePaths=/run/az-hub /run/az-hub-components.lock /var/lib/az-hub/state -/var/lib/az-hub/geo
 # modinfo needs the module index. Keep module loading forbidden.
 BindReadOnlyPaths=-/usr/lib/modules:/run/az-hub-bot-ipc/kmod/lib/modules
 Environment=AZ_HUB_MODINFO_VIEW=1

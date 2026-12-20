@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import secrets
 import subprocess as sp
 import sys
@@ -12,6 +13,7 @@ import tempfile
 import time
 
 ROOT = Path("/var/lib/az-hub/update")
+PROGRAM = Path("/opt/antizapret-awg")
 UNITS = Path("/etc/systemd/system")
 WATCH = "az-hub-update-recover"
 LOCK = Path("/run/az-hub-components.lock")
@@ -19,6 +21,12 @@ AWG = Path("/var/lib/az-awg2-update")
 CURRENT = Path("/opt/antizapret-vless/current")
 VLESS_PENDING = Path("/etc/antizapret-vless/pending.json")
 SOCKET = "az-hub-page.socket"
+# A running 1.5.x updater freezes its own watchdog before loading the target
+# checkout's management.py. Only replace these known, compatible watchdogs.
+LEGACY_WATCHDOGS = {
+    "c9524a0946c0666ff52388fad457a729cc9224b4743ea4673a00b206cd3b4c46",  # 1.5.0
+    "7986c8b57abfb7c416ace901a0ab58890aa6db639e4a168b4972eba704ba95c1",  # 1.5.1
+}
 
 
 def run(*args, **kwargs):
@@ -170,6 +178,71 @@ def pending():
     return (ROOT / "pending.json").exists()
 
 
+def status_path(path):
+    # A CLI update may have crossed the layout boundary since it started.
+    state = PROGRAM.parent.parent / "var/lib/az-hub/state"
+    if path.parent in (PROGRAM, state) and path.name in (".console-update.json", "az-update-status.json.safe"):
+        if (PROGRAM / ".state-transfer-v1").exists():
+            return None  # Publishing a second copy would block the transfer.
+        return (state if (PROGRAM / ".state-v1").is_file() else PROGRAM) / path.name
+    return path
+
+
+def layout_record(data):
+    return ROOT / (Path(data["receipt"]).name + ".layout")
+
+
+def prepare_layout(paths):
+    """Run from the target checkout before standalone tools stop any writers."""
+    if not pending():
+        return
+    validate_root()
+    data = json.loads((ROOT / "pending.json").read_bytes())
+    check(not data["awg"] and data["step"] == "tools", "Сначала завершите обновление AZ Hub")
+    watchdog = ROOT / "recover.py"
+    previous = read(watchdog)
+    source = Path(__file__)
+    body = source.read_bytes()
+    check(previous and previous[1] == 0o600 and
+          (previous[0] == body or digest(previous[0]) in LEGACY_WATCHDOGS),
+          "Неизвестный обработчик восстановления AZ Hub")
+    helper = (source.parents[1] / "overlay/bin/az_paths.py").read_bytes()
+    checksum = digest(helper)
+    frozen = ROOT / ("paths-" + checksum + ".py")
+    if os.path.lexists(frozen):
+        check(read(frozen) == (helper, 0o600), "Изменён обработчик переноса данных")
+    else:
+        atomic(frozen, helper)
+    if previous[0] != body:
+        atomic(watchdog, body)
+    writers = paths._writers() if PROGRAM == paths.PROGRAM else set()
+    # A previous release rewrites pending.json on every step. Bind this
+    # additional record to its unique receipt, independently of those writes.
+    record = layout_record(data)
+    check(not os.path.lexists(record), "Перенос уже подготовлен")
+    atomic(record, json.dumps(dict(sha256=checksum, writers=sorted(writers),
+                                   active=sorted(paths._active(writers)))).encode())
+
+
+def layout_undo(data):
+    if data.get("awg") or data.get("step") != "tools" or not data.get("receipt"):
+        return None
+    record = read(layout_record(data))
+    if record is None:
+        return None
+    check(record[1] == 0o600, "Проверьте права на запись переноса данных")
+    info = json.loads(record[0])
+    checksum = info["sha256"]
+    check(len(checksum) == 64 and all(c in "0123456789abcdef" for c in checksum),
+          "Неверная запись переноса данных")
+    frozen = ROOT / ("paths-" + checksum + ".py")
+    script = read(frozen)
+    check(script and script[1] == 0o600 and digest(script[0]) == checksum,
+          "Изменён обработчик переноса данных")
+    # Never import from the partially replaced installation or the data tree.
+    return runpy.run_path(str(frozen)), info
+
+
 class Journal:
     def __init__(self, data):
         self.data = data
@@ -213,20 +286,29 @@ class Journal:
         record = {k: self.data[k] for k in ("backup", "sha", "target")}
         record.update(phase=phase, time=int(time.time()),
                       step=None if phase == "ok" else self.data["step"])
-        atomic(Path(self.data["status"]), json.dumps(record).encode())
+        path = status_path(Path(self.data["status"]))
+        if path is not None:
+            atomic(path, json.dumps(record).encode())
 
     def finish(self):
         (ROOT / "pending.json").unlink()
         sync(ROOT)
         (ROOT / "manual").unlink(missing_ok=True)
         Path(self.data["receipt"]).unlink(missing_ok=True)
+        layout_record(self.data).unlink(missing_ok=True)
         stop_watch()
 
 
 def restore_files(data):
+    layout = layout_undo(data)
+    state = PROGRAM.parent.parent / "var/lib/az-hub/state"
     todo = []
     for name, entry in reversed(data["files"].items()):
         path = Path(name)
+        if (layout and path.parent == state and path.name in ("bot.env", ".hub-channel")
+                and not os.path.lexists(path) and os.path.lexists(PROGRAM / path.name)):
+            # A second interruption may have already moved this file back.
+            path = PROGRAM / path.name
         current = signature(read(path))
         if current == entry["old"]:
             continue
@@ -237,6 +319,10 @@ def restore_files(data):
         todo.append((path, current, raw, old))
 
     # Validate the whole set before the first replacement. Re-check each write.
+    if layout:
+        paths, info = layout
+        if PROGRAM == paths["PROGRAM"]:
+            paths["_quiesce"](set(info["writers"]))
     if data.get("standalone"):
         enabled, active = data["timer"]
         for name, target in data["links"].items():
@@ -259,12 +345,17 @@ def restore_files(data):
             sync(path.parent)
         else:
             atomic(path, raw, old[1])
-    if data["files"]:
+    if layout:
+        paths["revert"](PROGRAM)
+    if data["files"] or layout:
         run("systemctl", "daemon-reload")
+    if layout and info["active"]:
+        run("systemctl", "start", *info["active"])
     if data["managed"]:
         run("nginx", "-t")
         run("systemctl", "reload", "nginx")
-    if data.get("standalone") and data.get("bot", True):
+    # A layout migration already restarted the original active writers above.
+    if not layout and data.get("standalone") and data.get("bot", True):
         run("systemctl", "restart", "awg-bot")
 
 

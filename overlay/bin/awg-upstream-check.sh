@@ -12,6 +12,8 @@
 set -uo pipefail
 
 DEST=/opt/antizapret-awg
+DATA="$DEST"
+if [ -f "$DEST/.state-v1" ]; then DATA=/var/lib/az-hub/state; fi
 SRC=/opt/src
 JSON=0; QUIET=0
 
@@ -70,7 +72,7 @@ kmod3_state() {
 # каждой — в README, раздел «Почему слой 3.0 не в ядре и когда будет».
 KMOD_REPO="${AWG_KMOD_REPO:-amnezia-vpn/amneziawg-linux-kernel-module}"
 KMOD_BLOCKERS="${AWG_KMOD_BLOCKERS:-215 222 225 226 227 228 233 253}"
-BLOCKERS_CACHE="${AWG_BLOCKERS_CACHE:-$DEST/.kmod-blockers}"
+BLOCKERS_CACHE="${AWG_BLOCKERS_CACHE:-$DATA/.kmod-blockers}"
 BLOCKERS_TTL="${AWG_BLOCKERS_TTL:-21600}"   # 6 часов
 
 # Печатает по строке на issue: "<номер> <open|closed>". Возвращает 1, если хоть
@@ -205,12 +207,14 @@ if [ -f "$DEST/.layer-rev" ]; then
     # а молчаливый откат на main заставлял beta-сервер сравниваться с чужой
     # веткой — «есть обновление» горело всегда. Ветку восстанавливаем из URL
     # кнопки «Обновить слой»: .../<owner>/<repo>/<branch>/install.sh.
-    if [ -z "$branch" ] && [ -r "$DEST/bot.env" ]; then
-        u="$(grep -m1 "^AWG_INSTALL_SH_URL=" "$DEST/bot.env" 2>/dev/null || true)"
+    if [ -z "$branch" ] && [ -r "${DATA:-$DEST}/bot.env" ]; then
+        u="$(grep -m1 "^AWG_INSTALL_SH_URL=" "${DATA:-$DEST}/bot.env" 2>/dev/null || true)"
         u="${u%/install.sh}"
         [ "$u" != "${u#*//}" ] && branch="${u##*/}"
-        # чиним один раз, дальше проверка читает файл напрямую
-        [ -n "$branch" ] && echo "$branch" > "$DEST/.layer-branch" 2>/dev/null
+        # Only old installations repaired the release marker from the bot URL.
+        if [ -n "$branch" ] && [ ! -f "$DEST/.state-v1" ]; then
+            echo "$branch" > "$DEST/.layer-branch" 2>/dev/null
+        fi
     fi
     [ -n "$branch" ] || branch=alpha
     if [[ "$branch" == main ]]; then

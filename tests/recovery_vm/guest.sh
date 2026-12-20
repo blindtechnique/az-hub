@@ -6,6 +6,7 @@ node=$(hostname)
 [[ $node == paired-source || $node == paired-destination ]]
 cd /root/project
 lab=$PWD/tests/recovery_vm
+state=/var/lib/az-hub/state
 export DEBIAN_FRONTEND=noninteractive
 report_failure() {
     echo "Guest step $1 failed at guest.sh:$2 (exit $3)" >&2
@@ -16,7 +17,7 @@ trap 'report_failure "$1" "$LINENO" "$?"' ERR
 case "$1" in
 prepare)
     # A new CI host key and cloud-init identity are generated for each VM.
-    for path in /root/antizapret /opt/antizapret-awg /etc/antizapret-vless; do test ! -e "$path"; done
+    for path in /root/antizapret /opt/antizapret-awg /etc/antizapret-vless "$state"; do test ! -e "$path"; done
     systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
     printf 'Acquire::Retries "3";\nDPkg::Lock::Timeout "180";\n' >/etc/apt/apt.conf.d/80-ci-retry
     printf '%s\n' '10.0.2.15 feed.lab.test' '93.184.216.34 web.lab.test' '127.0.0.1 engage.cloudflareclient.com' >> /etc/hosts
@@ -52,9 +53,9 @@ issue)
     mkdir /root/{ext,old}
     cp /root/antizapret/client/openvpn/vpn-udp/*labovpn* /root/old/openvpn.ovpn
     cp /root/antizapret/client/wireguard/vpn/*labwg* /root/old/wg.conf
-    cp /opt/antizapret-awg/clients/vpn/*labawg*-am.conf /root/old/aw.conf
-    cp /opt/antizapret-awg/clients/vpn3/*labthree*-am.conf /root/ext/three.conf
-    cp /opt/antizapret-awg/clients/vpn3/*labthree.vpn /root/ext/three.vpn
+    cp "$state"/clients/vpn/*labawg*-am.conf /root/old/aw.conf
+    cp "$state"/clients/vpn3/*labthree*-am.conf /root/ext/three.conf
+    cp "$state"/clients/vpn3/*labthree.vpn /root/ext/three.vpn
     cd /root/ext
     for transport in tcp xhttp xhttp-tls; do
         az-vless subscriptions labxt "--$transport" --happ both > "$transport.links"
@@ -114,8 +115,8 @@ state = Path("/etc/antizapret-vless")
 assert json.loads((state / "active.json").read_bytes())["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 PY
     tar xf /root/phone.tar -C /root
-    cmp /root/ext/three.conf /opt/antizapret-awg/clients/vpn3/vpn3-labthree-am.conf
-    cmp /root/ext/three.vpn /opt/antizapret-awg/clients/vpn3/vpn3-labthree.vpn
+    cmp /root/ext/three.conf "$state/clients/vpn3/vpn3-labthree-am.conf"
+    cmp /root/ext/three.vpn "$state/clients/vpn3/vpn3-labthree.vpn"
     grep -Fxq off /etc/az-hub/geo-period
     python3 "$lab/policy.py" compare
     ;;

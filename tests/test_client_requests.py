@@ -255,6 +255,11 @@ class Requests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.call(72, "menu", "-")
         self.portal.act("unlink", result["card"])
+        # Successful approval moves the request to a different handle. The
+        # same Telegram ID must still observe its delay and daily allowance.
+        self.assertTrue(self.call(72, "menu", "-")["cooldown"])
+        with patch.object(inbox, "PUBLIC_PER_USER_DAY", 1):
+            self.assertEqual(self.call(72, "menu", "-")["intake_limit"], "daily")
         with self.assertRaises(PermissionError):
             self.call(72, "submit", "-", "new." + revision)
 
@@ -279,6 +284,111 @@ class Requests(unittest.TestCase):
         self.assertEqual(menu["options"], {})
         with patch.object(inbox.time, "time", return_value=time.time()+70):
             self.assertIn("new", self.call(72, "menu", "-")["options"])
+
+    def test_public_daily_window_survives_cancellation_and_switches(self):
+        self.portal.toggle("intake-on")
+        start = int(time.time()) // 86400 * 86400 + 86370  # cross midnight, no calendar reset
+        for i in range(3):
+            with patch.object(inbox.time, "time", return_value=start + 60 * i):
+                rid = self.submit("new", 72, "-")
+                if i == 1:
+                    self.close(rid)
+                    self.portal.toggle("disable")
+                    self.portal.toggle()
+                else:
+                    self.call(72, "cancel", rid)
+                    self.portal.toggle("intake-off")
+                    self.portal.toggle("intake-on")
+                menu = self.call(72, "menu", "-")
+                self.assertEqual(menu["history"], [])
+                self.assertEqual(menu["options"], {})
+                self.assertEqual(menu["intake_limit"], "daily" if i == 2 else "cooldown")
+        with patch.object(inbox.time, "time", return_value=start + 86399):
+            menu = self.call(72, "menu", "-")
+            self.assertEqual(menu["retry_at"], start + 86400)
+            self.assertIn("new", self.call(73, "menu", "-")["options"])
+            with self.assertRaises(PermissionError):
+                self.call(72, "submit", "-", "new." + menu["revision"])
+        with patch.object(inbox.time, "time", return_value=start + 86400):
+            self.submit("new", 72, "-")
+
+    def test_public_queue_last_place_is_atomic_and_cancellation_releases_it(self):
+        from test_client_hwid import add_device
+
+        self.portal.toggle("intake-on")
+        self.enterContext(patch.object(inbox, "PUBLIC_OPEN", 1))
+        buttons = {uid: "new." + self.call(uid, "menu", "-")["revision"] for uid in (72, 73)}
+
+        def send(uid):
+            try:
+                return self.call(uid, "submit", "-", buttons[uid])["id"]
+            except PermissionError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = dict(zip(buttons, pool.map(send, buttons)))
+        winner, = [uid for uid, rid in results.items() if rid]
+        refused, = [uid for uid, rid in results.items() if not rid]
+        self.assertEqual(self.call(refused, "menu", "-")["intake_limit"], "full")
+        self.assertEqual(self.call(refused, "menu", "-")["history"], [])
+        self.assertEqual(self.call(winner, "menu", "-")["history"][0]["id"], results[winner])
+        self.assertEqual(len(self.call(42, "list", "0")["items"]), 1)
+        self.submit("pvless")
+        add_device(self.root, self.card, "Phone")
+        tag, = self.portal.tg(71, "devices", self.handle)["items"]
+        loss = self.submit("l" + tag)
+        self.assertEqual(self.call(43, "item", loss)["kind"], "lost")
+        self.call(winner, "cancel", results[winner])
+        self.submit("new", refused, "-")
+
+    def test_public_hourly_window_counts_cancelled_and_declined_requests(self):
+        self.portal.toggle("intake-on")
+        self.enterContext(patch.object(inbox, "PUBLIC_PER_HOUR", 2))
+        start = int(time.time())
+        with patch.object(inbox.time, "time", return_value=start):
+            self.call(72, "cancel", self.submit("new", 72, "-"))
+            self.close(self.submit("new", 73, "-"))
+        with patch.object(inbox.time, "time", return_value=start + 3599):
+            self.portal.toggle("intake-off")
+            self.portal.toggle("intake-on")
+            menu = self.call(74, "menu", "-")
+            self.assertEqual(menu["intake_limit"], "busy")
+            self.assertEqual(menu["options"], {})
+            with self.assertRaises(PermissionError):
+                self.call(74, "submit", "-", "new." + menu["revision"])
+            self.assertEqual(self.call(42, "list", "0")["items"], [])
+            self.submit("pvless")
+            self.assertTrue(self.portal.bind(self.portal.b, 75))
+        with patch.object(inbox.time, "time", return_value=start + 3600):
+            self.submit("new", 74, "-")
+
+    def test_public_pending_expiry_reclaims_places_but_keeps_history(self):
+        self.portal.toggle("intake-on")
+        self.enterContext(patch.object(inbox, "PUBLIC_OPEN", 1))
+        old = self.submit("new", 72, "-")
+        self.portal.toggle("intake-off")
+        self.portal.toggle("intake-on")
+        rid = self.submit("new", 73, "-")
+        self.assertEqual(self.call(42, "item", old)["state"], "expired")
+        with patch.object(inbox.time, "time", return_value=time.time() + 7 * 86400 + 1):
+            self.submit("new", 74, "-")
+            self.assertEqual(self.call(42, "item", rid)["state"], "expired")
+
+    def test_public_unknown_outcome_keeps_place_across_intake_switch(self):
+        self.portal.toggle("intake-on")
+        self.enterContext(patch.object(inbox, "PUBLIC_OPEN", 1))
+        rid = self.submit("new", 72, "-")
+        with inbox.queue(self.root) as db:
+            db.execute("UPDATE requests SET state='running' WHERE id=?", (rid,))
+        self.portal.toggle("intake-off")
+        self.portal.toggle("intake-on")
+        self.assertEqual(self.call(72, "menu", "-")["intake_limit"], "review")
+        self.assertEqual(self.call(73, "menu", "-")["intake_limit"], "full")
+        with patch.object(inbox.time, "time", return_value=time.time() + 1250):
+            self.assertEqual(self.call(72, "menu", "-")["intake_limit"], "review")
+            self.assertEqual(self.call(73, "menu", "-")["intake_limit"], "full")
+            self.close(rid, "skip")
+            self.submit("new", 72, "-")
 
     def test_protocol_collision_and_policy_filter(self):
         self.issue(self.root, "anna", "vless", "0", "default")

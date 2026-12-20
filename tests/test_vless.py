@@ -1329,6 +1329,97 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             info["enabled_modes"] = []
             self.assertEqual(click("download:alice"),["vl:files:alice","vl:user:alice"])
 
+    def test_native_apps_delivery_and_stale_buttons(self):
+        admin = SimpleNamespace(type="private", id=42)
+        msg = SimpleNamespace(chat=admin, answer=AsyncMock(), answer_photo=AsyncMock(), delete=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=admin)
+        name = "n" * 32
+        info = dict(native_apps=True, page_policy=[["happ"], True], hwid=False, enabled_modes=["az", "vpn"],
+                    pages=True, file_transports=["tcp", "xhttp", "tls"])
+        requests = []
+
+        def cli(op, *args):
+            if op == "list":
+                return {name: info}
+            if op == "settings":
+                return dict(base=True, app_subscriptions=True, port=443)
+            requests.append((op, *args))
+            if op == "subscriptions":
+                return {"incy": "https://example.test/only-vless", "_qr": {"incy": "YQ=="}}
+            return {"amnezia": "vpn://sample"}
+
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=cli)),
+              patch.object(bot, "show", AsyncMock()) as show, patch.object(bot, "vl_home", AsyncMock()) as home):
+            def click(action):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), action + ":" + name))
+                buttons = [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+                self.assertTrue(all(len(b.encode()) <= 64 for b in buttons))
+                return [b.removeprefix("vl:").removesuffix(":" + name) for b in buttons]
+
+            menu = click("download")
+            self.assertIn("app-incy-az", menu)
+            self.assertIn("amnezia", menu)
+            self.assertIn("app-incy-both", click("appfull"))
+            self.assertIn("app-incy-vpn", click("appfull"))
+            click("app-incy-both")
+            self.assertEqual(requests.pop(), ("subscriptions", name, "--app", "incy", "--access", "both"))
+            self.assertIn("https://example.test/only-vless", msg.answer.await_args.args[0])
+            self.assertIn("AWG", msg.answer.await_args.args[0])
+            msg.answer_photo.assert_awaited_once()
+            with patch.object(bot, "vl_call", AsyncMock(return_value={"incy": "vless://invalid"})):
+                click("app-incy-az")
+                msg.answer.assert_awaited_once()
+                msg.answer_photo.assert_awaited_once()
+            keys = click("amnezia")
+            self.assertEqual(keys[-1], "download")
+            for kind, flag in (("tcp", "--tcp"), ("tls", "--xhttp-tls"), ("xhttp", "--xhttp")):
+                for mode in ("az", "vpn"):
+                    action = f"files.{kind}.amnezia.{mode}"
+                    self.assertIn(action, keys)
+                    click(action)
+                    self.assertEqual(requests.pop(), ("export", name, flag, "--file-app", "amnezia", "--mode", mode))
+                    self.assertIn("<code>vpn://sample</code>", msg.answer.await_args.args[0])
+            self.assertEqual(home.await_count, 7)
+            info["enabled_modes"] = ["az"]
+            self.assertNotIn("files.tls.amnezia.vpn", click("amnezia"))
+            click("files.tls.amnezia.vpn")
+            click("app-incy-both")
+            info["page_policy"] = [["happ"], False]
+            self.assertIn("app-incy-az", click("download"))
+            self.assertNotIn("amnezia", click("download"))
+            click("files.tcp.amnezia.az")
+            info["page_policy"] = [["happ"], True]
+            for denied in (dict(hwid=True), dict(page_policy=[["v2rayng"], True]), dict(native_apps=False),
+                           dict(paused=True), dict(expired=True), dict(exhausted=True)):
+                with patch.dict(info, denied):
+                    menu = click("download")
+                    self.assertNotIn("app-incy-az", menu)
+                    self.assertNotIn("amnezia", menu)
+                    click("files.tcp.amnezia.az")
+                    click("app-incy-az")
+            self.assertEqual(requests, [])
+            self.assertEqual(home.await_count, 7)
+
+    def test_amnezia_large_key_stays_intact(self):
+        from vless_delivery import send_amnezia
+        uri = "vpn://" + "A" * 4100
+        files = []
+
+        async def receive(path, **kwargs):
+            files.append(Path(path))
+            self.assertEqual(Path(path).read_text(), uri)
+            self.assertNotIn(uri, kwargs["caption"])
+
+        msg = SimpleNamespace(answer_document=receive, answer=AsyncMock())
+        with patch("vless_delivery.FSInputFile", side_effect=lambda path: path):
+            asyncio.run(send_amnezia(msg, "alice", "tcp", "az", uri))
+            self.assertEqual(len(files), 1)
+            self.assertFalse(files[0].exists())
+            for bad in (None, {}, {"amnezia": "vless://link"}, "vpn://abc\n<code>"):
+                with self.assertRaises(ValueError):
+                    asyncio.run(send_amnezia(msg, "alice", "tcp", "az", bad))
+            msg.answer.assert_not_awaited()
+
     def test_admin_policy_menu_and_private_file_delivery(self):
         admin = SimpleNamespace(type="private", id=42)
         msg = SimpleNamespace(chat=admin, answer_document=AsyncMock(), answer=AsyncMock(), delete=AsyncMock())
@@ -2684,6 +2775,53 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 def apply(revoking=False):
                     m._apply(self.c,self.c,None,False,False,True,revoking,root/"pending.json")
                 yield apply, system, reconcile
+
+    def test_network_mount_has_only_fixed_host_commands(self):
+        with patch.object(n, "run") as run, patch.dict(os.environ, {"AZ_HUB_HOST_NETNS": "1"}):
+            for action in ("add", "del"):
+                n.namespace_mount(action)
+                argv = run.call_args.args
+                self.assertEqual(argv[0], "/usr/bin/systemd-run")
+                self.assertEqual(argv[-5:], ("--", "/usr/sbin/ip", "netns", action, "az-vless"))
+                self.assertIn("--property=NoNewPrivileges=yes", argv)
+            with self.assertRaises(ValueError):
+                n.namespace_mount("exec")
+            self.assertEqual(run.call_count, 2)
+        with patch.object(n, "run") as run, patch.dict(os.environ, {"AZ_HUB_HOST_NETNS": ""}):
+            n.namespace_mount("add")
+            run.assert_called_once_with("ip", "netns", "add", "az-vless")
+
+    def test_proxy_policy_upgrade_preserves_live_connections(self):
+        self.c["xhttp_port"] = 24443
+        with self.request_unit_fixture() as (apply, system, reconcile):
+            expected = units.units(self.c)
+            self.assertIn(units.NETWORK_POLICY, expected[m.NETWORK])
+            (m.UNIT / m.NETWORK).write_text(expected[m.NETWORK].replace(units.NETWORK_POLICY, ""))
+            for name in (m.PROXY, units.XPROXY, "az-vless-sync.service"):
+                policy = ("ReadOnlyPaths=-/opt/antizapret-awg" if name == "az-vless-sync.service"
+                          else "ProtectSystem=strict")
+                self.assertIn(policy, expected[name].splitlines())
+                (m.UNIT / name).write_text(expected[name].replace(policy + "\n", ""))
+            with patch.object(https, "prepare_private", side_effect=AssertionError):
+                apply()
+                apply()
+            self.assertEqual(reconcile.call_count, 2)
+            system.assert_called_once_with("daemon-reload")
+            for name in (m.PROXY, units.XPROXY, "az-vless-sync.service", m.NETWORK):
+                self.assertEqual((m.UNIT / name).read_text(), expected[name])
+
+    def test_proxy_policy_does_not_hide_other_service_changes(self):
+        self.c["xhttp_port"] = 24443
+        with self.request_unit_fixture() as (apply, system, _):
+            for name in (m.PROXY, units.XPROXY):
+                path = m.UNIT / name
+                current = path.read_text()
+                path.write_text(current.replace("ProtectSystem=strict\n", "").replace("65536", "32768"))
+                with (self.subTest(name=name), patch.object(https, "prepare_private"),
+                      self.assertRaisesRegex(AssertionError, "cold apply")):
+                    apply()
+                path.write_text(current)
+            system.assert_not_called()
 
     def test_request_unit_drift_and_retry_without_restarting_xray(self):
         with self.request_unit_fixture() as (apply, system, reconcile):

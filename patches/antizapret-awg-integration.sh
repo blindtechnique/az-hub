@@ -100,6 +100,8 @@ WG_DIR="/etc/wireguard"
 OVERLAY="$(dirname "$(readlink -f "$0")")/../overlay"
 SIGPATCH="$(dirname "$(readlink -f "$0")")/kmod-udp-tunnel-sig.py"
 DEST="/opt/antizapret-awg"
+DATA_DIR="$DEST"
+if [[ -f "$DEST/.state-v1" ]]; then DATA_DIR="/var/lib/az-hub/state"; fi
 SERVICES="$AWG_DIR/services.env"
 # Метка незавершённой миграции: лежит рядом с планом сервисов, содержит режим,
 # из которого мигрировали. Существует только между началом и концом do_migrate.
@@ -539,18 +541,18 @@ deploy_overlay() {
     # клиентов читал любой локальный пользователь. Новые файлы закрыты в
     # add_client, но на работающем сервере лежат старые, и сами они не
     # починятся. Поэтому чиним при каждом прогоне, а не только при установке.
-    if [ -d "$DEST/clients" ]; then
-        chmod 700 "$DEST/clients" 2>/dev/null \
-            || err "не удалось закрыть $DEST/clients — приватные ключи клиентов остаются читаемыми"
-        find "$DEST/clients" -mindepth 1 -type d -exec chmod 700 {} + 2>/dev/null || true
-        find "$DEST/clients" -type f -exec chmod 600 {} + 2>/dev/null \
-            || err "не удалось закрыть файлы в $DEST/clients — приватные ключи клиентов остаются читаемыми"
+    if [ -d "$DATA_DIR/clients" ]; then
+        chmod 700 "$DATA_DIR/clients" 2>/dev/null \
+            || err "не удалось закрыть $DATA_DIR/clients — приватные ключи клиентов остаются читаемыми"
+        find "$DATA_DIR/clients" -mindepth 1 -type d -exec chmod 700 {} + 2>/dev/null || true
+        find "$DATA_DIR/clients" -type f -exec chmod 600 {} + 2>/dev/null \
+            || err "не удалось закрыть файлы в $DATA_DIR/clients — приватные ключи клиентов остаются читаемыми"
     fi
     cp "$OVERLAY/obfuscation/awg_obfuscate.py" "$OVERLAY/bin/awg-obfuscation.sh" "$OVERLAY/bin/az_prompt.py" \
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" "$OVERLAY/bin/az_base_update.py" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" "$OVERLAY/bin/az_router.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_paths.py" "$OVERLAY/bin/az_state_readers.py" "$OVERLAY/bin/az_identity.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" "$OVERLAY/bin/az_incy.py" "$OVERLAY/bin/az_router.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/az_kmod.py" "$OVERLAY/bin/awg-selftest.py" \
@@ -845,7 +847,7 @@ EOF
         python3 -B "$OVERLAY/bin/az_first_install.py" save "$AZ_FIRST_DRAFT" "$SERVICES.new" \
             "$CLI_COOKIES" "${AZ_FOLLOW:-}" <<<"$before" || return 1
     fi
-    python3 "$OVERLAY/bin/awg-export.py" --sync-dns "$SERVICES" "$DEST/clients" \
+    python3 "$OVERLAY/bin/awg-export.py" --sync-dns "$SERVICES" "$DATA_DIR/clients" \
         /root/antizapret "$WG_DIR" "$SERVICES.new" || return 1
     rm -f "$SERVICES.new"
 }
@@ -1080,7 +1082,7 @@ switch_services() {
 # клиентов НЕ меняются.
 _rewrite_client_confs() {  # svc old_subnet new_subnet new_port
     local svc="$1" old_sub="$2" new_sub="$3" new_port="$4"
-    local dir="/opt/antizapret-awg/clients/$svc" conf name
+    local dir="$DATA_DIR/clients/$svc" conf name
     [ -d "$dir" ] || return 0
     for conf in "$dir"/*-am.conf; do
         [ -f "$conf" ] || continue
@@ -1244,7 +1246,7 @@ do_migrate() {
     rm -f "$MIGRATE_MARK"
 
     log "✅ Миграция завершена. ВАЖНО: всем клиентам AmneziaWG нужно раздать"
-    log "   обновлённые конфиги/QR из /opt/antizapret-awg/clients/ —"
+    log "   обновлённые конфиги/QR из $DATA_DIR/clients/ —"
     if [ "$old_mode" = keep ]; then
         log "   изменился порт Endpoint (ключи и IP прежние)."
     else
@@ -1261,12 +1263,12 @@ plan_clients() {  # plan_clients <сервис…> → сколько конфи
     local svc n=0
     local -a f
     for svc in "$@"; do
-        [ -d "$DEST/clients/$svc" ] || continue
+        [ -d "$DATA_DIR/clients/$svc" ] || continue
         # Без find и без трубы: под pipefail ненулевой код find (подкаталог без
         # прав, файл, удалённый по истечении срока прямо во время обхода)
         # оборвал бы весь отчёт между заголовком и первым разделом — и молча,
         # его сообщение уже выброшено в /dev/null.
-        f=( "$DEST/clients/$svc"/*-am.conf )
+        f=( "$DATA_DIR/clients/$svc"/*-am.conf )
         [ -e "${f[0]}" ] && n=$(( n + ${#f[@]} ))
     done
     echo "$n"
@@ -1435,7 +1437,7 @@ main() {
     elif [ -n "$CLI_TRAILERS$CLI_COOKIES" ]; then
         if [ "$UPDATE$MIGRATE" != 00 ] || { [ "$AWG_VER" != 3 ] && [ "$AWG_VER" != both ]; } ||
            [ -e "$SERVICES" ] || [ -e "$AWG_DIR/obfuscation3.env" ] ||
-           [ -e "$AWG_DIR/obfuscation3.meta" ] || compgen -G "$DEST/clients/*3/*-am.conf" >/dev/null; then
+           [ -e "$AWG_DIR/obfuscation3.meta" ] || compgen -G "$DATA_DIR/clients/*3/*-am.conf" >/dev/null; then
             err "Новые поля доступны при создании слоя 3.x. Для существующего профиля см. README."
             exit 2
         fi
@@ -1444,7 +1446,7 @@ main() {
     # остаётся таким и при обновлении, и при перевыпуске его сигнатур.
     if [ "$UPDATE$MIGRATE" = 00 ] && [ "$AWG_VER" != 2 ] && [ ! -e "$AWG_DIR/obfuscation3.env" ]; then
         if { [[ ${AZ_RESUMING:-0} != 1 ]] && { [ -f "$AWG_DIR/antizapret-awg3.conf" ] || [ -f "$AWG_DIR/vpn-awg3.conf" ]; }; } ||
-           compgen -G "$DEST/clients/*3/*-am.conf" >/dev/null; then
+           compgen -G "$DATA_DIR/clients/*3/*-am.conf" >/dev/null; then
             err "Есть файлы 3.x без профиля. Восстановите obfuscation3.env перед продолжением."
             return 1
         fi

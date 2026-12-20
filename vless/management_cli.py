@@ -45,7 +45,7 @@ def parser() -> argparse.ArgumentParser:
             transport.add_argument("--xhttp-tls", action="store_true", help="XHTTP с собственным сертификатом")
         if cmd == "subscriptions":
             scope = a.add_mutually_exclusive_group()
-            scope.add_argument("--app", choices=("happ", "v2rayng", "singbox"), help="Одна подписка со всеми совместимыми транспортами")
+            scope.add_argument("--app", choices=("happ", "v2rayng", "singbox", "incy"), help="Одна подписка со всеми совместимыми транспортами")
             a.add_argument("--access", choices=("az", "both", "vpn"), help="Для --app по умолчанию только AntiZapret")
             scope.add_argument("--page", choices=("az", "both", "vpn"),
                                help="Страница подключения для всех включённых входов")
@@ -58,8 +58,8 @@ def parser() -> argparse.ArgumentParser:
             formats = a.add_mutually_exclusive_group()
             formats.add_argument("--android", choices=android_profile.TARGETS,
                            help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
-            formats.add_argument("--file-app", choices=(*p.PAGE_APPS, "v2rayng-tun"),
-                                 help="Файл для администратора, независимо от публичной выдачи")
+            formats.add_argument("--file-app", choices=(*p.PAGE_APPS, "v2rayng-tun", "amnezia"),
+                                 help="Файл для администратора. Для amnezia нужен разрешённый JSON Happ")
             a.add_argument("--mode", choices=p.MODES, help="Режим для --file-app")
     for cmd in ("backup", "restore"):
         a = sub.add_parser(cmd)

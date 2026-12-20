@@ -9,11 +9,13 @@ import re
 import json
 import subprocess
 import sys
+import os
 
 LAYER_REPO = "https://github.com/blindtechnique/az-hub.git"
 LAYER_REV_FILE = "/opt/antizapret-awg/.layer-rev"
 LAYER_BRANCH_FILE = "/opt/antizapret-awg/.layer-branch"
-BOT_ENV = "/opt/antizapret-awg/bot.env"
+BOT_ENV = ("/var/lib/az-hub/state/bot.env" if os.path.isfile("/opt/antizapret-awg/.state-v1")
+           else "/opt/antizapret-awg/bot.env")
 
 
 def sh(cmd, timeout=60):

@@ -10,6 +10,7 @@ ProtectControlGroups=yes
 SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
 SystemCallErrorNumber=EPERM
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 PrivateTmp=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
@@ -23,11 +24,11 @@ LimitCORE=0
 Environment=AZ_HUB_RESTRICTED_WORKER=stats
 ProtectHome=read-only
 ProtectKernelTunables=yes
-StateDirectory=az-hub-schedules
+StateDirectory=az-hub-schedules az-hub/geo
 StateDirectoryMode=0700
-ReadWritePaths=/opt/antizapret-awg /run -/var/lib/az-hub -/var/lib/az-hub-hwid
+ReadWritePaths=/var/lib/az-hub/state /run -/var/lib/az-hub-hwid
 Type=oneshot
-Environment=AWG_STATS_DB=/opt/antizapret-awg/stats.db
+Environment=AWG_STATS_DB=/var/lib/az-hub/state/stats.db
 Environment=AWG_DIR=/etc/amnezia/amneziawg
 Environment=AWG_OVPN_STATUS_DIR=/etc/openvpn/server/logs
 Environment=WG_DIR=/etc/wireguard

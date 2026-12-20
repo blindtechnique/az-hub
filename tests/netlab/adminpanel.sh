@@ -6,6 +6,18 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PIP_NO_INDEX=1 PIP_FIND_LINKS=/wheels PIP_DISABLE_PIP_VERSION_CHECK=1
 export ADMINPANELAZ_STATE_DIR=/var/lib/adminpanelaz BACKEND_HOST=127.0.0.1
 cd /opt/AdminPanelAZ
+if [[ $1 == inspect || $1 == roundtrip ]]; then
+    # Only the disposable adapter subprocess gets overrides. No changes to
+    # the installed panel's .env, source, service or directory permissions.
+    AZ_CODE=/opt/antizapret-awg
+    export AWG2_OVERLAY_DIR="$AZ_CODE"
+    if [[ -f $AZ_CODE/.state-v1 ]]; then
+        export AWG2_OVERLAY_DIR=/var/lib/az-hub/state
+    fi
+    export AWG2_STATS_SCRIPT="$AZ_CODE/awg_stats.py"
+    export AWG2_STATS_DB="$AWG2_OVERLAY_DIR/stats.db"
+    export AWG2_EXPIRY_TSV="$AWG2_OVERLAY_DIR/expiry.tsv"
+fi
 health() {
     curl -qfsS --max-time 4 http://127.0.0.1:8000/api/health >/dev/null &&
     curl -qfsS --max-time 4 http://127.0.0.1:8000/ | grep -qi '<!doctype html'
@@ -78,7 +90,16 @@ PY
 inspect)
     cd backend
     .venv/bin/python - <<'PY'
-from app.services.awg2 import is_awg2_installed, Awg2Service
+from pathlib import Path
+from app.services.awg2 import (is_awg2_installed, Awg2Service, AWG2_CLIENT_DIR, AWG2_EXPIRY_TSV,
+                               AWG2_STATS_SCRIPT, AWG2_STATS_DB)
+state = Path("/var/lib/az-hub/state") if Path("/opt/antizapret-awg/.state-v1").is_file() else Path("/opt/antizapret-awg")
+assert AWG2_CLIENT_DIR == state / "clients"
+assert AWG2_STATS_DB == state / "stats.db" and AWG2_EXPIRY_TSV == state / "expiry.tsv"
+assert AWG2_STATS_SCRIPT == Path("/opt/antizapret-awg/awg_stats.py")
+for service in ("antizapret3", "vpn3"):
+    assert (AWG2_CLIENT_DIR / service / f"{service}-sample-am.conf").is_file()
+print("Panel adapter with explicit data directory can locate existing 3.1 files")
 print("Panel detects AWG 2.0 on 3.1-only host:", is_awg2_installed())
 try:
     print("Panel list:", Awg2Service().list_clients())

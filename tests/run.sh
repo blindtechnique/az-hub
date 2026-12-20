@@ -75,6 +75,8 @@ head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
 run "AZ Hub: очистка окружений бота" "$PY" tests/test_bot_envs.py
 run "AZ Hub: установка изолированного бота" "$PY" tests/test_bot_installation.py
+run "AZ Hub: код служб доступен только для чтения" "$PY" tests/test_service_code.py
+run "AZ Hub: перенос данных и откат" "$PY" tests/test_state_layout.py
 run "AZ Hub: журнал этапов восстановления" "$PY" tests/test_recovery_progress.py
 run "Безопасная установка бота и DKMS" "$PY" tests/test_security122.py
 run "AWG 2.0 при смене ядра" "$PY" tests/test_kmod_guard.py
@@ -84,6 +86,8 @@ run "Защита соседних служб и проверка конфлик
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
 run "Мастер установки AZ Hub и проверка перед применением" "$PY" tests/test_install_wizard.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
+run "INCY и общие подписки" "$PY" tests/test_incy.py
+run "Ключи AmneziaVPN и ссылки INCY" "$PY" tests/test_amnezia_export.py
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
 run "AZ Hub: настройки протоколов и списки через отдельную службу" "$PY" tests/test_bot_settings_service.py
@@ -93,6 +97,8 @@ run "AZ Hub: Доктор и обновления без root у бота" "$PY"
 run "AZ Hub: администраторы и персональные уведомления через отдельную службу" "$PY" tests/test_bot_admin_service.py
 run "AZ Hub: Telegram ID, приглашения и доступ только к своим карточкам" "$PY" tests/test_client_portal.py
 run "AZ Hub: заявки клиентов и однократное подтверждение" "$PY" tests/test_client_requests.py
+run "AZ Hub: личные устройства, сброс HWID и потеря" "$PY" tests/test_client_hwid.py
+run "AZ Hub: возврат клиентского меню после отката и сохранность обеих баз" "$PY" tests/test_portal_rollback.py
 run "AZ Hub: геолокация через отдельную службу" "$PY" tests/test_bot_geo_service.py
 run "AZ Hub: привилегированная служба компонентов" "$PY" tests/test_bot_component_service.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
@@ -101,6 +107,7 @@ run "OpenVPN и скорость при смене адреса" "$PY" tests/tes
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
+run "AZ Hub: постоянные идентификаторы клиентов, устройств и серверов" "$PY" tests/test_hub_identity.py
 run "AZ Hub: формат сообщений и направления трафика" "$PY" tests/test_message_format.py
 run "AZ Hub: создание и отзыв профилей в Telegram" "$PY" tests/test_profile_actions.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py

@@ -136,7 +136,7 @@ WORKERS = "reader limits profiles delivery archive components settings doctor up
 UNITS = ("az-hub-quic-repair.service", *(f"az-hub-{w}{suffix}" for w in WORKERS
                                          for suffix in (".socket", "@.service")))
 SCRIPTS = ("az_audit.py", "az_approval.py", "restore_guide.py", "az_bot_presence.py",
-           "az_bot_clients.py", "az_bot_requests.py", "az_bot_decisions.py", "az_bot_files.py",
+           "az_bot_clients.py", "az_bot_requests.py", "az_bot_decisions.py", "az_bot_files.py", "az_bot_hwid.py",
            *(f"az_bot_{w}.py" for w in WORKERS))
 
 
@@ -228,6 +228,10 @@ def frontend(dest, edits):
 
 
 def matches(template, service):
+    # Accept only the exact older EnvironmentFile when retiring an old unit.
+    if "EnvironmentFile=/opt/antizapret-awg/bot.env\n" in service:
+        template = template.replace("EnvironmentFile=/var/lib/az-hub/state/bot.env\n",
+                                    "EnvironmentFile=/opt/antizapret-awg/bot.env\n")
     pattern = re.escape(template).replace("@RUNTIME@", r"cpython-\d+-[0-9a-f]{64}-isolated")
     return bool(re.fullmatch(pattern.replace("@SOURCE@", r"frontend-[0-9a-f]{64}"), service))
 
@@ -245,12 +249,7 @@ def deployment(dest, units, edits, python):
     # The limits worker cannot create units in /etc. Install definitions
     # here, retaining lazy activation on the first confirmed restriction.
     import az_access
-    for ext, body in az_access.timer_units().items():
-        path = units / f"{az_access.UNIT}.{ext}"
-        if path.is_symlink() or (path.exists() and path.read_text() != body):
-            raise ValueError(f"Конфликт службы {path.name}")
-        if not path.exists():
-            result.append((path, body.encode(), 0o644))
+    result.extend(az_access.timer_edits(units))
     account()
     source = frontend(dest, edits)
     template = (ROOT / "bot/awg-bot.service").read_text()
@@ -259,6 +258,8 @@ def deployment(dest, units, edits, python):
     path = units / "awg-bot.service"
     parent = dest / "bot-envs"
     previous = az_bot_envs.references(parent, path.read_text()) if path.exists() else set()
+    import az_paths
+    unit = unit.replace("/var/lib/az-hub/state/bot.env", str(az_paths.data(dest) / "bot.env"))
     service = unit.replace("/opt/antizapret-awg", str(dest)).encode()
     _plans[parent] = (service, previous)
     result.append((path, service, 0o644))

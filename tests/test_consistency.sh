@@ -269,7 +269,7 @@ else
             # его каталог всем тем же проверкам через локальную dir.
             if grep -q "^ *$_fn .*clients/$_svc\"" "$DOC" ||
                { grep -q "^ *inspect31 [^ ]* $_svc " "$DOC" &&
-                 grep -Fq 'local dir="$DEST/clients/$svc"' "$DOC" &&
+                 grep -Fq 'local dir="$DATA/clients/$svc"' "$DOC" &&
                  grep -q "^ *$_fn .*\"\\\$dir\"" "$DOC"; }; then
                 ok "$_fn вызвана для $_svc"
             else

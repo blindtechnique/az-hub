@@ -68,9 +68,13 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
         assert old in html and "qrLibrary" in html and "/*@PAGE@*/" not in html
         assert links("--happ", "both")["happ"] not in html
         # Exercise the installed socket handler, including its privilege drop.
-        registry = Path("/opt/antizapret-awg/client-registry.json")
+        helpers = Path(__file__).resolve().parents[1] / "overlay/bin"
+        with patch.object(sys, "path", [str(helpers), *sys.path]):
+            import az_paths
+        code = Path("/opt/antizapret-awg")
+        registry = az_paths.activate(code) / "client-registry.json"
         assert not registry.exists()
-        cli = ["python3", "-B", str(Path(__file__).resolve().parents[1] / "overlay/bin/az_clients.py")]
+        cli = ["python3", "-B", str(helpers / "az_clients.py")]
         card, = json.loads(run(*cli, "list"))["clients"]
         before_feed = m.FEED.read_bytes()
         def edit(action, value=""):
@@ -81,6 +85,7 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
             return run("curl", "-q", "-fsS", "--noproxy", "*", "--resolve",
                        f"{host}:19443:127.0.0.1", page)
         edit("describe", "private-marker")
+        assert registry.is_file() and not (code / registry.name).exists()
         assert "private-marker" not in body()
         edit("describe", "public-marker</script>")
         edit("publish")
@@ -101,8 +106,8 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
         wg.write_text("# Client = hub\n[Peer]\nPublicKey = "+base64.b64encode(pub[-32:]).decode()+"\n")
         export.write_text("[Interface]\nPrivateKey = "+base64.b64encode(priv[-32:]).decode()+
                           "\n[Peer]\nAllowedIPs = 10.29.0.0/16\n")
-        for script in ("az_clients.py", "az_share.py", "az_router.py"):
-            shutil.copyfile(Path(cli[-1]).with_name(script), registry.parent/script)
+        for script in ("az_paths.py", "az_identity.py", "az_clients.py", "az_share.py", "az_incy.py", "az_router.py"):
+            shutil.copyfile(helpers/script, code/script)
         other, = [c for c in json.loads(run(*cli,"list"))["clients"] if c["name"]=="hub"]
         edit("merge", other["id"])
         opts = json.loads(run(*cli,"options",card["id"]))["options"]

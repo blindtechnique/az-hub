@@ -17,7 +17,9 @@ import awg_obfuscate as gen2
 import parallel31 as aw
 import host_guard
 import az_kmod
+import az_paths
 import component_bundle
+import management
 
 WG = Path("/etc/wireguard")
 BASE = Path("/root/antizapret")
@@ -99,7 +101,7 @@ def inspect(kind, host, ports):
             "Интерфейс уже используется",
         )
         paths.extend(aw.ETC / (iface + ext) for ext in (".conf", ".env", ".v3"))
-        paths.append(aw.DEST / "clients" / svc)
+        paths.append(az_paths.data(aw.DEST) / "clients" / svc)
         services.append(
             dict(
                 unit=unit,
@@ -140,7 +142,7 @@ def deploy_tools(stack, two):
     if not (dest / ".layer-branch").exists():
         # The updater starts reading the layer markers as soon as AWG is
         # present. Carry the standalone installation's identity across.
-        saved = dest / ".hub-channel"
+        saved = az_paths.data(dest) / ".hub-channel"
         channel = saved.read_text().strip() if saved.is_file() else ""
         if not channel:
             source = (os.environ.get("AWG_REPO_BRANCH") or component_bundle.checkout_channel(ROOT)
@@ -247,6 +249,15 @@ def install(plan):
     check_manager()
     host_guard.check_targets(plan["services"])
     with ExitStack() as undo:
+        if aw.DEST.parts[-2:] == ("opt", "antizapret-awg") and az_paths.data(aw.DEST) == aw.DEST:
+            if aw.DEST == az_paths.PROGRAM and (state.exists() or management.existing_layout(aw.DEST) or any(
+                    (aw.UNITS / name).exists() for name in ("awg-bot.service", "awg-stats.service"))):
+                az_paths.deploy()
+            else:
+                # The first AWG component may precede the bot and the page.
+                # Set the data path before installing any state consumers.
+                az_paths.activate(aw.DEST)
+                undo.callback(az_paths.revert, aw.DEST)
         deploy_tools(undo, two)
         env, native, extra = profile(two, mtu)
         stem = aw.ETC / ("obfuscation" + suffix)
@@ -274,7 +285,7 @@ def install(plan):
         if suffix == "3" and "LAYER2=" not in original and state.exists():
             updated = aw.merge_state(updated, {"LAYER2": 1})
         aw.replace(undo, state, updated.encode())
-        saved = aw.DEST / "install-state.env"
+        saved = az_paths.data(aw.DEST) / "install-state.env"
         enabled = aw.read_state(state)
         version = (
             "both"

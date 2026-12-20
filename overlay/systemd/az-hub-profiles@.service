@@ -1,7 +1,7 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub confirmed profiles, client groups and devices
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
@@ -26,7 +26,8 @@ ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/opt/antizapret-awg /run -/root/antizapret/client -/etc/openvpn -/etc/wireguard -/etc/amnezia/amneziawg -/var/lib/az-hub-hwid
+ReadOnlyPaths=/opt/antizapret-awg
+ReadWritePaths=/var/lib/az-hub/state /run -/root/antizapret/client -/etc/openvpn -/etc/wireguard -/etc/amnezia/amneziawg -/var/lib/az-hub-hwid
 ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
 ProtectKernelLogs=yes
 ProtectClock=yes

@@ -78,7 +78,7 @@ class IsolatedInstall(unittest.TestCase):
     def test_bot_only_upgrade_replaces_legacy_worker_dependencies(self):
         # No checkout on sys.path in the child. Model an older layer with
         # stale modules and no router library, without touching live services.
-        for name in ("az_clients.py", "az_access.py", "az_share.py", "az_geo.py", "awg_stats.py"):
+        for name in ("az_identity.py", "az_clients.py", "az_access.py", "az_share.py", "az_geo.py", "awg_stats.py"):
             (self.dest / name).write_text("raise RuntimeError('legacy API')")
         installed = {path: data for path, data, _ in self.edits}
         installed.update(self.deploy())
@@ -97,6 +97,7 @@ import az_access, awg_stats
 assert az_bot_delivery.az_router.VENDORS
 assert callable(az_bot_delivery.az_share.router_files)
 assert callable(az_bot_presence.az_clients.stats_reader)
+assert callable(az_bot_presence.az_clients.az_identity.server_id)
 assert callable(az_bot_geo.az_geo.manage)
 assert callable(az_access.router_command)
 assert {"authorize", "wake", "list_presence"} <= set(inspect.signature(az_bot_limits.az_clients.request).parameters)
@@ -120,9 +121,9 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         deployed = self.deploy()
         self.assertIn(self.dest / "az_bot_clients.py", deployed)
         self.assertIn(self.dest / "az_bot_files.py", deployed)
-        for script in ("az_bot_requests.py", "az_bot_decisions.py"):
+        for script in ("az_bot_requests.py", "az_bot_decisions.py", "az_bot_hwid.py"):
             self.assertIn(self.dest / script, deployed)
-        for script in ("client_requests.py", "request_review.py", "client_downloads.py"):
+        for script in ("client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py"):
             self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
         self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()
@@ -190,7 +191,8 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             self.assertIn("-/etc/shadow", service)
             self.assertIn("RestrictAddressFamilies=", service)
             self.assertNotIn("EnvironmentFile=", service)
-            self.assertIn("ConditionPathExists=/opt/antizapret-awg/bot.env", service)
+            self.assertIn("ConditionPathExists=/var/lib/az-hub/state/bot.env", service)
+            self.assertIn("ReadOnlyPaths=/opt/antizapret-awg", service.splitlines())
             self.assertIn(self.dest / Path(service.split("ExecStart=")[1].splitlines()[0].split()[-1]).name, deployed)
 
     def test_system_service_permissions(self):

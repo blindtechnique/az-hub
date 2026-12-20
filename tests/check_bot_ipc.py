@@ -9,14 +9,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"overlay/bin"))
 from az_bot_runtime import WORKERS
 
-MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "decisions", "files")]
+MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "decisions", "files", "hwid")]
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "bot/dialog_storage.py", "overlay/bin/az_audit.py", "bot/registry_reader.py",
            "overlay/bin/az_approval.py")
 CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/access_policy.py",
              "vless/restore_policy.py", "vless/service_files.py", "bot/client_routes.py",
              "overlay/bin/az_install_checks.py")
-SUITES = ("bot_admin_service", "client_portal", "client_requests", "bot_limits_service", "bot_profiles_service",
+SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_hwid", "bot_limits_service", "bot_profiles_service",
           "bot_archive_service", "bot_delivery_service", "bot_component_service",
           "bot_settings_service", "bot_geo_service", "bot_maintenance", "registry_reader")
 

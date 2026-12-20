@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bot"))
 import hub_update
 import az_job_limits
+import az_paths
 
 STORE = Path("/var/lib/az-hub/components")
 LOCK = Path("/run/az-hub-components.lock")
@@ -296,8 +297,8 @@ def worker(bundle, job):
                 PAGE.with_name("appearance.json"),
                 BASE,
                 awg.aw.ETC / "services.env",
-                awg.aw.DEST / "install-state.env",
-                awg.aw.DEST / "client-registry.json",
+                az_paths.data(awg.aw.DEST) / "install-state.env",
+                az_paths.data(awg.aw.DEST) / "client-registry.json",
             ):
                 if path.is_file():
                     target = folder / "before" / path.relative_to("/")

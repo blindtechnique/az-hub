@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from typing import Iterator
 from urllib.parse import urlsplit
@@ -13,16 +14,18 @@ from urllib.parse import urlsplit
 import az_audit
 import az_bot_files
 import az_clients as registry
+import az_paths
 import az_share
 from az_bot_components import telegram_store
-from az_bot_reader import Payload, fields, grant
+from az_bot_reader import CODE, Payload, fields, grant
 
 TTL = 15 * 60
 TAG = re.compile("[0-9a-f]{20}")
 INVITE = re.compile("[A-Za-z0-9_-]{32}")
 SETTINGS = {"settings", "enable", "disable", "intake-on", "intake-off"}
-ADMIN = SETTINGS | {"status", "invite", "approve", "cancel", "unlink", "allow", "deny", "grants", "grant"}
-READS = {"mine", "card", "page", "files", "file"}
+ADMIN = SETTINGS | {"status", "invite", "approve", "cancel", "unlink", "allow", "deny", "grants", "grant",
+                    "hwid-on", "hwid-off"}
+READS = {"mine", "card", "page", "files", "file", "devices"}
 
 
 def require(ok: object) -> None:
@@ -42,10 +45,10 @@ def validate(op: str, value: object) -> None:
     elif op == "claim":
         require(INVITE.fullmatch(key))
     else:
-        require(op in ADMIN | READS and TAG.fullmatch(key))
+        require(op in ADMIN | READS | {"hwid-cancel"} and TAG.fullmatch(key))
     if op == "grant":
         require(re.fullmatch("[0-9a-f]{20}(?::[0-9a-f]{20}){0,32}", revision))
-    elif op in ADMIN - {"status", "settings", "grants"} or op == "file":
+    elif op in ADMIN - {"status", "settings", "grants"} or op in ("file", "hwid-cancel"):
         require(TAG.fullmatch(revision))
     else:
         require(not revision)
@@ -64,6 +67,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
     with closing(sqlite3.connect(file, timeout=3)) as db, db:
         file.chmod(0o600)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS portal (bot INTEGER PRIMARY KEY, enabled INTEGER, epoch TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS intake (bot INTEGER PRIMARY KEY, nonce TEXT)")
@@ -76,9 +80,37 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
         db.execute("CREATE INDEX IF NOT EXISTS account ON bindings(bot,uid)")
         db.execute("""CREATE TABLE IF NOT EXISTS client_files (
             handle TEXT, file TEXT, PRIMARY KEY(handle,file))""")
+        # A new binding starts without permission. A relink must not reset the daily limit.
+        db.execute("""CREATE TABLE IF NOT EXISTS hwid_grants (
+            handle TEXT PRIMARY KEY REFERENCES bindings(handle) ON DELETE CASCADE, client TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS hwid_plans (
+            handle TEXT PRIMARY KEY REFERENCES bindings(handle) ON DELETE CASCADE,
+            ticket TEXT, digest TEXT, expires INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS hwid_resets (
+            client TEXT PRIMARY KEY, expires INTEGER, device TEXT, completed INTEGER)""")
         now = int(time.time())
+        db.execute("DELETE FROM hwid_plans WHERE expires<=? OR expires>?", (now, now + 120))
+        db.execute("DELETE FROM hwid_resets WHERE expires<=?", (now,))
         db.execute("DELETE FROM invites WHERE expires<=? OR expires>?", (now, now + TTL))
         yield db
+
+
+def pause_after_rollback(root: Path) -> None:
+    """Preserve grants and history, but never silently reopen a retired portal."""
+    with database(root) as db:
+        db.execute("UPDATE portal SET enabled=0, epoch=lower(hex(randomblob(16)))")
+        db.execute("DELETE FROM intake")
+        db.execute("DELETE FROM invites")
+        db.execute("DELETE FROM hwid_plans")
+    # The epoch change is authoritative even if the installer stops before
+    # retiring the old inbox. A started operation still needs reconciliation.
+    if (root / "var/lib/az-hub-requests/requests.db").exists():
+        import az_bot_requests
+        with az_bot_requests.queue(root) as queue:
+            queue.execute("UPDATE requests SET state='expired', modified=? WHERE state='pending'",
+                          (int(time.time()),))
+    print("После возврата клиентское меню и первый доступ выключены. Проверьте привязки в Telegram.",
+          file=sys.stderr)
 
 
 def intake(db: sqlite3.Connection, bot: int) -> str:
@@ -95,6 +127,7 @@ def settings(db: sqlite3.Connection, bot: int, op: str, enabled: bool, epoch: st
             require(enabled != (op == "enable"))
             epoch, enabled = secrets.token_hex(16), not enabled
             db.execute("INSERT OR REPLACE INTO portal VALUES (?,?,?)", (bot, enabled, epoch))
+            db.execute("DELETE FROM hwid_plans WHERE handle IN (SELECT handle FROM bindings WHERE bot=?)", (bot,))
             db.execute("DELETE FROM invites WHERE bot=?", (bot,))
         else:
             require(enabled and bool(nonce) != (op == "intake-on"))
@@ -104,7 +137,7 @@ def settings(db: sqlite3.Connection, bot: int, op: str, enabled: bool, epoch: st
 
 
 def configured_bot(root: Path) -> tuple[int, int]:
-    base = root / registry.STORE.parent
+    base = az_paths.data(root / CODE)
     ids = telegram_store.configured_ids(base)
     if not ids:
         raise PermissionError
@@ -193,6 +226,12 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
     require(len(owned) == 1)
     row = owned[0]
     group, card = groups[row["card"]], view[row["card"]]
+    if op == "hwid-cancel":
+        require(db.execute("DELETE FROM hwid_plans WHERE handle=? AND ticket=?", (key, file)).rowcount == 1)
+        return dict(cancelled=True)
+    if op == "devices":
+        import az_bot_hwid
+        return az_bot_hwid.devices(root, db, row, epoch, card, group, inventory, quotas)
     if op in ("files", "file"):
         return az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch, file)
     shared = bool(row["page"] and row["page"] == page_id(root, group))
@@ -267,8 +306,11 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
         db.execute("UPDATE invites SET candidate=? WHERE bot=? AND card=?", (uid, bot, key))
         return dict(issuer=invite["issuer"], key=key)
     page = page_id(root, group)
+    reset_allowed = bool(bound and db.execute("SELECT 1 FROM hwid_grants WHERE handle=? AND client=?",
+                                               (row["handle"], card["client_id"])).fetchone())
     revision = registry.fingerprint(epoch, uid, acl, snapshot(card, group), page,
-                                    tuple(row) if row else None, tuple(invite) if invite else None)[:20]
+                                    tuple(row) if row else None, tuple(invite) if invite else None,
+                                    card["client_id"], reset_allowed)[:20]
     if op in ("grant", "grants"):
         require(bound)
         return az_bot_files.edit(root, db, row, group, card, inventory["issues"], revision, expected)
@@ -277,6 +319,7 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
                       complete=bool(card["profiles"] and not card["missing"]))
         if bound:
             result.update(uid=row["uid"], shared=bool(page), allowed=bool(page and row["page"] == page),
+                          hwid_reset=reset_allowed,
                           downloads=bool(az_bot_files.saved(db, row["handle"])))
         elif invite:
             result.update(expires=invite["expires"], candidate=invite["candidate"],
@@ -305,6 +348,13 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
         require(bound)
         db.execute("DELETE FROM client_files WHERE handle=?", (row["handle"],))
         db.execute("DELETE FROM bindings WHERE bot=? AND card=?", (bot, key))
+    elif op in ("hwid-on", "hwid-off"):
+        require(bound and reset_allowed != (op == "hwid-on"))
+        db.execute("DELETE FROM hwid_plans WHERE handle=?", (row["handle"],))
+        db.execute("DELETE FROM hwid_grants WHERE handle=?", (row["handle"],))
+        if op == "hwid-on":
+            db.execute("INSERT INTO hwid_grants VALUES (?,?)", (row["handle"], card["client_id"]))
+        db.execute("UPDATE bindings SET revision=? WHERE handle=?", (secrets.token_hex(12), row["handle"]))
     else:
         require(bound and op in ("allow", "deny") and (op == "deny" or page))
         db.execute("UPDATE bindings SET page=?,revision=? WHERE bot=? AND card=?",
@@ -329,8 +379,19 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
     # Match the registry lock order. Each socket worker serves a single request.
     with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
         write = op == "approve"
-        for stream in (actions, lock):
-            fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        # A boot-time access reconciliation can briefly own either lock.
+        # Wait only for reads, before touching the database or starting an action.
+        deadline = time.monotonic() + (0.4 if op in READS or op in ("status", "settings", "grants") else 0)
+        while True:
+            try:
+                for stream in (actions, lock):
+                    fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                fcntl.flock(actions, fcntl.LOCK_UN)
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
         audit: AbstractContextManager[object] = nullcontext()
         if admin and op not in ("status", "settings", "grants"):
             audit = (az_audit.console(root, "tg-" + op) if console
@@ -345,7 +406,7 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
             elif not enabled:
                 require(op in ("status", "mine"))
                 result = dict(enabled=False, cards=[])
-            elif op in READS:
+            elif op in READS or op == "hwid-cancel":
                 result = personal(root, db, bot, uid, op, key, epoch, expected)
             else:
                 result = manage(root, db, bot, uid, op, key, expected, epoch, acl)

@@ -63,7 +63,7 @@ CTL = Path(units.CTL)
 UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
-FILES = ("manage.py", "management_cli.py", "management_plan.py", "service_files.py", "restore_policy.py", "access_policy.py", "subscription_links.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
+FILES = ("manage.py", "management_cli.py", "management_plan.py", "service_files.py", "restore_policy.py", "access_policy.py", "subscription_links.py", "amnezia.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
          "android_profile.py", "singbox.py", "options.py", "disconnect.py", "setup_vless.py", "online.py", "entry.py",
          "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "https_socket.py")
 CORE = "az-vless.service"
@@ -543,7 +543,7 @@ def speed_lock(lock, timeout=5.0):
 
 
 def speed_refs():
-    registry = ETC.parent.parent / "opt/antizapret-awg/client-registry.json"
+    registry = delivery.registry_path(ETC.parent.parent)
     try:
         data = json.loads(registry.read_bytes())
         if data.get("version") == 1:
@@ -724,7 +724,7 @@ def release_reservation():
 
 def project_access(c, path=None):
     if path is None:
-        path = ETC.parent.parent / "opt/antizapret-awg/client-registry.json"
+        path = delivery.registry_path(ETC.parent.parent)
     access.project_access(c, path)
 
 
@@ -878,6 +878,17 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
     service_files.plan_units(c, files, UNIT, optional_units(), ENTRY, PROXY)
     before = {path: path.read_bytes() if path.exists() else None for path in files}
     changed = [path for path in files if files[path] != before[path]]
+    # DynamicUser already gave these proxies a read-only filesystem. Only
+    # making that existing policy explicit can be applied without a restart.
+    proxy_policy = {path for path in (UNIT / PROXY, UNIT / units.XPROXY)
+                    if path in changed and not path.is_symlink() and files[path]
+                    and before[path] == files[path].replace(b"ProtectSystem=strict\n", b"", 1)}
+    # net-up is a oneshot. Its policy applies to the next start/stop, without
+    # replacing the running namespace or dropping the current connections.
+    network_unit = UNIT / NETWORK
+    if (network_unit in changed and not network_unit.is_symlink() and files[network_unit]
+            and before[network_unit] == files[network_unit].replace(units.NETWORK_POLICY.encode(), b"", 1)):
+        proxy_policy.add(network_unit)
     previous = CURRENT.readlink() if CURRENT.is_symlink() else None
     if resuming_install:
         # A previous attempt can only have published these exact files.
@@ -891,7 +902,7 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
     else:
         p.require(previous and CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py",
                   "Повреждена установка VLESS")
-    if fresh or release or recovering or switching or UNIT / PROXY in changed:
+    if fresh or release or recovering or switching or (UNIT / PROXY in changed and UNIT / PROXY not in proxy_policy):
         subscription_port.prepare_private()
         if c.get("shared_443"):
             import https_socket
@@ -903,9 +914,8 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, r
             and set(changed) <= {STATE, FEED, site} and applied(old)):
         return _switch_https(c, old, files, before, changed, pending)
     target = None
-    # Only new socket handlers and future timer jobs can adopt their unit
-    # definitions without changing the live network, sockets, DNS or Xray.
-    templates = set() if recovering else {UNIT / "az-vless-feed@.service", UNIT / "az-vless-sync.service"}
+    # Only update definitions which leave the live network, sockets, DNS and Xray intact.
+    templates = set() if recovering else {UNIT / "az-vless-feed@.service", UNIT / "az-vless-sync.service", *proxy_policy}
     if not fresh and not release and set(changed) <= {STATE, SERVER, FEED} | templates:
         target = hot_generation(c, files, recovering)
     if target:
@@ -1053,6 +1063,12 @@ def admin_file(c, name, app, kind, mode):
     """Render one file locally for the administrator without publishing any URL."""
     user = c["users"][name]
     p.require(p.eligible(user), "Проверьте срок и доступ клиента")
+    amnezia_key = app == "amnezia"
+    if amnezia_key:
+        apps, files = p.effective_page_policy(user)
+        p.require(files and "happ" in apps and mode in p.enabled_modes(user),
+                  "Для AmneziaVPN требуется разрешение на скачивание JSON Happ в выбранном режиме")
+        app = "happ"
     ports = p.inputs(p.advertised(c))
     p.require(kind in ports and (app != "singbox" or kind == "tcp")
               and (mode == "az" or app in ("happ", "v2rayng")), "Этот вариант недоступен")
@@ -1074,7 +1090,11 @@ def admin_file(c, name, app, kind, mode):
     spec = dict(uid=user[mode], kind=kind, mode=mode, port=ports[kind],
                 transport=pair, happ_fp=user.get("happ_fingerprint", "firefox"),
                 host=urlsplit(c["base"]).hostname if kind == "tls" else "")
-    return delivery.app_profile(data, dict(target=app, **profile_options(user)), spec)
+    profile = delivery.app_profile(data, dict(target=app, **profile_options(user)), spec)
+    if amnezia_key:
+        from amnezia import export_uri
+        return export_uri(profile, f"{name} · {profile['remarks']}")
+    return profile
 
 
 def sync():
@@ -1381,7 +1401,7 @@ def main(a):
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
                                   pages=bool(c["base"]), page_policy=p.page_policy(u), hwid=bool(u.get("device_binding")),
-                                  file_transports=list(p.inputs(c)), enabled_modes=p.enabled_modes(u),
+                                  file_transports=list(p.inputs(c)), enabled_modes=p.enabled_modes(u), native_apps=True,
                                   primary=p.primary(c), tcp=bool(c["port"]))
                           if a.all else u["expires"] for n, u in c["users"].items()
                           if a.all or p.active(u)}))

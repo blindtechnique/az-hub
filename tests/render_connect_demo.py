@@ -5,12 +5,14 @@ ROOT = Path(__file__).resolve().parents[1]
 src = ROOT / "vless"
 demo = ROOT / "docs" / "connect.html"
 fixture = r"""
+ const demoKeys=new Map()
  const page=(()=>{
  const input=new URLSearchParams(location.hash.slice(1))
  const num=(key,lo,hi,d)=>{const v=Number(input.get(key));return Number.isInteger(v)&&v>=lo&&v<=hi?v:d}
  const vpn=input.get('vpn')!=='0',az=!vpn||input.get('az')!=='0'
  const base='https://demo.invalid/az-hub/'
- const choices=[],combined=[]
+ const choices=[],combined=[],amneziaFiles={}
+ const ticket=n=>n.toString(16).padStart(64,'0')
  for(const app of ['happ','v2rayng','singbox']){
   for(const scope of [...(az?['az']:[]),...(vpn?['vpn']:[]),...(az&&vpn?['both']:[])]){
    if(app==='singbox'&&scope!=='az')continue
@@ -18,12 +20,20 @@ fixture = r"""
    const kinds=app==='singbox'?['tcp']:['tcp','xhttp','tls']
    const files=kinds.flatMap(t=>(scope==='both'?['az','vpn']:[scope]).map(m=>[t,m,url(t)+'-'+m+'.json']))
    for(const t of kinds)choices.push([app,t,scope,app==='singbox'?'sing-box://import-remote-profile?url='+encodeURIComponent(url(t)):url(t),files.filter(f=>f[0]===t)])
-   if(kinds.length>1)combined.push([app,'all',scope,url('all'),files])
+   if(kinds.length>1){
+     const groupFiles=app==='happ'?files.map(([kind,mode])=>{
+       const id=100+demoKeys.size*2
+       const file=ticket(id),key=ticket(id+1)
+       amneziaFiles[file]=key
+       demoKeys.set(base+key,'vpn://DEMO_ONLY_'+kind+'_'+mode)
+       return [kind,mode,file]
+     }):files
+     combined.push([app,'all',scope,url('all'),groupFiles])
+   }
   }
  }
- const bundles=[{label:'VLESS',choices,combined}]
+ const bundles=[{label:'VLESS',choices,combined,amneziaFiles}]
  // Mirror the production grants. Router files need their own download tokens.
- const ticket=n=>n.toString(16).padStart(64,'0')
  const standard={mikrotik:ticket(2),'mikrotik-routes':ticket(3),openwrt:ticket(4),tplink:ticket(5)}
  if(az&&input.get('vless')!=='1'){
    for(const [i,version] of ['3.1','2.0','1.5'].entries()){
@@ -43,7 +53,9 @@ fixture = r"""
  }
  if(vpn&&input.get('vless')!=='1')bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
     routers:{mikrotik:ticket(30),openwrt:ticket(31),tplink:ticket(32)},file:base+'full.ovpn'})
+ const mixed=bundles.some(bundle=>bundle.format==='awg')
  return {title:'AZ Hub',client:'Анна',support:base+'support',bundles,
+  incy:mixed?ticket(90):null,incyVless:mixed,
   account:{limit:input.get('quota')==='0'?0:num('quota',38,10000,100)*1024**3,used:38*1024**3,
     until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*num('days',1,36500,30)}}
  })()
@@ -61,11 +73,11 @@ fixture = r"""
   message(document.documentElement.lang==='en'?'Demo only. No app will open or file will be downloaded.':'В демо приложения не запускаются и файлы не скачиваются.')
  }
  for(const event of ['click','auxclick'])document.addEventListener(event,preventDemoDownload,true)
- const fetch=async()=>({ok:true,text:async()=> 'AZ Hub · DEMO · '+el('bundle').value+' · '+el('variant').value})
+ const fetch=async url=>({ok:true,text:async()=>demoKeys.get(url)||'AZ Hub · DEMO · '+el('bundle').value+' · '+el('variant').value})
 """
 banner = """<aside class="sample"><div><a href="index.html">← AZ Hub</a>
 <a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо</b></div>
-Пример 1.5.0 · Ссылки и QR не дают доступа к VPN.</aside>
+Ссылки, ключи и QR в демо не дают доступа к VPN.</aside>
 <div id="demoNotice" role="status" hidden></div>
 <main>"""
 css = """
@@ -82,7 +94,7 @@ html = html.replace(' nonce="@NONCE@"', '').replace('<title>Подключени
 <link rel="icon" href="assets/az-hub.svg"><title>AZ Hub · Демо страницы подключения</title>''')
 html = html.replace('</style>',css+'</style>').replace('<main>',banner)
 # Relative file URLs must never point to a real Pages path or to a reader's local filesystem.
-html = html.replace(",location.href)", ",'https://demo.invalid/az-hub/')")
+html = html.replace("location.href", "'https://demo.invalid/az-hub/'")
 html = html.replace('/*@QR@*/',(src / "lean-qr.js").read_text(encoding="utf-8"))
 html = html.replace(' const page=/*@PAGE@*/null',fixture).replace('az-page-', 'az-demo-')
 assert '/*@' not in html and 'return {title:' in html

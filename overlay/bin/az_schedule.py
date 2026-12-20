@@ -107,9 +107,9 @@ class Schedules:
 
     @staticmethod
     def clear_server_notices(db, uid):
-        db.execute("DELETE FROM notice_queue WHERE uid=?", (uid,))
-        for table in ("notice_seen", "notice_options"):
-            db.execute(f"DELETE FROM {table} WHERE uid=? AND kind NOT IN ('expiry','deletion','warning','quota')", (uid,))
+        # A regular administrator keeps personal client notices across restarts and demotions.
+        for table in ("notice_queue", "notice_seen", "notice_options"):
+            db.execute(f"DELETE FROM {table} WHERE uid=? AND kind NOT IN ('expiry','deletion','warning','quota','hwid')", (uid,))
 
     def clear_manager(self, uid):
         if self.path.exists():
@@ -229,6 +229,7 @@ def tick(activity=None):
 
     tasks = Schedules()
     if tasks.due(True):
+        from az_job_limits import code_paths
         subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block",
                         "--unit=az-hub-scheduled-backup",
                         # az_stock uses a private bind mount for native client.sh.
@@ -237,7 +238,8 @@ def tick(activity=None):
                         "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs",
                         "--property=BindReadOnlyPaths=/root/antizapret",
                         "--property=StateDirectory=az-hub-schedules", "--property=StateDirectoryMode=0700",
-                        "--property=ReadWritePaths=/run /var/backups /opt/antizapret-awg -/etc/az-hub",
+                        "--property=ReadWritePaths=/run /var/backups /var/lib/az-hub/state -/etc/az-hub",
+                        "--property=" + code_paths(),
                         "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/run/systemd/private "
                         "-/run/dbus -/run/az-hub-bot-ipc -/run/credentials",
                         "--property=ProtectKernelModules=yes", "--property=ProtectKernelTunables=yes",
@@ -252,7 +254,8 @@ def tick(activity=None):
 
 
 def owner_id(base):
-    config = base / "bot.env"
+    import az_paths
+    config = az_paths.data(base) / "bot.env"
     if not config.is_file():
         return None
     fields = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", config.read_text())
@@ -263,8 +266,9 @@ def owner_id(base):
 
 def bot_installed(root):
     """Removal can leave bot.env, schedules or the code directory behind."""
+    import az_paths
     base = root / BASE.relative_to("/")
-    files = (root / "etc/systemd/system/awg-bot.service", base / "bot/awg_bot.py", base / "bot.env")
+    files = (root / "etc/systemd/system/awg-bot.service", base / "bot/awg_bot.py", az_paths.data(base) / "bot.env")
     try:
         if not all(p.is_file() and not p.is_symlink() for p in files):
             return False
@@ -306,6 +310,8 @@ def main(argv, root=Path("/")):
     options.add_argument("--approval", help="Подтверждения Telegram · on | off | status | номер запроса | "
                          "категория:on или :off (roles, restore, hub, base, components)")
     options.add_argument("--audit", action="store_true", help="Журнал действий администраторов, UTC")
+    options.add_argument("--identities", action="store_true",
+                         help="Постоянные ID сервера, карточек и устройств в JSON")
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
     options.add_argument("--ovpn-speed", choices=("status", "enable", "disable"),
                          help="Сопоставление адресов OpenVPN для ограничения скорости")
@@ -314,6 +320,11 @@ def main(argv, root=Path("/")):
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.identities:
+        import json
+        import az_clients
+        print(json.dumps(az_clients.identities(root), indent=2))
+        return
     if args.approval is not None:
         import az_approval
         return az_approval.cli(root, args.approval)

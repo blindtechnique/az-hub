@@ -325,7 +325,7 @@ class Independent(unittest.TestCase):
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
         for name in ("awg_bot.py", "client_card.py", "client_creation.py", "archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py",
-                     "client_portal.py", "client_requests.py", "request_review.py", "client_downloads.py", "awg-expire.service", "awg-expire.timer"):
+                     "client_portal.py", "client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py", "awg-expire.service", "awg-expire.timer"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("kmod-udp-tunnel-sig.py", "base-install.patch"):
@@ -345,6 +345,12 @@ class Independent(unittest.TestCase):
             out.write("\ndef account(): pass\ndef prepare(dest): return dest / 'venv/bin/python'\n"
                       "def frontend(dest, edits): return 'frontend-' + '0'*64\n"
                       "def verify_frontend(dest, edits): pass\n")
+        # This PTY fixture uses the legacy layout. The global deployer ignores
+        # parallel31.DEST and would migrate the host instead (see test_state_layout).
+        layout = repo / "overlay/bin/az_paths.py"
+        helpers, entry, _ = layout.read_text().partition("\ndef deploy(")
+        self.assertTrue(entry)
+        layout.write_text(helpers + '\ndef deploy(branch=""): pass\n')
         helper = repo / "overlay/bin/parallel31.py"
         data = helper.read_text().replace("if os.geteuid():", "if False:")
         for key, path in {"ETC": self.d, "DEST": self.dest, "UNITS": self.units,

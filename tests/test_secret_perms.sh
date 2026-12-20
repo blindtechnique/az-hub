@@ -64,7 +64,7 @@ fi
 head_ "2. Уже выданные конфиги чинятся на работающем сервере"
 # Вырезаем настоящий блок починки из deploy_overlay и гоняем его на стенде,
 # собранном ровно так, как выглядит сервер прежних версий.
-FIX="$(sed -n '/^    if \[ -d "\$DEST\/clients" \]; then$/,/^    fi$/p' "$IN")"
+FIX="$(sed -n '/^    if \[ -d "\$DATA_DIR\/clients" \]; then$/,/^    fi$/p' "$IN")"
 if [ -z "$FIX" ]; then
     bad "не нашли блок починки прав в $IN" "старые серверы останутся с 0644"
 else
@@ -78,8 +78,8 @@ else
     chmod 644 "$D"/clients/*/* "$D/expiry.tsv"
 
     ( set -euo pipefail
-      # shellcheck disable=SC2034  # DEST читает вырезанный блок через eval
-      DEST="$D"
+      # shellcheck disable=SC2034  # DATA_DIR читает вырезанный блок через eval
+      DATA_DIR="$D"
       err() { printf 'ERR %s\n' "$*"; }
       eval "$FIX" ) > "$WORK/fix.log" 2>&1 || bad "блок починки упал" "$(cat "$WORK/fix.log")"
 
@@ -110,7 +110,7 @@ head_ "4. Починка идёт на КАЖДОМ прогоне, а не то
 # остались бы с прежними правами навсегда — а именно они и пострадали.
 DO="$(sed -n '/^deploy_overlay()/,/^}$/p' "$IN")"
 case "$DO" in
-    *'$DEST/clients'*) ok "блок починки лежит в deploy_overlay" ;;
+    *'$DATA_DIR/clients'*) ok "блок починки лежит в deploy_overlay" ;;
     *) bad "починки в deploy_overlay нет" "старые серверы не вылечатся" ;;
 esac
 

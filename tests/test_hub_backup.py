@@ -563,6 +563,64 @@ class Cases(unittest.TestCase):
         self.assertTrue(encrypted.read_bytes().startswith(backup.awg.MAGIC))
         self.assertFalse(self.file.exists())
 
+    def test_encrypted_restore_across_layouts_preserves_ledger_key_and_version(self):
+        f = self.awg()
+        code = self.a.dest
+        state = self.a.root / "var/lib/az-hub/state"
+        state.mkdir(mode=0o700, parents=True)
+        (code / ".layer-branch").write_text("alpha\n")
+        (code / ".layer-rev").write_text("abcdef012345\n")
+        (code / "bot.env").write_text("AWG_BOT_ADMINS=42\n")
+        (code / "install-state.env").write_text("AWG_BOT_ADMINS=42\n")
+        with closing(sqlite3.connect(self.a.db)) as db:
+            db.executescript("CREATE TABLE totals(n); INSERT INTO totals VALUES(5);")
+        key = (code / ".backup-signing-key").read_bytes()
+        profile, expiry = f.profile.read_bytes(), f.ledger.read_bytes()
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        encrypted = self.cli(self.a, "backup", self.file, "--encrypt", "--include-bot")
+
+        # A previous installation was backed up before moving the data.
+        for name in ("clients", "expiry.tsv", "stats.db", "bot.env", "install-state.env", ".backup-signing-key"):
+            (code / name).rename(state / name)
+        marker = code / ".state-v1"
+        marker.write_bytes(b"1\n")
+        marker.chmod(0o600)
+        before = backup.contents(code)
+        target = backup.Hub(self.a.root)
+        self.assertEqual(target.dest, state)
+        self.assertEqual(target.db, state / "stats.db")
+        self.assertEqual(target.reg, state / "client-registry.json")
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.cli(target, "restore", encrypted, "--apply")
+        self.assertEqual((state / f.profile.relative_to(code)).read_bytes(), profile)
+        self.assertEqual((state / "expiry.tsv").read_bytes(), expiry)
+        stage = self.root / "split-archive"
+        with target.locked():
+            target.snapshot(stage, credentials=True)
+        self.assertEqual((stage / "hub/.layer-branch").read_text(), "alpha\n")
+        self.assertEqual((stage / "hub/.layer-rev").read_text(), "abcdef012345\n")
+        self.assertEqual((stage / "hub/bot.env").read_bytes(), (state / "bot.env").read_bytes())
+        with closing(sqlite3.connect(stage / "hub/stats.db")) as db:
+            self.assertEqual(db.execute("SELECT n FROM totals").fetchone(), (5,))
+
+        f.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        f.call("awg-backup.sh", "backup", f.file)
+        native = self.root / "native"
+        backup.awg.unpack(f.file, native, state / ".backup-signing-key")
+        for name in ("bot.env", "install-state.env", "expiry.tsv", f.profile.relative_to(code)):
+            self.assertEqual((native / backup.awg.STATE / name).read_bytes(), (state / name).read_bytes())
+        self.assertFalse((native / backup.awg.STATE / ".state-v1").exists())
+        self.assertEqual((state / ".backup-signing-key").read_bytes(), key)
+        self.assertEqual(backup.contents(code), before)
+        with self.assertRaisesRegex(ValueError, "перенос"):
+            with self.a.locked():
+                self.fail("a stale backup object should not write to the old tree")
+        (code / backup.az_paths.TRANSFER).touch()
+        with self.assertRaisesRegex(ValueError, "перенос"):
+            with target.locked():
+                self.fail("a partial transfer must not produce an archive")
+        self.assertIn("перенос", f.call("awg-backup.sh", "backup", f.file, fail=True).stderr)
+
     def test_signed_encrypted_and_bundle(self):
         self.page(self.a)
         (self.a.dest / "bot.env").write_text("private")
@@ -670,6 +728,39 @@ class Cases(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cli(self.b, "restore", self.file, "--recover-cards", "--apply")
         self.assertEqual(groups, hub.load(self.b.reg))
+
+    def test_identity_across_encrypted_migration_does_not_clone_the_server(self):
+        hub = backup.registry
+        self.page(self.a)
+        self.page(self.b)
+        for host in (self.a, self.b):
+            wg = host.root / "etc/wireguard/antizapret.conf"
+            wg.parent.mkdir(parents=True)
+            wg.write_text("# Client = guest\n[Peer]\nPublicKey = fixturekey\n")
+        card, = hub.request(self.a.root, "list")["clients"]
+        hub.register_issued(self.a.root, card)
+        key = card["id"]
+        add = (self.a.root, "device-add", key, "Phone")
+        did = hub.request(*add, hub.request(*add)["confirm"])["device"]
+        groups = hub.load(self.a.reg)
+        groups[key].update(access=dict(until=2050000000, paused=False),
+                           budget=dict(limit=10000, used=999, marks={}, vless={}))
+        hub.save(self.a.reg, groups)
+        source = hub.identities(self.a.root)
+        target = hub.identities(self.b.root)["server_id"]
+        self.assertNotEqual(source["server_id"], target)
+        os.environ["BACKUP_PASS"] = "test-archive"
+        self.file = self.cli(self.a, "backup", self.file, "--encrypt")
+        with patch.object(hub.access_module(), "ensure_timer"):
+            for flags in (("--plan",), ("--apply", "--accept-clients")):
+                os.environ["BACKUP_PASS"] = "test-archive"
+                self.migrate("--keep-links", *flags)
+                self.assertEqual(hub.identities(self.b.root)["server_id"], target)
+        self.assertEqual(hub.identities(self.b.root)["clients"], source["clients"])
+        restored = hub.load(self.b.reg)[key]
+        self.assertEqual(restored["devices"][did], groups[key]["devices"][did])
+        self.assertEqual(restored["budget"], groups[key]["budget"])
+        self.assertEqual(restored["access"], groups[key]["access"])
 
     def quota_archive(self):
         import az_quota

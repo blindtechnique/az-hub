@@ -112,6 +112,42 @@ class Console(unittest.TestCase):
             with self.assertRaises(ValueError):
                 files.link(self.root,"test",url)
 
+    def test_native_apps_subscriptions_and_keys(self):
+        import az_console_files as files
+        card = self.card()
+        row, = card["profiles"]
+        args = self.root, card, row
+        state = dict(native_apps=True, page_policy=[["happ"], True], hwid=False, enabled_modes=["vpn"],
+                     pages=True, file_transports=["tls"], tcp=False)
+        with (patch.object(files, "info", return_value=state),
+              patch.object(files, "vless") as cmd, patch.object(files, "output") as output):
+            cmd.return_value = {"incy": "https://example.test/one"}
+            with patch.object(ui, "choose", return_value=2) as choose:
+                files.subscriptions(*args)
+                self.assertIn("INCY", choose.call_args.args[1][1])
+                self.assertIn("AWG", choose.call_args.args[2])
+            cmd.assert_called_once_with(self.root, "subscriptions", "one", "--app", "incy", "--access", "vpn")
+            self.assertEqual(output.call_args.args[-1], b"https://example.test/one")
+            cmd.return_value = "vpn://test"
+
+            def pick(title, choices, *hints):
+                if len(choices) == 1:
+                    return 1
+                key, = [i for i, label in enumerate(choices, 1) if "AmneziaVPN" in label]
+                self.assertIn("Полный VPN", choices[key - 1])
+                return key
+
+            with patch.object(ui, "choose", side_effect=pick):
+                files.vless_file(*args)
+            cmd.assert_called_with(self.root, "export", "one", "--xhttp-tls", "--file-app", "amnezia", "--mode", "vpn")
+            self.assertEqual(output.call_args.args[-2:], ("vpn-tls-amnezia-one.vpn", b"vpn://test"))
+            self.assertNotIn("vpn://test", sys.stdout.getvalue())
+            for denied in (dict(hwid=True), dict(page_policy=[["happ"], False]), dict(native_apps=False)):
+                with patch.dict(state, denied), patch.object(ui, "choose", side_effect=[1, 0]) as choose:
+                    files.vless_file(*args)
+                    self.assertNotIn("AmneziaVPN", str(choose.call_args.args[1]))
+            self.assertEqual(cmd.call_count, 2)
+
     def test_qr_terminal_and_png(self):
         import az_console_files as files
         import shutil

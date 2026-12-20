@@ -658,6 +658,37 @@ class Delivery(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.rpc("export", "[]", key=name)
 
+    def test_vless_native_apps_narrow_rpc(self):
+        with patch.object(worker, "current", return_value=[dict(ref="identity")]), \
+                patch.object(worker, "vless") as cli:
+            for mode in ("az", "vpn", "both"):
+                args = ["--app", "incy", "--access", mode]
+                cli.return_value = {"incy": "https://example.test/one", "happ": "extra"}
+                reply = self.rpc("subscriptions", json.dumps(args), key="alice")
+                self.assertEqual(set(reply), {"incy", "_qr"})
+                cli.assert_called_with("subscriptions", "alice", *args)
+            for flag in worker.TRANSPORTS:
+                for mode in ("az", "vpn"):
+                    args = [flag, "--file-app", "amnezia", "--mode", mode]
+                    cli.return_value = "vpn://one"
+                    self.assertEqual(self.rpc("export", json.dumps(args), key="alice"), {"amnezia": "vpn://one"})
+                    cli.assert_called_with("export", "alice", *args)
+            for invalid in ("vless://wrong", "vpn://key\n", {"amnezia": "vpn://one"}, None):
+                cli.return_value = invalid
+                with self.assertRaises(ValueError):
+                    self.rpc("export", json.dumps(args), key="alice")
+            cli.reset_mock()
+            for op, invalid_args in (("export", ["--tcp", "--file-app", "amnezia", "--mode", "both"]),
+                                     ("export", ["--file-app", "amnezia", "--mode", "az"]),
+                                     ("subscriptions", ["--app", "amnezia", "--access", "az"]),
+                                     ("subscriptions", ["--app", "incy", "--access", "both", "--tcp"]),
+                                     ("export", ["--tcp", "--file-app", "incy", "--mode", "az"])):
+                with self.assertRaises(ValueError):
+                    self.rpc(op, json.dumps(invalid_args), key="alice")
+            with self.assertRaises(PermissionError):
+                self.rpc("export", json.dumps(args), key="alice", actor=999)
+            cli.assert_not_called()
+
     def test_vless_changes_validate_before_cli(self):
         bad = (("renew", "-1"), ("renew", "36501"), ("renew", "1\n"), ("renew", ""),
                ("quota", "2GB"), ("quota", "0.0001"), ("quota", "-1"), ("quota", str(2**33)),

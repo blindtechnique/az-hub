@@ -14,6 +14,7 @@ OWNED = "# Managed by az-vless (XHTTP)\n"
 ROOT = "/opt/antizapret-vless/current"
 CTL = "/usr/local/bin/az-vless"
 ETC = "/etc/antizapret-vless"
+NETWORK_POLICY = "ReadOnlyPaths=-/opt/antizapret-awg\nEnvironment=AZ_HUB_HOST_NETNS=1\n"
 
 
 def proxy_service(c, tag):
@@ -24,6 +25,7 @@ Requires=az-vless.service
 After=az-vless.service
 [Service]
 DynamicUser=yes
+ProtectSystem=strict
 LimitNOFILE=65536
 {web}ExecStart=/usr/bin/python3 -I {ROOT}/entry.py {target}
 NoNewPrivileges=yes
@@ -41,7 +43,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart={CTL} net-up
+{NETWORK_POLICY}ExecStart={CTL} net-up
 ExecStop={CTL} net-down
 """,
         DNS: DNS_OWNER + f"""[Unit]
@@ -118,6 +120,7 @@ Wants=network-online.target
 After=network-online.target antizapret.service
 [Service]
 Type=oneshot
+ReadOnlyPaths=-/opt/antizapret-awg
 ExecStart={CTL} sync
 """,
     }

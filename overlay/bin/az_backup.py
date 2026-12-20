@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import awg_archive as awg
 from awg_archive import require, atomic, copy, log
 import az_clients as registry
+import az_paths
 from az_stock import BackupBusy, reserve_backup
 
 PROJECT = "AZ-Hub"
@@ -110,8 +111,9 @@ def layout(etc):
 class Hub:
     def __init__(self, root):
         self.root = root
-        self.reg = root / registry.STORE
-        self.dest = self.reg.parent
+        self.code = root / "opt/antizapret-awg"
+        self.dest = az_paths.data(self.code)
+        self.reg = self.dest / registry.STORE.name
         self.db = self.dest / "stats.db"
         self.etc = root / "etc/amnezia/amneziawg"
         self.v = root / "etc/antizapret-vless/state.json"
@@ -133,6 +135,8 @@ class Hub:
                 reserve_backup(handle)
                 return handle
             lock(self.root / "run/az-hub-backup.lock")
+            require(not os.path.lexists(self.code / az_paths.TRANSFER) and az_paths.data(self.code) == self.dest,
+                    "Сначала завершите перенос данных AZ Hub и повторите операцию")
             if self.page.parent.exists():
                 lock(self.style.with_suffix(".lock"))
             if self.dest.exists():
@@ -173,7 +177,7 @@ class Hub:
         registry.load(self.reg)
         for path in (self.reg, self.v, self.page, self.style, self.page.with_name("no-geo"),
                      self.page.with_name("geo-mode"), self.page.with_name("geo-period"),
-                     self.dest / ".layer-rev", self.dest / ".layer-branch"):
+                     self.code / ".layer-rev", self.code / ".layer-branch"):
             if path.exists():
                 copy(path, data / path.name)
         if self.v.exists():
@@ -383,7 +387,7 @@ class Hub:
         if getattr(args, "map_host", None):
             require(args.migrate, "Замена адреса доступна только при переносе")
             import recovery_info
-            recovery_info.remap(stage, recovery_info.mapping(args.map_host), self.dest, args.keep_links)
+            recovery_info.remap(stage, recovery_info.mapping(args.map_host), self.code, args.keep_links)
         require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
                 "Неподдерживаемый формат AZ-Hub")
         cards = self.cards_plan(data, args)
@@ -602,7 +606,7 @@ def bundle(hub, password=None, *, old_update=False):
                  for k, v in names.items()}
     records = {"stock": (names["stock"], stock_hash, 1), "hub": (names["hub"], digest(archive), 1)}
     versions = []
-    rev = hub.dest / ".layer-rev"
+    rev = hub.code / ".layer-rev"
     if rev.is_file():
         versions.append("AZ Hub · " + time.strftime("%Y%m%d%H%M", time.gmtime(rev.stat().st_mtime)))
     xray = hub.root / "opt/antizapret-vless/current/xray"

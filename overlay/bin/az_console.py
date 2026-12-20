@@ -489,6 +489,7 @@ def create(root):
                                          or c.get("access") or c.get("devices") or c["missing"] for c in cards):
             raise ValueError
         key = cards[0]["id"]
+        hub.register_issued(root, cards[0])
         actions = []
         if service == "vanilla":
             actions.append(("merge", cards[1]["id"]))

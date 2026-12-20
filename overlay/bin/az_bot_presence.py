@@ -16,7 +16,8 @@ Payload = dict[str, Any]
 OpenVPN = tuple[list[Payload], bool]
 
 
-PROBE_BUDGET = 0.65
+PROBE_BUDGET = 1.5
+OPENVPN_BUDGET = 0.65
 MAX_SESSIONS = 8
 
 
@@ -151,7 +152,17 @@ def probe(root: Path, profiles: list[Payload]) -> dict[str, Payload]:
         for row in profiles:
             if row["service"] == "vless":
                 queries[row["ref"]] = pool.submit(sources[1], row["name"])
-        done, _ = wait(queries.values(), timeout=PROBE_BUDGET)
+        # A VLESS profile queries two modes through separate transient units.
+        # Give all profiles ONE shared deadline. A slow OpenVPN socket alone
+        # must not extend the wait, even on a mixed card.
+        end = time.monotonic() + PROBE_BUDGET
+        _, pending = wait(queries.values(), timeout=min(OPENVPN_BUDGET, PROBE_BUDGET))
+        if "ovpn" in queries:
+            pending.discard(queries["ovpn"])
+        if pending:
+            wait(pending, timeout=max(0.0, end - time.monotonic()))
+        # OpenVPN may have finished while waiting for Xray.
+        done = {job for job in queries.values() if job.done()}
         if not done:
             return {}
         bound = check_bindings(root, profiles)

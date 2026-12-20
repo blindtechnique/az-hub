@@ -8,6 +8,7 @@ from typing import Any
 
 import az_audit
 import az_bot_clients as portal
+import az_bot_hwid
 from az_bot_clients import require
 from az_bot_limits import Authorize, Handler, Outcome, confirmed
 from az_bot_reader import Payload
@@ -20,10 +21,13 @@ def target_for(root: Path, row: sqlite3.Row, worker: str, selection: str) -> tup
     choice = menu.get(row["code"], {})
     kind = row["kind"]
     require(choice.get("policy") == row["policy"] and choice.get("kind") == kind)
-    require(worker == ("profiles" if kind in ("protocol", "new") else "limits"))
+    require(worker == ("profiles" if kind in ("protocol", "new", "lost") else "limits"))
     require(bool(selection) == (kind == "new"))
     detail = dict(inbox.public(row), uid=row["uid"], name=name)
     key = row["card"]
+    if kind == "lost":
+        detail["protocols"] = choice["protocols"]
+        return dict(op="device-revoke", key=key, arg=choice["arg"]), detail
     if worker == "limits":
         op = "access" if kind in ("term", "access") else kind
         return dict(op=op, key=key, arg=choice["arg"]), detail
@@ -93,6 +97,14 @@ def change(root: Path, actor: int, request: Payload, token: str, worker: str, wr
         def guard() -> None:
             current = inbox.context(root, bot, row["uid"], row["handle"])
             require(current[:2] == (row["epoch"], row["card"]))
+            if row["kind"] == "lost":
+                group = current[2][row["card"]]
+                did = target["arg"]
+                device = group.get("devices", {}).get(did)
+                require(device)
+                client = hub.az_identity.client_id(row["card"], group)
+                device_id = hub.az_identity.device_id(client, did, device)
+                require(row["code"] == "l" + az_bot_hwid.device_tag(row["handle"], client, device_id))
             authorize()
 
         handle, epoch = row["handle"], row["epoch"]
@@ -124,6 +136,8 @@ def change(root: Path, actor: int, request: Payload, token: str, worker: str, wr
             require(changed.rowcount == 1)
         authorize()
         result: Payload = dict(saved=True, id=rid, state="done", notify=row["uid"], card=key)
+        if row["kind"] == "lost":
+            result["revoked"] = True
         if row["kind"] in ("new", "protocol"):
             result["issued"] = json.loads(target["arg"])[:2]
         return result

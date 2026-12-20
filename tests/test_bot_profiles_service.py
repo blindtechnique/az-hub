@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/"overlay/bin"), str(ROOT/"bot")]
@@ -333,7 +334,10 @@ class Profiles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.call("profile-new",arg)
             deliver.assert_called_once()
-        self.assertTrue(hub.load(self.path)[saved["id"]]["temporary"])
+        created = hub.load(self.path)[saved["id"]]
+        self.assertTrue(created["temporary"])
+        self.assertEqual(UUID(created["client_id"]).version, 4)
+        self.assertNotIn(created["client_id"], json.dumps(saved))
         self.assertEqual(self.seen,["bob"])
         db = sqlite3.connect(self.root/"var/lib/az-hub-schedules/tasks.db")
         try:
@@ -345,7 +349,8 @@ class Profiles(unittest.TestCase):
             db.close()
 
     def test_attach_preserves_page_and_delete_verifies_key(self):
-        before = hub.request(self.root,"show",self.key)["profiles"][0]["ref"]
+        original = hub.request(self.root,"show",self.key)
+        before = original["profiles"][0]["ref"]
         grant = {"token":"secret-test","items":[{"ref":before}]}
         hub.save(self.path,{self.key:dict(refs=[before], public=[before],description="note",share=grant)})
         arg = json.dumps(["alex","vless","0","default",""])
@@ -354,6 +359,7 @@ class Profiles(unittest.TestCase):
             deliver.assert_not_called()
         group = hub.load(self.path)[self.key]
         self.assertEqual(len(group["refs"]),2)
+        self.assertEqual(group["client_id"], original["client_id"])
         self.assertEqual(group["share"],grant)
         target = json.dumps(["alex","vless"])
         ticket = self.call("profile-delete",target)["confirm"]
@@ -367,6 +373,7 @@ class Profiles(unittest.TestCase):
             self.apply("profile-delete",target)
         group = hub.load(self.path)[self.key]
         self.assertEqual(group["refs"],[before])
+        self.assertEqual(group["client_id"], original["client_id"])
         self.assertEqual(group["share"],grant)
         self.assertEqual(group["description"],"note")
 

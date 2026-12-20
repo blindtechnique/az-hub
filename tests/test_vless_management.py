@@ -1,6 +1,10 @@
 """Exercise the real file transaction, SQLite migration and rollback in a temp tree."""
 from contextlib import closing
+import fcntl
+import json
+import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vless"))
 import management as m
+import az_state_readers as readers
 
 
 class Tools(unittest.TestCase):
@@ -156,6 +161,86 @@ class Tools(unittest.TestCase):
         self.assertFalse(self.db.exists())
         self.assertFalse((self.r/"record").exists())
 
+    def test_new_standalone_state_and_repeated_install(self):
+        with patch.object(m, "DEST", self.r / "opt/antizapret-awg"):
+            self.apply(plan=True)
+            self.assertFalse(m.DEST.exists())
+            self.apply(bot=True)
+            self.apply()
+            state = self.r / "var/lib/az-hub/state"
+            self.assertEqual(m.az_paths.data(m.DEST), state)
+            self.assertEqual((state / "bot.env").read_bytes(), b"secret")
+            self.assertTrue((state / "stats.db").is_file())
+            self.assertIn(f"EnvironmentFile={state}/bot.env", (m.UNITS / m.BOT).read_text())
+            stats = (m.UNITS / "awg-stats.service").read_text()
+            self.assertIn(f"AWG_STATS_DB={state}/stats.db", stats)
+            self.assertIn(f"ReadOnlyPaths={m.DEST}", stats)
+            self.assertFalse(any(m.az_paths.managed(p.name) for p in m.DEST.iterdir()))
+
+    def test_page_only_initialization_and_old_reader(self):
+        import page_setup
+        code = self.r / "opt/antizapret-awg"
+        state = self.r / "var/lib/az-hub/state"
+        with (patch.multiple(page_setup, TOOLS=code, UNITS=m.UNITS), patch.object(m.az_paths, "PROGRAM", code),
+              patch.object(m.az_paths, "deploy") as migrate):
+            page_setup.prepare_data()
+            self.assertEqual(m.az_paths.data(code), state)
+            self.assertIn(page_setup.APP / "az_paths.py", page_setup.files({"managed": False}))
+            m.az_paths.revert(code)
+            (code / "client-registry.json").write_bytes(b"kept")
+            (m.UNITS / m.BOT).touch()
+            page_setup.prepare_data()
+            migrate.assert_not_called()
+            (m.UNITS / m.BOT).unlink()
+            page_setup.prepare_data()
+            migrate.assert_called_once_with()
+            self.assertEqual((code / "client-registry.json").read_bytes(), b"kept")
+
+    def test_previous_standalone_rollback_and_retry(self):
+        m.DEST = self.r / "opt/antizapret-awg"
+        m.DEST.mkdir(parents=True, mode=0o700)
+        self.db = m.DEST / "stats.db"
+        self.legacy("beta")
+        self.conn.close()
+        m.AWG.unlink()
+        (m.DEST / ".layer-branch").unlink()
+        old = (m.DEST / "bot.env").read_bytes()
+        unit = m.UNITS / "awg-stats.service"
+        raw = f"Environment=AWG_STATS_DB={self.db}\nExecStart=/usr/bin/python3 {m.DEST}/awg_stats.py poll\n"
+        unit.write_text(raw)
+        with m.LOCK.open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.apply()
+            self.assertFalse((m.DEST / ".state-v1").exists())
+            self.assertTrue(self.db.is_file())
+        self.fail = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        self.assertEqual(m.az_paths.data(m.DEST), m.DEST)
+        self.assertTrue(self.db.is_file())
+        self.assertEqual((m.DEST / "bot.env").read_bytes(), old)
+        self.assertEqual(unit.read_text(), raw)
+        self.fail = False
+        # A failure after deploy() has already verified the new bot must
+        # still put the old tools and original unit back with the old files.
+        with (patch.object(m.az_paths, "PROGRAM", m.DEST), patch.object(m.az_paths, "_active", return_value=set()),
+              patch.object(m.az_paths, "_quiesce"), patch.object(m.az_paths, "_start",
+                                                                  side_effect=[RuntimeError("resume failed"), None])):
+            with self.assertRaisesRegex(RuntimeError, "resume failed"):
+                self.apply()
+        self.assertEqual(m.az_paths.data(m.DEST), m.DEST)
+        self.assertEqual((m.DEST / "awg_stats.py").read_text(), "old stats")
+        self.assertEqual(unit.read_text(), raw)
+        self.assertEqual((m.DEST / "bot.env").read_bytes(), old)
+        self.apply()
+        state = self.r / "var/lib/az-hub/state"
+        self.assertEqual((state / "bot.env").read_bytes(), old)
+        self.assertIn(f"AWG_STATS_DB={state}/stats.db", unit.read_text())
+        self.assertFalse(self.db.exists())
+        with closing(sqlite3.connect(state / "stats.db")) as db:
+            self.assertEqual(db.execute("SELECT rx_life,tx_life FROM totals").fetchall(), [(1234, 5678)])
+
     def test_rollback(self):
         self.legacy("beta")
         self.fail = True
@@ -179,6 +264,16 @@ class Tools(unittest.TestCase):
         self.assertFalse(list(m.DEST.glob("az_bot_*.py")))
         self.assertEqual(self.states[m.BOT], ("disabled", "inactive"))
         self.assertEqual(self.states[m.TIMER], ("disabled", "inactive"))
+
+    def test_rollback_keeps_existing_empty_dropin_directory(self):
+        folder = m.UNITS / "az-hub-access.service.d"
+        folder.mkdir()
+        self.fail = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply(bot=True)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertFalse((m.UNITS / "az-hub-access.boot.service.d").exists())
 
     def test_foreign_console(self):
         console = m.BIN / "az-hub"
@@ -220,6 +315,78 @@ class Tools(unittest.TestCase):
         self.assertIn(str(runtime.parents[1]), unit.read_text())
         self.assertIn("User=az-hub-bot", unit.read_text())
         self.assertEqual(self.calls.count(("restart", m.BOT)), 1)
+
+
+class StateReaders(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.code = self.root / "opt/antizapret-awg"
+        self.code.mkdir(parents=True, mode=0o700)
+
+    def test_readers_change_together(self):
+        import client_endpoints
+        import manage
+        dest = self.root / "var/lib/az-hub/state"
+        data = {"version": 1, "groups": {"g": {"speed": 8, "refs": ["vless:old"]}}}
+        (self.code / "client-registry.json").write_text(json.dumps(data))
+        rel = Path("clients/vpn/vpn-old-am.conf")
+        (self.code / rel.parent).mkdir(parents=True)
+        (self.code / rel).write_bytes(b"untouched")
+        with patch.object(manage, "ETC", self.root / "etc/antizapret-vless"):
+            for path in (self.code, dest, self.code):
+                if path == dest:
+                    m.az_paths.activate(self.code)
+                elif m.az_paths.data(self.code) == dest:
+                    m.az_paths.revert(self.code)
+                self.assertEqual(manage.speed_refs(), {"vless:old"})
+                with patch.object(manage.access, "project_access") as project:
+                    manage.project_access({})
+                    project.assert_called_once_with({}, path / "client-registry.json")
+                self.assertEqual(client_endpoints.client_files(self.code, "vpn"), [path / rel])
+                self.assertEqual((path / rel).read_bytes(), b"untouched")
+
+    def test_old_db_environment_and_override(self):
+        old = "/opt/antizapret-awg/stats.db"
+        new = "/var/lib/az-hub/state/stats.db"
+        for marker, env, expected in ((False, old, old), (True, old, new), (True, "/custom/db", "/custom/db")):
+            with patch.dict(os.environ, AWG_STATS_DB=env), patch("os.path.isfile", return_value=marker):
+                stats = runpy.run_path(str(m.ROOT / "overlay/bin/awg_stats.py"))
+                self.assertEqual(stats["DB_PATH"], expected)
+                self.assertEqual(stats["OVPN_EVENTS_DB"], new if marker else old)
+
+    def test_only_active_known_readers_and_exact_rollback(self):
+        folder = self.root / "opt/antizapret-vless/release-current"
+        page = self.root / "opt/az-hub-page"
+        for path in (self.root / "opt", folder.parent, folder, page):
+            path.mkdir(exist_ok=True)
+            path.chmod(0o755)
+        link = folder.parent / "current"
+        link.symlink_to(folder.name)
+        feed = (m.ROOT / "vless/feed.py").read_bytes()
+        manage = (m.ROOT / "vless/manage.py").read_bytes()
+        old_feed = feed.replace(readers.FEED, readers.REGISTRY).replace(b"str(TOOLS)", b"str(REGISTRY.parent)")
+        old = {folder / "feed.py": old_feed, page / "feed.py": old_feed,
+               folder / "manage.py": manage.replace(b"delivery.registry_path(ETC.parent.parent)", readers.ACCESS),
+               page / "az_clients.py": readers.STORE + b"\ndef load(path):\n    return " + readers.EXPIRY + b"\n",
+               page / "page_server.py": b"# server\n"}
+        for p, contents in old.items():
+            p.write_bytes(contents)
+            p.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "cancel"):
+            with m.az_paths.upgrade(self.code):
+                self.assertEqual((folder / "feed.py").read_bytes(), feed)
+                self.assertEqual((folder / "manage.py").read_bytes(), manage)
+                self.assertEqual((page / "feed.py").read_bytes(), feed)
+                self.assertIn(b"root / STORE.parent", (page / "az_clients.py").read_bytes())
+                self.assertEqual(readers.edits(self.root), [])
+                raise RuntimeError("cancel")
+        self.assertEqual({p: p.read_bytes() for p in old}, old)
+        link.unlink()
+        link.symlink_to("../az-hub-page")
+        with self.assertRaises(ValueError):
+            readers.edits(self.root)
 
 
 if __name__ == "__main__":

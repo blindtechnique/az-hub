@@ -1,0 +1,337 @@
+"""Location and reversible transfer of AZ Hub's private state (installer only)."""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+
+PROGRAM = Path("/opt/antizapret-awg")
+REL = Path("var/lib/az-hub/state")
+MARKER = ".state-v1"
+TRANSFER = ".state-transfer-v1"
+FILES = {
+    "clients", "client-registry.json", "client-registry.lock", "client-registry.actions.lock",
+    "client-registry.access.lock", "access-status.json", "install-state.env", "bot.env", "expiry.tsv",
+    ".bot-superadmins.json", ".release-alerts.json", ".backup-signing-key", ".hub-channel", ".kmod-blockers",
+    ".isolated-update-results.json", ".console-update.json", "az-update-status.json",
+    "az-update-status.json.safe", "stats.db", "stats.db-shm", "stats.db-wal", "stats.db-journal",
+}
+
+
+def managed(name: str) -> bool:
+    return name in FILES or bool(re.fullmatch(r"\.release-alerts-[0-9]+\.json", name))
+
+
+def _known(name: str) -> bool:
+    return managed(name) or bool(re.fullmatch(r"\.before-restore-[\w-]+", name))
+
+
+def code(base: Path) -> Path:
+    base = Path(base)
+    if base.parts[-len(REL.parts):] == REL.parts:
+        return base.parents[len(REL.parts)-1] / PROGRAM.relative_to("/")
+    return base
+
+
+def _target(base: Path) -> Path:
+    if base.parts[-2:] != PROGRAM.parts[-2:]:
+        raise ValueError("Неизвестный каталог AZ Hub")
+    return base.parent.parent / REL
+
+
+def data(base: Path) -> Path:
+    base = Path(base)
+    if base.parts[-2:] != PROGRAM.parts[-2:]:
+        return base
+    flag = base / MARKER
+    if flag.is_symlink():
+        raise ValueError("Проверьте маркер каталога данных")
+    if not flag.exists():
+        return base
+    dest = _target(base)
+    if not flag.is_file() or dest.is_symlink() or dest.parent.is_symlink() or not dest.is_dir():
+        raise ValueError("Недоступен каталог данных AZ Hub")
+    return dest
+
+
+def _sync(directory: Path) -> None:
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish(path: Path, raw: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+    _sync(path.parent)
+
+
+def _inspect(path: Path) -> None:
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        for child in path.iterdir():
+            _inspect(child)
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Недопустимый файл при переносе {path.name}")
+
+
+def _move(src: Path, dst: Path) -> None:
+    # The source and target are private directories and the writers are stopped.
+    if src.parent.stat().st_dev == dst.parent.stat().st_dev:
+        os.rename(src, dst)
+    else:
+        # Keep the original until the complete copy has reached the second FS.
+        import filecmp
+        def copy(a, b):
+            info = os.stat(a)
+            shutil.copy2(a, b)
+            os.chown(b, info.st_uid, info.st_gid)
+            if not filecmp.cmp(a, b, shallow=False):
+                raise ValueError("Копия данных отличается от оригинала")
+            with open(b, "rb") as f:
+                os.fsync(f.fileno())
+            return b
+
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            out = Path(tmp) / "copy"
+            if src.is_dir():
+                shutil.copytree(src, out, copy_function=copy)
+                for parent, _, _ in os.walk(out, topdown=False):
+                    info = (src / Path(parent).relative_to(out)).stat()
+                    os.chown(parent, info.st_uid, info.st_gid)
+                    _sync(Path(parent))
+            else:
+                copy(src, out)
+            os.rename(out, dst)
+            _sync(dst.parent)
+            if src.is_dir():
+                shutil.rmtree(src)
+            else:
+                src.unlink()
+    _sync(dst.parent)
+    _sync(src.parent)
+
+
+def _private(path: Path, *, parent: bool = False) -> None:
+    if not path.exists():
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    # Older installs may already have a root-owned 0755 parent for geo/.
+    # Never chmod a shared parent. The state directory itself must be private.
+    forbidden = 0o022 if parent else 0o077
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & forbidden:
+        raise ValueError(f"Проверьте владельца и права {path}")
+
+
+def _transfer(base: Path, forward: bool) -> Path:
+    dest = _target(base)
+    if base.is_symlink() or dest.parent.is_symlink() or dest.is_symlink():
+        raise ValueError("Отказ от переноса по символической ссылке")
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if base.stat().st_uid != os.geteuid() or base.stat().st_mode & 0o022:
+        raise ValueError("Проверьте права на каталог программ")
+    _private(dest.parent, parent=True)
+    _private(dest)
+    lock_path = dest.parent / ".state.lock"
+    if os.path.lexists(lock_path):
+        info = lock_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            raise ValueError("Проверьте блокировку переноса данных")
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pending = base / TRANSFER
+        if pending.is_symlink() or (base / MARKER).is_symlink():
+            raise ValueError("Некорректный журнал переноса")
+        if pending.exists():
+            journal = json.loads(pending.read_bytes())
+            names = journal["names"]
+            if not all(_known(n) for n in names):
+                raise ValueError("Неверное имя в журнале переноса")
+        else:
+            if (data(base) == dest) == forward:
+                return dest if forward else base
+            source, target = (base, dest) if forward else (dest, base)
+            names = sorted(p.name for p in source.iterdir() if _known(p.name))
+            for p in target.iterdir():
+                if p.name not in names and (p.name == "clients" or p.name.endswith(".lock")) and _known(p.name):
+                    _inspect(p)
+                    if p.stat().st_uid == os.geteuid() and (
+                            (p.is_file() and p.stat().st_size == 0 and p.name.endswith(".lock")) or
+                            (p.is_dir() and p.name == "clients" and all(c.is_dir() for c in p.rglob("*")))):
+                        continue
+                if _known(p.name) and not (p.name.startswith(".before-restore-") and p.name not in names):
+                    raise ValueError(f"Уже есть данные в {target} — {p.name}")
+            for name in names:
+                _inspect(source / name)
+            _publish(pending, json.dumps(dict(names=names)).encode())
+        source, target = (base, dest) if forward else (dest, base)
+        for name in names:
+            src, dst = source / name, target / name
+            if os.path.lexists(src) == os.path.lexists(dst):
+                raise ValueError(f"Сверьте обе копии файла {name}")
+            if os.path.lexists(src):
+                _inspect(src)
+                _move(src, dst)
+            else:
+                _inspect(dst)
+        if forward:
+            _publish(base / MARKER, b"1\n")
+        else:
+            (base / MARKER).unlink(missing_ok=True)
+        pending.unlink()
+        _sync(base)
+        return target
+
+
+def activate(base: Path) -> Path:
+    """Called for a fresh installation or with the state writers quiesced."""
+    return _transfer(base, True)
+
+
+def revert(base: Path) -> Path:
+    return _transfer(base, False)
+
+
+def _ctl(*args: str, check: bool = True) -> str:
+    return subprocess.run(["systemctl", *args], check=check, text=True, timeout=90,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+
+def _writers() -> set[str]:
+    import az_bot_runtime
+    units = {name for name in az_bot_runtime.UNITS if name.endswith(".socket")}
+    units.update(("awg-bot.service", "awg-stats.timer", "awg-expire.timer", "az-hub-access.timer",
+                  "az-vless-sync.timer"))
+    return units
+
+
+def _active(names: set[str]) -> set[str]:
+    return {name for name in names if _ctl("is-active", name, check=False) == "active"}
+
+
+def _quiesce(writers=None) -> None:
+    active = _active(_writers() if writers is None else writers)
+    if active:
+        _ctl("stop", *sorted(active))
+    # Do not terminate an in-flight privileged request or a database writer.
+    deadline = time.monotonic() + 40
+    while _ctl("list-units", "--state=activating,active,deactivating", "--no-legend", "--plain",
+               "az-hub-*@*.service", "awg-stats.service", "awg-expire.service",
+               "az-hub-access.service", "az-vless-sync.service"):
+        if time.monotonic() >= deadline:
+            raise ValueError("Дождитесь завершения активных операций AZ Hub")
+        time.sleep(.2)
+
+
+def _start(names: set[str]) -> None:
+    _ctl("daemon-reload")
+    if names:
+        _ctl("start", *sorted(names))
+
+
+@contextmanager
+def upgrade(base: Path, *, undo=None):
+    """Stop only control-plane writers for the first switch. Never touch VPN listeners."""
+    if data(base) != base and not (base / TRANSFER).exists():
+        yield data(base)
+        return
+    from az_state_readers import edits
+    live = base == PROGRAM
+    before = _active(_writers()) if live else set()
+    changed = []
+    try:
+        if live:
+            _quiesce()
+        for path, body in edits(base.parent.parent):
+            old = path.read_bytes()
+            mode = stat.S_IMODE(path.stat().st_mode)
+            _publish(path, body)
+            changed.append((path, old, mode))
+            path.chmod(mode)
+        yield activate(base)
+        if live:
+            _start(before)
+    except BaseException:
+        if live and (base / MARKER).exists():
+            _quiesce()
+        if undo is not None:
+            undo.close()
+        if (base / TRANSFER).exists() or (base / MARKER).exists():
+            revert(base)
+        for path, old, mode in reversed(changed):
+            _publish(path, old)
+            path.chmod(mode)
+        if live:
+            _start(before)
+        raise
+
+
+def deploy(branch: str = "") -> None:
+    """Switch helpers, systemd policies and state together on the first update."""
+    import az_access
+    import az_bot_runtime
+    import bot_upgrade
+    from contextlib import ExitStack
+    from parallel31 import replace
+
+    base = PROGRAM
+    if data(base) != base and not (base / TRANSFER).exists():
+        return
+    repo = Path(__file__).resolve().parents[2]
+    units = Path("/etc/systemd/system")
+    bot = units / "awg-bot.service"
+    branch = branch or os.environ.get("AWG_REPO_BRANCH", "")
+    for source in (base / ".layer-branch", data(base) / ".hub-channel"):
+        if not branch and source.is_file() and not source.is_symlink():
+            branch = source.read_text().strip()
+    if branch not in ("alpha", "main"):
+        branch = "main"
+    running = _active({bot.name})
+    with ExitStack() as stack:
+        with upgrade(base, undo=stack):
+            # Also handle --install-bot on an older layer. Switch all previously
+            # installed state consumers, without installing optional components.
+            for src in sorted((repo / "overlay/bin").iterdir()):
+                dst = base / src.name
+                if src.suffix not in (".py", ".sh"):
+                    continue
+                required = src.name in ("az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py")
+                if required or dst.is_file():
+                    if not dst.is_file() or dst.read_bytes() != src.read_bytes():
+                        replace(stack, dst, src.read_bytes(), 0o755)
+            for name in ("awg-stats.service", "awg-expire.service"):
+                if (units / name).exists():
+                    unit = (repo / "bot" / name).read_bytes()
+                    if name == "awg-stats.service" and not (base / "venv/bin/python").is_file():
+                        unit = unit.replace(b"/opt/antizapret-awg/venv/bin/python", b"/usr/bin/python3")
+                    replace(stack, units / name, unit, 0o644)
+            if (base / "hub_update.py").is_file():
+                replace(stack, base / "hub_update.py", (repo / "bot/hub_update.py").read_bytes(), 0o644)
+            edits = bot_upgrade.prepare(base, units, False, branch)
+            if not edits and (units / "az-hub-access.service").exists():
+                edits = az_access.timer_edits(units)
+            for path, content, mode in edits:
+                replace(stack, path, content, mode)
+            if running:
+                _start(running)
+                az_bot_runtime.verify_frontend(base, edits)
+        stack.pop_all()
+
+
+if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if sys.argv[1:] != ["--deploy"]:
+        sys.exit(2)
+    deploy()

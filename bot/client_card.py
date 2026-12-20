@@ -202,7 +202,7 @@ def render_stats(card, profiles, addresses, now):
     return "\n".join(lines).rstrip(), [[("🔄 Обновить", "hub:stats:" + key)], [("⬅️ Назад", "hub:card:" + key)]]
 
 
-def render_card(card, presence, *, page_available, view="card"):
+def render_card(card, presence, *, page_available, view="card", checking=False):
     now = int(time.time())
     rule = card.get("access", {})
     budget = card.get("budget", {})
@@ -278,18 +278,20 @@ def render_card(card, presence, *, page_available, view="card"):
     elif limited:
         lines.append("Отдельные лимиты VLESS · см. «Протоколы»")
     online = True if any(states) else None if None in states else False
-    lines.append("⚪ Активность известна не для всех подключений"
-                 if online is None and len(states) > 1 else status_text(online))
+    if states:
+        lines.append("⚪️ <i>Проверка</i>" if checking and online is None else status_text(online))
     if notes:
         lines.extend(["", notes, "<i>" + ("Видно на странице подключения" if card["public"] else
                                          "Только для администратора") + "</i>"])
     if card["missing"]:
         previous = card.get("missing_labels", [])
         if previous:
-            lines.append("Ранее в карточке · " + ", ".join(map(html.escape, previous)))
+            label = "Профиль не найден" if len(previous) == 1 else "Профили не найдены"
+            lines.append("⚠️ " + label + " · " + ", ".join(map(html.escape, previous)))
         unknown = card["missing"] - len(previous)
-        if unknown:
-            lines.append(f"Ранее привязанные профили без записи на сервере · {unknown}")
+        if unknown > 0:
+            lines.append("⚠️ На сервере не найден 1 профиль" if unknown == 1 else
+                         f"⚠️ Отсутствуют профили · {unknown}")
     lines.extend(card_traffic(profiles, traffic, compact=True))
     append_addresses(lines, addresses, now, compact=True)
     return "\n".join(lines).rstrip(), card_actions(card, page_available=page_available,

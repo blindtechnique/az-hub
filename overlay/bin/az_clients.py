@@ -5,7 +5,14 @@ import hashlib
 import json
 import re
 import secrets
+import sys
 from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import az_identity
+import az_paths
 
 SAFE_NAME = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
 
@@ -104,7 +111,7 @@ def inspect(root, *, quota_state=None, interfaces=None, with_peer_keys=False):
             peer_keys[ref] = identity
 
     deadlines = {}
-    for line in (read(root / "opt/antizapret-awg/expiry.tsv") or "").splitlines():
+    for line in (read(root / STORE.parent / "expiry.tsv") or "").splitlines():
         fields = line.split("\t")
         if len(fields) != 3 or not re.fullmatch(r"[0-9]{1,12}", fields[2]):
             issues.append("invalid:expiry")
@@ -263,7 +270,7 @@ def compare(before, after):
 
 
 
-STORE = Path("opt/antizapret-awg/client-registry.json")
+STORE = az_paths.data(Path("/opt/antizapret-awg")).relative_to("/") / "client-registry.json"
 
 
 def load(path):
@@ -308,12 +315,14 @@ def load(path):
                 raise ValueError("Повреждены правила выдачи WG/AWG")
         validate_devices(group)
         seen.update(refs)
+    az_identity.prepare(data["groups"])
     return data["groups"]
 
 
 def save(path, groups):
     import os
     import tempfile
+    az_identity.prepare(groups)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
@@ -323,6 +332,29 @@ def save(path, groups):
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def writer(path):
+    import fcntl
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(actions, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield lock
+
+
+def register_issued(root, card):
+    """Pin the exact newly issued console profile before adding any policy."""
+    path = root / STORE
+    key = card["id"]
+    with writer(path):
+        groups = load(path)
+        current = cards(inspect(root), groups).get(key)
+        if key in groups or not current or current["revision"] != card["revision"] or len(current["profiles"]) != 1:
+            raise ValueError("Новый профиль изменился. Откройте карточку заново")
+        groups[key] = az_identity.issued([current["profiles"][0]["ref"]])
+        save(path, groups)
 
 
 def service(row):
@@ -364,6 +396,9 @@ def cards(inventory, groups):
         if meta.get("devices") and key not in result:
             result[key] = dict(id=key, description=meta["description"], public=meta["public"],
                                shared=bool(meta.get("share")), profiles=[])
+    reserved = {g["client_id"] for g in groups.values() if "client_id" in g}
+    reserved.update(d["device_id"] for g in groups.values() for d in g.get("devices", {}).values()
+                    if "device_id" in d)
     for key, card in result.items():
         meta = groups.get(key, {})
         if "access" in meta:
@@ -373,7 +408,10 @@ def cards(inventory, groups):
             card["delete_at"] = meta["access"]["until"] + 3*86400
         if meta.get("deleting"):
             card["deleting"] = True
-        card["devices"] = meta.get("devices", {})
+        # Preserve the digest of plans issued by a pre-UUID bot or CLI.
+        devices = meta.get("devices", {})
+        card["devices"] = {did: {k: v for k, v in device.items() if k != "device_id"}
+                           for did, device in devices.items()}
         card["device_limit"] = meta.get("device_limit", 0)
         owners_by_key = {ref: did for did,d in card["devices"].items() for ref in d["refs"]}
         for row in card["profiles"]:
@@ -398,6 +436,11 @@ def cards(inventory, groups):
             if budget.get("period") or budget.get("throttle"):
                 card["revision"] = fingerprint(card["revision"], *(budget.get(k) for k in
                                                 ("period","next_reset","base_limit","throttle")))
+        client = card["client_id"] = az_identity.client_id(key, meta)
+        if key not in groups and client in reserved:
+            raise ValueError("Повтор постоянного идентификатора в реестре AZ Hub")
+        for did, device in card["devices"].items():
+            device["device_id"] = az_identity.device_id(client, did, devices[did])
     return result
 
 
@@ -500,7 +543,7 @@ def change(groups, view, op, key, arg="", confirm=""):
     if card.get("temporary"):
         policy["temporary"] = True
     if op == "detach":
-        separated = dict(refs=[arg], description="", public=[], **policy)
+        separated = dict(az_identity.issued([arg]), **policy)
         if arg in delivery:
             separated["wg_delivery"] = {arg: delivery.pop(arg)}
         if plan.get("pause_detached"):
@@ -515,6 +558,7 @@ def change(groups, view, op, key, arg="", confirm=""):
                         for r,v in original.get(field, {}).items() if r in refs}
         policy["budget"] = q
     groups[key] = dict(groups.get(key, {}) if keep else {}, refs=refs, description=note, public=public, generation=secrets.token_hex(12))
+    groups[key]["client_id"] = card["client_id"]
     groups[key].update(policy)
     if delivery:
         groups[key]["wg_delivery"] = {ref: delivery[ref] for ref in refs if ref in delivery}
@@ -528,7 +572,6 @@ def change(groups, view, op, key, arg="", confirm=""):
 
 def missing_peer_labels(root, card, group):
     """Identify a historical peer by its original credential; names only narrow the search."""
-    import contextlib
     import sqlite3
     missing = set(group.get("refs", [])) - {r["ref"] for r in card["profiles"]}
     names = card["names"]
@@ -538,7 +581,7 @@ def missing_peer_labels(root, card, group):
     versions = {"wg": "", "awg2": "2.0", "awg3": "3.0/3.1", "awg31": "3.1"}
     labels = []
     try:
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        with stats_reader(path) as db:
             for name in names:
                 for pk, in db.execute("SELECT pubkey FROM peers WHERE name=?", (name,)):
                     for kind, version in versions.items():
@@ -548,8 +591,8 @@ def missing_peer_labels(root, card, group):
                             if ref in missing:
                                 labels.append(label(dict(source=source, version=version)))
                                 missing.remove(ref)
-    except sqlite3.Error:
-        pass  # The stats collector is optional.
+    except (OSError, sqlite3.Error):
+        return []  # Do not publish a label from a changing snapshot.
     return sorted(labels)
 
 
@@ -966,7 +1009,7 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
                 r["name"] == "azd" + did for c in view.values() for r in c["profiles"]):
             raise ValueError("Повторите регистрацию")
         group["owner_name"] = card["name"]
-        devices[did] = dict(label=value, refs=[])
+        devices[did] = dict(label=value, refs=[], device_id=az_identity.new_id())
     elif op == "device-rename":
         device["label"] = value
     elif op == "device-clean":
@@ -1046,7 +1089,6 @@ def speed_sync(root):
 
 
 def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, short_ref=False, list_presence=False):
-    import fcntl
     path = Path(root) / STORE
     root = Path(root).resolve()
     if op == "access-prune":
@@ -1232,10 +1274,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         quota_module().sample(root)
     if not confirm and op != "repair-quic":
         return execute()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(actions, fcntl.LOCK_EX)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with writer(path) as lock:
         result = execute(lock)
     if root == Path("/") and op in ("merge","detach","forget","attach","device-clean","device-revoke","device-issue","device-recover"):
         warnings = speed_sync(root)
@@ -1246,8 +1285,23 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
     return result
 
 
+def identities(root):
+    """Local handles mapped to portable IDs. No keys, URLs or Telegram data."""
+    groups = load(root / STORE)
+    inventory = inspect(root)
+    view = cards(inventory, groups)
+    result = {}
+    for key in sorted(view.keys() | groups.keys()):
+        group = groups.get(key, {})
+        if group.get("retired"):
+            continue
+        result[key] = dict(client_id=az_identity.client_id(key, group),
+                           devices={did: dev["device_id"] for did, dev in group.get("devices", {}).items()},
+                           missing=view[key]["missing"] if key in view else len(group["refs"]))
+    return dict(server_id=az_identity.server_id(root), clients=result, issues=len(inventory["issues"]))
+
+
 def main():
-    import sys
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
     parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
@@ -1277,7 +1331,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import sys
-    # -I omits the script directory. Load the installed audit module before dispatch.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     raise SystemExit(main())

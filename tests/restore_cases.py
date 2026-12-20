@@ -46,7 +46,10 @@ class Restore(unittest.TestCase):
                 text = text.replace(old, str(new))
             (self.d / name).write_text(text)
         if AZ:
-            shutil.copyfile(BIN / "az_kmod.py", self.d / "az_kmod.py")
+            # --for-update captures the access services as well as file state.
+            for name in ("az_kmod.py", "az_paths.py", "az_access.py", "az_job_limits.py",
+                         "az_clients.py", "az_identity.py"):
+                shutil.copyfile(BIN / name, self.d / name)
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
         (self.d / "awg-knot-view.sh").write_text("exit 0\n")

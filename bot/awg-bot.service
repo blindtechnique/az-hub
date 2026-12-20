@@ -14,7 +14,7 @@ RestartSec=5
 LimitCORE=0
 User=az-hub-bot
 Group=az-hub-bot
-EnvironmentFile=/opt/antizapret-awg/bot.env
+EnvironmentFile=/var/lib/az-hub/state/bot.env
 Environment=AZ_HUB_BOT_ISOLATED=1
 # Only immutable code and pinned dependencies are visible inside the namespace.
 BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@SOURCE@:/run/az-hub-frontend

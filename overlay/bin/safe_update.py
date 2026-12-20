@@ -19,6 +19,7 @@ import tempfile
 import awg_archive as archive
 import awg_rollback as rollback
 import host_guard
+import az_paths
 
 BIN = Path(__file__).resolve().parent
 ETC = Path("/etc/amnezia/amneziawg")
@@ -73,7 +74,7 @@ def verify_profiles(stage, *, after_legacy_probe=False):
                 separators.append((current, old))
             old, new = ([line for line in data.splitlines() if line.strip()] for data in (old, new))
         check(old == new, f"Изменился файл {current}")
-    check(files(stage / archive.CLIENTS) == files(DEST / "clients"), "Изменились файлы клиентов")
+    check(files(stage / archive.CLIENTS) == files(az_paths.data(DEST) / "clients"), "Изменились файлы клиентов")
     for path, original in separators:
         check(not path.is_symlink() and path.read_bytes() == original + b"\n", f"Изменился файл {path}")
         archive.atomic(path, original)
@@ -83,13 +84,13 @@ def verify_saved(stage, bot_active):
     verify_profiles(stage)
     state = stage / archive.STATE
     for name in ("expiry.tsv", "stats.db"):
-        saved, current = state / name, DEST / name
+        saved, current = state / name, az_paths.data(DEST) / name
         if saved.exists():
             check(current.is_file(), f"Пропал {name}")
             if name == "expiry.tsv":
                 check(saved.read_bytes() == current.read_bytes(), "Изменились сроки клиентов")
     # The installer synchronizes its bot answers with the running configuration.
-    answers = archive.env(DEST / "install-state.env")
+    answers = archive.env(az_paths.data(DEST) / "install-state.env")
     for key, value in archive.env(state / "install-state.env").items():
         if key not in ("AWG_BOT_INSTALL", "AWG_BOT_ADMINS", "AWG_BOT_TOKEN"):
             check(answers.get(key) == value, f"Изменился параметр {key}")
@@ -97,7 +98,7 @@ def verify_saved(stage, bot_active):
     if bot_active is not None:
         check(active("awg-bot") == bot_active, "Изменилось состояние Telegram-бота")
     official = "https://raw.githubusercontent.com/blindtechnique/az-hub/"
-    bot = archive.env(DEST / "bot.env")
+    bot = archive.env(az_paths.data(DEST) / "bot.env")
     for key, value in archive.env(state / "bot.env").items():
         if key == "AWG_INSTALL_SH_URL" and (not value or value.startswith(
                 (official, "https://raw.githubusercontent.com/blindtechnique/az-awg2/"))):
@@ -386,7 +387,7 @@ def expire(stage, services, entries, live):
     original = {iface: digest(config / (iface + ".conf")) for iface in services}
     archive.clients(stage, services)
     for path, item, src in entries:
-        if path == DEST / "expiry.tsv":
+        if path in (DEST / "expiry.tsv", az_paths.data(DEST) / "expiry.tsv"):
             archive.atomic(src, ledger.read_bytes())
     if live:
         for iface, (unit, _, _, _) in services.items():
@@ -395,8 +396,8 @@ def expire(stage, services, entries, live):
                 archive.replace(config / name, ETC / name)
                 if active(unit):
                     run("systemctl", "restart", unit)
-        archive.replace(stage / archive.CLIENTS, DEST / "clients")
-        archive.replace(ledger, DEST / ledger.name)
+        archive.replace(stage / archive.CLIENTS, az_paths.data(DEST) / "clients")
+        archive.replace(ledger, az_paths.data(DEST) / ledger.name)
 
 
 @contextmanager
@@ -442,7 +443,13 @@ def resume(automatic):
             os.environ["BACKUP_PASS"] = getpass.getpass("Пароль архива: ")
         with workspace() as stage:
             try:
-                archive.unpack(target, stage, DEST / ".backup-signing-key")
+                key = az_paths.data(DEST) / ".backup-signing-key"
+                if (DEST / az_paths.TRANSFER).is_file() and not key.exists():
+                    # Power may have failed between moving the key and flipping
+                    # the layout marker. Only consult the two fixed locations.
+                    other = DEST.parent.parent / az_paths.REL / key.name
+                    key = DEST / key.name if other == key else other
+                archive.unpack(target, stage, key)
             except SystemExit as exc:
                 raise ValueError("Не удалось открыть архив. Проверьте пароль") from exc
             os.environ.pop("BACKUP_PASS", None)
@@ -521,7 +528,7 @@ def update(repo, folder):
         try:
             run("bash", BIN / "awg-backup.sh", "backup", target, "--include-legacy-bot", "--for-update")
             target = Path(str(target) + ".enc")
-            archive.unpack(target, stage, DEST / ".backup-signing-key")
+            archive.unpack(target, stage, az_paths.data(DEST) / ".backup-signing-key")
         finally:
             os.environ.pop("BACKUP_PASS", None)
         config = stage / "amneziawg"
@@ -556,7 +563,7 @@ def update(repo, folder):
             unexpected()
             # Repair derived files only after comparing the original bytes.
             # The rollback snapshot retains the previous layout and contents.
-            archive.exports(DEST / "clients", DEST, "--migrate-tree")
+            archive.exports(az_paths.data(DEST) / "clients", DEST, "--migrate-tree")
             host_guard.verify(protected)
             checkpoint()
             if missing:

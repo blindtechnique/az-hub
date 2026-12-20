@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 from az_bot_components import BASE, manager, require
 from az_bot_limits import Authorize, Outcome, confirmed
 from az_bot_reader import Payload, features, serve_request, unique_fields
+import az_paths
 import bot_updates as updates
 import hub_update as hub
 import telegram_store as store
@@ -61,7 +62,7 @@ def active(unit: str) -> bool:
 def source(base: Path) -> tuple[str, str]:
     # Only the root-owned installation can choose the source. Never execute an
     # environment file, and never send the bot token to git or the installer.
-    urls = re.findall(r"(?m)^AWG_INSTALL_SH_URL=(.*)$", (base/"bot.env").read_text())
+    urls = re.findall(r"(?m)^AWG_INSTALL_SH_URL=(.*)$", (az_paths.data(base)/"bot.env").read_text())
     require(len(urls) <= 1)
     url = urls[0].strip().strip("'\"") if urls else updates.INSTALL_SH_URL
     require(url.startswith("https://") and not url.startswith("https://raw.githubusercontent.com/blindtechnique/az-awg2/"))
@@ -155,7 +156,7 @@ def execute(root: Path, key: str) -> int:
     except (OSError, KeyError, ValueError):
         updates.save_update(dict(phase="aborted", step="checkout"))
         return 1
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     ids = store.configured_ids(base)
     recipients = hub.managers(base, ids[0], ids)
     updates.save_update(dict(phase="starting"))
@@ -180,6 +181,8 @@ def execute(root: Path, key: str) -> int:
         rc = 1
     updates.save_update(data)
     # The unprivileged process delivers the result, also after a polling restart.
+    # The installer may have migrated state or rolled that migration back.
+    base = az_paths.data(root / BASE)
     ids = store.configured_ids(base) or []
     recipients &= hub.managers(base, ids[0], ids) if ids else set()
     with lock(root):
@@ -199,7 +202,7 @@ def base_notices(root: Path, uid: int, op: str, value: str, token: str, epoch: l
     import az_base_update as upgrade
     import az_setup_runner as upstream
     require(not features(root)["standalone"])
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     path = store.alert_path(base, uid)
     if op == "base-release":
         initial = store.alerts(base, uid)
@@ -245,7 +248,7 @@ def base_notices(root: Path, uid: int, op: str, value: str, token: str, epoch: l
 
 
 def notices(root: Path, uid: int, op: str, value: str, token: str, epoch: list[int]) -> Payload:
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     if op == "release":
         initial = store.alerts(base, uid)
         if not initial.get("enabled"):
@@ -301,7 +304,7 @@ def notices(root: Path, uid: int, op: str, value: str, token: str, epoch: list[i
         prev = prefs.get("last")
         if prev and tuple(map(int, tag[1:].split("."))) <= tuple(map(int, prev[1:].split("."))):
             return {}
-        rev = hub.read(hub.revision_file(base))
+        rev = hub.read(hub.revision_file(root / BASE))
         if not prev or (re.fullmatch("[0-9a-f]{7,40}", rev) and sha.startswith(rev)):
             store.write_json(path, dict(prefs, last=tag))
             return {}
@@ -320,7 +323,7 @@ def respond(root: Path, raw: bytes) -> Payload:
         ) -> Outcome:
             if not saved:
                 view, plan = candidate(base, uid, value)
-                view["alerts"] = bool(store.alerts(base, uid).get("enabled"))
+                view["alerts"] = bool(store.alerts(az_paths.data(base), uid).get("enabled"))
                 return dict(view, actionable=bool(plan)), dict(plan=plan)
             if authorize is None:
                 raise PermissionError

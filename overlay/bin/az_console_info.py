@@ -33,8 +33,8 @@ def read(path):
 
 def version(root):
     """Use a build label only for the installed revision, even after a bot-only update."""
-    base = root / hub.STORE.parent
-    branch = read(base / ".layer-branch") or read(base / ".hub-channel")
+    base = root / "opt/antizapret-awg"
+    branch = read(base / ".layer-branch") or read(root / hub.STORE.parent / ".hub-channel")
     layer = (root / "etc/amnezia/amneziawg/services.env").is_file()
     rev = read(base / (".layer-rev" if layer else ".hub-rev"))
     if not re.fullmatch("[0-9a-f]{7,40}", rev):

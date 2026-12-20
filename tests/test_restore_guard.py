@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -58,6 +59,26 @@ class Interrupted(unittest.TestCase):
         self.assertEqual((g.dest / "clients/client.conf").read_bytes(), b"original")
         self.assertFalse((g.dest / "expiry.tsv").exists())
         self.assertFalse(g.pending.exists() or g.marker.exists() or g.link.is_symlink() or g.unit.exists())
+
+    def test_isolated_boot_uses_migrated_vault_without_application_imports(self):
+        code = self.root / "opt/antizapret-awg"
+        code.mkdir(parents=True)
+        marker = code / ".state-v1"
+        marker.write_bytes(b"1\n")
+        marker.chmod(0o600)
+        (self.root / "var/lib/az-hub/state").mkdir(mode=0o700, parents=True)
+        g, _, conf = self.awg()
+        self.assertEqual(g.dest, self.root / "var/lib/az-hub/state")
+        self.assertIn("ReadOnlyPaths=-/opt/antizapret-awg", g.unit.read_text())
+        subprocess.run([sys.executable, "-IB", "-c",
+                        "import pathlib, runpy, sys; cls=runpy.run_path(sys.argv[1])['Guard']; "
+                        "cls(pathlib.Path(sys.argv[2]), 'awg').recover()",
+                        str(g.state / "recover.py"), str(self.root)], check=True)
+        self.assertEqual(conf.read_bytes(), b"old")
+        self.assertEqual((g.dest / "clients/client.conf").read_bytes(), b"original")
+        self.assertFalse((g.dest / "expiry.tsv").exists())
+        self.assertEqual(list(code.iterdir()), [marker])
+        self.assertFalse(g.pending.exists() or g.marker.exists())
 
     def test_damaged_vault_keeps_interlock(self):
         g, vault, conf = self.awg()

@@ -76,6 +76,8 @@ CLIENT_SH = os.environ.get("AWG_CLIENT_SH", "/usr/local/bin/awg-client")
 OBF_SH = os.environ.get("AWG_OBF_SH", "/usr/local/bin/awg-obfuscation")
 UPSTREAM_SH = os.environ.get("AWG_UPSTREAM_CLIENT_SH", "/root/antizapret/client.sh")
 CLIENT_DIR = os.environ.get("AWG_CLIENT_DIR", "/opt/antizapret-awg/clients")
+if CLIENT_DIR == str(UPDATE_ROOT / "clients"):
+    CLIENT_DIR = str(hub_update.state_dir(UPDATE_ROOT) / "clients")
 OVPN_DIR = os.environ.get("AWG_OVPN_DIR", "/root/antizapret/client/openvpn")
 STATS_PY = os.environ.get("AWG_STATS_PY", "/opt/antizapret-awg/awg_stats.py")
 EXPORT_PY = os.environ.get("AWG_EXPORT_PY", "/opt/antizapret-awg/awg-export.py")
@@ -223,6 +225,7 @@ def start_bg_unit(unit: str, cmd: list, logfile: str) -> tuple:
             return 1, "", "операция уже выполняется"
         open(logfile, "w").close()
         full = ["systemd-run", "--collect", f"--unit={unit}",
+                "--property=ReadOnlyPaths=/opt/antizapret-awg",
                 "-p", f"StandardOutput=append:{logfile}",
                 "-p", f"StandardError=append:{logfile}", "--"] + cmd
         return run(full, timeout=30)
@@ -750,7 +753,7 @@ def versions():
 
 
 async def save_admins(actor, target, add, *, ticket=""):
-    await bot_admins.change(UPDATE_ROOT, OWNER, ADMINS, actor, target, add,
+    await bot_admins.change(hub_update.state_dir(UPDATE_ROOT), OWNER, ADMINS, actor, target, add,
                             dp=dp, bot=bot, archives=archives, edits=_azcfg_edit, ticket=ticket)
 
 
@@ -832,7 +835,7 @@ async def card_presence(row, info):
 
 # A slow Xray probe can complete in the background. The card already has
 # historical traffic and the last known address from the registry.
-CARD_PRESENCE_TIMEOUT = 0.65
+CARD_PRESENCE_TIMEOUT = 1.5
 
 
 async def hub_card(card, *, view="card"):
@@ -840,7 +843,8 @@ async def hub_card(card, *, view="card"):
         statuses = [registry_reader.status(p, {}, card["traffic"]) for p in card["profiles"]]
     else:
         statuses = await profile_status.card_statuses(card, card_presence, CARD_PRESENCE_TIMEOUT)
-    text, rows = render_card(card, statuses, page_available=page_enabled(), view=view)
+    text, rows = render_card(card, statuses, page_available=page_enabled(), view=view,
+                             checking=bot_jobs.checking_activity())
     return text, kb(rows)
 
 

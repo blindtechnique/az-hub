@@ -143,7 +143,7 @@ async def menu(c, data, *, owner, private_admin, show, show_card, state, input_s
             return
         rows = [button("expiry", settings), button("deletion", settings),
                 button("warning", settings, f"Остаток · {percent}%") + [("Изменить порог", "notify:threshold")],
-                button("quota", settings)]
+                button("quota", settings), button("hwid", settings)]
         if mine:
             rows += [button(k, settings) for k in AUDIT]
             rows.append([("🖥 Сервер", "notify:server"), ("📊 Отчёты", "schedule:report")])

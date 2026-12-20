@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import time
 
+import az_paths
 from awg_state import atomic, protect, remove_exports, remove_peer, set_expiry
 
 PROJECT = "AntiZapret-AWG"
@@ -275,6 +276,7 @@ def include_legacy_bot(state, unit):
 
 
 def snapshot(folder, etc, dest, *, hub_only=False, include=None):
+    dest = az_paths.data(dest)
     config = folder / "amneziawg"
     state = folder / STATE
     for path in (config, state, folder / CLIENTS):
@@ -442,7 +444,7 @@ def pubkey(text):
 def exports(root, dest, mode="--check-tree"):
     if not any(root.glob("*/*-am.conf")):
         return
-    python = dest / "venv/bin/python"
+    python = az_paths.code(dest) / "venv/bin/python"
     cmd = [python if python.is_file() else sys.executable, Path(__file__).with_name("awg-export.py"),
            mode, root]
     subprocess.run(cmd, check=True)
@@ -613,13 +615,14 @@ def saved_endpoints(folder, dest, plan, slots, args):
             import client_endpoints as endpoints
             checked = endpoints.validate(host)
             require(checked, "Задайте конкретный адрес")
-            endpoints.rewrite_clients(different, dest, None, lambda _, path, data: atomic(path, data) if data is not None else path.unlink(missing_ok=True),
+            endpoints.rewrite_clients(different, az_paths.code(dest), None, lambda _, path, data: atomic(path, data) if data is not None else path.unlink(missing_ok=True),
                                       lambda data: endpoints.change_endpoint(data, host=checked, port=port))
             log(f"Подготовлена замена на {expected} в конфигурациях, ссылках и QR. "
                 "Раздайте файлы заново после восстановления.")
 
 
 def apply(folder, etc, dest, args, *, finish=None):
+    dest = az_paths.data(dest)
     require(not Path("/var/lib/az-awg2-update/pending.json").exists(),
             "Сначала завершите откат обновления AWG")
     config = folder / "amneziawg"
@@ -847,7 +850,11 @@ def main():
     if args.action == "restore" and args.telegram:
         require(not (args.restore_bot or args.accept_clients or args.replace_layers),
                 "Изменение состава клиентов, слоёв и бота подтверждается через SSH")
-    key = args.dest / ".backup-signing-key"
+    # Keep the long-standing positional CLI argument. File snapshots use
+    # state, whereas rollback.capture inventories the installed application.
+    require(not os.path.lexists(az_paths.code(args.dest) / az_paths.TRANSFER),
+            "Сначала завершите перенос данных AZ Hub")
+    key = az_paths.data(args.dest) / ".backup-signing-key"
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "stage"
         if args.action == "backup":
@@ -860,7 +867,7 @@ def main():
             if args.for_update:
                 require(not args.telegram, "Копия для отката доступна только локально")
                 import awg_rollback
-                awg_rollback.capture(folder / STATE, args.dest)
+                awg_rollback.capture(folder / STATE, az_paths.code(args.dest))
             if args.include_legacy_bot and not args.telegram:
                 include_legacy_bot(folder / STATE, Path("/etc/systemd/system/awg-bot.service"))
             config = folder / "amneziawg"

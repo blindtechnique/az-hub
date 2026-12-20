@@ -392,5 +392,79 @@ class Access(unittest.TestCase):
         self.assertTrue((directory/"link").is_symlink())
 
 
+class AccessTimer(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.units = self.root / "etc/systemd/system"
+        self.units.mkdir(parents=True)
+        self.policy = self.units / "az-hub-access.service.d/50-az-hub-code.conf"
+        self.boot = self.units / "az-hub-access.boot.service.d/50-az-hub-code.conf"
+
+    def test_existing_timer_gets_code_protection_once_and_can_roll_back(self):
+        import awg_rollback as rollback
+        import az_job_limits as jobs
+        original = {self.units / f"{access.UNIT}.{ext}": body.encode()
+                    for ext, body in access.timer_units().items()}
+        for path, data in original.items():
+            path.write_bytes(data)
+        dest = self.root / "opt"
+        with patch.object(rollback, "SYSTEM", self.units):
+            targets = rollback.targets(dest)
+        self.assertTrue({self.boot, self.policy}.issubset(targets))
+        state = self.root / rollback.archive.STATE
+        state.mkdir()
+        with patch.object(rollback, "targets", return_value=[self.boot, self.policy]), \
+                patch.object(access, "run") as run:
+            rollback.capture(state, dest)
+            access.install_timer(self.units)
+            run.assert_any_call("systemctl", "daemon-reload")
+            for path in (self.boot, self.policy):
+                lines = path.read_text().splitlines()
+                self.assertIn(jobs.code_paths(), lines)
+                self.assertIn("CapabilityBoundingSet=~CAP_SYS_ADMIN", lines)
+                self.assertIn("Environment=AZ_HUB_RESTRICTED_WORKER=access", lines)
+            run.reset_mock()
+            with patch.object(Path, "mkdir", side_effect=AssertionError("read-only /etc")):
+                access.install_timer(self.units)
+            self.assertTrue(all(c.args[1] in ("is-enabled", "is-active") for c in run.call_args_list))
+            for entry in rollback.load(self.root, dest):
+                rollback.put(*entry)
+        self.assertFalse(self.boot.exists() or self.policy.exists())
+        self.assertEqual(original, {p: p.read_bytes() for p in original})
+
+    def test_foreign_dropin_or_link_refused_before_any_changes(self):
+        self.boot.parent.mkdir()
+        self.boot.write_bytes(b"[Service]\nUser=other\n")
+        with patch.object(access, "run") as run:
+            with self.assertRaises(ValueError):
+                access.install_timer(self.units)
+            self.assertEqual(self.boot.read_bytes(), b"[Service]\nUser=other\n")
+            self.boot.unlink()
+            self.boot.parent.rmdir()
+            self.boot.parent.symlink_to(self.root, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                access.timer_edits(self.units)
+            run.assert_not_called()
+        self.assertFalse(self.policy.parent.exists() or (self.root / self.boot.name).exists())
+        self.assertFalse((self.units / "az-hub-access.timer").exists())
+
+    def test_new_scripts_refresh_only_intact_generated_policies(self):
+        import az_job_limits as jobs
+        old = "ReadOnlyPaths=-/opt/antizapret-awg/az_clients.py"
+        with patch.object(access, "run"):
+            with patch.object(jobs, "code_paths", return_value=old):
+                access.install_timer(self.units)
+            self.assertIn(old, self.policy.read_text().splitlines())
+            access.install_timer(self.units)
+            self.assertIn(jobs.code_paths(), self.policy.read_text().splitlines())
+            changed = self.boot.read_bytes().replace(b"ReadOnlyPaths=", b"ReadWritePaths=")
+            self.boot.write_bytes(changed)
+            with self.assertRaises(ValueError):
+                access.install_timer(self.units)
+            self.assertEqual(self.boot.read_bytes(), changed)
+
+
 if __name__ == "__main__":
     unittest.main()

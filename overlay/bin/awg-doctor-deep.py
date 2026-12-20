@@ -128,7 +128,8 @@ class Probe:
         self.name = "doc" + secrets.token_hex(4)
         self.ns = "awg" + self.name
         self.host_veth, self.peer_veth = "h" + self.name, "p" + self.name
-        self.client = self.dest / "clients" / service / f"{service}-{self.name}-am.conf"
+        data = Path("/var/lib/az-hub/state") if (self.dest / ".state-v1").is_file() else self.dest
+        self.client = data / "clients" / service / f"{service}-{self.name}-am.conf"
         self.namespace_owned = False
         self.veth_owned = False
         self.client_owned = False

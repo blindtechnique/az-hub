@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import runpy
 import subprocess as sp
 import sys
 import tempfile
@@ -142,6 +143,67 @@ class Components(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, first, "vpn.example.org")
 
+    def test_first_component_without_bot_uses_private_state(self):
+        dest = self.root / "opt/antizapret-awg"
+        with (patch.object(a.aw, "DEST", dest), patch.object(a.sp, "run"),
+              patch.object(a.component_bundle, "revision", return_value=None), patch.object(a.host_guard, "verify")):
+            plan = c.plan(self.bundle, "awg2", "vpn.example.org")["awg"]
+            self.assertFalse(dest.exists())
+            a.install(plan)
+            private = self.root / "var/lib/az-hub/state"
+            self.assertEqual(a.az_paths.data(dest), private)
+            self.assertIn("AWG_VER=2", (private / "install-state.env").read_text())
+            self.assertFalse((dest / "install-state.env").exists())
+            self.assertTrue((dest / "az_paths.py").is_file())
+            self.assertTrue((dest / ".layer-branch").is_file())
+
+    def test_external_panel_inventory_across_move_and_rollback(self):
+        adapter = runpy.run_path(str(ROOT / "tests/netlab/adminpanel_paths.py"))
+        profiles = adapter["profiles31"]
+        code = self.root / "opt/antizapret-awg"
+        code.mkdir(mode=0o700, parents=True)
+        state = self.root / "var/lib/az-hub/state"
+        protected = [self.root / p for p in ("root/antizapret/client.sh", "opt/AdminPanelAZ/adapter.py",
+                                              "etc/amnezia/amneziawg/services.env")]
+        for p in protected:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"untouched")
+        services = ("antizapret3", "vpn3", "antizapret31", "vpn31")
+        for svc in services:
+            folder = code / "clients" / svc
+            folder.mkdir(parents=True)
+            conf = folder / f"{svc}-same-am.conf"
+            conf.write_bytes(svc.encode())
+            conf.chmod(0o600)
+        (code / "expiry.tsv").write_bytes(b"old expiry")
+        for base in (code, state, code):
+            if base == state:
+                a.az_paths.activate(code)
+            elif a.az_paths.data(code) == state:
+                a.az_paths.revert(code)
+            self.assertEqual(adapter["data"](self.root), base)
+            self.assertEqual((base / "expiry.tsv").read_bytes(), b"old expiry")
+            for svc in services:
+                expected = base / "clients" / svc / f"{svc}-same-am.conf"
+                self.assertEqual(profiles(self.root, svc), [expected])
+                self.assertEqual(expected.read_bytes(), svc.encode())
+                self.assertEqual(expected.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(all(p.read_bytes() == b"untouched" for p in protected))
+            self.assertFalse((code / "clients").is_symlink())
+        with self.assertRaises(ValueError):
+            profiles(self.root, "../vpn3")
+        pending = code / ".state-transfer-v1"
+        pending.touch()
+        with self.assertRaises(ValueError):
+            profiles(self.root, "vpn3")
+        pending.unlink()
+        (code / "clients/vpn3/vpn3-link-am.conf").symlink_to(protected[0])
+        with self.assertRaises(ValueError):
+            profiles(self.root, "vpn3")
+        (code / ".state-v1").symlink_to(protected[0])
+        with self.assertRaises(ValueError):
+            profiles(self.root, "antizapret3")
+
     def test_lost_listener_undoes_new_component(self):
         plan = c.plan(self.bundle, "awg2", "vpn.example.org")["awg"]
         with patch.object(a.sp, "run"), patch.object(a.host_guard, "verify", side_effect=ValueError("ssh.socket")):
@@ -192,6 +254,13 @@ class Components(unittest.TestCase):
                 c.plan(self.bundle, "page", "attacker.example.org")
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "awg2", "--help 22 23")
+
+    def test_legacy_background_job_keeps_code_read_only(self):
+        with patch.object(bot, "unit_active", return_value=False), patch.object(bot, "run") as run:
+            bot.start_bg_unit("az-doall", ["bash", "doall.sh"], self.root / "job.log")
+        command = run.call_args.args[0]
+        self.assertIn("--property=ReadOnlyPaths=/opt/antizapret-awg", command)
+        self.assertEqual(command[-3:], ["--", "bash", "doall.sh"])
 
     def test_component_units_have_bounded_rights(self):
         for kind in ("page", "home", "vless", "awg31", "awg2"):

@@ -78,7 +78,7 @@ def sample(root, *, checkpoint=True):
     if root != Path("/"):
         return
     try:
-        args = [sys.executable,"-IB",str(root/hub.STORE.parent/"awg_stats.py"),"quota-poll"]
+        args = [sys.executable,"-IB",str(root/"opt/antizapret-awg/awg_stats.py"),"quota-poll"]
         if checkpoint:
             args.append("--checkpoint")
         subprocess.run(args,

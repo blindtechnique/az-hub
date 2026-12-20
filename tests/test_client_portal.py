@@ -85,6 +85,50 @@ class ClientPortal(unittest.TestCase):
         return next(v["handle"] for v in self.tg(who, "mine")["cards"]
                     if v["name"] == self.tg(issuer, "status", key)["name"])
 
+    def test_mine_waits_for_reconciliation_without_replaying_mutations(self):
+        self.toggle()
+        handle = self.bind(self.a)
+        fcntl = portal.fcntl
+        with self.path.with_suffix(".lock").open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+
+            def finish(_):
+                # The caller may not hold the first lock while waiting for the second.
+                with self.path.with_suffix(".actions.lock").open("a") as first:
+                    fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(busy, fcntl.LOCK_UN)
+
+            with patch.object(portal.time, "sleep", side_effect=finish) as wait:
+                self.assertEqual(self.tg(71, "mine")["cards"][0]["handle"], handle)
+                wait.assert_called_once()
+            rev = self.tg(43, "status", self.a)["revision"]
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with patch.object(portal.time, "sleep", side_effect=AssertionError):
+                with self.assertRaises(BlockingIOError):
+                    self.tg(43, "unlink", self.a, rev)
+        self.assertEqual(self.tg(71, "mine")["cards"][0]["handle"], handle)
+
+    def test_uuid_upgrade_preserves_binding_and_pending_invitation_without_authorizing_ids(self):
+        self.toggle()
+        handle = self.bind(self.a)
+        invite = self.act("invite", self.b)["invitation"]
+        record = json.loads(self.path.read_bytes())
+        record["groups"][self.a].pop("client_id")
+        self.path.write_text(json.dumps(record))
+        before = self.tg(71, "card", handle)
+        identities = hub.identities(self.root)
+        hub.save(self.path, hub.load(self.path))
+        self.assertEqual(self.tg(71, "card", handle), before)
+        self.assertEqual(self.tg(71, "mine")["cards"], [dict(name="anna", handle=handle)])
+        self.assertNotIn("client_id", before)
+        for value in (handle, identities["server_id"], identities["clients"][self.a]["client_id"]):
+            with self.assertRaises(PermissionError):
+                self.tg(72, "card", value)
+        self.tg(72, "claim", invite)
+        self.act("approve", self.b)
+        self.assertEqual([c["name"] for c in self.tg(72, "mine")["cards"]], ["boris"])
+        self.assertEqual(self.tg(71, "card", handle), before)
+
     def test_owner_switch_closed_by_default_and_no_role_changes(self):
         before = self.env.read_bytes()
         self.assertFalse(self.tg(42, "settings")["enabled"])

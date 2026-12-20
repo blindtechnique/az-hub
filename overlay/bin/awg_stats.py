@@ -38,8 +38,13 @@ from collections import namedtuple
 from contextlib import closing
 from datetime import datetime, timezone
 
-DB_PATH = os.environ.get("AWG_STATS_DB", "/opt/antizapret-awg/stats.db")
-OVPN_EVENTS_DB = "/opt/antizapret-awg/stats.db"
+LEGACY_DB = "/opt/antizapret-awg/stats.db"
+OVPN_EVENTS_DB = "/var/lib/az-hub/state/stats.db" if os.path.isfile("/opt/antizapret-awg/.state-v1") else LEGACY_DB
+# Older stats units include the previous default as an explicit environment
+# variable. Keep user-supplied databases separate from the live OpenVPN spool.
+DB_PATH = os.environ.get("AWG_STATS_DB", LEGACY_DB)
+if DB_PATH == LEGACY_DB:
+    DB_PATH = OVPN_EVENTS_DB
 AWG_DIR = os.environ.get("AWG_DIR", "/etc/amnezia/amneziawg")
 VLESS = "/usr/local/bin/az-vless"
 

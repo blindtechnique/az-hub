@@ -46,7 +46,10 @@ async def notify_client(bot, decision):
     try:
         result = await portal._read(bot, uid, "rq-result", rid)
         name = " · " + escape(result["name"]) if result["name"] else ""
-        text = ("📝 <b>" + escape(result["title"]) + "</b>" + name + "\n" + STATES[result["state"]] +
+        status = STATES[result["state"]]
+        if result["kind"] == "lost" and result["state"] == "done":
+            status = "✅ Старые ключи отозваны. Новые ключи администратор выдаст отдельно."
+        text = ("📝 <b>" + escape(result["title"]) + "</b>" + name + "\n" + status +
                 "\n\nПроверить доступ · /my")
         await portal._reply_to(bot, uid, text, proof=("rq-result", rid, result["stamp"]))
     except (OSError, ValueError, TelegramAPIError):
@@ -57,9 +60,18 @@ def render(data, handle, step, arg):
     opts = data["options"]
     home = "mine:q:m:" + handle
     title = "📝 <b>Заявки</b>" + (" · " + escape(data["name"]) if data["name"] else "")
+    reason = data.get("intake_limit")
+    if step == "p" and handle == "-" and arg == "new" and not opts:
+        # A previous keyboard can outlive the last free place in the inbox.
+        step = "m"
     if step == "p":
         item = opts[arg]
         text = title + "\n\n" + escape(item["title"])
+        if item["kind"] == "lost":
+            text += ("\n\nПопросить администратора отозвать все ключи этого устройства и выдать замену? "
+                     "До отзыва старые ключи продолжают работать. Сброс HWID их не отключает.")
+            return text, [[("Отправить заявку", f"mine:q:s:{handle}:{arg}:" + data["revision"])],
+                          back(f"mine:h:v:{handle}:" + arg[1:])]
         if item["kind"] == "new":
             text += "\nАдминистратор увидит ваш Telegram ID и выберет протокол и срок."
         text += "\nИзменения вступят в силу только после одобрения."
@@ -72,18 +84,30 @@ def render(data, handle, step, arg):
             raise ValueError
         return title + "\n\n" + KINDS[arg], rows + [back(home)]
     lines, rows = [title], []
-    if data["cooldown"]:
+    if reason == "daily":
+        retry = (data["retry_at"] + 59) // 60 * 60
+        lines += ["", "Достигнут лимит заявок на первый доступ за 24 часа.",
+                  "Следующую заявку можно подать с " + utc(retry) + "."]
+    elif reason == "full":
+        lines += ["", "Очередь на первый доступ заполнена. Обновите это меню позже."]
+    elif reason == "busy":
+        lines += ["", "За последний час поступило слишком много заявок на первый доступ. Попробуйте позже."]
+    elif reason == "review":
+        lines += ["", "Предыдущую заявку ещё проверяет администратор. Дождитесь решения."]
+    elif data["cooldown"]:
         lines += ["", "Подать новую заявку можно через минуту после отправки предыдущей."]
     for kind, label in KINDS.items():
         codes = [k for k, v in opts.items() if v["kind"] == kind]
         if codes:
             callback = f"mine:q:p:{handle}:{codes[0]}" if len(codes) == 1 else f"mine:q:k:{handle}:{kind}"
             rows.append([(label, callback)])
+    if any(v["kind"] == "lost" for v in opts.values()):
+        rows.append([("📱 Сообщить о потере устройства", "mine:devices:" + handle + ":0")])
     for item in data["history"]:
         lines += ["", escape(item["title"]), STATES[item["state"]] + " · " + utc(item["created"])]
         if item["state"] == "pending":
             rows.append([("Отменить · " + item["title"], "mine:q:c:" + item["id"])])
-    if not data["history"]:
+    if not data["history"] and not reason:
         lines.extend(["", "Администратор выберет протокол и срок." if handle == "-" else
                       "Выберите, что хотите изменить." if opts else "Сейчас нет доступных изменений."])
     else:
@@ -102,8 +126,15 @@ async def menu(bot, uid, action, message_id, *, sender_name=""):
         raise ValueError
     submitted = None
     if step == "s":
-        submitted = await asyncio.to_thread(bot_admins.exchange, uid, "tg-rq-submit",
-                                            [bot.id, handle, arg + "." + revision])
+        try:
+            submitted = await asyncio.to_thread(bot_admins.exchange, uid, "tg-rq-submit",
+                                                [bot.id, handle, arg + "." + revision])
+        except ValueError:
+            if handle != "-" or arg != "new":
+                raise
+            # Only refresh the applicant's own menu. Never retry a submission
+            # or send another admin alert after a duplicate or a full queue.
+            step = "m"
     elif step == "c":
         result = await portal._read(bot, uid, "rq-cancel", handle)
         handle = result["handle"]

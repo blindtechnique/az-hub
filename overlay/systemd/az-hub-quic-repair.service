@@ -1,8 +1,8 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub restore missing QUIC variants on issued AWG 3.1 pages
-ConditionPathExists=/opt/antizapret-awg/bot.env
-ConditionPathExists=/opt/antizapret-awg/client-registry.json
+ConditionPathExists=/var/lib/az-hub/state/bot.env
+ConditionPathExists=/var/lib/az-hub/state/client-registry.json
 ConditionPathExists=!/var/lib/az-hub/recovery/state.json
 
 [Service]
@@ -22,10 +22,11 @@ PrivateDevices=yes
 PrivateNetwork=yes
 ProtectHome=yes
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 # The registry lock and atomic replacement live next to client-registry.json.
-ReadWritePaths=/opt/antizapret-awg
-ReadOnlyPaths=-/opt/antizapret-awg/clients
-InaccessiblePaths=-/opt/antizapret-awg/bot.env -/opt/antizapret-awg/install-state.env
+ReadWritePaths=/var/lib/az-hub/state
+ReadOnlyPaths=-/var/lib/az-hub/state/clients
+InaccessiblePaths=-/var/lib/az-hub/state/bot.env -/var/lib/az-hub/state/install-state.env
 ProtectControlGroups=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes

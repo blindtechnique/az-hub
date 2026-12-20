@@ -78,6 +78,18 @@ def app_link(c, user, data, app, scope="az"):
     base = p.advertised(c)["base"]
     if not base:
         return {}
+    if app == "incy":
+        # A VLESS-only INCY import uses exactly the published Happ group.
+        # Never hand out a suspended dual-mode URL as a single-mode grant.
+        path = mobile_path(c, user, f"app-happ-{scope}")
+        group = data.get("groups", {}).get(path, {})
+        modes = set(p.MODES if scope == "both" else (scope,))
+        if (not p.active(user) or user.get("device_binding") or path in data.get("_bindings", {})
+                or "happ" not in p.effective_page_policy(user)[0] or not modes.issubset(p.enabled_modes(user))
+                or group.get("target") != "happ" or group.get("scope") != scope
+                or {(s["mode"], s["uid"]) for s in group.get("profiles", [])} != {(m, user[m]) for m in modes}):
+            return {}
+        return {app: base + path}
     if app == "singbox":
         if scope != "az" or not c["port"]:
             return {}
@@ -240,6 +252,11 @@ def connection_pages(c, feed):
                         files.append([kind, mode, token])
                         downloads["/" + token] = dict(page=path, group=source, kind=kind, mode=mode,
                                                       filename=f"{mode}-{app}-{kind}-{name}.json")
+                        if app == "happ":
+                            key = hashlib.sha256(encode(["amnezia-vpn", path, source, kind, mode])).hexdigest()
+                            page.setdefault("amneziaFiles", {})[token] = key
+                            downloads["/" + key] = dict(page=path, group=source, kind=kind, mode=mode,
+                                                        amnezia=True, filename=f"{mode}-amnezia-{kind}-{name}.vpn")
                     page["combined"].append([app, "all", grant, url, files])
             page["files"] = {}
             if not json_files:

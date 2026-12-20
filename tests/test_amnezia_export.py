@@ -1,0 +1,174 @@
+"""VLESS app compatibility. Exercise the actual CLI, feed and opaque download grants offline."""
+import base64
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+import socket
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vless"))
+import amnezia
+import feed
+import manage as m
+from test_vless import fixture
+
+
+def fetch(data, token, method="GET"):
+    a, b = socket.socketpair()
+    with a, b:
+        b.sendall(f"{method} /{token} HTTP/1.0\r\n\r\n".encode())
+        feed.Feed(a, ("127.0.0.1", 0), data)
+        a.shutdown(socket.SHUT_WR)
+        with b.makefile("rb") as response:
+            return response.read().split(b"\r\n\r\n", 1)
+
+
+class AppExport(unittest.TestCase):
+    def setUp(self):
+        self.c = dict(fixture(), xhttp_port=24443, tls_port=8443, az="172.24.99.0/24")
+        self.user = self.c["users"]["alice"]
+        self.nets = [self.c["fake"], "203.0.113.71/32"]
+        self.enterContext(patch.object(m.net, "discover", return_value=self.nets))
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(m, ETC=tmp, FEED=tmp / "feed.json", read=lambda: self.c))
+
+    def build(self):
+        raw = m.build(self.c, self.nets, None, verify=False)[m.FEED]
+        m.FEED.write_bytes(raw)
+        return json.loads(raw)
+
+    def cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.main(m.parser().parse_args(args))
+        return json.loads(out.getvalue())
+
+    def check_key(self, uri, source, mode):
+        self.assertRegex(uri, "^vpn://[A-Za-z0-9_-]+$")
+        packed = base64.urlsafe_b64decode(uri[6:] + "===")
+        raw = zlib.decompress(packed[4:])
+        self.assertEqual(len(raw), struct.unpack(">I", packed[:4])[0])
+        obj = json.loads(raw)
+        self.assertEqual(obj["defaultContainer"], "amnezia-xray")
+        container, = obj["containers"]
+        self.assertEqual(container["container"], obj["defaultContainer"])
+        self.assertIs(container["xray"]["isThirdPartyConfig"], True)
+        expected = copy.deepcopy(source)
+        host = source["outbounds"][0]["settings"]["vnext"][0]["address"]
+        self.assertEqual(obj["hostName"], host)
+        if mode == "az":
+            self.assertEqual((obj["dns1"], obj["dns2"]), ("172.24.99.1",) * 2)
+            direct, = (o for o in expected["outbounds"] if o["tag"] == "direct")
+            direct["settings"]["domainStrategy"] = "ForceIPv4"
+        else:
+            self.assertNotIn("dns1", obj)
+            self.assertNotIn("dns2", obj)
+        self.assertEqual(json.loads(container["xray"]["last_config"]), expected)
+        self.assertIn(self.user[mode], str(expected))
+        self.assertNotIn(self.user["vpn" if mode == "az" else "az"], str(obj))
+        self.assertNotIn(self.c["private"], str(obj))
+
+    def test_cli_export_preserves_original_json_and_routing(self):
+        original = copy.deepcopy(self.c)
+        self.assertTrue(self.cli("list", "--all")["alice"]["native_apps"])
+        for transport, option in (("tcp", "--tcp"), ("xhttp", "--xhttp"), ("tls", "--xhttp-tls")):
+            for mode in ("az", "vpn"):
+                with self.subTest(transport=transport, mode=mode):
+                    source = m.admin_file(self.c, "alice", "happ", transport, mode)
+                    before = copy.deepcopy(source)
+                    key = amnezia.export_uri(source, "Проверка")
+                    self.assertEqual(source, before)
+                    self.check_key(key, source, mode)
+                    key = self.cli("export", "alice", option, "--mode", mode, "--file-app", "amnezia")
+                    self.check_key(key, before, mode)
+        self.assertEqual(original, self.c)
+
+    def test_page_keys_match_only_issued_happ_files(self):
+        data = self.build()
+        for page in data["pages"].values():
+            mapping = page["amneziaFiles"]
+            tokens = {tok for app, _, _, _, files in page["combined"] if app == "happ" for _, _, tok in files}
+            self.assertEqual(tokens, set(mapping))
+            for original, key in mapping.items():
+                self.assertNotIn(key, tokens)
+                grant = data["downloads"]["/" + key]
+                self.assertTrue(grant["amnezia"])
+                self.assertEqual(page, data["pages"][grant["page"]])
+                self.assertEqual(grant["group"], data["downloads"]["/" + original]["group"])
+                source = json.loads(fetch(data, original)[1])
+                headers, body = fetch(data, key)
+                self.assertIn(b"200 OK", headers)
+                self.assertIn(b"no-store", headers)
+                self.assertIn(b"no-referrer", headers)
+                self.assertEqual(fetch(data, key, "HEAD")[1], b"")
+                self.check_key(body.decode().strip(), source, grant["mode"])
+        self.assertIn(b"404", fetch(data, key + "?mode=both")[0])
+        self.user["token"] = "d" * 64
+        self.assertIn(b"404", fetch(self.build(), key)[0])
+
+    def test_restrictions_revoke_keys_and_preserve_other_grants(self):
+        before = self.build()
+        page = m.mobile_path(self.c, self.user, "page-az")
+        key = next(iter(before["pages"][page]["amneziaFiles"].values()))
+        for rule in (dict(page_json=False), dict(page_apps=["v2rayng"]), dict(device_binding=dict(nonce="a"*64)),
+                     dict(hub_access=dict(disabled_modes=["az"])), dict(expires=1), dict(hub_access=dict(paused=True)),
+                     dict(quota=dict(limit=3, up=1, down=2, raw=[0]*4, run="b"*32))):
+            with self.subTest(rule=rule), patch.dict(self.user, rule):
+                data = self.build()
+                self.assertIn(b"404", fetch(data, key)[0])
+                self.assertNotIn("amneziaFiles", data.get("pages", {}).get(page, {}))
+                with self.assertRaises(ValueError):
+                    self.cli("export", "alice", "--file-app", "amnezia")
+                if rule.get("page_json") is False:
+                    self.assertEqual(data["groups"], before["groups"])
+                    self.assertEqual(data["pages"][page]["choices"], before["pages"][page]["choices"])
+        self.assertEqual(before, self.build())
+
+    def test_incy_reuses_only_active_published_happ_grants(self):
+        data = self.build()
+        for scope in ("az", "vpn", "both"):
+            expected = self.cli("subscriptions", "alice", "--access", scope, "--app", "happ")
+            self.assertEqual(self.cli("subscriptions", "alice", "--access", scope, "--app", "incy"),
+                             dict(incy=expected["happ"]))
+        for rule in (dict(page_apps=["v2rayng"]), dict(device_binding=dict(nonce="c"*64)),
+                     dict(hub_access=dict(disabled_modes=["vpn"]))):
+            with patch.dict(self.user, rule):
+                self.assertEqual(m.app_link(self.c, self.user, data, "incy", "both"), {})
+                self.build()
+                self.assertEqual(self.cli("subscriptions", "alice", "--app", "incy", "--access", "both"), {})
+        data["groups"].clear()
+        self.assertEqual(m.app_link(self.c, self.user, data, "incy"), {})
+
+    def test_existing_links_refresh_server_routes_without_widening_access(self):
+        data = self.build()
+        page = m.mobile_path(self.c, self.user, "page-az")
+        key = next(iter(data["pages"][page]["amneziaFiles"].values()))
+        link = m.app_link(self.c, self.user, data, "incy")["incy"]
+        token = link.rsplit("/", 1)[1]
+        extra = "203.0.113.99/32"
+        self.assertNotIn(extra.encode(), fetch(data, token)[1])
+        self.nets.append(extra)
+        updated = self.build()
+        self.assertEqual(m.app_link(self.c, self.user, updated, "incy")["incy"], link)
+        profiles = json.loads(fetch(updated, token)[1])
+        self.assertEqual(len(profiles), 3)
+        self.assertTrue(all(extra in str(profile["routing"]) for profile in profiles))
+        self.assertNotIn(self.user["vpn"], str(profiles))
+        key_body = fetch(updated, key)[1].decode().strip()
+        original = next(t for t, k in updated["pages"][page]["amneziaFiles"].items() if k == key)
+        source = json.loads(fetch(updated, original)[1])
+        self.assertIn(extra, str(source["routing"]))
+        self.check_key(key_body, source, "az")
+        updated["groups"]["/" + token]["profiles"][0]["uid"] = self.user["vpn"]
+        self.assertEqual(m.app_link(self.c, self.user, updated, "incy"), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

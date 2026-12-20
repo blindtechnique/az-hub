@@ -75,14 +75,15 @@ def assign(text, key, value):
 # --install-bot can run on a 1.2.1 layer, without the full AWG/VLESS installer.
 # Deploy the workers' shared Python APIs in the same rollback scope as the bot.
 WORKER_LIBRARIES = (
-    "az_clients.py", "az_access.py", "az_quota.py", "az_ovpn_speed.py", "az_vless_speed.py",
+    "az_paths.py", "az_state_readers.py",
+    "az_identity.py", "az_clients.py", "az_access.py", "az_quota.py", "az_ovpn_speed.py", "az_vless_speed.py",
     "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py", "awg-doctor.sh",
-    "az_share.py", "az_router.py", "az_geo.py", "awg_stats.py", "awg_archive.py",
+    "az_share.py", "az_incy.py", "az_router.py", "az_geo.py", "awg_stats.py", "awg_archive.py",
 )
 
 
 def bot_files(repo, dest):
-    names = ("archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_portal.py", "client_requests.py", "request_review.py", "client_downloads.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py", "awg_bot.py")
+    names = ("archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_portal.py", "client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py", "awg_bot.py")
     return [(dest / "bot" / name, (repo / "bot" / name).read_bytes(),
              0o755 if name == "awg_bot.py" else 0o644) for name in names] + [
         (dest / name, (repo / "overlay/bin" / name).read_bytes(), 0o755)
@@ -95,18 +96,44 @@ def legacy_service(dest, text):
     return len(commands) == 1 and re.fullmatch(legacy + re.escape(str(dest / "bot/awg_bot.py")), commands[0])
 
 
+def previous_portal(dest, service):
+    """Only the previous unit's immutable mount describes the outgoing bot."""
+    import az_bot_envs
+    parent = dest / "bot-envs"
+    prefix = "BindReadOnlyPaths=" + str(parent) + "/"
+    names = re.findall("^" + re.escape(prefix) + "(" + az_bot_envs.CODE.pattern + "):"
+                       + re.escape(az_bot_envs.MOUNT) + "$", service, re.M)
+    if len(names) != 1:
+        return False
+    tree = parent / names[0]
+    module = tree / "bot/client_portal.py"
+    return not any(p.is_symlink() for p in (tree, module.parent, module)) and module.is_file()
+
+
 def isolated_files(dest, units, edits, python=None):
     import az_bot_runtime as runtime
+    import az_paths
     unit = units / "awg-bot.service"
-    if unit.is_symlink() or (dest / "bot.env").is_symlink() or (dest / "bot").is_symlink():
+    if unit.is_symlink() or (az_paths.data(dest) / "bot.env").is_symlink() or (dest / "bot").is_symlink():
         raise ValueError("Проверьте пути настроек бота")
+    text = ""
     if unit.exists():
         text = unit.read_text()
         current = "/run/az-hub-frontend/venv/bin/python -IB /run/az-hub-frontend/bot/awg_bot.py"
         commands = re.findall(r"^ExecStart=(.*)$", text, re.M)
         if commands not in ([current], ["/usr/bin/env AZ_HUB_BOT_ISOLATED=1 " + current]) and not legacy_service(dest, text):
             raise ValueError("Нестандартная служба бота. Проверьте ExecStart")
-    return runtime.deployment(dest, units, edits, python or runtime.prepare(dest))
+    # Inspect the old generation before deployment can recreate a missing tree.
+    retired = dest.parts[-2:] == ("opt", "antizapret-awg") and not previous_portal(dest, text)
+    result = runtime.deployment(dest, units, edits, python or runtime.prepare(dest))
+    # A release without /my cannot disable an older portal database itself.
+    # Expire the former session before publishing any worker that can read it.
+    if retired:
+        root = dest.parent.parent
+        if (root / "var/lib/az-hub-schedules/client-telegram.db").exists():
+            import az_bot_clients
+            az_bot_clients.pause_after_rollback(root)
+    return result
 
 
 def prepare(dest, units, interactive, branch):
@@ -124,8 +151,9 @@ def prepare(dest, units, interactive, branch):
         marker = dest / (".layer-rev" if (dest / ".layer-rev").is_file() else ".hub-rev")
         installed = marker.read_text().strip() if marker.is_file() else ""
         edits.append((dest / "components.pyz", runpy.run_path(str(builder))["build"](REPO, installed), 0o600))
-    env = dest / "bot.env"
-    state = dest / "install-state.env"
+    import az_paths
+    env = az_paths.data(dest) / "bot.env"
+    state = az_paths.data(dest) / "install-state.env"
     service = unit.read_text()
     config = env.read_text() if env.exists() else ""
     inline = field(service, "Environment=AWG_BOT_TOKEN")
@@ -134,7 +162,8 @@ def prepare(dest, units, interactive, branch):
             raise ValueError("Смешанная настройка бота. Проверьте EnvironmentFile и bot.env")
         config = assign("", "AWG_BOT_TOKEN", inline)
         config = assign(config, "AWG_BOT_ADMINS", field(service, "Environment=AWG_BOT_ADMINS"))
-    elif not re.search(r"(?m)^EnvironmentFile=-?" + re.escape(str(env)) + r"$", service):
+    elif not any(re.search(r"(?m)^EnvironmentFile=-?" + re.escape(str(path)) + r"$", service)
+                 for path in (env, dest / "bot.env")):
         raise ValueError("Нестандартный EnvironmentFile бота. Проверьте " + str(unit))
     current = field(config, "AWG_BOT_ADMINS")
     if not current or not field(config, "AWG_BOT_TOKEN"):
@@ -200,7 +229,8 @@ def install(dest, units, branch):
     edits = bot_files(REPO, dest)
     edits += isolated_files(dest, units, edits, python)
     edits.append((dest / "components.pyz", build(REPO), 0o600))
-    env = dest / "bot.env"
+    import az_paths
+    env = az_paths.data(dest) / "bot.env"
     config = env.read_text() if env.exists() else (REPO / "bot/bot.env.template").read_text()
     for key, value in (("AWG_BOT_TOKEN", token), ("AWG_BOT_ADMINS", admins), ("AWG_VENV_PY", str(python))):
         config = assign(config, key, value)
@@ -253,6 +283,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--remove"]:
         remove(dest, units)
     elif len(sys.argv) == 3 and sys.argv[1] == "--install":
+        import az_paths
+        az_paths.deploy(sys.argv[2])
         install(dest, units, sys.argv[2])
     else:
         sys.exit(2)

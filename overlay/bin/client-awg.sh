@@ -23,6 +23,11 @@ STATE_TOOL="$(dirname "$(readlink -f "$0")")/awg_state.py"
 AWG_DIR="/etc/amnezia/amneziawg"
 STATE_ENV="${AWG_DIR}/obfuscation.env"
 CLIENT_DIR="/opt/antizapret-awg/clients"
+EXPIRY_FILE="/opt/antizapret-awg/expiry.tsv"
+if [ -f "${CLIENT_DIR%/*}/.state-v1" ]; then
+    CLIENT_DIR=/var/lib/az-hub/state/clients
+    EXPIRY_FILE=/var/lib/az-hub/state/expiry.tsv
+fi
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
 EXPORT="${SELF_DIR}/awg-export.py"
 [ -f "$EXPORT" ] || EXPORT="${SELF_DIR}/../bin/awg-export.py"
@@ -217,8 +222,6 @@ next_ip() {
     done
     die "Свободные IP в ${SUBNET}.0/24 закончились"
 }
-
-EXPIRY_FILE="/opt/antizapret-awg/expiry.tsv"
 
 # ── парсинг длительности TTL (30m/2h/7d) → секунды ───────────────────────────
 valid_name() {

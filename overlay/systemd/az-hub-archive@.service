@@ -1,7 +1,7 @@
 # Managed by AZ Hub Telegram
 [Unit]
 Description=AZ Hub backup, schedules and confirmed recovery
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
@@ -25,9 +25,10 @@ ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 # The snapshot locks /etc/az-hub/appearance.lock, also on its first run.
 # Only the legacy AWG restore still applies files in this unit.
-ReadWritePaths=/opt/antizapret-awg /run /var/backups -/etc/az-hub -/etc/amnezia/amneziawg -/etc/openvpn -/root/antizapret/client
+ReadWritePaths=/var/lib/az-hub/state /run /var/backups -/etc/az-hub -/etc/amnezia/amneziawg -/etc/openvpn -/root/antizapret/client
 ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
 ProtectKernelLogs=yes
 ProtectClock=yes

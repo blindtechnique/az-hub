@@ -16,12 +16,13 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE/"bot" if (HERE/"bot").is_dir() else HERE.parents[1]/"bot"))
 import hub_update
 import telegram_store
+import az_paths
 from az_bot_limits import Authorize, Outcome, confirmed, grant
-from az_bot_reader import Payload, features, fields, serve_request, unique_fields
+from az_bot_reader import CODE, Payload, features, fields, serve_request, unique_fields
 
 MAX_REQUEST = 4096
 KINDS = {"awg2", "awg31", "vless", "page", "home"}
-BASE = Path("opt/antizapret-awg")
+BASE = CODE
 HEX = re.compile("[0-9a-f]{64}")
 
 
@@ -59,7 +60,7 @@ def decode(raw: bytes) -> tuple[int, Payload]:
 
 def manager(root: Path, actor: int) -> list[int]:
     """Check both the permanent owner and the exact generation of a delegation."""
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     epoch = grant(root, actor)
     ids = telegram_store.configured_ids(base)
     if not ids or actor not in ids:

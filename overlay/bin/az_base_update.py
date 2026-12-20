@@ -157,7 +157,9 @@ def client_dns(root, resolver, keep):
                 raise Stop("Не удалось сверить подсеть OpenVPN для DNS.") from None
         for value in re.findall(rb"""(?im)^[ \t]*push\s+["']dhcp-option\s+DNS\s+([^"'\s]+)""", data or b""):
             verify(value)
-    for folder in (AZ+"client/wireguard", AZ+"client/amneziawg", "opt/antizapret-awg/clients"):
+    import az_paths
+    clients = az_paths.data(root / "opt/antizapret-awg") / "clients"
+    for folder in (AZ+"client/wireguard", AZ+"client/amneziawg", clients):
         for path in sorted((root/folder).glob("*/*.conf")):
             data, meta = snapshot(path)
             check(data, "Не удалось прочитать профиль WG/AWG для сверки DNS.")
@@ -398,6 +400,7 @@ def guard(root, enable):
     unit = units/WATCH
     link = units/"sysinit.target.wants"/WATCH
     limits = """NoNewPrivileges=yes
+ReadOnlyPaths=-/opt/antizapret-awg
 LimitCORE=0
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
@@ -422,7 +425,8 @@ UMask=0077
 """.encode()
     # A previous release can leave its exact watcher during an interrupted update.
     legacy = definition.replace(limits.encode(), b"")
-    check(read(unit) in (None, definition, legacy), "Найден чужой файл службы восстановления.")
+    previous = definition.replace(b"ReadOnlyPaths=-/opt/antizapret-awg\n", b"")
+    check(read(unit) in (None, definition, previous, legacy), "Найден чужой файл службы восстановления.")
     check(not os.path.lexists(link) or (link.is_symlink() and link.readlink() == unit))
     if enable:
         atomic(root/STATE/"recover.py", Path(__file__).read_bytes())

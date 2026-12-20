@@ -75,7 +75,8 @@ def check(data):
                 require(path.is_file() and unit in host_guard.services() and Path("/sys/class/net", name).exists(),
                         f"Интерфейс {name} или UDP {port} занят")
             details.append(f"{name} · UDP {port}")
-    require(not any((DEST / "clients").glob("*/*-am.conf")), "В AWG появились клиентские конфиги")
+    import az_paths
+    require(not any((az_paths.data(DEST) / "clients").glob("*/*-am.conf")), "В AWG появились клиентские конфиги")
     return details
 
 

@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -832,6 +833,117 @@ class InterruptedUpdate(unittest.TestCase):
 
     def phase(self):
         return json.loads(self.status.read_bytes())["phase"]
+
+    def prepare_legacy_layout(self):
+        code = self.root / "opt/antizapret-awg"
+        code.mkdir(mode=0o700, parents=True)
+        override = patch.object(recovery, "PROGRAM", code)
+        override.start()
+        self.addCleanup(override.stop)
+        self.journal.save(awg=False, step="tools")
+        for name, value in (("stats.db", b"first sample"), ("bot.env", b"owner=42"),
+                            (".hub-channel", b"main"), ("client-registry.json", b"private")):
+            recovery.atomic(code / name, value)
+        paths = page.management.az_paths
+        self.assertNotEqual(paths.PROGRAM, code)
+        return code, paths
+
+    def test_standalone_layout_recovers_from_frozen_code_twice(self):
+        code, paths = self.prepare_legacy_layout()
+        script = recovery.ROOT / "recover.py"
+        # The legacy updater replaces pending.json at the next deploy step.
+        old = b"old watchdog"
+        recovery.atomic(script, old)
+        with patch.object(recovery, "LEGACY_WATCHDOGS", {recovery.digest(old)}), \
+                patch.object(paths, "_active", return_value={"awg-bot.service", "awg-stats.timer"}):
+            recovery.prepare_layout(paths)
+        state = paths.activate(code)
+        original = code / "az_paths.py"
+        recovery.atomic(original, b"old tool")
+        changes = {original: (b"raise AssertionError('untrusted')", 0o755),
+                   state / ".hub-channel": (b"alpha", 0o600)}
+        self.journal.stage_files(changes, standalone=True, timer=["enabled", "active"], links={})
+        for path, target in changes.items():
+            recovery.atomic(path, *target)
+        recovery.atomic(state / "stats.db", b"more traffic")
+        recovery.atomic(state / "stats.db-wal", b"latest traffic")
+        recovery.atomic(state / "az_paths.py", b"raise AssertionError('untrusted')")
+        # Use the actual frozen file. No modules from the installation and no
+        # commands targeting host services are needed, even for the second cut.
+        main = runpy.run_path(str(script))["main"]
+        service = Mock(side_effect=KeyboardInterrupt)
+        with patch.dict(main.__globals__, PROGRAM=code, ROOT=recovery.ROOT, LOCK=recovery.LOCK,
+                        run=service, stop_watch=Mock()):
+            with self.assertRaises(KeyboardInterrupt):
+                main(True)
+            self.assertEqual(service.call_args.args, ("systemctl", "daemon-reload"))
+            self.assertTrue(recovery.pending())
+            self.assertEqual(paths.data(code), code)
+            service.side_effect = None
+            main(True)
+        starts = [c.args for c in service.call_args_list if c.args[1] in ("start", "restart")]
+        self.assertEqual(starts, [("systemctl", "start", "awg-bot.service", "awg-stats.timer")])
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse(recovery.pending())
+        self.assertEqual(original.read_bytes(), b"old tool")
+        self.assertEqual((code / ".hub-channel").read_bytes(), b"main")
+        self.assertEqual((code / "bot.env").read_bytes(), b"owner=42")
+        self.assertEqual((code / "client-registry.json").read_bytes(), b"private")
+        self.assertEqual((code / "stats.db").read_bytes(), b"more traffic")
+        self.assertEqual((code / "stats.db-wal").read_bytes(), b"latest traffic")
+        self.assertEqual([p.name for p in state.iterdir()], ["az_paths.py"])
+
+    def test_standalone_partial_layout_transfer_before_deploy(self):
+        code, paths = self.prepare_legacy_layout()
+        self.journal.save(status=str(code / ".console-update.json"))
+        recovery.prepare_layout(paths)
+        move = paths._move
+
+        def cut(source, target):
+            move(source, target)
+            raise KeyboardInterrupt
+
+        with patch.object(paths, "_move", side_effect=cut), self.assertRaises(KeyboardInterrupt):
+            paths.activate(code)
+        self.assertTrue((code / paths.TRANSFER).is_file())
+        recovery.main(True)
+        self.assertFalse((code / paths.TRANSFER).exists())
+        self.assertEqual(paths.data(code), code)
+        self.assertEqual((code / "stats.db").read_bytes(), b"first sample")
+        self.assertEqual((code / ".hub-channel").read_bytes(), b"main")
+        self.assertEqual(json.loads((code / ".console-update.json").read_bytes())["phase"], "rolled_back")
+
+    def test_committed_standalone_migration_keeps_status_with_live_data(self):
+        code, paths = self.prepare_legacy_layout()
+        self.journal.save(status=str(code / ".console-update.json"))
+        recovery.prepare_layout(paths)
+        state = paths.activate(code)
+        self.journal.save(committed=True)
+        recovery.main(True)
+        self.assertFalse(recovery.pending())
+        self.assertEqual(paths.data(code), state)
+        self.assertEqual((state / "bot.env").read_bytes(), b"owner=42")
+        self.assertFalse((code / ".console-update.json").exists())
+        self.assertEqual(json.loads((state / ".console-update.json").read_bytes())["phase"], "ok")
+
+    def test_standalone_refuses_unknown_watchdog_and_tampered_helper(self):
+        code, paths = self.prepare_legacy_layout()
+        script = recovery.ROOT / "recover.py"
+        original = script.read_bytes()
+        recovery.atomic(script, b"user script")
+        with self.assertRaises(ValueError):
+            recovery.prepare_layout(paths)
+        self.assertEqual(script.read_bytes(), b"user script")
+        recovery.atomic(script, original)
+        recovery.prepare_layout(paths)
+        state = paths.activate(code)
+        frozen, = recovery.ROOT.glob("paths-*.py")
+        recovery.atomic(frozen, b"raise AssertionError('untrusted')")
+        with self.assertRaises(ValueError):
+            recovery.main(True)
+        self.assertEqual(paths.data(code), state)
+        self.assertEqual(self.path.read_bytes(), b"new")
+        self.assertEqual(self.phase(), "recovery_failed")
 
     def test_rollback_without_bot_does_not_start_or_require_it(self):
         self.journal.save(standalone=True, timer=["enabled", "active"], links={}, bot=False)
