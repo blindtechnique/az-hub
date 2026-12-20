@@ -62,7 +62,12 @@ class AppExport(unittest.TestCase):
         self.assertIs(container["xray"]["isThirdPartyConfig"], True)
         expected = copy.deepcopy(source)
         host = source["outbounds"][0]["settings"]["vnext"][0]["address"]
-        self.assertEqual(obj["hostName"], host)
+        stream = source["outbounds"][0]["streamSettings"]
+        if stream["security"] == "tls":
+            self.assertEqual(obj["hostName"].lower(), host.lower())
+            expected["outbounds"][0]["settings"]["vnext"][0]["address"] = obj["hostName"]
+        else:
+            self.assertEqual(obj["hostName"], host)
         if mode == "az":
             self.assertEqual((obj["dns1"], obj["dns2"]), ("172.24.99.1",) * 2)
             direct, = (o for o in expected["outbounds"] if o["tag"] == "direct")
@@ -74,6 +79,27 @@ class AppExport(unittest.TestCase):
         self.assertIn(self.user[mode], str(expected))
         self.assertNotIn(self.user["vpn" if mode == "az" else "az"], str(obj))
         self.assertNotIn(self.c["private"], str(obj))
+
+    def test_android_address_resolution_keeps_tls_name_and_routing(self):
+        for host in ("az.example", "Az.EXAMPLE", "AZ.EXAMPLE"):
+            for mode in ("az", "vpn"):
+                with self.subTest(host=host, mode=mode):
+                    source = m.admin_file(self.c, "alice", "happ", "tls", mode)
+                    proxy = source["outbounds"][0]
+                    proxy["settings"]["vnext"][0]["address"] = host
+                    proxy["streamSettings"]["tlsSettings"]["serverName"] = host
+                    uri = amnezia.export_uri(source, "test")
+                    self.check_key(uri, source, mode)
+                    key = json.loads(zlib.decompress(base64.urlsafe_b64decode(uri[6:]+"===")[4:]))
+                    raw = key["containers"][0]["xray"]["last_config"]
+                    # Android Xray.kt resolves the host and replaces it in the entire JSON.
+                    for ip in ("192.0.2.1", "192.0.2.2"):
+                        resolved = json.loads(raw.replace(key["hostName"], ip))
+                        server = resolved["outbounds"][0]
+                        self.assertEqual(server["settings"]["vnext"][0]["address"], ip)
+                        self.assertEqual(server["streamSettings"], proxy["streamSettings"])
+                        self.assertEqual(resolved.get("dns"), source.get("dns"))
+                        self.assertEqual(resolved.get("routing"), source.get("routing"))
 
     def test_cli_export_preserves_original_json_and_routing(self):
         original = copy.deepcopy(self.c)

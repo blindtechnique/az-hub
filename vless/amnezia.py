@@ -15,7 +15,16 @@ def export_uri(profile: dict, description: str) -> str:
     endpoint, = proxy["settings"]["vnext"]
     # AmneziaVPN's plain JSON importer can mistake the first DNS address
     # for the server. XHTTP TLS also has its own hostname.
-    server = dict(hostName=p.hostname(endpoint["address"]), description=description,
+    host = p.hostname(endpoint["address"])
+    tls = proxy.get("streamSettings", {}).get("tlsSettings", {})
+    if tls.get("serverName") == host:
+        # AmneziaVPN Android 5.1.1.10 (Xray.kt) substitutes hostName with
+        # its resolved IP throughout the JSON, including the TLS serverName.
+        # DNS is case insensitive, the Kotlin substitution is case sensitive.
+        # Keep SNI/HTTP authority intact and let the app resolve the endpoint
+        # on each connection, including after DNS or CDN address changes.
+        host = endpoint["address"] = host.swapcase()
+    server = dict(hostName=host, description=description,
                   defaultContainer="amnezia-xray")
     if "dns" in config or "fakedns" in config or len(config["outbounds"]) != 1:
         direct, = (out for out in config["outbounds"] if out["tag"] == "direct")
