@@ -77,6 +77,17 @@ css = """
 #demoNotice{position:fixed;z-index:5;bottom:18px;left:50%;transform:translateX(-50%);width:min(90vw,460px);background:#193e37;color:white;padding:14px 18px;border-radius:16px;box-shadow:0 6px 24px #0003}
 """
 html = (src / "connect.html").read_text(encoding="utf-8")
+# The stable template still repeats the router download inside the app guide.
+# Keep the dedicated Router screen and its grant, including shared UDP keys.
+if '<details id="keenetic"' in html:
+    for start, end in (
+        ('#keenetic{', '#native h2{'),
+        ('<details id="keenetic"', '<div class="label" id="nativeLabel"'),
+        ("  el('keenetic').open=false", "  el('nativeToggle').setAttribute"),
+        ("   if(openvpn&&page.mode==='az'&&page.file&&", "   el('nativeExpiry').textContent"),
+    ):
+        begin = html.index(start)
+        html = html[:begin] + html[html.index(end, begin):]
 html = html.replace(' nonce="@NONCE@"', '').replace('<title>Подключение VPN</title>',
     '''<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: 'self'; base-uri 'none'; form-action 'none'">
 <link rel="icon" href="assets/az-hub.svg"><title>AZ Hub · Демо страницы подключения</title>''')

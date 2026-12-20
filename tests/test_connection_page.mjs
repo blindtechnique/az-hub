@@ -366,3 +366,31 @@ for(const version of ['3.1','2.0','1.5','3.1']){
   }
 }
 console.log('Pages demo offers variants only for AWG 3.1 and resets the download on switch')
+function checkRouterGuide(nodes, prefix) {
+  for(const platform of ['Android','iOS','Windows','macOS','Linux']){
+    nodes.device.value=platform
+    nodes.device.onchange()
+    for(const [mode,file] of [['AntiZapret','sample.ovpn'],['Полный VPN','full.ovpn']]){
+      nodes.bundle.value=nodes.bundle.children.find(o=>o.text==='OpenVPN · '+mode).value
+      nodes.bundle.onchange()
+      assert.equal(nodes.native.hidden,false)
+      assert.equal(nodes.nativeFiles.children[0].href,prefix+file)
+      assert.equal(nodes.keenetic,undefined)
+      assert.equal(nodes.routerPage.hidden,true)
+      assert.equal(nodes.routerProfiles.children.length,0)
+    }
+    nodes.device.value='router'
+    nodes.device.onchange()
+    nodes.vendor.value='Keenetic / Netcraze'
+    nodes.vendor.onchange()
+    assert.equal(nodes.routerPage.hidden,false)
+    assert.equal(nodes.keeneticGuide.hidden,false)
+    assert.equal(nodes.native.hidden,true)
+    assert.ok(nodes.routerProfiles.children.some(row=>row.children[2].href===prefix+'6'.padStart(64,'0')))
+    nodes.vendor.value='OpenWrt'
+    nodes.vendor.onchange()
+    assert.equal(nodes.keeneticGuide.hidden,true)
+  }
+}
+checkRouterGuide(demo,'https://demo.invalid/az-hub/')
+console.log('OpenVPN setup for Keenetic / Netcraze stays in Router on all five app platforms')
