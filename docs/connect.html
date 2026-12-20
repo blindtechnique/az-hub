@@ -50,8 +50,6 @@ summary{cursor:pointer;font-weight:600;padding:12px 0}
 .router-profile .native-choice::before{width:36px;height:36px;border-radius:10px}
 @media(max-width:450px){.connection .setup:has(#device option[value="router"]:checked){display:grid;grid-template-columns:minmax(0,1fr)}
  .connection .setup:has(#device option[value="router"]:checked) select{width:100%;max-width:none}}
-#keenetic{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0 18px}
-#keenetic summary{cursor:pointer;font-weight:600}
 #native h2{margin:0;font-size:20px}
 #nativeApp .open{margin-bottom:9px}
 #nativeApp:not([hidden])+#nativeFiles .open{margin-top:9px;background:var(--paper);color:inherit;border:1px solid var(--line)}
@@ -199,13 +197,6 @@ header h1{min-width:0}
 <h2 id="nativeTitle"></h2>
 <p id="nativeMode"></p>
 <p id="nativeExpiry"></p>
-<details id="keenetic" hidden>
-<summary data-en="Set up Keenetic / Netcraze">Настроить Keenetic / Netcraze</summary>
-<p data-en="Enable the OpenVPN component. Paste the file contents into the OpenVPN configuration and enable receiving routes from the remote side.">Включите компонент OpenVPN. Скопируйте содержимое файла в «Конфигурация OpenVPN» и включите «Получать маршруты от удалённой стороны».</p>
-<p data-en="Use 1.1.1.1 and 8.8.8.8 as DNS servers on any interface. Check ISP DNS, DNS forwarding and IPv6 settings before connecting.">Укажите DNS 1.1.1.1 и 8.8.8.8 на любом интерфейсе. Проверьте DNS провайдера, транзит запросов и IPv6 перед подключением.</p>
-<p data-en="This copy shares your existing key. Use one device at a time.">У копии тот же ключ. Используйте его только на одном устройстве одновременно.</p>
-<a id="keeneticFile" class="open" download data-en="Keenetic / Netcraze · Download UDP .ovpn">Keenetic / Netcraze · Скачать UDP .ovpn</a>
-</details>
 <div class="label" id="nativeLabel" data-en="Application">Приложение</div>
 <div class="row" id="nativeChoices" role="group" aria-labelledby="nativeLabel"></div>
 <ol class="guide"><li><h3 class="step" data-en="Install the app">Установите приложение</h3>
@@ -699,9 +690,6 @@ SOFTWARE.
   revision++
   el('panel').hidden=true
   el('native').hidden=true
-  el('keenetic').open=false
-  el('keenetic').hidden=true
-  el('keeneticFile').removeAttribute('href')
   el('nativeToggle').setAttribute('aria-expanded','false')
   el('nativeQR').hidden=true
   el('nativeCode').removeAttribute('src')
@@ -722,10 +710,6 @@ SOFTWARE.
    el('nativeTitle').textContent=page.label
    el('nativeMode').textContent=hints()[page.mode]
    const openvpn=page.format==='ovpn'
-   if(openvpn&&page.mode==='az'&&page.file&&/^[a-f0-9]{64}$/.test(page.keenetic)){
-    el('keeneticFile').href=new URL(page.keenetic,'https://demo.invalid/az-hub/').href
-    el('keenetic').hidden=false
-   }
    el('nativeExpiry').textContent=!openvpn&&page.expires&&(!displayedUntil||page.expires<displayedUntil)?tr('Срок подключения · ','Connection expiry · ')+deadline(page.expires):''
    const help=openvpn?tr('Импортируйте файл .ovpn в приложение OpenVPN.','Import the .ovpn file into OpenVPN.'):tr('Импортируйте файл .conf в ','Import the .conf file into ')+(page.format==='wg'?'WireGuard.':'AmneziaWG.')
    el('nativeHelp').textContent=help
