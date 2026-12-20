@@ -7,7 +7,7 @@ const read=name=>readFileSync(new URL('../vless/'+name,import.meta.url),'utf8')
 const html=read('connect.html')
 assert.match(html, /:root\{color-scheme:light;/)
 assert.match(html, /@media\(prefers-color-scheme:dark\)\{:root\{color-scheme:dark;/)
-const scripts=[...html.matchAll(/<script nonce="@NONCE@">([\s\S]*?)<\/script>/g)]
+const scripts=source=>[...source.matchAll(/<script(?: nonce="@NONCE@")?>([\s\S]*?)<\/script>/g)]
   .map(m=>m[1]).join('\n;\n').replace('/*@QR@*/',()=>read('lean-qr.js'))
 class Element {
   children=[]
@@ -30,19 +30,19 @@ class Element {
   removeAttribute(k){delete this[k]}
 }
 const base='https://example.test/az/'
-function render(page,fetch,agent='Android',storage=new Map(),signals={}){
-  const nodes=Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m=>[m[1],new Element()]))
+function render(page,fetch,agent='Android',storage=new Map(),signals={},source=html){
+  const nodes=Object.fromEntries([...source.matchAll(/ id="([^"]+)"/g)].map(m=>[m[1],new Element()]))
   const listeners={}
-  const document={documentElement:{},querySelectorAll:()=>[],getElementById:id=>nodes[id],createElement:()=>new Element(),
+  const document={documentElement:{},querySelector:id=>nodes[id.slice(1)],querySelectorAll:()=>[],getElementById:id=>nodes[id],createElement:()=>new Element(),
     addEventListener:(name,fn)=>{listeners[name]=fn}}
   class Option {constructor(text,value){this.text=text;this.value=value}}
   const observed=[]
-  const script=scripts.replace(/qrLibrary\.generate\((scan|link\.href|text)\)/g,
+  const script=scripts(source).replace(/qrLibrary\.generate\((scan|link\.href|text)\)/g,
     '(observed.push($1),qrLibrary.generate($1))')
   vm.runInNewContext(script.replace('/*@PAGE@*/null',()=>JSON.stringify(page)),
-    {document,Option,URL,TextDecoder,TextEncoder,btoa,fetch,observed,navigator:{userAgent:agent,vibrate:ms=>nodes.pulse=ms,...signals},
+    {document,Option,URL,URLSearchParams,TextDecoder,TextEncoder,btoa,fetch,observed,navigator:{userAgent:agent,vibrate:ms=>nodes.pulse=ms,...signals},
      matchMedia:q=>({matches:agent==='Android'&&q==='(any-pointer: coarse)'}),
-     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},location:{href:base+'grant'}})
+     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},location:{href:base+'grant',hash:''}})
   nodes.observed=observed
   nodes.listeners=listeners
   return nodes
@@ -349,3 +349,20 @@ assert.equal(matrix.firmware.value,'0')
 assert.equal(matrix.vendorOVPN.hidden,true)
 assert.deepEqual(files(),['e'.repeat(64)])
 console.log('Router platform, firmware, authorization and download routing OK')
+
+// Run the actual Pages demo, including its generated profile data.
+const demoHTML=readFileSync(new URL('../docs/connect.html',import.meta.url),'utf8')
+const demo=render(null,null,'Windows',undefined,{},demoHTML)
+for(const version of ['3.1','2.0','1.5','3.1']){
+  demo.bundle.value=demo.bundle.children.find(o=>o.text==='AmneziaWG '+version+' · AntiZapret').value
+  demo.bundle.onchange()
+  assert.equal(demo.variants.hidden,version!=='3.1','Demo variants for AWG '+version)
+  assert.equal(demo.variant.children.length,version==='3.1'?4:1)
+  assert.equal(demo.nativeFiles.children[0].href,'https://demo.invalid/az-hub/awg-'+version+'.conf')
+  if(version==='3.1'){
+    demo.variant.value=demo.variant.children[1].value
+    demo.variant.onchange()
+    assert.match(demo.nativeFiles.children[0].href,/awg-3\.1-quic\.conf$/)
+  }
+}
+console.log('Pages demo offers variants only for AWG 3.1 and resets the download on switch')
