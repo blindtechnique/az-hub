@@ -27,7 +27,7 @@ def run(tool: str, *args: str) -> None:
 
 def check_contracts() -> None:
     run("mypy", "--config-file", "tests/mypy-ipc.ini", *CONTRACTS)
-    for suite in ("vless", "bot_paging", "install_components"):
+    for suite in ("vless", "bot_paging", "install_components", "hub_update"):
         filters = ["-k", "contract_"]
         if suite == "vless":
             for case in ("staged_manager", "settings_confirmation", "restore_review",
@@ -35,6 +35,9 @@ def check_contracts() -> None:
                          "disabled_card", "selective_mode", "mode_hwid", "test_vless_pages_and_telegram_limits",
                          "test_per_client_transport", "test_page_policy_keeps_scopes"):
                 filters.extend(("-k", case))
+        elif suite == "hub_update":
+            # The updater exercises the 1.5.0 watchdog migration in vless/service_files.py.
+            filters = ["Unified.test_legacy_recovery_order_only_for_matching_forward_update"]
         run("coverage", "run", "--branch", "--append", "--include=" + ",".join(CONTRACTS),
             f"tests/test_{suite}.py", *filters)
     for module in CONTRACTS:
