@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import pwd
 import re
-import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -42,6 +41,37 @@ def stage(parent: Path, python: Path) -> Path:
     return python
 
 
+def sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_tree(path: Path) -> None:
+    """Persist file contents before marking a new generation ready for reuse."""
+    for item in path.iterdir():
+        if item.is_symlink():
+            continue  # Persist the link via its parent, never follow it outside the venv.
+        if item.is_dir():
+            sync_tree(item)
+        elif item.is_file():
+            with item.open("rb") as stream:
+                os.fsync(stream.fileno())
+        else:
+            raise ValueError(f"Неожиданный файл в окружении бота {item}")
+    sync_dir(path)
+
+
+def discard_unpublished(target: Path) -> None:
+    # A second interruption during cleanup must leave the canonical name
+    # either marked or absent, never half-deleted.
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        target.rename(Path(tmp) / "unfinished")
+        sync_dir(target.parent)
+
+
 def prepare(dest):
     target = directory(dest)
     parent = target.parent
@@ -53,16 +83,34 @@ def prepare(dest):
     with (parent / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         python = target / "bin/python"
+        marker = target / ".az-hub-building"
+        # A killed pip can leave an importable but incomplete environment.
+        # Rebuild only a directory explicitly marked as unpublished by us.
+        if os.path.lexists(marker):
+            import az_bot_envs
+            if (target.is_symlink() or marker.is_symlink() or not marker.is_file()
+                    or marker.stat().st_uid != os.geteuid() or marker.stat().st_size
+                    or target.name in az_bot_envs.pinned(parent, az_bot_envs.UNIT, az_bot_envs.BACKUPS)):
+                raise ValueError(f"Проверьте незавершённое окружение бота {target}")
+            discard_unpublished(target)
         if target.exists():
             if not smoke(python):
                 raise ValueError("Повреждено окружение бота. Проверьте " + str(target))
             return stage(parent, python)
         # The final path is persisted in the unit only after all checks pass.
         # Build at that path so pip entry point shebangs remain valid.
-        target.mkdir(mode=0o755)
-        target.chmod(0o755)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            tree = Path(tmp) / "runtime"
+            tree.mkdir()
+            tree.chmod(0o755)
+            (tree / marker.name).touch(mode=0o600)
+            sync_dir(tree)
+            tree.rename(target)
+            sync_dir(parent)
         try:
-            sp.run([sys.executable, "-Im", "venv", target], check=True, stdout=sys.stderr, umask=0o022)
+            # Keep the install lock until any surviving writer has exited.
+            build = dict(check=True, stdout=sys.stderr, umask=0o022, pass_fds=(lock.fileno(),))
+            sp.run([sys.executable, "-Im", "venv", target], **build)
             flags = ["--disable-pip-version-check", "--no-input", "--require-hashes",
                      "--only-binary=:all:", "--timeout", "20", "--retries", "2"]
             wheels = os.environ.get("AZ_BOT_WHEELS")
@@ -70,14 +118,16 @@ def prepare(dest):
                 if not Path(wheels).is_absolute() or not Path(wheels).is_dir():
                     raise ValueError("AZ_BOT_WHEELS должен указывать на локальный каталог")
                 flags.extend(["--no-index", "--find-links", wheels])
-            sp.run([python, "-Im", "pip", "install", "-q", *flags, "-r", LOCK],
-                   check=True, stdout=sys.stderr, timeout=300, umask=0o022)
+            sp.run([python, "-Im", "pip", "install", "-q", *flags, "-r", LOCK], timeout=300, **build)
             sp.run([python, "-Im", "pip", "check"], check=True, stdout=sys.stderr, timeout=30)
             if not smoke(python):
                 raise ValueError("Проверка модулей бота не пройдена")
+            sync_tree(target)
+            marker.unlink()
+            sync_dir(target)
             return stage(parent, python)
         except BaseException:
-            shutil.rmtree(target)
+            discard_unpublished(target)
             raise
 
 
@@ -136,9 +186,13 @@ def verify_frontend(dest: Path, edits, proc: Path = Path("/proc")) -> None:
     if plan:
         import az_bot_envs
         try:
-            az_bot_envs.verified(parent, *plan, pid)
-        except OSError:
-            print("Не удалось записать результат проверки bot-envs", file=sys.stderr)
+            az_bot_envs.active(parent, plan[0].decode(), tree)
+            if main_pid() != pid:
+                raise ValueError("Во время проверки окружения Telegram-бот перезапустился")
+            try:
+                az_bot_envs.verified(parent, *plan, pid)
+            except OSError:
+                print("Не удалось записать результат проверки bot-envs", file=sys.stderr)
         finally:
             guard = _staged.pop(parent, None)
             if guard:
@@ -162,7 +216,9 @@ def frontend(dest, edits):
             for path, data in files.items():
                 (tree / path).write_bytes(data)
                 (tree / path).chmod(0o644)
+            sync_tree(tree)
             tree.rename(target)
+            sync_dir(target.parent)
     if (target.is_symlink() or any(p.is_symlink() or p.stat().st_mode & 0o022 for p in target.rglob("*"))
             or any((target / p).read_bytes() != data for p, data in files.items())):
         raise ValueError(f"Повреждены модули бота в {target}")
@@ -208,6 +264,7 @@ def deployment(dest, units, edits, python):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         print(prepare(Path(sys.argv[1])))
     except (ValueError, OSError, sp.SubprocessError) as exc:

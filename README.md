@@ -41,6 +41,24 @@ git clone --branch main --single-branch https://github.com/blindtechnique/az-hub
 cd /root/az-hub && bash install.sh
 ```
 
+<details>
+<summary>Установить конкретный выпуск v1.5.0 поверх штатного AntiZapret</summary>
+
+Для первой установки выполните этот блок вместо предыдущего. Нужен новый каталог. При несовпадении коммита мастер не запустится.
+
+```bash
+apt-get update && apt-get install -y git &&
+git clone --depth 1 --branch v1.5.0 --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-1.5.0 &&
+cd /root/az-hub-1.5.0 &&
+test "$(git rev-parse HEAD)" = a493b501f5ed9fb7302860455828fb905925bc06 &&
+git switch -c main &&
+bash install.sh
+```
+
+В установщике v1.5.0 канал определяется по имени ветки. Команда `git switch -c main` создаёт локальную ветку на проверенном коммите тега. Установится именно v1.5.0, а в дальнейшем AZ Hub предложит обновление только до опубликованных стабильных выпусков.
+
+</details>
+
 ### 2. Чистый VPS
 
 Используйте отдельный VPS. Штатный установщик AntiZapret меняет пакеты и правила сети, отключает IPv6 и может автоматически перезагрузить VPS. Убедитесь, что доступны SSH по IPv4 и консоль хостера. Команда установит Git и Python, скачает AZ Hub и проверит сервер без изменения сетевых настроек.

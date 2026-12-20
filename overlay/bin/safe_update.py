@@ -2,12 +2,14 @@
 """Unattended update of an existing installation. Keep the verified archive on failure."""
 import fcntl
 import hashlib
+import importlib.util
 import json
 import time
 import os
 from pathlib import Path
 import subprocess
 import signal
+import stat
 import shutil
 from contextlib import contextmanager
 import sys
@@ -59,15 +61,22 @@ def files(root):
     return {p.relative_to(root): hashlib.sha256(p.read_bytes()).digest() for p in root.rglob("*") if p.is_file()}
 
 
-def verify_profiles(stage):
-    # Adding/removing the doctor's temporary peer can change blank lines.
+def verify_profiles(stage, *, after_legacy_probe=False):
+    separators = []
     for saved in (stage / "amneziawg").iterdir():
         current = ETC / saved.name
         old, new = saved.read_bytes(), current.read_bytes()
         if saved.suffix == ".conf":
+            # Rollback runs the restored client tool. Older versions remove
+            # the temporary peer but leave its leading LF under our lock.
+            if after_legacy_probe and new == old + b"\n":
+                separators.append((current, old))
             old, new = ([line for line in data.splitlines() if line.strip()] for data in (old, new))
         check(old == new, f"Изменился файл {current}")
     check(files(stage / archive.CLIENTS) == files(DEST / "clients"), "Изменились файлы клиентов")
+    for path, original in separators:
+        check(not path.is_symlink() and path.read_bytes() == original + b"\n", f"Изменился файл {path}")
+        archive.atomic(path, original)
 
 
 def verify_saved(stage, bot_active):
@@ -143,10 +152,13 @@ def sync_dir(folder):
         os.close(fd)
 
 
-def recovery_units():
+def recovery_units(*, legacy=False):
+    # A queued boot sync needs the public AWG lock to reserve its subnets.
+    # Only order existing jobs. AWG-only hosts must not start VLESS.
+    sync = " az-vless-sync.service" if rollback.AZ and not legacy else ""
     service = f"""[Unit]
 Description=Recover interrupted {PROJECT_ID} update
-After=network-online.target
+After=network-online.target{sync}
 Wants=network-online.target
 ConditionPathExists={JOURNAL}/pending.json
 ConditionPathExists=!{JOURNAL}/manual
@@ -183,6 +195,114 @@ WantedBy=timers.target
     return service, timer
 
 
+def legacy_https_drop(units):
+    return (units / "nginx.service.d/az-hub-update-https.conf",
+            f"[Service]\nExecStartPre=-/usr/bin/python3 -IB {JOURNAL}/https_socket.py --pending\n".encode())
+
+
+def https_guard_module():
+    # Recovery runs from the frozen journal, without access to the checkout.
+    path = (JOURNAL / "https_socket.py" if BIN == JOURNAL / "bin"
+            else BIN.parents[1] / "vless/https_socket.py")
+    spec = importlib.util.spec_from_file_location("https_socket", path)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return guard
+
+
+def managed_https(guard):
+    private = guard.PRIVATE
+    for path, mode in ((private, 0o700), (private / "web", 0o755)):
+        st = path.lstat()
+        check(path.resolve() == path and stat.S_ISDIR(st.st_mode) and not st.st_uid
+              and stat.S_IMODE(st.st_mode) == mode, f"Проверьте каталог {path}")
+    listener = private / "web/https.sock"
+    st = listener.lstat()
+    check(stat.S_ISSOCK(st.st_mode) and not st.st_uid and st.st_nlink == 1, f"Проверьте сокет {listener}")
+    # The boot helper imports the installed site's renderer. Keep its search
+    # path separate from AWG imports, in particular during rollback.
+    original = sys.path.copy()
+    try:
+        check(guard.managed_site(), "Проверьте конфигурацию общего HTTPS")
+    finally:
+        sys.path[:] = original
+
+
+def legacy_https_guard(protected=None):
+    """Cover standalone --safe-update on a shared 443 predating the VLESS boot guard."""
+    if not rollback.AZ:
+        return
+    drop, body = legacy_https_drop(rollback.SYSTEM)
+    directory = drop.parent
+    helper = JOURNAL / "https_socket.py"
+    if protected is not None:
+        if ("tcp 0.0.0.0:443" not in (protected.get("entry") or ()) or "nginx.service" not in protected["units"]):
+            return
+        guard = https_guard_module()
+        if not os.path.lexists(guard.PRIVATE / "web/https.sock"):
+            return
+        managed_https(guard)
+        directory.mkdir(mode=0o755, exist_ok=True)
+    if not directory.exists() or (protected is None and not os.path.lexists(drop)):
+        return
+    st = directory.lstat()
+    check(directory.resolve() == directory and stat.S_ISDIR(st.st_mode) and not st.st_uid and not st.st_mode & 0o022,
+          f"Проверьте каталог {directory}")
+    if os.path.lexists(drop):
+        st = drop.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o022 or drop.read_bytes() != body:
+            check(protected is None, f"Уже существует чужой файл {drop}")
+            return
+        if protected is None:
+            drop.unlink()
+            sync_dir(directory)
+    if protected is not None:
+        missing = []
+        for path, data, _ in guard.artifacts(rollback.SYSTEM):
+            if not os.path.lexists(path):
+                missing.append(path.name)
+            else:
+                check(guard.matches(path, data), f"Уже существует чужой файл {path}")
+        if not missing:
+            return
+        archive.atomic(helper, (BIN.parents[1] / "vless/https_socket.py").read_bytes())
+        sync_dir(JOURNAL)
+        archive.atomic(drop, body)
+        drop.chmod(0o644)
+        sync_dir(directory)
+        return missing
+
+
+def publish_https_guard():
+    """Keep the pending guard live until both permanent files are durable."""
+    guard = https_guard_module()
+    managed_https(guard)
+
+    def write(path, data, mode):
+        archive.atomic(path, data)
+        path.chmod(mode)
+        sync_dir(path.parent)
+
+    if guard.install(rollback.SYSTEM, write):
+        run("systemctl", "daemon-reload")
+
+
+def rollback_https_guard(missing):
+    guard = https_guard_module()
+    for path, data, _ in reversed(guard.artifacts(rollback.SYSTEM)):
+        if path.name in missing and os.path.lexists(path) and guard.matches(path, data):
+            path.unlink()
+            sync_dir(path.parent)
+
+
+def sync_recovery_timer():
+    # systemctl may create or remove the wants directory along with the link.
+    wants = rollback.SYSTEM / "timers.target.wants"
+    if wants.is_dir():
+        sync_dir(wants)
+    sync_dir(rollback.SYSTEM)
+
+
 def arm(target, before, protected, *, server_key=False):
     # Freeze the *local* recovery code. Never execute scripts supplied by an imported archive.
     for directory in (BIN, BIN.parent / "obfuscation"):
@@ -203,21 +323,33 @@ def arm(target, before, protected, *, server_key=False):
               f"Уже существует чужой файл {path}")
         archive.atomic(path, content.encode())
         path.chmod(0o644)  # Public systemd definitions contain no credentials.
+    missing = legacy_https_guard(protected)
     run("systemctl", "daemon-reload")
     (JOURNAL / "manual").unlink(missing_ok=True)
     data = dict(archive=str(target), digest=digest(target), before=before, protected=protected, server_key=server_key,
+                https_missing=missing,
                 lock=os.readlink(f"/proc/self/fd/{public_fd}"),
                 original=sorted(p.name for p in ETC.iterdir()),
                 result=os.environ.get("AWG_UPDATE_RESULT"))
     with target.open("rb") as f:
         os.fsync(f.fileno())
     sync_dir(target.parent)
+    # Both the backup folder and the journal can be new. Persist their
+    # directory entries and the boot-time recovery path before arming.
+    sync_dir(target.parent.parent)
+    sync_dir(JOURNAL.parent)
     run("systemctl", "enable", "--now", WATCH + ".timer")
+    sync_recovery_timer()
     archive.atomic(JOURNAL / "pending.json", json.dumps(data).encode())
     sync_dir(JOURNAL)
+    return missing
 
 
 def finish(committed=False):
+    if not committed:
+        missing = json.loads((JOURNAL / "pending.json").read_text()).get("https_missing")
+        if missing:
+            rollback_https_guard(missing)
     if committed and os.environ.get("AWG_UPDATE_RESULT", "").startswith("/var/lib/az-hub/update/awg-"):
         # One durable commit point shared with the outer coordinator, even
         # when power fails before the optional bot receipt can be written.
@@ -227,8 +359,13 @@ def finish(committed=False):
     (JOURNAL / "manual").unlink(missing_ok=True)
     sync_dir(JOURNAL)
     try:
+        legacy_https_guard()
+    except (OSError, RuntimeError) as exc:
+        print(f"Проверьте временную настройку nginx — {exc}", file=sys.stderr)
+    try:
         run("systemctl", "disable", "--now", WATCH + ".timer")
-    except (OSError, subprocess.CalledProcessError):
+        sync_recovery_timer()
+    except (OSError, RuntimeError, subprocess.CalledProcessError):
         print(f"Отключите {WATCH}.timer вручную. Завершённая операция не повторится.", file=sys.stderr)
 
 
@@ -336,7 +473,7 @@ def recover(stage, target, entries, before, services, cause, protected):
     try:
         # Older installed doctors may return 0 on errors or lack --strict.
         run("bash", BIN / "awg-doctor.sh", "--deep", "--strict", env=dict(os.environ, AWG_DOCTOR_AWG_ONLY="1"))
-        verify_profiles(stage)
+        verify_profiles(stage, after_legacy_probe=True)
         expire(stage, services, entries, live=True)
         check_live(services)
         verify_profiles(stage)
@@ -364,6 +501,9 @@ def update(repo, folder):
     revision = git("rev-parse", "HEAD")
     short = git("rev-parse", "--short=12", "HEAD")
     branch = git("branch", "--show-current")
+    if not branch and rollback.AZ:
+        from component_bundle import checkout_channel
+        branch = checkout_channel(repo)
     check(branch and branch == os.environ.get("AWG_REPO_BRANCH", branch), "Проверьте ветку Git")
     check((ETC / "services.env").is_file() and DEST.is_dir(), "Сначала установите AWG")
     check(not any((ETC / name).exists() for name in (".restore-in-progress", ".migrate-in-progress")),
@@ -394,7 +534,7 @@ def update(repo, folder):
         entries = rollback.load(stage, DEST)
         before = rollback.status(services, active, bot_active)
         protected = host_guard.snapshot()
-        arm(target, before, protected, server_key=server_key)
+        missing = arm(target, before, protected, server_key=server_key)
         try:
             checkpoint()
             expire(stage, services, entries, live=True)
@@ -419,6 +559,9 @@ def update(repo, folder):
             archive.exports(DEST / "clients", DEST, "--migrate-tree")
             host_guard.verify(protected)
             checkpoint()
+            if missing:
+                publish_https_guard()
+                checkpoint()
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc, protected)
     finish(committed=True)

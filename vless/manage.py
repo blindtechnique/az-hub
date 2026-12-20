@@ -65,7 +65,7 @@ XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "management_cli.py", "management_plan.py", "service_files.py", "restore_policy.py", "access_policy.py", "subscription_links.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
          "android_profile.py", "singbox.py", "options.py", "disconnect.py", "setup_vless.py", "online.py", "entry.py",
-         "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py")
+         "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "https_socket.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -79,8 +79,8 @@ def system(*args):
     return net.run("systemctl", *args)
 
 
-def live(name):
-    return subprocess.run(["systemctl", "is-active", "--quiet", name]).returncode == 0
+def live(name, *, timeout=None):
+    return subprocess.run(["systemctl", "is-active", "--quiet", name], timeout=timeout).returncode == 0
 
 
 def read():
@@ -148,6 +148,7 @@ def stage(binary, digest):
     for f, data in files.items():
         write(release / f, data, 0o755 if f in ("manage.py", "xray", "client-check") else 0o644)
     release.chmod(0o755)
+    durable(release)
     net.run(release / "xray", "version")
     return release
 
@@ -307,20 +308,29 @@ def build(c, nets, binary, verify=True):
             ETC / "resolv.conf": b"nameserver 127.0.0.1\n"}
 
 
-def ready():
-    for _ in range(20):
+def ready(timeout=5.0):
+    """Wait for a live Stats API, including probe execution in the deadline."""
+    deadline = time.monotonic() + timeout
+    while (left := deadline - time.monotonic()) > 0:
         try:
-            if live(CORE):
-                return counters()
-        except ValueError:
+            if live(CORE, timeout=min(1.0, left)):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                result = counters(timeout=min(2.0, left))
+                if time.monotonic() <= deadline:
+                    return result
+                break
+        except (ValueError, subprocess.TimeoutExpired):
             pass
-        time.sleep(.25)
+        if (left := deadline - time.monotonic()) > 0:
+            time.sleep(min(.25, left))
     raise ValueError("Xray не ответил на локальный Stats API")
 
 
-def api(command, *args, data=None):
+def api(command, *args, data=None, timeout=30):
     return net.run("ip", "netns", "exec", net.NS, XR, "api", command,
-                   "--server=127.0.0.1:10085", *args, data=data)
+                   "--server=127.0.0.1:10085", *args, data=data, timeout=timeout)
 
 
 def accounts(server, tag=p.INBOUND):
@@ -364,8 +374,8 @@ def reconcile(server):
         p.require(running_accounts(tag) == wanted, f"Xray не подтвердил состав клиентов на входе {tag}")
 
 
-def counters():
-    raw = api("statsquery")
+def counters(*, timeout=30):
+    raw = api("statsquery", timeout=timeout)
     return {r["name"]: int(r.get("value", 0)) for r in json.loads(raw).get("stat") or []}
 
 
@@ -426,7 +436,8 @@ def record_traffic(c, retiring=False):
     raw = json.loads(query("ip", "netns", "exec", net.NS, XR, "api", "statsquery",
                            "--server=127.0.0.1:10085"))
     p.require(invocation() == run, "Xray перезапустился во время опроса")
-    snapshot = traffic_snapshot(c, run, {r["name"]: int(r.get("value", 0)) for r in raw.get("stat") or []})
+    values = {r["name"]: int(r.get("value", 0)) for r in raw.get("stat") or []}
+    snapshot = traffic_snapshot(c, run, values)
     if retiring:
         for user in snapshot["users"].values():
             user["active"] = False
@@ -434,13 +445,14 @@ def record_traffic(c, retiring=False):
                             capture_output=True, timeout=4)
     p.require(result.returncode == 0 and result.stdout.strip() == b"saved",
               "Не удалось сохранить статистику VLESS. Проверьте версию слоя AWG и доступ к базе")
+    return run, values
 
 
 def checkpoint_traffic(c, retiring=False):
     if c is None or not STATS.is_file():
         return
     try:
-        record_traffic(c, retiring)
+        return record_traffic(c, retiring)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         # Accounting must never prevent expiry, rollback or a service restart.
         print("Пропущен снимок статистики VLESS", file=sys.stderr)
@@ -663,7 +675,9 @@ def activate(c, rebuild=False):
         net.down()
         system("start", NETWORK)
     system("restart", CORE)
-    ready()
+    # Type=simple reports active before the first gRPC request can succeed.
+    # Extend only cold activation and rollback, never repeat the restart here.
+    ready(timeout=20.0)
     # Rollback to an older release can legitimately restore a unit without DNS.
     if installed(units.DNS):
         p.require(live(units.DNS), "Не запустился DNS внутри сети VLESS")
@@ -714,14 +728,25 @@ def project_access(c, path=None):
     access.project_access(c, path)
 
 
-def apply(c, release=None, fresh=False, recovering=False, periodic=False):
+def switch_release(release):
+    point(CURRENT, release)
+    # We hold the VLESS lock. A legacy timer worker may have imported the
+    # previous release and be waiting for this lock. It cannot safely render
+    # the new configuration. Leave the timer itself armed for crash recovery.
+    if installed("az-vless-sync.service"):
+        system("stop", "az-vless-sync.service")
+
+
+def apply(c, release=None, fresh=False, recovering=False, periodic=False, *, resuming_install=False):
     old = None if fresh or recovering else read()
     project_access(c)
-    if not fresh and not recovering:
+    sample = None
+    if old and any("quota" in u for cfg in (c, old) for u in cfg["users"].values()):
         # Also checkpoint before a planned Xray restart. A missed sample must
         # not prevent revocation or recovery of other accounts.
         try:
-            collect_quotas(c)
+            sample = quota_sample()
+            access.collect_quotas(c, lambda: sample)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             print("Пропущен опрос лимитов VLESS. Повтор при следующей синхронизации.", file=sys.stderr)
     if any("quota" in u for u in c["users"].values()):
@@ -750,7 +775,8 @@ def apply(c, release=None, fresh=False, recovering=False, periodic=False):
         # live. Persist the new ACL before doing any fallible network work.
         write(pending, encode(c))
     try:
-        _apply(c, old, release, fresh, recovering, periodic, revoking, pending)
+        _apply(c, old, release, fresh, recovering, periodic, revoking, pending,
+               resuming_install=resuming_install, sample=sample)
     except BaseException:
         if revoking or recovering:
             # Never report or leave a failed withdrawal as a successful grant.
@@ -808,7 +834,36 @@ def _refresh_live(c, old, files, changed, target, pending, binary, *, periodic, 
             write(FEED, files[FEED])
 
 
-def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
+def _rollback_usage(old, samples, before, changed, nets):
+    # Replay verified counters against the original cursors. The failed
+    # request may have reset, raised or even removed an individual quota.
+    if not any("quota" in u for u in old["users"].values()):
+        return
+    active = {name for name, u in old["users"].items() if p.active(u)}
+    for sample in samples:
+        if sample is not None:
+            try:
+                access.collect_quotas(old, lambda sample=sample: sample)
+            except (ValueError, KeyError, TypeError):
+                # Bad counters must not strand the failed configuration.
+                print("Пропущен некорректный снимок лимитов при откате VLESS.", file=sys.stderr)
+    if encode(old) == before[STATE]:
+        return
+    restored = {STATE: encode(old)}
+    paths = [STATE]
+    if "transit" in old:
+        restored = build(old, nets, XR, verify=False)
+        paths.append(FEED)
+        if any(not p.active(old["users"][name]) for name in active):
+            # A failed increase must not reopen an exhausted account.
+            paths.append(SERVER)
+    for path in paths:
+        before[path] = restored[path]
+        if path not in changed:
+            changed.append(path)
+
+
+def _apply(c, old, release, fresh, recovering, periodic, revoking, pending, *, resuming_install=False, sample=None):
     nets = net.discover(c, check_port=fresh or (not recovering and set(p.public_ports(c)) - set(p.public_ports(old))))
     binary = (release or CURRENT) / "xray"
     files = build(c, nets, binary, verify=not periodic)
@@ -824,7 +879,12 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     before = {path: path.read_bytes() if path.exists() else None for path in files}
     changed = [path for path in files if files[path] != before[path]]
     previous = CURRENT.readlink() if CURRENT.is_symlink() else None
-    if fresh:
+    if resuming_install:
+        # A previous attempt can only have published these exact files.
+        p.require(fresh and not any(net.present()) and
+                  all(not path.is_symlink() and (before[path] is None or before[path] == files[path])
+                      for path in files if path != site), "Проверьте файлы прерванной установки VLESS")
+    elif fresh:
         p.require(not any(path.exists() or path.is_symlink() for path in files if path not in (STATE, site))
                   and not CTL.exists() and not CTL.is_symlink()
                   and not previous and not any(net.present()), "Уже есть файлы или сеть VLESS")
@@ -833,6 +893,10 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
                   "Повреждена установка VLESS")
     if fresh or release or recovering or switching or UNIT / PROXY in changed:
         subscription_port.prepare_private()
+        if c.get("shared_443"):
+            import https_socket
+            if https_socket.install(UNIT, write):
+                system("daemon-reload")
     if switching and old and not recovering and c.get("shared_443") == "only":
         subscription_port.verify_switch(old)
     if (switching and old and not release and not recovering and not revoking
@@ -858,9 +922,11 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
     # Record intent before publishing any file. A killed writer leaves the
     # desired state available to sync. A revocation is never rolled back.
     write(pending, encode(c))
+    samples = [sample]
+    activated = False
     try:
         if not fresh:
-            checkpoint_traffic(old)
+            samples.append(checkpoint_traffic(old))
             # During first sync keep requests already queued by systemd. The
             # worker cannot read any credentials until pending.json is gone.
             waiting = (periodic and bool(c["base"]) and guarded_feed()
@@ -869,14 +935,18 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
             if release:
                 system("stop", NETWORK)
         if release:
-            point(CURRENT, release)
+            if fresh:
+                point(CURRENT, release)
+            else:
+                switch_release(release)
         if fresh:
             point(CTL, CURRENT / "manage.py")
         service_files.publish(changed, files, mode=file_mode, write=write)
-        if site in changed or (recovering and site in files):
+        if site in changed or ((recovering or resuming_install) and site in files):
             subscription_port.reload_site()
         activate(c, rebuild=bool(release))
-        if site in changed and c.get("tls_port"):
+        activated = True
+        if (site in changed or resuming_install) and c.get("tls_port"):
             if switching or c.get("shared_443"):
                 subscription_port.verify_switch(c)
             else:
@@ -885,9 +955,11 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
         durable(pending)
         checkpoint_traffic(c)
     except BaseException:
+        if activated and old and not revoking:
+            samples.append(checkpoint_traffic(c))
         with contextlib.suppress(Exception):
             close_access()
-        if recovering or revoking:
+        if recovering or revoking or resuming_install:
             raise
         if fresh:
             with contextlib.suppress(Exception):
@@ -896,6 +968,9 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
             with contextlib.suppress(Exception):
                 system("stop", NETWORK)
                 net.down()
+        if old:
+            _rollback_usage(old, samples, before, changed, nets)
+            write(pending, encode(old))
         service_files.publish(changed, before, mode=file_mode, write=write, rollback=True)
         if release:
             point(CURRENT, previous)
@@ -910,7 +985,6 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
             release_reservation()
             system("daemon-reload")
         else:
-            write(pending, encode(old))
             # Pre-transit releases cannot safely reopen with the old topology.
             if "transit" in old:
                 activate(old, rebuild=bool(release))
@@ -923,11 +997,14 @@ def _apply(c, old, release, fresh, recovering, periodic, revoking, pending):
 
 
 def remove(c):
+    import https_socket
     import page_style
     check_dns_unit()
     p.require(not c.get("shared_443"), "Сначала отключите общий HTTPS 443")
     page_style.check_shared({})
     p.require(CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py", "Чужой az-vless")
+    # Read the installed helper while the current release link still exists.
+    nginx_files = https_socket.artifacts(UNIT)
     if c.get("tls_port"):
         original, updated = subscription_port.transport(dict(c, tls_port=0))
         write(subscription_port.SITE, updated, 0o644)
@@ -952,8 +1029,12 @@ def remove(c):
     CTL.unlink()
     point(CURRENT, None)
     release_reservation()
-    for path in (SERVER, FEED, ETC / "resolv.conf", ETC / "active.json", ETC / "pending.json"):
+    for path in (SERVER, FEED, ETC / "resolv.conf", ETC / "active.json", ETC / "pending.json", ETC / ".initial.json"):
         path.unlink(missing_ok=True)
+    for path, data, _ in reversed(nginx_files):
+        if os.path.lexists(path) and https_socket.matches(path, data):
+            path.unlink()
+            durable(path)
     system("daemon-reload")
     print("VLESS отключён. Сохранены закрытое состояние и версии модуля. Для возврата используйте install --restore.")
 
@@ -1115,8 +1196,56 @@ def settings(c, a):
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
+def resume_install(a, marker, pending):
+    """Continue only an unstarted, client-free first installation of this checkout."""
+    message = "Проверьте прерванную установку VLESS и повторите исходную команду"
+    p.require(not a.restore and not ETC.is_symlink() and not ETC.stat().st_mode & 0o077
+              and not marker.is_symlink() and marker.is_file()
+              and not pending.is_symlink() and pending.is_file() and not os.path.lexists(ETC / "active.json"), message)
+    record = json.loads(marker.read_bytes())
+    raw = pending.read_bytes()
+    p.require(record["args"] == install_request(a) and record["sha"] == hashlib.sha256(raw).hexdigest(), message)
+    c = json.loads(raw)
+    p.validate(c)
+    release = Path(record["release"])
+    p.require(not c["users"] and release.parent == CURRENT.parent and release.name.startswith("release-")
+              and not release.is_symlink() and release.is_dir()
+              and (not os.path.lexists(CURRENT) or CURRENT.is_symlink() and CURRENT.readlink() == release)
+              and (not os.path.lexists(CTL) or CTL.is_symlink() and CTL.readlink() == CURRENT / "manage.py"), message)
+    binary = release / "xray"
+    p.require(not binary.is_symlink() and hashlib.sha256(binary.read_bytes()).hexdigest() == record["binary"]
+              and all(not (release / f).is_symlink() and (release / f).read_bytes() == (SRC / f).read_bytes()
+                      for f in FILES), message)
+    validator = release / "client-check"
+    stamp = release / "disconnect.sha256"
+    if record["binary"] == disconnect.BINARY:
+        p.require(not validator.is_symlink() and not stamp.is_symlink()
+                  and hashlib.sha256(validator.read_bytes()).hexdigest() == disconnect.CLIENT
+                  and stamp.read_bytes() == (disconnect.BINARY + "\n").encode(), message)
+    else:
+        p.require(not os.path.lexists(validator) and not os.path.lexists(stamp), message)
+    if a.plan:
+        report = {"resume": True}
+        net.discover(c, check_port=True, report=report)
+        management_plan.describe(c, a, report)
+        print(json.dumps(report))
+        return
+    check_install_role()
+    apply(c, release, fresh=True, resuming_install=True)
+    marker.unlink(missing_ok=True)
+
+
+def install_request(a):
+    return hashlib.sha256(encode({k: v for k, v in vars(a).items() if k != "plan"})).hexdigest()
+
+
 def install(a: argparse.Namespace) -> None:
+    marker = ETC / ".initial.json"
+    pending = ETC / "pending.json"
+    if os.path.lexists(pending) and not a.restore:
+        return resume_install(a, marker, pending)
     p.require(not CURRENT.exists() and (not STATE.exists() or a.restore), "Уже есть состояние VLESS")
+    request = None if a.restore else install_request(a)
     c = management_plan.installation(a)
     report = {}
     extra = {"extra_ports": [c["tls_port"]]} if c.get("tls_port") else {}
@@ -1147,7 +1276,13 @@ def install(a: argparse.Namespace) -> None:
     ETC.mkdir(mode=0o700, exist_ok=True)
     p.require(not ETC.is_symlink() and ETC.stat().st_mode & 0o077 == 0, "Нужен закрытый каталог состояния")
     check_install_role()
+    if request:
+        durable(ETC)
+        write(marker, encode(dict(args=request, sha=hashlib.sha256(encode(c)).hexdigest(), release=str(release),
+                                  binary=hashlib.sha256((release / "xray").read_bytes()).hexdigest())))
     apply(c, release, fresh=True)
+    if request:
+        marker.unlink(missing_ok=True)
 
 
 def main(a):
@@ -1160,6 +1295,10 @@ def main(a):
     if cmd == "install":
         return install(a)
     if cmd == "sync":
+        # A rollback can run an older installer without switch_release().
+        # Re-enter through the installed command after waiting on its lock.
+        if Path(sys.argv[0]) == CTL and CURRENT.resolve(strict=True) != SRC:
+            os.execv(CTL, [str(CTL), "sync"])
         sync()
         return
     pending = ETC / "pending.json"
@@ -1181,7 +1320,10 @@ def main(a):
             return
         cmd = a.cmd
     if cmd == "update":
-        apply(c, stage(a.xray, a.sha256), recovering=recovering)
+        release = stage(a.xray, a.sha256)
+        if service_files.order_legacy_recovery(UNIT, SRC):
+            system("daemon-reload")
+        apply(c, release, recovering=recovering)
     elif cmd == "settings":
         settings(c, a)
     elif cmd == "remove":

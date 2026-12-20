@@ -13,6 +13,139 @@ import host_guard as g
 import base_network as base
 
 
+class XhttpActivation(unittest.TestCase):
+    key = "tcp 0.0.0.0:24443"
+    socket = "ActiveState=active\nTriggers=az-vless-xhttp.service\nListen=0.0.0.0:24443 (Stream)"
+    idle = 'LISTEN 0 4096 0.0.0.0:24443 0.0.0.0:* users:(("systemd",pid=1,fd=8))'
+    busy = idle[:-1] + ',("python3",pid=502,fd=3))'
+
+    def capture(self, active, row=None, socket=None):
+        state = "ActiveState=active\nMainPID=502" if active else "ActiveState=inactive\nMainPID=0"
+        units = [g.XHTTP_SOCKET] + ([g.XHTTP_SERVICE] if active else [])
+        row = row if row is not None else (self.busy if active else self.idle)
+        with patch.object(g, "run", side_effect=["tcp " + row, socket or self.socket, state, row]), \
+                patch.object(g, "services", return_value=units), patch.object(g, "warp_state", return_value=({}, [])), \
+                patch.object(g, "dns_answers", return_value=False):
+            return g.snapshot()
+
+    def test_handler_may_start_or_return_to_idle(self):
+        idle, busy = self.capture(False), self.capture(True)
+        self.assertEqual(idle["xhttp"], self.key)
+        self.assertEqual(busy["ports"][self.key], "python3,systemd")
+        for old, new in ((idle, busy), (busy, idle)):
+            with patch.object(g, "snapshot", return_value=new):
+                g.verify(old, 1)
+
+    def test_foreign_owner_duplicate_moved_or_missing_listener_fails_closed(self):
+        before = self.capture(True)
+        for state in (self.capture(True, self.busy.replace("502", "503")),
+                      self.capture(True, self.busy.replace("pid=1", "pid=2")),
+                      self.capture(True, self.busy + "\n" + self.busy),
+                      self.capture(True, socket=self.socket.replace("24443", "24444")),
+                      self.capture(True, socket=self.socket.replace("xhttp.service", "other.service")),
+                      dict(self.capture(False), ports={}),
+                      dict(self.capture(False), units=[])):
+            with self.subTest(state=state), patch.object(g, "snapshot", return_value=state), \
+                    self.assertRaises(ValueError):
+                g.verify(before, 1)
+
+
+class EntryActivation(unittest.TestCase):
+    def capture(self, active, ports=(443, 30443), *, bad_pid=False, extra="", trigger=g.ENTRY_SERVICE):
+        state = "ActiveState=active\nMainPID=502" if active else "ActiveState=inactive\nMainPID=0"
+        units = [g.ENTRY_SOCKET] + ([g.ENTRY_SERVICE] if active else [])
+        row = XhttpActivation.busy if active else XhttpActivation.idle
+        rows = [row.replace("24443", str(port)) for port in ports]
+        if bad_pid:
+            rows[-1] = rows[-1].replace("pid=502", "pid=504")
+        sockets = f"ActiveState=active\nTriggers={trigger}\n" + "".join(
+            f"Listen=0.0.0.0:{port} (Stream)\n" for port in ports) + extra
+        with patch.object(g, "run", side_effect=["\n".join("tcp " + r for r in rows), sockets, state, *rows]), \
+                patch.object(g, "services", return_value=units), patch.object(g, "warp_state", return_value=({}, [])), \
+                patch.object(g, "dns_answers", return_value=False):
+            return g.snapshot()
+
+    def test_handler_can_return_to_idle_across_reboot(self):
+        for ports in ((443,), (443, 30443)):
+            active = self.capture(True, ports)
+            idle = self.capture(False, ports[::-1])
+            self.assertEqual(active["entry"], sorted(f"tcp 0.0.0.0:{p}" for p in ports))
+            for old, new in ((active, idle), (idle, active)):
+                with patch.object(g, "snapshot", return_value=new):
+                    g.verify(old, 1)
+
+    def test_rejects_foreign_or_partial_handler_and_other_service_loss(self):
+        active = self.capture(True)
+        for state in (self.capture(True, bad_pid=True), self.capture(True, trigger="other.service"),
+                      self.capture(True, extra="Listen=127.0.0.1:8080 (Stream)"),
+                      self.capture(True, (443, 30443, 443)), self.capture(False, (443,)),
+                      self.capture(False, (443, 30444)), dict(self.capture(False), units=[])):
+            with self.subTest(state=state), patch.object(g, "snapshot", return_value=state), \
+                    self.assertRaises(ValueError):
+                g.verify(active, 1)
+        active["units"].append("nginx.service")
+        with patch.object(g, "snapshot", return_value=self.capture(False)), self.assertRaisesRegex(ValueError, "nginx"):
+            g.verify(active, 1)
+
+    def test_legacy_or_unverified_snapshot_does_not_exempt_entry_port(self):
+        active = self.capture(True)
+        active.pop("entry")
+        with patch.object(g, "snapshot", return_value=self.capture(False)), self.assertRaises(ValueError):
+            g.verify(active, 1)
+
+
+class FeedActivation(unittest.TestCase):
+    worker = "az-vless-feed@7-127.0.0.1:18089-127.0.0.1:54510.service"
+    socket = "ActiveState=active\nAccept=yes\nListen=127.0.0.1:18089 (Stream)"
+    row = 'LISTEN 0 4096 127.0.0.1:18089 0.0.0.0:* users:(("systemd",pid=1,fd=8))'
+    template = "[Service]\nExecStart=/usr/bin/python3 -I /opt/antizapret-vless/current/feed.py --wait-ready\n"
+
+    def capture(self, worker="", *, socket=None, row=None, template=None):
+        state = self.socket if socket is None else socket
+        if worker:
+            state += "\nTriggers=" + worker
+        units = [g.FEED_SOCKET] + ([worker] if worker else [])
+        replies = ["tcp " + self.row, state, self.row if row is None else row,
+                   self.template if template is None else template]
+        with patch.object(g, "run", side_effect=replies), patch.object(g, "services", return_value=units), \
+                patch.object(g, "warp_state", return_value=({}, [])), patch.object(g, "dns_answers", return_value=False):
+            return g.snapshot()
+
+    def test_completed_request_may_disappear_but_socket_remains(self):
+        for template in (self.template, self.template.replace(" --wait-ready", "")):
+            active = self.capture(self.worker, template=template)
+            self.assertTrue(active["feed"])
+            for worker in ("", self.worker.replace("@7-", "@8-")):
+                with patch.object(g, "snapshot", return_value=self.capture(worker, template=template)):
+                    g.verify(active, 1)
+
+    def test_missing_or_changed_listener_and_handler_fail_closed(self):
+        active = self.capture(self.worker)
+        for state in (dict(self.capture(), units=[]), dict(self.capture(), ports={}),
+                      self.capture(socket=self.socket.replace("yes", "no")),
+                      self.capture(socket=self.socket.replace("active", "inactive")),
+                      self.capture(socket=self.socket + "\nListen=127.0.0.1:18090 (Stream)"),
+                      self.capture(socket=self.socket + "\nTriggers=other.service"),
+                      self.capture(row=""), self.capture(row=self.row.replace("pid=1", "pid=2")),
+                      self.capture(row=self.row.replace("systemd", "other")),
+                      self.capture(row=self.row + "\n" + self.row),
+                      self.capture(template=self.template.replace("feed.py", "other.py")),
+                      self.capture(self.worker, template=self.template.replace("feed.py", "other.py")),
+                      self.capture(template=self.template.replace(" --wait-ready", ""))):
+            with self.subTest(state=state), patch.object(g, "snapshot", return_value=state), \
+                    self.assertRaises(ValueError):
+                g.verify(active, 1)
+
+    def test_no_exception_for_unknown_instance_or_legacy_snapshot(self):
+        idle = self.capture()
+        active = self.capture(self.worker)
+        active.pop("feed")
+        for before in (active, dict(idle, units=[g.FEED_SOCKET, "az-vless-feed@other.service"]),
+                       dict(idle, units=[g.FEED_SOCKET, self.worker.replace("18089", "18090")])):
+            with patch.object(g, "snapshot", return_value=idle), self.assertRaises(ValueError):
+                g.verify(before, 1)
+
+
 class WarpPorts(unittest.TestCase):
     def test_only_verified_stock_interfaces(self):
         with tempfile.TemporaryDirectory() as d, patch.object(g, "WG", Path(d)), patch.object(g, "AZ_SETUP", Path(d)/"setup"):

@@ -185,6 +185,37 @@ class Cases(unittest.TestCase):
             self.assertFalse(key.exists())
             rescue.assert_called_once()
 
+    def test_update_bundle_durable_before_return(self):
+        import az_stock
+        store = self.a.store
+        store.mkdir(parents=True, mode=0o700)
+        stock = store / "backup-fixture.tar.gz.enc"
+        hub = store / "hub-fixture.tar.gz.enc"
+        stock.write_bytes(b"stock")
+        hub.write_bytes(b"hub")
+        seen = []
+        real_sync = os.fsync
+
+        def watch(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            seen.append(path.name)
+            if path.name == "restore.txt":
+                self.assertIn(backup.digest(stock), path.read_text())
+                self.assertIn(backup.digest(hub), path.read_text())
+                self.assertFalse(any(store.glob("set-*")))
+            if path == store:
+                self.assertTrue((store / "set-fixture/restore.txt").is_file())
+            real_sync(fd)
+
+        with patch.object(az_stock, "export", return_value=(stock, backup.digest(stock))), \
+                patch.object(backup, "execute", return_value=hub):
+            with patch.object(os, "fsync", side_effect=OSError("disk")), self.assertRaises(OSError):
+                backup.bundle(self.a, "fixture")
+            self.assertFalse(any(store.glob("set-*")))
+            with patch.object(os, "fsync", side_effect=watch):
+                backup.bundle(self.a, "fixture")
+        self.assertEqual(seen, [stock.name, hub.name, "restore.txt", "complete", store.name])
+
     def test_scheduled_rotation_and_restore_plan(self):
         import az_recover as recovery
         import az_stock

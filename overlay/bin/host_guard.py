@@ -1,6 +1,7 @@
 """Read-only checks on the host. Never restart, stop or reconfigure foreign services."""
 import argparse
 import glob
+import hashlib
 import ipaddress as ip
 import json
 import os
@@ -124,13 +125,95 @@ def checked_ports(state, disabled):
     return result
 
 
+XHTTP_SOCKET = "az-vless-xhttp.socket"
+XHTTP_SERVICE = "az-vless-xhttp.service"
+ENTRY_SOCKET = "az-vless-entry.socket"
+ENTRY_SERVICE = "az-vless-entry.service"
+FEED_SOCKET = "az-vless-feed.socket"
+FEED_ADDRESS = "127.0.0.1:18089"
+FEED_REQUEST = re.compile(r"az-vless-feed@[0-9]+-127\.0\.0\.1:18089-127\.0\.0\.1:[1-9][0-9]{0,4}\.service")
+ACTIVATED = (("xhttp", XHTTP_SOCKET, XHTTP_SERVICE), ("entry", ENTRY_SOCKET, ENTRY_SERVICE))
+
+
+def feed_listener(ports):
+    """Accept=yes leaves the listening descriptor with PID 1, even during a request."""
+    if ports.get("tcp " + FEED_ADDRESS) != "systemd":
+        return None
+    try:
+        info = run("systemctl", "show", FEED_SOCKET, "-p", "Listen", "-p", "Accept",
+                   "-p", "Triggers", "-p", "ActiveState")
+        fields = [line.split("=", 1) for line in info.splitlines()]
+        props = dict(fields)
+        if (props.get("ActiveState") != "active" or props.get("Accept") != "yes"
+                or [v for k, v in fields if k == "Listen"] != [FEED_ADDRESS + " (Stream)"]
+                or any(not FEED_REQUEST.fullmatch(name) for name in props.get("Triggers", "").split())):
+            return None
+        rows = run("ss", "-Hlnpt", "sport", "=", ":18089").splitlines()
+        if (len(rows) != 1 or rows[0].split()[3] != FEED_ADDRESS
+                or re.findall(r'\("([^"]+)",pid=(\d+),', rows[0]) != [("systemd", "1")]):
+            return None
+        template = run("systemctl", "cat", "--no-pager", "az-vless-feed@.service")
+        start = "ExecStart=/usr/bin/python3 -I /opt/antizapret-vless/current/feed.py"
+        commands = [s.strip() for s in template.splitlines() if s.strip().startswith("ExecStart=")]
+        if commands not in ([start], [start + " --wait-ready"]):
+            return None
+        return hashlib.sha256(template.encode()).hexdigest()
+    except (ValueError, IndexError):
+        return None
+
+
+def activated_listeners(ports, unit, handler):
+    """Validate every systemd listener, idle or shared with its own handler."""
+    try:
+        info = run("systemctl", "show", unit, "-p", "Listen", "-p", "Triggers", "-p", "ActiveState")
+        # systemctl may print multiple Listen= rows for retained REALITY ports.
+        fields = [line.split("=", 1) for line in info.splitlines()]
+        props = dict(fields)
+        listen = " ".join(value for name, value in fields if name == "Listen")
+        if props.get("Triggers") != handler or props.get("ActiveState") != "active":
+            return None
+        numbers = re.findall(r"0\.0\.0\.0:([1-9][0-9]{0,4}) \(Stream\)", listen)
+        if (not numbers or listen != " ".join(f"0.0.0.0:{n} (Stream)" for n in numbers)
+                or any(int(n) > 65535 for n in numbers) or len(set(numbers)) != len(numbers)
+                or (unit == XHTTP_SOCKET and len(numbers) != 1)):
+            return None
+        service = run("systemctl", "show", handler, "-p", "MainPID", "-p", "ActiveState")
+        state = dict(line.split("=", 1) for line in service.splitlines())
+        expected = {("systemd", "1")}
+        if state.get("ActiveState") == "active" and int(state["MainPID"]) > 1:
+            expected.add(("python3", state["MainPID"]))
+        elif state.get("ActiveState") != "inactive" or state.get("MainPID") != "0":
+            return None
+        keys = []
+        for port in numbers:
+            key = "tcp 0.0.0.0:" + port
+            rows = run("ss", "-Hlnpt", "sport", "=", ":" + port).splitlines()
+            if (len(rows) != 1 or rows[0].split()[3] != key[4:]
+                    or set(re.findall(r'\("([^"]+)",pid=(\d+),', rows[0])) != expected
+                    or ports.get(key) != ",".join(sorted(name for name, _ in expected))):
+                return None
+            keys.append(key)
+        # Preserve the single-key format in existing XHTTP journals.
+        return keys[0] if unit == XHTTP_SOCKET else sorted(keys)
+    except (ValueError, KeyError, IndexError):
+        # A race or an unrecognised format must not grant an exception.
+        return None
+
+
 def snapshot():
     # Ignore transient UDP source sockets. Keep DNS, known VPN listeners and kernel sockets.
     ports = {k: v for k, v in listeners().items() if k.startswith("tcp ") or k.endswith(":53")
              or v == "?" or any(WATCH.match(x) for x in v.split(","))}
     dns = [addr for addr in ("127.1.1.1", "127.2.2.2") if dns_answers(addr)]
     ports_by_name, disabled = warp_state()
-    return dict(units=services(), ports=ports, dns=dns, warp_ports=ports_by_name, warp_off=disabled)
+    units = services()
+    state = dict(units=units, ports=ports, dns=dns, warp_ports=ports_by_name, warp_off=disabled)
+    for field, unit, handler in ACTIVATED:
+        if unit in units:
+            state[field] = activated_listeners(ports, unit, handler)
+    if FEED_SOCKET in units:
+        state["feed"] = feed_listener(ports)
+    return state
 
 
 def verify(before, attempts=None):
@@ -145,10 +228,30 @@ def verify(before, attempts=None):
         known = before.get("warp_ports", before.get("dynamic_warp", {}))
         disabled = set(now.get("warp_off", ())) & known.keys()
         retired = {f"wg-quick@{name}.service" for name in disabled}
-        lost = sorted(set(before["units"]) - set(now["units"]) - retired)
+        shared = set()
+        invalid = set()
+        # A request-specific instance exits after its response. A missing
+        # listener, changed service template or unrelated unit is still a loss.
+        requests = {name for name in before["units"] if FEED_REQUEST.fullmatch(name)}
+        if requests and before.get("feed") and FEED_SOCKET in before["units"]:
+            if before["feed"] == now.get("feed") and FEED_SOCKET in now["units"]:
+                retired.update(requests)
+            else:
+                invalid.add(FEED_SOCKET)
+        for field, unit, handler in ACTIVATED:
+            keys = before.get(field)
+            if not keys:
+                continue
+            if keys != now.get(field) or unit not in now["units"]:
+                invalid.add(unit)
+                continue
+            # Only this handler may exit while all its sockets remain intact.
+            retired.add(handler)
+            shared.update([keys] if field == "xhttp" else keys)
+        lost = sorted((set(before["units"]) - set(now["units"]) - retired) | invalid)
         current = checked_ports(now, disabled) if known else now["ports"]
         lost.extend(k for k, v in checked_ports(before, disabled).items()
-                    if k not in current or (v != "?" and current[k] != v))
+                    if k not in current or (v != "?" and current[k] != v and k not in shared))
         lost.extend("DNS "+addr for addr in before.get("dns", []) if addr not in now.get("dns", []))
         if not lost:
             return
