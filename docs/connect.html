@@ -311,9 +311,13 @@ SOFTWARE.
  if(az&&input.get('vless')!=='1'){
    for(const [i,version] of ['3.1','2.0','1.5'].entries()){
      const prefix=base+'awg-'+version
-     bundles.push({label:'AmneziaWG '+version+' · AntiZapret',format:'awg',routerWG:version,
-        keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},mode:'az',file:prefix+'.conf',
-        issued:'default',variants:{testa:prefix+'-quic.conf',testb:prefix+'-dns.conf',testc:prefix+'-random.conf'}})
+     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:'awg',routerWG:version,
+        keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},mode:'az',file:prefix+'.conf'}
+     if(version==='3.1'){
+       bundle.issued='default'
+       bundle.variants={testa:prefix+'-quic.conf',testb:prefix+'-dns.conf',testc:prefix+'-random.conf'}
+     }
+     bundles.push(bundle)
    }
    bundles.push({label:'WireGuard · AntiZapret',format:'wg',routerWG:'wg',keenetic:ticket(1),
      routers:standard,mode:'az',file:base+'wireguard.conf'})
