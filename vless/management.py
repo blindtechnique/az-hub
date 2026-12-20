@@ -263,6 +263,9 @@ def install(args, *, setup_speed=False):
     if start or existing:
         if start and not env.exists():
             files[env] = (credentials(), 0o600)
+            if visual:
+                import az_approval
+                az_approval.offer(Path("/"))
         bot_payload(files, existing)
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

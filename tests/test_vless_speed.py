@@ -59,6 +59,19 @@ class Speed(unittest.TestCase):
     def apply(self, *refs, boot=False):
         m.speed_routes(self.c, self.server, dict(invocation="invocation"), refs, boot=boot)
 
+    def test_prepare_separates_worker_namespace_access_from_local_cli(self):
+        args = ["/usr/local/bin/az-vless", "speed-prepare", self.ref]
+        with patch.dict(os.environ, {}, clear=True), patch.object(vl.subprocess, "run") as run:
+            vl.prepare([self.ref])
+            self.assertEqual(run.call_args.args[0], args)
+            os.environ["AZ_HUB_RESTRICTED_WORKER"] = "limits"
+            vl.prepare([self.ref])
+            job = run.call_args.args[0]
+            self.assertEqual(job[0], "/usr/bin/systemd-run")
+            self.assertIn("--property=IPAddressDeny=any", job)
+            self.assertEqual(job[-4:], ["--", *args])
+            self.assertNotIn(self.ref, " ".join(job[:-4]))
+
     def test_exact_identity_all_transports_and_unchanged_default(self):
         original = copy.deepcopy(self.server)
         self.apply(self.ref)

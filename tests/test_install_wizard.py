@@ -324,6 +324,39 @@ main
         self.assertFalse(self.state.exists())
         self.assertFalse(list(self.root.glob("az-hub-install.*")))
 
+    def test_first_interactive_bot_offers_approval_but_cli_credentials_do_not(self):
+        # Exercise the actual parser and _deploy_bot after the wizard has
+        # populated CLI_BOT_TOKEN. Replace both privileged entry points.
+        script = self.root / "install.sh"
+        src = script.read_text().removesuffix("\nmain\n")
+        for name in ("az_approval", "bot_upgrade"):
+            original = f'"$REPO_DIR/overlay/bin/{name}.py"'
+            self.assertIn(original, src)
+            src = src.replace(original, f'"$REPO_DIR/{name}.py"')
+        (self.root / "etc").mkdir(exist_ok=True)
+        (self.root / "az_approval.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "assert sys.argv[1:] == ['--offer']\n"
+            "sys.path.insert(0, str(Path.cwd() / 'overlay/bin'))\n"
+            "import az_approval\naz_approval.offer(Path.cwd())\n")
+        (self.root / "bot_upgrade.py").write_text(
+            "import sys\nassert sys.argv[1]=='--install'\n"
+            "assert sys.stdin.read() == '123456:example_only\\n42\\n'\n")
+        script.write_text(src + '\nCLI_BOT_TOKEN=123456:example_only\n_deploy_bot "$CLI_BOT_TOKEN" 42\n')
+        policy = self.root / "etc/az-hub-approvals"
+        out, _ = self.terminal("", "--install-bot", "123456:example_only", "42")
+        self.assertNotIn("Подтверждение действий из Telegram", out)
+        self.assertFalse(policy.exists())
+        out, _ = self.terminal("2\n")
+        self.assertIn("Подтверждение действий из Telegram", out)
+        self.assertNotIn("123456:example_only", out)
+        self.assertRegex(policy.read_text(), "^v2-11111-[a-f0-9]{32}$")
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+        saved = policy.read_bytes()
+        out, _ = self.terminal("")
+        self.assertNotIn("Подтверждение действий из Telegram", out)
+        self.assertEqual(saved, policy.read_bytes())
+
     def test_explicit_version_and_no_bot(self):
         out, trace = self.terminal("8\n1\n", "--awg", "3.1", "--no-bot")
         self.assertNotIn("Токен", out)

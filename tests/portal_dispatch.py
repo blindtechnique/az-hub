@@ -1,0 +1,529 @@
+"""Use the production dispatcher, pinned aiogram and root worker, no Telegram calls."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from aiogram.types import Update, User
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "bot"), str(ROOT / "overlay/bin"), str(ROOT / "tests")]
+from test_client_portal import BOT, dispatch, setup_server, vless_fixture
+import az_bot_files
+import az_bot_delivery
+import test_hub_share
+import az_bot_reader
+import az_bot_limits
+import az_bot_profiles
+import az_clients as hub
+import az_console
+import bot_admins
+import bot_jobs
+import client_portal
+import client_requests
+import registry_reader
+
+os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43,44", AZ_HUB_BOT_ISOLATED="1")
+import awg_bot as app
+
+
+def buttons(method):
+    return {b.text: b.callback_data for row in method.reply_markup.inline_keyboard for b in row}
+
+
+class PersonalMenu(unittest.IsolatedAsyncioTestCase):
+    def test_notice_uses_the_matching_request_and_escapes_text(self):
+        data = dict(name="A&B <client>", history=[
+            dict(id="other", title="other", kind="term"),
+            dict(id="ok", title="Квота · +5 ГБ", kind="budget")])
+        text, rows = client_requests.admin_notice("ok", data, "not the card name")
+        self.assertIn("A&amp;B &lt;client&gt;", text)
+        self.assertIn("Квота · +5 ГБ", text)
+        self.assertNotIn("other", text)
+        self.assertEqual(rows[1][0][1], "rq:card:ok")
+        data["history"] = [dict(id="new", title="Первый доступ", kind="new")]
+        text, rows = client_requests.admin_notice("new", data, "X <b>\n Y")
+        self.assertIn("X &lt;b&gt; Y", text)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(client_requests.admin_notice("lost", data, "name")[1],
+                         [[("Открыть заявку", "rq:view:lost")]])
+
+    def test_device_pages_and_individual_deadline(self):
+        data = dict(handle="e" * 20, name="Personal", device_limit=11, devices=["<phone>"] * 8,
+                    speed=dict(up=4, down=10), budget=dict(limit=1500, used=100, exhausted=False),
+                    traffic=dict(up=20, down=300, today_up=1, today_down=35),
+                    profiles=[dict(service="vless", label="VLESS", modes=["az", "vpn"],
+                                   expires=2000000000, limit_bytes=8000, exhausted=False)],
+                    disabled=["vpn"], page=False, until=0, paused=False)
+        summary, _ = client_portal._card(data, "card", 0)
+        for expected in ("частично", "8 из 11", "осталось", "Сегодня", "Сроки указаны у протоколов"):
+            self.assertIn(expected, summary)
+        protocols, _ = client_portal._card(data, "profiles", 0)
+        self.assertIn("✅ VLESS · AntiZapret", protocols)
+        self.assertIn("Полный VPN · режим выключен", protocols)
+        first, rows = client_portal._card(data, "devices", 0)
+        self.assertEqual(first.count("&lt;phone&gt;"), 7)
+        self.assertEqual(rows[0][0][1], "mine:devices:" + data["handle"] + ":1")
+        last, rows = client_portal._card(data, "devices", 1)
+        self.assertEqual(last.count("&lt;phone&gt;"), 1)
+        self.assertEqual(rows[0][0][1], "mine:devices:" + data["handle"] + ":0")
+        with self.assertRaises(ValueError):
+            client_portal._card(data, "devices", 2)
+
+    async def test_real_private_routes_and_delivery_guards(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        env, cards = setup_server(root)
+        original = env.read_bytes()
+        bot, dp = app.bot, app.dp
+        self.addAsyncCleanup(bot.session.close)
+        bot._me = User(id=BOT, first_name="Offline", is_bot=True, username="fixture_bot")
+        dp.message.filter(app.private_admin)
+        dp.callback_query.filter(app.private_admin)
+        bot_admins.install_guards(dp, bot, app.is_admin)
+        client_portal.install(dp, bot, app.is_admin)
+        bot.session.middleware(registry_reader.guard_delivery)
+        dp.message.middleware(registry_reader.middleware)
+        dp.callback_query.middleware(registry_reader.middleware)
+        sequence = 0
+        sent = []
+        commands = []
+        calls = []
+        revoked = False
+        lose_ack = False
+
+        def exchange(path, req, timeout):
+            nonlocal revoked, lose_ack
+            uid, op = req["actor"], req["op"]
+            calls.append((uid, op))
+            if path == registry_reader.SOCKET:
+                self.assertIn(uid, app.ADMINS)
+                return az_bot_reader.read_view(root, json.dumps(req).encode())
+            if path == registry_reader.DELIVERY_SOCKET:
+                self.assertIn(uid, app.ADMINS)
+                return az_bot_delivery.respond(root, json.dumps(req).encode())
+            if op == "rq-apply":
+                self.assertIn(uid, app.ADMINS)
+                handler = {registry_reader.LIMITS_SOCKET: az_bot_limits,
+                           registry_reader.PROFILES_SOCKET: az_bot_profiles}[path]
+                reply = handler.change(root, json.dumps(req).encode())
+                if lose_ack and req["confirm"]:
+                    lose_ack = False
+                    raise TimeoutError
+                return reply
+            self.assertTrue(path.endswith("/admin.sock"))
+            if uid not in app.ADMINS:
+                self.assertIn(op, ("tg-claim", "tg-mine", "tg-card", "tg-page", "tg-files", "tg-file",
+                                   "tg-rq-menu", "tg-rq-submit", "tg-rq-cancel", "tg-rq-result"))
+            if revoked and op == "tg-card":
+                revoked = False
+                rev = dispatch(root, 43, "tg-status", [BOT, cards["anna"], ""])["revision"]
+                dispatch(root, 43, "tg-unlink", [BOT, cards["anna"], rev])
+            try:
+                return dispatch(root, **req)
+            except PermissionError:
+                raise ValueError("unavailable") from None
+
+        async def mock_api(bot, method, **kwargs):
+            if method.__api_method__ == "setMyCommands":
+                commands.append([cmd.command for cmd in method.commands])
+                return True
+            if method.__api_method__ == "getChat":
+                return SimpleNamespace(username="same_name")
+            if method.__api_method__ == "answerCallbackQuery":
+                return True
+            self.assertIn(method.__api_method__, ("editMessageText", "sendMessage", "sendDocument"))
+            if method.reply_markup:
+                for value in buttons(method).values():
+                    self.assertLessEqual(len(value.encode()), 64)
+                    if method.chat_id not in app.ADMINS:
+                        self.assertTrue(value.startswith("mine:"))
+            sent.append(method)
+            return True
+
+        async def feed(uid, text="/start", *, callback=None, chat=None, kind="private", forwarded=False,
+                       keyboard=True, bot_id=BOT):
+            nonlocal sequence
+            sequence += 1
+            sender = dict(id=uid, first_name="Fixture", username="same_name", is_bot=False)
+            message = {"message_id": sequence, "date": 1700000000, "from": sender,
+                       "chat": {"id": chat or uid, "type": kind}, "text": text}
+            if forwarded:
+                message["forward_origin"] = dict(type="hidden_user", date=1700000000, sender_user_name="Anna")
+            update = {"update_id": sequence}
+            if callback:
+                message["from"] = dict(id=bot_id, is_bot=True, first_name="Fixture")
+                if keyboard:
+                    message["reply_markup"] = dict(inline_keyboard=[[dict(text="button", callback_data=callback)]])
+                update["callback_query"] = {"id": str(sequence), "from": sender, "message": message,
+                                            "chat_instance": "fixture", "data": callback}
+            else:
+                update["message"] = message
+            start = len(sent)
+            await dp.feed_update(bot, Update.model_validate(update))
+            return next((m for m in reversed(sent[start:]) if m.chat_id == uid), None)
+
+        self.enterContext(patch.object(registry_reader, "exchange", side_effect=exchange))
+        self.enterContext(patch.object(bot.session, "make_request", side_effect=mock_api))
+        self.enterContext(patch.object(bot_jobs, "watch_card"))
+        self.assertIsNone(await feed(71))
+        for uid in (42, 43, 44):
+            home = await feed(uid)
+            self.assertIn("👥 Клиенты", buttons(home))
+            self.assertNotIn("📨 Заявки", buttons(home))
+            self.assertEqual([b.text for b in home.reply_markup.inline_keyboard[0]], ["👥 Клиенты"])
+            self.assertEqual("🔄 Обновление" in buttons(home), uid != 43)
+            self.assertEqual("♻️ Восстановить" in buttons(home), uid != 43)
+            components = await feed(uid, callback=buttons(home)["🧩 Компоненты"])
+            self.assertEqual("👤 Клиентское меню" in buttons(components), uid == 42)
+        self.assertIsNone(await feed(43, callback="admins:portal"))
+        self.assertIsNone(await feed(44, callback="admins:portal"))
+        superadmin = await feed(44, callback="admins:list")
+        self.assertNotIn("👤 Клиентское меню", buttons(superadmin))
+        owner = await feed(42, callback="admins:list")
+        self.assertNotIn("👤 Клиентское меню", buttons(owner))
+        components = await feed(42, callback="component:list")
+        settings = await feed(42, callback=buttons(components)["👤 Клиентское меню"])
+        self.assertEqual(buttons(settings)["⬅️ Назад"], "component:list")
+        self.assertNotIn("💬 Telegram", buttons(await feed(43, callback="hub:card:" + cards["anna"])))
+        self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start"])
+        enabled = await feed(42, callback=buttons(settings)["Включить"])
+        self.assertIn("Выключить", buttons(enabled))
+        self.assertEqual(commands[-1], ["start", "my"])
+        for uid in (42, 43, 44):
+            home = await feed(uid)
+            self.assertEqual(buttons(home)["📨 Заявки"], "rq:list:0")
+            self.assertEqual([[b.text for b in row] for row in home.reply_markup.inline_keyboard[:2]],
+                             [["👥 Клиенты"], ["📨 Заявки"]])
+            queue = await feed(uid, callback=buttons(home)["📨 Заявки"])
+            self.assertEqual(buttons(queue)["⬅️ Назад"], "menu:main")
+            self.assertIn("📨 Заявки", buttons(await feed(uid, callback=buttons(queue)["⬅️ Назад"])))
+        self.assertIn("👤 Клиентское меню", buttons(await feed(42, callback=buttons(enabled)["⬅️ Назад"])))
+        self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start", "my"])
+        off = await feed(42, callback=buttons(enabled)["Выключить"])
+        self.assertEqual(commands[-1], ["start"])
+        self.assertNotIn("📨 Заявки", buttons(await feed(43)))
+        calls_before = calls.count((43, "tg-rq-list"))
+        stale = await feed(43, callback="rq:list:0")
+        self.assertIn("выключено", stale.text)
+        self.assertEqual(calls.count((43, "tg-rq-list")), calls_before)
+        await feed(42, callback=buttons(off)["Включить"])
+        card = await feed(43, callback="hub:card:" + cards["anna"])
+        manage = await feed(43, callback=buttons(card)["💬 Telegram"])
+        invite = await feed(43, callback=buttons(manage)["Создать приглашение"])
+        start = "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1]
+        previous = len(calls)
+        self.assertIsNone(await feed(71, start, kind="group"))
+        self.assertIsNone(await feed(71, start, chat=72))
+        self.assertIsNone(await feed(71, start, forwarded=True))
+        self.assertIsNone(await feed(71, callback="hub:card:" + cards["boris"]))
+        self.assertIsNone(await feed(71, callback="admins:list"))
+        self.assertIsNone(await feed(71, callback="mine:list:0", keyboard=False))
+        self.assertIsNone(await feed(71, callback="mine:list:0", bot_id=1234))
+        self.assertEqual(previous, len(calls))
+        claimed = await feed(71, start)
+        self.assertNotIn("anna", claimed.text)
+        self.assertIn("71", claimed.text)
+        notice = next(m for m in reversed(sent) if m.chat_id == 43)
+        self.assertNotIn("anna", (await feed(72, start)).text)
+        self.assertNotIn("anna", (await feed(71)).text)
+        check = await feed(43, callback=buttons(notice)["Проверить привязку"])
+        self.assertIn("<code>71</code>", check.text)
+        linked = await feed(43, callback=buttons(check)["Подтвердить привязку"])
+        menu = await feed(71)
+        self.assertTrue(menu.protect_content)
+        self.assertEqual(list(buttons(menu)), ["anna"])
+        open_card = buttons(menu)["anna"]
+        mine = await feed(71, callback=open_card)
+        self.assertIn("anna", mine.text)
+        self.assertNotIn("boris", mine.text)
+        self.assertNotIn("🔗 Страница подключения", buttons(mine))
+        for button in ("🔌 Протоколы", "📱 Устройства"):
+            sub = await feed(71, callback=buttons(mine)[button])
+            self.assertEqual(buttons(sub)["⬅️ Назад"], open_card)
+        self.assertNotIn("anna", (await feed(72, callback=open_card)).text)
+        self.assertNotIn("anna", (await feed(43, "/my")).text)
+        self.assertIn("👥 Клиенты", buttons(await feed(43)))
+        with self.assertRaises(bot_admins.Revoked):
+            await bot.send_message(71, "privileged output")
+        with self.assertRaises(bot_admins.Revoked):
+            await client_portal._reply_to(bot, 71, "missing proof")
+        self.assertIsNone(bot_admins.request_actor())
+        # Revoke after the menu was rendered, before Telegram receives it.
+        handle = open_card.split(":")[-1]
+        view = dispatch(root, 71, "tg-card", [BOT, handle, ""])
+        revoked = True
+        with self.assertRaises((ValueError, PermissionError)):
+            await client_portal._reply_to(bot, 71, "should never leave", proof=("card", handle, view["stamp"]))
+        self.assertFalse(any("should never leave" in method.text for method in sent))
+        self.assertNotIn("anna", (await feed(71, callback=open_card)).text)
+        self.assertIn("Отвязать аккаунт", buttons(linked))
+        self.assertEqual(app.ADMINS, {42, 43, 44})
+        self.assertEqual(env.read_bytes(), original)
+
+        # A regular administrator processes a bound user's request. The client cannot
+        # use the inbox, and a repeated callback cannot call the writer again.
+        async def click(uid, message, label):
+            return await feed(uid, callback=buttons(message)[label])
+
+        key = cards["boris"]
+        rule = hub.request(root, "access", key, "30")
+        hub.request(root, "access", key, "30", rule["confirm"])
+        invite = await click(43, await feed(43, callback="hub:tg:" + key), "Создать приглашение")
+        await feed(77, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
+        await click(43, await feed(43, callback="hub:tg:" + key), "Подтвердить привязку")
+        card = await click(77, await feed(77), "boris")
+        inbox = await click(77, card, "📝 Заявки")
+        choices = await click(77, inbox, "Продлить срок")
+        preview = await click(77, choices, "Продлить на 30 дней")
+        self.assertEqual(buttons(preview)["⬅️ Назад"], buttons(inbox)["Продлить срок"])
+        pending = await click(77, preview, "Отправить заявку")
+        self.assertIn("Ожидает решения", pending.text)
+        for admin in (42, 43, 44):
+            notice = next(m for m in reversed(sent) if m.chat_id == admin)
+            self.assertIn("boris", notice.text)
+            self.assertIn("Продлить на 30 дней", notice.text)
+            self.assertIn("👤 Карточка клиента", buttons(notice))
+            self.assertNotIn(key, str(buttons(notice)))
+        self.assertIsNone(await click(77, notice, "👤 Карточка клиента"))
+        opened = await click(43, notice, "👤 Карточка клиента")
+        self.assertIn("boris", opened.text)
+        self.assertEqual(buttons(opened)["📨 К заявке"], buttons(notice)["Открыть заявку"])
+        self.assertIn("Проверить изменение", buttons(await click(43, opened, "📨 К заявке")))
+        self.assertIsNone(await feed(77, callback="rq:list:0"))
+        clients = await feed(43, callback="clients:menu")
+        self.assertNotIn("📨 Заявки", buttons(clients))
+        queue = await click(43, await feed(43), "📨 Заявки")
+        item = await click(43, queue, next(k for k in buttons(queue) if "77" in k))
+        plan = await click(43, item, "Проверить изменение")
+        done = await click(43, plan, "✅ Подтвердить")
+        self.assertIn("Выполнена", done.text)
+        self.assertIn("Выполнена", next(m for m in reversed(sent) if m.chat_id == 77).text)
+        writes = calls.count((43, "rq-apply"))
+        self.assertEqual(writes, 2)
+        repeated = await click(43, plan, "✅ Подтвердить")
+        self.assertIn("Выполнена", repeated.text)
+        self.assertIn("Проверить заявку", buttons(repeated))
+        self.assertEqual(writes, calls.count((43, "rq-apply")))
+        self.assertIn("Выполнена", (await click(77, pending, "🔄 Обновить")).text)
+
+        # Simulate the response getting lost between the worker commit and the
+        # bot. The status link must work even when the item has left the inbox.
+        handle = buttons(card)["🔄 Обновить"].split(":")[-1]
+        rev = dispatch(root, 77, "tg-rq-menu", [BOT, handle, ""])["revision"]
+        rid = dispatch(root, 77, "tg-rq-submit", [BOT, handle, "d7." + rev])["id"]
+        item = await feed(43, callback="rq:view:" + rid)
+        plan = await click(43, item, "Проверить изменение")
+        lose_ack = True
+        lost = await click(43, plan, "✅ Подтвердить")
+        self.assertIn("Проверить заявку", buttons(lost))
+        recovered = await click(43, lost, "Проверить заявку")
+        self.assertIn("Выполнена", recovered.text)
+        self.assertNotIn("Проверить изменение", buttons(recovered))
+        self.assertEqual(calls.count((43, "rq-apply")), writes + 2)
+
+        # First access is a separate owner opt-in. The administrator chooses
+        # the service and duration, and the worker binds the new receipt.
+        settings = await feed(42, callback="admins:portal")
+        self.assertIn("Первый доступ без приглашения · выключен", settings.text)
+        self.assertEqual((await feed(78)).text, client_portal.EMPTY)
+        self.assertIsNone(await click(43, settings, "⬜ Первый доступ"))
+        enabled = await click(42, settings, "⬜ Первый доступ")
+        self.assertIn("✅ Первый доступ", buttons(enabled))
+        self.assertIn("Первый доступ без приглашения · включён", enabled.text)
+        with patch.object(az_console, "protocols", return_value={"vless": "VLESS"}):
+            intake = await click(78, await feed(78), "📝 Заявка на доступ")
+            new = await click(78, intake, "Запросить доступ")
+            await click(78, new, "Отправить заявку")
+            notice = next(m for m in reversed(sent) if m.chat_id == 44)
+            self.assertIn("Первый доступ", notice.text)
+            self.assertIn("Fixture", notice.text)
+            self.assertNotIn("👤 Карточка клиента", buttons(notice))
+            item = await click(44, notice, "Открыть заявку")
+            terms = await click(44, item, "VLESS")
+            review = await click(44, terms, "7 дней")
+            self.assertIn("Временная карточка", review.text)
+            self.assertEqual(buttons(review)["⬅️ Назад"], buttons(item)["VLESS"])
+
+            def issue(root, name, *_):
+                user, renderer = vless_fixture(root, name)
+                self.enterContext(patch.object(az_bot_files, "renderer", return_value=renderer))
+                return hub.fingerprint("vless", [user["az"], user["vpn"]])
+
+            with patch.object(az_bot_profiles, "issue", side_effect=issue) as issued:
+                offer = await click(44, review, "✅ Подтвердить")
+                issued.assert_called_once()
+            self.assertTrue({"📥 Скачать конфиги", "🔗 Страница подключения", "Позже"} <= buttons(offer).keys())
+            self.assertIsNone(await click(78, offer, "📥 Скачать конфиги"))
+            page = await click(44, offer, "🔗 Страница подключения")
+            marked = [k for k in buttons(page) if k.startswith("☑")]
+            self.assertEqual(len(marked), 1, page.text)
+            self.assertIn("AntiZapret", marked[0])
+            self.assertNotIn("+", marked[0])
+            vpn = next(k for k in buttons(page) if "Полный VPN" in k and "+" not in k)
+            page = await click(44, page, vpn)
+            self.assertTrue(any("Полный VPN" in k and k.startswith("☑") for k in buttons(page)))
+            page = await click(44, page, next(k for k in buttons(page) if k == marked[0].replace("☑", "☐")))
+            review_page = await click(44, page, "Проверить выбор · 1")
+            confirm = await click(44, review_page, "Подтвердить в течение 2 минут")
+            self.assertIn("Разрешить выдачу", buttons(confirm), confirm.text)
+            self.assertNotIn("https://", confirm.text)
+            await click(44, confirm, "Разрешить выдачу")
+            self.assertIn("Выполнена", next(m for m in reversed(sent) if m.chat_id == 78).text)
+            mine = await feed(78, "/my")
+            self.assertTrue(next(iter(buttons(mine))).startswith("client-"))
+            mine = await click(78, mine, next(iter(buttons(mine))))
+            self.assertIn("🔗 Страница подключения", buttons(mine))
+            self.assertNotIn("📥 Скачать конфиги", buttons(mine))
+        for uid in (79, 80):
+            intake = await click(uid, await feed(uid), "📝 Заявка на доступ")
+            new = await click(uid, intake, "Запросить доступ")
+            pending = await click(uid, new, "Отправить заявку")
+            notice = next(m for m in reversed(sent) if m.chat_id == 43)
+            item = await click(43, notice, "Открыть заявку")
+            ask = await click(43, item, "Отклонить")
+            if uid == 79:
+                cancelled = await click(uid, pending, "Отменить · Первый доступ")
+                self.assertIn("Отменена", cancelled.text)
+                self.assertNotIn("Запросить доступ", buttons(cancelled))
+            answer = await click(43, ask, "Отклонить")
+            if uid == 79:
+                self.assertIn("Клиент отменил заявку", answer.text)
+                self.assertIn("Отменена", (await click(43, answer, "Проверить заявку")).text)
+                stale = await click(43, ask, "Отклонить")
+                self.assertIn("Клиент отменил заявку", stale.text)
+            last = next(m for m in reversed(sent) if m.chat_id == uid)
+            self.assertIn("Отменена" if uid == 79 else "Отклонена", last.text)
+        self.assertEqual(app.ADMINS, {42, 43, 44})
+        self.assertEqual(env.read_bytes(), original)
+
+        # A fresh host, with an existing valid connection page and a dual-role user.
+        fixture = test_hub_share.Grants()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = fixture.root
+        fresh = root / "opt/antizapret-awg/bot.env"
+        fresh.parent.mkdir(parents=True, exist_ok=True)
+        fresh.write_bytes(original)
+        fresh.chmod(0o600)
+        token = fixture.issue()
+        admin = await feed(42, callback="admins:portal")
+        await feed(42, callback=buttons(admin)["Включить"])
+        manage = await feed(42, callback="hub:tg:" + fixture.id)
+        invite = await feed(42, callback=buttons(manage)["Создать приглашение"])
+        await feed(43, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
+        check = await feed(42, callback="hub:tg:" + fixture.id)
+        bound = await feed(42, callback=buttons(check)["Подтвердить привязку"])
+        menu = await feed(43, "/my")
+        self.assertEqual(list(buttons(menu)), ["alex"])
+        home = await feed(43)
+        self.assertIn("👥 Клиенты", buttons(home))
+        self.assertIn("📨 Заявки", buttons(home))
+        self.assertNotIn("🔄 Обновление", buttons(home))
+        self.assertNotIn("♻️ Восстановить", buttons(home))
+        self.assertNotIn("👤 Клиентское меню", buttons(await click(43, home, "🧩 Компоненты")))
+        mine = await feed(43, callback=buttons(menu)["alex"])
+        self.assertIn("📝 Заявки", buttons(mine))
+        self.assertNotIn("📨 Заявки", buttons(mine))
+        self.assertTrue(all(cb.startswith("mine:") for cb in buttons(mine).values()))
+        self.assertNotIn("🔗 Страница подключения", buttons(mine))
+        allow = await feed(42, callback=buttons(bound)["Открыть доступ к ссылке"])
+        allowed = await feed(42, callback=buttons(allow)["Разрешить выдачу"])
+        mine = await feed(43, callback=buttons(mine)["🔄 Обновить"])
+        get_page = buttons(mine)["🔗 Страница подключения"]
+        link = await feed(43, callback=get_page)
+        self.assertTrue(link.protect_content and link.link_preview_options.is_disabled)
+        self.assertIn("https://example.org/az/" + token, link.text)
+        self.assertNotIn(token, (await feed(72, callback=get_page)).text)
+        hidden = await feed(42, callback=buttons(allowed)["Скрыть ссылку в боте"])
+        self.assertNotIn(token, (await feed(43, callback=get_page)).text)
+        # A separate visit after the client's 3-second rate limit window.
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 4, time=time.time)
+        self.enterContext(patch.object(client_portal, "time", clock))
+        draft = await click(42, hidden, "📥 Файлы в /my")
+        check = await click(42, draft, next(k for k in buttons(draft) if "WireGuard" in k))
+        saved = await click(42, check, "Сохранить выбор · 1")
+        self.assertIn("Файлов · 1", saved.text)
+        self.assertNotIn("Файлов · 1", (await click(42, check, "Сохранить выбор · 1")).text)
+        mine = await click(43, mine, "🔄 Обновить")
+        self.assertNotIn("🔗 Страница подключения", buttons(mine))
+        files = await click(43, mine, "📥 Скачать конфиги")
+        download = next(cb for cb in buttons(files).values() if cb.startswith("mine:file:"))
+        self.assertEqual((await feed(72, callback=download)).text, client_portal.UNAVAILABLE)
+        document = await feed(43, callback=download)
+        self.assertEqual(document.document.data, fixture.raw.encode())
+        self.assertTrue(document.document.filename.endswith("alex.conf"))
+        self.assertNotIn(token, document.caption)
+        edit = await click(42, hidden, "📥 Файлы в /my")
+        clear = await click(42, edit, "Снять все отметки")
+        await click(42, clear, "Закрыть скачивание")
+        self.assertEqual((await feed(43, callback=download)).text, client_portal.UNAVAILABLE)
+        self.assertNotIn("📥 Скачать конфиги", buttons(await click(43, mine, "🔄 Обновить")))
+        current = await feed(42, callback="hub:tg:" + fixture.id)
+        confirm = await feed(42, callback=buttons(current)["Отвязать аккаунт"])
+        await feed(42, callback=buttons(confirm)["Подтвердить отвязку"])
+        self.assertNotIn("alex", (await feed(43, "/my")).text)
+        self.assertIn("👥 Клиенты", buttons(await feed(43)))
+        self.assertEqual(fixture.call("link")["url"], "https://example.org/az/" + token)
+
+        # A non-admin asks to attach VLESS. The offer must not include the existing
+        # WG file or full VPN by default, nor change an existing private URL.
+        bound = await feed(42, callback="hub:tg:" + fixture.id)
+        invite = await click(42, bound, "Создать приглашение")
+        await feed(81, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
+        await click(42, await feed(42, callback="hub:tg:" + fixture.id), "Подтвердить привязку")
+        with patch.object(az_console, "protocols", return_value={"vless": "VLESS"}):
+            mine = await click(81, await feed(81, "/my"), "alex")
+            choices = await click(81, mine, "📝 Заявки")
+            proposal = await click(81, choices, "Добавить протокол")
+            await click(81, proposal, "Отправить заявку")
+            notice = next(m for m in reversed(sent) if m.chat_id == 43)
+            item = await click(43, notice, "Открыть заявку")
+            review = await click(43, item, "Проверить изменение")
+            with patch.object(az_bot_profiles, "issue", side_effect=issue) as issued:
+                offer = await click(43, review, "✅ Подтвердить")
+                issued.assert_called_once()
+            self.assertIn("📥 Скачать конфиги", buttons(offer))
+            self.assertIsNone(await click(81, offer, "📥 Скачать конфиги"))
+            draft = await click(43, offer, "📥 Скачать конфиги")
+            checked, = [k for k in buttons(draft) if k.startswith("✅")]
+            self.assertIn("VLESS · AntiZapret", checked)
+            self.assertNotIn("📥 Скачать конфиги", buttons(await click(81, mine, "🔄 Обновить")))
+            await click(43, draft, "Сохранить выбор · 1")
+            mine = await click(81, mine, "🔄 Обновить")
+            self.assertNotIn("🔗 Страница подключения", buttons(mine))
+            files = await click(81, mine, "📥 Скачать конфиги")
+            download = next(cb for cb in buttons(files).values() if cb.startswith("mine:file:"))
+            doc = await feed(81, callback=download)
+            self.assertEqual(doc.chat_id, 81)
+            self.assertTrue(doc.document.filename.endswith("alex.json"))
+            self.assertIsInstance(json.loads(doc.document.data), dict)
+            self.assertNotIn("VPN", doc.caption)
+            self.assertEqual(fixture.call("link")["url"], "https://example.org/az/" + token)
+
+            # Revoke while the file is in memory. The actual outbound middleware
+            # must fail closed even if the request and its first proof were valid.
+            clock.monotonic = lambda: time.monotonic() + 8
+            original_read = client_portal._read
+            async def revoke_after_read(bot, uid, op, *args):
+                result = await original_read(bot, uid, op, *args)
+                if op == "file":
+                    rev = dispatch(root, 42, "tg-grants", [BOT, fixture.id, ""])["revision"]
+                    dispatch(root, 42, "tg-grant", [BOT, fixture.id, rev])
+                return result
+            count = sum(m.__api_method__ == "sendDocument" for m in sent)
+            with patch.object(client_portal, "_read", side_effect=revoke_after_read):
+                self.assertEqual((await feed(81, callback=download)).text, client_portal.UNAVAILABLE)
+            self.assertEqual(sum(m.__api_method__ == "sendDocument" for m in sent), count)
+            self.assertEqual(app.ADMINS, {42, 43, 44})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -46,6 +46,32 @@ class Administration(unittest.TestCase):
         ticket = self.call(actor, op, target)["confirm"]
         return self.call(actor, op, target, ticket)
 
+    def test_installer_preserves_policy_and_all_five_categories(self):
+        import az_approval
+        import az_prompt
+        (self.root/"etc").mkdir(exist_ok=True)
+        with patch.object(az_prompt, "interactive", return_value=False), patch.object(az_prompt, "menu") as menu:
+            az_approval.offer(self.root)
+            menu.assert_not_called()
+        with patch.object(az_prompt, "interactive", return_value=True), patch.object(az_prompt, "menu", side_effect=[0, 1]):
+            az_approval.offer(self.root)
+            self.assertEqual(az_approval.policy(self.root), "")
+            az_approval.offer(self.root)
+            before = az_approval.policy(self.root)
+            az_approval.offer(self.root)
+            self.assertEqual(az_approval.policy(self.root), before)
+            self.assertEqual(az_approval.enabled(before), {"admin-roles", "archives"})
+        for scope, (alias, _) in az_approval.SCOPES.items():
+            active = az_approval.enabled(az_approval.policy(self.root))
+            az_approval.cli(self.root, alias + ":off")
+            self.assertEqual(az_approval.enabled(az_approval.policy(self.root)), active - {scope})
+            az_approval.cli(self.root, alias + ":on")
+            self.assertEqual(az_approval.enabled(az_approval.policy(self.root)), active | {scope})
+        with self.assertRaises(ValueError):
+            az_approval.cli(self.root, "unknown:on")
+        az_approval.cli(self.root, "off")
+        self.assertFalse(az_approval.enabled(az_approval.policy(self.root)))
+
     def test_independent_approval_once_and_stale_challenge(self):
         import az_approval
         (self.root/"etc").mkdir(exist_ok=True)
@@ -69,6 +95,27 @@ class Administration(unittest.TestCase):
             self.call(42,"promote",43,second["confirm"])
         service.az_schedule.main(["--approval","off"], self.root)
         self.assertNotIn("approval", self.call(42,"demote",43))
+
+    def test_console_reply_cannot_approve_replaced_or_expired_plan(self):
+        import az_approval
+        (self.root / "etc").mkdir()
+        az_approval.cli(self.root, "roles:on")
+        old = self.call(42, "promote", 43)
+        new = {}
+
+        def reissue(_):
+            new.update(self.call(42, "promote", 43))
+            return old["approval"]
+
+        with patch("builtins.input", side_effect=reissue), self.assertRaises(ValueError):
+            az_approval.cli(self.root, old["approval"])
+        with self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, new["confirm"])
+        with patch.object(time, "monotonic", return_value=time.monotonic() + 121), \
+                patch("builtins.input") as prompt, self.assertRaises(ValueError):
+            az_approval.cli(self.root, new["approval"])
+        prompt.assert_not_called()
+        self.assertEqual(self.call(42,"roster")["managers"], [42, 44])
 
     def test_require_console_approval_if_policy_changes_before_role_write(self):
         import az_approval

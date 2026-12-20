@@ -100,6 +100,8 @@ def decode(raw: bytes) -> tuple[int, Payload, str]:
         require(op != "merge" or key != arg)
     elif op in DEVICES:
         validate_device(op, arg)
+    elif op == "rq-apply":
+        require(re.fullmatch(r"[1-9][0-9]{0,15}:(?:[a-z0-9]{1,14}\.(?:7|30|90|0))?", arg))
     else:
         require(op in PROFILES)
         arguments(op, arg)
@@ -358,6 +360,9 @@ def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> Non
 
 def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
+    if request["op"] == "rq-apply":
+        import az_bot_decisions
+        return az_bot_decisions.change(root, actor, request, token, "profiles", execute)
     result = confirmed(root, "profiles", actor, request, token, execute)
     if token and request["op"] in ("profile-new", "profile-delete"):
         try:

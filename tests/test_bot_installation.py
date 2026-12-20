@@ -89,7 +89,10 @@ class IsolatedInstall(unittest.TestCase):
         subprocess.run([sys.executable, "-IB", "-c", """
 import inspect, sys
 sys.path.insert(0, sys.argv[1])
-import az_bot_delivery, az_bot_presence, az_bot_geo, az_bot_limits
+import az_bot_delivery, az_bot_presence, az_bot_geo, az_bot_limits, az_bot_admin, az_bot_clients
+assert callable(az_bot_clients.respond) and callable(az_bot_admin.respond)
+import az_bot_requests, az_bot_decisions
+assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change)
 import az_access, awg_stats
 assert az_bot_delivery.az_router.VENDORS
 assert callable(az_bot_delivery.az_share.router_files)
@@ -115,6 +118,13 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
 
     def test_sandbox_and_rollback_inventory(self):
         deployed = self.deploy()
+        self.assertIn(self.dest / "az_bot_clients.py", deployed)
+        self.assertIn(self.dest / "az_bot_files.py", deployed)
+        for script in ("az_bot_requests.py", "az_bot_decisions.py"):
+            self.assertIn(self.dest / script, deployed)
+        for script in ("client_requests.py", "request_review.py", "client_downloads.py"):
+            self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
+        self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()
         template = (ROOT / "bot/awg-bot.service").read_text()
         self.assertTrue(runtime.matches(template, unit.replace(str(self.dest), "/opt/antizapret-awg")))
@@ -140,12 +150,10 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         clients = b"\n".join(data for path, data, _ in self.edits if path.parent == self.dest / "bot")
         self.assertNotIn(b"/run/az-hub/", clients)
         # Permit further reductions but require review for any new capability.
-        netns = {"CAP_SYS_ADMIN", "CAP_NET_ADMIN"}
-        read = netns | {"CAP_DAC_READ_SEARCH"}
-        write = netns | {"CAP_NET_RAW", "CAP_DAC_OVERRIDE", "CAP_CHOWN", "CAP_FOWNER"}
-        drop_uid = {"CAP_SETUID", "CAP_SETGID"}
-        ceilings = {"delivery": read | drop_uid, "doctor": read | {"CAP_NET_RAW"},
-                    "limits": write, "profiles": write | drop_uid, "archive": write | drop_uid | {"CAP_FSETID"}}
+        net = {"CAP_NET_ADMIN"}
+        write = net | {"CAP_DAC_OVERRIDE", "CAP_CHOWN", "CAP_FOWNER"}
+        ceilings = {"delivery": net | {"CAP_SETUID", "CAP_SETGID"}, "doctor": net,
+                    "limits": net, "profiles": write, "archive": write | {"CAP_FSETID"}}
         for name in sockets:
             body = deployed[self.units / name].decode()
             endpoint = body.split("ListenStream=")[1].splitlines()[0]
@@ -170,13 +178,108 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             caps = set(cap_lines[0].split())
             worker = name.removeprefix("az-hub-").removesuffix(".socket")
             self.assertFalse(caps - ceilings.get(worker, set()), name)
-            if worker == "reader":
-                self.assertIn("RestrictNamespaces=yes", service.splitlines())
+            self.assertIn("RestrictNamespaces=yes", service.splitlines(), name)
+            self.assertIn("ProtectControlGroups=yes", service.splitlines(), name)
+            self.assertRegex(service, r"(?m)^SystemCallFilter=~.*@mount .*@reboot ", name)
+            if worker in ("archive", "profiles"):
+                writes = service.split("ReadWritePaths=")[1].splitlines()[0]
+                self.assertNotIn("/etc/antizapret-vless", writes)
+                if worker == "archive":
+                    self.assertIn("-/etc/az-hub", writes)  # appearance.lock for backups
+                    self.assertNotIn("/var/lib/az-hub-hwid", writes)
             self.assertIn("-/etc/shadow", service)
             self.assertIn("RestrictAddressFamilies=", service)
             self.assertNotIn("EnvironmentFile=", service)
             self.assertIn("ConditionPathExists=/opt/antizapret-awg/bot.env", service)
             self.assertIn(self.dest / Path(service.split("ExecStart=")[1].splitlines()[0].split()[-1]).name, deployed)
+
+    def test_system_service_permissions(self):
+        net = {"CAP_NET_ADMIN"}
+        raw = net | {"CAP_NET_RAW"}
+        for path, caps in (("bot/awg-stats", net), ("bot/awg-expire", net),
+                           ("bot/awg-reintegrate", raw),
+                           ("overlay/systemd/awg3@", raw | {"CAP_NET_BIND_SERVICE"})):
+            body = (ROOT / (path + ".service")).read_text()
+            self.assertEqual(body.count("CapabilityBoundingSet="), 1)
+            self.assertEqual(set(body.split("CapabilityBoundingSet=")[1].splitlines()[0].split()), caps)
+            for entry in ("NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes",
+                          "RestrictNamespaces=yes", "ProtectControlGroups=yes", "ProtectKernelModules=yes",
+                          "SystemCallErrorNumber=EPERM", "RestrictSUIDSGID=yes"):
+                self.assertIn(entry, body.splitlines(), path)
+            self.assertRegex(body, r"(?m)^SystemCallFilter=~.*@mount .*@reboot ", path)
+            if path.endswith("@"):
+                self.assertIn("DeviceAllow=/dev/net/tun rw", body)
+            else:
+                self.assertIn("ProtectKernelTunables=yes", body)
+
+    def test_restricted_jobs_and_unmodified_cli(self):
+        import az_job_limits as jobs
+        import az_stock
+        self.assertIn(self.dest / "az_vless_speed.py", {path for path, _, _ in self.edits})
+        cli = "/usr/local/bin/az-vless"
+        args = ["stats", "--record"]
+        work = Path("/run/az-hub/az-recovery-ab_1/tmp13243")
+        base = Path("/root/antizapret")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(jobs.vless_command(args), [cli, *args])
+            self.assertEqual(jobs.vless_addresses()[:3], ["ip", "-n", "az-vless"])
+            self.assertEqual(az_stock.export_command(base, work)[0], "unshare")
+            os.environ["AZ_HUB_RESTRICTED_WORKER"] = "archive"
+            addresses = jobs.vless_addresses()
+            self.assertIn("--property=CapabilityBoundingSet=", addresses)
+            self.assertIn("--property=NetworkNamespacePath=/run/netns/az-vless", addresses)
+            self.assertIn("--property=User=nobody", addresses)
+            with self.assertRaises(ValueError):
+                jobs.vless_command(["speed-prepare", "--help"])
+            speed = jobs.vless_command(["speed-prepare", "a"*64])
+            self.assertIn("--property=ReadWritePaths=/run", speed)
+            self.assertIn("--property=IPAddressDeny=any", speed)
+            self.assertEqual(speed[-4:], ["--", cli, "speed-prepare", "a"*64])
+            stock = az_stock.export_command(base, work)
+            self.assertIn("--property=CapabilityBoundingSet=", stock)
+            self.assertIn("--property=BindPaths=" + str(work) + ":/root/antizapret", stock)
+            self.assertNotIn("BACKUP_PASS", repr(stock))
+            for invalid in (base, work / "..", work.parent / "tmp1:/etc"):
+                with self.assertRaises(ValueError):
+                    az_stock.export_command(base, invalid)
+            self.assertEqual(jobs.vless_command(["export", "name"]), [cli, "export", "name"])
+            counters = jobs.vless_command(args, quota=True)
+            self.assertIn("--property=IPAddressDeny=any", counters)
+            self.assertIn("--setenv=AZ_QUOTA_SNAPSHOT=1", counters)
+            self.assertEqual(counters[-4:], ["--", cli, *args])
+            tag = "--property=RootDirectory=/tmp"
+            edit = jobs.vless_command(["confirm", tag])
+            self.assertEqual(edit[-4:], ["--", cli, "confirm", tag])
+            self.assertNotIn(tag, edit[:-1])
+            with patch.object(jobs, "_needs_hwid_header", return_value=True):
+                binding = ["--device-key", "a"*64, "device-binding", "azd" + "0"*12]
+                for action in ("bind", "reset"):
+                    with patch.object(Path, "is_dir", return_value=False):
+                        cmd = jobs.vless_command([*binding, action])
+                    self.assertIn("--property=ConfigurationDirectory=az-subscription/guard", cmd)
+                    self.assertIn("CAP_NET_BIND_SERVICE", str(cmd))
+                    self.assertIn("TemporaryFileSystem=/var/log/nginx:", str(cmd))
+                    self.assertNotIn("CAP_DAC_OVERRIDE", str(cmd))
+                    with patch.object(Path, "is_dir", return_value=True):
+                        existing = jobs.vless_command([*binding, action])
+                    self.assertIn("--property=ReadWritePaths=/etc/az-subscription/guard", existing)
+                    self.assertNotIn("ConfigurationDirectory", str(existing))
+                for cmd in (edit, counters, jobs.vless_command([*binding, "off"])):
+                    self.assertNotIn("az-subscription/guard", str(cmd))
+                    self.assertNotIn("CAP_NET_BIND_SERVICE", str(cmd))
+            with patch.object(jobs, "_needs_hwid_header", return_value=False):
+                self.assertNotIn("CAP_NET_BIND_SERVICE", str(jobs.vless_command([*binding, "reset"])))
+            with self.assertRaises(ValueError):
+                jobs.doctor_command(["sh"])
+            with self.assertRaises(ValueError):
+                jobs.restore_command(work / "../hub.tar.gz")
+            job = jobs.restore_command(work.parent / "open-hub/plain")
+            self.assertIn("--setenv=AZ_HUB_JOB_ROLE", job)
+            for cmd in (job, counters, edit, jobs.doctor_command(["/usr/local/bin/awg-doctor", "--deep"])):
+                self.assertIn("--property=RestrictNamespaces=mnt net", cmd)
+                self.assertIn("--property=ProtectSystem=strict", cmd)
+                self.assertIn("--property=NoNewPrivileges=yes", cmd)
+                self.assertNotIn("BACKUP_PASS", repr(cmd))
 
     def test_frontend_has_no_private_files_and_old_code_stays(self):
         self.edits.append((self.dest / "bot.env", b"secret", 0o600))

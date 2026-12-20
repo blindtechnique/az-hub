@@ -1,0 +1,270 @@
+"""Private client requests. Only opaque handles and server-defined choices cross the client UI."""
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+from typing import Iterator
+
+import az_audit
+import az_bot_clients as portal
+from az_bot_clients import require
+from az_bot_reader import Payload, grant
+import az_clients as hub
+import az_console
+
+ADMIN = {"list", "item", "decline", "done", "skip"}
+DECISIONS = {"decline": "declined", "done": "done", "skip": "skipped"}
+OPEN = ("pending", "running", "review")
+PAGE = 7
+NEW = "-"
+ID = r"[a-f0-9]{20}"
+
+
+def validate(op: str, value: object) -> None:
+    if type(value) is not list or len(value) != 3:
+        raise PermissionError
+    bot, key, arg = value
+    require(type(bot) is int and 0 < bot < 2**52 and type(key) is str and type(arg) is str)
+    if op in ("menu", "submit"):
+        require(key == NEW or re.fullmatch(ID, key))
+    elif op == "list":
+        require(re.fullmatch(r"[0-9]{1,5}", key))
+    else:
+        require(op in ADMIN | {"cancel", "result"} and re.fullmatch(ID, key))
+    if op == "submit":
+        require(re.fullmatch(r"[a-z0-9]{1,14}\.[0-9a-f]{16}", arg))
+    elif op in DECISIONS:
+        require(re.fullmatch(ID, arg))
+    else:
+        require(not arg)
+
+
+@contextmanager
+def queue(root: Path) -> Iterator[sqlite3.Connection]:
+    """Never keep this transaction open while invoking a profile or limit writer."""
+    folder = root / "var/lib/az-hub-requests"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = folder / "requests.db"
+    require(not folder.is_symlink() and folder.stat().st_uid == os.geteuid()
+            and not folder.stat().st_mode & 0o077 and not file.is_symlink())
+    if file.exists():
+        require(file.is_file() and file.stat().st_uid == os.geteuid() and file.stat().st_nlink == 1)
+    with closing(sqlite3.connect(file, timeout=4)) as db, db:
+        file.chmod(0o600)
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS requests (
+            id TEXT PRIMARY KEY, bot INTEGER, uid INTEGER, handle TEXT, card TEXT, epoch TEXT,
+            kind TEXT, code TEXT, title TEXT, policy TEXT, state TEXT, created INTEGER,
+            modified INTEGER, admin INTEGER, subject TEXT)""")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS pending_kind ON requests(bot,uid,handle,kind)
+                      WHERE state IN ('pending','running','review')""")
+        db.execute("CREATE INDEX IF NOT EXISTS inbox ON requests(bot,state,created)")
+        db.execute("CREATE INDEX IF NOT EXISTS personal ON requests(bot,uid,handle)")
+        now = int(time.time())
+        # Both systemd workers have a shorter hard deadline. A lost result
+        # requires human reconciliation, never another invocation of the writer.
+        db.execute("UPDATE requests SET state='review' WHERE state='running' AND modified<?", (now-1200,))
+        db.execute("UPDATE requests SET state='expired' WHERE state='pending' AND created<?", (now-7*86400,))
+        db.execute("""DELETE FROM requests WHERE state NOT IN ('pending','running','review')
+                      AND modified<?""", (now-90*86400,))
+        yield db
+
+
+def context(root: Path, bot: int, uid: int, handle: str) -> tuple[str, str, Payload]:
+    """A read-only check, including from the limits sandbox. No Telegram ID from a button."""
+    portal.identity(root, bot)
+    file = root / "var/lib/az-hub-schedules/client-telegram.db"
+    require(file.is_file() and not file.is_symlink() and file.stat().st_uid == os.geteuid()
+            and not file.stat().st_mode & 0o077)
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        active = db.execute("SELECT epoch FROM portal WHERE bot=? AND enabled=1", (bot,)).fetchone()
+        require(active)
+        if handle == NEW:
+            nonce = portal.intake(db, bot)
+            require(nonce and not db.execute("SELECT 1 FROM bindings WHERE bot=? AND uid=?", (bot, uid)).fetchone())
+            return hub.fingerprint(active["epoch"], nonce), "", {}
+        row = db.execute("SELECT * FROM bindings WHERE bot=? AND uid=? AND handle=?", (bot, uid, handle)).fetchone()
+        require(row)
+        groups = hub.load(root / hub.STORE)
+        require(portal.active(row, groups.get(row["card"], {})))
+        return active["epoch"], row["card"], groups
+
+
+def protocols(root: Path) -> dict[str, str]:
+    return {k: v for k, v in az_console.protocols(root).items() if k in (*hub.DEVICE_SERVICES, "vanilla")}
+
+
+def choices(root: Path, key: str, view: Payload, groups: Payload) -> dict[str, Payload]:
+    card, group = view[key], groups[key]
+    options = {}
+    rule, budget = group.get("access", {}), group.get("budget", {})
+    rate = group.get("speed")
+    paused = rule.get("paused")
+    disabled = rule.get("disabled_modes", [])
+    until = rule.get("until", 0)
+
+    def add(code: str, kind: str, title: str, arg: str, original: object) -> None:
+        options[code] = dict(kind=kind, title=title, arg=arg,
+                             policy=hub.fingerprint(card["id"], code, arg, original))
+
+    if paused:
+        add("resume", "access", "Снять ручную паузу", "resume", rule)
+    modes = {m for p in card["profiles"] for m in hub.profile_modes(p)}
+    for mode, name in (("az", "AntiZapret"), ("vpn", "Полный VPN")):
+        if mode in disabled and mode in modes:
+            add("m"+mode, "access", "Включить " + name, "mode-" + mode + "-on", rule)
+    if until:
+        for days in (7, 30, 90, 365):
+            add("d"+str(days), "term", f"Продлить на {days} дней", "+" + str(days), until)
+    if budget.get("limit"):
+        for gb in (5, 10, 25, 50, 100):
+            if budget["limit"] + gb * 1024**3 < 2**63:
+                add("q"+str(gb), "budget", f"Квота · +{gb} ГБ", "+" + str(gb),
+                    [budget["limit"], budget.get("next_reset")])
+    if rate:
+        for delta in (5, 10, 25, 50, 100):
+            down, up = rate["down"] + delta, rate["up"] + delta
+            if max(down, up) <= 10000:
+                add("s"+str(delta), "speed", f"Скорость · ↓ {down} ↑ {up} Мбит/с", f"{down}/{up}", rate)
+    if not card["missing"] and not hub.closed(group):
+        used = {p["service"] for p in card["profiles"] if p.get("certificate_record", "V") == "V"}
+        names = [name for name in card["names"] if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}", name)]
+        for svc, label in protocols(root).items():
+            if svc in used:
+                continue
+            for name in names:
+                try:
+                    # Check duplicate names on other cards and support for an existing speed policy.
+                    hub.attach(groups, view, key, json.dumps([name, svc]), "")
+                except (ValueError, OSError):
+                    continue
+                add("p"+svc, "protocol", "Добавить " + label, svc, [name, label])
+                options["p"+svc]["name"] = name
+                break
+    return options
+
+
+def options(root: Path, key: str, groups: Payload) -> tuple[str, dict[str, Payload]]:
+    if not key:
+        return "", {"new": dict(kind="new", title="Первый доступ", policy="new")}
+    view = hub.cards(hub.inspect(root), groups)
+    card = view.get(key)
+    require(card and card["profiles"] and not card.get("deleting"))
+    return card["name"][:150], choices(root, key, view, groups)
+
+
+def ticket(db: sqlite3.Connection, bot: int, key: str) -> sqlite3.Row:
+    row = db.execute("SELECT * FROM requests WHERE id=? AND bot=?", (key, bot)).fetchone()
+    if not row:
+        raise PermissionError
+    return row
+
+
+def verify(root: Path, row: sqlite3.Row) -> tuple[str, dict[str, Payload]]:
+    epoch, key, groups = context(root, row["bot"], row["uid"], row["handle"])
+    require(epoch == row["epoch"] and key == row["card"])
+    return options(root, key, groups)
+
+
+def public(row: sqlite3.Row) -> Payload:
+    return {k: row[k] for k in ("id", "kind", "title", "state", "created")}
+
+
+def stamped(result: Payload) -> Payload:
+    return dict(result, stamp=hub.fingerprint(result))
+
+
+def client(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key: str, arg: str) -> Payload:
+    if op in ("cancel", "result"):
+        row = ticket(db, bot, key)
+        require(row["uid"] == uid)
+        name, _ = verify(root, row)
+        if op == "result":
+            require(row["state"] in ("done", "skipped", "declined"))
+            return stamped(dict(public(row), name=name))
+        require(row["state"] == "pending")
+        db.execute("UPDATE requests SET state='cancelled',modified=? WHERE id=?", (int(time.time()), key))
+        return dict(handle=row["handle"])
+
+    epoch, card, groups = context(root, bot, uid, key)
+    name, menu = options(root, card, groups)
+    history = db.execute("""SELECT * FROM requests WHERE bot=? AND uid=? AND handle=? AND epoch=?
+                          ORDER BY state IN ('pending','running','review') DESC, rowid DESC LIMIT 10""",
+                         (bot, uid, key, epoch)).fetchall()
+    blocked = {r["kind"] for r in history if r["state"] in OPEN}
+    now = int(time.time())
+    cooldown = bool(key == NEW and not blocked and history and now - max(r["created"] for r in history) < 60)
+    available = {k: dict(kind=v["kind"], title=v["title"]) for k, v in menu.items()
+                 if v["kind"] not in blocked and not cooldown}
+    # A successful first request moves to the new card. Even if it is later
+    # unlinked, the original submit button must not become valid again.
+    latest = db.execute("SELECT id FROM requests WHERE bot=? AND uid=? ORDER BY rowid DESC LIMIT 1",
+                        (bot, uid)).fetchone()
+    old = [public(r) for r in history]
+    stamp = hub.fingerprint(bot, uid, key, epoch, menu, old, latest and latest["id"])
+    rev = hub.fingerprint(stamp, now // 86400)[:16]
+    if op == "menu":
+        return stamped(dict(name=name, options=available, history=old, revision=rev, cooldown=cooldown))
+    code, revision = arg.split(".")
+    require(revision in (rev, hub.fingerprint(stamp, now // 86400 - 1)[:16]) and code in available)
+    choice = menu[code]
+    # Disabled/re-enabled portals and replaced bindings must not inherit open requests.
+    db.execute("""UPDATE requests SET state='expired' WHERE bot=? AND uid=? AND handle=?
+                  AND epoch<>? AND state='pending'""", (bot, uid, key, epoch))
+    rid = secrets.token_hex(10)
+    db.execute("""INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (rid, bot, uid, key, card, epoch, choice["kind"], code, choice["title"], choice["policy"],
+                "pending", now, now, None, ""))
+    require(context(root, bot, uid, key)[:2] == (epoch, card))
+    return dict(id=rid, admins=portal.telegram_store.configured_ids(root / hub.STORE.parent))
+
+
+def review(root: Path, row: sqlite3.Row, actor: int, acl: list[int]) -> Payload:
+    result = dict(public(row), uid=row["uid"], card=row["card"], subject=row["subject"], valid=False)
+    try:
+        name, menu = verify(root, row)
+        result["name"] = name
+        result["valid"] = menu.get(row["code"], {}).get("policy") == row["policy"]
+    except PermissionError:
+        pass  # Keep a stale application visible to administrators for closure.
+    result["revision"] = hub.fingerprint(actor, acl, tuple(row))[:20]
+    if row["kind"] == "new" and result["valid"]:
+        result["protocols"] = protocols(root)
+    return result
+
+
+def respond(root: Path, actor: int, op: str, value: list) -> Payload:
+    validate(op, value)
+    bot, key, arg = value
+    if op not in ADMIN:
+        with queue(root) as db:
+            return client(root, db, bot, actor, op, key, arg)
+    acl = grant(root, actor)
+    portal.identity(root, bot)
+    with queue(root) as db:
+        if op == "list":
+            rows = db.execute("""SELECT * FROM requests WHERE bot=? AND state IN ('pending','running','review')
+                              ORDER BY created, rowid LIMIT ? OFFSET ?""",
+                              (bot, PAGE+1, int(key)*PAGE)).fetchall()
+            result = dict(items=[dict(public(r), uid=r["uid"]) for r in rows[:PAGE]], more=len(rows)>PAGE)
+        else:
+            row = ticket(db, bot, key)
+            result = review(root, row, actor, acl)
+            if op in DECISIONS:
+                require(actor != row["uid"] and arg == result["revision"])
+                require(row["state"] == ("pending" if op == "decline" else "review"))
+                with az_audit.action(root, actor, "rq-" + op, key):
+                    require(acl == grant(root, actor))
+                    db.execute("UPDATE requests SET state=?,admin=?,modified=? WHERE id=?",
+                               (DECISIONS[op], actor, int(time.time()), key))
+                    require(acl == grant(root, actor))
+                result = dict(notify=row["uid"], id=key, state=DECISIONS[op])
+        require(acl == grant(root, actor))
+        return result

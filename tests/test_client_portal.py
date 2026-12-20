@@ -1,0 +1,477 @@
+"""Exercise the actual admin IPC decoder against disposable registry/ACL files."""
+from base64 import b64decode, urlsafe_b64encode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "overlay/bin"))
+import az_bot_admin as worker
+import az_bot_files
+import az_bot_clients as portal
+import az_clients as hub
+import test_hub_share
+
+BOT = 123456
+
+
+def vless_fixture(root, name):
+    """Same offline feed and JSON renderer as the actual VLESS service."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vless"))
+    import feed
+    import manage
+    import profiles
+    user = profiles.new_user()
+    config = dict(version=1, host="vpn.example", sni="tls.example", port=38443, base="https://example.org/az",
+                  fake="198.18.0.0/15", az="172.29.240.0/24", vpn="172.28.240.0/24", transit="192.168.240.0/30",
+                  xhttp_port=24443, tls_port=8443, sid="a"*16, users={name: user})
+    key = test_hub_share.ssl("genpkey", "-algorithm", "X25519", "-outform", "DER")
+    public = test_hub_share.ssl("pkey", "-inform", "DER", "-pubout", "-outform", "DER", data=key)
+    for field, raw in (("private", key), ("public", public)):
+        config[field] = urlsafe_b64encode(raw[-32:]).decode().rstrip("=")
+    directory = root / "etc/antizapret-vless"
+    directory.mkdir(exist_ok=True)
+    (directory / "state.json").write_text(json.dumps(config))
+    (directory / "feed.json").write_bytes(manage.build(config, [config["fake"]], None, verify=False)[manage.FEED])
+    return user, (feed, profiles)
+
+
+def setup_server(root):
+    env = root / worker.BASE / "bot.env"
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.write_text("AWG_BOT_ADMINS=42,43,44\nAWG_BOT_TOKEN=123456:offline\n")
+    env.chmod(0o600)
+    worker.store.write_json(env.parent / ".bot-superadmins.json", dict(owner=42, ids=[44]))
+    wg = root / "etc/wireguard/antizapret.conf"
+    wg.parent.mkdir(parents=True, exist_ok=True)
+    wg.write_text("# Client = anna\n[Peer]\nPublicKey = AAA\n# Client = boris\n[Peer]\nPublicKey = BBB\n")
+    return env, {c["name"]: c["id"] for c in hub.request(root, "list")["clients"]}
+
+
+def dispatch(root, actor, op, value, token=""):
+    return worker.respond(root, json.dumps(dict(actor=actor, op=op, value=value, token=token)).encode())
+
+
+class ClientPortal(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env, keys = setup_server(self.root)
+        self.a, self.b = keys["anna"], keys["boris"]
+        self.path = self.root / hub.STORE
+        self.db = self.root / "var/lib/az-hub-schedules/client-telegram.db"
+
+    def tg(self, actor, op, key="", rev=""):
+        return dispatch(self.root, actor, "tg-" + op, [BOT, key, rev])
+
+    def toggle(self, op="enable"):
+        self.tg(42, op, rev=self.tg(42, "settings")["revision"])
+
+    def act(self, op, key, issuer=43):
+        return self.tg(issuer, op, key, self.tg(issuer, "status", key)["revision"])
+
+    def bind(self, key, who=71, issuer=43):
+        link = self.act("invite", key, issuer)
+        self.tg(who, "claim", link["invitation"])
+        self.assertEqual(self.act("approve", key, issuer)["notify"], who)
+        return next(v["handle"] for v in self.tg(who, "mine")["cards"]
+                    if v["name"] == self.tg(issuer, "status", key)["name"])
+
+    def test_owner_switch_closed_by_default_and_no_role_changes(self):
+        before = self.env.read_bytes()
+        self.assertFalse(self.tg(42, "settings")["enabled"])
+        self.assertFalse(self.tg(43, "status", self.a)["enabled"])
+        self.assertEqual(self.tg(72, "mine")["cards"], [])
+        revision = self.tg(42, "settings")["revision"]
+        for actor in (43, 44, 71):
+            with self.assertRaises(PermissionError):
+                self.tg(actor, "enable", rev=revision)
+        self.toggle()
+        key = self.bind(self.a, who=43, issuer=44)
+        self.assertEqual(self.tg(43, "card", key)["name"], "anna")
+        self.assertEqual(self.env.read_bytes(), before)
+        self.assertEqual(worker.store.configured_ids(self.env.parent), [42, 43, 44])
+        for op in ("invite", "approve", "unlink", "allow", "cancel", "deny", "status"):
+            with self.assertRaises(PermissionError):
+                self.tg(71, op, self.a, "" if op == "status" else "0" * 20)
+        with self.assertRaises(PermissionError):
+            dispatch(self.root, 71, "history", 0)
+        invite = self.act("invite", self.b)
+        self.toggle("disable")
+        with self.assertRaises(PermissionError):
+            self.tg(43, "card", key)
+        self.toggle()
+        with self.assertRaises(PermissionError):
+            self.tg(72, "claim", invite["invitation"])
+        self.assertEqual(self.tg(43, "card", key)["name"], "anna")
+
+    def test_claim_once_parallel_no_disclosure_until_issuer_approves(self):
+        self.toggle()
+        link = self.act("invite", self.a)["invitation"]
+        self.assertRegex(link, r"^[A-Za-z0-9_-]{32}$")
+        self.assertNotIn(link.encode(), self.db.read_bytes())
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+
+        def claim(uid):
+            try:
+                self.tg(uid, "claim", link)
+                return uid
+            except PermissionError:
+                return None
+
+        with ThreadPoolExecutor(4) as pool:
+            winners = [v for v in pool.map(claim, [71, 72, 73, 71]) if v]
+        self.assertEqual(len(winners), 1)
+        uid = winners[0]
+        self.assertEqual(self.tg(uid, "mine"), {"cards": []})
+        with self.assertRaises(PermissionError):
+            self.tg(uid, "card", self.a)
+        self.assertIsNone(claim(uid))
+        self.assertEqual(self.tg(43, "status", self.a)["candidate"], uid)
+        with self.assertRaises(PermissionError):
+            self.act("approve", self.a, issuer=42)
+        rev = self.tg(43, "status", self.a)["revision"]
+        self.tg(43, "approve", self.a, rev)
+        with self.assertRaises(PermissionError):
+            self.tg(43, "approve", self.a, rev)
+        with self.assertRaises(PermissionError):
+            self.act("invite", self.a)
+        self.assertEqual(self.tg(uid, "mine")["cards"][0]["name"], "anna")
+        self.assertNotIn(link.encode(), (self.root / "var/lib/az-hub-audit/actions.db").read_bytes())
+
+    def test_cancel_expire_role_regrant_and_profile_change(self):
+        self.toggle()
+        invite = self.act("invite", self.a)
+        self.act("cancel", self.a)
+        with self.assertRaises(PermissionError):
+            self.tg(71, "claim", invite["invitation"])
+        invite = self.act("invite", self.a)
+        with patch.object(time, "time", return_value=invite["expires"]):
+            with self.assertRaises(PermissionError):
+                self.tg(71, "claim", invite["invitation"])
+            self.assertNotIn("issuer", self.tg(43, "status", self.a))
+        for change in ("revoke", "merge"):
+            invite = self.act("invite", self.a)
+            self.tg(71, "claim", invite["invitation"])
+            old = self.tg(43, "status", self.a)["revision"]
+            if change == "revoke":
+                original = self.env.read_text()
+                self.env.write_text(original.replace(",43,", ","))
+                with self.assertRaises(PermissionError):
+                    self.tg(43, "approve", self.a, old)
+                self.env.write_text(original)
+            else:
+                plan = hub.request(self.root, "merge", self.a, self.b)
+                hub.request(self.root, "merge", self.a, self.b, plan["confirm"])
+            with self.assertRaises(PermissionError):
+                self.tg(43, "approve", self.a, old)
+            self.assertNotIn("issuer", self.tg(43, "status", self.a))
+            self.assertFalse(self.tg(71, "mine")["cards"])
+
+    def test_personal_view_and_revoke_old_buttons_after_restore_rebind_merge(self):
+        self.toggle()
+        a = self.bind(self.a)
+        b = self.bind(self.b, 72)
+        before = self.path.read_bytes()
+        self.assertEqual([v["name"] for v in self.tg(71, "mine")["cards"]], ["anna"])
+        for uid, key in ((71, b), (72, a), (42, a), (71, self.b), (72, self.a), (73, a)):
+            for op in ("card", "page"):
+                with self.assertRaises(PermissionError):
+                    self.tg(uid, op, key)
+        self.act("unlink", self.a)
+        self.path.write_bytes(before)
+        self.assertFalse(self.tg(71, "mine")["cards"])
+        replacement = self.bind(self.a, 72)
+        self.assertNotEqual(a, replacement)
+        self.assertEqual(len(self.tg(72, "mine")["cards"]), 2)
+        with self.assertRaises(PermissionError):
+            self.tg(71, "card", a)
+        plan = hub.request(self.root, "merge", self.a, self.b)
+        hub.request(self.root, "merge", self.a, self.b, plan["confirm"])
+        self.assertFalse(self.tg(72, "mine")["cards"])
+        for key in (b, replacement):
+            with self.assertRaises(PermissionError):
+                self.tg(72, "card", key)
+
+    def test_expiry_after_claim_and_lost_issuer_during_commit(self):
+        self.toggle()
+        invite = self.act("invite", self.a)
+        self.tg(71, "claim", invite["invitation"])
+        rev = self.tg(43, "status", self.a)["revision"]
+        with patch.object(portal.time, "time", return_value=invite["expires"]):
+            with self.assertRaises(PermissionError):
+                self.tg(43, "approve", self.a, rev)
+            self.assertFalse(self.tg(71, "mine")["cards"])
+        self.assertNotIn("candidate", self.tg(43, "status", self.a))
+        invite = self.act("invite", self.a)
+        self.tg(71, "claim", invite["invitation"])
+        save = hub.save
+
+        def revoke(path, data):
+            save(path, data)
+            self.env.write_text(self.env.read_text().replace(",43,", ","))
+
+        with patch.object(hub, "save", side_effect=revoke), self.assertRaises(PermissionError):
+            self.act("approve", self.a)
+        self.assertNotIn("candidate", self.tg(42, "status", self.a))
+        self.assertFalse(self.tg(71, "mine")["cards"])
+        with self.assertRaises(PermissionError):
+            self.act("invite", self.a, issuer=43)
+        self.bind(self.a, who=72, issuer=42)
+        self.assertFalse(self.tg(71, "mine")["cards"])
+
+    def test_recycled_name_and_split_do_not_inherit_grants(self):
+        self.toggle()
+        plan = hub.request(self.root, "merge", self.a, self.b)
+        hub.request(self.root, "merge", self.a, self.b, plan["confirm"])
+        handle = self.bind(self.a)
+        ref = hub.load(self.path)[self.a]["refs"][1]
+        plan = hub.request(self.root, "detach", self.a, ref)
+        hub.request(self.root, "detach", self.a, ref, plan["confirm"])
+        with self.assertRaises(PermissionError):
+            self.tg(71, "card", handle)
+        self.bind(self.a, who=72)
+        wg = self.root / "etc/wireguard/antizapret.conf"
+        wg.write_text(wg.read_text().replace("AAA", "CCC"))
+        self.assertFalse(self.tg(72, "mine")["cards"])
+        self.assertFalse(self.tg(71, "mine")["cards"])
+
+    def test_vless_quota_and_hidden_credentials(self):
+        state = self.root / "etc/antizapret-vless/state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps(dict(users={"solo": dict(az="private-uuid", vpn="other-uuid",
+                         expires=2000000000, quota=dict(limit=300, up=200, down=100))})))
+        self.toggle()
+        key = next(c["id"] for c in hub.request(self.root, "list")["clients"] if c["name"] == "solo")
+        handle = self.bind(key)
+        view = self.tg(71, "card", handle)
+        profile, = view["profiles"]
+        self.assertTrue(profile["exhausted"])
+        self.assertEqual(profile["modes"], ["az", "vpn"])
+        self.assertNotIn("uuid", json.dumps(view))
+        self.assertNotIn("traffic_id", json.dumps(view))
+
+    def test_only_safe_fields_for_own_card_and_traffic(self):
+        self.toggle()
+        handle = self.bind(self.a)
+        groups = hub.load(self.path)
+        groups[self.a].update(description="private-note", access=dict(paused=False, until=2000000000),
+                              speed=dict(down=20, up=5), device_limit=2,
+                              devices={"a"*12: dict(label="phone", refs=[])},
+                              budget=dict(limit=10000, used=2400, marks={}, vless={}))
+        hub.save(self.path, groups)
+        with closing(sqlite3.connect(self.env.parent / "stats.db")) as db, db:
+            db.execute("CREATE TABLE totals(pubkey TEXT,rx_life,tx_life,last_handshake,endpoint)")
+            db.execute("INSERT INTO totals VALUES('AAA',100,2300,42,'192.0.2.1:42')")
+            db.execute("INSERT INTO totals VALUES('BBB',91000,92000,42,'192.0.2.2:42')")
+        data = self.tg(71, "card", handle)
+        self.assertEqual(data["devices"], ["phone"])
+        self.assertEqual(data["traffic"], dict(down=2300, up=100))
+        self.assertEqual(data["budget"]["used"], 2400)
+        self.assertEqual(data["speed"], dict(down=20, up=5))
+        self.assertEqual(data["profiles"][0]["modes"], ["az"])
+        for field in ("private-note", "192.0.2.", "AAA", "BBB", "boris", "marks", "issuer", "ref", "token"):
+            self.assertNotIn(field, json.dumps(data))
+
+    def file_fixture(self):
+        # Use the same on-disk fixture and credential checks as public HTTPS.
+        fixture = test_hub_share.Grants()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.root = fixture.root
+        self.env = self.root / worker.BASE / "bot.env"
+        self.env.parent.mkdir(parents=True, exist_ok=True)
+        self.env.write_text("AWG_BOT_ADMINS=42,43\nAWG_BOT_TOKEN=123456:offline\n")
+        self.env.chmod(0o600)
+        self.toggle()
+        key = fixture.id
+        handle = self.bind(key)
+        return fixture, key, handle
+
+    def test_files_are_per_binding_and_have_no_implicit_page_or_publication(self):
+        fixture, key, handle = self.file_fixture()
+        info = self.tg(43, "grants", key)
+        option, = info["options"]
+        self.assertEqual(info["defaults"][option], ["alex", "vanilla"])
+        self.assertFalse(info["selected"])
+        command = info["revision"] + ":" + option
+        for user, action, target, arg in [(71, "grants", key, ""), (71, "grant", key, command),
+                                         (71, "files", handle, ""), (43, "grant", key, command + ":" + option),
+                                         (43, "grant", key, info["revision"] + ":" + "f"*20)]:
+            with self.assertRaises(PermissionError):
+                self.tg(user, action, target, arg)
+        self.assertEqual(self.tg(43, "grant", key, command)["count"], 1)
+        self.assertFalse(self.tg(71, "card", handle)["page"])
+        self.assertFalse(fixture.call("options")["shared"])
+        fid, = self.tg(71, "files", handle)["files"]
+        data = self.tg(71, "file", handle, fid)
+        self.assertEqual(b64decode(data["content"]), fixture.raw.encode())
+        self.assertNotIn(data["content"], json.dumps(self.tg(71, "card", handle)))
+        self.assertNotIn(data["content"].encode(), (self.root / "var/lib/az-hub-schedules/client-telegram.db").read_bytes())
+        for user, action, target, arg in [(71, "page", handle, ""), (72, "file", handle, fid),
+                                         (71, "file", handle, option), (43, "grant", key, command)]:
+            with self.assertRaises(PermissionError):
+                self.tg(user, action, target, arg)
+        fixture.apply("access", "pause")
+        self.assertFalse(self.tg(71, "card", handle)["downloads"])
+        with self.assertRaises(PermissionError):
+            self.tg(71, "file", handle, fid)
+        fixture.apply("access", "resume")
+        self.act("unlink", key)
+        other = self.bind(key)
+        for old in (other, handle):
+            with self.assertRaises(PermissionError):
+                self.tg(71, "file", old, fid)
+        self.assertFalse(self.tg(43, "grants", key)["stored"])
+
+    def test_profile_forbids_download_despite_telegram_grant(self):
+        fixture, key, handle = self.file_fixture()
+        info = self.tg(43, "grants", key)
+        self.tg(43, "grant", key, info["revision"] + ":" + next(iter(info["options"])))
+        fid, = self.tg(71, "files", handle)["files"]
+        before = self.tg(43, "grants", key)
+        ref = fixture.call("show")["profiles"][0]["ref"]
+        fixture.apply("wg-policy", ref + ":wg:off")
+        self.assertFalse(self.tg(71, "card", handle)["downloads"])
+        self.assertFalse(self.tg(43, "grants", key)["options"])
+        with self.assertRaises(PermissionError):
+            self.tg(71, "file", handle, fid)
+        with self.assertRaises(PermissionError):
+            self.tg(43, "grant", key, before["revision"] + ":" + next(iter(before["options"])))
+        self.tg(43, "grant", key, self.tg(43, "grants", key)["revision"])
+        fixture.apply("wg-policy", ref + ":wg:on")
+        with self.assertRaises(PermissionError):
+            self.tg(71, "file", handle, fid)
+        self.assertEqual(fixture.wg.read_text(), fixture.raw)
+
+    def test_openvpn_existing_certificate_and_revocation(self):
+        fixture, wg, _ = self.file_fixture()
+        index, config = fixture.openvpn_files()
+        key = next(c["id"] for c in fixture.cards() if c["id"] != wg)
+        handle = self.bind(key, who=72)
+        info = self.tg(43, "grants", key)
+        option, = info["defaults"]
+        self.assertIn("OpenVPN", info["options"][option])
+        self.tg(43, "grant", key, info["revision"] + ":" + option)
+        fid, = self.tg(72, "files", handle)["files"]
+        data = self.tg(72, "file", handle, fid)
+        self.assertEqual(b64decode(data["content"]), config.read_bytes())
+        self.assertTrue(data["filename"].endswith("alex.ovpn"))
+        index.write_text(index.read_text().replace("V\t", "R\t"))
+        with self.assertRaises(PermissionError):
+            self.tg(72, "file", handle, fid)
+
+    def test_awg_app_only_or_download_prohibition_hides_files(self):
+        fixture, wg, _ = self.file_fixture()
+        fixture.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        fixture.put("etc/amnezia/amneziawg/obfuscation3.env", "AWG_RandomTrailers=on\n")
+        fixture.put("etc/amnezia/amneziawg/antizapret-awg3.conf", "[Peer]\n# alex\nPublicKey = " + fixture.pub + "\n")
+        fixture.put("opt/antizapret-awg/clients/antizapret3/antizapret3-alex-am.conf", fixture.raw)
+        fixture.id = key = next(c["id"] for c in fixture.cards() if c["id"] != wg)
+        handle = self.bind(key, who=72)
+        info = self.tg(43, "grants", key)
+        option, = info["defaults"]
+        self.tg(43, "grant", key, info["revision"] + ":" + option)
+        fid, = self.tg(72, "files", handle)["files"]
+        self.assertEqual(b64decode(self.tg(72, "file", handle, fid)["content"]), fixture.raw.encode())
+        ref = fixture.call("show")["profiles"][0]["ref"]
+        for policy in (":amnezia:on", ":awg,amnezia:off"):
+            fixture.apply("wg-policy", ref + policy)
+            self.assertFalse(self.tg(43, "grants", key)["options"])
+            with self.assertRaises(PermissionError):
+                self.tg(72, "file", handle, fid)
+
+    def test_direct_json_files_follow_app_mode_and_hwid_without_sharing(self):
+        user, renderer = vless_fixture(self.root, "alice")
+        self.enterContext(patch.object(az_bot_files, "renderer", return_value=renderer))
+        key = next(c["id"] for c in hub.request(self.root, "list")["clients"] if c["name"] == "alice")
+        self.toggle()
+        handle = self.bind(key)
+        info = self.tg(43, "grants", key)
+        self.assertEqual(len(info["options"]), 2)
+        option, = info["defaults"]
+        self.assertIn("AntiZapret", info["options"][option])
+        self.tg(43, "grant", key, info["revision"] + ":" + option)
+        files = self.tg(71, "files", handle)["files"]
+        self.assertGreaterEqual(len(files), 6)
+        for fid, label in files.items():
+            self.assertIn("AntiZapret", label)
+            data = self.tg(71, "file", handle, fid)
+            raw = b64decode(data["content"])
+            self.assertIsInstance(json.loads(raw), dict)
+            self.assertIn(user["az"].encode(), raw)
+            self.assertNotIn(user["vpn"].encode(), raw)
+        self.assertFalse(self.tg(71, "card", handle)["page"])
+        state = self.root / "etc/antizapret-vless/state.json"
+        conf = json.loads(state.read_bytes())
+        for policy in [dict(page_apps=["happ"]), dict(page_json=False), dict(device_binding=True),
+                       dict(hub_access={"disabled_modes": ["az"]}), dict(quota={"limit": 1, "down": 1})]:
+            with self.subTest(policy=policy):
+                conf["users"]["alice"] = {**user, **policy}
+                state.write_text(json.dumps(conf))
+                choices = self.tg(71, "files", handle)["files"]
+                self.assertEqual(choices, {f: label for f, label in files.items()
+                                           if "Happ" in label and "page_apps" in policy})
+                for fid in files.keys() - choices.keys():
+                    with self.assertRaises(PermissionError):
+                        self.tg(71, "file", handle, fid)
+        conf["users"]["alice"] = user
+        state.write_text(json.dumps(conf))
+        info = self.tg(43, "grants", key)
+        full, = info["options"].keys() - info["defaults"].keys()
+        self.tg(43, "grant", key, info["revision"] + ":" + full)
+        granted = self.tg(71, "files", handle)["files"]
+        self.assertTrue(granted and not granted.keys() & files.keys())
+        for fid in granted:
+            raw = b64decode(self.tg(71, "file", handle, fid)["content"])
+            self.assertIn(user["vpn"].encode(), raw)
+            self.assertNotIn(user["az"].encode(), raw)
+
+    def test_existing_page_requires_separate_permission_and_tracks_original_grant(self):
+        fixture, key, handle = self.file_fixture()
+        with self.assertRaises(PermissionError):
+            self.act("allow", key)
+        token = fixture.issue()
+        self.assertFalse(self.tg(71, "card", handle)["page"])
+        with self.assertRaises(PermissionError):
+            self.tg(71, "page", handle)
+        rev = self.tg(43, "status", key)["revision"]
+        self.tg(43, "allow", key, rev)
+        self.assertTrue(self.tg(71, "card", handle)["page"])
+        self.assertEqual(self.tg(71, "page", handle)["url"], "https://example.org/az/" + token)
+        with self.assertRaises(PermissionError):
+            self.tg(72, "page", handle)
+        self.act("deny", key)
+        with self.assertRaises(PermissionError):
+            self.tg(43, "allow", key, rev)
+        self.act("allow", key)
+        fixture.issue()
+        with self.assertRaises(PermissionError):
+            self.tg(71, "page", handle)
+        self.act("allow", key)
+        fixture.wg.write_text("invalid")
+        with self.assertRaises((ValueError, PermissionError)):
+            self.tg(71, "page", handle)
+
+    def test_typed_ipc_bot_identity_and_no_target_override(self):
+        for who, name, args in ((True, "mine", [BOT, "", ""]), (42, "grant", [BOT, self.a, ""]),
+                                (42, "claim", [BOT, self.a, ""]), (42, "mine", [BOT, "", "", 71]),
+                                (71, "mine", [BOT+1, "", ""]), (71, "mine", [BOT, "", self.a]),
+                                (71, "card", [BOT, "../tmp", ""]), (71, "card", [BOT, 43, ""]),
+                                (71, "invite", [BOT, self.a, True])):
+            with self.assertRaises((ValueError, PermissionError, TypeError)):
+                dispatch(self.root, who, "tg-" + name, args)
+        with self.assertRaises((ValueError, PermissionError)):
+            dispatch(self.root, 42, "tg-settings", [BOT, "", ""], token="abc")
+
+
+if __name__ == "__main__":
+    unittest.main()

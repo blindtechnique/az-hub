@@ -1,5 +1,6 @@
 """Privileged diagnostics for the isolated Telegram frontend."""
 import json
+import os
 from pathlib import Path
 import pwd
 import re
@@ -59,6 +60,10 @@ def respond(root: Path, raw: bytes) -> Payload:
             args.extend(["--vless-domain", domain])
     if grant(root, actor) != epoch:
         raise PermissionError
+    if (os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "doctor" and op != "selftest"
+            and (op == "deep" or meta["vless"])):
+        from az_job_limits import doctor_command
+        args = doctor_command(args)
     proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=120 if op == "selftest" else 240,
                           text=True, env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",

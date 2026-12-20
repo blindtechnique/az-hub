@@ -333,7 +333,7 @@ def poll_addresses():
                 WHERE active=1 AND activity>=? GROUP BY identity
                 ORDER BY coalesce(checked,0),max(activity) DESC,identity LIMIT 8""", (now-600,)))
         if users:
-            proc = subprocess.run([VLESS, "observe"], input=json.dumps(users), text=True,
+            proc = subprocess.run(vless_args(["observe"]), input=json.dumps(users), text=True,
                                   capture_output=True, timeout=11, check=True)
             observations = json.loads(proc.stdout)
             remember({uid: observations[uid] for uid in users.values() if uid in observations}, now)
@@ -342,12 +342,22 @@ def poll_addresses():
         pass
 
 
+def vless_args(args, quota=False):
+    if not os.environ.get("AZ_HUB_RESTRICTED_WORKER"):
+        return [VLESS, *args]
+    folder = os.path.dirname(os.path.realpath(__file__))
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    from az_job_limits import vless_command
+    return vless_command(args, quota=quota)
+
+
 def refresh_vless(*, quota=False):
     if not os.path.isfile(VLESS):
         return False
     try:
         env = dict(os.environ, AZ_QUOTA_SNAPSHOT="1") if quota else None
-        return subprocess.run([VLESS, "stats", "--record"], timeout=10, capture_output=True, env=env).returncode == 0
+        return subprocess.run(vless_args(["stats", "--record"], quota), timeout=10, capture_output=True, env=env).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

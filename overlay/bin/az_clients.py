@@ -788,9 +788,12 @@ def device_command(root, argv, expected=""):
         raise ValueError("Выпуск и отзыв доступны только в установленной системе")
     # Old helpers reject this leading option before any credential mutation.
     try:
-        proc = subprocess.run(["/usr/local/bin/" + argv[0], "--device-key", expected or "new", *argv[1:]],
-                              stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=100)
+        cmd = ["/usr/local/bin/" + argv[0], "--device-key", expected or "new", *argv[1:]]
+        if argv[0] == "az-vless":
+            from az_job_limits import vless_command
+            cmd = vless_command(cmd[1:])
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True, timeout=100)
         match = re.search(rb"^AZ_DEVICE_REF=([a-f0-9]{64})$", proc.stdout, re.M)
         return match[1].decode() if match else None
     except (OSError, subprocess.SubprocessError):

@@ -97,6 +97,8 @@ def run(
     proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                           text=True, env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                                           "HOME":"/root", "AWG_CLIENT_SH_LOCK":LOCK,
+                                          **({"AZ_HUB_RESTRICTED_WORKER":"archive"}
+                                             if os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive" else {}),
                                           **({"AZ_HUB_JOB_ROLE":role} if role is not None else {}),
                                           **({"BACKUP_PASS":password} if password else {})})
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
@@ -368,6 +370,9 @@ class Worker:
             else:
                 cmd = (self.bundle("hub-backup","restore",paths["hub"],"--apply") if "hub" in paths else
                        [LEGACY, "restore", str(paths["awg"]), "--telegram"])
+                if "hub" in paths and os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive":
+                    from az_job_limits import restore_command
+                    cmd = restore_command(paths["hub"])
                 check()
                 rc, _, _ = run(cmd, timeout=900, role=role)
                 if rc:
@@ -385,7 +390,11 @@ class Worker:
 
     def execute(self, conn: socket.socket) -> None:
         paths = {}
-        with tempfile.TemporaryDirectory(prefix="az-recovery-") as tmp:
+        # A separate job cannot see this unit's PrivateTmp. Share only a new
+        # root-only scratch directory, never a path supplied by the frontend.
+        shared = (self.op == "apply" or (self.op == "make" and self.kind == "stock"))
+        scratch = self.root / "run/az-hub" if shared and os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive" else None
+        with tempfile.TemporaryDirectory(prefix="az-recovery-", dir=scratch) as tmp:
             self.tmp = Path(tmp)
             for kind in SOURCES[self.kind] if self.op in ("plan","apply") else ():
                 path = Path(tmp)/(kind+".tar.gz")

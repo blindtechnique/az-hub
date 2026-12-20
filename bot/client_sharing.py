@@ -156,7 +156,7 @@ class Sharing:
         items = options["options"]
         if not items:
             return await self.show(c, "Нет доступных файлов. Проверьте срок, ключи и наличие готовых конфигураций.", kb([nav]))
-        selected = []
+        selected = [k for k in data.get("suggested", []) if k in items]
         page = 0
         apps = options.get("awg_apps", "both")
         if op in ("toggle", "more", "issue", "awgapps"):
@@ -239,11 +239,13 @@ class Sharing:
                     back("hub:sharing:" + key)]))
         return await self.review(c, state, op, key, arg, plan)
 
-    async def address(self, c, state, draft, nonce, choice):
+    async def address(self, c, state, draft, nonce, choice, offer=None):
         if not draft or draft[0] != nonce or draft[1] < time.monotonic() or choice not in ("new", "keep"):
             raise ValueError("Выбор устарел. Откройте страницу клиента заново.")
         _, _, key, arg, plan = draft
         await state.clear()
+        if offer and offer["key"] == key:
+            await state.update_data(page_offer=offer)
         op = "share-keep" if choice == "keep" else "share"
         return await self.review(c, state, op, key, arg, plan)
 

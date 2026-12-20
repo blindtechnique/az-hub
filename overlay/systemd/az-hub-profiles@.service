@@ -5,6 +5,7 @@ ConditionPathExists=/opt/antizapret-awg/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
+StateDirectory=az-hub-requests
 Type=exec
 ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_profiles.py
 StandardInput=socket
@@ -13,14 +14,19 @@ StandardError=journal
 StateDirectory=az-hub-schedules
 StateDirectoryMode=0700
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID
-InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+Environment=AZ_HUB_RESTRICTED_WORKER=profiles
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/opt/antizapret-awg /run -/root/antizapret/client -/etc/antizapret-vless -/etc/openvpn -/etc/wireguard -/etc/amnezia/amneziawg -/var/lib/az-hub-hwid
+ReadWritePaths=/opt/antizapret-awg /run -/root/antizapret/client -/etc/openvpn -/etc/wireguard -/etc/amnezia/amneziawg -/var/lib/az-hub-hwid
 ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
 ProtectKernelLogs=yes
 ProtectClock=yes

@@ -377,7 +377,7 @@ def discover(run, need_refs, target=None):
 
 async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, show, is_admin, remote=None):
     from aiogram.types import InlineKeyboardButton
-    from bot_keyboard import back, kb
+    from bot_keyboard import approval_hint, back, kb
     actor = c.message.chat.id
     nav = kb([back("upd:menu")])
     if d == "upd:channels":
@@ -400,7 +400,8 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             _plans[actor] = (apply, expiry, plan)
             return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{display}</code>?\n\n'
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
-                              "Бот перезапустится, возможен краткий перерыв связи.",
+                              "Бот перезапустится, возможен краткий перерыв связи."
+                              + approval_hint(plan.get("approval")),
                               kb([[("✅ Подтвердить обновление", apply)], back("upd:menu")]))
         if remote is not None:
             message = (await remote_call(actor, "apply", plan["target"], plan["ticket"]))["text"]
@@ -448,6 +449,7 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
                         fingerprint=info["fingerprint"], display=info["available"])
             if remote is not None:
                 plan["ticket"] = remote["confirm"]
+                plan["approval"] = remote.get("approval")
             _plans[actor] = (token, time.monotonic() + 180, plan)
             label = "Переустановить текущую версию" if same else "Обновить с резервной копией"
             rows.append([("🛡 " + label, token)])
@@ -598,7 +600,7 @@ async def remote_call(uid, op, value="", token=""):
 
 
 async def isolated_menu(c, d, *, show, is_admin, standalone):
-    from bot_keyboard import back, kb
+    from bot_keyboard import approval_hint, back, kb
     uid = c.message.chat.id
     if uid != c.from_user.id or not is_admin(uid):
         return
@@ -621,7 +623,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
                 result = await remote_call(uid, "base-apply", token=token)
             rows.extend([[("Результат AntiZapret", "upd:base-status")],
                          back("upd:menu" if d == "upd:base" else "upd:base")])
-            return await show(c, html.escape(result["text"]), kb(rows))
+            return await show(c, html.escape(result["text"]) + approval_hint(result.get("approval")), kb(rows))
         if d == "upd:result":
             result = await remote_call(uid, "result")
             return await show(c, result["text"], kb([[("🔄 Обновить статус", d)], back("upd:menu")]))
@@ -651,7 +653,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
         if remote.get("mirror"):
             key = "upd:review:" + secrets.token_hex(10)
             _plans[uid] = (key, time.monotonic()+180, dict(target=branch, branch=branch, ticket=remote["confirm"],
-                                                           sha="", display="зеркало установки"))
+                                                           approval=remote.get("approval"), sha="", display="зеркало установки"))
             return await show(c, "🔄 <b>Обновление AZ Hub</b>\nИспользуется настроенное зеркало установки.",
                               kb([[("🛡 Безопасное обновление AZ-Hub", key)], alert_button(uid, remote["alerts"]),
                                   [("📋 Результат обновления", "upd:result")],

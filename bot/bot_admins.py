@@ -81,6 +81,10 @@ def install_guards(dp, bot, is_admin):
     async def outbound(make_request, bot, method):
         # getChat must still work for a prospective administrator.
         if method.__api_method__.startswith(("send", "editMessage")):
+            if isolated():
+                import client_portal
+                if await client_portal.authorized(bot, method):
+                    return await make_request(bot, method)
             uid = getattr(method, "chat_id", None)
             if uid is not None and not is_admin(uid):
                 raise Revoked()

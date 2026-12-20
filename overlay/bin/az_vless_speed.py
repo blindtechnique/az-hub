@@ -23,8 +23,9 @@ def configured():
 
 
 def prepare(refs):
+    from az_job_limits import vless_command
     try:
-        subprocess.run(["/usr/local/bin/az-vless", "speed-prepare", *sorted(refs)],
+        subprocess.run(vless_command(["speed-prepare", *sorted(refs)]),
                        capture_output=True, timeout=17, check=True)
     except (OSError, subprocess.SubprocessError) as exc:
         if (isinstance(exc, subprocess.TimeoutExpired) or
@@ -63,6 +64,7 @@ def confirmed_routes(active):
 
 
 def snapshot():
+    from az_job_limits import vless_addresses
     from az_queues import index
 
     owner = json.loads(OWNER.read_bytes())
@@ -74,7 +76,7 @@ def snapshot():
             or Path("/sys/class/net", DEV, "ifalias").read_text().strip() != owner["tag"]
             or not run or run != marker["invocation"]):
         raise ValueError("Изменился запуск или сеть VLESS")
-    link, = json.loads(speed.run("ip", "-n", "az-vless", "-j", "-4", "addr", "show", "dev", "azvl-peer"))
+    link, = json.loads(speed.run(*vless_addresses()))
     addresses = {a["local"] for a in link["addr_info"] if a["prefixlen"] == 32}
     net = json.loads((ETC / "reserved.json").read_bytes())
     pools = [ipaddress.IPv4Network(n) for n in net]

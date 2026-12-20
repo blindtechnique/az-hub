@@ -111,12 +111,13 @@ def validate_plan(root: Path, plan: Payload, epoch: list[int]) -> None:
     require(manager(root, plan["actor"]) == epoch)
 
 
-def start(root: Path, plan: Payload, epoch: list[int]) -> str:
+def start(root: Path, plan: Payload, epoch: list[int], authorize: Authorize) -> str:
     if active(updates.UPDATE_UNIT):
         return "Обновление уже выполняется. Откройте результат через несколько минут."
     if (updates.RECOVERY/"pending.json").exists():
         return "Предыдущее обновление не завершено. Откройте «Результат обновления»."
     validate_plan(root, plan, epoch)
+    authorize()
     # Pass a single-use path, not URLs or operator credentials in the unit command line.
     folder = root/"run/az-hub/update-jobs"
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -325,7 +326,7 @@ def respond(root: Path, raw: bytes) -> Payload:
                 raise PermissionError
             authorize()
             require(saved["plan"] and manager(root, uid) == epoch)
-            return dict(text=start(root, saved["plan"], epoch))
+            return dict(text=start(root, saved["plan"], epoch, authorize))
         branch, _ = source(base)
         result = confirmed(root, "update-plans", uid, dict(epoch=epoch, target=value or branch), token, handle, ttl=180)
         if op == "menu" and not result.pop("actionable"):
@@ -345,7 +346,7 @@ def respond(root: Path, raw: bytes) -> Payload:
             ) -> Outcome:
                 stamp, lines = upgrade.plan(root)
                 if not authorize:
-                    return dict(text="\n".join(lines), available=bool(stamp)), dict(stamp=stamp)
+                    return dict(text="\n".join(lines), available=bool(stamp)), dict(stamp=stamp, revision=upgrade.NEW)
                 authorize()
                 require(stamp and saved["stamp"] == stamp and manager(root, uid) == epoch)
                 rc = upgrade.launch(stamp, uid, upgrade.digest(json.dumps(epoch).encode()))

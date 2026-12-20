@@ -64,6 +64,29 @@ def open_stock(path, directory, secret):
         os.environ.pop("BACKUP_PASS", None)
 
 
+def export_command(source, work):
+    if os.environ.get("AZ_HUB_RESTRICTED_WORKER") != "archive":
+        return ["unshare", "--mount", "--propagation", "private", "--",
+                "bash", "-ec", 'mount --bind "$1" "$2" && exec bash "$2/client.sh" 8',
+                "az-stock", str(work), str(source)]
+    # PID 1 constructs the private mount. Neither the Telegram worker nor
+    # client.sh needs CAP_SYS_ADMIN. Do not pass the encryption password.
+    if (source != Path("/root/antizapret") or work.resolve() != work or
+            not re.fullmatch(r"/(?:var/backups/az-hub|run/az-hub/az-recovery-[a-z0-9_]+)/tmp[a-z0-9_]+", str(work))):
+        raise ValueError("Недопустимый каталог экспорта")
+    return ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+            "--description=AZ Hub stock export", "--property=CapabilityBoundingSet=",
+            "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=ProtectSystem=strict",
+            "--property=ProtectHome=tmpfs", f"--property=BindPaths={work}:/root/antizapret",
+            "--property=RestrictNamespaces=yes", "--property=ProtectKernelModules=yes",
+            "--property=ProtectKernelTunables=yes", "--property=ProtectControlGroups=yes",
+            "--property=InaccessiblePaths=-/etc/shadow -/etc/gshadow -/run/systemd/private -/run/dbus",
+            "--property=SystemCallFilter=~@mount @debug @module @reboot @swap @raw-io",
+            "--property=SystemCallErrorNumber=EPERM", "--property=IPAddressDeny=any",
+            "--property=RuntimeMaxSec=215", "--property=UMask=0077", "--property=LimitCORE=0",
+            "--", "/bin/bash", "/root/antizapret/client.sh", "8"]
+
+
 def export(source, store, lock, secret=None, *, receipt_store=None):
     import awg_archive
     secret = secret or password()
@@ -76,9 +99,7 @@ def export(source, store, lock, secret=None, *, receipt_store=None):
         (work/"config").mkdir()
         for src in (source/"client.sh", source/"setup", *source.glob("config/*.txt"), *source.glob("custom*.sh")):
             shutil.copy2(src, work/src.relative_to(source))
-        subprocess.run(["unshare", "--mount", "--propagation", "private", "--",
-                        "bash", "-ec", 'mount --bind "$1" "$2" && exec bash "$2/client.sh" 8',
-                        "az-stock", str(work), str(source)], stdin=subprocess.DEVNULL,
+        subprocess.run(export_command(source, work), stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, check=True, timeout=220)
         files = list(work.glob("backup*.tar.gz"))
         if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():

@@ -27,6 +27,7 @@ Handler = Callable[[Path, Payload, Any, Authorize | None, Path], Outcome]
 
 MAX_REQUEST = 512
 ARGUMENTS = {
+    "rq-apply": r"[1-9][0-9]{0,15}:",
     "access": r"pause|resume|unlimited|retain|mode-(az|vpn)-(on|off)|\+?[0-9]{1,5}[mh]?|[0-9]{4}-[0-9]{2}-[0-9]{2}",
     "budget": r"reset|block|period-(day|week|month|off)|slow-[1-9][0-9]{0,4}|\+?[0-9]{1,10}(?:[.,][0-9]{1,9})?",
     "speed": r"0|[1-9][0-9]{0,4}(?:/[1-9][0-9]{0,4})?",
@@ -81,6 +82,9 @@ def wake_limited(directory: Path) -> None:
 
 def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
+    if request["op"] == "rq-apply":
+        import az_bot_decisions
+        return az_bot_decisions.change(root, actor, request, token, "limits", limits_request)
     return confirmed(root, "limits", actor, request, token, limits_request)
 
 
@@ -104,6 +108,9 @@ def confirmed(
     """The endpoint chooses the namespace and handler, never the caller."""
     epoch = grant(root, actor)
     directory = root / "run/az-hub" / namespace
+    # The existing home toggle is not a component installation.
+    guarded = namespace in az_approval.SCOPES and not (
+        namespace == "components" and request.get("action") == "home")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -132,8 +139,10 @@ def confirmed(
                 record["alternative"] = dict(request=dict(request, op=other),
                                              confirm=result[field], ticket=secrets.token_hex(32))
                 result[field] = record["alternative"]["ticket"]
-            if namespace in az_approval.SCOPES:
-                az_approval.prepare(root, record, result)
+            actionable = ((namespace != "update-plans" or result.get("actionable"))
+                          and (namespace != "base-plans" or result.get("available")))
+            if guarded and actionable:
+                az_approval.prepare(root, namespace, record, result)
             path.unlink(missing_ok=True)
             with path.open("x", encoding="utf-8") as output:
                 os.fchmod(output.fileno(), 0o600)
@@ -144,8 +153,8 @@ def confirmed(
         choice = record if record["request"] == request else record.get("alternative", {})
         if choice.get("request") != request or not secrets.compare_digest(choice["ticket"], token):
             raise ValueError
-        if namespace in az_approval.SCOPES:
-            az_approval.check(root, record)
+        if guarded:
+            az_approval.check(root, namespace, record)
         path.unlink()
 
         def authorize() -> None:
@@ -153,8 +162,8 @@ def confirmed(
                 raise PermissionError
             # A role write can wait for SQLite and a restore can rebuild its
             # plan. The owner may have changed the CLI policy in the meantime.
-            if namespace in az_approval.SCOPES:
-                az_approval.check(root, record)
+            if guarded:
+                az_approval.check(root, namespace, record)
 
         import az_audit
         name = request.get("op", request.get("action"))

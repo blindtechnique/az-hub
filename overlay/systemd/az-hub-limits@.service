@@ -5,6 +5,7 @@ ConditionPathExists=/opt/antizapret-awg/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
+StateDirectory=az-hub-requests
 StateDirectoryMode=0700
 Type=exec
 ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_limits.py
@@ -12,14 +13,19 @@ StandardInput=socket
 StandardOutput=null
 StandardError=journal
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
-InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+CapabilityBoundingSet=CAP_NET_ADMIN
+Environment=AZ_HUB_RESTRICTED_WORKER=limits
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
-# VLESS atomically replaces /run/az-vless.owner when a new speed slot is allocated.
+# The speed reconciler also uses runtime locks outside /run/az-hub.
 ReadWritePaths=/opt/antizapret-awg /run
 ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
 ProtectKernelLogs=yes

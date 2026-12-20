@@ -1,5 +1,6 @@
 """Presentation of the unified AZ Hub client card."""
 import html
+import os
 import time
 
 from message_format import address_lines, heading, presence as status_text, traffic as traffic_line, utc, volume as card_bytes
@@ -309,6 +310,10 @@ def card_actions(card, *, page_available, speed_action=None):
         limits.append(("🚦 Скорость", speed_action))
     rows.append(limits)
     rows.append([("📊 Статистика", "hub:stats:" + key), ("📝 Описание", "hub:edit:" + key)])
+    if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
+        from client_portal import menu_enabled
+        if menu_enabled():
+            rows.append([("💬 Telegram", "hub:tg:" + key)])
     if page_available or card.get("shared"):
         rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
     if card["public"] or card["description"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):

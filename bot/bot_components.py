@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-from bot_keyboard import back, kb
+from bot_keyboard import approval_hint, back, kb
 
 
 COMPONENTS = {
@@ -112,11 +112,13 @@ async def preview(message, state, kind, value, *, call):
     if (await state.get_data()).get("component_preview") != nonce:
         return
     text = plan.pop("text")
+    hint = approval_hint(plan.pop("approval", None))
     await state.update_data(component_pending=(nonce, int(time.time()), plan))
     return await message.answer(
         "🧩 <b>План установки</b>\n\n"
         + html.escape(text)
-        + "\n\nДействующие профили сохранятся. При ошибке установленные пакеты и выпущенный сертификат могут остаться.",
+        + "\n\nДействующие профили сохранятся. При ошибке установленные пакеты и выпущенный сертификат могут остаться."
+        + hint,
         parse_mode="HTML",
         reply_markup=kb(
             [
@@ -193,7 +195,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
         return await show(c, html.escape(str(exc)), kb([nav]))
 
 
-async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None):
+async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None, portal_settings=False):
     entries = installed.buttons()
     if not owner:
         if action != "component:list":
@@ -213,6 +215,8 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
         if stock:
             text.append("Штатные протоколы · " + ", ".join(stock))
         rows = [[entry] for entry in entries]
+        if portal_settings:
+            rows.append([("👤 Клиентское меню", "admins:portal")])
         if available is None:
             available = bundle.is_file()
         if available:

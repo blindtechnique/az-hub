@@ -1,0 +1,419 @@
+"""Private client views and requests. The admin dispatcher stays admin-only."""
+import asyncio
+from collections import OrderedDict
+from contextvars import ContextVar
+from html import escape
+import re
+import time
+
+from aiogram.exceptions import TelegramAPIError
+
+import bot_admins
+import bot_jobs
+from bot_keyboard import back, kb
+from client_card import access_reason, access_text, budget_text, card_access, speed_text
+from message_format import traffic, utc
+
+_reply = ContextVar("client_reply", default=None)
+UNAVAILABLE = "Доступ не подтверждён или данные изменились. Откройте /my или обратитесь к администратору."
+EMPTY = "Нет подтверждённых привязок. Попросите приглашение у администратора."
+LINKED = "✅ Привязка подтверждена. Откройте /my."
+BUSY = "Повторите через несколько секунд."
+BATCH = 7
+# One polling process per bot. Keep the keyboard in sync with /my without
+# reading the protected settings database on every admin navigation event.
+# This flag only controls visibility. Each operation is authorized by its worker.
+_enabled = False
+
+
+def menu_enabled():
+    return bot_admins.isolated() and _enabled
+
+
+def commands(enabled):
+    from aiogram.types import BotCommand
+    result = [BotCommand(command="start", description="Меню")]
+    if enabled:
+        result.append(BotCommand(command="my", description="Мой доступ"))
+    return result
+
+
+async def startup_commands(bot, owner):
+    global _enabled
+    try:
+        policy = await _read(bot, owner, "settings")
+    except (OSError, ValueError):
+        policy = {}
+    _enabled = policy.get("enabled") is True
+    return commands(_enabled)
+
+
+def _pending(uid):
+    return (f"⏳ Приглашение принято. Ваш Telegram ID · <code>{uid}</code>\n"
+            "Дождитесь подтверждения администратора и откройте /my.")
+
+
+async def _read(bot, uid, op, key="", argument=""):
+    return await asyncio.to_thread(bot_admins.exchange, uid, "tg-" + op, [bot.id, key, argument])
+
+
+async def authorized(bot, method):
+    """No global allowlist for clients. Permit just this one Telegram method object."""
+    scope = _reply.get()
+    if scope is None or scope[0] is not method:
+        return False
+    _, uid, proof = scope
+    document = method.__api_method__ == "sendDocument"
+    if method.chat_id != uid or method.__api_method__ not in ("sendMessage", "editMessageText", "sendDocument"):
+        raise bot_admins.Revoked()
+    if proof is not None:
+        op, key, stamp, *args = proof
+        if document:
+            if op != "file" or len(args) != 1:
+                raise bot_admins.Revoked()
+        elif op not in ("mine", "card", "page", "files", "rq-menu", "rq-result") or args:
+            raise bot_admins.Revoked()
+        current = await _read(bot, uid, op, key, *args)
+        if document:
+            from client_downloads import matches
+            if not matches(method, current):
+                raise bot_admins.Revoked()
+        if not stamp or current.get("stamp") != stamp or not bot_jobs.current_visit():
+            raise bot_admins.Revoked()
+    else:
+        if document or method.text not in (UNAVAILABLE, EMPTY, LINKED, BUSY, _pending(uid)):
+            raise bot_admins.Revoked()
+        if method.reply_markup and method.reply_markup != kb([back("mine:list:0")]):
+            raise bot_admins.Revoked()
+    return True
+
+
+async def _reply_to(bot, uid, text, rows=None, *, message_id=None, proof=None):
+    from aiogram.methods import EditMessageText, SendMessage
+    from aiogram.types import LinkPreviewOptions
+
+    options = dict(chat_id=uid, text=text, parse_mode="HTML", reply_markup=kb(rows) if rows else None,
+                   link_preview_options=LinkPreviewOptions(is_disabled=True))
+    method = (EditMessageText(message_id=message_id, **options) if message_id else
+              SendMessage(protect_content=True, **options))
+    token = _reply.set((method, uid, proof))
+    try:
+        await bot(method)
+    finally:
+        _reply.reset(token)
+
+
+def _pages(items, index, prefix):
+    start = index * BATCH
+    if start >= len(items) and index:
+        raise ValueError
+    nav = []
+    if index:
+        nav.append(("←", prefix + str(index - 1)))
+    if start + BATCH < len(items):
+        nav.append(("→", prefix + str(index + 1)))
+    return items[start:start + BATCH], [nav] if nav else []
+
+
+def _card(data, view, index):
+    handle = data["handle"]
+    title = "👤 <b>" + escape(data["name"][:200]) + "</b>"
+    now = time.time()
+    budget = data["budget"]
+    hold = access_reason(data, now) or ("квота исчерпана" if budget.get("exhausted") and not budget.get("slowed") else "")
+    details, states = [], []
+    for profile in data["profiles"]:
+        reason, date, limit = card_access(profile, now)
+        for mode in profile["modes"]:
+            status = hold or reason or ("режим выключен" if mode in data["disabled"] else "")
+            states.append(status)
+            label = profile["label"]
+            if len(profile["modes"]) > 1:
+                label += " · " + ("AntiZapret" if mode == "az" else "Полный VPN")
+            line = ("⏸ " if status else "✅ ") + escape(label)
+            if status:
+                line += " · " + status
+            if profile.get("expires") and profile["service"] != "ovpn":
+                line += "\n" + date
+            if profile.get("limit_bytes"):
+                line += "\n" + limit
+            details.append(line)
+    if view in ("profiles", "devices"):
+        if view == "devices":
+            details = ["📱 " + escape(label[:128]) for label in data["devices"]] or ["Нет отдельных устройств"]
+        shown, rows = _pages(details, index, f"mine:{view}:{handle}:")
+        return "\n\n".join([title, *shown]), rows + [back("mine:card:" + handle)]
+    status = ("⏸ Доступ приостановлен · " + hold if hold else
+              "❔ Статус части подключений неизвестен" if "статус неизвестен" in states else
+              "⏸ Доступ приостановлен" if all(states) else
+              "🟡 Доступ открыт частично" if any(states) else "🟢 Доступ открыт")
+    count, maximum = len(data["devices"]), data["device_limit"]
+    deadline = access_text(data)
+    if not data["until"] and any(p.get("expires") and p["service"] != "ovpn" for p in data["profiles"]):
+        deadline = "Сроки указаны у протоколов"
+    lines = [title, "", status, "📅 " + deadline, "📦 " + budget_text(budget),
+             "🚦 " + speed_text(data["speed"]), f"📱 Устройства · {count}" + (f" из {maximum}" if maximum else "")]
+    totals = data["traffic"]
+    if "down" in totals:
+        lines.extend(["", "📊 <b>Трафик</b>", "Всего    " + traffic(totals["down"], totals["up"])])
+        if "today_down" in totals and "today_up" in totals:
+            lines.append("Сегодня    " + traffic(totals["today_down"], totals["today_up"]))
+    rows = [[("🔌 Протоколы", "mine:profiles:" + handle + ":0"), ("📱 Устройства", "mine:devices:" + handle + ":0")]]
+    if data["page"]:
+        rows.append([("🔗 Страница подключения", "mine:page:" + handle)])
+    if data.get("downloads"):
+        rows.append([("📥 Скачать конфиги", "mine:files:" + handle + ":0")])
+    rows.append([("📝 Заявки", "mine:q:m:" + handle)])
+    rows.append([("🔄 Обновить", "mine:card:" + handle), ("👤 Мой доступ", "mine:list:0")])
+    return "\n".join(lines), rows
+
+
+async def _client(bot, uid, action, message_id, *, start=False, sender_name=""):
+    if action.startswith(("mine:file:", "mine:files:")):
+        import client_downloads
+        return await client_downloads.client(bot, uid, action, message_id)
+    if action.startswith("mine:q:"):
+        import client_requests
+        return await client_requests.menu(bot, uid, action, message_id, sender_name=sender_name)
+    if match := re.fullmatch(r"mine:list:([0-9]{1,5})", action):
+        result = await _read(bot, uid, "mine")
+        if result.get("enabled") is False:
+            if start:
+                return
+            return await _reply_to(bot, uid, UNAVAILABLE, message_id=message_id)
+        if not result["cards"] and result.get("intake"):
+            return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nМожно запросить первый доступ. "
+                                   "Если у вас уже есть профиль, попросите приглашение у администратора.",
+                                   [[("📝 Заявка на доступ", "mine:q:m:-")]], message_id=message_id,
+                                   proof=("mine", "", result["stamp"]))
+        if not result["cards"]:
+            return await _reply_to(bot, uid, EMPTY, message_id=message_id)
+        part, nav = _pages(result["cards"], int(match[1]), "mine:list:")
+        rows = [[(item["name"][:60], "mine:card:" + item["handle"])] for item in part]
+        return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите карточку.", rows + nav,
+                               message_id=message_id, proof=("mine", "", result["stamp"]))
+    match = re.fullmatch(r"mine:(card|page|profiles|devices):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
+    if not match:
+        raise ValueError
+    view, key, index = match.groups()
+    if view == "page":
+        data = await _read(bot, uid, "page", key)
+        return await _reply_to(bot, uid, "🔗 <b>Страница подключения</b>\n" + escape(data["url"]),
+                               proof=("page", key, data["stamp"]))
+    data = await _read(bot, uid, "card", key)
+    text, rows = _card(data, view, int(index or 0))
+    return await _reply_to(bot, uid, text, rows, message_id=message_id, proof=("card", key, data["stamp"]))
+
+
+async def _claim(bot, uid, secret):
+    result = await _read(bot, uid, "claim", secret)
+    try:
+        await bot.send_message(result["issuer"], "Клиент открыл приглашение. Сверьте Telegram ID перед подтверждением.",
+                               reply_markup=kb([[("Проверить привязку", "hub:tg:" + result["key"])]]))
+    except (TelegramAPIError, OSError):
+        pass  # The pending request is also visible in the administrator's card.
+    await _reply_to(bot, uid, _pending(uid))
+
+
+async def _visit(bot, event, uid, claim, callback, start):
+    message_id = event.message.message_id if callback else None
+    if callback:
+        await event.answer()
+    async with bot_jobs.navigation(uid):
+        try:
+            if claim:
+                return await _claim(bot, uid, claim[1])
+            return await _client(bot, uid, callback or "mine:list:0", message_id, start=start,
+                                 sender_name=event.from_user.full_name)
+        except (ValueError, KeyError, OSError):
+            if bot_jobs.current_visit():
+                await _reply_to(bot, uid, UNAVAILABLE, [back("mine:list:0")] if callback else None,
+                                message_id=message_id)
+
+
+def install(dp, bot, is_admin):
+    # Only intercept the narrow personal namespace before the original private_admin filters.
+    recent = OrderedDict()
+    slots = asyncio.Semaphore(2)
+
+    async def route(handler, event, data):
+        callback = getattr(event, "data", None)
+        message = getattr(event, "message", None) or event
+        user = getattr(event, "from_user", None)
+        chat = getattr(message, "chat", None)
+        if not user or not chat or chat.type != "private" or user.id != chat.id:
+            return
+        uid = user.id
+        text = (getattr(event, "text", None) or "").strip()
+        claim = re.fullmatch(r"/start\s+tg_([A-Za-z0-9_-]{32})", text)
+        if callback is not None and callback.startswith("mine:"):
+            if (getattr(getattr(message, "from_user", None), "id", None) != bot.id
+                    or not any(b.callback_data == callback for row in getattr(
+                        getattr(message, "reply_markup", None), "inline_keyboard", []) for b in row)):
+                return
+        elif text != "/my" and not claim and not (text == "/start" and not is_admin(uid)):
+            if is_admin(uid):
+                return await handler(event, data)
+            return
+        if (user.is_bot or getattr(message, "business_connection_id", None)
+                or getattr(message, "forward_origin", None) or getattr(message, "via_bot", None)):
+            return
+        now = time.monotonic()
+        update_id = getattr(data.get("event_update"), "update_id", None)
+        last, since, count = recent.get(uid, (None, now, 0))
+        if now - since >= 3:
+            since, count = now, 0
+        if (update_id is not None and last == update_id) or count >= 10:
+            return
+        recent[uid] = (update_id, since, count + 1)
+        recent.move_to_end(uid)
+        if len(recent) > 1024:
+            recent.popitem(last=False)
+        try:
+            try:
+                await asyncio.wait_for(slots.acquire(), timeout=3)
+            except TimeoutError:
+                if callback:
+                    await event.answer(BUSY)
+                elif claim or text == "/my":
+                    await _reply_to(bot, uid, BUSY)
+                return
+            try:
+                await _visit(bot, event, uid, claim, callback, text == "/start")
+            finally:
+                slots.release()
+        except (TelegramAPIError, OSError):
+            return  # Do not retry a claim or a send with an unknown outcome.
+
+    dp.message.outer_middleware(route)
+    dp.callback_query.outer_middleware(route)
+
+
+async def _admin(c, panel, op, key="", rev=""):
+    return await asyncio.to_thread(bot_admins.personal, c.from_user.id, "tg-" + op,
+                                   [panel.bot.id, key, rev])
+
+
+async def settings(c, action, panel):
+    global _enabled
+    if c.from_user.id != panel.owner or not panel.private_admin(c):
+        return
+    try:
+        if action != "admins:portal":
+            match = re.fullmatch(r"admins:portal:(enable|disable|intake-on|intake-off):([0-9a-f]{20})", action)
+            if not match:
+                raise ValueError
+            policy = await _admin(c, panel, match[1], rev=match[2])
+        else:
+            policy = await _admin(c, panel, "settings")
+    except (OSError, ValueError):
+        return await panel.show(c, "Откройте настройки заново.", kb([back("component:list")]))
+    _enabled = enabled = policy["enabled"]
+    warning = ""
+    if action.startswith(("admins:portal:enable:", "admins:portal:disable:")):
+        try:
+            await panel.bot.set_my_commands(commands(enabled))
+        except (OSError, TelegramAPIError):
+            warning = "\n\nНастройки сохранены. Telegram не обновил меню команд. Повторим при запуске бота."
+    label, op = ("Выключить", "disable") if enabled else ("Включить", "enable")
+    text = ("👤 <b>Клиентское меню</b> · " + ("включено" if enabled else "выключено") +
+            "\n\nВ карточке клиента откройте «Telegram» и передайте приглашение лично. "
+            "После вашей проверки клиент увидит свой доступ через /my. Права администраторов сохраняются."
+            "\n\nПри выключении приглашения отменяются. Подтверждённые привязки сохраняются до повторного включения.")
+    rows = [[(label, f"admins:portal:{op}:" + policy["revision"])]]
+    if enabled:
+        intake = policy["intake"]
+        text += ("\n\nПервый доступ без приглашения · " + ("включён" if intake else "выключен") +
+                 "\nЕсли включить, любой пользователь сможет подать заявку через /start в личном чате. "
+                 "Профиль создаётся только после одобрения администратором. "
+                 "Привязанные клиенты могут подавать заявки независимо от этой настройки.")
+        rows.append([(("✅" if intake else "⬜") + " Первый доступ",
+                      "admins:portal:intake-" + ("off:" if intake else "on:") + policy["revision"])])
+    return await panel.show(c, text + warning, kb(rows + [back("component:list")]))
+
+
+async def admin_card(c, key, arg, panel):
+    if not panel.private_admin(c):
+        return
+    base = "hub:tg:" + key
+    to_card = back("hub:card:" + key)
+    action, _, revision = arg.partition(":")
+    if action == "invite":
+        try:
+            name = (await panel.bot.me()).username
+        except (TelegramAPIError, OSError):
+            name = None
+        if not name or not re.fullmatch("[a-zA-Z0-9_]+", name):
+            raise ValueError("Не удалось получить имя бота. Повторите позже.")
+        invite = await _admin(c, panel, action, key, revision)
+        url = f"https://t.me/{name}?start=tg_" + invite["invitation"]
+        text = ("💬 <b>Одноразовое приглашение</b>\n\n" + url + "\n\nДо " + utc(invite["expires"]) +
+                "\nПередайте клиенту только ссылку. После запуска бота сверьте Telegram ID и подтвердите привязку.")
+        return await panel.show(c, text, kb([[("Проверить привязку", base)], to_card]))
+    if action and action not in ("ask-unlink", "ask-allow"):
+        if action not in ("approve", "unlink", "cancel", "allow", "deny"):
+            raise ValueError("Откройте карточку заново.")
+        result = await _admin(c, panel, action, key, revision)
+        if result.get("notify"):
+            try:
+                await _reply_to(panel.bot, result["notify"], LINKED)
+            except (OSError, TelegramAPIError):
+                pass  # The account is already linked. Do not retry the operation.
+    info = await _admin(c, panel, "status", key)
+    if not info.get("enabled"):
+        return await panel.show(c, "Клиентское меню выключено. Владелец может включить его "
+                                "в «Компоненты → Клиентское меню».", kb([to_card]))
+    lines = ["💬 <b>" + escape(info["name"][:200]) + "</b> · Telegram", ""]
+    rows = []
+
+    def button(title, op):
+        rows.append([(title, f"{base}:{op}:" + info["revision"])])
+
+    uid = info.get("uid") or info.get("candidate")
+    if uid:
+        # Never use the displayed name to choose the account.
+        label = await panel.label(uid)
+        lines.append(f"Telegram ID · <code>{uid}</code>")
+        if label.startswith("@") and re.fullmatch("@[A-Za-z0-9_]+", label):
+            lines.append(label)
+    if action in ("ask-unlink", "ask-allow"):
+        if not info.get("uid") or revision != info["revision"]:
+            raise ValueError("Привязка изменилась. Откройте карточку заново.")
+        if action == "ask-unlink":
+            lines.append("\nЗакрыть доступ через бота? Уже полученные ссылки и ключи продолжат работать.")
+            button("Подтвердить отвязку", "unlink")
+        else:
+            lines.append("\nРазрешить получение действующей ссылки со всеми выбранными для неё протоколами? "
+                         "Для отзыва самой ссылки используйте «Протоколы страницы подключения».")
+            button("Разрешить выдачу", "allow")
+        return await panel.show(c, "\n".join(lines), kb(rows + [back(base)]))
+    if info.get("uid"):
+        lines.append("\n✅ Привязка подтверждена · /my")
+        if info.get("downloads"):
+            lines.append("Для /my выбраны файлы.")
+        rows.append([("📥 Файлы в /my", "give:edit:" + key)])
+        if info["shared"]:
+            if info["allowed"]:
+                lines.append("Ссылка доступна. Запрет новой выдачи сохранит уже полученную ссылку.")
+                button("Скрыть ссылку в боте", "deny")
+            else:
+                button("Открыть доступ к ссылке", "ask-allow")
+        button("Отвязать аккаунт", "ask-unlink")
+    elif info.get("expires"):
+        lines.append("⏳ Приглашение до " + utc(info["expires"]))
+        if uid and info["issuer"] == c.from_user.id:
+            lines.append("Сверьте ID с клиентом по известному каналу связи. Имя в Telegram может измениться.")
+            button("Подтвердить привязку", "approve")
+        elif uid:
+            lines.append("Подтвердить может только администратор, выдавший приглашение.")
+        else:
+            lines.append("Клиент ещё не открыл приглашение.")
+        rows.append([("🔄 Проверить", base)])
+        button("Отменить приглашение", "cancel")
+    elif not info["complete"]:
+        lines.append("Проверьте отсутствующие профили перед выдачей приглашения.")
+    else:
+        lines.append("Аккаунт не привязан. Одноразовая ссылка действует 15 минут. "
+                     "После её открытия потребуется ваше подтверждение.")
+        button("Создать приглашение", "invite")
+    return await panel.show(c, "\n".join(lines), kb(rows + [to_card]))

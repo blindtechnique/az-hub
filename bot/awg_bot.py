@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 awg_bot.py — Telegram-бот управления AntiZapret-AWG (слои 2.0 и 3.0).
-Полностью кнопочный (единственная команда /start). Старается жить одним
+Кнопочное меню /start и личный раздел /my. Старается жить одним
 сообщением: каждое нажатие РЕДАКТИРУЕТ текущее сообщение, а не шлёт новое.
 Файлы (конфиги/QR/бэкап) — отдельными сообщениями (их редактировать нельзя).
 """
@@ -340,6 +340,10 @@ def main_menu(uid=None) -> InlineKeyboardMarkup:
     standalone = standalone_vless()
     if not standalone or has_registry():
         rows.append([("👥 Клиенты", "clients:menu")])
+        if registry_reader.isolated():
+            import client_portal
+            if client_portal.menu_enabled():
+                rows.append([("📨 Заявки", "rq:list:0")])
     rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
     if full or not standalone:
         rows.append([("🧩 Компоненты", "component:list")])
@@ -840,10 +844,12 @@ async def hub_card(card, *, view="card"):
     return text, kb(rows)
 
 
-async def show_client_card(c, key, *, card=None, prefix=""):
+async def show_client_card(c, key, *, card=None, prefix="", request_id=""):
     async def read():
         if registry_reader.enabled():
             text, rows = await registry_reader.card(key, page_available=page_enabled())
+            if request_id:
+                rows = [[("📨 К заявке", "rq:view:" + request_id)], *rows]
             return prefix + text, kb(rows)
         data = await bot_jobs.shared_read(hub_call, "show", key)
         text, markup = await hub_card(data, view="card")
@@ -1044,7 +1050,7 @@ async def registry_screen(c, state, action):
         if op == "page":
             rows.append([("🔄 Повторить", "clients:menu")])
         else:
-            if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices"):
+            if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices", "tg"):
                 rows.append([("🔄 Повторить", f"hub:{op}:{key}")])
             if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget")):
                 rows.append([("👤 К карточке", "hub:card:" + key)])
@@ -1058,7 +1064,7 @@ async def hub_menu(c, state, action):
     key, _, arg = rest.partition(":")
     data = await state.get_data()
     if op == "address":
-        return await sharing_panel().address(c, state, data.get("share_address"), key, arg)
+        return await sharing_panel().address(c, state, data.get("share_address"), key, arg, data.get("page_offer"))
     if op == "apply":
         pending = data.get("hub_pending")
         if not pending or pending[0] != key or pending[1] < time.monotonic():
@@ -1070,6 +1076,9 @@ async def hub_menu(c, state, action):
             op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=menu_list))
     if op == "card":
         return await show_client_card(c, key)
+    if op == "tg" and registry_reader.isolated():
+        import client_portal
+        return await client_portal.admin_card(c, key, arg, admin_panel())
     if op in ("protocols", "stats"):
         if registry_reader.enabled():
             text, rows = await registry_reader.card(key, page_available=page_enabled(), view=op)
@@ -1077,14 +1086,22 @@ async def hub_menu(c, state, action):
         card = await bot_jobs.shared_read(hub_call, "show", key)
         return await show(c, *await hub_card(card, view=op))
     if op == "apply":
+        offer = data.get("page_offer")
+        if offer and pending[2] in ("share", "share-keep"):
+            import client_downloads
+            await client_downloads.check_offer(c, admin_panel(), offer, pending[3])
         saved = await hub_call(*pending[2:])
         if saved.get("url"):
+            if offer and pending[2] in ("share", "share-keep"):
+                return await client_downloads.finish_page(c, admin_panel(), offer)
             return await sharing_panel().deliver(c.message, pending[3], saved)
         key = saved["id"]
         op, arg = client_routes.after_save(saved, pending)
         if op == "card" and registry_reader.isolated():
             return await show_client_card(c, key)
     if op in client_sharing.PAGE_ACTIONS:
+        if op in ("toggle", "more", "issue", "awgapps") and data.get("page_offer", {}).get("key") == key:
+            await state.update_data(page_offer=data["page_offer"])
         return await sharing_panel().menu(c, state, data, op, key, arg)
     if op in client_sharing.WG_ACTIONS:
         return await sharing_panel().wg_menu(c, state, key, arg, data.get("wg_draft"))
@@ -1220,8 +1237,24 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
         await state.clear()
         return await bot_components.menu(c, d, component_inventory(), owner=manager(c.message.chat.id),
                                          bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu,
+                                         portal_settings=registry_reader.isolated() and c.from_user.id == OWNER,
                                          available=bundle_available())
 
+    if d.startswith(("rq:", "give:")) and registry_reader.isolated():
+        import client_portal
+        if not client_portal.menu_enabled():
+            await state.clear()
+            return await show(c, "Клиентское меню выключено.", main_menu(c.message.chat.id))
+    if d.startswith("give:") and registry_reader.isolated():
+        import client_downloads
+        return await client_downloads.admin(c, state, d, admin_panel(), sharing_panel())
+    if d.startswith("rq:") and registry_reader.isolated():
+        import request_review
+        return await request_review.menu(c, state, d, admin_panel(), show_card=show_client_card)
+    if d.startswith("admins:portal") and registry_reader.isolated():
+        import client_portal
+        await state.clear()
+        return await client_portal.settings(c, d, admin_panel())
     if d.startswith("admins:"):
         return await admins_menu(c, state, d)
 
@@ -1310,6 +1343,8 @@ async def main():
             raise RuntimeError("Изолированный бот требует отдельного пользователя")
         generation = await bot_admins.startup(OWNER, ADMINS)
         await dp.fsm.storage.activate(bot.id, ADMINS, generation)
+        import client_portal
+        client_portal.install(dp, bot, is_admin)
         bot.session.middleware(registry_reader.guard_delivery)
         dp.message.middleware(registry_reader.middleware)
         dp.callback_query.middleware(registry_reader.middleware)
@@ -1324,8 +1359,8 @@ async def main():
             await hub_call("repair-quic")
         except (OSError, ValueError, subprocess.SubprocessError):
             print("Не удалось проверить варианты QUIC на ранее выданных страницах.", file=sys.stderr)
-    commands = [BotCommand(command="start", description="Меню")]
     if registry_reader.isolated():
+        commands = await client_portal.startup_commands(bot, OWNER)
         while True:
             try:
                 await bot.set_my_commands(commands)
@@ -1334,7 +1369,7 @@ async def main():
                 print("Нет связи с Telegram. Повтор через 15 секунд.", file=sys.stderr)
                 await asyncio.sleep(15)
     else:
-        await bot.set_my_commands(commands)
+        await bot.set_my_commands([BotCommand(command="start", description="Меню")])
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}", flush=True)
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     monitor = asyncio.create_task(bot_notifications.doctor_loop(OWNER, ADMINS))

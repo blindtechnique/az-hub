@@ -12,8 +12,14 @@ StandardInput=socket
 StandardOutput=null
 StandardError=journal
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_ADMIN
-InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+# Export reads nftables. The image decoder must drop to nobody before decoding.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID
+Environment=AZ_HUB_RESTRICTED_WORKER=delivery
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow
 PrivateTmp=yes
 ProtectHome=tmpfs
 BindReadOnlyPaths=-/root/antizapret/client

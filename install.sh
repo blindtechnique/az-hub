@@ -313,6 +313,12 @@ elif [[ -n "$CLI_BOT_TOKEN" ]]; then
     echo "Токен в аргументах виден в списке процессов. Используйте скрытый ввод или --bot-token-stdin." >&2
 fi
 
+# Remember the invocation before the wizard or resume fills CLI_BOT_TOKEN.
+OFFER_BOT_APPROVAL=0
+if [ -z "$CLI_BOT_TOKEN" ] && [ "$BOT_TOKEN_STDIN" = 0 ] && [ "$UPDATE" = 0 ]; then
+    OFFER_BOT_APPROVAL=1
+fi
+
 [ "$(id -u)" = 0 ] || { echo "Запускать под root (sudo)"; exit 1; }
 log() { printf '\033[1;35m[install]\033[0m %s\n' "$*"; }
 
@@ -659,6 +665,10 @@ _deploy_bot() {  # _deploy_bot <token> <admins> — общая часть уст
     if [[ ! "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ || ! "$admins" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
         err "Проверь формат токена и списка администраторов"
         return 2
+    fi
+    if installer_ui && [ ! -e /etc/systemd/system/awg-bot.service ] && [ ! -e "$DEST/bot.env" ] \
+            && [ "$OFFER_BOT_APPROVAL" = 1 ]; then
+        python3 -IB "$REPO_DIR/overlay/bin/az_approval.py" --offer || return 1
     fi
     log "Установка бота…"
     printf '%s\n%s\n' "$token" "$admins" | python3 -IB "$REPO_DIR/overlay/bin/bot_upgrade.py" --install "$REPO_BRANCH" || return 1

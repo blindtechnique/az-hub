@@ -13,14 +13,21 @@ StandardError=journal
 StateDirectory=az-hub-schedules
 StateDirectoryMode=0700
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW
-InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_NET_ADMIN
+Environment=AZ_HUB_RESTRICTED_WORKER=archive
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/opt/antizapret-awg /run /var/backups -/etc/az-hub -/etc/antizapret-vless -/etc/amnezia/amneziawg -/etc/openvpn -/root/antizapret/client -/var/lib/az-hub-hwid
+# The snapshot locks /etc/az-hub/appearance.lock, also on its first run.
+# Only the legacy AWG restore still applies files in this unit.
+ReadWritePaths=/opt/antizapret-awg /run /var/backups -/etc/az-hub -/etc/amnezia/amneziawg -/etc/openvpn -/root/antizapret/client
 ReadOnlyPaths=/run/systemd -/run/credentials -/run/udev -/run/dbus
 ProtectKernelLogs=yes
 ProtectClock=yes

@@ -35,7 +35,15 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
     require(type(data) is dict and data.keys() == {"actor", "op", "value", "token"})
     uid, op, value, token = (data[k] for k in ("actor", "op", "value", "token"))
     require(valid_id(uid) and type(op) is str and type(token) is str)
-    if op in ACTIONS:
+    if op.startswith("tg-rq-"):
+        import az_bot_requests
+        require(not token)
+        az_bot_requests.validate(op[6:], value)
+    elif op.startswith("tg-"):
+        import az_bot_clients
+        require(not token)
+        az_bot_clients.validate(op[3:], value)
+    elif op in ACTIONS:
         require(valid_id(value) and (not token or re.fullmatch("[0-9a-f]{64}", token)))
     else:
         require(not token)
@@ -194,6 +202,12 @@ def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -
 
 def respond(root: Path, raw: bytes) -> Payload:
     uid, op, value, token = decode(raw)
+    if op.startswith("tg-rq-"):
+        import az_bot_requests
+        return az_bot_requests.respond(root, uid, op[6:], value)
+    if op.startswith("tg-"):
+        import az_bot_clients
+        return az_bot_clients.respond(root, uid, op[3:], value)
     import az_audit
     tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
     if op == "history":

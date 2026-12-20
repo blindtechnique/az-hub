@@ -5,6 +5,7 @@ ConditionPathExists=/opt/antizapret-awg/bot.env
 
 [Service]
 StateDirectory=az-hub-audit
+StateDirectory=az-hub-requests
 Type=exec
 ExecStartPre=+/usr/bin/touch /run/az-hub-components.lock
 ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_bot_admin.py
@@ -13,7 +14,10 @@ StandardOutput=null
 StandardError=journal
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict

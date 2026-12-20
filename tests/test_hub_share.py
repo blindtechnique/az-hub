@@ -729,7 +729,7 @@ class Grants(unittest.TestCase):
         self.apply("unshare")
         self.assertIsNone(get(link))
 
-    def test_openvpn_certificate_and_revocation(self):
+    def openvpn_files(self):
         index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t20990101000000Z\t\t01\tunknown\t/CN=alex\n")
         ca = index.with_name("ca.crt")
         cakey, key = self.root/"cakey", self.root/"key"
@@ -739,6 +739,10 @@ class Grants(unittest.TestCase):
         cert = ssl("x509","-req","-CA",ca,"-CAkey",cakey,"-set_serial","1","-days","1",data=csr)
         config = f"client\n<ca>\n{ca.read_text()}</ca>\n<cert>\n{cert.decode()}</cert>\n<key>\n{key.read_text()}</key>\n"
         path = self.put("root/antizapret/client/openvpn/antizapret/antizapret-alex.ovpn",config)
+        return index, path
+
+    def test_openvpn_certificate_and_revocation(self):
+        index, path = self.openvpn_files()
         self.id = next(c["id"] for c in self.cards() if c["id"]!=self.id)
         token = self.issue()
         file = self.page(token)["bundles"][0]["file"]

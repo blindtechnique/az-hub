@@ -143,7 +143,8 @@ def qr(text: str) -> str | None:
 
 
 def vless(*args: str) -> Payload | str | None:
-    proc = subprocess.run(["/usr/local/bin/az-vless", *args], check=True, timeout=60, env=ENV,
+    from az_job_limits import vless_command
+    proc = subprocess.run(vless_command(list(args)), check=True, timeout=60, env=ENV,
                           stdin=subprocess.DEVNULL, capture_output=True)
     return json.loads(proc.stdout) if proc.stdout.strip() else None
 
