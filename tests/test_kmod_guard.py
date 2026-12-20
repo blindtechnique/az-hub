@@ -69,12 +69,15 @@ class Guard(unittest.TestCase):
         (self.source / "source/dkms.conf").touch()
         self.run = self.enterContext(patch.object(guard.sp, "run"))
         self.run.return_value.returncode = 0
+        self.run.return_value.stdout = "installed\n"
         self.real_magic = guard.vermagic
         self.magic = self.enterContext(patch.object(guard, "vermagic", return_value=""))
+        self.real_plan = guard.check_load_plan
+        self.plan = self.enterContext(patch.object(guard, "check_load_plan"))
         self.enterContext(patch.object(guard.os, "uname", return_value=os.uname_result(
             ("Linux", "lab", "6.8.0-155-generic", "1", "x86_64"))))
 
-    def test_both_hooks_idempotent_and_foreign_files_preserved(self):
+    def test_hooks_idempotent_and_foreign_files_preserved(self):
         paths = guard.hooks(self.root)
         paths[1].parent.mkdir(parents=True)
         paths[1].write_bytes(b"custom")
@@ -90,14 +93,55 @@ class Guard(unittest.TestCase):
         guard.install(paths)
         guard.install(paths, replace=lambda *a: self.fail("unexpected write"))
         for path in paths:
-            self.assertTrue(os.access(path, os.X_OK))
-            self.assertEqual(path.read_bytes(), guard.HOOK)
+            body, mode = guard.hook_spec(path)
+            self.assertEqual(path.stat().st_mode & 0o777, mode)
+            self.assertEqual(path.read_bytes(), body)
+        self.assertEqual(paths[2], self.root / "dpkg/dpkg.cfg.d/az-hub-awg")
+        paths[2].write_bytes(b"custom")
+        with self.assertRaises(ValueError):
+            guard.install(paths)
+        self.assertEqual(paths[2].read_bytes(), b"custom")
+
+    def test_failed_configuration_retries_only_the_inactive_kernel(self):
+        with patch.object(guard, "targets", return_value=[os.uname().release, self.kernel]), \
+                patch.object(guard, "protect") as repair, patch.dict(os.environ, {}, clear=True):
+            guard.after_dpkg()
+            repair.assert_not_called()
+            self.run.return_value.returncode = 1
+            self.run.return_value.stdout = "half-configured\ninstalled\n"
+            guard.after_dpkg()
+            repair.assert_called_once_with(self.kernel)
+            repair.reset_mock()
+            with patch.dict(os.environ, DPKG_ROOT="/mnt/guest"):
+                guard.after_dpkg()
+            with patch.dict(os.environ, DPKG_ADMINDIR="/mnt/test"):
+                guard.after_dpkg()
+            guard.STATE.write_text("LAYER2=0\n")
+            guard.after_dpkg()
+            repair.assert_not_called()
+
+    def test_one_failed_kernel_does_not_skip_other_repairs(self):
+        unknown, broken = "7.0.0-42-generic", "7.0.0-43-generic"
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(guard, "targets", return_value=[unknown, broken, self.kernel]), \
+                patch.object(guard, "incomplete", side_effect=[OSError("dpkg-query"), True, True]), \
+                patch.object(guard, "protect", side_effect=[ValueError("headers"), None]) as repair:
+            with self.assertRaises(ValueError) as result:
+                guard.after_dpkg()
+        self.assertEqual([call.args for call in repair.call_args_list], [(broken,), (self.kernel,)])
+        self.assertEqual(str(result.exception).splitlines(), [f"{unknown} · dpkg-query", f"{broken} · headers"])
+
+    def test_successful_build_does_not_hide_unfinished_kernel_package(self):
+        self.magic.side_effect = lambda name, view: name
+        self.run.return_value.stdout = "half-configured\n"
+        self.assertIn("dpkg --audit", next(guard.warnings(False)))
 
     def test_only_one_target_then_noop(self):
         self.magic.side_effect = ["", self.kernel, self.kernel]
         guard.protect(self.kernel)
         guard.protect(self.kernel)
         self.run.assert_called_once_with(["dkms", "install", "-m", "amneziawg", "-v", "1.0.0", "-k", self.kernel])
+        self.assertEqual(self.plan.call_count, 2)
 
     def test_version_override_is_not_bypassed(self):
         path = guard.POLICY.with_name(f"amneziawg-1.0.0-{self.kernel}.conf")
@@ -163,21 +207,70 @@ class Guard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "не подтверждена"):
             guard.protect(self.kernel)
 
+    def test_interrupted_dkms_can_retry_without_mutating_current_kernel(self):
+        self.magic.side_effect = ["", "", self.kernel, self.kernel]
+        self.run.side_effect = [subprocess.CompletedProcess([], 137), subprocess.CompletedProcess([], 0)]
+        with self.assertRaisesRegex(ValueError, "не подтверждена"):
+            guard.protect(self.kernel)
+        guard.protect(self.kernel)
+        guard.protect(self.kernel)
+        self.assertEqual(self.run.call_count, 2)
+        for call in self.run.call_args_list:
+            self.assertEqual(call.args[0][-2:], ["-k", self.kernel])
+
+    def test_blocked_load_plan_never_runs_install_command_or_rebuilds(self):
+        self.magic.return_value = self.kernel
+        self.plan.side_effect = self.real_plan
+        for code, output in ((0, "install /bin/false \n"), (0, "install /usr/bin/true\n"),
+                             (0, "install /usr/local/bin/custom\n"), (1, "")):
+            self.run.return_value = subprocess.CompletedProcess([], code, output, "")
+            with self.assertRaisesRegex(ValueError, "modprobe"):
+                guard.protect(self.kernel)
+        self.run.return_value = subprocess.CompletedProcess([], 0,
+            f"insmod /lib/modules/{self.kernel}/updates/dkms/amneziawg.ko.zst \n", "")
+        self.real_plan(self.kernel, guard.VIEW)
+        self.assertIn(str(guard.VIEW), self.run.call_args.args[0])
+        for call in self.run.call_args_list:
+            self.assertEqual(call.args[0][:3], ["modprobe", "--dry-run", "--show-depends"])
+
+    def test_images_detected_before_postinst_and_if_explicit_older_link(self):
+        guard.BOOT.mkdir()
+        running = guard.os.uname().release
+        (guard.BOOT / ("vmlinuz-" + self.kernel)).touch()
+        old = guard.BOOT / "vmlinuz-6.1-old"
+        old.touch()
+        (guard.BOOT / "vmlinuz").symlink_to(old)
+        self.assertEqual(guard.targets(), ["6.1-old", running, self.kernel])
+        self.headers.unlink()
+        self.magic.side_effect = lambda name, view: "" if name == self.kernel else name
+        self.assertIn("linux-headers-" + self.kernel, next(guard.warnings(False)))
+        self.assertFalse(any(c.args[0][0] == "dkms" for c in self.run.call_args_list))
+
     def test_doctor_is_read_only(self):
         guard.BOOT.mkdir()
         (guard.BOOT / ("vmlinuz-" + self.kernel)).touch()
         self.assertIn("недоступен", next(guard.warnings(True)))
         (guard.VIEW / "lib").mkdir(parents=True)
         (guard.VIEW / "lib/modules").symlink_to(guard.MODULES)
+        self.magic.side_effect = lambda name, view: "" if name == self.kernel else name
         self.assertIn(self.kernel, next(guard.warnings(True)))
         self.magic.assert_called_with(self.kernel, guard.VIEW)
-        self.magic.return_value = self.kernel
+        self.magic.side_effect = lambda name, view: name
         self.assertEqual(list(guard.warnings(False)), [])
-        self.assertTrue(all(call.args[0][0] == "dpkg" for call in self.run.call_args_list))
+        self.assertTrue(all(call.args[0][:2] in (["dpkg", "--compare-versions"], ["dpkg-query", "-W"])
+                            for call in self.run.call_args_list))
 
     def test_modinfo_error_is_not_a_missing_module(self):
         self.run.return_value = subprocess.CompletedProcess([], 1, "", "permission denied")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(OSError):
+            self.real_magic(self.kernel)
+
+    def test_stale_index_and_malformed_module_have_distinct_results(self):
+        prefix = "modinfo: ERROR: could not get modinfo from 'amneziawg': "
+        self.run.return_value = subprocess.CompletedProcess([], 1, "", prefix+"No such file or directory")
+        self.assertEqual(self.real_magic(self.kernel), "")
+        self.run.return_value = subprocess.CompletedProcess([], 1, "", prefix+"Exec format error")
+        with self.assertRaisesRegex(ValueError, "формат"):
             self.real_magic(self.kernel)
 
 

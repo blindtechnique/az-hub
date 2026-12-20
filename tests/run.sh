@@ -69,6 +69,7 @@ done < <(git ls-files '*.sh' 2>/dev/null || find . -name '*.sh' -not -path './.g
 
 pyc="$("$PY" -m compileall -q bot overlay tests vless 2>&1)"
 if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile по всем .py"; printf '%s\n' "$pyc" | sed 's/^/      /'; fi
+run "GitHub Actions и Dependabot" "$PY" tests/test_workflows.py
 
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh

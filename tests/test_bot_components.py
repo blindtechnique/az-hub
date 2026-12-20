@@ -63,6 +63,8 @@ class Components(unittest.TestCase):
             self.addCleanup(p.stop)
         self.active = set()
         self.inject_failure = False
+        (a.aw.DEST / ".hub-channel").write_text("main\n")
+        (a.aw.DEST / ".hub-rev").write_text("f" * 40 + "\n")
         for i, name in enumerate(("antizapret", "vpn")):
             (a.WG / (name + ".conf")).write_text(
                 f"Address = 10.{60 + i}.8.1/24\n[Peer]\nPublicKey = old\n"
@@ -117,6 +119,11 @@ class Components(unittest.TestCase):
             self.assertIn("1.1.1.1,1.0.0.1", one["text"])
             self.assertIn("10.60.8.1", one["text"])
             a.install(one["awg"])
+            for name in (".layer-branch", ".layer-rev"):
+                p = a.aw.DEST / name
+                before[p] = p.read_bytes()
+            self.assertEqual(before[a.aw.DEST / ".layer-branch"], b"main\n")
+            self.assertEqual(before[a.aw.DEST / ".layer-rev"], b"f" * 40 + b"\n")
             for hook in a.az_kmod.hooks():
                 self.assertEqual(hook.is_file(), first == "awg2")
             for p in a.aw.ETC.glob("*.conf"):
@@ -127,7 +134,7 @@ class Components(unittest.TestCase):
             self.assertEqual(two["digest"], c.plan(self.bundle, second, two["value"])["digest"])
             a.install(two["awg"])
             for hook in a.az_kmod.hooks():
-                self.assertEqual(hook.read_bytes(), a.az_kmod.HOOK)
+                self.assertEqual(hook.read_bytes(), a.az_kmod.hook_spec(hook)[0])
             self.assertTrue(all(p.read_bytes() == v for p, v in before.items()))
             state = a.aw.read_state(a.aw.ETC / "services.env")
             self.assertEqual((state["LAYER2"], state["LAYER3"]), ("1", "1"))
@@ -142,6 +149,9 @@ class Components(unittest.TestCase):
                 a.install(plan)
         self.assertFalse(self.active)
         self.assertFalse((a.aw.ETC / "services.env").exists())
+        self.assertFalse((a.aw.DEST / ".layer-branch").exists())
+        self.assertFalse((a.aw.DEST / ".layer-rev").exists())
+        self.assertEqual((a.aw.DEST / ".hub-channel").read_text(), "main\n")
         self.assertFalse(list(a.aw.ETC.glob("*.conf")))
 
     def test_rollback_and_placeholders(self):

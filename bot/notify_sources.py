@@ -162,40 +162,31 @@ def certificates(now):
 
 def modules():
     found = {}
-    if not (Path("/sys/module/amneziawg").is_dir()
-            or any(Path("/etc/amnezia/amneziawg").glob("*-awg.conf"))):
+    # The privileged admin worker ships the same read-only diagnostics as
+    # awg-doctor. The isolated Telegram front end has no need for this import.
+    try:
+        import az_kmod
+    except ImportError:
+        return found
+    if az_kmod.STATE.is_file():
+        if not az_kmod.layer_enabled():
+            return found
+    elif not (Path("/sys/module/amneziawg").is_dir()
+              or any(Path("/etc/amnezia/amneziawg").glob("*-awg.conf"))):
         return found
     running = os.uname().release
-    for target in {Path("/vmlinuz").resolve().name, Path("/boot/vmlinuz").resolve().name,
-                   "vmlinuz-"+running}:
-        if not target.startswith("vmlinuz-"):
-            continue
-        version = target.removeprefix("vmlinuz-")
-        if not re.fullmatch(r"[\w.+-]+",version):
-            continue
-        try:
-            view = "/run/az-hub-bot-ipc/kmod"
-            isolated = os.environ.get("AZ_HUB_MODINFO_VIEW") == "1"
-            if isolated and not Path(view, "lib/modules").is_dir():
-                continue  # No readable index. Do not report the module as missing.
-            run("modinfo", *(("-b", view) if isolated else ()), "-k", version, "amneziawg")
-            missing = False
-        except subprocess.CalledProcessError as exc:
-            # The command runs in the C locale. Permission and I/O errors are
-            # inconclusive, and must not close a previous missing-module alert.
-            if "module amneziawg not found" not in (exc.stderr or "").lower():
+    isolated = os.environ.get("AZ_HUB_MODINFO_VIEW") == "1"
+    try:
+        for version, reason in az_kmod.observations(isolated):
+            if reason is None:
                 continue
-            missing = True
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        label = "Модуль AmneziaWG для ядра " + version
-        if missing:
-            if version == running:
-                label += " не найден на диске. Проверьте DKMS и заголовки текущего ядра."
-            else:
-                label += (" не найден. Перед перезагрузкой проверьте заголовки и сборку DKMS "
-                          "для этого ядра. После смены ядра AWG может не запуститься.")
-        found["kernel",version] = (missing, label)
+            label = "AWG 2.0 · " + ("текущее ядро " if version == running else "ядро ") + version
+            if reason:
+                label += (f" · {reason}.\nПеред перезагрузкой проверьте DKMS и modprobe. "
+                          "После перезагрузки AWG может не запуститься.")
+            found["kernel", version] = (bool(reason), label)
+    except OSError:
+        return found  # An unreadable index is not evidence of recovery.
     return found
 
 

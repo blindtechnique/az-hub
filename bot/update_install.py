@@ -44,8 +44,9 @@ def command(*args, capture=False, **kwargs):
     # A surviving child must finish before the watchdog can take our lock.
     if lock_fd is not None:
         kwargs["pass_fds"] = (lock_fd,)
-    result = sp.run(args, check=True, stdin=sp.DEVNULL, text=True,
-                    stdout=sp.PIPE if capture else None, **kwargs)
+    if capture:
+        kwargs["stdout"] = sp.PIPE
+    result = sp.run(args, check=True, stdin=sp.DEVNULL, text=True, **kwargs)
     return (result.stdout or "").strip()
 
 
@@ -161,13 +162,29 @@ def vless_code(release, binary, sha):
 
 
 def check_vless():
-    command("/usr/local/bin/az-vless", "doctor", capture=True, timeout=120)
+    recovery.check_vless(command)
+
+
+def vless_site_change(module):
+    # The previous release cannot recognise future managed nginx templates.
+    # Record only the exact transition approved by the target renderer.
+    state = json.loads(hub.STATE.read_bytes())
+    if not state.get("tls_port"):
+        return {}
+    site = module.subscription_port
+    original, updated = site.transport(state)
+    if original == updated:
+        return {}
+    previous = recovery.read(site.SITE)
+    require(previous and previous[0] == original, "Сайт nginx изменился во время проверки")
+    return {str(site.SITE): recovery.file_change(previous, (updated, 0o644))}
 
 
 def update_vless(module, undo):
     old = hub.CURRENT.resolve(strict=True)
+    pending = hub.STATE.with_name("pending.json")
     require(hub.CURRENT.is_symlink() and old.parent == hub.CURRENT.parent and
-            not hub.STATE.with_name("pending.json").exists(), "Проверьте установку VLESS")
+            not pending.exists(), "Проверьте установку VLESS")
     sha = hashlib.sha256((old / "xray").read_bytes()).hexdigest()
     require(sha in (module.disconnect.CLIENT, module.disconnect.BINARY),
             "Нестандартный Xray. Проверьте обновление через SSH")
@@ -176,15 +193,25 @@ def update_vless(module, undo):
            for name in module.FILES):
         return
 
+    site_files = vless_site_change(module)
+    desired = {name: recovery.digest((module.SRC / name).read_bytes()) for name in module.FILES}
+    desired["xray"] = sha
+    saved = dict(old=str(old), files=recovery.release(old), new=desired)
+
     def revert():
-        if hub.CURRENT.resolve() != old:
+        _, restored = recovery.vless_rollback_plan(saved, hub.CURRENT)
+        if site_files:
+            recovery.restore_files(dict(files=site_files, managed=True))
+        # A killed writer may already have stopped listeners and persisted
+        # pending.json before swapping the current symlink.
+        if not restored or pending.exists():
             vless_code(old, old / "xray", sha)
         check_vless()
 
     if journal := getattr(undo, "journal", None):
-        desired = {name: recovery.digest((module.SRC / name).read_bytes()) for name in module.FILES}
-        desired["xray"] = sha
-        journal.save(vless=dict(old=str(old), files=recovery.release(old), new=desired))
+        journal.save(vless=saved,
+                     files={**journal.data["files"], **site_files},
+                     managed=bool(site_files) or journal.data["managed"])
     undo.append(revert)
     vless_code(module.SRC, old / "xray", sha)
     check_vless()

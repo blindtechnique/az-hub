@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -205,6 +206,207 @@ class Update(unittest.TestCase):
         self.assertTrue((su.JOURNAL / "bin/safe_update.py").exists())
         self.assertIn(("enable", "--now", su.WATCH + ".timer"), self.ctl)
 
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared lock only")
+    def test_queued_boot_sync_precedes_recovery_without_pulling_in_vless(self):
+        service, timer = su.recovery_units()
+        line = "After=network-online.target az-vless-sync.service"
+        self.assertIn(line, service.splitlines())
+        self.assertEqual(service.count("az-vless"), 1)
+        self.assertEqual((service.replace(line, "After=network-online.target"), timer),
+                         su.recovery_units(legacy=True))
+
+    def shared_https(self):
+        guard = su.https_guard_module()
+        guard.PRIVATE = self.root / "private"
+        guard.HELPER = guard.PRIVATE / "https_socket.py"
+        guard.PRIVATE.mkdir(mode=0o700)
+        web = guard.PRIVATE / "web"
+        web.mkdir()
+        web.chmod(0o755)
+        self.listener = web / "https.sock"
+        self.server = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.server.bind(str(self.listener))
+        self.server.listen()
+        self.protected = {"units": ["nginx.service", su.host_guard.ENTRY_SOCKET], "ports": {},
+                          "entry": ["tcp 0.0.0.0:443"]}
+        su.host_guard.snapshot.return_value = self.protected
+        self.enterContext(patch.object(su, "https_guard_module", return_value=guard))
+        self.enterContext(patch.object(guard, "managed_site", return_value=True))
+        # Model only these root-owned paths, also on an unprivileged CI runner.
+        original = Path.lstat
+        self.temporary, _ = su.legacy_https_drop(self.system)
+        self.permanent = self.system / guard.DROP_IN
+        self.owners = dict.fromkeys((guard.PRIVATE, web, self.listener, guard.HELPER,
+                                     self.temporary.parent, self.temporary, self.permanent), 0)
+
+        def metadata(path):
+            st = original(path)
+            if path not in self.owners:
+                return st
+            return SimpleNamespace(st_uid=self.owners[path], st_mode=st.st_mode, st_nlink=st.st_nlink,
+                                   st_ino=st.st_ino, st_dev=st.st_dev, st_ctime_ns=st.st_ctime_ns)
+
+        self.enterContext(patch.object(Path, "lstat", metadata))
+        return guard
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_update_guards_legacy_https_only_while_pending(self):
+        guard = self.shared_https()
+        protected = self.protected
+        su.JOURNAL.mkdir()
+        directory = self.system / "nginx.service.d"
+        temporary = directory / "az-hub-update-https.conf"
+        permanent = directory / "az-hub-https.conf"
+        su.legacy_https_guard(dict(protected, entry=None))
+        su.legacy_https_guard(dict(protected, units=[]))
+        self.assertFalse(directory.exists())
+        su.legacy_https_guard(protected)
+        helper = su.JOURNAL / "https_socket.py"
+        self.assertEqual(helper.read_bytes(), (ROOT / "vless/https_socket.py").read_bytes())
+        self.assertIn(f"{helper} --pending", temporary.read_text())
+        su.legacy_https_guard()
+        self.assertFalse(temporary.exists())
+        permanent.write_text("foreign")
+        with self.assertRaisesRegex(RuntimeError, "чужой"):
+            su.legacy_https_guard(protected)
+        self.assertEqual(permanent.read_text(), "foreign")
+        for path, data, mode in guard.artifacts(self.system):
+            path.write_bytes(data)
+            path.chmod(mode)
+        su.legacy_https_guard(protected)
+        self.assertFalse(temporary.exists())
+        self.assertEqual(permanent.read_bytes(), guard.CONFIG)
+        permanent.unlink()
+        temporary.write_text("foreign")
+        with self.assertRaises(RuntimeError):
+            su.legacy_https_guard(protected)
+        su.legacy_https_guard()
+        self.assertEqual(temporary.read_text(), "foreign")
+        self.assertFalse(self.ctl)
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_commit_keeps_https_guard_and_live_socket(self):
+        guard = self.shared_https()
+        original = self.listener.stat()
+        finish = su.finish
+
+        def cut(committed):
+            self.assertTrue(committed)
+            self.assertTrue((su.JOURNAL / "pending.json").is_file())
+            self.assertTrue(self.temporary.is_file())
+            for path, data, mode in guard.artifacts(self.system):
+                self.assertTrue(guard.matches(path, data))
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+            finish(committed)
+            raise SystemExit(137)
+
+        with patch.object(su, "finish", cut), self.assertRaises(SystemExit):
+            su.main(ROOT)
+        self.assertFalse((su.JOURNAL / "pending.json").exists())
+        self.assertFalse(self.temporary.exists())
+        self.assertEqual(self.permanent.read_bytes(), guard.CONFIG)
+        self.assertNotIn(("restart", "nginx"), self.ctl)
+        guard.cleanup(guard.PRIVATE, guard.managed_site)
+        self.assertTrue(os.path.samestat(original, self.listener.stat()))
+        self.server.close()
+        guard.cleanup(guard.PRIVATE, guard.managed_site)
+        self.assertFalse(self.listener.exists())
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_guard_interrupted_publish_rolls_back_only_new_files(self):
+        guard = self.shared_https()
+        guard.HELPER.write_bytes(Path(guard.__file__).read_bytes())
+        install = guard.install
+
+        def cut(*args):
+            self.assertTrue(install(*args))
+            raise SystemExit(137)
+
+        with patch.object(guard, "install", cut), self.assertRaises(SystemExit):
+            su.main(ROOT)
+        self.assertTrue(self.permanent.exists() and self.temporary.exists())
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--automatic")
+        self.assertEqual(result.exception.code, 2)
+        self.assertFalse(self.permanent.exists() or self.temporary.exists())
+        self.assertEqual(guard.HELPER.read_bytes(), Path(guard.__file__).read_bytes())
+        self.assertTrue(self.listener.is_socket())
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub shared HTTPS only")
+    def test_standalone_guard_refuses_foreign_paths(self):
+        guard = self.shared_https()
+        su.JOURNAL.mkdir()
+        directory = self.temporary.parent
+        directory.mkdir()
+        for path in (directory, guard.PRIVATE, self.listener):
+            self.owners[path] = 1000
+            with self.assertRaises(RuntimeError):
+                su.legacy_https_guard(self.protected)
+            self.owners[path] = 0
+        foreign = self.root / "foreign"
+        foreign.write_bytes(b"untouched")
+        guard.HELPER.symlink_to(foreign)
+        with self.assertRaisesRegex(RuntimeError, "чужой"):
+            su.legacy_https_guard(self.protected)
+        self.assertTrue(guard.HELPER.is_symlink())
+        self.assertFalse(self.temporary.exists() or self.permanent.exists())
+        self.assertEqual(foreign.read_bytes(), b"untouched")
+        guard.HELPER.unlink()
+        guard.managed_site.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "общего HTTPS"):
+            su.legacy_https_guard(self.protected)
+
+    def test_recovery_paths_synced_before_pending_is_published(self):
+        wants = self.system / "timers.target.wants"
+        wants.mkdir()
+        synced = set()
+        atomic, sync = ar.atomic, su.sync_dir
+
+        def remember(folder):
+            if folder == wants:
+                self.assertIn(("enable", "--now", su.WATCH + ".timer"), self.ctl)
+            sync(folder)
+            synced.add(folder)
+
+        def publish(path, data):
+            if path == su.JOURNAL / "pending.json":
+                backup = Path(json.loads(data)["archive"])
+                self.assertTrue({backup.parent, backup.parent.parent, su.JOURNAL.parent,
+                                 self.system, wants} <= synced)
+            atomic(path, data)
+
+        with patch.object(su, "sync_dir", remember), patch.object(ar, "atomic", publish):
+            self.interrupt()
+        self.assertIn(su.JOURNAL, synced)
+
+    def test_timer_removal_synced_after_commit_and_rollback(self):
+        su.JOURNAL.mkdir()
+        wants = self.system / "timers.target.wants"
+        wants.mkdir()
+        events = []
+        sync = su.sync_dir
+
+        def remember(folder):
+            sync(folder)
+            events.append(folder)
+
+        def disable(*args):
+            self.assertEqual(args, ("systemctl", "disable", "--now", su.WATCH + ".timer"))
+            link.unlink()
+            if not committed:
+                wants.rmdir()
+            events.append("disabled")
+
+        for committed in (True, False):
+            with self.subTest(committed=committed):
+                (su.JOURNAL / "pending.json").write_text("{}")
+                link = wants / (su.WATCH + ".timer")
+                link.symlink_to(self.system / link.name)
+                events.clear()
+                with patch.object(su, "sync_dir", remember), patch.object(su, "run", disable):
+                    su.finish(committed)
+                self.assertEqual(events, [su.JOURNAL, "disabled"] + ([wants] if committed else []) + [self.system])
+
     def test_resume_after_crash_and_second_interruption(self):
         self.interrupt()
         with self.assertRaisesRegex(RuntimeError, "завершите откат"):
@@ -251,11 +453,69 @@ class Update(unittest.TestCase):
     def test_resume_rejects_changed_archive(self):
         self.interrupt()
         backup, = self.root.glob("*/backup.tar.gz.enc")
+        original = backup.read_bytes()
         backup.write_bytes(b"wrong")
         with self.assertRaises(su.UpdateFailure) as result:
-            su.main("--recover")
+            su.main("--automatic")
         self.assertEqual(result.exception.code, 3)
+        self.assertTrue((su.JOURNAL / "manual").exists())
+        self.assertTrue((su.JOURNAL / "pending.json").exists())
+        su.main("--automatic")
         self.assertNotIn(("restart", "unit"), self.ctl)
+        self.assertEqual(self.calls, ["backup", "update"])
+        self.assertEqual((su.DEST / "clients/old.conf").read_text(), "original")
+        backup.write_bytes(original)
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--recover")
+        self.assertEqual(result.exception.code, 2)
+        self.assertFalse((su.JOURNAL / "pending.json").exists())
+        self.assertFalse((su.JOURNAL / "manual").exists())
+        su.main("--recover")
+        self.assertEqual(self.calls.count("recheck"), 1)
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub only")
+    def test_interrupted_worker_units(self):
+        self.check_bot_recovery(switched=False)
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub only")
+    def test_interrupted_bot_generation(self):
+        self.check_bot_recovery(switched=True)
+
+    def check_bot_recovery(self, switched):
+        sock = self.system / "az-hub-profiles.socket"
+        worker = self.system / "az-hub-profiles@.service"
+        sock.write_bytes(b"old socket")
+        worker.write_bytes(b"old worker")
+        self.running.add(sock.name)
+        frontend = su.DEST / "bot-envs" / ("frontend-" + "0"*64)
+        frontend.mkdir(parents=True)
+        (frontend / "version").write_bytes(b"old")
+        service = su.UNIT.read_bytes() + f"BindReadOnlyPaths={frontend}:/run/az-hub-frontend\n".encode()
+        su.UNIT.write_bytes(service)
+
+        def crash(*args, **kw):
+            if args[2:3] != ("--update",):
+                return self.command(*args, **kw)
+            self.calls.append("update")
+            sock.write_bytes(b"new socket")
+            self.running.discard(sock.name)
+            if switched:
+                worker.write_bytes(b"new worker")
+                su.UNIT.write_bytes(service.replace(b"frontend-" + b"0"*64, b"frontend-" + b"1"*64))
+            raise SystemExit(137)
+
+        with patch.object(su, "run", crash), self.assertRaises(SystemExit):
+            su.main(ROOT)
+        with self.assertRaises(su.UpdateFailure) as result:
+            su.main("--automatic")
+        self.assertEqual(result.exception.code, 2)
+        self.assertEqual(sock.read_bytes(), b"old socket")
+        self.assertEqual(worker.read_bytes(), b"old worker")
+        self.assertEqual(su.UNIT.read_bytes(), service)
+        self.assertEqual((frontend / "version").read_bytes(), b"old")
+        self.assertLess(self.ctl.index(("start", sock.name)), self.ctl.index(("start", "awg-bot")))
+        su.main("--automatic")
+        self.assertEqual(self.calls, ["backup", "update", "recheck", "live"])
 
     def test_unknown_new_files_not_deleted_or_reported_clean(self):
         self.interrupt()
@@ -281,6 +541,43 @@ class Update(unittest.TestCase):
         self.assertEqual(result.exception.code, 2)
         self.assertEqual(self.calls, ["backup", "update", "recheck", "live"])
 
+
+    def test_legacy_probe_removes_only_its_single_trailing_separator(self):
+        stage = self.root / "probe"
+        (stage / "amneziawg").mkdir(parents=True)
+        (stage / ar.CLIENTS).mkdir(parents=True)
+        (stage / ar.CLIENTS / "old.conf").write_text("original")
+        original = b"[Interface]\n\n[Peer]\nPublicKey = keep\n\n"
+        (stage / "amneziawg/wg.conf").write_bytes(original)
+        server = su.ETC / "wg.conf"
+        server.write_bytes(original + b"\n")
+        su.verify_profiles(stage)
+        self.assertEqual(server.read_bytes(), original + b"\n")
+        su.verify_profiles(stage, after_legacy_probe=True)
+        self.assertEqual(server.read_bytes(), original)
+        server.write_bytes(original + b"\n\n")
+        su.verify_profiles(stage, after_legacy_probe=True)
+        self.assertEqual(server.read_bytes(), original + b"\n\n")
+        edited = original.replace(b"keep", b"new")
+        server.write_bytes(edited)
+        with self.assertRaises(RuntimeError):
+            su.verify_profiles(stage, after_legacy_probe=True)
+        self.assertEqual(server.read_bytes(), edited)
+
+    @unittest.skipUnless(su.rollback.AZ, "AZ Hub release channels")
+    def test_detached_release_refuses_channel_conflict_before_backup(self):
+        def detached(*args, **kwargs):
+            if args[0] == "git" and "branch" in args:
+                return subprocess.CompletedProcess(args, 0, "")
+            return self.command(*args, **kwargs)
+
+        with patch.object(su, "run", detached), patch.dict(os.environ, AWG_REPO_BRANCH="alpha"):
+            for detected in ("main", ""):
+                with patch("component_bundle.checkout_channel", return_value=detected):
+                    with self.assertRaisesRegex(RuntimeError, "ветку Git"):
+                        su.main(ROOT)
+        self.assertEqual(self.calls, [])
+        self.assertEqual((su.DEST / "clients/old.conf").read_text(), "original")
 
     def test_success(self):
         su.main(ROOT)

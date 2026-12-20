@@ -30,6 +30,7 @@ os.environ.update(AWG_BOT_TOKEN="123456:AAstub", AWG_BOT_ADMINS="42", AWG_SERVIC
 import awg_bot as bot
 import android_profile as android
 import feed
+import https_socket
 import options
 import setup_vless
 import subscription_port as https
@@ -50,6 +51,197 @@ def fixture():
     return dict(version=1, host="vpn.example", sni="tls.example", port=38443, base="https://sub.example/az",
                 fake="198.18.0.0/15", az="172.29.240.0/24", vpn="172.28.240.0/24",
                 transit="192.168.240.0/30", private=key(secret), public=key(public), sid="a"*16, users={"alice": p.new_user()})
+
+
+class SharedSocketRecovery(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.private = root / "private"
+        self.private.mkdir(mode=0o700)
+        self.web = self.private / "web"
+        self.web.mkdir()
+        self.web.chmod(0o755)
+        self.path = self.web / "https.sock"
+        self.units = root / "units"
+        self.units.mkdir()
+        self.enterContext(patch.object(https_socket, "HELPER", self.private / "https_socket.py"))
+        # Use real Linux sockets without requiring the test runner to be root.
+        original = Path.lstat
+        def as_root(path):
+            st = original(path)
+            return SimpleNamespace(st_uid=0, st_mode=st.st_mode, st_nlink=st.st_nlink, st_ino=st.st_ino,
+                                   st_dev=st.st_dev, st_ctime_ns=st.st_ctime_ns)
+        self.enterContext(patch.object(Path, "lstat", as_root))
+
+    def test_only_stale_managed_listener_is_retired(self):
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(self.path))
+            self.path.chmod(0o666)
+            https_socket.cleanup(self.private, lambda: True)
+            self.assertTrue(self.path.is_socket())
+            server.listen()
+            https_socket.cleanup(self.private, lambda: True)
+            self.assertTrue(self.path.is_socket())
+        https_socket.cleanup(self.private, lambda: False)
+        self.assertTrue(self.path.is_socket())
+        self.web.chmod(0o777)
+        https_socket.cleanup(self.private, lambda: True)
+        self.assertTrue(self.path.is_socket())
+        self.web.chmod(0o755)
+        https_socket.cleanup(self.private, lambda: True)
+        self.assertFalse(self.path.exists())
+
+    def test_preserve_other_files_and_links(self):
+        self.path.write_bytes(b"other")
+        https_socket.cleanup(self.private, lambda: True)
+        self.assertEqual(self.path.read_bytes(), b"other")
+        self.path.unlink()
+        target = self.web / "foreign.sock"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(target))
+        self.path.symlink_to(target)
+        https_socket.cleanup(self.private, lambda: True)
+        self.assertTrue(self.path.is_symlink())
+        self.assertTrue(target.is_socket())
+
+    def test_install_before_nginx_and_preserve_foreign_drop_in(self):
+        self.assertIn("https_socket.py", m.FILES)
+        self.assertTrue(https_socket.install(self.units, m.write))
+        self.assertFalse(https_socket.install(self.units, m.write))
+        drop = self.units / https_socket.DROP_IN
+        self.assertIn(b"ExecStartPre=-/usr/bin/python3 -IB ", drop.read_bytes())
+        drop.write_bytes(b"custom")
+        with self.assertRaisesRegex(ValueError, "Чужой"):
+            https_socket.install(self.units, m.write)
+        self.assertEqual(drop.read_bytes(), b"custom")
+
+    def test_boot_validates_legacy_site_and_pending_switch(self):
+        c = dict(fixture(), base="https://sub.example:8443/az", tls_port=9443, port=443)
+        states = {}
+        real_read = Path.read_bytes
+        def read(path):
+            if path.parent == Path("/etc/antizapret-vless"):
+                if path.name not in states:
+                    raise FileNotFoundError
+                return m.encode(states[path.name])
+            return real_read(path)
+        with (patch.object(https, "SITE", self.private / "site"), patch.object(https, "validate_page"),
+              patch.object(options, "MANAGED", self.private / "marker"), patch.object(sys, "path", sys.path.copy()),
+              patch.object(Path, "read_bytes", read)):
+            options.MANAGED.write_text(c["base"])
+            for mode in ("on", "only", "keep"):
+                states["state.json"] = dict(c, shared_443=mode)
+                site = https.config(states["state.json"], [8443], 9443)
+                for body in (site, https.page_style.legacy_home(site)):
+                    https.SITE.write_bytes(body)
+                    self.assertTrue(https_socket.managed_site())
+            states["state.json"] = c
+            self.assertFalse(https_socket.managed_site())
+            states["pending.json"] = dict(c, shared_443="on")
+            self.assertTrue(https_socket.managed_site())
+            https.SITE.write_bytes(site + b"# custom\n")
+            self.assertFalse(https_socket.managed_site())
+
+
+class XrayStartup(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.0
+        self.clock = patch.object(m, "time", SimpleNamespace(
+            monotonic=lambda: self.now, sleep=self.advance))
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_slow_stats_api_never_restarts_a_running_service(self):
+        def probe(args, *, timeout, **kwargs):
+            if args[0] == "systemctl":
+                self.assertEqual(args[1:], ["is-active", "--quiet", m.CORE])
+                self.assertLessEqual(timeout, 1)
+                return SimpleNamespace(returncode=int(self.now < 1))
+            self.assertEqual(args[5:7], ("api", "statsquery"))
+            self.assertLessEqual(timeout, 2)
+            if self.now < 5:
+                self.advance(timeout)
+                raise subprocess.TimeoutExpired(args, timeout)
+            if self.now < 9:
+                return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=0, stdout='{"stat":[{"name":"down","value":"7"}]}')
+
+        with patch.object(m.subprocess, "run", side_effect=probe):
+            self.assertEqual(m.ready(timeout=20), {"down": 7})
+        self.assertEqual(self.now, 9)
+
+    def test_deadline_includes_each_subprocess(self):
+        def busy(args, *, timeout, **kwargs):
+            if args[0] == "systemctl":
+                self.advance(.25)
+                return SimpleNamespace(returncode=0)
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        with patch.object(m.subprocess, "run", side_effect=busy) as run:
+            with self.assertRaisesRegex(ValueError, "Stats API"):
+                m.ready(timeout=3)
+        self.assertEqual(run.call_args.kwargs["timeout"], .25)
+        self.assertEqual(self.now, 3)
+
+    def test_slow_systemctl_exhausts_budget_without_query(self):
+        def busy(name, *, timeout):
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired("systemctl", timeout)
+
+        with patch.object(m, "live", side_effect=busy), patch.object(m, "counters") as query:
+            with self.assertRaisesRegex(ValueError, "Stats API"):
+                m.ready(timeout=2)
+        self.assertEqual(self.now, 2)
+        query.assert_not_called()
+
+    def test_late_answer_cannot_confirm_startup(self):
+        def late(*, timeout):
+            self.advance(timeout + .1)
+            return {}
+
+        with patch.object(m, "live", return_value=True), patch.object(m, "counters", side_effect=late):
+            with self.assertRaisesRegex(ValueError, "Stats API"):
+                m.ready(timeout=1)
+        self.assertAlmostEqual(self.now, 1.1)
+
+    def test_activation_fails_before_publication(self):
+        with (patch.object(m, "system") as system, patch.object(m, "configure_boot"),
+              patch.object(m.net, "healthy", return_value=True),
+              patch.object(m, "live", return_value=True),
+              patch.object(m, "counters", side_effect=ValueError("not listening")),
+              patch.object(m, "write") as publish):
+            with self.assertRaisesRegex(ValueError, "Stats API"):
+                m.activate({})
+        self.assertEqual(self.now, 20)
+        self.assertEqual([call.args for call in system.call_args_list],
+                         [("daemon-reload",), ("restart", m.CORE)])
+        publish.assert_not_called()
+
+
+class ReleaseSync(unittest.TestCase):
+    def test_queued_worker_stopped_after_switch_timer_kept(self):
+        order = []
+        with patch.object(m, "point", side_effect=lambda *a: order.append(a)), \
+                patch.object(m, "installed", return_value=["az-vless-sync.service"]), \
+                patch.object(m, "system", side_effect=lambda *a: order.append(a)):
+            m.switch_release(Path("new"))
+        self.assertEqual(order, [(m.CURRENT, Path("new")), ("stop", "az-vless-sync.service")])
+
+    def test_sync_loaded_before_rollback_reopens_current_release(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "argv", [str(m.CTL), "sync"]), \
+                patch.object(m, "CURRENT", Path(tmp)), patch.object(m, "sync") as sync, \
+                patch.object(m.os, "execv", side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                m.main(SimpleNamespace(cmd="sync"))
+            execute.assert_called_once_with(m.CTL, [str(m.CTL), "sync"])
+            sync.assert_not_called()
+            with patch.object(m, "SRC", m.CURRENT.resolve()):
+                m.main(SimpleNamespace(cmd="sync"))
+            sync.assert_called_once_with()
 
 
 class SingBoxStartup(unittest.TestCase):
@@ -2276,7 +2468,78 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             with patch.object(bot, "VLESS", sys.executable):
                 self.assertIn("vl:menu", str(bot.component_inventory().buttons()))
 
-    def test_rollback(self):
+    def test_first_install_resume_after_killed_unit_writer(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+            root = Path(td)
+            release = root / "release-initial"
+            release.mkdir()
+            for name in m.FILES:
+                shutil.copyfile(m.SRC / name, release / name)
+            (release / "xray").write_bytes(b"fixture")
+            unit = root / "units"
+            unit.mkdir()
+            stack.enter_context(patch.multiple(m, ETC=root, STATE=root/"state", SERVER=root/"server", FEED=root/"feed",
+                                               CURRENT=root/"current", CTL=root/"ctl", UNIT=unit))
+            for target, name in ((m, "check"), (m, "system"), (m, "reserve"), (m, "project_access"),
+                                 (m, "checkpoint_traffic"), (https, "prepare_private"), (options, "check_sni")):
+                stack.enter_context(patch.object(target, name))
+            stack.enter_context(patch.object(https.page_style, "FRONT", root/"homepage.conf"))
+            stack.enter_context(patch.object(https, "SITE", root/"subscriptions.conf"))
+            stack.enter_context(patch.object(n, "discover", return_value=[self.c["fake"]]))
+            stack.enter_context(patch.object(n, "present", return_value=(False,)*4))
+            stack.enter_context(patch.object(m, "stage", return_value=release))
+            initial = stack.enter_context(patch.object(m, "initial", return_value=dict(self.c, users={})))
+            activate = stack.enter_context(patch.object(m, "activate"))
+            args = ["install", "--host", "vpn.example", "--xray", "local", "--sha256", "fixture"]
+            def install(*extra):
+                m.install(m.parser().parse_args([*args, *extra]))
+            writer = m.write
+            def interrupt(path, *values):
+                writer(path, *values)
+                if path.parent == unit:
+                    os._exit(91)
+            child = os.fork()
+            if not child:
+                try:
+                    with patch.object(m, "write", side_effect=interrupt):
+                        install()
+                finally:
+                    os._exit(92)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 91)
+            pending = root / "pending.json"
+            original = pending.read_bytes()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                install("--plan")
+            self.assertTrue(json.loads(out.getvalue())["resume"])
+            with self.assertRaises(ValueError):
+                install("--port", "443")
+            for name in ("client-check", "disconnect.sha256"):
+                unexpected = release / name
+                unexpected.write_bytes(b"edited")
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertEqual(unexpected.read_bytes(), b"edited")
+                unexpected.unlink()
+            for path in (pending, release / "xray", next(unit.iterdir()), m.STATE):
+                saved = path.read_bytes()
+                path.write_bytes(b"edited")
+                with self.assertRaises(ValueError):
+                    install()
+                self.assertEqual(path.read_bytes(), b"edited")
+                path.write_bytes(saved)
+            activate.assert_not_called()
+            install()
+            initial.assert_not_called()
+            activate.assert_called_once()
+            self.assertEqual(m.STATE.read_bytes(), original)
+            self.assertFalse(pending.exists())
+            self.assertFalse((root / ".initial.json").exists())
+            with self.assertRaises(ValueError):
+                install()
+            activate.assert_called_once()
+
+    @contextlib.contextmanager
+    def rollback_fixture(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             paths = dict(ETC=root, STATE=root/"state", SERVER=root/"server", FEED=root/"feed",
@@ -2289,20 +2552,111 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                   patch.object(https.page_style, "FRONT", root/"homepage.conf"),
                   patch.object(https, "SITE", root/"subscriptions.conf"),
                   patch.object(m, "reserve"), patch.object(n, "down"),
+                  patch.object(m, "checkpoint_traffic", return_value=None) as checkpoint,
                   patch.object(n, "discover", return_value=[self.c["fake"]]),
                   patch.object(n, "present", return_value=(False,)*3), patch.object(m, "activate") as activate):
                 m.apply(self.c, root/"release", fresh=True)
                 prepare.assert_called_once_with()
-                before = {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
-                self.assertEqual(m.STATE.stat().st_mode & 0o777, 0o600)
-                changed = copy.deepcopy(self.c)
+                checkpoint.reset_mock()
+                yield root, system, activate, checkpoint
+
+    def test_rollback(self):
+        with self.rollback_fixture() as (root, system, activate, _):
+            before = {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
+            self.assertEqual(m.STATE.stat().st_mode & 0o777, 0o600)
+            changed = copy.deepcopy(self.c)
+            changed["users"]["bob"] = p.new_user()
+            activate.side_effect = [ValueError("startup"), None]
+            with self.assertRaisesRegex(ValueError, "startup"):
+                m.apply(changed, root/"next")
+            self.assertEqual(m.CURRENT.readlink(), root/"release")
+            self.assertEqual(before, {f: f.read_bytes() for f in root.rglob("*") if f.is_file()})
+            self.assertNotIn("awg", str(system.call_args_list))
+
+    def test_failed_xray_keeps_usage_with_original_credentials_and_limit(self):
+        up = "user>>>alice@az>>>traffic>>>uplink"
+        down = "user>>>alice@vpn>>>traffic>>>downlink"
+        run = "a"*32
+        self.u["quota"] = m.meter("alice", 100000, (run, {up: 100, down: 500}))
+        self.u["quota"].update(up=7, down=11)
+        first = (run, {up: 150, down: 600})
+        final = (run, {up: 468, down: 34268})
+        for action in ("upgrade", "reset", "remove", "raise"):
+            with self.subTest(action=action), self.rollback_fixture() as (root, _, activate, checkpoint):
+                changed = m.read()
                 changed["users"]["bob"] = p.new_user()
+                changed["users"]["alice"]["page_json"] = False
+                user = changed["users"]["alice"]
+                if action == "reset":
+                    user["quota"] = m.meter("alice", 100000, first)
+                elif action == "remove":
+                    user.pop("quota")
+                elif action == "raise":
+                    user["quota"]["limit"] *= 2
+                checkpoint.return_value = final
                 activate.side_effect = [ValueError("startup"), None]
-                with self.assertRaisesRegex(ValueError, "startup"):
+                with patch.object(m, "quota_sample", return_value=first), self.assertRaisesRegex(ValueError, "startup"):
                     m.apply(changed, root/"next")
-                self.assertEqual(m.CURRENT.readlink(), root/"release")
-                self.assertEqual(before, {f: f.read_bytes() for f in root.rglob("*") if f.is_file()})
-                self.assertNotIn("awg", str(system.call_args_list))
+                restored = m.read()
+                expected = copy.deepcopy(self.c)
+                q = expected["users"]["alice"]["quota"]
+                q.update(up=375, down=33779, raw=[468, 0, 0, 34268])
+                self.assertEqual(restored, expected)
+                self.assertEqual(activate.call_args.args[0], expected)
+                self.assertFalse((root/"pending.json").exists())
+                feed = json.loads(m.FEED.read_bytes())
+                self.assertEqual(feed[m.mobile_path(restored, self.u, "vpn")]["usage"], m.usage(q))
+                with patch.object(m, "quota_sample", return_value=("b"*32, {up: 92, down: 8442})):
+                    m.collect_quotas(restored)
+                    m.collect_quotas(restored)
+                self.assertEqual(m.usage(restored["users"]["alice"]["quota"]),
+                                 dict(up=467, down=42221, limit=100000))
+
+    def test_rollback_does_not_reopen_user_exhausted_during_failed_increase(self):
+        key = "user>>>alice@vpn>>>traffic>>>downlink"
+        self.u["quota"] = m.meter("alice", 10, ("a"*32, {}))
+        self.c["users"]["bob"] = p.new_user()
+        with self.rollback_fixture() as (root, _, activate, _):
+            changed = m.read()
+            changed["users"]["alice"]["quota"]["limit"] = 100
+            activate.side_effect = [ValueError("timeout"), None]
+            with patch.object(m, "quota_sample", return_value=("a"*32, {key: 10})), self.assertRaisesRegex(ValueError, "timeout"):
+                m.apply(changed, root/"next")
+            self.assertFalse(p.active(m.read()["users"]["alice"]))
+            accounts = m.accounts(json.loads(m.SERVER.read_bytes()))
+            self.assertEqual(set(accounts), {"bob@vpn", "bob@az"})
+            self.assertNotIn("/"+self.u["token"], json.loads(m.FEED.read_bytes()))
+
+    def test_bad_final_sample_does_not_discard_earlier_usage_or_prevent_rollback(self):
+        key = "user>>>alice@vpn>>>traffic>>>downlink"
+        self.u["quota"] = m.meter("alice", 100, ("a"*32, {}))
+        with self.rollback_fixture() as (root, _, activate, checkpoint):
+            checkpoint.return_value = ("a"*32, {key: -1})
+            activate.side_effect = [ValueError("startup"), None]
+            with (patch.object(m, "quota_sample", return_value=("a"*32, {key: 42})),
+                  contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaisesRegex(ValueError, "startup")):
+                m.apply(m.read(), root/"next")
+            self.assertIn("некорректный снимок", log.getvalue())
+            self.assertEqual(m.read()["users"]["alice"]["quota"]["down"], 42)
+            self.assertEqual(m.CURRENT.readlink(), root/"release")
+            self.assertFalse((root/"pending.json").exists())
+
+    def test_rollback_charges_late_traffic_once_even_if_reactivation_fails(self):
+        key = "user>>>alice@vpn>>>traffic>>>downlink"
+        self.u["quota"] = m.meter("alice", 1000, ("a"*32, {}))
+        self.c["tls_port"] = 8443
+        with patch.object(https, "transport", return_value=(None, b"start")), patch.object(https, "reload_site"), \
+                patch.object(https, "check_tls") as tls, self.rollback_fixture() as (root, _, activate, checkpoint):
+            checkpoint.side_effect = [("a"*32, {key: 100}), ("b"*32, {key: 70})]
+            activate.side_effect = [None, ValueError("reactivation")]
+            tls.side_effect = ValueError("bad TLS")
+            with patch.object(https, "transport", return_value=(None, b"new")), \
+                    patch.object(m, "quota_sample", return_value=("a"*32, {key: 100})), \
+                    self.assertRaisesRegex(ValueError, "reactivation"):
+                m.apply(m.read(), root/"next")
+            pending = json.loads((root/"pending.json").read_bytes())
+            self.assertEqual(pending, m.read())
+            self.assertEqual(pending["users"]["alice"]["quota"]["down"], 170)
 
     @contextlib.contextmanager
     def request_unit_fixture(self):

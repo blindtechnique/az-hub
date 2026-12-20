@@ -1,6 +1,7 @@
 """Exercise bot retention in a private tree with simulated systemd mounts."""
 import fcntl
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -61,6 +62,93 @@ class Cleanup(unittest.TestCase):
 
     def collect(self):
         return gc.collect(self.dest, self.unit, self.backups, self.proc)
+
+    def test_interrupted_venv_is_built_again_before_reuse(self):
+        old = self.install(1)
+        path = runtime.directory(self.dest)
+        marker = path / ".az-hub-building"
+
+        def partial(cmd, **kwargs):
+            self.assertTrue(marker.exists())
+            self.assertTrue(kwargs["pass_fds"])
+            (path / "partial").touch()
+            os._exit(91)
+
+        child = os.fork()
+        if not child:
+            try:
+                with patch.object(runtime.sp, "run", partial):
+                    runtime.prepare(self.dest)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 91)
+        self.assertTrue(marker.is_file())
+        with patch.object(gc, "UNIT", self.unit), patch.object(gc, "BACKUPS", self.backups), \
+                patch.object(runtime.sp, "run") as build, patch.object(runtime, "smoke", return_value=True), \
+                patch.object(runtime, "stage", side_effect=lambda _, python: python):
+            self.assertEqual(runtime.prepare(self.dest), path / "bin/python")
+            self.assertFalse(marker.exists())
+            self.assertFalse((path / "partial").exists())
+            self.assertEqual(build.call_count, 3)
+            self.assertEqual(runtime.prepare(self.dest), path / "bin/python")
+            self.assertEqual(build.call_count, 3)
+            self.assertTrue(all(p.exists() for p in old))
+
+    def test_nested_files_are_durable_before_the_build_marker_disappears(self):
+        path = runtime.directory(self.dest)
+        marker = path / ".az-hub-building"
+        module = path / "lib/aiogram/__init__.py"
+        outside = self.root / "system-python"
+        outside.touch()
+        synced = []
+
+        def fake_build(cmd, **kwargs):
+            if "venv" in cmd:
+                module.parent.mkdir(parents=True)
+                module.write_text("version = 1")
+                (path / "python").symlink_to(outside)
+
+        def record(fd):
+            target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            synced.append((target, marker.exists()))
+
+        with patch.object(runtime.sp, "run", fake_build), patch.object(runtime.os, "fsync", record), \
+                patch.object(runtime, "smoke", return_value=True), patch.object(runtime, "stage"):
+            runtime.prepare(self.dest)
+        self.assertIn((module, True), synced)
+        self.assertLess(synced.index((module, True)), synced.index((module.parent, True)))
+        self.assertLess(synced.index((module.parent, True)), synced.index((path, True)))
+        self.assertEqual(synced[-1], (path, False))
+        self.assertNotIn((outside, True), synced)
+
+    def test_frontend_sync_failure_does_not_publish_a_broken_tree(self):
+        with patch.object(runtime, "sync_tree", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.install(1)
+        self.assertEqual(list(self.parent.glob("frontend-*")), [])
+        self.assertFalse(self.unit.exists())
+        self.install(1)
+
+    def test_cannot_rebuild_active_or_unmarked_environment(self):
+        _, path = self.install(1)
+        with patch.object(runtime, "directory", return_value=path), patch.object(gc, "UNIT", self.unit), \
+                patch.object(gc, "BACKUPS", self.backups), patch.object(runtime, "smoke", return_value=False):
+            with self.assertRaises(ValueError):
+                runtime.prepare(self.dest)
+            (path / ".az-hub-building").touch()
+            with self.assertRaises(ValueError):
+                runtime.prepare(self.dest)
+            self.assertTrue((path / "bin/python").exists())
+
+    def test_matching_code_with_stale_venv_is_not_verified(self):
+        _, old = self.install(1)
+        self.collect()
+        self.install(2, verify=False)
+        self.venv = old
+        edits = [(self.dest / "bot/awg_bot.py", b"2", 0o644)]
+        with self.assertRaisesRegex(ValueError, "mount"):
+            runtime.verify_frontend(self.dest, edits, self.proc)
+        self.assertFalse((self.parent / gc.RECEIPT).exists())
 
     def test_retention_reuse_and_rollback(self):
         a = self.install(1)

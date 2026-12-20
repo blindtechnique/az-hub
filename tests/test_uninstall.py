@@ -46,14 +46,15 @@ class Uninstall(unittest.TestCase):
 
     def test_kernel_hooks_only_owned_scripts(self):
         etc = self.root / "etc"
-        own, foreign = u.az_kmod.hooks(etc)
-        u.az_kmod.install([own, foreign])
+        own, foreign, dpkg = u.az_kmod.hooks(etc)
+        u.az_kmod.install([own, foreign, dpkg])
         foreign.write_text("# local changes")
         hub = SimpleNamespace(awg=True, reg=self.root/"registry", db=self.root/"stats.db")
         with patch.multiple(u, SYSTEM=etc/"systemd/system", DEST=self.root/"opt", BIN=self.root/"bin"), \
                 patch.object(u.safe_update.rollback, "targets", return_value=[]):
             self.plan.tools(hub)
         self.assertIn(str(own), self.plan.files)
+        self.assertIn(str(dpkg), self.plan.files)
         self.assertNotIn(str(foreign), self.plan.files)
         self.assertEqual(foreign.read_text(), "# local changes")
 
@@ -316,6 +317,35 @@ class Uninstall(unittest.TestCase):
                 patch.object(u.time, "monotonic", side_effect=[1, 10]):
             with self.assertRaisesRegex(ValueError, "Сервер занят"), hub.locked():
                 self.fail("unlocked")
+
+    def test_https_restart_guard_owned_files_only(self):
+        import https_socket
+        import page_setup
+        hub = SimpleNamespace(v=self.root / "state.json", page=self.root / "page.json")
+        with patch.object(u, "SYSTEM", self.root / "units"), patch.object(page_setup, "BASE", self.root / "base"), \
+                patch.object(https_socket, "HELPER", self.root / "https_socket.py"):
+            drop = u.SYSTEM / https_socket.DROP_IN
+            for path, data, mode in https_socket.artifacts(u.SYSTEM):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(mode)
+            self.plan.https(hub)
+            self.assertEqual(set(self.plan.files), {str(https_socket.HELPER), str(drop)})
+            self.assertNotIn("nginx.service", self.plan.units)
+            temporary, body = u.safe_update.legacy_https_drop(u.SYSTEM)
+            temporary.write_bytes(body)
+            recovered = u.Plan()
+            recovered.https(hub)
+            self.assertEqual(set(recovered.files), set(self.plan.files) | {str(temporary)})
+            temporary.write_bytes(b"foreign")
+            with self.assertRaisesRegex(ValueError, "чужой"):
+                u.Plan().https(hub)
+            self.assertEqual(temporary.read_bytes(), b"foreign")
+            temporary.unlink()
+            drop.write_bytes(b"custom")
+            with self.assertRaisesRegex(ValueError, "чужой"):
+                u.Plan().https(hub)
+            self.assertEqual(drop.read_bytes(), b"custom")
 
     def test_cli_and_installed_bundle(self):
         bundle = self.root / "components.pyz"

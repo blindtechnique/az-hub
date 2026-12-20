@@ -17,6 +17,7 @@ import awg_obfuscate as gen2
 import parallel31 as aw
 import host_guard
 import az_kmod
+import component_bundle
 
 WG = Path("/etc/wireguard")
 BASE = Path("/root/antizapret")
@@ -137,7 +138,24 @@ def deploy_tools(stack, two):
             stack.callback(link.unlink, missing_ok=True)
         require(link.resolve() == (dest / script).resolve(), "Обнаружена другая команда управления AWG")
     if not (dest / ".layer-branch").exists():
-        aw.replace(stack, dest / ".layer-branch", b"alpha\n", 0o644)
+        # The updater starts reading the layer markers as soon as AWG is
+        # present. Carry the standalone installation's identity across.
+        saved = dest / ".hub-channel"
+        channel = saved.read_text().strip() if saved.is_file() else ""
+        if not channel:
+            source = (os.environ.get("AWG_REPO_BRANCH") or component_bundle.checkout_channel(ROOT)
+                      or component_bundle.archive_channel(ROOT))
+            channel = "main" if source == "main" else "alpha"
+        require(channel in ("main", "alpha"), "Проверьте канал обновлений AZ Hub")
+        aw.replace(stack, dest / ".layer-branch", (channel + "\n").encode(), 0o644)
+        if not (dest / ".layer-rev").exists():
+            saved = dest / ".hub-rev"
+            rev = saved.read_text().strip() if saved.is_file() else ""
+            if not rev and (label := component_bundle.revision(ROOT)):
+                rev = label.splitlines()[0].decode("ascii")
+            if rev:
+                require(re.fullmatch(r"[a-f0-9]{7,40}", rev), "Проверьте ревизию AZ Hub")
+                aw.replace(stack, dest / ".layer-rev", (rev + "\n").encode(), 0o644)
     if not os.path.lexists(aw.BIN / "az-awg2-update"):
         aw.replace(stack, aw.BIN / "az-awg2-update", (ROOT / "update.sh").read_bytes(), 0o755)
     stack.callback(aw.run, "systemctl", "daemon-reload")
