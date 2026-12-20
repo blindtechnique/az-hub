@@ -443,7 +443,7 @@ def show(root, key):
             options["speed"] = "Скорость"
         options.update(stats="Статистика", describe="Описание")
         if card.get("shared") or delivery.enabled(root):
-            options["page"] = "Протоколы страницы подключения"
+            options["page"] = "Страница подключения"
         if card["missing"]:
             options["forget"] = "Отвязать отсутствующие профили"
         else:

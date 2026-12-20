@@ -182,7 +182,7 @@ def vless_summary(data: Payload) -> Payload:
                     "advertised_tls_port automatic_title sid_label old_ids reserve update_hours "
                     "public_key key_days next_keys sid_days next_rotation clients fingerprint "
                     "happ_fingerprint sniffing can_disable_reality")
-    result["titles"] = fields(data["titles"], "az both")
+    result["titles"] = fields(data["titles"], "az both current example")
     result["happ_flags"] = fields(data.get("happ_flags", {}), "az vpn")
     for key in ("old_ports", "old_sni"):
         items = data.get(key, [])

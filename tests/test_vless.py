@@ -1329,6 +1329,28 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             info["enabled_modes"] = []
             self.assertEqual(click("download:alice"),["vl:files:alice","vl:user:alice"])
 
+    def test_happ_only_tls_without_json_includes_incy_unless_bound(self):
+        admin = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=admin), from_user=admin)
+        info = dict(native_apps=True, page_policy=[["happ"], False], hwid=False, enabled_modes=["az", "vpn"],
+                    pages=True, file_transports=["tls"], primary="tls", tcp=False)
+        settings = dict(base=True, app_subscriptions=True, port=0, tls_port=8443)
+
+        def cli(op, *args):
+            self.assertIn(op, ("list", "settings"))
+            return {"sample": info} if op == "list" else settings
+
+        with (patch.object(bot, "vl_call", AsyncMock(side_effect=cli)),
+              patch.object(bot, "show", AsyncMock()) as show):
+            def click(op):
+                asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":sample"))
+                return {b.text: b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row}
+            self.assertEqual(click("policy")["✅ Happ и INCY"], "vl:policy-1-0:sample")
+            self.assertIn("vl:app-incy-az:sample", click("download").values())
+            info["hwid"] = True
+            self.assertIn("✅ Happ", click("policy"))
+            self.assertNotIn("vl:app-incy-az:sample", click("download").values())
+
     def test_native_apps_delivery_and_stale_buttons(self):
         admin = SimpleNamespace(type="private", id=42)
         msg = SimpleNamespace(chat=admin, answer=AsyncMock(), answer_photo=AsyncMock(), delete=AsyncMock())
@@ -1455,6 +1477,49 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             self.assertIn("alice", msg.answer_document.await_args.kwargs["caption"])
             msg.delete.assert_awaited_once()
             home.assert_awaited_once_with(msg)
+
+    def test_page_policy_returns_to_origin_after_confirmation(self):
+        admin = SimpleNamespace(type="private", id=42)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=admin), from_user=admin)
+        key, nonce = "b" * 20, "a" * 32
+        target = "hub:apps:" + key
+        info = dict(page_policy=[["happ"], False], expires=0)
+        show, applications = AsyncMock(), AsyncMock()
+        def cli(op, *args):
+            if op == "list":
+                return {"alice": info}
+            if op == "prepare":
+                self.assertEqual(args, ("page-policy", "alice", "42", "happ,singbox:off"))
+                return nonce
+            self.assertEqual((op, *args), ("confirm", nonce, "42"))
+        call = AsyncMock(side_effect=cli)
+        clients = bot.vless_clients.Clients(
+            call, show, None, bot.vless_delivery.Downloads(call, show, None),
+            AsyncMock(return_value=""), Mock(return_value="traffic"), AsyncMock(), applications=applications)
+        def click(action, origin=target):
+            op, _, name = action.partition(":")
+            return asyncio.run(clients.menu(cb, AsyncMock(), op, name, hub=True, target=origin,
+                                            nav=bot.kb([bot.back(origin)])))
+        def buttons():
+            cb.message.reply_markup = show.await_args.args[2]
+            return [b.callback_data for row in cb.message.reply_markup.inline_keyboard for b in row]
+        for action in ("policy:alice", "policy-3-7:alice", "policy-1-5:alice", "savepolicy-1-5:alice"):
+            click(action)
+            self.assertEqual(buttons()[-1], target)
+        self.assertIn("vl:confirm:" + nonce, buttons())
+        applications.assert_not_awaited()
+        click("confirm:" + nonce)
+        call.assert_awaited_with("confirm", nonce, "42")
+        applications.assert_awaited_once_with(cb, key, "✅ Изменения сохранены.")
+        clients.stats.assert_not_called()
+        # A regular profile must still reopen the VLESS card, even with a hub parent.
+        origin = "hub:protocols:" + key
+        click("savepolicy-1-5:alice", origin)
+        self.assertEqual(buttons()[-1], "vl:user:alice")
+        click("confirm:" + nonce, origin)
+        self.assertEqual(buttons()[-1], origin)
+        clients.stats.assert_called_once_with("client", "alice", "vless")
+        applications.assert_awaited_once()
 
     def test_device_all_subscription_formats_and_first_request(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -2230,12 +2295,47 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             buttons = {b.callback_data: b.text for row in show.await_args.args[2].inline_keyboard for b in row}
             self.assertEqual(buttons["vl:field:title"], "Название сервера")
             asyncio.run(bot.vl_menu(cb, state, "field:title"))
-            self.assertIn("25 символов", show.await_args.args[1])
+            prompt = show.await_args.args[1]
+            self.assertIn("25 символов", prompt)
+            self.assertIn("Сейчас · <code>Прага &amp; NL</code>", prompt)
+            self.assertIn("Happ и INCY · <code>Прага &amp; NL · alex</code>", prompt)
+            self.assertNotIn("(авто)", prompt)
+            call.return_value = options.summary(self.c)
+            asyncio.run(bot.vl_menu(cb, state, "field:title"))
+            self.assertIn("Сейчас · <code>sub.example</code> (авто)", show.await_args.args[1])
+            self.assertIn("Happ и INCY · <code>sub.example · alex</code>", show.await_args.args[1])
             state.get_data.return_value = dict(field="title")
             for value, expected in (("А" * 25, "А" * 25), ("-", "")):
                 msg.text = value
                 asyncio.run(bot.vl_setting_input(msg, state))
                 call.assert_awaited_with("settings", "--title=" + expected, "--prepare", "42")
+
+    def test_subscription_title_console_prompt(self):
+        import az_console_protocols as pr
+        domain = "long-subscription-domain.example"
+        for config, current in ((dict(self.c, title="NL 01"), "NL 01"),
+                                (dict(self.c, base=f"https://{domain}/az"), domain + " (авто)"),
+                                (dict(self.c, base=""), "vpn.example (авто)")):
+            info = options.summary(config)
+            with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", return_value="-"):
+                self.assertEqual(pr.arguments(info, "title", "Название сервера"), ["--title="])
+            self.assertIn("Сейчас · " + current, out.getvalue())
+            self.assertIn("Пример в Happ и INCY · " + p.titles(config, client="alex")["az"], out.getvalue())
+        old = pr.subscription_hint(dict(titles=dict(az="server\x1b[0m\nname")))
+        self.assertNotIn("\x1b", old)
+        self.assertNotIn("\n", old)
+
+    def test_subscription_title_setup_prompt(self):
+        info = options.summary(self.c)
+        with (patch.object(setup_vless.az_prompt, "interactive", return_value=True),
+              patch.object(setup_vless.az_prompt, "menu", return_value=4),
+              patch.object(setup_vless, "ask", return_value=""),
+              patch.object(subprocess, "check_output", side_effect=[json.dumps(info), "{}"]) as call,
+              contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO())):
+            setup_vless.configure()
+        self.assertIn("Сейчас · sub.example (авто)", err.getvalue())
+        self.assertIn("Happ и INCY · sub.example · alex", err.getvalue())
+        call.assert_called_with(["az-vless", "settings", "--title", "", "--plan"])
 
     def test_xhttp_bot_navigation_and_settings(self):
         chat = SimpleNamespace(type="private", id=42)

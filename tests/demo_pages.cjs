@@ -1,4 +1,4 @@
-// Optional: node tests/demo_pages.cjs [--screenshots] with Playwright and local Chrome.
+// Optional: node tests/demo_pages.cjs [--screenshots] [--menus-only] with Playwright and local Chrome.
 // Only the files under docs/ are opened. Sample inputs contain no real keys or IPs.
 const {chromium}=require('playwright');
 const {pathToFileURL}=require('node:url');
@@ -6,6 +6,7 @@ const path=require('node:path');
 const assert=require('node:assert/strict');
 const docs=path.resolve(__dirname,'../docs');
 const write=process.argv.includes('--screenshots');
+const menusOnly=process.argv.includes('--menus-only');
 async function check(browser){
   const errors=[];
   const page=await browser.newPage({viewport:{width:414,height:1080},deviceScaleFactor:2,
@@ -35,9 +36,14 @@ async function check(browser){
   await button('Отправить');
   await button('Подтвердить в течение 2 минут');
   assert.match(await el('#screen').innerText(),/осталось 82 ГБ/);
-  await el('[data-go=page]').click();
-  await button('Выбрать протоколы для страницы');
-  await button('▫️ VLESS · AntiZapret');
+  await button('⬅️ Назад');
+  await button('🔗 Страница подключения');
+  assert.match(await el('#screen').innerText(),/Что видит клиент/);
+  await button('📱 Приложения');await button('VLESS');
+  assert.match(await el('#screen').innerText(),/Happ и INCY/);
+  await button('⬅️ Назад');await button('⬅️ Назад');
+  await button('Изменить подключения');
+  await button('☐ VLESS · AntiZapret');
   await button('Проверить выбор · 1');
   await button('🔗 Сохранить прежнюю ссылку');
   await button('Подтвердить в течение 2 минут');
@@ -59,7 +65,7 @@ async function check(browser){
   await button('🔕 Доктор · критические ошибки');
   await el('#reset').click();
   await el('[data-go=page]').click();
-  await button('Выбрать протоколы для страницы');
+  await button('Изменить подключения');
   await button('Проверить выбор · 1');
   await button('🔄 Создать новую ссылку');
   await button('Подтвердить в течение 2 минут');
@@ -67,14 +73,35 @@ async function check(browser){
   await button('Отозвать общую ссылку');
   await button('Подтвердить в течение 2 минут');
   assert(await el('#sampleLink').isHidden());
-  await page.goto(link);
-  assert.match(await el('#balance').innerText(),/82 ГБ/);
-  assert.equal(await el('#scope option').count(),1);
-  assert.equal(await el('#device option[value=router]').count(),0);
+  await button('Создать страницу');
+  assert.doesNotMatch(await el('#screen').innerText(),/Проверить выбор/);
+  await button('☐ VLESS · Полный VPN');
+  await button('Проверить выбор · 1');
+  await button('Подтвердить в течение 2 минут');
+  assert.match(await el('#sampleLink').getAttribute('href'),/az=0&vpn=1/);
+  if(!menusOnly){
+    await page.goto(link);
+    assert.match(await el('#balance').innerText(),/82 ГБ/);
+    assert.equal(await el('#scope option').count(),1);
+    assert.equal(await el('#device option[value=router]').count(),0);
+  }
   await go('console');
   await page.setViewportSize({width:862,height:1080});
   await key('Enter');await key('Enter');
   assert.match(await el('#name').innerText(),/Анна/);
+  await key('9');await key('Enter');
+  assert.match(await el('#name').innerText(),/Страница подключения/);
+  await key('4');await key('Enter');
+  assert.match(await el('#name').innerText(),/Приложения/);
+  await key('Escape');
+  await key('5');await key('Enter');
+  assert.match(await el('#hint').innerText(),/скачивание \.conf и QR/);
+  await key('Enter');
+  assert.match(await el('#hint').innerText(),/пока только VLESS/);
+  await key('5');await key('Enter');await key('ArrowUp');await key('Enter');
+  assert.match(await el('#hint').innerText(),/VLESS и AWG в одной подписке/);
+  assert.doesNotMatch(await el('#items').innerText(),/Подключить INCY/);
+  await key('Escape');
   await key('5');await key('Enter');
   await key('ArrowDown');await key('End');await key('Home');
   await key('5');await key('Enter');
@@ -95,6 +122,11 @@ async function check(browser){
   assert.match(await el('#name').innerText(),/Анна/);
   await key('ArrowLeft');await key('Escape');
   assert.match(await el('#name').innerText(),/1\.5\.0/);
+  if(menusOnly){
+    assert.deepEqual(errors,[]);
+    console.log('OK: bot and console menus, page settings and INCY confirmation');
+    return;
+  }
   await page.setViewportSize({width:414,height:1800});
   await go('connect');
   await el('#device').selectOption('Android');

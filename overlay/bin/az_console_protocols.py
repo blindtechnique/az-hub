@@ -80,6 +80,17 @@ def fields(s, group):
             "retire":"Отключить прежние значения"}
 
 
+def subscription_hint(s):
+    titles = s.get("titles", {})
+    current = titles.get("current") or titles.get("az")
+    if not current:
+        return ""
+    text = "  Сейчас · " + ui.clean(current) + (" (авто)" if s.get("automatic_title") else "")
+    if titles.get("example"):
+        text += "\n  Пример в Happ и INCY · " + ui.clean(titles["example"])
+    return text
+
+
 def arguments(s, key, title):
     if key in ("disable-reality", "rotate-keys", "rotate-sid"):
         return ["--"+key]
@@ -94,6 +105,8 @@ def arguments(s, key, title):
         if key.endswith("days"):
             hint = "0 отключает автосмену"
         if key == "title":
+            if details := subscription_hint(s):
+                print(details)
             hint = "до 25 символов, «-» для домена"
         elif key.endswith("flag"):
             hint = "минус для сброса"

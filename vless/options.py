@@ -181,7 +181,8 @@ def change(old, a, now):
 def summary(c):
     due = c.get("sid_due", 0)
     return dict(app_subscriptions=True, can_disable_reality=True, **{k: c[k] for k in ("host", "port", "sni", "base", "az", "vpn", "transit", "fake")},
-                **defaults(c), titles=p.titles(c), automatic_title=not c.get("title"),
+                **defaults(c), automatic_title=not c.get("title"),
+                titles=dict(p.titles(c), current=p.title_name(c), example=p.titles(c, client="alex")["az"]),
                 happ_flags=flags(c), xhttp_port=c.get("xhttp_port", 0), primary=p.primary(c),
                 tls_port=c.get("tls_port", 0), shared_443=c.get("shared_443", "off"),
                 advertised_base=p.advertised(c)["base"], advertised_tls_port=p.advertised(c).get("tls_port", 0),

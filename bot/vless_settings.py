@@ -23,8 +23,8 @@ VL_FIELDS = {
     "happ-vpn-flag": "Значок полного VPN в Happ, подписке и ссылке vless://. Отправьте код страны (RU), флаг (🇷🇺) или минус для отключения",
     "key-days": "Смена ключей REALITY в днях от 1 до 3650, либо 0 для отключения",
     "update-hours": "Интервал обновления подписок в целых часах от 1 до 8760",
-    "title": ("Название сервера для подписок, до 25 символов. "
-              "В Happ и INCY имя клиента добавится автоматически. Для возврата к домену отправьте «-»"),
+    "title": ("Введите новое название до 25 символов. Имя клиента добавится автоматически. "
+              "Для возврата к домену отправьте «-»."),
     "host": "Публичный адрес выдачи", "port": "TCP-порт REALITY", "sni": "Домен SNI",
     "sid-days": "Интервал смены Short ID в днях от 1 до 3650, либо 0 для отключения",
 }
@@ -192,9 +192,20 @@ class Settings:
             bot_jobs.invalidate_reads()
             return await self.show(c, vl_overview(report), nav)
         if op == "field" and value in VL_FIELDS:
+            if value == "title":
+                info = await bot_jobs.shared_read(self.call, "settings")
+                titles = info["titles"]
+                current = html.escape(titles.get("current") or titles["az"])
+                auto = " (авто)" if info.get("automatic_title") else ""
+                prompt = f"<b>Название сервера</b>\nСейчас · <code>{current}</code>{auto}"
+                if titles.get("example"):
+                    prompt += "\nПример в Happ и INCY · <code>" + html.escape(titles["example"]) + "</code>"
+                prompt += "\n\n" + VL_FIELDS[value]
+            else:
+                prompt = VL_FIELDS[value] + ". Введите новое значение."
             await state.set_state(self.field_state)
             await state.update_data(field=value)
-            return await self.show(c, VL_FIELDS[value] + ". Введите новое значение.", nav)
+            return await self.show(c, prompt, nav)
         if op == "newid":
             return await self.preview(c.message, "--rotate-sid")
         if op == "history":

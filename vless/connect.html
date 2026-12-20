@@ -206,7 +206,8 @@ header h1{min-width:0}
 <p data-en="Keep the DNS and routes supplied by the profile. Refresh this subscription in INCY after changes.">Оставьте DNS и маршруты из профиля. После изменений обновите эту же подписку в INCY.</p>
 </li></ol></details>
 <section id="picker" hidden>
-<label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle"></select>
+<label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle" aria-describedby="incyHint"></select>
+<p id="incyHint" hidden></p>
 </section>
 <section id="native" hidden>
 <h2 id="nativeTitle"></h2>
@@ -697,11 +698,27 @@ const qrLibrary=(()=>{
    if(url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&!url.hash&&isToken(url.pathname.split('/').pop()))return url
   }catch{}
  }
+ function incyGroups(bundle){
+  if(bundle.hwid||bundle.file||bundle.amnezia?.[''])return []
+  return (bundle.combined||[]).filter(([app,transport,scope,link])=>
+   app==='happ'&&transport==='all'&&['az','both','vpn'].includes(scope)&&typeof link==='string'&&/^https:\/\//.test(link))
+ }
+ function showPicker(active){
+  const hidden=device.value==='router'||bundles.length<2
+  el('picker').hidden=hidden
+  const suggest=!hidden&&installers.incy[device.value]&&(el('incy').hidden||!page.incyVless)&&!incyGroups(active).length
+  let found=false
+  if(bundles.length>1)bundles.forEach((bundle,i)=>{
+   const available=suggest&&incyGroups(bundle).length
+   picker.children[i].text=available?bundle.label+' · INCY':bundle.label
+   if(available)found=true
+  })
+  el('incyHint').hidden=!found
+  el('incyHint').textContent=found?tr('Для импорта в INCY выберите VLESS.','To import into INCY, select VLESS.'):''
+ }
  function appChoices(bundle){
   const choices=[...(bundle.combined||[]),...(bundle.choices||[])]
-  if(bundle.hwid)return choices
-  for(const [app,transport,scope,link,files] of bundle.combined||[]){
-   if(app!=='happ'||transport!=='all'||!/^https:\/\//.test(link))continue
+  for(const [,,scope,link,files] of incyGroups(bundle)){
    // INCY understands full Xray JSON. Never substitute a plain VLESS URI.
    choices.push(['incy','all',scope,link])
    for(const [kind,grant,file] of files||[]){
@@ -751,7 +768,7 @@ const qrLibrary=(()=>{
   el('empty').hidden=true
   el('routerPage').hidden=true
   el('routerProfiles').replaceChildren()
-  el('picker').hidden=device.value==='router'||bundles.length<2
+  showPicker(page)
   if(device.value==='router'&&vendors.length)return showRouter()
   if(!page){
    el('empty').textContent=tr('Нет доступных подключений. Обновите страницу.','No connections available. Refresh the page.')

@@ -136,6 +136,107 @@ class Incy(unittest.TestCase):
         self.put("etc/antizapret-vless/pending.json","{}")
         self.assertEqual(share.resolve(self.root,key,standalone=True), ("retry", b""))
 
+    def test_reopen_editor_shows_only_issued_modes_and_does_not_grant_conf(self):
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://elsewhere.example/connect")))
+        self.put("etc/antizapret-vless/active.json", json.dumps({"boot":feed.boot_id()}))
+        self.user.update(page_apps=["happ"], page_json=False)
+        self.build()
+        selection = self.awg + "," + self.az
+        page = self.lab.issue(selection + ":amnezia")
+        original = (self.root / hub.STORE).read_bytes()
+        opts = self.call("options")
+        self.assertEqual(opts["selected"], [self.awg, self.az])
+        self.assertNotIn(self.both, opts["selected"])
+        self.assertIn(self.both, opts["options"])
+        self.assertEqual(opts["awg_apps"], "amnezia")
+        self.assertIn(self.az, opts["incy_vless"])
+        self.assertNotIn(self.awg, opts["incy_awg"])
+        self.assertTrue(opts["sync_apps"])
+        self.assertTrue(opts["enable_incy"])
+        self.assertIn("добавить AWG", opts["incy_hint"])
+        self.assertTrue(any("Happ" in line for line in opts["summary"]))
+        self.assertFalse(opts["shared_incy_awg"])
+        self.assertNotIn("incy", json.loads(share.resolve(self.root, page, standalone=True)[1]))
+        self.assertEqual(original, (self.root / hub.STORE).read_bytes())
+        old_page = json.loads(share.resolve(self.root, page, standalone=True)[1])
+        self.assertEqual(self.call("share", selection+":retain")["summary"], opts["summary"])
+        self.apply("share-keep", selection+":retain")
+        self.assertEqual(json.loads(share.resolve(self.root, page, standalone=True)[1]), old_page)
+        self.apply("share-keep", selection+":both")
+        self.assertFalse(self.call("options")["sync_apps"])
+        self.assertTrue(self.call("options")["shared_incy_awg"])
+        self.assertTrue(json.loads(share.resolve(self.root, page, standalone=True)[1])["incyVless"])
+        self.conf.write_text(self.conf.read_text() + "\n")
+        self.assertEqual(self.call("options")["selected"], [self.az])
+
+    def test_old_amnezia_only_link_needs_both_profile_and_explicit_sync(self):
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://elsewhere.example/connect")))
+        self.put("etc/antizapret-vless/active.json", json.dumps({"boot":feed.boot_id()}))
+        self.user.update(page_apps=["happ"], page_json=False)
+        self.build()
+        selection = self.awg + "," + self.az
+        token = self.lab.issue(selection + ":amnezia")
+        ref = next(p["ref"] for p in self.call("show")["profiles"] if p.get("wg_delivery"))
+        for value in ("amnezia:off", "amnezia:on", "amnezia,awg:off"):
+            self.apply("wg-policy",ref+":"+value)
+            opts = self.call("options")
+            self.assertFalse(opts["sync_apps"])
+            self.assertTrue(opts["enable_incy"])
+            self.assertIn("добавить AWG", opts["incy_hint"])
+            self.assertNotIn("incy", json.loads(share.resolve(self.root, token, standalone=True)[1]))
+        self.apply("wg-policy",ref+":amnezia,awg:on")
+        self.assertTrue(self.call("options")["sync_apps"])
+        plan = self.call("share", selection+":both")
+        self.assertIn("VLESS и AWG", plan["incy_hint"])
+        self.assertNotIn("incy", json.loads(share.resolve(self.root, token, standalone=True)[1]))
+        self.apply("wg-policy",ref+":amnezia:on")
+        with self.assertRaises(ValueError):
+            self.call("share-keep", selection+":both", plan["keep_confirm"])
+        self.assertTrue(self.call("link")["url"].endswith(token))
+        def page():
+            return json.loads(share.resolve(self.root, token, standalone=True)[1])
+        before = page()
+        original = (self.root / hub.STORE).read_bytes()
+        for invalid in (self.awg, self.awg + "," + self.both, self.az, self.az + "," + self.awg):
+            with self.assertRaises(ValueError):
+                self.call("share", invalid+":incy")
+        plan = self.call("share", selection+":incy")
+        self.assertEqual(len(plan["enable_incy"]), 1)
+        with self.assertRaises(ValueError):
+            self.call("share", selection+":incy", plan["confirm"])
+        self.assertEqual((self.root / hub.STORE).read_bytes(), original)
+        self.call("share-keep", selection+":incy", plan["keep_confirm"])
+        self.assertFalse(self.call("options")["enable_incy"])
+        self.assertTrue(page()["incyVless"])
+        self.assertEqual(page()["bundles"][0]["amnezia"], before["bundles"][0]["amnezia"])
+        self.assertEqual(page()["bundles"][1], before["bundles"][1])
+        with self.assertRaises(ValueError):
+            self.call("share-keep", selection+":incy", plan["keep_confirm"])
+
+    def test_incy_keeps_other_files_first_in_the_list_and_rechecks_vless(self):
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://elsewhere.example/connect")))
+        self.put("etc/antizapret-vless/active.json", json.dumps({"boot":feed.boot_id()}))
+        other, = [c["id"] for c in self.lab.cards() if c["id"] != self.lab.id]
+        self.apply("merge", other)
+        wg, = [k for k,v in self.call("options")["options"].items() if "WireGuard" in v]
+        selection = ",".join((wg, self.awg, self.az))
+        token = self.lab.issue(selection + ":amnezia")
+        def page():
+            return json.loads(share.resolve(self.root, token, standalone=True)[1])
+        initial = page()
+        plan = self.call("share", selection+":incy")
+        self.user.update(page_apps=["v2rayng"])
+        self.build()
+        self.assertFalse(self.call("options")["enable_incy"])
+        with self.assertRaises(ValueError):
+            self.call("share-keep", selection+":incy", plan["keep_confirm"])
+        self.user.update(page_apps=["happ"])
+        self.build()
+        self.apply("share-keep", selection+":incy")
+        self.assertTrue(page()["incyVless"])
+        self.assertEqual(page()["bundles"][0], initial["bundles"][0])
+        self.assertEqual(page()["bundles"][1]["amnezia"], initial["bundles"][1]["amnezia"])
+
     def test_quota_and_expiry(self):
         path = self.root/hub.STORE
         groups = hub.load(path)

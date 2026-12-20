@@ -12,7 +12,8 @@ from bot_keyboard import back, kb
 from message_format import heading
 
 
-PAGE_ACTIONS = {"sharing", "choose", "toggle", "more", "issue", "link", "unshare", "awgapps"}
+PAGE_ACTIONS = {"sharing", "choose", "toggle", "more", "issue", "link", "unshare", "awgapps",
+                "apps", "app", "syncapps", "incy", "onlyawg", "onlyamnezia"}
 WG_ACTIONS = {"wg", "wgset"}
 PAGE_SIZE = 10
 AWG_PAGE_APPS = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
@@ -51,6 +52,33 @@ async def confirmation(state, op, key, arg, digest):
     return "hub:apply:" + nonce
 
 
+def page_selection(options, suggestions):
+    """Keep live grants on edit. Suggestions from an approved request may only add a new profile."""
+    items = options["options"]
+    selected = [k for k in options.get("selected", ()) if k in items]
+    for key in suggestions:
+        if key in items and key not in selected and not any(
+                key in group and set(selected).intersection(group) for group in options.get("vless_groups", ())):
+            selected.append(key)
+    return selected
+
+
+def incy_hint(options, selected, apps=None):
+    if "incy_awg" not in options:
+        return ""
+    picked = set(selected)
+    vless = bool(picked.intersection(options.get("incy_vless", ())))
+    awg = bool(picked.intersection(options["incy_awg"])) and apps != "amnezia"
+    if apps is None:
+        awg = options.get("shared_incy_awg", False)
+    if awg:
+        return "\n\nINCY · " + ("VLESS и AWG в одной подписке" if vless else "подписка AWG")
+    if picked.intersection(options.get("awg_options", ())):
+        return ("\n\nINCY · " + ("только VLESS. " if vless else "")
+                + "Для AWG нужны AmneziaWG и выдача .conf.")
+    return "\n\nINCY · подписка VLESS" if vless else ""
+
+
 def profile_rows(items, key, selected, page):
     names = {label.partition(" · ")[0] for label in items.values()}
     start = page * PAGE_SIZE
@@ -69,7 +97,51 @@ class Sharing:
     show: Callable
     home: Callable
 
-    async def wg_menu(self, c, state, key, arg, draft):
+    async def applications(self, c, key, notice="", page=0):
+        card = await bot_jobs.shared_read(self.call, "show", key)
+        options = await bot_jobs.shared_read(self.call, "options", key)
+        profiles = self.configurable(card)
+        pages = max(1, (len(profiles)+PAGE_SIZE-1)//PAGE_SIZE)
+        page = min(max(0, page), pages-1)
+        rows = []
+        for r in profiles[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+            label = r["label"] if r["name"] == card["name"] else r["name"] + " · " + r["label"]
+            rows.append([(label, f"hub:app:{key}:{r['ref'][:20]}")])
+        text = heading("📱", "Приложения", card["name"])
+        if notice:
+            text += "\n" + html.escape(notice)
+        if rows:
+            text += ("\n\nВыберите профиль. Эти настройки действуют и в разделе «Протоколы»."
+                     "\nЗапрет сразу ограничит выдачу по прежней ссылке.")
+        else:
+            text += "\nНет профилей с выбором приложений."
+        if pages > 1:
+            rows.append([("⬅️", f"hub:apps:{key}:{(page-1)%pages}"),
+                         (f"{page+1}/{pages}", f"hub:apps:{key}:{page}"),
+                         ("➡️", f"hub:apps:{key}:{(page+1)%pages}")])
+        if options.get("sync_apps"):
+            text += "\n\nПрежняя ссылка разрешает меньше приложений. Расширить её права можно отдельно."
+            rows.append([("Обновить права ссылки", f"hub:syncapps:{key}:" + options["selection_revision"])])
+        for app in options.get("restrict_apps", ()):
+            rows.append([("AWG по ссылке · только " + WG_CLIENT_APPS[app], f"hub:only{app}:{key}:" + options["selection_revision"])])
+        return await self.show(c, text, kb(rows + [back("hub:sharing:" + key)]))
+
+    @staticmethod
+    def configurable(card):
+        return [r for r in card["profiles"] if not r.get("device")
+                and (r.get("wg_delivery") or r["service"] == "vless")]
+
+    async def open_application(self, c, state, key, short, vless):
+        card = await bot_jobs.shared_read(self.call, "show", key)
+        matches = [r for r in self.configurable(card) if r["ref"][:20] == short]
+        if len(matches) != 1:
+            raise ValueError("Профиль изменился. Откройте страницу заново.")
+        row, = matches
+        if row["service"] == "vless":
+            return await vless(c, state, "policy:" + row["name"], apps_key=key)
+        return await self.wg_menu(c, state, key, short, None, from_page=True)
+
+    async def wg_menu(self, c, state, key, arg, draft, *, from_page=False):
         card = await bot_jobs.shared_read(self.call, "show", key)
         short, _, action = arg.partition(":")
         matches = [r for r in card["profiles"] if r.get("wg_delivery") and r["ref"][:20] == short]
@@ -81,7 +153,8 @@ class Sharing:
         origin = [key, ref, card.get("revision", info.get("draft")), info]
         current = [a for a in WG_CLIENT_APPS if a in info["apps"] and a in info["supported"]]
         apps, conf = current.copy(), info["conf"]
-        nav = back(f"hub:open:{key}:{short}")
+        from_page = from_page or bool(action and draft and draft.get("from_page"))
+        nav = back("hub:apps:" + key if from_page else f"hub:open:{key}:{short}")
         callback = f"hub:wgset:{key}:{short}:"
         if action:
             if not draft or draft["origin"] != origin:
@@ -95,7 +168,10 @@ class Sharing:
                         f"Приложения: {app_names(apps)}\n.conf и QR: {'разрешены' if conf else 'запрещены'}\n"
                         f"По действующей странице: {app_names(plan['before'])} → {app_names(plan['after'])}.\n"
                         "Адрес страницы сохраняется. Ранее скачанные ключи продолжают работать.")
-                return await self.show(c, text, kb([[("Подтвердить", apply)], back(f"hub:wg:{key}:{short}")]))
+                if from_page:
+                    await state.update_data(page_wg=key)
+                previous = "app" if from_page else "wg"
+                return await self.show(c, text, kb([[("Подтвердить", apply)], back(f"hub:{previous}:{key}:{short}")]))
             if action == "conf":
                 conf = not conf
             elif action in info["supported"]:
@@ -103,18 +179,20 @@ class Sharing:
             else:
                 raise ValueError("Выберите доступное приложение")
         text = (heading("📱", "Выбор приложений для клиента", row["name"]) + f"\n\n{html.escape(row['label'])}\n"
-                "Здесь задаются разрешения профиля. Для ссылки можно выбрать меньше приложений.\n"
+                "Настройки профиля действуют для всех способов выдачи клиенту.\n"
                 f"Сейчас по общей странице: {app_names(info['published'])}.")
         rows = [[(("✅ " if a in apps else "▫️ ") + label, callback + a)]
                 for a, label in WG_CLIENT_APPS.items() if a in info["supported"]]
         if rows:
+            if "awg" in info["supported"]:
+                text += "\nДля INCY нужны AmneziaWG и скачивание .conf."
             rows.append([(("✅ " if conf else "▫️ ") + "Скачивание .conf и QR", callback + "conf")])
             if not conf:
                 text += ("\nДоступен только импорт по ключу AmneziaVPN в пределах выданной ссылки."
                          if "amnezia" in apps else "\nПолучение этого профиля со страницы закрыто.")
             if (apps, conf) != (current, info["conf"]):
                 rows.append([("Сохранить", callback + "save")])
-            await state.update_data(wg_draft=dict(origin=origin, apps=apps, conf=conf))
+            await state.update_data(wg_draft=dict(origin=origin, apps=apps, conf=conf, from_page=from_page))
         else:
             text += "\nУ этого профиля нет готовых файлов для выдачи."
         return await self.show(c, text, kb(rows + [nav]))
@@ -127,12 +205,60 @@ class Sharing:
 
     async def menu(self, c, state, data, op, key, arg):
         nav = back("hub:card:" + key)
+        if op == "apps":
+            return await self.applications(c, key, page=int(arg or 0))
         if op == "link":
             result = await self.call("link", key)
             return await self.deliver(c.message, key, result)
         if op == "unshare":
             return await self.plan(c, state, op, key, "")
         options = await bot_jobs.shared_read(self.call, "options", key)
+        modern = options.get("retain_grants")
+        if op in ("syncapps", "incy", "onlyawg", "onlyamnezia"):
+            selected = options.get("selected", [])
+            if op == "syncapps":
+                allowed, suffix = options.get("sync_apps"), ":both"
+                selected = options.get("sync_selection", selected)
+            elif op == "incy":
+                allowed, suffix = options.get("enable_incy"), ":incy"
+            else:
+                app = op.removeprefix("only")
+                allowed, suffix = app in options.get("restrict_apps", ()), ":only-" + app
+            if not modern or not allowed or not selected or arg != options["selection_revision"]:
+                raise ValueError("Настройки изменились. Откройте страницу заново.")
+            value = ",".join(selected) + suffix
+            plan = await self.call("share", key, value)
+            if not plan.get("keep_confirm") or (op == "incy" and not plan.get("enable_incy")):
+                raise ValueError("Проверьте права прежней ссылки заново.")
+            await state.update_data(page_update=key)
+            return await self.review(c, state, "share-keep", key, value, plan, update=op)
+        if op == "sharing" and modern:
+            text = heading("🔗", "Страница подключения", options["client"])
+            rows = []
+            if options["summary"]:
+                prefix = options["client"] + " · "
+                text += "\n\n<b>Что видит клиент</b>\n" + "\n".join(
+                    html.escape(label.removeprefix(prefix)) for label in options["summary"])
+                if options.get("incy_hint"):
+                    text += "\n\n" + html.escape(options["incy_hint"])
+                rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
+            elif options["shared"]:
+                text += "\n\nНа странице пока нет доступных подключений."
+            else:
+                text += "\n\nВыберите подключения, которые получит клиент по одной ссылке."
+            if options.get("enable_incy"):
+                rows.append([("Подключить INCY", f"hub:incy:{key}:" + options["selection_revision"])])
+            elif options.get("sync_apps"):
+                text += "\n\nПриложений по ссылке меньше, чем в профилях. Проверьте раздел «Приложения»."
+            if options["options"]:
+                rows.append([("Изменить подключения" if options["shared"] else "Создать страницу", "hub:choose:" + key)])
+            else:
+                text += "\nПроверьте разрешённые приложения, сроки и наличие ключей."
+            if options.get("configurable"):
+                rows.append([("📱 Приложения", "hub:apps:" + key)])
+            if options["shared"]:
+                rows.append([("Отозвать общую ссылку", "hub:unshare:" + key)])
+            return await self.show(c, text, kb(rows + [nav]))
         if op == "sharing" and options["shared"]:
             visible = options.get("visible")
             rows = []
@@ -146,19 +272,20 @@ class Sharing:
             if visible is None or visible:
                 if visible is None and options.get("awg_apps") in ("awg", "amnezia"):
                     text += "\nПриложение AWG · " + AWG_PAGE_APPS[options["awg_apps"]]
+                text += incy_hint(options, options.get("selected", ()))
                 rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
             if options["options"]:
                 rows.append([("Выбрать протоколы для страницы", "hub:choose:" + key)])
             rows.append([("Отозвать общую ссылку", "hub:unshare:" + key)])
             return await self.show(c, text, kb(rows + [nav]))
-        if options["shared"]:
+        if options["shared"] or modern:
             nav = back("hub:sharing:" + key)
         items = options["options"]
         if not items:
             return await self.show(c, "Нет доступных файлов. Проверьте срок, ключи и наличие готовых конфигураций.", kb([nav]))
-        selected = [k for k in data.get("suggested", []) if k in items]
+        selected = page_selection(options, data.get("suggested", ()))
         page = 0
-        apps = options.get("awg_apps", "both")
+        apps = "both" if modern else options.get("awg_apps", "both")
         if op in ("toggle", "more", "issue", "awgapps"):
             saved = data.get("share_selection")
             if not saved or saved[0] != key:
@@ -166,17 +293,20 @@ class Sharing:
             selected, page = list(saved[1]), saved[2]
             if len(saved) > 3:
                 apps = saved[3]
-            if any(k not in items for k in selected):
+            if (any(k not in items for k in selected)
+                    or data.get("share_revision") != options.get("selection_revision")):
                 raise ValueError("Профили изменились. Проверьте выбор заново.")
             if op == "issue":
                 choice = ",".join(selected)
-                if apps != "both" and set(selected).intersection(options.get("awg_options", [])):
+                if modern:
+                    choice += ":retain"
+                elif apps != "both" and set(selected).intersection(options.get("awg_options", [])):
                     choice += ":" + apps
                 return await self.plan(c, state, "share", key, choice)
             if op == "more":
                 page = int(arg)
             elif op == "awgapps":
-                if arg not in AWG_PAGE_APPS:
+                if modern or arg not in AWG_PAGE_APPS:
                     raise ValueError("Выберите приложение заново")
                 apps = arg
             elif arg in selected:
@@ -202,7 +332,7 @@ class Sharing:
         if awg:
             rules = [options.get("awg_allowed", {}).get(k, ("awg", "amnezia")) for k in awg]
             common = set.intersection(*(set(rule) for rule in rules))
-            ask_app = bool(common) and any(len(rule) > 1 for rule in rules)
+            ask_app = not modern and bool(common) and any(len(rule) > 1 for rule in rules)
             if apps not in common:
                 apps = "both"
             if ask_app:
@@ -214,16 +344,27 @@ class Sharing:
                     rows.append([(("✅ " if apps == k else "") + label, f"hub:awgapps:{key}:{k}")])
         if selected:
             rows.append([(f"Проверить выбор · {len(selected)}", "hub:issue:" + key)])
-        await state.update_data(share_selection=(key, selected, page, apps))
-        text = "Отметьте подключения для одной личной ссылки. Полный VPN выбирайте только по просьбе клиента."
+        await state.update_data(share_selection=(key, selected, page, apps),
+                                share_revision=options.get("selection_revision"))
+        text = "<b>Какие подключения показать?</b>"
         if options.get("vless_groups"):
-            text += "\nДля каждого профиля VLESS выберите один вариант. Новый выбор заменяет предыдущий."
+            text += "\nVLESS · один вариант на профиль."
+        if options.get("awg_options"):
+            text += "\nAWG · каждый режим требует своего готового профиля."
+        if options["shared"] and "selected" in options:
+            text += "\nИзменения вступят в силу после подтверждения."
         if ask_app:
-            text += "\nВыберите приложения AWG для этой ссылки. Настройки самих профилей сохранятся."
+            text += "\nПриложения AWG для этой ссылки"
             if apps == "amnezia":
                 text += "\nТолько AmneziaVPN · файлы .conf и копии AWG для роутера по этой ссылке будут скрыты."
-        elif awg:
-            text += "\nПриложения AWG · " + app_names(set().union(*rules)) + " (по настройкам профилей)"
+        elif awg and not modern:
+            text += "\nПриложения AWG · " + app_names(sorted(set().union(*rules))) + " (по настройкам профилей)"
+        if modern and options.get("hidden"):
+            text += "\n⚠️ Недоступные подключения не отмечены и будут исключены при сохранении."
+        if modern and selected == options["selected"] and options.get("incy_hint"):
+            text += "\n\n" + html.escape(options["incy_hint"])
+        else:
+            text += incy_hint(options, selected, apps)
         return await self.show(c, text, kb(rows + [nav]))
 
     async def plan(self, c, state, op, key, arg):
@@ -234,8 +375,8 @@ class Sharing:
             return await self.show(c, "<b>Как выдать выбранные подключения?</b>\n\n"
                 "Новая ссылка закроет прежнюю страницу. Отправьте новый адрес клиенту.\n\n"
                 "Если сохранить ссылку, все, у кого она есть, увидят выбранные подключения.",
-                kb([[("🔄 Создать новую ссылку", f"hub:address:{nonce}:new")],
-                    [("🔗 Сохранить прежнюю ссылку", f"hub:address:{nonce}:keep")],
+                kb([[("🔗 Сохранить прежнюю ссылку", f"hub:address:{nonce}:keep")],
+                    [("🔄 Создать новую ссылку", f"hub:address:{nonce}:new")],
                     back("hub:sharing:" + key)]))
         return await self.review(c, state, op, key, arg, plan)
 
@@ -249,19 +390,36 @@ class Sharing:
         op = "share-keep" if choice == "keep" else "share"
         return await self.review(c, state, op, key, arg, plan)
 
-    async def review(self, c, state, op, key, arg, plan):
+    async def review(self, c, state, op, key, arg, plan, *, update=""):
         keep = op == "share-keep"
         title = {"share": "Создать новую ссылку?" if plan["replacing"] else "Создать общую страницу?",
                  "share-keep": "Сохранить прежнюю ссылку?", "unshare": "Отозвать общую ссылку?"}
+        if update:
+            title[op] = "Подключить INCY?" if update == "incy" else "Обновить права прежней ссылки?"
+        if update.startswith("only"):
+            title[op] = "Ограничить приложения AWG по ссылке?"
         lines = ["<b>" + title[op] + "</b>"]
-        lines.extend(html.escape(label) for label in plan["labels"])
+        lines.extend(html.escape(label) for label in plan.get("summary", plan["labels"]))
         if op != "unshare":
-            if plan.get("awg_apps"):
+            if plan.get("incy_hint"):
+                lines.append("\n" + html.escape(plan["incy_hint"]))
+            if update == "incy":
+                lines.append("\nAmneziaWG, скачивание .conf и QR откроются для профилей")
+                lines.extend(html.escape(s) for s in plan["enable_incy"])
+                lines.append("Это включает совместимые файлы для роутеров. В /my файл появится, если его выдача там уже разрешена.")
+            elif update == "syncapps":
+                lines.append("\nОткроются все приложения, разрешённые в профилях. Ссылки на отдельные файлы могут измениться.")
+            if plan.get("awg_apps") and "summary" not in plan:
                 label = AWG_PAGE_APPS[plan["awg_apps"]]
                 if plan.get("profile_rules") and plan["awg_apps"] == "both":
                     label = "по настройкам профилей"
                 lines.append("Приложения AWG · " + label)
-            if keep:
+            if update.startswith("only"):
+                lines.append("\nИзменится только выдача AWG по этой ссылке. Адрес и настройки профилей сохранятся. "
+                             "Старые ссылки на изменённые файлы перестанут работать.")
+            elif update:
+                lines.append("\n⚠️ Адрес сохранится. Расширенный доступ получат все, у кого есть ссылка.")
+            elif keep:
                 lines.append("\n⚠️ Все, у кого есть прежняя ссылка, получат эти подключения. "
                              "Ссылки на файлы исключённых профилей перестанут работать.")
             else:
@@ -270,7 +428,8 @@ class Sharing:
                 lines.append("На странице также появится описание\n" + html.escape(plan["description"]))
         if plan["replacing"] and not keep:
             lines.append("Прежняя общая страница и её ссылки на файлы WG, AWG и OpenVPN перестанут открываться.")
-        lines.append("Ранее полученные ключи, файлы, отдельные страницы и подписки VLESS останутся действительными.")
+        if not update:
+            lines.append("Ранее полученные ключи, файлы, отдельные страницы и подписки VLESS останутся действительными.")
         apply = await confirmation(state, op, key, arg, plan["keep_confirm" if keep else "confirm"])
         return await self.show(c, "\n".join(lines), kb([
             [("Подтвердить в течение 2 минут", apply)], back("hub:sharing:" + key)]))

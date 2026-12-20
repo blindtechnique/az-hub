@@ -96,7 +96,8 @@ const status=()=>state.paused?'⏸ Пауза':state.az&&state.vpn?'🟢 Дос�
   state.az||state.vpn?'🟡 Доступ открыт частично':'⏸ Оба режима выключены';
 const allowed=m=>!state.paused&&state[m];
 const available=()=>state.revoked?[]:Object.keys(modes).filter(m=>allowed(m)&&(m==='az'?state.shareAZ:state.shareVPN));
-let draft=true;
+const pageModes={...modes,both:'AntiZapret + полный VPN'};
+let draft='';
 const used=38;
 const quota=()=>state.quota?'📦 Общий лимит · '+state.quota+' ГБ\nПотрачено · 38 ГБ · осталось '+(state.quota-used)+' ГБ ('+Math.floor((state.quota-used)*1000/state.quota)/10+'%)'+
   (state.period?'\nПериод · '+periods[state.period]:'')+(state.slow?'\nПосле исчерпания · до '+state.slow+' Мбит/с':''):'📦 Общий трафик · без лимита\nУчтено ранее · 38 ГБ';
@@ -121,7 +122,7 @@ function render(page='home',announce=true){
     const until=Date.now()+120000;
     draw(title+'\n\n'+info,[[button('Подтвердить в течение 2 минут',()=>{if(Date.now()<until)change();else return draw('Подтверждение устарело.',[[go('⬅️ Назад',target)]],true);render(target)})],[go('Отмена',target)]],true);
   }
-  const section={quota:'term',period:'term',choose:'page',review:'page',server:'alerts',threshold:'alerts',action:'term',stats:'home',profiles:'home',devices:'home'}[page]||page;
+  const section={quota:'term',period:'term',choose:'page',review:'page',apps:'page',vlessApps:'page',server:'alerts',threshold:'alerts',action:'term',stats:'home',profiles:'home',devices:'home'}[page]||page;
   document.querySelectorAll('nav button').forEach(el=>{
     if(el.dataset.go===section)el.setAttribute('aria-current','step');
     else el.removeAttribute('aria-current');
@@ -137,7 +138,7 @@ function render(page='home',announce=true){
       row(go('🔐 Режимы доступа','modes'),go('📅 Доступ и срок','term'));
       row(go('📦 Квота','quota'),go('🚦 Скорость','speed'));
       row(go('📊 Статистика','stats'),go('📝 Описание','note'));
-      row(go('🔗 Протоколы страницы подключения','page'));
+      row(go('🔗 Страница подключения','page'));
       row(button('Объединить'),button('Отделить профиль'));
       row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
       break;
@@ -229,25 +230,42 @@ function render(page='home',announce=true){
       row(button('Своя скорость'));
       back('quota');break;
     case 'page':
-      text=state.revoked?'Ссылка отозвана.':shared.length?'🔗 <b>Сейчас на странице</b>\n\nVLESS · '+shared.map(m=>modes[m]).join(' + '):'Сейчас на странице нет доступных подключений.';
+      text='🔗 <b>Страница подключения · Анна</b>\n\n';
+      text+=state.revoked?'Выберите подключения, которые получит клиент по одной ссылке.':shared.length?
+        '<b>Что видит клиент</b>\nVLESS · '+pageModes[shared.length===2?'both':shared[0]]+' · Happ, v2rayNG, '+(shared.includes('az')?'sing-box, ':'')+'AmneziaVPN\n\nINCY · подписка VLESS':
+        'На странице пока нет доступных подключений.';
       if(shared.length)row(button('Отправить ссылку и QR'));
-      if(allowed('az')||allowed('vpn'))row(button(state.revoked?'Выбрать протоколы':'Выбрать протоколы для страницы',()=>{draft=!allowed('az')||state.shareVPN&&allowed('vpn');render('choose')}));
+      if(allowed('az')||allowed('vpn'))row(button(state.revoked?'Создать страницу':'Изменить подключения',()=>{
+        draft=shared.length===2?'both':shared[0]||'';render('choose')
+      }));
+      row(go('📱 Приложения','apps'));
       if(!state.revoked)row(button('Отозвать общую ссылку',()=>confirm('Отозвать общую ссылку?','Личная страница закроется. Выданные ключи останутся действительными.',()=>state.revoked=true,'page')));
       back();break;
+    case 'apps':
+      text='📱 <b>Приложения · Анна</b>\n\nВыберите профиль. Эти настройки действуют и в разделе «Протоколы».\nЗапрет сразу ограничит выдачу по прежней ссылке.';
+      for(const name of profileNames.slice(0,3))row(button(name+' · AntiZapret'));
+      row(go('VLESS','vlessApps'));back('page');break;
+    case 'vlessApps':
+      text='📱 <b>Приложения и JSON · Анна</b>\n\nДля ключа AmneziaVPN нужны Happ и скачивание JSON.';
+      for(const label of ['Happ и INCY','v2rayNG','sing-box','Скачивание JSON'])row(button('✅ '+label));
+      back('apps');break;
     case 'choose':
-      text='Выберите вариант VLESS. Права на сервере сохранятся.';
-      if(allowed('az'))row(button((!draft?'✅ ':'▫️ ')+'VLESS · AntiZapret',()=>{draft=false;render('choose')}));
-      if(allowed('vpn'))row(button((draft?'✅ ':'▫️ ')+'VLESS · '+(allowed('az')?'AntiZapret + полный VPN':'Полный VPN'),()=>{draft=true;render('choose')}));
-      row(go('Проверить выбор · 1','review'));back('page');break;
+      text='<b>Какие подключения показать?</b>\nVLESS · один вариант на профиль.';
+      for(const [id,label] of Object.entries(pageModes)){
+        if(id==='both'?!(allowed('az')&&allowed('vpn')):!allowed(id))continue;
+        row(button((draft===id?'☑ ':'☐ ')+'VLESS · '+label,()=>{draft=draft===id?'':id;render('choose')}));
+      }
+      if(draft)row(go('Проверить выбор · 1','review'));
+      back('page');break;
     case 'review':{
-      const selected=(allowed('az')?'AntiZapret':'')+(draft?(allowed('az')?' + полный VPN':'Полный VPN'):'');
-      text='🔗 <b>VLESS · '+selected+'</b>\n\nНовая ссылка закроет прежнюю страницу. При сохранении адреса изменения увидят все, у кого есть ссылка.';
-      const save=keep=>confirm(keep?'Сохранить прежнюю ссылку?':'Создать новую ссылку?','VLESS · '+selected,()=>{
+      const save=keep=>confirm(state.revoked?'Создать общую страницу?':keep?'Сохранить прежнюю ссылку?':'Создать новую ссылку?','VLESS · '+pageModes[draft],()=>{
         if(!keep)state.serial++;
-        state.shareAZ=allowed('az');state.shareVPN=draft;state.revoked=false;
+        state.shareAZ=draft!=='vpn';state.shareVPN=draft!=='az';state.revoked=false;
       },'page');
+      if(state.revoked)return save(false);
+      text='<b>Как выдать выбранные подключения?</b>\n\nНовая ссылка закроет прежнюю страницу. Отправьте новый адрес клиенту.\n\nЕсли сохранить ссылку, все, у кого она есть, увидят выбранные подключения.';
+      row(button('🔗 Сохранить прежнюю ссылку',()=>save(true)));
       row(button('🔄 Создать новую ссылку',()=>save(false)));
-      if(!state.revoked)row(button('🔗 Сохранить прежнюю ссылку',()=>save(true)));
       back('page');break;
     }
     case 'modes':

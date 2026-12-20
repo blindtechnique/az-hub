@@ -138,38 +138,42 @@ class Downloads:
         self.show = show
         self.home = home
 
-    async def policy(self, c, op, name, info):
+    async def policy(self, c, op, name, info, *, target=None):
+        nav = back(target or "vl:user:" + name)
         apps, files = info["page_policy"]
+        labels = dict(VL_APPS)
+        if info.get("native_apps") and info.get("hwid") is False:
+            labels["happ"] = "Happ и INCY"
         current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) + (8 if files else 0)
         mask = current
         if op != "policy":
             action, original, draft = op.split("-")
             mask = int(draft)
             if int(original) != current or not 0 <= mask < 16:
-                return await self.show(c, "Настройки изменились. Откройте их заново.", kb([back("vl:user:" + name)]))
+                return await self.show(c, "Настройки изменились. Откройте их заново.", kb([nav]))
             if action == "savepolicy" and mask & 7:
                 selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
                 value = ",".join(selected) + (":on" if mask & 8 else ":off")
                 nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
                 text = (heading("📱", "Применить настройки выдачи?", name)
-                        + "\n\nПриложения · " + ", ".join(VL_APPS[a] for a in selected)
+                        + "\n\nПриложения · " + ", ".join(labels[a] for a in selected)
                         + "\nСкачивание JSON: " + ("разрешено" if mask & 8 else "запрещено")
                         + "\nПрежние ссылки на исключённые форматы перестанут работать.")
-                return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
+                return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], nav]))
         rows = []
-        for i, label in enumerate([*VL_APPS.values(), "Скачивание JSON"]):
+        for i, label in enumerate([*labels.values(), "Скачивание JSON"]):
             bit = 1 << i
             rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{current}-{mask ^ bit}:{name}")])
         text = heading("📱", "Приложения и JSON", name) + "\n\nВыберите приложения, доступные по ссылке клиента."
         if info.get("hwid"):
             text += "\nПривязка HWID допускает только Happ и закрывает скачивание JSON."
         elif info.get("native_apps"):
-            text += "\nHapp разрешает подписку INCY. Для ключа AmneziaVPN также разрешите скачивание JSON."
+            text += "\nДля ключа AmneziaVPN нужны Happ и скачивание JSON."
         if not mask & 7:
             text += "\nВыберите хотя бы одно приложение."
         elif current != mask:
             rows.append([("Сохранить", f"vl:savepolicy-{current}-{mask}:{name}")])
-        return await self.show(c, text, kb(rows + [back("vl:user:" + name)]))
+        return await self.show(c, text, kb(rows + [nav]))
 
     async def admin_files(self, c, op, name, info):
         parts = op.split(".")

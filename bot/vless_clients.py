@@ -163,11 +163,13 @@ class Clients:
     read_cards: Callable
     deleted: Callable | None = None
     privileged: bool = False
+    applications: Callable | None = None
 
     async def menu(self, c, state, op, name, *, hub, target, nav):
         saved = ""
         deleting = False
         previous = None
+        apps_target = target if hub and target and target.startswith("hub:apps:") else None
         try:
             if op == "confirm":
                 # The CLI nonce still authorizes the operation. The marker only
@@ -181,6 +183,10 @@ class Clients:
                 await self.call("confirm", name, str(c.from_user.id))
                 bot_jobs.invalidate_reads()
                 saved = "✅ Изменения сохранены."
+                if apps_target and not deleting:
+                    if self.applications:
+                        return await self.applications(c, apps_target.removeprefix("hub:apps:"), saved)
+                    return await self.show(c, saved, nav)
                 op, name = "user", vl_return_name(c.message)
                 if not name:
                     return await self.show(c, saved, nav)
@@ -222,12 +228,12 @@ class Clients:
                 # a broader card URL for the VLESS-only link they requested.
                 key = await vl_parent(name, self.read_cards) if hub else None
                 if key:
-                    return await self.show(c, "Откройте карточку клиента → «Протоколы страницы подключения».",
+                    return await self.show(c, "Откройте карточку клиента → «Страница подключения».",
                                            kb([[("Открыть карточку", "hub:card:" + key)], back("vl:user:" + name)]))
                 return await self.show(c, "Эта кнопка устарела. Конфиги доступны в профиле VLESS.",
                                        kb([back("vl:user:" + name)]))
             if "page_policy" in info and (op == "policy" or op.startswith(("policy-", "savepolicy-"))):
-                return await self.downloads.policy(c, op, name, info)
+                return await self.downloads.policy(c, op, name, info, target=apps_target)
             if info.get("file_transports") and (op in ("files", "separate") or op.startswith("files.")):
                 return await self.downloads.admin_files(c, op, name, info)
             if op in ("renew", "quota"):
@@ -297,4 +303,5 @@ class Clients:
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
             if saved:
                 return await self.show(c, saved + " Откройте карточку заново, чтобы увидеть изменения.", nav)
-            return await self.show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
+            return await self.show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.",
+                                   nav if apps_target else kb([back()]))

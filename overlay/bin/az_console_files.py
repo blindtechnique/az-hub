@@ -339,7 +339,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
 
 
 def profile(root, card, row, title, hint):
-    from az_console_delivery import policy
+    from az_console_delivery import configurable, policy
     if not row.get("name"):
         ui.choose(title, [], hint + "\nПроверьте имя профиля.")
         return
@@ -348,8 +348,8 @@ def profile(root, card, row, title, hint):
         options["mobile"] = "Мобильный профиль · MTU до 1280"
     if row["source"] == "vless":
         options["link"] = "Подписки и QR"
-    if row.get("wg_delivery") or row["source"] == "vless":
-        options["policy"] = "Выбор приложений для клиента"
+    if configurable(row):
+        options["policy"] = "Приложения на странице подключения"
     if row["source"].startswith("awg"):
         options["qr"] = "Показать QR · текущий .conf"
     note = ""

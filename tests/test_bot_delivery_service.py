@@ -483,6 +483,36 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.rpc("files", "antizapret3:mobile", key="alex")
 
+    def test_incy_update_has_one_actor_bound_confirmation_and_preserves_url(self):
+        import test_incy
+        lab = test_incy.Incy()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        self.root, self.id = lab.root, lab.lab.id
+        self.put("opt/antizapret-awg/bot.env", "AWG_BOT_ADMINS=42,43\n").chmod(0o600)
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        self.put("etc/antizapret-vless/active.json", json.dumps({"boot":test_incy.feed.boot_id()}))
+        lab.user.update(page_apps=["happ"], page_json=False)
+        lab.build()
+        key = self.issue(lab.awg+","+lab.az+":amnezia")
+        ref = next(r["ref"] for r in self.call("show")["profiles"] if r.get("wg_delivery"))
+        self.apply("wg-policy",ref+":amnezia:off")
+        options = self.rpc("options")
+        self.assertTrue(options["enable_incy"])
+        arg = ",".join(options["selected"])+":incy"
+        plan = self.rpc("share",arg)
+        self.assertNotIn(key, json.dumps([options,plan]))
+        for op, token, actor in (("share-keep","keep_confirm",42), ("share","confirm",43)):
+            with self.assertRaises(FileNotFoundError if actor == 42 else ValueError):
+                self.rpc(op,arg,plan[token],actor)
+            self.assertTrue(self.rpc("options")["enable_incy"])
+            plan = self.rpc("share",arg)
+        self.assertTrue(self.rpc("share-keep",arg,plan["keep_confirm"])["url"].endswith(key))
+        with self.assertRaises(FileNotFoundError):
+            self.rpc("share-keep",arg,plan["keep_confirm"])
+        self.assertFalse(self.rpc("options")["enable_incy"])
+        self.assertTrue(json.loads(fixture.share.resolve(self.root,key,standalone=True)[1])["incyVless"])
+
     def test_existing_link_and_mutually_exclusive_tickets(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
         opts = self.rpc("options")["options"]
@@ -490,6 +520,11 @@ class Delivery(unittest.TestCase):
         old = self.issue(wg)
         original = self.page(old)["bundles"][0]["file"]
         self.assertTrue(self.rpc("link")["url"].endswith(old))
+        retained = wg + ":retain"
+        plan = self.rpc("share", retained)
+        self.assertIn("summary", plan)
+        self.assertTrue(self.rpc("share-keep", retained, plan["keep_confirm"])["url"].endswith(old))
+        self.assertEqual(self.page(old)["bundles"][0]["file"], original)
         both = ",".join(opts)
         plan = self.rpc("share", both)
         self.assertNotEqual(plan["keep_confirm"], plan["confirm"])

@@ -697,7 +697,7 @@ async def vl_access_input(m: Message, state: FSMContext):
     return await vless_clients.access_input(m, state, vl_call)
 
 
-async def vl_menu(c, state, action, parent=None, *, device=None):
+async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None):
     if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
         return await c.message.answer("VLESS доступен администратору в личном чате.")
     hub = has_registry()
@@ -706,8 +706,16 @@ async def vl_menu(c, state, action, parent=None, *, device=None):
         # Pre-registry keyboards may still be visible after an upgrade.
         return await registry_screen(c, state, "new" if op == "add" else "page")
     pending = (await state.get_data()).get("protocol_pending") if registry_reader.isolated() and op=="save" else None
+    data = await state.get_data() if hub and (op == "confirm" or op.startswith(("policy-", "savepolicy-"))) else {}
+    origin = data.get("page_vless") if isinstance(data, dict) else None
+    if hub and origin and (op == "confirm" or (op.startswith(("policy-", "savepolicy-")) and origin[1] == name)):
+        apps_key = origin[0]
     await state.clear()
     target = ("hub:protocols:" + parent) if parent else None
+    if hub and apps_key:
+        target = "hub:apps:" + apps_key
+        if op != "confirm":
+            await state.update_data(page_vless=(apps_key, name))
     if device:
         target = f"hub:phone:{parent}:{device}"
     nav = kb([back(target or ("clients:menu" if hub else "vl:menu"))])
@@ -731,7 +739,7 @@ async def vl_menu(c, state, action, parent=None, *, device=None):
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
     clients = vless_clients.Clients(
         vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice,
-        privileged=manager(c.message.chat.id))
+        privileged=manager(c.message.chat.id), applications=sharing_panel().applications)
     return await clients.menu(c, state, op, name, hub=hub, target=target, nav=nav)
 
 
@@ -1095,6 +1103,10 @@ async def hub_menu(c, state, action):
             import client_downloads
             await client_downloads.check_offer(c, admin_panel(), offer, pending[3])
         saved = await hub_call(*pending[2:])
+        if pending[2] == "wg-policy" and data.get("page_wg") == pending[3]:
+            return await sharing_panel().applications(c, pending[3], "✅ Изменения сохранены.")
+        if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
+            return await sharing_panel().menu(c, state, {}, "sharing", pending[3], "")
         if saved.get("url"):
             if offer and pending[2] in ("share", "share-keep"):
                 return await client_downloads.finish_page(c, admin_panel(), offer)
@@ -1104,6 +1116,8 @@ async def hub_menu(c, state, action):
         if op == "card" and registry_reader.isolated():
             return await show_client_card(c, key)
     if op in client_sharing.PAGE_ACTIONS:
+        if op == "app":
+            return await sharing_panel().open_application(c, state, key, arg, vl_menu)
         if op in ("toggle", "more", "issue", "awgapps") and data.get("page_offer", {}).get("key") == key:
             await state.update_data(page_offer=data["page_offer"])
         return await sharing_panel().menu(c, state, data, op, key, arg)

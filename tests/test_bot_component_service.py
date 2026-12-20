@@ -272,7 +272,8 @@ class ComponentsService(unittest.TestCase):
     def test_settings_views_are_scoped_and_do_not_return_keys(self):
         state = dict(vless=True, awg2=True, third_version="3.1", parallel31=True)
         data = dict(port=443, private="secret", users=["secret"], sid="secret",
-                    titles=dict(az="example", extra="secret"), happ_flags=dict(az="DE", other="secret"))
+                    titles=dict(az="example", current="example", example="example · alex", extra="secret"),
+                    happ_flags=dict(az="DE", other="secret"))
         with patch.object(worker, "features", return_value=state), patch.object(worker.subprocess, "run") as call:
             call.return_value.stdout = json.dumps(data).encode()
             with self.assertRaises(PermissionError):
@@ -281,6 +282,7 @@ class ComponentsService(unittest.TestCase):
             info = self.call(42,"view",kind="vless")
             self.assertEqual(call.call_args.args[0],["/usr/local/bin/az-vless","settings"])
             self.assertEqual(info["port"],443)
+            self.assertEqual(info["titles"], dict(az="example", current="example", example="example · alex"))
             self.assertNotIn("secret",json.dumps(info))
             call.return_value.stdout = b"profile"
             for kind,flags in (("2",[]), ("3",["--v3"]), ("31",["--v31"])):

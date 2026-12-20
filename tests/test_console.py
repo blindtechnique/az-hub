@@ -51,6 +51,206 @@ class Console(unittest.TestCase):
             request.assert_called_with(self.root, "share", "test", "p")
             choose.assert_not_called()
 
+    def test_page_edits_exact_grants_and_replaces_only_one_vless_scope(self):
+        import az_console_delivery as delivery
+        card = {"id": "test", "name": "example"}
+        options = {"a": "VLESS", "b": "VLESS", "c": "VLESS", "d": "VLESS", "other": "OpenVPN"}
+        data = dict(shared=True, current=["Прежний"], visible=["Доступный"], options=options,
+                    selected=["a", "c", "stale", "other"], awg_options=[],
+                    vless_groups=[["a", "b"], ["c", "d"]])
+        plan = dict(labels=[], awg_apps=None, description="", profile_rules=False, replacing=True,
+                    keep_confirm="keep")
+        # Select a different mode, clear it and select it again. The second
+        # VLESS profile and the independent OpenVPN choice must survive.
+        with patch.object(ui, "choose", side_effect=[2, 2, 2, 2, 6, 1]) as choose, \
+                patch.object(hub, "request", side_effect=[data, plan]) as request, \
+                patch.object(delivery, "apply", return_value=False) as save:
+            delivery.page(self.root, card)
+        self.assertEqual(choose.call_args_list[0].args[2], "Доступный")
+        for call, expected in zip(choose.call_args_list[1:5], [[0, 2, 4], [1, 2, 4], [2, 4], [1, 2, 4]]):
+            self.assertEqual([i for i, row in enumerate(call.args[1]) if row.startswith("✓")], expected)
+        request.assert_called_with(self.root, "share", "test", "b,c,other")
+        self.assertEqual(save.call_args.args[2:4], ("share-keep", "b,c,other"))
+        self.assertEqual(save.call_args.args[-1]["confirm"], "keep")
+        self.assertNotIn("INCY", "\n".join(save.call_args.args[5]))
+        self.assertEqual(data["selected"], ["a", "c", "stale", "other"])
+
+    def test_page_empty_visible_and_legacy_no_selection_by_label(self):
+        import az_console_delivery as delivery
+        card = {"id": "test", "name": "example"}
+        for extra, display in (({}, "VLESS"), (dict(visible=[], selected=["old"]), "нет доступных")):
+            data = dict(shared=True, current=["VLESS"], options={"new": "VLESS"}, **extra)
+            with self.subTest(extra=extra), patch.object(ui, "choose", side_effect=[2, 0]) as choose, \
+                    patch.object(hub, "request", return_value=data) as request:
+                self.assertEqual(delivery.page(self.root, card), "")
+            self.assertIn(display, choose.call_args_list[0].args[2])
+            self.assertEqual(choose.call_args.args[1][0], "·  VLESS")
+            request.assert_called_once_with(self.root, "options", "test")
+
+    def test_page_incy_preview_respects_apps_and_selected_protocols(self):
+        import az_console_delivery as delivery
+        card = {"id": "test", "name": "example"}
+        data = dict(shared=False, options={"a": "AWG · AntiZapret", "b": "AWG · VPN", "v": "VLESS"},
+                    awg_options=["a", "b"], awg_allowed={}, awg_apps="both",
+                    incy_awg=["a", "b"], incy_vless=["v"])
+        for keys, apps, arg, hint in (
+                ([1, 2, 3, 4, 1], "both", "a,b,v:both", "единая подписка VLESS и AWG"),
+                ([1, 4, 2], "awg", "a:awg", "подписка AWG"),
+                ([2, 3, 4, 3], "amnezia", "b,v:amnezia", "не попадут в INCY"),
+                ([3, 4], None, "v", "подписка VLESS")):
+            plan = dict(labels=[], awg_apps=apps, description="", profile_rules=False, replacing=False,
+                        keep_confirm=None)
+            with self.subTest(arg=arg), patch.object(ui, "choose", side_effect=keys) as choose, \
+                    patch.object(hub, "request", side_effect=[data, plan]) as request, \
+                    patch.object(delivery, "apply", return_value=False) as save:
+                delivery.page(self.root, card)
+                self.assertIn("отдельно", choose.call_args_list[0].args[2])
+                request.assert_called_with(self.root, "share", "test", arg)
+                preview = "\n".join(save.call_args.args[5])
+                self.assertIn(hint, preview)
+                self.assertEqual("единая подписка" in preview, arg == "a,b,v:both")
+
+    def test_page_retain_uses_effective_summary_without_second_awg_question(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        card = {"id": "test", "name": "example"}
+        for shared, keys in ((True, [2, 2, 3, 1]), (False, [1, 1, 2, 3])):
+            data = dict(shared=shared, retain_grants=True, selected=["a", "removed"],
+                        options={"a": "AWG", "v": "VLESS"}, awg_options=["a"],
+                        summary=["AWG · AmneziaVPN"], visible=["AWG"], incy_hint="INCY · недоступно",
+                        incy_awg=["a"], incy_vless=["v"], shared_incy_awg=[])
+            plan = dict(summary=["AWG · AmneziaVPN", "VLESS · Happ"], incy_hint="INCY · только VLESS",
+                        description="", replacing=shared, confirm="new", keep_confirm="keep" if shared else None)
+            with (self.subTest(shared=shared),
+                  patch.object(ui, "choose", side_effect=keys) as choose,
+                  patch.object(hub, "request", side_effect=[data, plan]) as request,
+                  patch.object(delivery, "apply", return_value={"url": "https://example.test"}) as save,
+                  patch.object(files, "link") as link):
+                self.assertEqual(delivery.page(self.root, card), "Страница сохранена.")
+                menu = choose.call_args_list[0].args
+                self.assertEqual(menu[0], "Страница подключения · example")
+                if shared:
+                    self.assertEqual(menu[1], ["Ссылка и QR", "Изменить подключения", "Отозвать ссылку", "Приложения"])
+                    self.assertEqual(menu[2], "AWG · AmneziaVPN\nINCY · недоступно")
+                else:
+                    self.assertEqual(menu[1], ["Создать страницу", "Приложения"])
+                    self.assertNotIn("INCY", menu[2])
+                request.assert_called_with(self.root, "share", "test", "a,v:retain")
+                self.assertEqual(save.call_args.args[2], "share-keep" if shared else "share")
+                self.assertEqual(save.call_args.args[5][:3], [*plan["summary"], plan["incy_hint"]])
+                self.assertEqual(save.call_args.args[6]["confirm"], "keep" if shared else "new")
+                link.assert_called_once_with(self.root, "example", "https://example.test")
+
+    def test_page_apps_reopens_disabled_profiles_and_uses_same_profile_shortcut(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        card = self.card()
+        vl, = card["profiles"]
+        wg = dict(name="one", label="WireGuard", ref="wg", source="wg", wg_delivery=True)
+        card["profiles"] = [wg, vl, dict(name="one", source="ovpn")]
+        data = dict(shared=False, retain_grants=True, options={})
+        with (patch.object(hub, "request", return_value=data) as request,
+              patch.object(ui, "choose", side_effect=[2, 1, 2, 0, 0]) as choose,
+              patch.object(delivery, "fresh"), patch.object(delivery, "policy", return_value="") as edit):
+            self.assertEqual(delivery.page(self.root, card), "")
+            self.assertEqual(choose.call_args_list[0].args[1], ["Создать страницу", "Приложения"])
+            self.assertEqual(len(choose.call_args_list[1].args[1]), 2)
+            self.assertEqual([call.args[2] for call in edit.call_args_list], [wg, vl])
+            self.assertEqual(choose.call_args.args[0], choose.call_args_list[0].args[0])
+            request.assert_called_once_with(self.root, "options", card["id"])
+        for row, index in ((wg, 2), (vl, 3)):
+            with (self.subTest(row=row["source"]), patch.object(hub, "request", return_value=card),
+                  patch.object(ui, "choose", side_effect=[index, 0]) as choose,
+                  patch.object(delivery, "policy", return_value="") as edit):
+                files.profile(self.root, card, row, "example", "")
+                self.assertEqual(choose.call_args_list[0].args[1][index-1], "Приложения на странице подключения")
+                edit.assert_called_once_with(self.root, card, row)
+
+    def test_page_app_sync_is_explicit_reconfirmed_and_never_rotates_link(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        card = self.card()
+        data = dict(shared=True, retain_grants=True, selected=["v", "a", "stale"], sync_apps=True,
+                    options={"a": "AWG", "v": "VLESS", "other": "WG"}, summary=["VLESS", "AWG"])
+        for accepted in (False, True):
+            plan = dict(summary=["AWG · AmneziaWG", "VLESS · Happ"], incy_hint="INCY · AWG и VLESS",
+                        description="", replacing=True, confirm="rotate", keep_confirm="keep")
+            replies = [data, plan] + ([card, dict(data, sync_apps=False)] if accepted else [])
+            with (self.subTest(accepted=accepted), patch.object(hub, "request", side_effect=replies) as request,
+                  patch.object(ui, "choose", side_effect=[4, 2, 0, 0]) as choose,
+                  patch.object(delivery, "apply", return_value={"ok": True} if accepted else None) as save,
+                  patch.object(files, "link") as link):
+                self.assertEqual(delivery.page(self.root, card), "")
+                self.assertIn("Обновить права ссылки", choose.call_args_list[1].args[1])
+                self.assertEqual(request.call_args_list[1].args, (self.root, "share", card["id"], "v,a:both"))
+                self.assertEqual(save.call_args.args[2:4], ("share-keep", "v,a:both"))
+                self.assertIn(plan["incy_hint"], save.call_args.args[5])
+                self.assertEqual(save.call_args.args[-1]["confirm"], "keep")
+                self.assertEqual("Обновить права ссылки" in choose.call_args_list[2].args[1], not accepted)
+                self.assertEqual(plan["confirm"], "rotate")
+                link.assert_not_called()
+        with (patch.object(hub, "request", side_effect=[data, dict(plan, keep_confirm=None)]),
+              patch.object(ui, "choose", side_effect=[4, 2]), patch.object(delivery, "apply") as save):
+            with self.assertRaisesRegex(ValueError, "сохранить адрес"):
+                delivery.page(self.root, card)
+            save.assert_not_called()
+
+    def test_page_incy_shortcut_expands_only_confirmed_existing_profiles(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        card = self.card()
+        data = dict(shared=True, retain_grants=True, selected=["v", "a", "removed"],
+                    options={"v": "VLESS", "a": "AWG", "extra": "AWG"}, incy_vless=["v"],
+                    sync_apps=True, enable_incy=True, summary=["VLESS · Happ", "AWG · AmneziaVPN"])
+        plan = dict(confirm="rotate", keep_confirm="keep", enable_incy=["Ноутбук", "Телефон"])
+        for accepted in (False, True):
+            with (self.subTest(accepted=accepted),
+                  patch.object(hub, "request", side_effect=[data, plan]) as request,
+                  patch.object(ui, "choose", side_effect=[5] if accepted else [5, 0]) as choose,
+                  patch.object(delivery, "apply", return_value={"ok": True} if accepted else None) as save,
+                  patch.object(files, "link") as link):
+                result = delivery.page(self.root, card)
+                self.assertEqual(bool(result), accepted)
+                self.assertEqual(choose.call_args.args[1][-1], "Подключить INCY")
+                self.assertNotIn("обновить", choose.call_args.args[2].lower())
+                request.assert_called_with(self.root, "share", card["id"], "v,a:incy")
+                save.assert_called_once()
+                self.assertEqual(save.call_args.args[2:4], ("share-keep", "v,a:incy"))
+                self.assertEqual(save.call_args.args[6]["confirm"], "keep")
+                self.assertEqual(plan["confirm"], "rotate")
+                preview = "\n".join(save.call_args.args[5])
+                for text in (*plan["enable_incy"], "AmneziaWG", ".conf", "QR", "у кого есть ссылка",
+                             "/my", "Ключи и адрес страницы останутся прежними"):
+                    self.assertIn(text, preview)
+                link.assert_not_called()
+        for invalid in (dict(plan, keep_confirm=None), dict(plan, enable_incy=[])):
+            with (self.subTest(invalid=invalid), patch.object(hub, "request", side_effect=[data, invalid]),
+                  patch.object(ui, "choose", return_value=5), patch.object(delivery, "apply") as save):
+                with self.assertRaises(ValueError):
+                    delivery.page(self.root, card)
+                save.assert_not_called()
+        for unavailable in (dict(data, shared=False), dict(data, enable_incy=False, selected=["a"], incy_vless=[])):
+            with (self.subTest(shared=unavailable["shared"]), patch.object(hub, "request", return_value=unavailable),
+                  patch.object(ui, "choose", return_value=0) as choose):
+                self.assertEqual(delivery.page(self.root, card), "")
+                self.assertNotIn("Подключить INCY", choose.call_args.args[1])
+
+    def test_page_back_from_link_and_editor_returns_to_summary(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        card = self.card()
+        data = dict(shared=True, retain_grants=True, selected=["a"], options={"a": "AWG"},
+                    summary=["AWG · AmneziaWG"], incy_hint="")
+        with (patch.object(hub, "request", side_effect=[data, dict(url="https://example.test"), card]),
+              patch.object(ui, "choose", side_effect=[1, 2, 1, 0, 3, 0]) as choose,
+              patch.object(files, "link") as link, patch.object(delivery, "apply", return_value=None) as save):
+            self.assertEqual(delivery.page(self.root, card), "")
+            self.assertEqual([choose.call_args_list[i].args[2] for i in (0, 1, 4, 5)], ["AWG · AmneziaWG"]*4)
+            self.assertEqual(data["selected"], ["a"])
+            link.assert_called_once_with(self.root, card["name"], "https://example.test")
+            save.assert_called_once()
+            self.assertEqual(save.call_args.args[2], "unshare")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -68,6 +268,20 @@ class Console(unittest.TestCase):
 
     def card(self):
         return hub.request(self.root, "show", self.key)
+
+    def test_happ_policy_label_includes_incy_only_for_unbound_profiles(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        row, = card["profiles"]
+        for hwid in (False, True):
+            info = dict(page_policy=[["happ"],False], native_apps=True, hwid=hwid)
+            with (patch.object(delivery, "info", return_value=info),
+                  patch.object(delivery, "pick", return_value=None) as picker,
+                  patch.object(delivery, "vless") as cmd):
+                self.assertEqual(delivery.policy(self.root, card, row), "")
+                self.assertEqual(picker.call_args.args[1]["happ"], "Happ" if hwid else "Happ и INCY")
+                self.assertEqual(picker.call_args.args[2], ["happ"])
+                cmd.assert_not_called()
 
     def test_delivery_vless_hwid_and_files(self):
         import az_console_files as files

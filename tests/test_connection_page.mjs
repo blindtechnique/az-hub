@@ -218,6 +218,85 @@ const appProfile={choices:[['happ','tcp','az',base+'legacy']],combined:[
 const appCard={incy:hex(10),incyVless:true,bundles:[appProfile,{format:'awg',file:hex(15),mode:'az',routerWG:'3.1',keenetic:hex(23)}]}
 const appButton=(page,value)=>page.apps.children.find(button=>button.value===value)
 const settle=()=>new Promise(resolve=>setImmediate(resolve))
+// An AWG key-only grant cannot join INCY. The VLESS subscription remains
+// selectable when Happ is enabled, even if raw JSON downloads are forbidden.
+const restrictedCard=render({bundles:[
+  {label:'AWG 3.1 · AntiZapret',format:'awg',mode:'az',amnezia:{'':hex(75)},qr:false},
+  {label:'VLESS · AntiZapret',choices:[['happ','tls','az',base+'tls']],combined:[['happ','all','az',base+hex(76),[]]]}
+]},async()=>({ok:true,text:async()=>'vpn://test'}))
+assert.equal(restrictedCard.incy.hidden,true)
+assert.equal(restrictedCard.nativeSingle.textContent,'AmneziaVPN')
+assert.equal(restrictedCard.bundle.value,'0')
+assert.equal(restrictedCard.incyHint.hidden,false)
+assert.equal(restrictedCard.incyHint.textContent,'Для импорта в INCY выберите VLESS.')
+assert.deepEqual(Array.from(restrictedCard.bundle.children,o=>o.text),['AWG 3.1 · AntiZapret','VLESS · AntiZapret · INCY'])
+restrictedCard.language.onclick()
+assert.equal(restrictedCard.incyHint.textContent,'To import into INCY, select VLESS.')
+assert.equal(restrictedCard.bundle.value,'0')
+assert.equal(restrictedCard.bundle.children[1].text,'VLESS · AntiZapret · INCY')
+restrictedCard.bundle.value='1'
+restrictedCard.bundle.onchange()
+for(const platform of ['Android','iOS','Windows','macOS','Linux']){
+  restrictedCard.device.value=platform
+  restrictedCard.device.onchange()
+  assert.equal(restrictedCard.incy.hidden,true)
+  assert.equal(restrictedCard.incyHint.hidden,true)
+  assert.equal(restrictedCard.bundle.children[1].text,'VLESS · AntiZapret')
+  assert.equal(restrictedCard.panel.hidden,false)
+  assert.equal(appButton(restrictedCard,'amnezia'),undefined)
+  const incyButton=appButton(restrictedCard,'incy')
+  assert.equal(incyButton.textContent,'INCY')
+  incyButton.onclick()
+  assert.equal(restrictedCard.open.href,'incy://add/'+base+hex(76))
+  assert.equal(restrictedCard.files.children.length,0)
+}
+// Discovery only annotates the existing choices. It must not choose someone
+// else's group or full VPN, fetch a key, or synthesize a combined link.
+const firstNative={label:'WireGuard',format:'wg',mode:'az',file:hex(80),routerWG:'wg',keenetic:hex(81)}
+const multiple={bundles:[firstNative,
+  {label:'VLESS 1',combined:[['happ','all','vpn',base+'first']]},
+  {label:'VLESS 2',combined:[['happ','all','az',base+'second']]},
+  {label:'VLESS 3',...appProfile,hwid:true},
+  {label:'VLESS 4',...vless}]}
+const pickerRequests=[]
+const pickerPage=render(multiple,url=>pickerRequests.push(url))
+for(const platform of ['Android','iOS','Windows','macOS','Linux']){
+  pickerPage.device.value=platform
+  pickerPage.device.onchange()
+  assert.equal(pickerPage.bundle.value,'0')
+  assert.equal(pickerPage.incyHint.hidden,false)
+  assert.deepEqual(Array.from(pickerPage.bundle.children,o=>o.text),
+    ['WireGuard','VLESS 1 · INCY','VLESS 2 · INCY','VLESS 3','VLESS 4'])
+  assert.equal(pickerPage.open.href,undefined)
+}
+assert.deepEqual(pickerRequests,[])
+pickerPage.device.value='router'
+pickerPage.device.onchange()
+assert.equal(pickerPage.incyHint.hidden,true)
+pickerPage.device.value='Android'
+pickerPage.device.onchange()
+pickerPage.bundle.value='2'
+pickerPage.bundle.onchange()
+assert.equal(pickerPage.incyHint.hidden,true)
+appButton(pickerPage,'incy').onclick()
+assert.equal(pickerPage.open.href,'incy://add/'+base+'second')
+pickerPage.bundle.value='0'
+pickerPage.bundle.onchange()
+assert.equal(pickerPage.incyHint.hidden,false)
+assert.equal(pickerPage.open.href,undefined)
+for(const grant of [{...appProfile,hwid:true},vless,
+  {combined:[['v2rayng','all','az',base+'group']]},
+  {combined:[['happ','tls','az',base+'one']]},
+  {combined:[['happ','all','az','vless://denied']]}]){
+  const unavailable=render({bundles:[firstNative,{label:'VLESS',...grant}]})
+  assert.equal(unavailable.incyHint.hidden,true)
+  assert.equal(unavailable.bundle.children[1].text,'VLESS')
+}
+const unifiedPicker=render({...multiple,incy:hex(83),incyVless:true})
+assert.equal(unifiedPicker.incy.hidden,false)
+assert.equal(unifiedPicker.incyHint.hidden,true)
+assert.equal(unifiedPicker.bundle.children[1].text,'VLESS 1')
+assert.equal(render(appProfile).incyHint.hidden,true)
 const copied=[],requested=[]
 const appsPage=render(appCard,async (href,options)=>{
   requested.push(href)

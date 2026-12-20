@@ -299,6 +299,10 @@ def configure():
         return
     p.require(1 <= number <= len(choices), "Нет такого пункта")
     label, flag = choices[number - 1]
+    if flag == "title" and az_prompt.interactive():
+        from az_console_protocols import subscription_hint
+        if hint := subscription_hint(current):
+            print(hint, file=sys.stderr)
     if flag == "transports":
         cmd.extend(transports(current))
     else:

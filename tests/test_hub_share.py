@@ -93,22 +93,22 @@ class Grants(unittest.TestCase):
             self.assertNotIn("https://", out.getvalue())
             self.assertNotIn("PrivateKey", out.getvalue())
 
-        perform(delivery.page, "1 2 0")
+        perform(delivery.page, "1 1 2 0 0")
         self.assertFalse(self.call("show")["shared"])
-        perform(delivery.page, "1 2 1 0")
+        perform(delivery.page, "1 1 2 1 0")
         address = self.call("link")["url"]
         token = address.split("/")[-1]
         resolve = lambda value: share.resolve(self.root, value, standalone=True)
         self.assertTrue(resolve(token))
-        perform(delivery.page, "2 1 2 1 1 0")
+        perform(delivery.page, "2 2 1 1 0")
         self.assertEqual(self.call("link")["url"], address)
-        perform(delivery.page, "2 1 2 2 1 0")
+        perform(delivery.page, "2 2 2 1 0")
         self.assertIsNone(resolve(token))
         new = self.call("link")["url"].split("/")[-1]
         self.assertTrue(resolve(new))
-        perform(delivery.policy, "2 3 0")
+        perform(delivery.page, "4 1 2 3 0 0 0")
         self.assertTrue(resolve(new))
-        perform(delivery.policy, "2 3 1")
+        perform(delivery.page, "4 1 2 3 1 0 0")
         self.assertIsNone(resolve(new))
         perform(files.local_file, "1 1 0")
         path, = (self.root / "root").glob("az-hub-*/*.conf")
@@ -118,8 +118,107 @@ class Grants(unittest.TestCase):
         self.assertIsNone(resolve(new))
         with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="8 3 1 0".split()):
             ui.card_menu(self.root, self.id)
+        self.assertIn("Страница подключения", out.getvalue())
         self.assertIn("Ссылка отозвана", out.getvalue())
         self.assertFalse(self.call("show")["shared"])
+
+    def test_console_page_creates_after_restoring_disabled_apps_and_profile_returns(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        import contextlib
+        import io
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        ref = self.call("show")["profiles"][0]["ref"]
+        self.apply("wg-policy", ref + "::off")
+        self.assertFalse(self.call("options")["options"])
+        # Back out of the editor once, reopen it, allow WG + downloads and create
+        # a page without leaving the connection page menu.
+        with (contextlib.redirect_stdout(io.StringIO()) as out,
+              patch("builtins.input", side_effect="2 1 0 1 1 2 3 1 0 1 1 2 1 0".split())):
+            self.assertEqual(delivery.page(self.root, self.call("show")), "Страница сохранена.")
+        address = self.call("link")["url"]
+        token = address.rsplit("/", 1)[1]
+        self.assertTrue(share.resolve(self.root, token, standalone=True))
+        self.assertNotIn(token, out.getvalue())
+        self.assertIn("Права выдачи сохранены", out.getvalue())
+        # The profile shortcut edits the same policy. Reopening it must use the
+        # new revision and return to the profile, not to the connection page.
+        card = self.call("show")
+        with (contextlib.redirect_stdout(io.StringIO()) as out,
+              patch("builtins.input", side_effect="2 2 3 1 2 0 0".split())):
+            files.profile(self.root, card, card["profiles"][0], "WG", "")
+        self.assertEqual(out.getvalue().count("Приложения на странице подключения"), 3)
+        self.assertNotIn("Карточка изменилась", out.getvalue())
+        self.assertFalse(self.call("wg-policy", ref)["conf"])
+        self.assertIsNone(share.resolve(self.root, token, standalone=True))
+        self.assertEqual(self.call("link")["url"], address)
+
+    def test_console_old_awg_grant_expands_only_on_confirmed_sync(self):
+        import az_console_delivery as delivery
+        import contextlib
+        import io
+        token, _, conf = self.legacy_awg_page()
+        original = conf.read_bytes()
+        address = self.call("link")["url"]
+
+        def bundle():
+            self.assertEqual(self.call("link")["url"], address)
+            item, = json.loads(share.resolve(self.root, token, standalone=True)[1])["bundles"]
+            return item
+
+        def perform(keys):
+            with (contextlib.redirect_stdout(io.StringIO()) as out,
+                  patch("client_testa.new_initial", return_value=b"packet"),
+                  patch("builtins.input", side_effect=keys.split())):
+                delivery.page(self.root, self.call("show"))
+            self.assertNotIn(token, out.getvalue())
+            self.assertNotIn("PrivateKey", out.getvalue())
+            return out.getvalue()
+
+        options = self.call("options")
+        self.assertTrue(options["retain_grants"])
+        self.assertTrue(options["sync_apps"])
+        self.assertFalse(options["shared_incy_awg"])
+        self.assertNotIn("file", bundle())
+        # A plain save must not silently expand the original AmneziaVPN grant.
+        output = perform("2 2 1 1 0")
+        self.assertNotIn("Приложения AWG для этой ссылки", output)
+        self.assertIn("AmneziaVPN", output)
+        self.assertNotIn("file", bundle())
+        self.assertIn("Обновить права ссылки", perform("4 2 0 0 0"))
+        self.assertNotIn("file", bundle())
+        self.assertTrue(self.call("options")["sync_apps"])
+        output = perform("4 2 1 0 0")
+        self.assertIn("Права ссылки обновлены", output)
+        self.assertIn("file", bundle())
+        self.assertFalse(self.call("options")["sync_apps"])
+        self.assertNotIn("Обновить права ссылки", perform("4 0 0"))
+        self.assertEqual(conf.read_bytes(), original)
+
+    def test_optional_link_limit_and_disjoint_rule_need_explicit_sync(self):
+        token, _, _ = self.legacy_awg_page()
+        options = self.call("options")
+        key, = options["selected"]
+        row, = [r for r in self.call("show")["profiles"] if r.get("wg_delivery")]
+        before = self.call("wg-policy", row["ref"])
+        with self.assertRaises(ValueError):
+            self.call("share",key+":only-awg")
+        self.apply("share-keep",key+":both")
+        self.assertEqual(self.call("options")["restrict_apps"], ["amnezia", "awg"])
+        self.apply("share-keep",key+":only-amnezia")
+        self.assertEqual(self.call("options")["restrict_apps"], [])
+        self.assertEqual(self.call("wg-policy",row["ref"])["apps"],before["apps"])
+        self.apply("wg-policy",row["ref"]+":awg:on")
+        opts = self.call("options")
+        self.assertFalse(opts["selected"])
+        self.assertTrue(opts["sync_apps"])
+        self.assertEqual(opts["sync_selection"], [key])
+        self.assertIsNone(share.resolve(self.root, token, standalone=True))
+        with self.assertRaises(ValueError):
+            self.call("share", key+":retain")
+        self.apply("share-keep",key+":both")
+        self.assertTrue(self.call("options")["shared_incy_awg"])
+        self.assertTrue(self.call("link")["url"].endswith(token))
 
     def test_console_stale_selection_and_changed_key(self):
         import az_console_delivery as delivery
@@ -285,6 +384,8 @@ class Grants(unittest.TestCase):
             self.assertEqual([s for s in opts["visible"] if "VLESS" in s],
                              ["alex · VLESS · " + share.MODES[other]])
             self.assertFalse(any("+" in s for s in opts["options"].values()))
+            self.assertEqual([opts["options"][k] for k in opts["selected"] if "VLESS" in opts["options"][k]],
+                             ["alex · VLESS · " + share.MODES[other]])
             self.assertEqual(len(opts["visible"]), len(page["bundles"]))
             vl, = [b for b in page["bundles"] if "choices" in b]
             self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
@@ -709,7 +810,10 @@ class Grants(unittest.TestCase):
         item, = hub.load(self.root / hub.STORE)[self.id]["share"]["items"]
         self.assertIsNone(get(item["file"]))
         original_page = token
-        ids = self.call("options")["awg_options"]
+        opts = self.call("options")
+        self.assertEqual(opts["awg_apps"], "amnezia")
+        self.assertFalse(opts["shared_incy_awg"])
+        ids = opts["awg_options"]
         for app in ("amnezia","awg"):
             option = ",".join(ids) + ":" + app
             with patch("client_testa.new_initial",return_value=b"packet"):

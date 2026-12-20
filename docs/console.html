@@ -189,6 +189,20 @@ function modes(){
   });
   show('Режимы доступа · Анна',hint,rows,()=>card(3));
 }
+function connectionPage(){
+  const visible=!stopped()&&account.az;
+  const hint=visible?'VLESS · AntiZapret · Happ\nAmneziaWG 3.1 · AntiZapret · '+
+    (account.incy?'AmneziaWG, AmneziaVPN\nINCY · VLESS и AWG в одной подписке':'AmneziaVPN\nINCY · пока только VLESS. Можно добавить AWG в ту же подписку.'):
+    'Сейчас на странице нет доступных подключений.';
+  const apps=()=>show('Приложения · Анна','Эти настройки действуют и в разделе «Протоколы».',
+    protocols.filter(p=>p!=='OpenVPN').map(p=>[p]),connectionPage,0,'К странице');
+  const rows=[['Ссылка и QR'],['Изменить подключения'],['Отозвать ссылку'],['Приложения',apps]];
+  if(visible&&!account.incy)rows.push(['Подключить INCY',()=>show('Подключить INCY · Анна',
+    'AmneziaWG 3.1 · AntiZapret\nВ профиле и по прежней ссылке откроются AmneziaWG, скачивание .conf и QR.\n'+
+    'Доступ получат все, у кого есть ссылка. Если выдача файла в /my уже разрешена, он появится и там.\nКлючи и адрес страницы останутся прежними.',
+    [['Подтвердить',()=>{account.incy=true;connectionPage()}]],connectionPage,0,'Отмена')]);
+  show('Страница подключения · Анна',hint,rows,()=>card(9),4,'К карточке');
+}
 function card(index=1){
   const limit=account.slow&&exhausted()?'до '+account.slow+' Мбит/с':speed();
   show('Анна',status()+(stopped()||!account.az&&!account.vpn?'   ○ Офлайн':'   ● Онлайн')+'\nСрок   '+expiry()+'\nКвота   '+quota()+
@@ -197,7 +211,7 @@ function card(index=1){
     ['Устройства · 2',()=>info('Устройства · Анна','Телефон · VLESS\nНоутбук · AmneziaWG 3.1',()=>card(2))],
     ['Режимы доступа',modes],['Доступ и срок',access],['Общая квота',budget],['Скорость',rates],
     ['Статистика',()=>info('Статистика · Анна','VLESS · 23 ГБ\nAmneziaWG 3.1 · 10 ГБ\nOpenVPN · 4 ГБ\nWireGuard / AWG 1.5 · 1 ГБ\nAmneziaWG 2.0 · 0 Б',()=>card(7))],
-    ['Описание'],['Протоколы страницы подключения'],['Объединить'],['Отделить профиль'],['Обновить',()=>card(12)]
+    ['Описание'],['Страница подключения',connectionPage],['Объединить'],['Отделить профиль'],['Обновить',()=>card(12)]
   ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{
@@ -219,7 +233,7 @@ document.addEventListener('keydown',e=>{
   }else return;
   e.preventDefault();
 });
-function reset(){account={quota:100,used:38,days:30,speed:10,paused:false,slow:0,az:true,vpn:true};home()}
+function reset(){account={quota:100,used:38,days:30,speed:10,paused:false,slow:0,az:true,vpn:true,incy:false};home()}
 $('reset').onclick=reset;
 reset();
 </script>

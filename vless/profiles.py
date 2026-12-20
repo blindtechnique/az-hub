@@ -86,8 +86,12 @@ def transports(u):
     return defaults
 
 
+def title_name(c):
+    return c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
+
+
 def titles(c, *, xhttp=False, tls=False, client=""):
-    name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
+    name = title_name(c)
 
     def fit(suffix):
         limit = 25 - len(suffix)

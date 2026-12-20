@@ -317,7 +317,7 @@ def card_actions(card, *, page_available, speed_action=None):
         if menu_enabled():
             rows.append([("💬 Telegram", "hub:tg:" + key)])
     if page_available or card.get("shared"):
-        rows.append([("🔗 Протоколы страницы подключения", "hub:sharing:" + key)])
+        rows.append([("🔗 Страница подключения", "hub:sharing:" + key)])
     if card["public"] or card["description"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
         rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
                      ("Показать на странице", "hub:publish:" + key)])

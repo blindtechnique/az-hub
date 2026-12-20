@@ -29,7 +29,7 @@ KEY = "[0-9a-f]{20}"
 PAGE_ARGS = {
     "options": "", "link": "", "unshare": "", "publish": "", "hide": "",
     "describe": r"[\s\S]{0,400}",
-    "share": KEY + "(?:," + KEY + "){0,31}(?::(?:both|awg|amnezia))?",
+    "share": KEY + "(?:," + KEY + "){0,31}(?::(?:both|(?:only-)?(?:awg|amnezia)|retain|incy))?",
     "wg-policy": KEY + "(?::(?:(?:wg|awg|amnezia)(?:,(?:wg|awg|amnezia)){0,2})?:(?:on|off))?",
 }
 PAGE_ARGS["share-keep"] = PAGE_ARGS["share"]
@@ -411,6 +411,8 @@ def public_reply(root: Path, raw: bytes) -> Payload:
             "Приложение отключено в настройках выдачи профиля", "План изменился. Проверьте его заново",
             "Общая ссылка уже отключена", "Выдача новых страниц отключена", "Сначала создайте страницу",
             "Нет действующей страницы по этому адресу. Создайте новую ссылку.",
+            "Откройте страницу заново и проверьте доступность INCY.",
+            "Приложения профиля и ссылки не совпадают. Проверьте раздел «Приложения».",
         }:
             return dict(error="validation", message=str(exc))
         raise

@@ -139,6 +139,23 @@ class Inventory(unittest.TestCase):
                 self.assertTrue(all(entry.args[0] == "options" for entry in call.await_args_list))
         asyncio.run(exercise())
 
+    def test_published_selection_does_not_override_another_administrator(self):
+        opts = dict(shared=True, current=[], visible=[], options={"a":"x", "b":"x", "c":"z"},
+                    selected=["a", "missing"], vless_groups=[["a","b"]], selection_revision="r1")
+        self.assertEqual(bot.client_sharing.page_selection(opts, ["a", "b", "c"]), ["a", "c"])
+
+        async def exercise():
+            with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(return_value=opts)) as call,
+                  patch.object(bot, "show", AsyncMock()) as show):
+                buttons, data, click, _ = self.navigation(show)
+                await click("hub:choose:id")
+                self.assertEqual(data["share_selection"][1], ["a"])
+                opts.update(selection_revision="r2", selected=["c"])
+                self.assertIn("Профили изменились", await click(buttons["Проверить выбор · 1"]))
+                self.assertTrue(all(entry.args[0] == "options" for entry in call.await_args_list))
+        asyncio.run(exercise())
+
     def test_shared_page_selection_and_delivery(self):
         async def exercise():
             state = AsyncMock()
@@ -221,6 +238,58 @@ class Inventory(unittest.TestCase):
                               [b.text for row in show.await_args.args[2].inline_keyboard for b in row])
         asyncio.run(exercise())
 
+    def test_page_incy_shortcut_and_profile_settings_navigation(self):
+        import test_incy
+        lab = test_incy.Incy()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        lab.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        lab.put("etc/antizapret-vless/active.json", json.dumps({"boot":test_incy.feed.boot_id()}))
+        lab.user.update(page_apps=["happ"], page_json=False)
+        lab.build()
+        key = lab.lab.id
+        url = lab.lab.issue(lab.awg+","+lab.az+":amnezia")
+        ref = next(r["ref"] for r in lab.call("show")["profiles"] if r.get("wg_delivery"))
+        lab.apply("wg-policy",ref+":amnezia:on")
+        before = (lab.root / hub.STORE).read_bytes()
+
+        async def exercise():
+            with (patch.object(bot, "hub_script", return_value=Path(__file__)),
+                  patch.object(bot, "hub_call", AsyncMock(side_effect=lambda *a: hub.request(lab.root, *a))),
+                  patch.object(bot, "show", AsyncMock()) as show,
+                  patch.object(bot, "vl_call", AsyncMock(return_value={
+                      "alex":dict(page_policy=(["happ"],False), native_apps=True, hwid=False)}))):
+                buttons, data, click, _ = self.navigation(show)
+                await click("hub:sharing:"+key)
+                shortcut = buttons["Подключить INCY"]
+                self.assertLessEqual(len(shortcut.encode()),64)
+                await click(buttons["📱 Приложения"])
+                await click(next(v for k,v in buttons.items() if "VLESS" in k))
+                self.assertEqual(buttons["⬅️ Назад"], "hub:apps:"+key)
+                await click(buttons["▫️ Скачивание JSON"])
+                self.assertEqual(buttons["⬅️ Назад"], "hub:apps:"+key)
+                await click(buttons["⬅️ Назад"])
+                await click(buttons["⬅️ Назад"])
+                text = await click(shortcut)
+                self.assertIn(".conf", text)
+                self.assertIn("/my", text)
+                self.assertNotIn("Полный VPN", text)
+                cancelled = buttons["Подтвердить в течение 2 минут"]
+                await click(buttons["⬅️ Назад"])
+                await click(cancelled)
+                self.assertEqual((lab.root / hub.STORE).read_bytes(), before)
+                await click(shortcut)
+                apply = buttons["Подтвердить в течение 2 минут"]
+                text = await click(apply)
+                self.assertIn("VLESS и AWG", text)
+                self.assertNotIn("Подключить INCY", buttons)
+                self.assertTrue(lab.call("link")["url"].endswith(url))
+                original = (lab.root / hub.STORE).read_bytes()
+                await click(apply)
+                await click(shortcut)
+                self.assertEqual((lab.root / hub.STORE).read_bytes(), original)
+        asyncio.run(exercise())
+
     def test_page_menu_merged_card_missing_peer_and_capped_awg_link(self):
         import test_hub_share
         fixture = test_hub_share.Grants()
@@ -267,15 +336,22 @@ class Inventory(unittest.TestCase):
                     return {b.text: b.callback_data for row in rows for b in row}
 
                 buttons = await click("sharing:" + key)
-                buttons = await click(buttons["Выбрать протоколы для страницы"])
+                self.assertIn("Что видит клиент", display.await_args.args[1])
+                buttons = await click(buttons["📱 Приложения"])
+                self.assertEqual(buttons["⬅️ Назад"], "hub:sharing:" + key)
+                buttons = await click(next(v for v in buttons.values() if v.endswith(ref[:20])))
+                self.assertEqual(buttons["⬅️ Назад"], "hub:apps:" + key)
+                buttons = await click(buttons["⬅️ Назад"])
+                buttons = await click(buttons["⬅️ Назад"])
+                buttons = await click(buttons["Изменить подключения"])
                 self.assertEqual(buttons["⬅️ Назад"], "hub:sharing:" + key)
                 self.assertEqual(sum(v.startswith("hub:toggle:") for v in buttons.values()), 2)
                 self.assertFalse(any("Полный VPN" in label for label in buttons))
-                buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
-                self.assertIn("для этой ссылки", display.await_args.args[1])
-                buttons = await click(next(v for v in buttons.values() if v.endswith(":amnezia")))
-                self.assertIn("для роутера", display.await_args.args[1])
-                buttons = await click(next(v for v in buttons.values() if v.endswith(":both")))
+                self.assertEqual(sum(label.startswith("☑ ") for label in buttons), 2)
+                self.assertIn("INCY", display.await_args.args[1])
+                self.assertTrue(fixture.call("link")["url"].endswith(token))
+                buttons = await click(next(v for label, v in buttons.items() if "WireGuard" in label))
+                self.assertFalse(any(action.startswith("hub:awgapps:") for action in buttons.values()))
                 buttons = await click(buttons["Проверить выбор · 1"])
                 self.assertIn("🔗 Сохранить прежнюю ссылку", buttons)
                 buttons = await click(buttons["🔄 Создать новую ссылку"])
@@ -306,13 +382,14 @@ class Inventory(unittest.TestCase):
                 self.assertIsNotNone(resolve(wg_file))
                 self.assertEqual(conf.read_text(), raw)
                 buttons = await click("choose:" + key)
-                buttons = await click(next(v for label, v in buttons.items() if "AWG 3.1" in label))
-                # Only one representation remains. Name it without a redundant picker.
-                self.assertIn("Приложения AWG · AmneziaVPN", display.await_args.args[1])
-                self.assertNotIn("AmneziaWG", display.await_args.args[1])
+                buttons = await click(next(v for label, v in buttons.items() if "WireGuard" in label))
+                # Only one representation remains. Show it in the final preview.
+                self.assertIn("Для AWG нужны AmneziaWG и выдача .conf", display.await_args.args[1])
                 self.assertFalse(any(action.startswith("hub:awgapps:") for action in buttons.values()))
                 buttons = await click(buttons["Проверить выбор · 1"])
                 buttons = await click(buttons["🔗 Сохранить прежнюю ссылку"])
+                self.assertIn("AmneziaVPN", display.await_args.args[1])
+                self.assertTrue(data["hub_pending"][4].endswith(":retain"))
                 self.assertIn("Все, у кого есть прежняя ссылка", display.await_args.args[1])
                 with patch.object(bot.vless_delivery, "send_link", AsyncMock()) as send, \
                      patch.object(bot.vless_delivery, "finish_delivery", AsyncMock()):
