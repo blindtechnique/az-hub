@@ -62,6 +62,7 @@ run_cc() {  # run_cc <строки прежнего state или ""> <CLI_PRESET
         set -euo pipefail
         CLI_TRAILERS="" CLI_COOKIES="" CLI_MTU3="" RESERVED_PORTS=""
         REPO_DIR="$PWD"
+        DATA_DIR="$WORK"
         STATE="$st"
         RECONFIGURE="$rec"
         NO_BOT=1                       # бот в этом тесте не участвует

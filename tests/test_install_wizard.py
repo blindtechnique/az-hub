@@ -266,7 +266,14 @@ else:
 report_stage() { :; }
 report_start() { :; }
 configure_endpoints() { :; }
-setup_stats() { :; }
+setup_stats() {
+    # Keep the actual data switch, but do not touch packages or systemd.
+    DATA_DIR="$(python3 -B -c 'import sys; from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import az_paths
+print(az_paths.activate(Path(sys.argv[2])))' "$REPO_DIR/overlay/bin" "$DEST")"
+    STATE="$DATA_DIR/install-state.env"
+}
 setup_bot() { test -n "$CLI_BOT_TOKEN" || test -n "$(bot_prev AWG_BOT_TOKEN)"; }
 after_first_awg() { echo "next $1" >> "$TRACE"; }
 main
@@ -279,6 +286,8 @@ main
         self.assertNotIn(token, out)
         self.assertNotIn(key, out)
         self.assertFalse(self.state.exists())
+        saved = self.root / "var/lib/az-hub/state/install-state.env"
+        self.assertFalse(saved.exists())
         self.assertEqual(checkpoint.read_bytes(), before)
         self.assertEqual(first_trace, ["1 --awg 3 --disable-cookies off --preset medium --template web "
                                        "--fp firefox --mtu 1280 --host local.example --preset3 high --template3 dns"])
@@ -288,8 +297,9 @@ main
         out, trace = self.terminal("1\n")
         self.assertNotIn("@BotFather", out)
         self.assertEqual(trace, first_trace + ["next 1"])
-        self.assertEqual(self.state.read_bytes(), draft.read_bytes())
-        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(saved.read_bytes(), draft.read_bytes())
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertFalse(checkpoint.exists())
         self.assertEqual(original, {p: p.read_bytes() for p in original})
 

@@ -266,23 +266,33 @@ class PageSetup(unittest.TestCase):
         for mode in ("off", "on", "keep", "only", "tls-only"):
             check(mode)
 
+    def standalone_install(self, stack, root):
+        # Exercise the real lock and state migration without using the host's
+        # installation. Only the CLI entry check should see a simulated root.
+        stack.enter_context(patch.multiple(p, POLICY=root/"page.json", BASE=root/"base",
+                                           TOOLS=root/"opt/antizapret-awg", UNITS=root/"units"))
+        stack.enter_context(patch.multiple(p.management, LOCK=root/"awg.lock", AWG=root/"services.env"))
+        stack.enter_context(patch.object(p.page_style, "CONFIG", root/"appearance.json"))
+        stack.enter_context(patch.object(p.https, "SITE", root/"site.conf"))
+        stack.enter_context(patch.object(p, "os", wraps=p.os)).geteuid.return_value = 0
+        stack.enter_context(patch.object(p.sp, "run")).return_value.returncode = 0
+        p.BASE.write_text("https://test.example:8443/az")
+        return stack.enter_context(patch.object(p, "deploy"))
+
     def test_first_default_and_decline_are_persistent(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
-            policy = Path(folder)/"page.json"
-            marker = Path(folder)/"base"
-            marker.write_text("https://test.example:8443/az")
-            stack.enter_context(patch.multiple(p,POLICY=policy,BASE=marker))
-            stack.enter_context(patch.object(p.os,"geteuid",return_value=0))
+            root = Path(folder)
+            deploy = self.standalone_install(stack, root)
             stack.enter_context(patch.object(sys,"argv",["page","--first"]))
-            stack.enter_context(patch.object(p.sp,"run",return_value=type("Result",(),{"returncode":0})()))
-            deploy = stack.enter_context(patch.object(p,"deploy"))
             with patch("builtins.input",return_value=""), patch.object(p,"public_home",side_effect=ValueError("occupied")) as home:
                 p.main()
                 home.assert_called_once()
+            self.assertTrue((root/"awg.lock").is_file())
+            self.assertEqual(p.az_paths.data(p.TOOLS), root/"var/lib/az-hub/state")
             deploy.assert_called_once_with(dict(enabled=True,managed=True,base="https://test.example:8443/connect"))
             with patch("builtins.input",return_value="нет"):
                 p.main()
-            self.assertFalse(json.loads(policy.read_bytes())["enabled"])
+            self.assertFalse(json.loads(p.POLICY.read_bytes())["enabled"])
             p.main()
             self.assertEqual(deploy.call_count,1)
 
@@ -290,19 +300,13 @@ class PageSetup(unittest.TestCase):
         for skip, existing in [(False, False), (True, False), (False, True)]:
             with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
                 root = Path(folder)
-                base = root / "base"
-                base.write_text("https://test.example:8443/az")
-                page = root / "page.json"
+                self.standalone_install(stack, root)
                 if existing:
-                    page.write_text(json.dumps(dict(enabled=True, managed=True, base="https://test.example:8443/connect")))
-                stack.enter_context(patch.multiple(p, POLICY=page, BASE=base))
-                stack.enter_context(patch.object(p.page_style, "CONFIG", root / "appearance.json"))
-                stack.enter_context(patch.object(p.os, "geteuid", return_value=0))
+                    p.POLICY.write_text(json.dumps(dict(enabled=True, managed=True, base="https://test.example:8443/connect")))
                 stack.enter_context(patch.object(sys, "argv", ["page", "--yes"] + (["--no-home"] if skip else [])))
-                stack.enter_context(patch.object(p.sp, "run"))
-                stack.enter_context(patch.object(p, "deploy"))
                 home = stack.enter_context(patch.object(p, "set_home"))
                 p.main()
+                self.assertEqual(p.az_paths.data(p.TOOLS), root/"var/lib/az-hub/state")
                 if skip or existing:
                     home.assert_not_called()
                 else:

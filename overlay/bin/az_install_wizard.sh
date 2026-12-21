@@ -115,7 +115,6 @@ install_plan() {
 }
 
 pending_choices() {
-    FINAL_STATE="$STATE"
     PENDING_STATE="$(mktemp /run/az-hub-install.XXXXXXXX)" || return 2
     trap 'rm -f -- "$PENDING_STATE"' EXIT
     STATE="$PENDING_STATE"
@@ -188,9 +187,11 @@ collect_choices() {
 
 publish_choices() {
     [ -n "${PENDING_STATE:-}" ] || return 0
-    install_plan publish "$FINAL_STATE" "$PENDING_STATE" || return 2
+    # First install and resume can migrate the data directory after drafting.
+    local target="$DATA_DIR/install-state.env"
+    install_plan publish "$target" "$PENDING_STATE" || return 2
     rm -f -- "$PENDING_STATE"
     if [ -z "${AZ_HUB_INSTALL_LOG:-}" ]; then trap - EXIT; fi
     PENDING_STATE=""
-    STATE="$FINAL_STATE"
+    STATE="$target"
 }

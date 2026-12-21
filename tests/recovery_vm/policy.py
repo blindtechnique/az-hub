@@ -80,6 +80,9 @@ def main(stage):
     stale = [p.name for p in HUB.iterdir() if az_paths.managed(p.name) or p.name.startswith('.before-restore-')]
     assert not stale, ('Mutable files in the application directory', stale)
     if stage == 'setup':
+        settings = STATE / 'install-state.env'
+        assert settings.is_file() and not settings.is_symlink() and settings.stat().st_size > 0
+        assert settings.stat().st_mode & 0o777 == 0o600
         setup()
         return
     data = snapshot()

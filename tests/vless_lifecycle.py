@@ -2,6 +2,7 @@
 Only the service manager is simulated. No host mounts are writable.
 """
 import base64
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -11,7 +12,9 @@ import subprocess
 import shutil
 import socket
 import sqlite3
+import sys
 import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 SYSTEMCTL = r"""#!/bin/bash
@@ -541,6 +544,8 @@ def exercise(tmp, ips, sessions, app_dns):
                     writer = Path("/opt/antizapret-awg/awg_stats.py")
                     writer.parent.mkdir(exist_ok=True)
                     sources = root / "overlay/bin"
+                    with patch.object(sys, "path", [str(sources), *sys.path]):
+                        import az_paths
                     writers = [writer, *(writer.parent / p.name for p in sources.glob("awg_stats_*.py"))]
                     assert not any(os.path.lexists(path) for path in writers)
                     for path in writers:
@@ -548,7 +553,10 @@ def exercise(tmp, ips, sessions, app_dns):
 
                     # The installed wrapper must forward stdin. Ignore mismatched credentials.
                     run(ctl, "stats", "--record")
-                    with sqlite3.connect(writer.parent / "stats.db") as db:
+                    # Managed TLS can already have moved state out of the code directory.
+                    # A missing writer database must never create a second, empty one.
+                    stats_uri = (az_paths.data(writer.parent) / "stats.db").as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(stats_uri, uri=True)) as db:
                         who, uid = db.execute("SELECT name,identity FROM vless_clients WHERE active=1 LIMIT 1").fetchone()
                     def observe(identity):
                         return json.loads(subprocess.check_output([ctl, "observe"], text=True,
@@ -557,7 +565,7 @@ def exercise(tmp, ips, sessions, app_dns):
 
                     def history():
                         run(ctl, "stats", "--record")
-                        with sqlite3.connect(writer.parent / "stats.db") as db:
+                        with closing(sqlite3.connect(stats_uri, uri=True)) as db:
                             return dict(db.execute(
                                 "SELECT mode, sum(up+down) FROM vless_daily JOIN vless_clients USING(identity) "
                                 "WHERE name='Bob' GROUP BY mode"))

@@ -1262,10 +1262,12 @@ for name in backup.page_style.SITES:
             self.cli(self.a, "restore", self.file, "--apply")
 
     def test_bot_backup_for_all_admins_in_private_only(self):
-        path = "/var/backups/az-hub/hub-example.tar.gz.enc"
-        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, path, "")),
+        path = self.root / "hub-example.tar.gz.enc"
+        path.write_bytes(backup_restore.core.MAGIC)
+        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, str(path), "")),
                             component_bundle=lambda: Path(__file__), standalone_vless=lambda: False), \
-                patch.object(backup_restore, "kb", lambda rows: rows), \
+                patch.multiple(backup_restore, kb=lambda rows: rows, HUB_ARCHIVES=path.parent), \
+                patch.object(bot.bot_updates, "UPDATE_ROOT", self.a.code), \
                 patch.multiple(bot, ADMINS={42, 99}, OWNER=99):
             def callback(sender, chat, kind="private"):
                 message = SimpleNamespace(chat=SimpleNamespace(id=chat, type=kind))
@@ -1278,12 +1280,11 @@ for name in backup.page_style.SITES:
                     self.assertTrue(bot.requires_manager(action))
                     self.assertEqual(action in str(bot.archives.show.await_args.args[2]), uid == 99)
                 self.assertIn("archive:send", str(bot.archives.show.await_args.args[2]))
-                with patch.object(Path, "is_file", return_value=True), patch.object(backup_restore.core, "sealed", return_value=True):
-                    asyncio.run(bot.archives.archive_menu(event, "archive:create"))
+                asyncio.run(bot.archives.archive_menu(event, "archive:create"))
                 if uid == 42:
                     bot.archives.run.assert_not_called()
                     continue
-                self.assertIn(path, bot.archives.show.await_args.args[1])
+                self.assertIn(str(path), bot.archives.show.await_args.args[1])
                 self.assertEqual(bot.archives.run.call_args.args[0][-2:], ["hub-backup", "backup"])
             self.assertEqual(bot.archives.run.call_count, 1)
             bot.archives.run.return_value = (1, "", "private")
