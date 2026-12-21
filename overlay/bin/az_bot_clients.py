@@ -16,7 +16,7 @@ import az_bot_files
 import az_clients as registry
 import az_paths
 import az_share
-from az_bot_components import telegram_store
+from az_bot_components import manager, telegram_store
 from az_bot_reader import CODE, Payload, fields, grant
 
 TTL = 15 * 60
@@ -24,7 +24,7 @@ TAG = re.compile("[0-9a-f]{20}")
 INVITE = re.compile("[A-Za-z0-9_-]{32}")
 SETTINGS = {"settings", "enable", "disable", "intake-on", "intake-off"}
 ADMIN = SETTINGS | {"status", "invite", "approve", "cancel", "unlink", "allow", "deny", "grants", "grant",
-                    "hwid-on", "hwid-off"}
+                    "hwid-on", "hwid-off", "follow", "unfollow", "approve-follow"}
 READS = {"mine", "card", "page", "files", "file", "devices", "mt"}
 
 
@@ -174,6 +174,27 @@ def page_id(root: Path, group: Payload) -> str:
     return registry.fingerprint(base, share)
 
 
+def card_marker(bot: int, uid: int, handle: str, client_id: str, enabled: bool) -> str:
+    # A previous worker recognises only the exact 64-hex digest of an issued
+    # page. On downgrade neither marker can be mistaken for such a grant.
+    state = "follow" if enabled else "off"
+    return state + ":" + registry.fingerprint("telegram-card-v1", state, bot, uid, handle, client_id)
+
+
+def access_mode(row: sqlite3.Row | Payload, client_id: str) -> str:
+    value = row["page"]
+    if value == "" or (isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)):
+        return "legacy"
+    for enabled in (True, False):
+        if value == card_marker(row["bot"], row["uid"], row["handle"], client_id, enabled):
+            return "follow" if enabled else "off"
+    return "invalid"
+
+
+def _card_page(group: Payload, page: str) -> bool:
+    return bool(page and group["share"].get("follows_card") is True)
+
+
 def active(row: sqlite3.Row | None, group: Payload) -> bool:
     # The random anchor survives normal policy and device edits. Merge, split,
     # forget and deletion rebuild the group without inheriting the old grant.
@@ -205,17 +226,21 @@ def projection(root: Path, card: Payload, group: Payload, inventory: Payload,
                 page=shared and not registry.closed(group))
 
 
-def _proxy(root: Path, row: sqlite3.Row, card: Payload, epoch: str, expected: str) -> Payload:
+def _proxy(root: Path, row: sqlite3.Row, card: Payload, epoch: str, expected: str,
+           *, follows_card: bool = False) -> Payload:
     """Keep the live binding and the actual proxy URL out of the card and callback."""
     try:
         import az_mt_delivery
-        token = (az_mt_delivery.shared(root, row["card"], "menu", anchor=row["handle"])
+        scope: Payload = {"anchor": row["handle"]}
+        if follows_card:
+            scope["follows_card"] = True
+        token = (az_mt_delivery.shared(root, row["card"], "menu", **scope)
                  if not registry.closed(card) and not card.get("missing") else "")
         button = registry.fingerprint(epoch, row["uid"], row["handle"], row["revision"], token)[:20]
         if not expected:
             return {"mtproxy": button} if token else {}
         require(token and secrets.compare_digest(expected, button))
-        data = az_mt_delivery.deliver(root, row["card"], "menu", token, anchor=row["handle"])
+        data = az_mt_delivery.deliver(root, row["card"], "menu", token, **scope)
     except (ImportError, AttributeError, OSError, ValueError):
         if expected:
             raise PermissionError from None
@@ -239,7 +264,7 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         return {"cards": []}
     quotas: Payload = {}
     inventory = registry.inspect(root, quota_state=quotas, with_peer_keys=op in ("card", "page"))
-    view = registry.cards(inventory, groups)
+    view = registry.cards(inventory, groups, only=owned[0]["card"] if len(owned) == 1 else None)
     owned = [r for r in owned if view.get(r["card"], {}).get("profiles")]
     if op == "mine":
         cards = [{"name": view[r["card"]]["name"], "handle": r["handle"]} for r in owned]
@@ -253,11 +278,18 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
     if op == "devices":
         import az_bot_hwid
         return az_bot_hwid.devices(root, db, row, epoch, card, group, inventory, quotas)
+    mode = access_mode(row, card["client_id"])
+    follows = mode == "follow"
+    available = mode == "legacy" or (follows and not card.get("missing"))
     if op in ("files", "file"):
-        return az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch, file)
+        require(available)
+        return az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch, file,
+                                     follows_card=follows)
     if op == "mt":
-        return _proxy(root, row, card, epoch, file)
-    shared = bool(row["page"] and row["page"] == page_id(root, group))
+        require(available)
+        return _proxy(root, row, card, epoch, file, follows_card=follows)
+    page = page_id(root, group) if available and row["page"] else ""
+    shared = _card_page(group, page) if follows else bool(page and row["page"] == page)
     if shared:
         # A retained grant may currently have no permitted connections. Check the
         # same live profiles on the card and the button without a second scan.
@@ -274,9 +306,11 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         result = dict(url=url)
     else:
         result = projection(root, card, group, inventory, quotas, key, shared)
-        result.update(_proxy(root, row, card, epoch, ""))
-        if az_bot_files.saved(db, key):
-            permitted = az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch)
+        if available:
+            result.update(_proxy(root, row, card, epoch, "", follows_card=follows))
+        if available and (follows or az_bot_files.saved(db, key)):
+            permitted = az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch,
+                                              follows_card=follows)
             result["downloads"] = bool(permitted["files"])
     result["stamp"] = registry.fingerprint(epoch, uid, key, row["revision"], card["revision"], shared,
                                            result.get("url"), result.get("downloads"), result.get("mtproxy"))
@@ -298,18 +332,86 @@ def pending(db: sqlite3.Connection, root: Path, bot: int, key: str, card: Payloa
     return row
 
 
-def bind(root: Path, db: sqlite3.Connection, bot: int, target: int, groups: Payload, card: Payload) -> str:
+def bind(root: Path, db: sqlite3.Connection, bot: int, target: int, groups: Payload, card: Payload,
+         *, follow: bool = False) -> str:
     """Caller holds the registry writer locks and verified the ID and exact profiles."""
     handle, key = secrets.token_hex(10), card["id"]
     db.execute("DELETE FROM client_files WHERE handle IN (SELECT handle FROM bindings WHERE bot=? AND card=?)",
                (bot, key))
+    marker = card_marker(bot, target, handle, card["client_id"], True) if follow else ""
     db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,?,?,?,?)",
-               (bot, key, target, handle, "", secrets.token_hex(12)))
+               (bot, key, target, handle, marker, secrets.token_hex(12)))
     db.execute("DELETE FROM invites WHERE bot=? AND card=?", (bot, key))
     group = groups.setdefault(key, dict(refs=[p["ref"] for p in card["profiles"]], description="", public=[]))
     group["telegram_anchor"] = handle
     registry.save(root / registry.STORE, groups)
     return handle
+
+
+def _proxy_policy(root: Path, uid: int, client: str, group: Payload, handle: str) -> Payload:
+    """Include paused grants in authorization. The live link is checked separately on delivery."""
+    try:
+        import az_mt_delivery
+        enabled, revision = az_mt_delivery.card_access(root, client)
+        menu = bool(handle and az_mt_delivery.menu_access(root, client, handle))
+        token = group.get("share", {}).get("token")
+        page = bool(token and az_mt_delivery.page_access(root, client, token))
+    except (ImportError, OSError, ValueError, AttributeError):
+        # A concurrent proxy change must not look like permission for an
+        # ordinary admin to grant access. Unlink and revocation still work.
+        return dict(ready=False, card=False, menu=False, page=False, manager=None)
+    authority = None
+    if enabled or page:
+        try:
+            authority = manager(root, uid)
+        except PermissionError:
+            authority = None
+    return dict(ready=True, card=enabled, menu=menu, page=page, manager=authority, revision=revision)
+
+
+def _preview(root: Path, groups: Payload, card: Payload, inventory: Payload,
+             page: str, proxy: Payload) -> tuple[Payload, str]:
+    """Describe the live card, never copy a public URL or a file into Telegram status."""
+    group = groups.get(card["id"], {})
+    options, _, files = az_bot_files.catalog(root, group, card, inventory["issues"], "preview")
+    summary = az_bot_files.summary(options, files)
+    published = _card_page(group, page)
+    link = group.get("share") or {}
+    sync = bool(link and not link.get("follows_card"))
+    selection: Payload = {}
+    if published:
+        try:
+            selection = az_share.issue(root, groups, card, "options", "", "", inventory["issues"])
+        except az_share.ERRORS:
+            selection = {}
+        # Show the common proxy once, with its own legacy/recipient warning below.
+        summary.extend("Страница · " + label for label in selection.get("summary", [])
+                       if label != az_share.PROXY_LABEL)
+        if not selection.get("summary"):
+            summary.append("На странице сейчас нет доступных подключений.")
+    elif sync:
+        summary.append("Старая ссылка сохранится, но в /my появится только после синхронизации с карточкой.")
+    elif link:
+        summary.append("Страница сейчас недоступна. Проверьте публикацию перед выдачей.")
+    else:
+        summary.append("Для выдачи приложений создайте страницу подключения.")
+    if proxy["card"]:
+        summary.append(az_share.PROXY_LABEL)
+    elif proxy["menu"]:
+        summary.append("Прежняя выдача прокси в /my прекратится.")
+    if published and proxy["page"] and not proxy["card"]:
+        summary.append("Прокси для Telegram по прежней ссылке")
+    needs_manager = bool((proxy["card"] or (link.get("follows_card") and proxy["page"])) and not proxy["manager"])
+    # A missing publication is fine: direct files can be granted on their own.
+    # An existing but unreadable page must not receive consent sight unseen.
+    ready = bool(proxy["ready"] and (not link or sync or selection.get("selection_revision")))
+    can_follow = bool(card["profiles"] and not card["missing"] and ready and not needs_manager)
+    info = dict(access_summary=summary, sync_required=sync, card_page=published,
+                can_follow=can_follow, manager_required=needs_manager, access_unavailable=not ready,
+                card_files=bool(files))
+    version = registry.fingerprint(info, options, files, selection.get("selection_revision"),
+                                   group.get("wg_delivery"), group.get("router_policy"))
+    return info, version
 
 
 def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key: str,
@@ -322,7 +424,7 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
         key = found["card"]
     groups = registry.load(root / registry.STORE)
     inventory = registry.inspect(root)
-    view = registry.cards(inventory, groups)
+    view = registry.cards(inventory, groups, only=key)
     card = view.get(key)
     require(card and not card.get("deleting"))
     group = groups.get(key, {})
@@ -337,24 +439,36 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
     page = page_id(root, group)
     reset_allowed = bool(bound and db.execute("SELECT 1 FROM hwid_grants WHERE handle=? AND client=?",
                                                (row["handle"], card["client_id"])).fetchone())
+    mode = access_mode(row, card["client_id"]) if bound else ""
+    handle = row["handle"] if bound else ""
+    grants = az_bot_files.saved(db, handle) if bound else set()
+    proxy = _proxy_policy(root, uid, card["client_id"], group, handle)
+    info, version = _preview(root, groups, card, inventory, page, proxy)
     revision = registry.fingerprint(epoch, uid, acl, snapshot(card, group), page,
                                     tuple(row) if row else None, tuple(invite) if invite else None,
-                                    card["client_id"], reset_allowed)[:20]
+                                    card["client_id"], reset_allowed, card["revision"], sorted(grants),
+                                    version, proxy)[:20]
     if op in ("grant", "grants"):
-        require(bound)
+        require(mode == "legacy")
         return az_bot_files.edit(root, db, row, group, card, inventory["issues"], revision, expected)
     if op == "status":
-        result = dict(name=card["name"], revision=revision, enabled=True,
+        result = dict(name=card["name"], revision=revision, enabled=True, **info,
                       complete=bool(card["profiles"] and not card["missing"]))
         if bound:
-            result.update(uid=row["uid"], shared=bool(page), allowed=bool(page and row["page"] == page),
-                          hwid_reset=reset_allowed,
-                          downloads=bool(az_bot_files.saved(db, row["handle"])))
+            follows = mode == "follow"
+            legacy = mode == "legacy"
+            allowed = info["card_page"] if follows else bool(legacy and page and row["page"] == page)
+            result.update(uid=row["uid"], shared=bool(page), allowed=allowed, follows_card=follows,
+                          hwid_reset=reset_allowed, downloads=info["card_files"] if follows else bool(legacy and grants),
+                          mtproxy=bool(proxy["card"] if follows else legacy and proxy["menu"]),
+                          legacy_access=bool(legacy and (row["page"] or grants or proxy["menu"])))
         elif invite:
             result.update(expires=invite["expires"], candidate=invite["candidate"],
                           issuer=invite["issuer"])
         return result
     require(secrets.compare_digest(expected, revision))
+    if op in ("follow", "approve-follow"):
+        require(info["can_follow"])
     if op == "invite":
         require(not bound and not invite and card["profiles"] and not card["missing"])
         token = secrets.token_urlsafe(24)
@@ -365,14 +479,25 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
     if op == "cancel":
         require(invite)
         db.execute("DELETE FROM invites WHERE bot=? AND card=?", (bot, key))
-    elif op == "approve":
+    elif op in ("approve", "approve-follow"):
         if not invite or invite["issuer"] != uid or not invite["candidate"] or bound:
             raise PermissionError
         require(card["profiles"] and not card["missing"] and invite["expires"] > time.time())
         target = invite["candidate"]
         require(registry.fingerprint(grant(root, uid)) == acl)
-        bind(root, db, bot, target, groups, card)
+        bind(root, db, bot, target, groups, card, follow=op == "approve-follow")
+        if op == "approve-follow":
+            # Recheck the delegation after the registry write, before the
+            # binding transaction can become visible to the Telegram account.
+            require(_proxy_policy(root, uid, card["client_id"], group, handle) == proxy)
         return dict(saved=True, notify=target)
+    elif op in ("follow", "unfollow"):
+        require(bound and (mode in ("legacy", "off") if op == "follow" else mode != "off"))
+        marker = card_marker(bot, row["uid"], handle, card["client_id"], op == "follow")
+        db.execute("DELETE FROM client_files WHERE handle=?", (handle,))
+        db.execute("UPDATE bindings SET page=?,revision=? WHERE handle=?", (marker, secrets.token_hex(12), handle))
+        if op == "follow":
+            require(_proxy_policy(root, uid, card["client_id"], group, handle) == proxy)
     elif op == "unlink":
         require(bound)
         db.execute("DELETE FROM client_files WHERE handle=?", (row["handle"],))
@@ -385,7 +510,11 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
             db.execute("INSERT INTO hwid_grants VALUES (?,?)", (row["handle"], card["client_id"]))
         db.execute("UPDATE bindings SET revision=? WHERE handle=?", (secrets.token_hex(12), row["handle"]))
     else:
-        require(bound and op in ("allow", "deny") and (op == "deny" or page))
+        require(mode == "legacy" and op in ("allow", "deny") and (op == "deny" or page))
+        if op == "allow":
+            require(proxy["ready"] and (proxy["manager"] or not (
+                proxy["page"] or (info["card_page"] and proxy["card"]))))
+            require(_proxy_policy(root, uid, card["client_id"], group, handle) == proxy)
         db.execute("UPDATE bindings SET page=?,revision=? WHERE bot=? AND card=?",
                    (page if op == "allow" else "", secrets.token_hex(12), bot, key))
     return dict(saved=True)
@@ -407,7 +536,7 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
     path = root / registry.STORE
     # Match the registry lock order. Each socket worker serves a single request.
     with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
-        write = op == "approve"
+        write = op in ("approve", "approve-follow")
         # A boot-time access reconciliation can briefly own either lock.
         # Wait only for reads, before touching the database or starting an action.
         deadline = time.monotonic() + (0.4 if op in READS or op in ("status", "settings", "grants") else 0)

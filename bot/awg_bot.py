@@ -1106,8 +1106,11 @@ async def hub_menu(c, state, action):
         import mt_card
         return await mt_card.menu(c, state, key, arg, call=component_call, show=show, manager=manager)
     data = await state.get_data()
+    if "page_offer" in data and op in ("address", "apply", "toggle", "more", "issue", "awgapps"):
+        # A pre-upgrade request draft was scoped to one profile and one account.
+        raise ValueError("Подтверждение устарело. Откройте карточку заново.")
     if op == "address":
-        return await sharing_panel().address(c, state, data.get("share_address"), key, arg, data.get("page_offer"))
+        return await sharing_panel().address(c, state, data.get("share_address"), key, arg)
     if op in ("matrix", "modes"):
         card = await hub_call("show", key)
         if op == "matrix" or card.get("connections"):
@@ -1149,21 +1152,15 @@ async def hub_menu(c, state, action):
         card = await bot_jobs.shared_read(hub_call, "show", key)
         return await show(c, *await hub_card(card, view=view))
     if op == "apply":
-        offer = data.get("page_offer")
-        if offer and pending[2] in ("share", "share-keep"):
-            import client_downloads
-            await client_downloads.check_offer(c, admin_panel(), offer, pending[3])
         saved = await hub_call(*pending[2:])
         if pending[2] == "router-policy" and data.get("router_apps", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["router_apps"], "✅ Настройки роутера сохранены.")
         if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["page_wg"], "✅ Изменения сохранены.")
         if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
-            origin = "give" if data.get("page_from_give") else "card" if data.get("page_from_apps") else ""
+            origin = data.get("page_origin") or ("card" if data.get("page_from_apps") else "")
             return await sharing_panel().menu(c, state, {}, "sharing", pending[3], origin)
         if saved.get("url"):
-            if offer and pending[2] in ("share", "share-keep"):
-                return await client_downloads.finish_page(c, admin_panel(), offer)
             return await sharing_panel().deliver(c.message, pending[3], saved)
         key = saved["id"]
         op, arg = client_routes.after_save(saved, pending)
@@ -1175,8 +1172,6 @@ async def hub_menu(c, state, action):
     if op in client_sharing.PAGE_ACTIONS:
         if op == "app":
             return await sharing_panel().open_application(c, state, key, arg)
-        if op in ("toggle", "more", "issue", "awgapps") and data.get("page_offer", {}).get("key") == key:
-            await state.update_data(page_offer=data["page_offer"])
         return await sharing_panel().menu(c, state, data, op, key, arg)
     if op in client_sharing.WG_ACTIONS:
         return await sharing_panel().wg_menu(c, state, key, arg, data.get("wg_draft"))
@@ -1328,7 +1323,7 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
             return await show(c, "Клиентское меню выключено.", main_menu(c.message.chat.id))
     if d.startswith("give:") and registry_reader.isolated():
         import client_downloads
-        return await client_downloads.admin(c, state, d, admin_panel(), sharing_panel())
+        return await client_downloads.admin(c, state, d, admin_panel())
     if d.startswith("rq:") and registry_reader.isolated():
         import request_review
         return await request_review.menu(c, state, d, admin_panel(), show_card=show_client_card)

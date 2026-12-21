@@ -119,7 +119,7 @@ fixture = r"""
  const incy=versions.length&&grants.has('incy')
  return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
-  mtproxy:input.size?null:{name:'Anna',link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
+  mtproxy:input.size&&input.get('mt')!=='1'?null:{name:'Anna',link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
   account:{limit:input.get('quota')==='0'?0:num('quota',38,10000,100)*1024**3,used:38*1024**3,
     until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*num('days',1,36500,30)}}
  })()

@@ -405,7 +405,7 @@ def card_section(card, section, *, page_available, mtproxyl):
         if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
             from client_portal import menu_enabled
             if menu_enabled():
-                lines.append("В разделе «Telegram» карточки можно разрешить ссылку или файлы в /my.")
+                lines.append("В разделе «Telegram» привяжите аккаунт и подтвердите доступ по карточке.")
             if mtproxyl:
                 lines.append("Ссылка и QR для прокси находятся в разделе «MTProxyL» карточки.")
         if card["profiles"]:

@@ -109,6 +109,29 @@ class TelegramMove(unittest.TestCase):
         with self.assertRaises(ValueError):
             transfer.verify(self.dst.root, self.key, self.group, {}, self.payload)
 
+    def test_follow_and_closed_grants_roundtrip_without_transplanting_permissions(self):
+        self.src.act("follow", self.key)
+        payload = self.current(self.src)
+        self.assertFalse(payload["binding"]["files"])
+        for change in (dict(uid=99), dict(files=[self.fid]), dict(page="follow:" + "a" * 64)):
+            substituted = dict(payload, binding=dict(payload["binding"], **change))
+            with self.assertRaises(ValueError):
+                transfer.verify(self.dst.root, self.key, self.group, {}, substituted)
+        transfer.replace(self.src.root, self.key, self.group, payload, {})
+        transfer.replace(self.dst.root, self.key, self.group, {}, payload)
+        card = self.dst.tg(71, "card", self.handle)
+        self.assertTrue(card["downloads"])
+        self.assertFalse(card["page"])  # Original URL was deliberately narrower than the card.
+        self.assertTrue(self.dst.tg(71, "devices", self.handle)["allowed"])
+        self.dst.act("unfollow", self.key)
+        closed = self.current(self.dst)
+        transfer.replace(self.dst.root, self.key, self.group, closed, {})
+        transfer.replace(self.src.root, self.key, self.group, {}, closed)
+        self.assertFalse(self.src.tg(71, "card", self.handle).get("downloads"))
+        with self.assertRaises(PermissionError):
+            self.src.tg(71, "files", self.handle)
+        self.assertEqual(self.other_state, self.unrelated())
+
     def test_cannot_restore_revoked_permissions_or_overwrite_conflicting_card(self):
         self.src.act("deny", self.key)
         with self.assertRaises(ValueError):

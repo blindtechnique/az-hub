@@ -226,6 +226,22 @@ def export(root: Path, op: str, key: str, arg: str) -> Payload:
 
 def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
     op, key, arg = request["op"], request["key"], request["arg"]
+
+    def proxy_scope() -> object:
+        if op not in ("share", "share-keep", "link"):
+            return None
+        group = hub.load(root / hub.STORE).get(key, {})
+        enabled, visible, revision = az_share.proxy_rights(root, key, group)
+        if visible or (enabled and arg == "card"):
+            return manager(root, actor), revision, visible, group.get("share", {}).get("token")
+        return None
+
+    scope = proxy_scope()
+
+    def check_proxy() -> None:
+        if scope != proxy_scope():
+            raise PermissionError
+
     if op == "wg-policy":
         short, sep, policy = arg.partition(":")
         card = hub.request(root, "show", key)
@@ -238,10 +254,19 @@ def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
             return policy
     if op in ("options", "link") or (op == "router-policy" and not arg):
         require(not token)
-        return hub.request(root, **request)
+        result = hub.request(root, **request)
+        check_proxy()
+        return result
 
     def perform(root: Path, intent: Payload, digest: Any, authorize: Authorize | None, directory: Path) -> Outcome:
-        result = hub.request(root, **intent, confirm=digest, authorize=authorize)
+        def verify() -> None:
+            if authorize:
+                authorize()
+            check_proxy()
+
+        result = hub.request(root, **intent, confirm=digest, authorize=verify if authorize else None)
+        if not digest:
+            check_proxy()
         if digest:
             require(result.get("saved") is True and result["id"] == key)
             saved = fields(result, "saved id name url")

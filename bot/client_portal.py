@@ -10,6 +10,7 @@ from aiogram.exceptions import TelegramAPIError
 
 import bot_admins
 import bot_jobs
+import registry_reader
 from bot_keyboard import back, kb
 from client_card import access_reason, access_text, budget_text, card_access, speed_text
 from message_format import traffic, utc
@@ -340,7 +341,7 @@ async def settings(c, action, panel):
     return await panel.show(c, text + warning, kb(rows + [back("component:list")]))
 
 
-async def admin_card(c, key, arg, panel):
+async def admin_card(c, key, arg, panel, *, approved_uid=None):
     if not panel.private_admin(c):
         return
     base = "hub:tg:" + key
@@ -360,8 +361,11 @@ async def admin_card(c, key, arg, panel):
         text = ("💬 <b>Одноразовое приглашение</b>\n\n" + url + "\n\nДо " + utc(invite["expires"]) +
                 "\nПередайте клиенту только ссылку. После запуска бота сверьте Telegram ID и подтвердите привязку.")
         return await panel.show(c, text, kb([[("Проверить привязку", base)], to_card]))
-    if action and action not in ("ask-unlink", "ask-allow", "ask-hwid"):
-        if action not in ("approve", "unlink", "cancel", "allow", "deny", "hwid-on", "hwid-off"):
+    previews = ("ask-unlink", "ask-follow", "ask-unfollow", "ask-hwid")
+    if action and action not in previews:
+        # A stale per-page consent must never become consent to the whole card.
+        if action not in ("approve", "approve-follow", "follow", "unfollow",
+                          "unlink", "cancel", "hwid-on", "hwid-off"):
             raise ValueError("Откройте карточку заново.")
         result = await _admin(c, panel, action, key, revision)
         if result.get("notify"):
@@ -373,6 +377,11 @@ async def admin_card(c, key, arg, panel):
     if not info.get("enabled"):
         return await panel.show(c, "Клиентское меню выключено. Владелец может включить его "
                                 "в «Компоненты → Клиентское меню».", kb([to_card]))
+    if approved_uid is not None:
+        if info.get("uid") != approved_uid:
+            raise ValueError("Привязка изменилась. Откройте карточку заново.")
+        if info.get("can_follow") and not info.get("follows_card"):
+            action, revision = "ask-follow", info["revision"]
     lines = ["💬 <b>" + escape(info["name"][:200]) + "</b> · Telegram", ""]
     rows = []
 
@@ -386,8 +395,17 @@ async def admin_card(c, key, arg, panel):
         lines.append(f"Telegram ID · <code>{uid}</code>")
         if label.startswith("@") and re.fullmatch("@[A-Za-z0-9_]+", label):
             lines.append(label)
-    if action in ("ask-unlink", "ask-allow", "ask-hwid"):
-        if not info.get("uid") or revision != info["revision"]:
+    candidate = not info.get("uid") and info.get("candidate") and info["issuer"] == c.from_user.id
+    current = [label for field, label in (("allowed", "страница"), ("downloads", "файлы"),
+                                          ("mtproxy", "прокси")) if info.get(field)]
+    if action in previews:
+        page = 0
+        if action == "ask-follow" and ":" in revision:
+            revision, _, index = revision.partition(":")
+            if not re.fullmatch(r"[0-9]{1,4}", index):
+                raise ValueError("Откройте карточку заново.")
+            page = int(index)
+        if revision != info["revision"] or not (info.get("uid") or (action == "ask-follow" and candidate)):
             raise ValueError("Привязка изменилась. Откройте карточку заново.")
         if action == "ask-hwid":
             lines.append("\nРазрешить сброс HWID подписки VLESS в /my? Один сброс за 24 часа на всю карточку. "
@@ -397,32 +415,67 @@ async def admin_card(c, key, arg, panel):
         elif action == "ask-unlink":
             lines.append("\nЗакрыть доступ через бота? Уже полученные ссылки и ключи продолжат работать.")
             button("Подтвердить отвязку", "unlink")
+        elif action == "ask-unfollow":
+            lines.append("\nЗакрыть выдачу в /my? Привязка, статистика и заявки сохранятся. "
+                         "Уже полученные ссылки и ключи продолжат работать.")
+            button("Подтвердить закрытие", "unfollow")
+        elif info.get("can_follow") and not info.get("follows_card"):
+            lines.append("\n<b>Доступ по карточке</b>")
+            if candidate:
+                lines.append("Сверьте Telegram ID с клиентом перед привязкой.")
+            if current:
+                lines.append("Сейчас в /my · " + ", ".join(current))
+            # Never truncate a grant list at Telegram's message limit.
+            summary = info["access_summary"]
+            parts, nav = _pages(summary, page, f"{base}:ask-follow:{revision}:")
+            lines.extend(escape(item) for item in parts)
+            rows.extend(nav)
+            if (page + 1) * BATCH < len(summary):
+                lines.append("\nПроверьте остальные права на следующем экране.")
+            else:
+                lines.append("\nИзменения подключений и приложений в карточке будут действовать и в /my.")
+                button("Привязать и выдать доступ" if candidate else "Подтвердить выдачу",
+                       "approve-follow" if candidate else "follow")
         else:
-            lines.append("\nРазрешить получение действующей ссылки со всеми выбранными для неё протоколами? "
-                         "Для отзыва самой ссылки используйте «Страница подключения».")
-            button("Разрешить выдачу", "allow")
+            raise ValueError("Доступ изменился. Откройте карточку заново.")
         return await panel.show(c, "\n".join(lines), kb(rows + [back(base)]))
+    if info.get("access_unavailable"):
+        lines.append("\nНе удалось проверить выдачу. Откройте карточку позже.")
+    elif info.get("manager_required"):
+        lines.append("\nДоступ с прокси может выдать владелец или суперадминистратор.")
     if info.get("uid"):
         lines.append("\n✅ Привязка подтверждена · /my")
-        if info.get("downloads"):
-            lines.append("Для /my выбраны файлы.")
-        rows.append([("📥 Файлы в /my", "give:edit:" + key)])
+        if info.get("follows_card"):
+            lines.append("Доступ по карточке включён.")
+            if not info.get("access_unavailable") and not info.get("manager_required"):
+                if info.get("sync_required"):
+                    lines.append("Для выдачи страницы в /my синхронизируйте её с карточкой. "
+                                 "Права прежней ссылки сохранены.")
+                    rows.append([("🔗 Страница подключения", "hub:sharing:" + key + ":tg")])
+                elif not info.get("shared") and registry_reader.features().get("page"):
+                    lines.append("Для импорта в приложения создайте страницу подключения.")
+                    rows.append([("🔗 Страница подключения", "hub:sharing:" + key + ":tg")])
+        else:
+            if info.get("legacy_access"):
+                lines.append("Прежняя выдача в /my · " + (", ".join(current) or "временно недоступна"))
+            else:
+                lines.append("Выдача в /my выключена.")
+            if info.get("can_follow"):
+                button("Доступ по карточке", "ask-follow")
+        if info.get("follows_card") or info.get("legacy_access"):
+            button("Закрыть выдачу в /my", "ask-unfollow")
         if info.get("hwid_reset"):
             button("✅ Сброс HWID · разрешён", "hwid-off")
         else:
             button("⬜ Сброс HWID · запрещён", "ask-hwid")
-        if info["shared"]:
-            if info["allowed"]:
-                lines.append("Ссылка доступна. Запрет новой выдачи сохранит уже полученную ссылку.")
-                button("Скрыть ссылку в боте", "deny")
-            else:
-                button("Открыть доступ к ссылке", "ask-allow")
         button("Отвязать аккаунт", "ask-unlink")
     elif info.get("expires"):
         lines.append("⏳ Приглашение до " + utc(info["expires"]))
-        if uid and info["issuer"] == c.from_user.id:
+        if candidate:
             lines.append("Сверьте ID с клиентом по известному каналу связи. Имя в Telegram может измениться.")
-            button("Подтвердить привязку", "approve")
+            if info.get("can_follow"):
+                button("Доступ по карточке", "ask-follow")
+            button("Привязать без выдачи", "approve")
         elif uid:
             lines.append("Подтвердить может только администратор, выдавший приглашение.")
         else:

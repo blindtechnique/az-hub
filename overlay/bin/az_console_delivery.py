@@ -359,6 +359,9 @@ def publish_card(root, card, data, action):
     lines = plan_lines(data, [], plan)
     lines.append("Страница будет обновляться вместе с подключениями и приложениями карточки.")
     keep = action == "sync"
+    if plan.get("legacy_proxy"):
+        lines.append("Прокси для Telegram останется на прежней странице." if keep else
+                     "Прокси для Telegram по новому адресу доступен не будет.")
     if keep:
         if not plan.get("keep_confirm"):
             raise ValueError("Не удалось сохранить адрес страницы. Проверьте её заново.")

@@ -17,6 +17,7 @@ import az_incy
 import az_router
 
 MODES = {"az": "AntiZapret", "vpn": "Полный VPN", "both": "AntiZapret + полный VPN"}
+PROXY_LABEL = "Прокси для Telegram"
 LIMIT = 2 * 1024 * 1024
 ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError, subprocess.SubprocessError)
 
@@ -814,6 +815,21 @@ def incy_targets(old, ids, available, policies, standalone, incy_vless):
     return targets
 
 
+def proxy_rights(root, key, group):
+    """Return card policy, existing URL policy and the confirmation revision, never the secret."""
+    path = root / "var/lib/az-hub/components/mt-users.json"
+    if not (path.exists() or path.is_symlink() or path.with_suffix(".pending").exists()):
+        return False, False, ""
+    import az_identity
+    import az_mt_delivery
+    client = az_identity.client_id(key, group)
+    grant = group.get("share") or {}
+    enabled, revision = az_mt_delivery.card_access(root, client)
+    inherited = enabled and grant.get("follows_card") is True
+    legacy = bool(not inherited and grant and az_mt_delivery.page_access(root, client, grant["token"]))
+    return enabled, inherited or legacy, revision
+
+
 def issue(root, groups, card, op, arg, confirm, issues):
     import az_registry_page as card_page
     key = card["id"]
@@ -823,6 +839,10 @@ def issue(root, groups, card, op, arg, confirm, issues):
     follow = op in ("share", "share-keep") and arg == "card"
     catalog = {} if follow else None
     targets = []
+    proxy_enabled = proxy_visible = False
+    proxy_revision = ""
+    if op in ("options", "share", "share-keep"):
+        proxy_enabled, proxy_visible, proxy_revision = proxy_rights(root, key, group)
     if op == "unshare":
         require(old, "Общая ссылка уже отключена")
         selected = old["items"]
@@ -872,6 +892,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
             details = preview(selected, [retained[k] for k in selected], issued, policies, vl_apps, incy_vless)
             if len(selected) != len(visible):
                 details["summary"] = visible
+            if proxy_visible and details["summary"]:
+                details["summary"] = [*details["summary"], PROXY_LABEL]
             old_items = (old or {}).get("items", [])
             # A profile policy can leave an intact URL with no common app.
             # Only an explicit sync may restore such a row. Do not recover
@@ -908,7 +930,7 @@ def issue(root, groups, card, op, arg, confirm, issues):
                         shared_incy_awg="incy" in current_apps, incy_independent=True,
                         selection_revision=registry.fingerprint("page-selection", card["revision"], selected,
                                                                 current_app, standalone, old, {k:sorted(v) for k,v in grants.items()},
-                                                                vl_apps, incy_vless)[:20],
+                                                                vl_apps, incy_vless, proxy_revision, proxy_visible)[:20],
                         vless_groups=[ids for ids in scopes_by_ref.values() if len(ids) > 1],
                         awg_options=[k for k,v in available.items() if standalone and v["fmt"] in AWG_FORMATS],
                         awg_allowed={k:sorted(grants[k] - {"incy"}) for k,v in available.items() if v["fmt"] in AWG_FORMATS},
@@ -975,6 +997,10 @@ def issue(root, groups, card, op, arg, confirm, issues):
     visible_labels = [v["label"] for v in selected]
     if follow:
         details["follows_card"] = True
+        if proxy_enabled:
+            details["summary"].append(PROXY_LABEL)
+        if can_keep and proxy_visible and not proxy_enabled:
+            details["legacy_proxy"] = True
         selected = card_page.bound_items(catalog, selected, devices)
         # A combined address must currently resolve to exactly the previewed
         # scope. During access reconciliation only the single-mode feed may
@@ -986,9 +1012,11 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 _, page, _ = source(root, row, "vless", item["mode"], pages)
                 require(vless_mode(page, item["mode"], registry.disabled_modes(card, row)) == scopes[item["ref"]],
                         "VLESS ещё применяет режимы доступа. Откройте страницу через несколько секунд.")
-    keep_token = (registry.fingerprint("share-keep", key, card["revision"], base, old["token"], selected, details)[:24]
+    keep_token = (registry.fingerprint("share-keep", key, card["revision"], base, old["token"], selected,
+                                       details, proxy_revision, proxy_visible)[:24]
                   if can_keep else None)
-    token = keep_token if keep else registry.fingerprint(op, key, card["revision"], base, selected, details)[:24]
+    token = keep_token if keep else registry.fingerprint(op, key, card["revision"], base, selected, details,
+                                                       proxy_revision, proxy_visible)[:24]
     if not confirm:
         return dict(action=op, confirm=token, replacing=bool(old), keep_confirm=keep_token, incy_independent=True, **details,
                     profile_rules=op != "unshare" and any("issued_policy" in v for v in selected),

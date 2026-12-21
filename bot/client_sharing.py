@@ -38,8 +38,8 @@ async def claim_confirmation(state, pending):
 
 def preview_back(key: str, origin: str) -> str:
     """Keep the caller on the button itself, independent of other open messages."""
-    if not origin or origin == "give":
-        return "hub:sharing:" + key + (":give" if origin else "")
+    if origin in ("", "give", "tg"):
+        return "hub:sharing:" + key + (":" + origin if origin else "")
     # Short enough for Telegram's 64-byte limit with a 20-byte key and revision.
     if not re.fullmatch(r"[cpg][0-9]{1,5}", origin):
         raise ValueError("Откройте настройки приложений заново.")
@@ -130,9 +130,9 @@ def profile_rows(items, key, selected, page):
     return rows
 
 
-def card_page_menu(options, key, via_give):
+def card_page_menu(options, key, origin):
     """Keep the live grant distinct from the card until an administrator confirms sync."""
-    suffix = ":give" if via_give else ""
+    suffix = ":" + origin if origin else ""
     revision = options["selection_revision"]
     lines = [heading("🔗", "Страница подключения", options["client"])]
     rows = []
@@ -167,7 +167,7 @@ def card_page_menu(options, key, via_give):
         if options["card_ready"]:
             rows.append([("Заменить ссылку", f"hub:preplace:{key}:{revision}{suffix}")])
         rows.append([("Отозвать общую ссылку", "hub:unshare:" + key + suffix)])
-    rows.append(back(("hub:give:" if via_give else "hub:card:") + key))
+    rows.append(back(f"hub:{origin or 'card'}:{key}"))
     return "\n".join(lines), kb(rows)
 
 
@@ -346,7 +346,7 @@ class Sharing:
         revision, _, origin = arg.partition(":")
         shared = options["shared"]
         keep = op == "psync"
-        if (origin not in ("give", "") or revision != options["selection_revision"]
+        if (origin not in ("give", "tg", "") or revision != options["selection_revision"]
                 or not options["card_ready"] or shared != (op != "pnew")
                 or (keep and not options["needs_sync"])):
             raise ValueError(STALE_PAGE)
@@ -354,7 +354,7 @@ class Sharing:
         if plan["replacing"] != shared or (keep and not plan.get("keep_confirm")):
             raise ValueError(STALE_PAGE)
         if keep:
-            await state.update_data(page_update=key, page_from_give=origin == "give")
+            await state.update_data(page_update=key, page_origin=origin)
         return await self.review(c, state, "share-keep" if keep else "share", key, "card", plan,
                                  update=op, previous=preview_back(key, origin))
 
@@ -440,7 +440,8 @@ class Sharing:
     async def menu(self, c, state, data, op, key, arg):
         editing = op in ("toggle", "more", "issue", "awgapps")
         via_give = data.get("share_parent") == key if editing else arg == "give"
-        suffix = ":give" if via_give else ""
+        parent = "tg" if arg == "tg" and op in ("sharing", "unshare") else "give" if via_give else ""
+        suffix = ":" + parent if parent else ""
         page_target = "hub:sharing:" + key + suffix
         nav = back(("hub:give:" if via_give else "hub:card:") + key)
         if op == "apps":
@@ -458,17 +459,9 @@ class Sharing:
             if not options.get("card_page"):
                 raise ValueError(STALE_PAGE)
             return await self.card_action(c, state, op, key, arg, options)
-        # A first-access offer is still an explicit, narrow grant. Older page
-        # keyboards outside that flow must not return to the manual editor.
-        offer = (op == "choose" and "suggested" in data
-                 or editing and data.get("page_offer", {}).get("key") == key)
-        if offer and options.get("device_options"):
-            # The post-approval picker is only for the client's own profiles.
-            # Filter before forming defaults and before validating any saved draft.
-            devices = set(options["device_options"])
-            options = dict(options, options={k: label for k, label in options["options"].items() if k not in devices})
-        if options.get("card_page") and not offer and op != "incy":
-            return await self.show(c, *card_page_menu(options, key, via_give))
+        # A saved post-approval draft must not reopen a second rights editor.
+        if options.get("card_page") and op != "incy":
+            return await self.show(c, *card_page_menu(options, key, parent))
         if op in ("syncapps", "incy", "onlyawg", "onlyamnezia"):
             revision, _, origin = arg.partition(":")
             # Older AWG and sync shortcuts existed only in the applications list.
@@ -616,8 +609,6 @@ class Sharing:
                                 share_parent=key if via_give else "",
                                 share_revision=options.get("selection_revision"))
         text = "<b>Какие подключения показать?</b>"
-        if offer and options.get("device_options"):
-            text += "\nОтдельные ключи устройств в эту выдачу не входят."
         if options.get("vless_groups"):
             text += "\nVLESS · один вариант на профиль."
         if options.get("awg_options"):
@@ -651,7 +642,7 @@ class Sharing:
                     back(previous or "hub:sharing:" + key)]))
         return await self.review(c, state, op, key, arg, plan, previous=previous)
 
-    async def address(self, c, state, draft, nonce, choice, offer=None):
+    async def address(self, c, state, draft, nonce, choice):
         if not draft or draft[0] != nonce or draft[1] < time.monotonic() or choice not in ("new", "keep"):
             raise ValueError("Выбор устарел. Откройте страницу клиента заново.")
         _, _, key, arg, plan = draft
@@ -662,8 +653,6 @@ class Sharing:
             await state.update_data(share_selection=data["share_selection"], share_revision=data.get("share_revision"),
                                     share_parent=data.get("share_parent", ""))
             previous = "hub:issue:" + key
-        if offer and offer["key"] == key:
-            await state.update_data(page_offer=offer)
         op = "share-keep" if choice == "keep" else "share"
         return await self.review(c, state, op, key, arg, plan, previous=previous)
 
@@ -680,6 +669,9 @@ class Sharing:
             title[op] = "Ограничить приложения AWG по ссылке?"
         lines = ["<b>" + title[op] + "</b>"]
         lines.extend(html.escape(label) for label in plan.get("summary", plan.get("labels", ())))
+        if plan.get("legacy_proxy"):
+            lines.append("Прокси для Telegram останется на прежней странице." if keep else
+                         "Прокси для Telegram по новому адресу доступен не будет.")
         if op != "unshare":
             if plan.get("incy_hint"):
                 lines.append("\n" + html.escape(plan["incy_hint"]))

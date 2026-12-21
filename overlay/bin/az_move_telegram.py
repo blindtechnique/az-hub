@@ -76,11 +76,15 @@ def _checked(root: Path, db: sqlite3.Connection | None, key: str, group: Record,
         _require(type(binding["uid"]) is int and 0 < binding["uid"] < 2**52
                  and _hex(binding["handle"]) and binding["handle"] == group.get("telegram_anchor")
                  and _hex(binding["revision"], 24) and type(binding["hwid"]) is bool)
-        page = binding["page"]
-        _require(page == "" or (_hex(page, 64) and page == portal.page_id(root, group)),
-                 "Не совпадает разрешённая страница подключения Telegram")
         files = binding["files"]
         _require(type(files) is list and all(_hex(f) for f in files) and sorted(set(files)) == files)
+        mode = portal.access_mode(binding, data["client"])
+        if mode == "legacy":
+            page = binding["page"]
+            _require(page == "" or page == portal.page_id(root, group),
+                     "Не совпадает разрешённая страница подключения Telegram")
+        else:
+            _require(mode in ("follow", "off") and not files, "Не совпадает доступ Telegram по карточке")
     if reset:
         _require(reset.keys() == {"expires", "device"} and type(reset["expires"]) is int)
         az_identity.checked(reset["device"])

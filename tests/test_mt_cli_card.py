@@ -78,7 +78,7 @@ class ProxyCard(unittest.TestCase):
         self.assertNotIn(TICKET, text)
 
     def test_changes_require_approval_and_never_request_credentials(self):
-        for command in ("create", "disable", "enable", "unbind", "delete", "page-on", "page-off", "menu-on", "menu-off"):
+        for command in ("create", "disable", "enable", "unbind", "delete", "card-on", "card-off"):
             binding = "" if command == "create" else BINDING
             self.backend.reset_mock()
             self.backend.side_effect = [view(command, binding=binding), PLAN, PLAN, view()]
@@ -96,22 +96,21 @@ class ProxyCard(unittest.TestCase):
                                      PLAN["text"] + "\n\nПодтверждение действует 2 минуты.")
                     self.assertEqual(choose.call_args_list[step].kwargs["default"], 0)
 
-    def test_sharing_switches_show_current_state_and_confirm_target(self):
-        self.backend.side_effect = [view("page-on", "menu-off"), PLAN, view("page-off", "menu-off"),
-                                    PLAN, view("page-off", "menu-on")]
-        with patch.object(ui, "choose", side_effect=[1, 2, 0]) as choose, \
+    def test_sharing_switch_shows_current_state_and_confirms_target(self):
+        self.backend.side_effect = [view("card-on"), PLAN, view("card-off"), PLAN, view("card-on")]
+        with patch.object(ui, "choose", side_effect=[1, 1, 0]) as choose, \
                 patch.object(ui, "approve", return_value=True) as approve:
             cards.mtproxyl(self.root, self.card)
         self.assertEqual([c.args[1] for c in choose.call_args_list], [
-            ["На странице подключения · выкл.", "В меню клиента · вкл.", "Обновить"],
-            ["На странице подключения · вкл.", "В меню клиента · вкл.", "Обновить"],
-            ["На странице подключения · вкл.", "В меню клиента · выкл.", "Обновить"]])
+            ["В доступе клиента · выкл.", "Обновить"],
+            ["В доступе клиента · вкл.", "Обновить"],
+            ["В доступе клиента · выкл.", "Обновить"]])
         self.assertTrue(all(c.args[3] == "К карточке" for c in choose.call_args_list))
-        self.assertIn("Показать прокси на странице подключения", approve.call_args_list[0].args[0])
-        self.assertIn("Скрыть прокси в меню клиента", approve.call_args_list[1].args[0])
+        self.assertIn("Добавить в доступ клиента", approve.call_args_list[0].args[0])
+        self.assertIn("Скрыть прокси", approve.call_args_list[1].args[0])
         self.assertEqual([c.args[2:] for c in self.backend.call_args_list], [
-            ("view", "", ""), ("page-on", BINDING, ""), ("page-on", BINDING, TICKET),
-            ("menu-off", BINDING, ""), ("menu-off", BINDING, TICKET)])
+            ("view", "", ""), ("card-on", BINDING, ""), ("card-on", BINDING, TICKET),
+            ("card-off", BINDING, ""), ("card-off", BINDING, TICKET)])
 
     def test_expired_or_invalid_ticket_never_applied(self):
         for plan in (PLAN, dict(text="invalid", confirm="")):

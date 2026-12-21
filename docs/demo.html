@@ -107,7 +107,7 @@ const awgApps={awg:'AmneziaWG',amnezia:'AmneziaVPN',incy:'INCY',files:'Скач�
 let appDraft,routerDraft;
 const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
   routers:true,linked:false,awg:true,awgApps:['amnezia'],issued:['amnezia'],revoked:false,serial:1,period:0,critical:true,
-  portal:true,intake:false,pageGrant:true,requests:[],devices:new Set(['phone','laptop']),
+  portal:true,intake:false,access:'legacy',proxy:false,requests:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
 let state=initial();
 const modes={az:'AntiZapret',vpn:'Полный VPN'};
@@ -136,6 +136,31 @@ const pending=()=>state.requests.filter(item=>item.status==='pending');
 const deviceNames={phone:'Телефон',laptop:'Ноутбук'};
 const online=()=>state.devices.has('phone')&&!state.paused&&(state.az||state.vpn);
 const demoID='000001';
+const telegramID='💬 <b>Anna</b> · Telegram\n\nTelegram ID · <code>'+demoID+'</code>';
+const follows=()=>state.access==='card';
+const pageInMenu=()=>state.access==='legacy'||(follows()&&state.linked);
+const proxyEnabled=()=>state.proxy&&!state.paused;
+function retireLegacyGrant(){
+  if(state.access==='legacy')state.access='off';
+}
+function clientFiles(summary=false){
+  const files=[];
+  if(allowed('awg')&&awgGrants(state.awgApps,true).includes('awg'))files.push(awgLabel+' (.conf)');
+  if(state.apps.includes('files'))for(const mode of Object.keys(modes).filter(allowed)){
+    const name='VLESS · '+modes[mode];
+    const apps=['happ','v2rayng','singbox'].filter(id=>state.apps.includes(id)&&(mode==='az'||id!=='singbox'));
+    const labels=apps.map(id=>id==='happ'?'Happ':vlApps[id]);
+    if(summary){
+      if(labels.length)files.push(name+' (.json) · '+labels.sort().join(', '));
+      continue;
+    }
+    for(const label of labels){
+      const transports=label==='sing-box'?['TCP']:['TCP','XHTTP','XHTTP TLS'];
+      for(const type of transports)files.push(name+' · '+label+' · '+type);
+    }
+  }
+  return files;
+}
 const awgNames=ids=>ids.filter(id=>id!=='files').map(id=>awgApps[id]).join(', ')||'нет';
 function awgGrants(ids=state.awgApps,linked=state.linked){
   return Object.keys(awgApps).filter(id=>id!=='files'&&ids.includes(id)&&(id!=='awg'||ids.includes('files'))&&
@@ -146,12 +171,13 @@ function syncPageLink(personal){
   const shared=available(),issued=awgGrants(),awg=!state.revoked&&allowed('awg')&&issued.length>0;
   const hasPage=!!(shared.length||awg);
   const selectedMode=modeName(shared);
-  link.hidden=!hasPage||(personal&&!state.pageGrant);
+  link.hidden=!hasPage||(personal&&!pageInMenu());
   if(!link.hidden)link.href='connect.html#'+new URLSearchParams({vless:+!!shared.length,ref:state.serial,days:state.days,quota:state.quota,
-    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),router:+state.routers,apps:state.apps.join(','),...(awg?{awg31:issued.join(',')}:{})});
+    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),router:+state.routers,apps:state.apps.join(','),
+    ...(awg?{awg31:issued.join(',')}:{}),...(proxyEnabled()&&state.linked?{mt:1}:{})});
   else link.removeAttribute('href');
   document.querySelector('#sampleNote').textContent=hasPage?'На момент открытия · '+[shared.length?'VLESS · '+pageModes[selectedMode]:'',awg?awgLabel:''].filter(Boolean).join(', '):state.revoked?'Общая ссылка отозвана.':'Нет доступных профилей для этой ссылки.';
-  if(personal&&!state.pageGrant)document.querySelector('#sampleNote').textContent='Выдача ссылки в /my не разрешена.';
+  if(personal&&!pageInMenu())document.querySelector('#sampleNote').textContent='В /my страница пока недоступна.';
   return {link,shared,awg,hasPage,selectedMode};
 }
 function render(page='home',announce=true,fromRequest=null){
@@ -307,7 +333,7 @@ function render(page='home',announce=true,fromRequest=null){
       row(go('📁 Профили и файлы','profiles'),go('📱 Устройства · '+state.devices.size,'devices'));
       row(go('📅 Доступ и срок','term'),go('📊 Статистика','stats'));
       row(go('📦 Квота','quota'),go('🚦 Скорость','speed'));
-      if(state.portal)row(go('💬 Telegram','telegram'));
+      row(...(state.portal?[go('💬 Telegram','telegram')]:[]),go('✈️ MTProxyL','proxy'));
       row(go('⚙️ Дополнительно','extra'));
       row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
       break;
@@ -344,17 +370,47 @@ function render(page='home',announce=true,fromRequest=null){
       }
       back('components');break;
     case 'telegram':
-      text='💬 <b>Anna</b> · Telegram\n\nTelegram ID · <code>'+demoID+'</code>\n\n✅ Привязка подтверждена · /my';
-      row(button('📥 Файлы в /my'));
-      row(state.hwidReset?option('✅ Сброс HWID · разрешён','hwidReset','telegram'):go('⬜ Сброс HWID · запрещён','allowReset'));
-      if(!state.revoked){
-        if(state.pageGrant)text+='\nСсылка доступна. Запрет новой выдачи сохранит уже полученную ссылку.';
-        row(state.pageGrant?option('Скрыть ссылку в боте','pageGrant','telegram'):go('Открыть доступ к ссылке','allowPage'));
+      text=telegramID+'\n\n✅ Привязка подтверждена · /my';
+      if(follows()){
+        text+='\nДоступ по карточке включён.';
+        if(state.revoked||!state.linked){
+          text+='\n'+(state.revoked?'Для импорта в приложения создайте страницу подключения.':
+            'Для выдачи страницы в /my синхронизируйте её с карточкой. Права прежней ссылки сохранены.');
+          row(go('🔗 Страница подключения','telegramPage'));
+        }
+      }else{
+        text+=state.access==='legacy'?'\nПрежняя выдача в /my · страница':'\nВыдача в /my выключена.';
+        row(go('Доступ по карточке','follow'));
       }
+      if(state.access!=='off')row(go('Закрыть выдачу в /my','unfollow'));
+      row(state.hwidReset?option('✅ Сброс HWID · разрешён','hwidReset','telegram'):go('⬜ Сброс HWID · запрещён','allowReset'));
       row(button('Отвязать аккаунт'));back();break;
-    case 'allowPage':
-      text='💬 <b>Anna</b> · Telegram\n\nРазрешить получение действующей ссылки со всеми выбранными для неё протоколами? Для отзыва самой ссылки используйте «Страница подключения».';
-      row(option('Разрешить выдачу','pageGrant','telegram'));back('telegram');break;
+    case 'follow':{
+      text=telegramID+'\n\n<b>Доступ по карточке</b>';
+      if(state.access==='legacy')text+='\nСейчас в /my · страница';
+      for(const label of clientFiles(true))text+='\nФайл · '+label;
+      text+='\n'+(state.revoked?'Для выдачи приложений создайте страницу подключения.':
+        !state.linked?'Старая ссылка сохранится, но в /my появится только после синхронизации с карточкой.':
+        hasPage?'Страница · '+pageSummary(selectedMode,published):'На странице сейчас нет доступных подключений.');
+      if(proxyEnabled())text+='\nПрокси для Telegram';
+      text+='\n\nИзменения подключений и приложений в карточке будут действовать и в /my.';
+      row(button('Подтвердить выдачу',()=>{state.access='card';render('telegram')}));back('telegram');break;
+    }
+    case 'unfollow':
+      text=telegramID+'\n\nЗакрыть выдачу в /my? Привязка, статистика и заявки сохранятся. Уже полученные ссылки и ключи продолжат работать.';
+      row(button('Подтвердить закрытие',()=>{state.access='off';render('telegram')}));back('telegram');break;
+    case 'proxy':
+      text='✈️ <b>MTProxyL</b> · Anna\n\n🟢 Доступ открыт\nПодключений · 0';
+      if(state.proxy&&!state.linked&&!state.revoked)text+='\nДля прежней страницы нужна синхронизация с карточкой.';
+      row(button('🔗 Ссылка'),button('📱 QR-код'));
+      row(go((state.proxy?'✅':'⬜')+' В доступе клиента','confirmProxy'));
+      row(button('⏸ Приостановить доступ'));row(button('Отвязать от карточки'));row(button('Удалить пользователя'));
+      row(go('🔄 Обновить','proxy'));back();break;
+    case 'confirmProxy':
+      text='✈️ <b>MTProxyL</b> · Anna\n\n'+(state.proxy?
+        'Скрыть прокси на странице и в /my, включая прежние разрешения? Уже полученная ссылка продолжит работать.':
+        'Добавить прокси в доступ клиента?\nСсылка и QR-код станут доступны в /my и всем, у кого есть страница подключения, если выдача настроена по карточке.');
+      row(option('Подтвердить','proxy','proxy'));row(go('Отмена','proxy'));break;
     case 'allowReset':
       text='💬 <b>Anna</b> · Telegram\n\nРазрешить сброс HWID подписки VLESS в /my? Один сброс за 24 часа на всю карточку. Следующее приложение с прежней ссылкой сможет занять привязку. Скачанные ключи продолжат работать.';
       row(option('Разрешить сброс HWID','hwidReset','telegram'));back('telegram');break;
@@ -364,9 +420,26 @@ function render(page='home',announce=true,fromRequest=null){
     case 'myCard':
       text='👤 <b>Anna</b>\n\n'+status()+'\n📅 '+duration()+'\n'+quota()+'\n🚦 '+speed()+'\n📱 Устройства · '+state.devices.size+'\n\n'+traffic;
       row(go('🔌 Протоколы','myProfiles'),go('📱 Устройства','myDevices'));
-      if(!state.revoked&&state.pageGrant)row(button('🔗 Страница подключения',showLink));
+      if(hasPage&&pageInMenu())row(button('🔗 Страница подключения',showLink));
+      if(follows()&&clientFiles().length)row(go('📥 Скачать конфиги','myFiles'));
+      if(follows()&&proxyEnabled())row(go('✈️ Прокси для Telegram','myProxy'));
       row(go('📝 Заявки','myRequests'));
       row(go('🔄 Обновить','myCard'),go('👤 Мой доступ','mine'));break;
+    case 'myFiles':
+    case 'myMoreFiles':{
+      const files=clientFiles(),start=page==='myFiles'?0:7;
+      text='📥 <b>Anna</b>\n\nВыберите файл для скачивания.';
+      for(const title of files.slice(start,start+7))row(button(title));
+      if(files.length>7)row(start?go('←','myFiles'):go('→','myMoreFiles'));
+      guide.textContent='В демо показан список разрешённых файлов. Ключи и файлы не выдаются.';
+      back('myCard');break;
+    }
+    case 'myProxy':
+      text='✈️ <b>Прокси для Telegram</b> · Anna\n\nНе передавайте ссылку и QR-код другим людям.';
+      row(button('Подключить прокси'));back('myCard');
+      guide.textContent='В демо нет действующей ссылки на прокси.'+
+        (state.linked&&hasPage?' Учебный QR-код доступен на странице подключения.':'');
+      break;
     case 'myProfiles':
       text='👤 <b>Anna</b>';
       profileNames.forEach(name=>{
@@ -463,8 +536,9 @@ function render(page='home',announce=true,fromRequest=null){
       row(button('Другой процент'));
       back('alerts');break;
     case 'give':
-      text='🔗 <b>Выдать доступ</b> · Anna\n\nСтраница подключения · проверьте, что увидит клиент.';
-      if(state.portal)text+='\nВ разделе «Telegram» карточки можно разрешить ссылку или файлы в /my.';
+      text='🔗 <b>Выдать доступ</b> · Anna\n\nСтраница подключения · проверьте, что увидит клиент. Права меняются в «Подключениях» и «Приложениях».';
+      if(state.portal)text+='\nВ разделе «Telegram» привяжите аккаунт и подтвердите доступ по карточке.';
+      text+='\nСсылка и QR для прокси находятся в разделе «MTProxyL» карточки.\nДля разовой выдачи откройте нужный профиль и скачайте конфиг.';
       row(go('🔗 Страница подключения','page'));
       row(go('📥 Скачать из профиля','files'));back();break;
     case 'files':
@@ -538,27 +612,29 @@ function render(page='home',announce=true,fromRequest=null){
       row(...[1,2,5].map(n=>button(n+' Мбит/с',()=>confirm('Когда квота закончится','Скорость снизится до '+n+' Мбит/с.',()=>state.slow=n,'action'))));
       row(button('Своя скорость'));
       back('quota');break;
+    case 'telegramPage':
     case 'page':{
       const card=pageSummary(modeName(Object.keys(modes).filter(allowed)),allowed('awg')?awgGrants(state.awgApps,true):[]);
       const current=pageSummary(selectedMode,published);
-      const sync=!state.revoked&&card&&current!==card;
+      const sync=!state.revoked&&card&&!state.linked;
       text='🔗 <b>Страница подключения</b> · Anna\n\n';
       text+=state.revoked?'Страница ещё не создана.':hasPage?
         '<b>Что видит клиент</b>\n'+current+(incyHint?'\n\n'+incyHint:''):
         'На странице пока нет доступных подключений.';
       if(awg)text+='\nПлатформа «Роутер» · '+(state.routers&&published.includes('awg')?'доступна':'скрыта');
-      if(sync)text+='\n\nПо прежней ссылке доступно меньше, чем в карточке.';
+      if(sync)text+='\n\nПрава ссылки отличаются от карточки. Перед синхронизацией проверьте, что получит клиент.';
+      if(proxyEnabled()&&hasPage&&state.linked)text+='\nПрокси для Telegram';
       if(state.linked&&!state.revoked)text+='\n\nСтраница повторяет настройки карточки.';
       if(hasPage)row(button('Отправить ссылку и QR',showLink));
       function publish(action,replace){
         const note=state.revoked?'Ссылку и QR передайте клиенту лично.':replace?
           '⚠️ Прежняя ссылка и ссылки на файлы этой страницы перестанут работать. Отправьте клиенту новый адрес.':
           '⚠️ Адрес сохранится. Все, у кого есть ссылка, получат перечисленные подключения.';
-        row(button(action,()=>confirm('<b>'+action+'?</b>',card+'\n\n'+note+
+        row(button(action,()=>confirm('<b>'+action+'?</b>',card+(proxyEnabled()?'\nПрокси для Telegram':'')+'\n\n'+note+
           '\n\nСтраница будет следовать изменениям в «Подключениях» и «Приложениях».',()=>{
             if(replace)state.serial++;
-            state.revoked=false;state.linked=true;state.pageGrant=false;
-          },'page')));
+            state.revoked=false;state.linked=true;retireLegacyGrant();
+          },page)));
       }
       if(!card)text+='\nПроверьте доступ и приложения в карточке.';
       else if(state.revoked)publish('Создать страницу',true);
@@ -567,10 +643,10 @@ function render(page='home',announce=true,fromRequest=null){
         publish('Заменить ссылку',true);
       }
       if(!state.revoked)row(button('Отозвать общую ссылку',()=>confirm('Отозвать общую ссылку?','Личная страница закроется. Выданные ключи останутся действительными.',()=>{
-        state.revoked=true;state.pageGrant=false;
-      },'page')));
-      if(hasPage&&!state.pageGrant&&state.portal)guide.textContent='Для выдачи страницы в /my откройте «Telegram → Открыть доступ к ссылке» в карточке.';
-      back('give');break;
+        state.revoked=true;retireLegacyGrant();
+      },page)));
+      if(hasPage&&!follows()&&state.portal)guide.textContent='Для единой выдачи в /my откройте «Telegram → Доступ по карточке».';
+      back(page==='telegramPage'?'telegram':'give');break;
     }
     case 'apps':
       text='📱 <b>Приложения</b> · Anna\n\nВыберите профиль. Запрет сразу ограничит выдачу по прежней ссылке.';
@@ -584,7 +660,7 @@ function render(page='home',announce=true,fromRequest=null){
         '\n\n⚠️ Адрес сохранится. Расширенный доступ получат все, у кого есть ссылка.',()=>{
           if(!state.awgApps.includes('incy'))state.awgApps.push('incy');
           if(!state.issued.includes('incy'))state.issued.push('incy');
-          state.pageGrant=false;
+          retireLegacyGrant();
         },'apps')));
       back();break;
     case 'awgApps':{

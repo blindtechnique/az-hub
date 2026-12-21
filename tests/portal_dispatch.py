@@ -250,7 +250,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("anna", (await feed(71)).text)
         check = await feed(43, callback=buttons(notice)["Проверить привязку"])
         self.assertIn("<code>71</code>", check.text)
-        linked = await feed(43, callback=buttons(check)["Подтвердить привязку"])
+        linked = await feed(43, callback=buttons(check)["Привязать без выдачи"])
         menu = await feed(71)
         self.assertTrue(menu.protect_content)
         self.assertEqual(list(buttons(menu)), ["anna"])
@@ -292,7 +292,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         hub.request(root, "access", key, "30", rule["confirm"])
         invite = await click(43, await feed(43, callback="hub:tg:" + key), "Создать приглашение")
         await feed(77, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
-        await click(43, await feed(43, callback="hub:tg:" + key), "Подтвердить привязку")
+        await click(43, await feed(43, callback="hub:tg:" + key), "Привязать без выдачи")
         card = await click(77, await feed(77), "boris")
         inbox = await click(77, card, "📝 Заявки")
         choices = await click(77, inbox, "Продлить срок")
@@ -345,6 +345,9 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
 
         # First access is a separate owner opt-in. The administrator chooses
         # the service and duration, and the worker binds the new receipt.
+        config = root / "etc/az-hub/page.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps(dict(enabled=True, base="https://example.org/az")))
         settings = await feed(42, callback="admins:portal")
         self.assertIn("Первый доступ без приглашения · выключен", settings.text)
         self.assertEqual((await feed(78)).text, client_portal.EMPTY)
@@ -374,28 +377,29 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             with patch.object(az_bot_profiles, "issue", side_effect=issue) as issued:
                 offer = await click(44, review, "✅ Подтвердить")
                 issued.assert_called_once()
-            self.assertTrue({"📥 Скачать конфиги", "🔗 Страница подключения", "Позже"} <= buttons(offer).keys())
-            self.assertIsNone(await click(78, offer, "📥 Скачать конфиги"))
-            page = await click(44, offer, "🔗 Страница подключения")
-            marked = [k for k in buttons(page) if k.startswith("☑")]
-            self.assertEqual(len(marked), 1, page.text)
-            self.assertIn("AntiZapret", marked[0])
-            self.assertNotIn("+", marked[0])
-            vpn = next(k for k in buttons(page) if "Полный VPN" in k and "+" not in k)
-            page = await click(44, page, vpn)
-            self.assertTrue(any("Полный VPN" in k and k.startswith("☑") for k in buttons(page)))
-            page = await click(44, page, next(k for k in buttons(page) if k == marked[0].replace("☑", "☐")))
-            review_page = await click(44, page, "Проверить выбор · 1")
-            confirm = await click(44, review_page, "Подтвердить в течение 2 минут")
-            self.assertIn("Разрешить выдачу", buttons(confirm), confirm.text)
+            self.assertEqual([cb for cb in buttons(offer).values() if cb.startswith("give:")],
+                             [buttons(offer)["Доступ по карточке"]])
+            self.assertIsNone(await click(78, offer, "Доступ по карточке"))
+            confirm = await click(44, offer, "Доступ по карточке")
+            self.assertIn("Подтвердить выдачу", buttons(confirm), confirm.text)
             self.assertNotIn("https://", confirm.text)
-            await click(44, confirm, "Разрешить выдачу")
+            self.assertIn("<code>78</code>", confirm.text)
+            self.assertIsNone(await click(78, confirm, "Подтвердить выдачу"))
+            allowed = await click(44, confirm, "Подтвердить выдачу")
+            self.assertIn("Закрыть выдачу в /my", buttons(allowed), allowed.text)
             self.assertIn("Выполнена", next(m for m in reversed(sent) if m.chat_id == 78).text)
             mine = await feed(78, "/my")
             self.assertTrue(next(iter(buttons(mine))).startswith("client-"))
             mine = await click(78, mine, next(iter(buttons(mine))))
+            self.assertNotIn("🔗 Страница подключения", buttons(mine))
+            page = await click(44, allowed, "🔗 Страница подключения")
+            self.assertEqual(buttons(page)["⬅️ Назад"], buttons(allowed)["Закрыть выдачу в /my"].split(":ask-unfollow:")[0])
+            preview = await click(44, page, "Создать страницу")
+            self.assertEqual(buttons(preview)["⬅️ Назад"], buttons(allowed)["🔗 Страница подключения"])
+            with patch.object(app.client_sharing.Sharing, "deliver"):
+                await click(44, preview, "Подтвердить в течение 2 минут")
+            mine = await click(78, mine, "🔄 Обновить")
             self.assertIn("🔗 Страница подключения", buttons(mine))
-            self.assertNotIn("📥 Скачать конфиги", buttons(mine))
         for uid in (79, 80):
             intake = await click(uid, await feed(uid), "📝 Заявка на доступ")
             new = await click(uid, intake, "Запросить доступ")
@@ -439,8 +443,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.ADMINS, {42, 43, 44})
         self.assertEqual(env.read_bytes(), original)
 
-        # A personal proxy is independent of page and file permissions. Revoke
-        # it while the QR is being created, before the middleware's final read.
+        # A legacy, menu-only proxy remains usable until revoked. Revoke it
+        # while the QR is being created, before the middleware's final read.
         from vless_delivery import qr_png
         label = "✈️ Прокси для Telegram"
         link = "https://t.me/proxy?server=example.org&port=4443&secret=" + "a" * 32
@@ -478,14 +482,20 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         fresh.parent.mkdir(parents=True, exist_ok=True)
         fresh.write_bytes(original)
         fresh.chmod(0o600)
-        token = fixture.issue()
+        token = fixture.issue("card")
         admin = await feed(42, callback="admins:portal")
         await feed(42, callback=buttons(admin)["Включить"])
         manage = await feed(42, callback="hub:tg:" + fixture.id)
         invite = await feed(42, callback=buttons(manage)["Создать приглашение"])
         await feed(43, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
         check = await feed(42, callback="hub:tg:" + fixture.id)
-        bound = await feed(42, callback=buttons(check)["Подтвердить привязку"])
+        preview = await click(42, check, "Доступ по карточке")
+        self.assertIn("WireGuard", preview.text)
+        self.assertNotIn(token, preview.text)
+        self.assertNotIn("Привязать и выдать доступ", buttons(await feed(43, callback="hub:tg:" + fixture.id)))
+        allowed = await click(42, preview, "Привязать и выдать доступ")
+        self.assertIn("Закрыть выдачу в /my", buttons(allowed))
+        self.assertNotIn("📥 Файлы в /my", buttons(allowed))
         menu = await feed(43, "/my")
         self.assertEqual(list(buttons(menu)), ["alex"])
         home = await feed(43)
@@ -498,27 +508,31 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("📝 Заявки", buttons(mine))
         self.assertNotIn("📨 Заявки", buttons(mine))
         self.assertTrue(all(cb.startswith("mine:") for cb in buttons(mine).values()))
-        self.assertNotIn("🔗 Страница подключения", buttons(mine))
-        allow = await feed(42, callback=buttons(bound)["Открыть доступ к ссылке"])
-        allowed = await feed(42, callback=buttons(allow)["Разрешить выдачу"])
-        mine = await feed(43, callback=buttons(mine)["🔄 Обновить"])
+        self.assertIn("📥 Скачать конфиги", buttons(mine))
         get_page = buttons(mine)["🔗 Страница подключения"]
         link = await feed(43, callback=get_page)
         self.assertTrue(link.protect_content and link.link_preview_options.is_disabled)
         self.assertIn("https://example.org/az/" + token, link.text)
         self.assertNotIn(token, (await feed(72, callback=get_page)).text)
-        hidden = await feed(42, callback=buttons(allowed)["Скрыть ссылку в боте"])
+        close = await click(42, allowed, "Закрыть выдачу в /my")
+        hidden = await click(42, close, "Подтвердить закрытие")
         self.assertNotIn(token, (await feed(43, callback=get_page)).text)
         # A separate visit after the client's 3-second rate limit window.
         clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 4, time=time.time)
         self.enterContext(patch.object(client_portal, "time", clock))
-        draft = await click(42, hidden, "📥 Файлы в /my")
-        check = await click(42, draft, next(k for k in buttons(draft) if "WireGuard" in k))
-        saved = await click(42, check, "Сохранить выбор · 1")
-        self.assertIn("Файлов · 1", saved.text)
-        self.assertNotIn("Файлов · 1", (await click(42, check, "Сохранить выбор · 1")).text)
         mine = await click(43, mine, "🔄 Обновить")
         self.assertNotIn("🔗 Страница подключения", buttons(mine))
+        self.assertNotIn("📥 Скачать конфиги", buttons(mine))
+        # A stale invitation approval cannot re-enable delivery.
+        self.assertNotIn("Закрыть выдачу в /my", buttons(await click(42, preview, "Привязать и выдать доступ")))
+        draft = await click(42, hidden, "Доступ по карточке")
+        self.assertIn("WireGuard", draft.text)
+        self.assertNotIn(token, draft.text)
+        saved = await click(42, draft, "Подтвердить выдачу")
+        self.assertIn("Закрыть выдачу в /my", buttons(saved))
+        self.assertNotIn("Закрыть выдачу в /my", buttons(await click(42, draft, "Подтвердить выдачу")))
+        mine = await click(43, mine, "🔄 Обновить")
+        self.assertIn("🔗 Страница подключения", buttons(mine))
         files = await click(43, mine, "📥 Скачать конфиги")
         download = next(cb for cb in buttons(files).values() if cb.startswith("mine:file:"))
         self.assertEqual((await feed(72, callback=download)).text, client_portal.UNAVAILABLE)
@@ -526,9 +540,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(document.document.data, fixture.raw.encode())
         self.assertTrue(document.document.filename.endswith("alex.conf"))
         self.assertNotIn(token, document.caption)
-        edit = await click(42, hidden, "📥 Файлы в /my")
-        clear = await click(42, edit, "Снять все отметки")
-        await click(42, clear, "Закрыть скачивание")
+        clear = await click(42, saved, "Закрыть выдачу в /my")
+        await click(42, clear, "Подтвердить закрытие")
         self.assertEqual((await feed(43, callback=download)).text, client_portal.UNAVAILABLE)
         self.assertNotIn("📥 Скачать конфиги", buttons(await click(43, mine, "🔄 Обновить")))
         current = await feed(42, callback="hub:tg:" + fixture.id)
@@ -538,12 +551,13 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("👥 Клиенты", buttons(await feed(43)))
         self.assertEqual(fixture.call("link")["url"], "https://example.org/az/" + token)
 
-        # A non-admin asks to attach VLESS. The offer must not include the existing
-        # WG file or full VPN by default, nor change an existing private URL.
+        # A non-admin asks to attach VLESS. Files follow the card after explicit
+        # confirmation. The restricted legacy page stays separate until sync.
+        token = fixture.issue()
         bound = await feed(42, callback="hub:tg:" + fixture.id)
         invite = await click(42, bound, "Создать приглашение")
         await feed(81, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
-        await click(42, await feed(42, callback="hub:tg:" + fixture.id), "Подтвердить привязку")
+        await click(42, await feed(42, callback="hub:tg:" + fixture.id), "Привязать без выдачи")
         with patch.object(az_console, "protocols", return_value={"vless": "VLESS"}):
             mine = await click(81, await feed(81, "/my"), "alex")
             choices = await click(81, mine, "📝 Заявки")
@@ -555,17 +569,19 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             with patch.object(az_bot_profiles, "issue", side_effect=issue) as issued:
                 offer = await click(43, review, "✅ Подтвердить")
                 issued.assert_called_once()
-            self.assertIn("📥 Скачать конфиги", buttons(offer))
-            self.assertIsNone(await click(81, offer, "📥 Скачать конфиги"))
-            draft = await click(43, offer, "📥 Скачать конфиги")
-            checked, = [k for k in buttons(draft) if k.startswith("✅")]
-            self.assertIn("VLESS · AntiZapret", checked)
+            self.assertNotIn("📥 Скачать конфиги", buttons(offer))
+            self.assertIsNone(await click(81, offer, "Доступ по карточке"))
+            draft = await click(43, offer, "Доступ по карточке")
+            self.assertIn("VLESS · AntiZapret", draft.text)
+            self.assertIn("WireGuard", draft.text)
+            self.assertIn("синхронизац", draft.text)
             self.assertNotIn("📥 Скачать конфиги", buttons(await click(81, mine, "🔄 Обновить")))
-            await click(43, draft, "Сохранить выбор · 1")
+            result = await click(43, draft, "Подтвердить выдачу")
+            self.assertIn("синхронизируйте", result.text)
             mine = await click(81, mine, "🔄 Обновить")
             self.assertNotIn("🔗 Страница подключения", buttons(mine))
             files = await click(81, mine, "📥 Скачать конфиги")
-            download = next(cb for cb in buttons(files).values() if cb.startswith("mine:file:"))
+            download = next(cb for title, cb in buttons(files).items() if "VLESS · AntiZapret" in title)
             doc = await feed(81, callback=download)
             self.assertEqual(doc.chat_id, 81)
             self.assertTrue(doc.document.filename.endswith("alex.json"))
@@ -580,8 +596,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             async def revoke_after_read(bot, uid, op, *args):
                 result = await original_read(bot, uid, op, *args)
                 if op == "file":
-                    rev = dispatch(root, 42, "tg-grants", [BOT, fixture.id, ""])["revision"]
-                    dispatch(root, 42, "tg-grant", [BOT, fixture.id, rev])
+                    rev = dispatch(root, 42, "tg-status", [BOT, fixture.id, ""])["revision"]
+                    dispatch(root, 42, "tg-unfollow", [BOT, fixture.id, rev])
                 return result
             count = sum(m.__api_method__ == "sendDocument" for m in sent)
             with patch.object(client_portal, "_read", side_effect=revoke_after_read):

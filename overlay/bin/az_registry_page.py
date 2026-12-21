@@ -32,7 +32,7 @@ def menus(available: Catalog, devices: set[str], selected: list[str], old: Item 
     ready = bool(desired)
     follows = bool(old and old.get("follows_card") is True)
     # Never infer permission to expand an old address from a coincidental match.
-    differs = sync_apps or set(selected) != set(desired)
+    differs = not follows or sync_apps or set(selected) != set(desired)
     return dict(card_page=True, card_ready=ready, follows_card=follows,
                 needs_sync=bool(old and bool(old.get("standalone")) == standalone and differs and ready),
                 router_files=files)

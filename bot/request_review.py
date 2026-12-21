@@ -86,12 +86,12 @@ def preview(data):
         lines.append(escape(data["protocol"]) + " · " + DAYS[str(days)])
         if days:
             lines.append("Временная карточка будет удалена через 3 дня после истечения срока.")
-        lines.append("Карточка будет привязана к этому Telegram ID. После создания выберите файлы или страницу.")
+        lines.append("Карточка будет привязана к этому Telegram ID. После создания проверьте доступ в /my.")
     elif data["kind"] == "lost":
         lines += [escape(plan["title"]), "Будут отозваны · " + escape(", ".join(data["protocols"])),
                   "Ключи других устройств сохранятся. Новое устройство добавляется отдельно."]
     elif data["kind"] == "protocol":
-        lines.append("Если страница связана с карточкой, новый протокол получат все, у кого есть ссылка.")
+        lines.append("Новый протокол появится на странице и в /my там, где включён доступ по карточке.")
     elif data["kind"] == "budget":
         lines.append("Новая квота · " + volume(plan["limit"]))
         lines.append("Уже использовано · " + volume(plan["used"]))
@@ -147,12 +147,10 @@ async def navigate(c, state, action, panel, pending):
             return ("✅ Ключи потерянного устройства отозваны. Добавьте устройство и выдайте новые ключи.",
                     [[("➕ Добавить устройство", "hub:dadd:" + result["card"])], *rows, back(HOME)])
         if result.get("issued"):
-            await state.update_data(offer=dict(rid=rid, actor=actor, uid=result["notify"], key=result["card"],
-                                               issued=result["issued"]))
+            await state.update_data(offer=dict(rid=rid, actor=actor, uid=result["notify"], key=result["card"]))
             text = ("✅ <b>Заявка выполнена</b>\n👤 " + escape(result["issued"][0])
-                    + "\n\nЧто разрешить клиенту в /my? Выбор можно изменить в карточке.")
-            return text, [[("📥 Скачать конфиги", "give:files:" + rid)],
-                          [("🔗 Страница подключения", "give:page:" + rid)], *rows, [("Позже", HOME)]]
+                    + "\n\nПроверьте доступ в /my. Подключения и приложения выбираются в карточке.")
+            return text, [[("Доступ по карточке", "give:card:" + rid)], *rows, back(HOME)]
         return "📨 Заявка · " + STATES[result["state"]], rows + [back(HOME)]
 
     match = re.fullmatch(r"rq:(view|term|plan|ask):" + ROUTE + r"(?::([a-z0-9.]{1,18}))?", action)

@@ -36,6 +36,24 @@ class Delivery(unittest.TestCase):
         result = worker.respond(self.root, json.dumps(data).encode())
         return result.get("payload", result)
 
+    def test_proxy_page_needs_manager_including_recheck_before_save(self):
+        with patch.object(worker.az_share, "proxy_rights", return_value=(True, False, "live")):
+            with self.assertRaises(PermissionError):
+                self.rpc("share", "card")
+            plan = self.rpc("share", "card", actor=42)
+            with patch.object(worker, "manager", side_effect=([42], [42], PermissionError)):
+                with self.assertRaises(PermissionError):
+                    self.rpc("share", "card", plan["confirm"], actor=42)
+            self.assertFalse(self.rpc("options")["shared"])
+            ticket = self.rpc("share", "card", actor=42)["confirm"]
+            url = self.rpc("share", "card", ticket, actor=42)["url"]
+        with patch.object(worker.az_share, "proxy_rights", return_value=(True, True, "live")):
+            with self.assertRaises(PermissionError):
+                self.rpc("link")
+            self.assertEqual(self.rpc("link", actor=42)["url"], url)
+        with patch.object(worker.az_share, "proxy_rights", side_effect=ValueError):
+            self.assertTrue(self.rpc("unshare", token=self.rpc("unshare")["confirm"])["saved"])
+
     def assert_router_export(self, card, label, expected):
         import az_console_files as console
 

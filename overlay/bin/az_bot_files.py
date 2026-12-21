@@ -152,6 +152,8 @@ def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
                 caption = label + (" · " + variant["label"] if variant else "")
                 options[code] = label + " (." + ext + ")"
                 files[fid] = dict(option=code, label=caption)
+                if variant:
+                    files[fid]["app"] = APPS[variant["app"]]
                 if requested == fid:
                     if fmt == "vless":
                         raw = render_json(module, data, user, variant)
@@ -167,6 +169,16 @@ def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
             if requested in files:
                 raise
     return options, defaults, files
+
+
+def summary(options: Payload, files: Payload) -> list[str]:
+    """Include the allowed JSON clients once, even when several transports are available."""
+    apps: dict[str, set[str]] = {}
+    for item in files.values():
+        if "app" in item:
+            apps.setdefault(item["option"], set()).add(item["app"])
+    return ["Файл · " + label + (" · " + ", ".join(sorted(apps[key])) if key in apps else "")
+            for key, label in options.items()]
 
 
 def saved(db: sqlite3.Connection, handle: str) -> set[str]:
@@ -193,18 +205,23 @@ def edit(root: Path, db: sqlite3.Connection, row: sqlite3.Row, group: Payload, c
 
 
 def personal(root: Path, db: sqlite3.Connection, binding: sqlite3.Row, group: Payload, card: Payload,
-             issues: Any, epoch: str, file: str = "") -> Payload:
+             issues: Any, epoch: str, file: str = "", *, follows_card: bool = False) -> Payload:
     handle = binding["handle"]
-    grants = saved(db, handle)
-    require(grants)
-    if file:
-        require(file in grants)
-    _, _, files = catalog(root, group, card, issues, handle, file)
     stamp = [epoch, binding["uid"], handle, binding["revision"], card["revision"]]
+    grants: set[str] = set()
+    if follows_card:
+        # A callback from a prior grant, binding or portal activation cannot
+        # select a file from a freshly confirmed card.
+        scope = hub.fingerprint("card-files", *stamp)
+    else:
+        grants = saved(db, handle)
+        require(grants and (not file or file in grants))
+        scope = handle
+    _, _, files = catalog(root, group, card, issues, scope, file)
     if file:
         data = files.get(file, {})
         require(data.get("content"))
         return dict(filename=data["filename"], content=data["content"], label=data["label"],
                     stamp=hub.fingerprint(*stamp, file, data["digest"]))
-    choices = {k: v["label"] for k, v in files.items() if k in grants}
+    choices = {k: v["label"] for k, v in files.items() if follows_card or k in grants}
     return dict(name=card["name"], files=choices, stamp=hub.fingerprint(*stamp, choices))

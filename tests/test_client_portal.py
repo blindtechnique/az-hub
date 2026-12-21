@@ -377,6 +377,93 @@ class ClientPortal(unittest.TestCase):
                 self.tg(71, "file", old, fid)
         self.assertFalse(self.tg(43, "grants", key)["stored"])
 
+    def test_follow_requires_exact_binding_and_preview_and_preserves_a_narrow_page(self):
+        fixture, key, handle = self.file_fixture()
+        token = fixture.issue()
+        self.act("allow", key)
+        old_grants = self.tg(43, "grants", key)
+        event = old_grants["revision"] + ":" + next(iter(old_grants["options"]))
+        self.tg(43, "grant", key, event)
+        previous, = self.tg(71, "files", handle)["files"]
+        url = self.tg(71, "page", handle)["url"]
+        preview = self.tg(43, "status", key)
+        self.assertTrue(preview["can_follow"] and preview["sync_required"] and preview["legacy_access"])
+        self.assertIn(".conf", str(preview["access_summary"]))
+        self.assertNotIn(token, str(preview))
+        self.assertNotIn(fixture.pub, str(preview))
+        ref = fixture.call("show")["profiles"][0]["ref"]
+        fixture.apply("wg-policy", ref + ":wg:off")
+        with self.assertRaises(PermissionError):
+            self.tg(43, "follow", key, preview["revision"])
+        fixture.apply("wg-policy", ref + ":wg:on")
+        preview = self.tg(43, "status", key)
+        self.assertTrue(self.tg(43, "follow", key, preview["revision"])["saved"])
+        self.assertTrue(self.tg(43, "status", key)["follows_card"])
+        self.assertFalse(self.tg(71, "card", handle)["page"])
+        self.assertTrue(fixture.get(token))
+        for actor, op, target, arg in ((43, "follow", key, preview["revision"]),
+                                       (71, "page", handle, ""), (71, "file", handle, previous),
+                                       (43, "grant", key, event), (43, "grants", key, "")):
+            with self.assertRaises(PermissionError):
+                self.tg(actor, op, target, arg)
+        for action in ("allow", "deny"):
+            with self.assertRaises(PermissionError):
+                self.act(action, key)
+        fixture.apply("share-keep", "card")
+        self.assertEqual(self.tg(71, "page", handle)["url"], url)
+        fid, = self.tg(71, "files", handle)["files"]
+        self.assertEqual(b64decode(self.tg(71, "file", handle, fid)["content"]), fixture.raw.encode())
+        with self.assertRaises(PermissionError):
+            self.tg(72, "file", handle, fid)
+        self.act("unfollow", key)
+        self.assertFalse(self.tg(71, "card", handle)["page"])
+        self.assertFalse(self.tg(71, "card", handle).get("downloads"))
+        with self.assertRaises(PermissionError):
+            self.act("allow", key)
+        self.act("follow", key)
+        with self.assertRaises(PermissionError):
+            self.tg(71, "file", handle, fid)
+        self.assertEqual(self.tg(71, "page", handle)["url"], url)
+        fixture.apply("wg-policy", ref + ":wg:off")
+        self.assertFalse(self.tg(71, "card", handle)["downloads"])
+        self.assertEqual(fixture.wg.read_text(), fixture.raw)
+
+    def test_approve_follow_consent_is_bound_to_candidate_and_resets_on_relink(self):
+        fixture, key, _ = self.file_fixture()
+        self.act("unlink", key)
+        self.tg(72, "claim", self.act("invite", key)["invitation"])
+        old = self.tg(43, "status", key)
+        self.assertEqual(old["candidate"], 72)
+        with self.assertRaises(PermissionError):
+            self.act("approve-follow", key, issuer=42)
+        self.act("cancel", key)
+        self.tg(73, "claim", self.act("invite", key)["invitation"])
+        with self.assertRaises(PermissionError):
+            self.tg(43, "approve-follow", key, old["revision"])
+        self.assertEqual(self.act("approve-follow", key)["notify"], 73)
+        handle = self.tg(73, "mine")["cards"][0]["handle"]
+        self.assertTrue(self.tg(73, "card", handle)["downloads"])
+        self.assertFalse(self.tg(73, "card", handle)["page"])
+        fixture.issue("card")
+        self.assertTrue(self.tg(73, "card", handle)["page"])
+        fid, = self.tg(73, "files", handle)["files"]
+        portal.pause_after_rollback(self.root)
+        with self.assertRaises(PermissionError):
+            self.tg(73, "page", handle)
+        self.toggle()
+        with self.assertRaises(PermissionError):
+            self.tg(73, "file", handle, fid)
+        self.assertTrue(self.tg(73, "card", handle)["downloads"])
+        previous = self.tg(43, "status", key)["revision"]
+        self.act("unlink", key)
+        new = self.bind(key, who=72)
+        self.assertFalse(self.tg(72, "card", new).get("downloads"))
+        self.assertFalse(self.tg(72, "card", new)["page"])
+        with self.assertRaises(PermissionError):
+            self.tg(43, "follow", key, previous)
+        with self.assertRaises(PermissionError):
+            self.tg(73, "files", handle)
+
     def test_cli_proxy_grant_reaches_only_the_current_telegram_binding(self):
         import test_mt_users
         fixture = test_mt_users.Users()
@@ -387,10 +474,28 @@ class ClientPortal(unittest.TestCase):
         env.write_text(env.read_text() + "AWG_BOT_TOKEN=123456:offline\n")
         self.toggle()
         handle = self.bind(fixture.key)
+        old = self.tg(42, "status", fixture.key)["revision"]
         binding = fixture.apply("create")["binding"]
         link = fixture.cli("link", binding)["link"]
         self.assertNotIn("mtproxy", self.tg(71, "card", handle))
-        fixture.apply("menu-on", binding)
+        self.assertTrue(self.tg(43, "status", fixture.key)["manager_required"])
+        with self.assertRaises(PermissionError):
+            self.act("follow", fixture.key)
+        with self.assertRaises(PermissionError):
+            self.tg(42, "follow", fixture.key, old)
+        # A manager can lose their role between preview and the final check.
+        revision = self.tg(42, "status", fixture.key)["revision"]
+        authority = portal.manager(self.root, 42)
+        with patch.object(portal, "manager", side_effect=[authority, PermissionError()]):
+            with self.assertRaises(PermissionError):
+                self.tg(42, "follow", fixture.key, revision)
+        self.assertNotIn("mtproxy", self.tg(71, "card", handle))
+        with patch.object(az_mt_delivery, "card_access", side_effect=ValueError("pending")):
+            status = self.tg(43, "status", fixture.key)
+            self.assertTrue(status["access_unavailable"])
+            with self.assertRaises(PermissionError):
+                self.tg(43, "follow", fixture.key, status["revision"])
+        self.act("follow", fixture.key, issuer=42)
         # A portal read needs neither the Telemt HTTP API nor network privileges.
         with patch.object(az_mt_delivery.engine, "users", side_effect=AssertionError):
             ticket = self.tg(71, "card", handle)["mtproxy"]
@@ -398,16 +503,21 @@ class ClientPortal(unittest.TestCase):
             self.assertEqual((data["link"], data["name"]), (link, "alice"))
         with self.assertRaises(PermissionError):
             self.tg(72, "mt", handle, ticket)
-        fixture.apply("menu-off", binding)
+        fixture.apply("card-off", binding)
         self.assertNotIn("mtproxy", self.tg(71, "card", handle))
-        fixture.apply("menu-on", binding)
+        fixture.apply("card-on", binding)
         with self.assertRaises(PermissionError):
             self.tg(71, "mt", handle, ticket)
         self.act("unlink", fixture.key)
         self.assertFalse({"menu-on", "menu-off"}.intersection(fixture.cli()["actions"]))
+        self.tg(72, "claim", self.act("invite", fixture.key)["invitation"])
+        with self.assertRaises(PermissionError):
+            self.act("approve-follow", fixture.key)
+        self.assertFalse(self.tg(72, "mine")["cards"])
+        self.act("cancel", fixture.key)
         replacement = self.bind(fixture.key, who=72)
         self.assertNotIn("mtproxy", self.tg(72, "card", replacement))
-        fixture.apply("menu-on", binding)
+        self.act("follow", fixture.key, issuer=42)
         new_ticket = self.tg(72, "card", replacement)["mtproxy"]
         self.assertEqual(self.tg(72, "mt", replacement, new_ticket)["link"], link)
         fixture.apply("disable", binding)
@@ -415,7 +525,7 @@ class ClientPortal(unittest.TestCase):
             self.tg(72, "mt", replacement, new_ticket)
         self.assertNotIn("mtproxy", self.tg(72, "card", replacement))
 
-    def test_page_and_personal_proxy_grants_are_independent(self):
+    def test_legacy_proxy_grants_are_not_silently_unified_or_reactivated(self):
         import test_mt_users
         fixture = test_mt_users.Users()
         self.addCleanup(fixture.doCleanups)
@@ -429,24 +539,35 @@ class ClientPortal(unittest.TestCase):
         url = grant.issue()
         binding = fixture.apply("create")["binding"]
         link = fixture.cli("link", binding)
-        fixture.apply("page-on", binding)
+        fixture.legacy("page-on", url)
         self.assertEqual(grant.page(url)["mtproxy"], link)
         self.assertNotIn("mtproxy", self.tg(71, "card", handle))
-        both = fixture.apply("menu-on", binding)
-        self.assertTrue({"menu-off", "page-off"}.issubset(both["actions"]))
+        with self.assertRaises(PermissionError):
+            self.act("allow", fixture.key)
+        fixture.legacy("menu-on", handle)
+        self.assertTrue(self.tg(43, "status", fixture.key)["mtproxy"])
         card = self.tg(71, "card", handle)
         self.assertFalse(card["page"])
         self.assertFalse(card.get("downloads"))
         ticket = card["mtproxy"]
         self.assertEqual(self.tg(71, "mt", handle, ticket)["link"], link["link"])
-        fixture.apply("page-off", binding)
-        self.assertNotIn("mtproxy", grant.page(url))
-        self.assertEqual(self.tg(71, "mt", handle, ticket)["link"], link["link"])
-        fixture.apply("page-on", binding)
-        fixture.apply("menu-off", binding)
+        self.act("unfollow", fixture.key)
         self.assertEqual(grant.page(url)["mtproxy"], link)
         with self.assertRaises(PermissionError):
             self.tg(71, "mt", handle, ticket)
+        self.act("follow", fixture.key, issuer=42)
+        self.assertNotIn("mtproxy", self.tg(71, "card", handle))
+        fixture.apply("card-on", binding)
+        grant.apply("share-keep", "card")
+        preview = self.tg(42, "status", fixture.key)["access_summary"]
+        self.assertEqual(sum("Прокси для Telegram" in label for label in preview), 1)
+        card = self.tg(71, "card", handle)
+        self.assertTrue(card["page"] and card["mtproxy"] and card["downloads"])
+        self.assertEqual(grant.page(url)["mtproxy"], link)
+        self.assertEqual(self.tg(71, "mt", handle, card["mtproxy"])["link"], link["link"])
+        fixture.apply("card-off", binding)
+        self.assertNotIn("mtproxy", grant.page(url))
+        self.assertNotIn("mtproxy", self.tg(71, "card", handle))
 
     def test_proxy_requires_current_account_menu_and_proxy_binding(self):
         fixture, key, handle = self.file_fixture()
@@ -538,6 +659,22 @@ class ClientPortal(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.tg(72, "file", handle, fid)
 
+    def test_follow_openvpn_rechecks_certificate_and_never_uses_another_device(self):
+        fixture, wg, other = self.file_fixture()
+        index, config = fixture.openvpn_files()
+        key = next(c["id"] for c in fixture.cards() if c["id"] != wg)
+        handle = self.bind(key, who=72)
+        self.act("follow", key)
+        self.act("follow", wg)
+        fid, = self.tg(72, "files", handle)["files"]
+        data = self.tg(72, "file", handle, fid)
+        self.assertEqual(b64decode(data["content"]), config.read_bytes())
+        with self.assertRaises(PermissionError):
+            self.tg(71, "file", other, fid)
+        index.write_text(index.read_text().replace("V\t", "R\t"))
+        with self.assertRaises(PermissionError):
+            self.tg(72, "file", handle, fid)
+
     def test_awg_app_only_or_download_prohibition_hides_files(self):
         fixture, wg, _ = self.file_fixture()
         fixture.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
@@ -577,6 +714,58 @@ class ClientPortal(unittest.TestCase):
                 self.assertEqual(kind, "incy")
                 profile, = json.loads(raw)["profiles"]
                 self.assertEqual(profile["type"], "amneziawg")
+
+        preview = self.tg(43, "status", key)
+        self.assertIn("INCY", str(preview["access_summary"]))
+        self.assertNotIn(".conf", str(preview["access_summary"]))
+        self.tg(43, "follow", key, preview["revision"])
+        self.assertTrue(self.tg(72, "page", handle)["url"].endswith("/" + token))
+        self.assertFalse(self.tg(72, "card", handle)["downloads"])
+        self.assertEqual(self.tg(72, "files", handle)["files"], {})
+        self.assertEqual(page()["incy"], original["incy"])
+        fixture.apply("wg-policy", ref + ":awg,incy:on:v2")
+        allowed, = self.tg(72, "files", handle)["files"]
+        self.assertEqual(b64decode(self.tg(72, "file", handle, allowed)["content"]), fixture.raw.encode())
+        fixture.apply("wg-policy", ref + ":incy:off:v2")
+        with self.assertRaises(PermissionError):
+            self.tg(72, "file", handle, allowed)
+        self.assertEqual(page()["incy"], original["incy"])
+
+    def test_follow_live_vless_json_only_for_allowed_apps_and_modes(self):
+        user, renderer = vless_fixture(self.root, "alice")
+        self.enterContext(patch.object(az_bot_files, "renderer", return_value=renderer))
+        key = next(c["id"] for c in hub.request(self.root, "list")["clients"] if c["name"] == "alice")
+        self.toggle()
+        handle = self.bind(key)
+        old = self.tg(43, "status", key)
+        state = self.root / "etc/antizapret-vless/state.json"
+        conf = json.loads(state.read_bytes())
+        conf["users"]["alice"] = dict(user, page_apps=["happ"])
+        state.write_text(json.dumps(conf))
+        with self.assertRaises(PermissionError):
+            self.tg(43, "follow", key, old["revision"])
+        groups = hub.load(self.path)
+        groups[key]["connections"] = {"vless": {"vpn": False}}
+        hub.save(self.path, groups)
+        preview = self.tg(43, "status", key)
+        self.assertIn("Happ", str(preview["access_summary"]))
+        self.assertNotIn("v2rayNG", str(preview["access_summary"]))
+        self.assertNotIn(user["az"], str(preview))
+        self.tg(43, "follow", key, preview["revision"])
+        granted = self.tg(71, "files", handle)["files"]
+        self.assertTrue(granted)
+        for fid, label in granted.items():
+            self.assertIn("Happ", label)
+            self.assertIn("AntiZapret", label)
+            raw = b64decode(self.tg(71, "file", handle, fid)["content"])
+            self.assertIn(user["az"].encode(), raw)
+            self.assertNotIn(user["vpn"].encode(), raw)
+        for policy in (dict(page_json=False), dict(device_binding=True), dict(quota={"limit": 1, "down": 1})):
+            conf["users"]["alice"] = {**user, **policy}
+            state.write_text(json.dumps(conf))
+            self.assertFalse(self.tg(71, "card", handle)["downloads"])
+            with self.assertRaises(PermissionError):
+                self.tg(71, "file", handle, next(iter(granted)))
 
     def test_direct_json_files_follow_app_mode_and_hwid_without_sharing(self):
         user, renderer = vless_fixture(self.root, "alice")

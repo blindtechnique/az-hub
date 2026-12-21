@@ -137,6 +137,18 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         await self.click(preview[APPLY])
         self.assertEqual(self.writes, [("share-keep", "card", "keep")])
 
+    async def test_telegram_page_preview_and_sync_keep_the_binding_as_parent(self):
+        start = self.card_page().removesuffix("give") + "tg"
+        menu = await self.click(start)
+        telegram = "hub:tg:" + self.lab.key
+        self.assertEqual(menu[BACK], telegram)
+        for label in ("Заменить ссылку", "Отозвать общую ссылку", SYNC):
+            preview = await self.click(menu[label])
+            self.assertEqual(preview[BACK], start)
+        self.options.update(needs_sync=False, follows_card=True)
+        self.assertEqual((await self.click(preview[APPLY]))[BACK], telegram)
+        self.assertEqual(self.writes, [("share-keep", "card", "keep")])
+
     async def test_concurrent_confirmation_has_one_claim(self):
         start = self.card_page()
         menu = await self.click(start)
@@ -246,29 +258,23 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plans, ["on:" + item])
         self.assertFalse(self.writes)
 
-    async def test_card_page_keeps_first_access_offer_narrow(self):
+    async def test_retired_file_page_and_confirmation_buttons_do_not_expand_legacy_access(self):
         import client_portal
-        device = "d"*20
-        self.card_page(shared=False, selected=[], summary=[], needs_sync=False, device_options=[device])
-        self.options["options"][device] = "alex · Отдельный ключ"
-        key, rid = self.lab.key, "d"*20
-        self.lab.data["offer"] = dict(key=key, rid=rid, actor=43, uid=71, issued=["alex", "vless"])
-        item = dict(state="done", kind="new", name="alex", uid=71, card=key)
-        info = dict(name="alex", uid=71, defaults={"two":["alex", "vless"], device:["alex", "vless"]})
-        with patch.object(client_portal, "_admin", side_effect=[item, info]):
-            picker = await self.click("give:page:" + rid)
-        self.assertIn("☑ VLESS", picker)
-        self.assertIn("☐ AWG", picker)
-        self.assertFalse(any(device in value for value in picker.values()))
-        self.assertEqual(self.lab.data["share_selection"][1], ["two"])
-        picker = await self.click(picker["☐ AWG"])
-        picker = await self.click(picker["☑ AWG"])
-        self.assertFalse(any(device in value for value in picker.values()))
-        await self.click(picker["Проверить выбор · 1"])
-        self.assertEqual(self.plans, ["two:retain"])
-        self.assertEqual(self.lab.data["page_offer"]["rid"], rid)
-        self.assertFalse(self.writes)
-        self.assertIn(device, self.options["options"])
+        key, rid, nonce = self.lab.key, "d"*20, "a"*16
+        offer = dict(key=key, rid=rid, actor=43, uid=71, issued=["alex", "vless"])
+        self.lab.data.update(offer=offer, page_offer=offer, grant_draft=dict(nonce=nonce, actor=43),
+                             hub_pending=(nonce, 1e15, "share", key, "one:retain", "confirm"))
+        with patch.object(client_portal, "_admin") as admin:
+            for cb in ("give:page:" + rid, "give:files:" + rid, "give:edit:" + key, "give:save:" + nonce,
+                       "hub:apply:" + nonce, "hub:address:" + nonce + ":keep", "hub:issue:" + key):
+                menu = await self.click(cb)
+                self.assertNotIn("Подтвердить выдачу", menu)
+                self.assertNotIn("Сохранить выбор", menu)
+                self.assertIn("hub_pending", self.lab.data)
+            for op in ("allow", "deny", "ask-allow"):
+                await self.click(f"hub:tg:{key}:{op}:" + "a"*20)
+            admin.assert_not_awaited()
+        self.assertFalse(self.writes or self.plans)
 
     async def test_card_page_single_app_shows_notice_for_recipients(self):
         self.single("vpn")
@@ -279,21 +285,55 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertIn("все, у кого есть ссылка", self.lab.text)
         self.assertFalse(self.writes)
 
-    async def test_no_new_file_after_approval_can_open_apps_without_granting(self):
+    async def test_approval_requires_same_actor_request_and_current_binding(self):
         import client_portal
-        self.single("vless")
         key, rid = self.lab.key, "d"*20
-        self.lab.data["offer"] = dict(key=key, rid=rid, actor=43, uid=71, issued=["alex", "vless"])
+        offer = dict(key=key, rid=rid, actor=43, uid=71)
         item = dict(state="done", kind="new", name="alex", uid=71, card=key)
-        info = dict(name="alex", uid=71, defaults={"e"*20:["alex", "vless"]}, options={},
-                    stored=False, selected=[], revision="r")
-        with patch.object(client_portal, "_admin", side_effect=[item, info]):
-            menu = await self.click("give:files:" + rid)
-        self.assertIn("нет доступного файла", self.lab.text)
-        self.assertIn("🔗 Страница подключения", menu)
-        self.assertFalse(any("Сохранить" in title for title in menu))
-        self.assertIn(HAPP, await self.click(menu["📱 Приложения"]))
+        cb = "give:card:" + rid
+        self.lab.data["offer"] = dict(offer, actor=42)
+        with patch.object(client_portal, "_admin") as admin:
+            await self.click(cb)
+            admin.assert_not_awaited()
+        for overrides in (dict(uid=72), dict(card="f"*20), dict(kind="term"), dict(state="pending"), {}):
+            self.lab.data["offer"] = offer
+            with patch.object(client_portal, "_admin", side_effect=[dict(item, **overrides),
+                                                                     dict(uid=72, enabled=True)]) as admin:
+                menu = await self.click(cb)
+            self.assertNotIn("Подтвердить выдачу", menu)
+            self.assertEqual([call.args[2] for call in admin.await_args_list],
+                             ["rq-item"] if overrides else ["rq-item", "status"])
         self.assertFalse(self.writes or self.plans)
+
+    async def test_portal_previews_all_grants_and_refuses_stale_navigation(self):
+        import client_portal
+        route = "hub:tg:" + self.lab.key
+        info = dict(name="A&B", uid=71, revision="a"*20, enabled=True, can_follow=True, legacy_access=True,
+                    allowed=True, access_summary=["<Happ>", "INCY", "AWG", "VPN", "WireGuard", "OpenVPN", "VLESS",
+                                                  "Прокси для Telegram"])
+        with (patch.object(client_portal, "_admin", return_value=info) as api,
+              patch.object(bot.bot_admins.AdminMenu, "label", return_value="@demo")):
+            menu = await self.click(route)
+            self.assertIn("Прежняя выдача в /my · страница", self.lab.text)
+            self.assertIn("Закрыть выдачу в /my", menu)
+            preview = await self.click(menu["Доступ по карточке"])
+            self.assertIn("&lt;Happ&gt;", self.lab.text)
+            self.assertNotIn("Подтвердить выдачу", preview)
+            last = await self.click(preview["→"])
+            self.assertIn("Прокси для Telegram", self.lab.text)
+            self.assertIn("Подтвердить выдачу", last)
+            self.assertEqual(last[BACK], route)
+            info.update(revision="b"*20)
+            self.assertNotIn("Подтвердить выдачу", await self.click(preview["→"]))
+            info.update(manager_required=True, can_follow=False)
+            self.assertNotIn("Доступ по карточке", await self.click(route))
+            self.assertIn("суперадминистратор", self.lab.text)
+            info.update(manager_required=False, access_unavailable=True)
+            failed = await self.click(route)
+            self.assertNotIn("Доступ по карточке", failed)
+            self.assertIn("Закрыть выдачу в /my", failed)
+            self.assertIn("проверить выдачу", self.lab.text)
+            self.assertTrue(all(call.args[2] == "status" for call in api.await_args_list))
 
     async def test_vless_direct_preview_commit_and_return(self):
         self.single("vless")

@@ -32,7 +32,7 @@ COMMANDS = {"create", "bind", "unbind", "enable", "disable", "delete"} | deliver
 NEED = "Сначала подключите MTProxyL в разделе «Компоненты»."
 REOPEN = "Карточка или привязка изменились. Откройте MTProxyL заново."
 EXTERNAL = "Существующий пользователь. Управление доступом остаётся в MTProxyL."
-SEPARATE = "У прокси отдельный доступ. Срок и квота VPN на него не распространяются."
+SEPARATE = "Срок и квота VPN не ограничивают работу уже выданной ссылки на прокси."
 
 
 def available(root: Path) -> bool:
@@ -71,6 +71,7 @@ def _card(root: Path, key: str) -> Payload:
     if "menu" in anchors and not _bound(root, key, anchors["menu"]):
         del anchors["menu"]
     card["_targets"] = anchors
+    card["_follows"] = (groups.get(key, {}).get("share") or {}).get("follows_card") is True
     return card
 
 
@@ -126,6 +127,12 @@ class State:
         taken = {n.casefold() for n in self.rows.keys() | self.bindings.keys()}
         return label if store.NAMED.fullmatch(label) and label.casefold() not in taken else ""
 
+    def new_host(self) -> str:
+        # A new user has no Telemt response yet. Pin the advertised host at
+        # preview and check the exact new link before persisting its grant.
+        hosts = {delivery.host(item["link"]) for item in self.online.values()}
+        return hosts.pop() if len(hosts) == 1 else ""
+
     def options(self) -> dict[str, str]:
         return {fingerprint(self.card["client_id"], name, row.identity)[:16]: name
                 for name, row in self.rows.items() if not self.bindings.get(name, {}).get("client")
@@ -138,6 +145,7 @@ class State:
         row = self.rows.get(name)
         lines = [self.card["name"]]
         actions: list[str] = []
+        legacy = False
         choices = []
         allowed = not (cards.closed(self.card) or self.card.get("missing"))
         if not name:
@@ -159,19 +167,26 @@ class State:
                 lines.append(f"Подключений · {connections}")
                 if allowed:
                     actions.append("link")
-            anchors = self.card["_targets"]
             link = self.online.get(name, {}).get("link", "")
-            for channel in delivery.CHANNELS:
-                granted = delivery.authorized(current, channel, anchors.get(channel, ""), link)
-                if granted or (channel in current.get("grants", {}) and channel in anchors and not (row.enabled and allowed)):
-                    actions.append(channel + "-off")
-                elif row.enabled and allowed and channel in anchors:
-                    actions.append(channel + "-on")
-            if allowed and row.enabled:
-                if "page" not in anchors:
-                    lines.append("Для выдачи на странице сначала создайте общую страницу подключения.")
-                if "menu" not in anchors:
-                    lines.append("Для выдачи в /my включите клиентское меню и привяжите Telegram клиента.")
+            if not row.enabled and current.get("grants", {}).get("page"):
+                config = tomllib.loads(self.files[1] or "")
+                try:
+                    link = engine.published_link(config, current["grants"]["page"]["host"], row.values[1], self.info.port)
+                except Refused:
+                    # The stale grant must still be removable after re-adoption.
+                    link = ""
+            if delivery.enabled(current, link):
+                actions.append("card-off")
+                page = self.card["_targets"].get("page")
+                if page and not self.card["_follows"] and not delivery.authorized(current, "page", page, link):
+                    lines.append("Для прежней страницы нужна синхронизация с карточкой.")
+            else:
+                if current.get("grants"):
+                    legacy = True
+                    lines.append("Для прежней страницы или /my сохранены отдельные разрешения.")
+                    actions.append("card-off")
+                if allowed and row.enabled:
+                    actions.append("card-on")
             actions.append("unbind")
             if not current["owned"] or not row.plain():
                 lines.append(EXTERNAL)
@@ -190,7 +205,8 @@ class State:
         lines.extend(("", SEPARATE))
         if note:
             lines.extend(("", note))
-        return dict(text="\n".join(lines), binding=current.get("id", ""), actions=actions, choices=choices)
+        return dict(text="\n".join(lines), binding=current.get("id", ""), actions=actions,
+                    choices=choices, legacy=legacy)
 
     def select(self, command: str, user: str) -> str:
         view = self.view()
@@ -217,26 +233,31 @@ class State:
             "enable": f"Возобновить доступ {name} по прежней ссылке?",
             "disable": f"Приостановить доступ {name}? Для возобновления сохранится тот же ключ.",
             "delete": f"Удалить {name} из MTProxyL? Ссылка этого пользователя перестанет работать. Отменить удаление нельзя.",
-            "page-on": "Показать ссылку и QR-код всем, у кого есть действующая ссылка на эту страницу подключения?",
-            "menu-on": "Показывать ссылку и QR-код в /my текущему привязанному аккаунту Telegram?",
-            "page-off": "Убрать прокси со страницы? Уже полученная ссылка продолжит работать.",
-            "menu-off": "Скрыть прокси в /my? Уже полученная ссылка продолжит работать.",
+            "card-on": "Добавить прокси в доступ клиента?",
+            "card-off": "Скрыть прокси на странице и в /my, включая прежние разрешения? Уже полученная ссылка продолжит работать.",
         }[command]
+        host = self.new_host() if command == "create" else ""
         if command == "create":
             text += ("\nИмя в MTProxyL · " + self.new_label() if self.new_label() else
                      "\nИмя занято или несовместимо с MTProxyL. В менеджере будет отдельный логин.")
-        if command.endswith("-on"):
+            if not host:
+                text += "\nУ Telemt несколько адресов. После создания проверьте ссылку и включите выдачу клиенту."
+        if host or command == "card-on" or (command == "bind" and self.rows[name].enabled):
+            text += ("\nСсылка и QR-код станут доступны в /my и всем, у кого есть страница подключения, "
+                     "если выдача настроена по карточке.")
+            if "page" in self.card["_targets"] and not self.card["_follows"]:
+                text += "\nНа прежней странице сохранятся её текущие права."
             text += "\nПосле скрытия ранее полученная ссылка продолжит работать."
         if command in ("create", "enable"):
             text += "\nTelemt может записать полную ссылку в свой журнал. Ограничьте доступ к нему."
-        digest = fingerprint(command, user, self.card["id"], self.card["client_id"],
+        digest = fingerprint("mt-card-v1", command, user, self.card["id"], self.card["client_id"],
                              self.card["revision"], self.info.invocation, self.files, self.card["_targets"],
-                             self.online[name]["link"] if command.endswith("-on") else "")
+                             self.card["_follows"], host, self.online.get(name, {}).get("link", ""))
         return dict(text=self.card["name"] + "\n" + text + "\n" + SEPARATE, digest=digest)
 
     def recheck(self, root: Path, authorize: Permit) -> None:
         card = _card(root, self.card["id"])
-        if any(card[k] != self.card[k] for k in ("client_id", "revision", "_targets")):
+        if any(card[k] != self.card[k] for k in ("client_id", "revision", "_targets", "_follows")):
             raise Refused(REOPEN)
         authorize()
 
@@ -265,6 +286,8 @@ class State:
                                            owned=owned, id=secrets.token_hex(8))
                 if owned and named:
                     self.bindings[name]["named"] = True
+                if self.rows[name].enabled:
+                    delivery.change(self.bindings[name], "card-on", self.card["_targets"], self.online[name]["link"])
             else:
                 _unbind(self.bindings, name)
             self.recheck(root, authorize)
@@ -272,6 +295,7 @@ class State:
             authorize()
             store.replace(root / store.BINDINGS, json.dumps(self.bindings, sort_keys=True))
         else:
+            expected = None
             db, raw = store.edit(db, raw, name, command, named=named)
             self.rows = store.parse(db, tomllib.loads(raw))
             if command == "delete":
@@ -281,12 +305,16 @@ class State:
                                            owned=True, id=secrets.token_hex(8))
                 if named:
                     self.bindings[name]["named"] = True
+                host = self.new_host()
+                if host:
+                    link = engine.published_link(tomllib.loads(raw), host, self.rows[name].values[1], self.info.port)
+                    delivery.change(self.bindings[name], "card-on", self.card["_targets"], link)
+                    expected = name, link
             self.recheck(root, authorize)
             self.online = store.commit(root, self.info, self.files, db, raw, self.bindings, authorize,
-                                       lambda: self.recheck(root, authorize))
+                                       lambda: self.recheck(root, authorize), expected_link=expected)
         if command in delivery.COMMANDS:
-            where = delivery.CHANNELS[command.partition("-")[0]]
-            return self.view(f"Выдача {where} " + ("включена." if command.endswith("-on") else "выключена."))
+            return self.view("Прокси добавлен в доступ клиента." if command == "card-on" else "Прокси скрыт.")
         return self.view({"create":"Пользователь создан.", "bind":"Пользователь привязан.",
                           "unbind":"Привязка снята. Доступ не менялся.", "delete":"Пользователь удалён.",
                           "enable":"Ссылка снова действует.", "disable":"Доступ приостановлен."}[command])

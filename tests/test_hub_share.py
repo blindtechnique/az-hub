@@ -57,6 +57,25 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_equal_legacy_selection_needs_explicit_card_sync_and_proxy_review(self):
+        old = self.issue()
+        with patch.object(share, "proxy_rights", return_value=(True, False, "first")):
+            options = self.call("options")
+            self.assertTrue(options["needs_sync"])
+            self.assertNotIn("Прокси для Telegram", options["summary"])
+            plan = self.call("share", "card")
+            self.assertIn("Прокси для Telegram", plan["summary"])
+        with patch.object(share, "proxy_rights", return_value=(True, False, "changed")):
+            with self.assertRaises(ValueError):
+                self.call("share-keep", "card", plan["keep_confirm"])
+            self.assertFalse(self.call("options")["follows_card"])
+            self.assertTrue(self.apply("share-keep", "card")["url"].endswith(old))
+        with patch.object(share, "proxy_rights", return_value=(True, True, "changed")):
+            options = self.call("options")
+            self.assertEqual(options["hidden"], 0)
+            self.assertFalse(options["needs_sync"])
+            self.assertIn("Прокси для Telegram", options["summary"])
+
     def test_page_only_cli_confirms_share_and_records_audit(self):
         import sqlite3
         from contextlib import closing

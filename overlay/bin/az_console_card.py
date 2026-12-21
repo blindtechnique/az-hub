@@ -478,12 +478,10 @@ def mtproxyl(root, card):
 
     labels = {"create": "Создать пользователя", "bind": "Привязать существующего",
               "link": "Показать ссылку", "qr": "Показать QR",
-              "page-on": "На странице подключения · выкл.", "page-off": "На странице подключения · вкл.",
-              "menu-on": "В меню клиента · выкл.", "menu-off": "В меню клиента · вкл.",
+              "card-on": "В доступе клиента · выкл.", "card-off": "В доступе клиента · вкл.",
               "enable": "Возобновить доступ", "disable": "Приостановить доступ",
               "unbind": "Отвязать от карточки", "delete": "Удалить пользователя"}
-    changes = {"page-on": "Показать прокси на странице подключения", "page-off": "Скрыть прокси на странице подключения",
-               "menu-on": "Показать прокси в меню клиента", "menu-off": "Скрыть прокси в меню клиента"}
+    changes = {"card-on": "Добавить в доступ клиента", "card-off": "Скрыть прокси"}
     name = ui.clean(card["name"])
     view = request("view")
     note = ""
@@ -495,7 +493,8 @@ def mtproxyl(root, card):
             hint.append("Ссылка и QR дают доступ к прокси. Показывайте их только в личном терминале.")
         if note:
             hint.append(note)
-        rows = [labels[op] for op in options] + ["Обновить"]
+        rows = [(changes.get(op, labels[op]) if view.get("legacy") else labels[op])
+                for op in options] + ["Обновить"]
         pos = ui.choose("MTProxyL · " + name, rows, "\n".join(hint), "К карточке", default=0,
                         colors={i: "31" for i, op in enumerate(options, 1) if op == "delete"})
         if not pos:
@@ -565,7 +564,7 @@ def issue(root, card):
             options["files"] = "Конфиги и QR для администратора"
         if not options:
             return ""
-        hint = ["Доступ к странице и файлам в /my выдаётся отдельно в Telegram."]
+        hint = ["В боте привяжите аккаунт в разделе «Telegram». Страница и /my используют настройки карточки."]
         if card.get("shared"):
             hint.insert(0, "У клиента уже есть страница подключения.")
         elif "page" not in options:

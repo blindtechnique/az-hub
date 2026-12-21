@@ -350,7 +350,8 @@ def recover(root: Path) -> None:
 
 
 def commit(root: Path, info: proxy.Snapshot, old: list[str | None], db: str,
-           config: str, links: Rows, authorize: Callable[[], None], verify: Callable[[], None]) -> Rows:
+           config: str, links: Rows, authorize: Callable[[], None], verify: Callable[[], None],
+           *, expected_link: tuple[str, str] | None = None) -> Rows:
     import az_approval
     # Persist a bounded undo record, root-only and only for the transaction.
     planned = proxy._inspect(root, replacement=config.encode())
@@ -371,6 +372,8 @@ def commit(root: Path, info: proxy.Snapshot, old: list[str | None], db: str,
             if i == 2:
                 # The watcher must publish the new access table before we acknowledge it.
                 current = wait(root, info, config)
+                if expected_link and current.get(expected_link[0], {}).get("link") != expected_link[1]:
+                    raise Refused(DRIFT)
             if new[i] != old[i]:
                 if name == proxy.CONFIG and removed:
                     # Check after persisting the manager's DB, immediately before

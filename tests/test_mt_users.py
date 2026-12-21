@@ -1,6 +1,7 @@
 """MTProxyL card actions on a disposable root. No vendor scripts or external sockets."""
 import json
 import os
+import secrets
 from pathlib import Path
 import subprocess
 import tomllib
@@ -60,6 +61,21 @@ class Users(unittest.TestCase):
         self.assertNotIn(fx.SECRET, str(preview))
         return self.cli(op, user, preview["confirm"])
 
+    def legacy(self, command, anchor):
+        """Load a pre-unification grant, without enabling the obsolete writer."""
+        state = users.snapshot(self.root, self.key)
+        row = state.bindings[state.name]
+        link = state.online[state.name]["link"]
+        if users.delivery.enabled(row, link):
+            row.pop("grants")
+        channel, _, action = command.partition("-")
+        self.assertIn(channel, ("page", "menu"))
+        self.assertEqual(action, "on")
+        nonce = secrets.token_hex(8)
+        row.setdefault("grants", {})[channel] = dict(
+            host="192.0.2.1", nonce=nonce, proof=users.delivery._proof(row, channel, anchor, link, nonce))
+        store.replace(self.root / store.BINDINGS, json.dumps(state.bindings, sort_keys=True))
+
     def bot(self, command="view", user="", ticket="", actor=42):
         return worker.respond(self.root, self.raw(command, user, ticket, actor))
 
@@ -87,12 +103,17 @@ class Users(unittest.TestCase):
     def test_proxy_only_on_opted_in_landing_not_download_or_other_grants(self):
         import az_share
         grant = self.page_fixture()
-        token = grant.issue()
+        token = grant.issue("card")
         original = grant.page(token)
+        preview = self.cli("create")["text"]
+        self.assertIn("/my", preview)
+        self.assertIn("страница подключения", preview)
         binding = self.apply("create")["binding"]
         link = self.cli("link", binding)
         self.assertEqual(link["name"], "alex")
         self.assertIn("alex|", self.db.read_text())
+        self.assertEqual(grant.page(token)["mtproxy"], link)
+        self.apply("card-off", binding)
         self.assertEqual(original, grant.page(token))
         before = self.files()
         path = self.root / users.registry.STORE
@@ -100,14 +121,20 @@ class Users(unittest.TestCase):
         group = users.registry.load(path)[self.key]
         file = next(iter(az_share.downloads(group["share"]["items"][0], False)))
         download = grant.get(file)
-        plan = self.bot("page-on", binding)
+        client = group["client_id"]
+        self.assertFalse(users.delivery.card_access(self.root, client)[0])
+        plan = self.bot("card-on", binding)
         self.assertNotIn(link["link"], str(plan))
         self.assertNotIn(token, str(plan))
         with self.assertRaises(PermissionError):
-            self.bot("page-on", binding, actor=43)
-        view = self.bot("page-on", binding, plan["confirm"])
-        self.assertIn("page-off", view["actions"])
+            self.bot("card-on", binding, actor=43)
+        view = self.bot("card-on", binding, plan["confirm"])
+        self.assertIn("card-off", view["actions"])
         self.assertNotIn("menu-on", view["actions"])
+        enabled, revision = users.delivery.card_access(self.root, client)
+        self.assertTrue(enabled)
+        self.assertFalse(users.delivery.page_access(self.root, client, token))
+        self.assertRegex(revision, "^[a-f0-9]{64}$")
         self.assertEqual(self.files()[:2], before[:2])
         self.assertEqual(path.read_bytes(), registry)
         self.assertNotIn(token, self.files()[2])
@@ -121,10 +148,11 @@ class Users(unittest.TestCase):
             self.assertFalse(users.delivery.shared(self.root, self.key, "menu", anchor=token))
             self.assertIsNone(users.delivery.page(self.root, self.key, "f"*64, "alex"))
         self.apply("disable", binding)
+        self.assertTrue(users.delivery.card_access(self.root, client)[0])
         self.assertEqual(grant.page(token), original)
         self.apply("enable", binding)
         self.assertEqual(grant.page(token)["mtproxy"], link)
-        self.apply("page-off", binding)
+        self.apply("card-off", binding)
         self.assertEqual(grant.page(token), original)
         self.assertEqual(self.cli("link", binding), link)
 
@@ -132,34 +160,122 @@ class Users(unittest.TestCase):
         grant = self.page_fixture()
         token = grant.issue()
         binding = self.apply("bind", self.cli()["choices"][0]["id"])["binding"]
-        self.apply("page-on", binding)
+        client = users.registry.load(self.root / users.registry.STORE)[self.key]["client_id"]
+        self.assertNotIn("mtproxy", grant.page(token))
+        self.assertFalse(users.delivery.shared(self.root, self.key, "page", anchor=token, follows_card=True))
+        self.legacy("page-on", token)
+        self.assertTrue(users.delivery.page_access(self.root, client, token))
+        self.assertFalse(users.delivery.card_access(self.root, client)[0])
         self.assertIn("mtproxy", grant.page(token))
         new = grant.issue()
         self.assertNotEqual(token, new)
         self.assertIsNone(grant.get(token))
         self.assertNotIn("mtproxy", grant.page(new))
-        plan = self.cli("page-on", binding)
+        plan = self.cli("card-on", binding)
         new = grant.issue()
         with self.assertRaises(proxy.Refused):
-            self.cli("page-on", binding, plan["confirm"])
-        self.apply("page-on", binding)
+            self.cli("card-on", binding, plan["confirm"])
+        self.apply("card-on", binding)
+        self.assertNotIn("mtproxy", grant.page(new))
+        self.legacy("page-on", new)
+        self.apply("card-on", binding)
         self.assertIn("mtproxy", grant.page(new))
         self.apply("unbind", binding)
         self.apply("bind", self.cli()["choices"][0]["id"])
         self.assertNotIn("mtproxy", grant.page(new))
         self.assertEqual(self.files()[:2], self.baseline[:2])
 
+    def test_create_before_first_page_and_revoke_while_preview_is_open(self):
+        grant = self.page_fixture()
+        binding = self.apply("create")["binding"]
+        self.assertFalse((self.root / users.registry.STORE).exists())
+        first = grant.call("share", "card")
+        self.assertIn("Прокси для Telegram", first["summary"])
+        self.apply("card-off", binding)
+        with self.assertRaises(ValueError):
+            grant.call("share", "card", first["confirm"])
+        self.assertNotIn("Прокси для Telegram", grant.call("share", "card")["summary"])
+        self.apply("card-on", binding)
+        token = grant.issue("card")
+        self.assertEqual(grant.page(token)["mtproxy"], self.cli("link", binding))
+
+    def test_legacy_grants_preserved_and_hiding_revokes_both_even_when_paused(self):
+        grant = self.page_fixture()
+        token = grant.issue()
+        binding = self.apply("create")["binding"]
+        client = users.registry.load(self.root / users.registry.STORE)[self.key]["client_id"]
+        self.legacy("page-on", token)
+        self.legacy("menu-on", "e" * 20)
+        before = self.files()
+        view = self.cli()
+        self.assertTrue(view["legacy"])
+        self.assertTrue({"card-on", "card-off"}.issubset(view["actions"]))
+        self.assertTrue(users.delivery.page_access(self.root, client, token))
+        self.assertTrue(users.delivery.menu_access(self.root, client, "e" * 20))
+        self.assertFalse(users.delivery.menu_access(self.root, client, "b" * 20))
+        self.assertFalse(users.delivery.card_access(self.root, client)[0])
+        for stale in ("page-on", "menu-on", "menu-off", "page-off"):
+            with self.assertRaises(proxy.Refused):
+                self.cli(stale, binding)
+        self.assertEqual(self.files(), before)
+        self.apply("card-on", binding)
+        self.assertTrue(users.delivery.page_access(self.root, client, token))
+        self.assertFalse(users.delivery.page_access(self.root, client, "f" * 64))
+        self.assertTrue(users.delivery.card_access(self.root, client)[0])
+        self.assertEqual(grant.page(token)["mtproxy"], self.cli("link", binding))
+        self.apply("disable", binding)
+        self.assertIn("card-off", self.cli()["actions"])
+        self.apply("card-off", binding)
+        self.apply("enable", binding)
+        self.assertNotIn("mtproxy", grant.page(token))
+        self.assertFalse(users.delivery.page_access(self.root, client, token))
+        self.assertFalse(users.delivery.menu_access(self.root, client, "e" * 20))
+        self.assertFalse(users.delivery.card_access(self.root, client)[0])
+
+    def test_new_proxy_rollback_when_telemt_publishes_another_endpoint(self):
+        def redirected(*args):
+            data = self.api(*args)
+            if "alice" in data:
+                data["alice"]["link"] = data["alice"]["link"].replace("192.0.2.1", "192.0.2.2")
+            return data
+
+        self.engine.side_effect = redirected
+        with self.assertRaisesRegex(proxy.Refused, "восстановлены"):
+            self.apply("create")
+        self.assertEqual(self.files(), self.baseline)
+        self.assertFalse((self.root / store.PENDING).exists())
+
+    def test_multiple_public_hosts_require_explicit_permission_after_creation(self):
+        def multiple(*args):
+            data = self.api(*args)
+            data[LEGACY]["link"] = data[LEGACY]["link"].replace("192.0.2.1", "192.0.2.2")
+            return data
+
+        self.apply("create")
+        self.key = self.other
+        pending = self.cli("create")
+        self.engine.side_effect = multiple
+        with self.assertRaises(proxy.Refused):
+            self.cli("create", "", pending["confirm"])
+        self.assertIn("несколько адресов", self.cli("create")["text"])
+        created = self.apply("create")
+        self.assertIn("card-on", created["actions"])
+        self.assertNotIn("card-off", created["actions"])
+        after = self.apply("card-on", created["binding"])
+        self.assertIn("card-off", after["actions"])
+        self.assertNotIn("card-on", after["actions"])
+
     def test_proxy_failure_does_not_hide_standalone_vpn_page(self):
         import az_share
         grant = self.page_fixture(standalone=True)
-        token = grant.issue()
+        token = grant.issue("card")
 
         def page():
             return json.loads(az_share.resolve(self.root, token, standalone=True)[1])
 
         original = page()
-        binding = self.apply("create")["binding"]
-        self.apply("page-on", binding)
+        self.apply("create")
+        client = users.registry.load(self.root / users.registry.STORE)[self.key]["client_id"]
         self.assertIn("mtproxy", page())
         import sys
         with patch.dict(sys.modules, {"az_mt_delivery": None}):
@@ -171,6 +287,8 @@ class Users(unittest.TestCase):
         pending = self.root / store.PENDING
         pending.touch()
         self.assertEqual(page(), original)
+        with self.assertRaises(proxy.Refused):
+            users.delivery.card_access(self.root, client)
         pending.unlink()
         grant.apply("access", "pause")
         with self.assertRaises(ValueError):
@@ -179,6 +297,8 @@ class Users(unittest.TestCase):
         self.assertIn("mtproxy", page())
         self.config.write_text(self.config.read_text() + "# drift\n")
         self.assertEqual(page(), original)
+        with self.assertRaises(proxy.Refused):
+            users.delivery.card_access(self.root, client)
         self.config.write_text(self.config.read_text().removesuffix("# drift\n"))
         self.assertIn("mtproxy", page())
         path = self.root / store.BINDINGS
@@ -206,7 +326,7 @@ class Users(unittest.TestCase):
         with self.assertRaises(proxy.Refused):
             users.console(self.root, self.other, "bind", option["id"])
         view = self.apply("bind", option["id"])
-        self.assertEqual(view["actions"], ["link", "unbind"])
+        self.assertEqual(view["actions"], ["link", "card-off", "unbind"])
         self.assertEqual(users.console(self.root, self.other)["choices"], [])
         binding = view["binding"]
         with self.assertRaises(proxy.Refused):
@@ -300,7 +420,7 @@ class Users(unittest.TestCase):
         with self.assertRaises(proxy.Refused):
             self.cli("delete", binding, plan["confirm"])
         proxy.adopt(self.root, proxy.plan(self.root)[1])
-        self.assertEqual(self.cli()["actions"], ["link", "unbind"])
+        self.assertEqual(self.cli()["actions"], ["link", "card-off", "unbind"])
         for op in ("delete", "disable"):
             with self.assertRaises(proxy.Refused):
                 self.cli(op, binding)
