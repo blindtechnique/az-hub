@@ -546,6 +546,10 @@ class ClientPortal(unittest.TestCase):
             self.act("allow", fixture.key)
         fixture.legacy("menu-on", handle)
         self.assertTrue(self.tg(43, "status", fixture.key)["mtproxy"])
+        with patch("az_mt_delivery.card_access", side_effect=ValueError("pending")):
+            pending = self.tg(43, "status", fixture.key)
+            self.assertTrue(pending["access_unavailable"] and pending["legacy_access"])
+            self.assertFalse(pending["can_follow"])
         card = self.tg(71, "card", handle)
         self.assertFalse(card["page"])
         self.assertFalse(card.get("downloads"))

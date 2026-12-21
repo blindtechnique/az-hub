@@ -264,11 +264,11 @@ class Inventory(unittest.TestCase):
                 buttons, data, click, _ = self.navigation(show)
                 await click("hub:sharing:"+key+":give")
                 self.assertNotIn("📱 Приложения", buttons)
-                self.assertNotIn("Подключить INCY", buttons)
+                self.assertNotIn("Добавить AWG в подписку INCY", buttons)
                 self.assertNotIn("Изменить подключения", buttons)
                 apps = "hub:apps:"+key+":card"
                 await click(apps)
-                shortcut = buttons["Подключить INCY"]
+                shortcut = buttons["Добавить AWG в подписку INCY"]
                 self.assertLessEqual(len(shortcut.encode()),64)
                 await click(next(v for k,v in buttons.items() if "VLESS" in k))
                 self.assertEqual(buttons["⬅️ Назад"], apps)
@@ -276,6 +276,7 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(buttons["⬅️ Назад"], apps)
                 await click(buttons["⬅️ Назад"])
                 text = await click(shortcut)
+                self.assertIn("Добавить AWG в подписку INCY?", text)
                 self.assertEqual(buttons["⬅️ Назад"], apps)
                 self.assertIn(".conf", text)
                 self.assertIn("в /my не изменятся", text)
@@ -287,8 +288,15 @@ class Inventory(unittest.TestCase):
                 await click(shortcut)
                 apply = buttons["Подтвердить в течение 2 минут"]
                 text = await click(apply)
+                self.assertIn("📱", text)
+                self.assertIn("Приложения", text)
                 self.assertIn("VLESS и AWG", text)
-                self.assertNotIn("Подключить INCY", buttons)
+                self.assertNotIn("Добавить AWG в подписку INCY", buttons)
+                self.assertNotIn("Отправить ссылку и QR", buttons)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                await click(next(v for v in buttons.values() if v.startswith("hub:app:" + key + ":" + ref[:20])))
+                self.assertIn("✅ INCY", buttons)
+                self.assertEqual(buttons["⬅️ Назад"], apps)
                 self.assertTrue(lab.call("link")["url"].endswith(url))
                 policy = lab.call("wg-policy", ref)
                 self.assertEqual(policy["apps"], ["amnezia", "incy"])

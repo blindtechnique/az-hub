@@ -455,7 +455,7 @@ async def admin_card(c, key, arg, panel, *, approved_uid=None):
                 elif not info.get("shared") and registry_reader.features().get("page"):
                     lines.append("Для импорта в приложения создайте страницу подключения.")
                     rows.append([("🔗 Страница подключения", "hub:sharing:" + key + ":tg")])
-        else:
+        elif not info.get("access_unavailable"):
             if info.get("legacy_access"):
                 lines.append("Прежняя выдача в /my · " + (", ".join(current) or "временно недоступна"))
             else:

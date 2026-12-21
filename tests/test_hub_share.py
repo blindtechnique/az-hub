@@ -57,6 +57,18 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_pending_proxy_does_not_hide_vpn_summary_or_prevent_revocation(self):
+        self.issue()
+        options = self.call("options")
+        self.put("var/lib/az-hub/components/mt-users.pending", "{}")
+        pending = self.call("options")
+        self.assertTrue(pending["proxy_unavailable"])
+        self.assertEqual(pending["summary"], options["summary"])
+        self.assertNotEqual(pending["selection_revision"], options["selection_revision"])
+        with self.assertRaises(ValueError):
+            self.call("share", "card")
+        self.assertTrue(self.apply("unshare")["saved"])
+
     def test_equal_legacy_selection_needs_explicit_card_sync_and_proxy_review(self):
         old = self.issue()
         with patch.object(share, "proxy_rights", return_value=(True, False, "first")):

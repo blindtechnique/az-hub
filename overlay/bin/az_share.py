@@ -841,8 +841,16 @@ def issue(root, groups, card, op, arg, confirm, issues):
     targets = []
     proxy_enabled = proxy_visible = False
     proxy_revision = ""
+    proxy_unavailable = False
     if op in ("options", "share", "share-keep"):
-        proxy_enabled, proxy_visible, proxy_revision = proxy_rights(root, key, group)
+        try:
+            proxy_enabled, proxy_visible, proxy_revision = proxy_rights(root, key, group)
+        except (ValueError, OSError):
+            # Keep the read-only VPN summary and revocation available during a
+            # pending proxy operation. Issuing or sharing an URL must fail closed.
+            if op != "options":
+                raise
+            proxy_unavailable = True
     if op == "unshare":
         require(old, "Общая ссылка уже отключена")
         selected = old["items"]
@@ -894,6 +902,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 details["summary"] = visible
             if proxy_visible and details["summary"]:
                 details["summary"] = [*details["summary"], PROXY_LABEL]
+            if proxy_unavailable:
+                details["proxy_unavailable"] = True
             old_items = (old or {}).get("items", [])
             # A profile policy can leave an intact URL with no common app.
             # Only an explicit sync may restore such a row. Do not recover
@@ -930,7 +940,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
                         shared_incy_awg="incy" in current_apps, incy_independent=True,
                         selection_revision=registry.fingerprint("page-selection", card["revision"], selected,
                                                                 current_app, standalone, old, {k:sorted(v) for k,v in grants.items()},
-                                                                vl_apps, incy_vless, proxy_revision, proxy_visible)[:20],
+                                                                vl_apps, incy_vless, proxy_revision, proxy_visible,
+                                                                proxy_unavailable)[:20],
                         vless_groups=[ids for ids in scopes_by_ref.values() if len(ids) > 1],
                         awg_options=[k for k,v in available.items() if standalone and v["fmt"] in AWG_FORMATS],
                         awg_allowed={k:sorted(grants[k] - {"incy"}) for k,v in available.items() if v["fmt"] in AWG_FORMATS},

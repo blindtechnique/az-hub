@@ -1128,7 +1128,7 @@ async def hub_menu(c, state, action):
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
     if op == "apply" and pending[2] == "access" and pending[4].startswith("matrix:"):
         await client_connections.claim_confirmation(c.from_user.id, state, pending)
-    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy"):
+    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy", "wg-policy"):
         await client_sharing.claim_confirmation(state, pending)
     else:
         await state.clear()
@@ -1158,7 +1158,10 @@ async def hub_menu(c, state, action):
         if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["page_wg"], "✅ Изменения сохранены.")
         if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
-            origin = data.get("page_origin") or ("card" if data.get("page_from_apps") else "")
+            origin = data.get("page_origin", "c0" if data.get("page_from_apps") else "")
+            target = client_sharing.preview_back(pending[3], origin)
+            if target.startswith("hub:apps:"):
+                return await sharing_panel().applications(c, target.removeprefix("hub:apps:"), "✅ Изменения сохранены.")
             return await sharing_panel().menu(c, state, {}, "sharing", pending[3], origin)
         if saved.get("url"):
             return await sharing_panel().deliver(c.message, pending[3], saved)

@@ -461,7 +461,10 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
             result.update(uid=row["uid"], shared=bool(page), allowed=allowed, follows_card=follows,
                           hwid_reset=reset_allowed, downloads=info["card_files"] if follows else bool(legacy and grants),
                           mtproxy=bool(proxy["card"] if follows else legacy and proxy["menu"]),
-                          legacy_access=bool(legacy and (row["page"] or grants or proxy["menu"])))
+                          # Even while proxy status is unavailable the admin must
+                          # still be able to withdraw a previous /my-only grant.
+                          legacy_access=bool(legacy and (row["page"] or grants or proxy["menu"]
+                                                         or not proxy["ready"])))
         elif invite:
             result.update(expires=invite["expires"], candidate=invite["candidate"],
                           issuer=invite["issuer"])

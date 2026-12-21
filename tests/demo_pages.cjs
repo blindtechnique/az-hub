@@ -200,7 +200,7 @@ async function check(browser){
   assert.doesNotMatch((await el('#screen button').allTextContents()).join('\n'),/💬 Telegram|MTProxyL/);
   await button('🔗 Страница подключения');
   assert.match(await el('#screen').innerText(),/Что видит клиент/);
-  assert.doesNotMatch((await el('#screen button').allTextContents()).join('\n'),/Приложения|Подключить INCY/);
+  assert.doesNotMatch((await el('#screen button').allTextContents()).join('\n'),/Приложения|Добавить AWG в подписку INCY/);
   const limited=await el('#sampleLink').evaluate(a=>a.href);
   const awgRights=url=>new URLSearchParams(new URL(url).hash.slice(1)).get('awg31');
   assert.equal(awgRights(limited),'amnezia');
@@ -214,13 +214,15 @@ async function check(browser){
   await button('⬅️ Назад');await button('Рекомендуемые · AmneziaVPN');
   assert.doesNotMatch(await chat(),/Сохранить/);
   await button('⬅️ Назад');
-  await button('Подключить INCY');
+  await button('Добавить AWG в подписку INCY');
   assert.match(await chat(),/Права на AmneziaWG, \.conf, QR и файлы для роутеров на странице и в \/my не изменятся/);
   await button('⬅️ Назад');
   assert.match(await chat(),/Приложения/);
   assert.equal(await el('#sampleLink').evaluate(a=>a.href),limited);
-  await button('Подключить INCY');await button('Подтвердить в течение 2 минут');
+  await button('Добавить AWG в подписку INCY');await button('Подтвердить в течение 2 минут');
   assert.match(await chat(),/VLESS и AWG в одной подписке/);
+  assert.match(await chat(),/Приложения/);
+  assert.doesNotMatch((await el('#screen button').allTextContents()).join('\n'),/Добавить AWG в подписку INCY/);
   const mixed=await el('#sampleLink').evaluate(a=>a.href);
   assert.match(mixed,/ref=1&/);
   assert.equal(awgRights(mixed),'amnezia,incy');
@@ -250,7 +252,7 @@ async function check(browser){
   assert.match(await el('#screen').innerText(),/Happ и INCY/);
   await button('⬅️ Назад');await button('⬅️ Назад');
   await button('🔗 Выдать доступ');await button('🔗 Страница подключения');
-  assert.doesNotMatch((await el('#screen button').allTextContents()).join('\n'),/Приложения|Подключить INCY|Изменить подключения|Роутер/);
+  assert.doesNotMatch((await el('#screen button').allTextContents()).join('\n'),/Приложения|Добавить AWG в подписку INCY|Изменить подключения|Роутер/);
   const confirmBot=()=>button('Подтвердить в течение 2 минут');
   assert.match(mixed,/vpn=0/);
   await button('Синхронизировать с карточкой');
@@ -299,7 +301,7 @@ async function check(browser){
   await client();await button('📥 Скачать конфиги');
   assert.match(await chat(),/AWG 3\.1 · AntiZapret \(\.conf\)/);
   await owner();await button('📱 Приложения');
-  await button('Подключить INCY');await confirmBot();
+  await button('Добавить AWG в подписку INCY');await confirmBot();
   const withFiles=await el('#sampleLink').evaluate(a=>a.href);
   assert.equal(awgRights(withFiles),'awg,amnezia,incy');
   await button('Роутер');await button('✅ Файлы для роутеров');await button('Сохранить');
@@ -462,7 +464,7 @@ async function check(browser){
   assert.match(await el('#name').innerText(),/Страница подключения/);
   const cliItems=()=>el('#items').innerText();
   const cliHint=()=>el('#hint').innerText();
-  assert.doesNotMatch(await cliItems(),/Приложения|Подключить INCY|Изменить подключения|Ключи роутеров/);
+  assert.doesNotMatch(await cliItems(),/Приложения|Добавить AWG в подписку INCY|Изменить подключения|Ключи роутеров/);
   assert.match(await cliItems(),/Синхронизировать с карточкой/);
   await cli(2);
   assert.match(await cliHint(),/VLESS · AntiZapret \+ полный VPN/);

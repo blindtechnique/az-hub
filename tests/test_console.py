@@ -216,18 +216,27 @@ class Console(unittest.TestCase):
                     sync_apps=True, enable_incy=True, incy_independent=True, summary=["VLESS · Happ", "AWG · AmneziaVPN"])
         plan = dict(confirm="rotate", keep_confirm="keep", incy_independent=True, enable_incy=["Ноутбук", "Телефон"])
         for accepted in (False, True):
+            replies = [data, plan]
+            if accepted:
+                replies.extend([card, dict(data, enable_incy=False, sync_apps=False)])
             with (self.subTest(accepted=accepted),
-                  patch.object(hub, "request", side_effect=[data, plan]) as request,
-                  patch.object(ui, "choose", side_effect=[5] if accepted else [5, 0]) as choose,
+                  patch.object(hub, "request", side_effect=replies) as request,
+                  patch.object(ui, "choose", side_effect=[5, 0]) as choose,
                   patch.object(delivery, "apply", return_value={"ok": True} if accepted else None) as save,
                   patch.object(files, "link") as link):
-                result = delivery.page(self.root, card)
-                self.assertEqual(bool(result), accepted)
-                self.assertEqual(choose.call_args.args[1][-1], "Подключить INCY")
+                self.assertEqual(delivery.page(self.root, card, back="К выдаче"), "")
+                first, last = choose.call_args_list
+                self.assertEqual(first.args[1][-1], "Добавить AWG в подписку INCY")
+                self.assertEqual(first.args[0], last.args[0])
+                self.assertEqual(last.args[3], "К выдаче")
+                self.assertEqual(last.kwargs["default"], 0 if accepted else 5)
+                self.assertEqual("AWG добавлен в подписку INCY" in last.args[2], accepted)
+                self.assertEqual(first.args[1][-1] in last.args[1], not accepted)
                 self.assertNotIn("обновить", choose.call_args.args[2].lower())
-                request.assert_called_with(self.root, "share", card["id"], "v,a:incy")
+                request.assert_any_call(self.root, "share", card["id"], "v,a:incy")
                 save.assert_called_once()
                 self.assertEqual(save.call_args.args[2:4], ("share-keep", "v,a:incy"))
+                self.assertIn(first.args[1][-1], save.call_args.args[4])
                 self.assertEqual(save.call_args.args[6]["confirm"], "keep")
                 self.assertEqual(plan["confirm"], "rotate")
                 preview = "\n".join(save.call_args.args[5])
@@ -246,7 +255,7 @@ class Console(unittest.TestCase):
             with (self.subTest(shared=unavailable["shared"]), patch.object(hub, "request", return_value=unavailable),
                   patch.object(ui, "choose", return_value=0) as choose):
                 self.assertEqual(delivery.page(self.root, card), "")
-                self.assertNotIn("Подключить INCY", choose.call_args.args[1])
+                self.assertNotIn("Добавить AWG в подписку INCY", choose.call_args.args[1])
 
     def test_page_only_repeats_application_actions_without_a_card_editor(self):
         import az_console_delivery as delivery
@@ -262,7 +271,7 @@ class Console(unittest.TestCase):
                 if has_editor:
                     self.assertIn("карточке клиента → «Приложения»", choose.call_args.args[2])
                 else:
-                    actions.extend(["Приложения", "Подключить INCY"])
+                    actions.extend(["Приложения", "Добавить AWG в подписку INCY"])
                 self.assertEqual(choose.call_args.args[1], actions)
 
     def test_card_page_actions_follow_readiness_and_replace_only_with_warning(self):
@@ -298,6 +307,39 @@ class Console(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "сохранить адрес")):
             delivery.page(self.root, card)
         save.assert_not_called()
+
+    def test_page_proxy_unavailable_allows_only_back_and_revocation(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        warning = "Не удалось проверить прокси. Повторите выдачу позже."
+        data = dict(proxy_unavailable=True, card_ready=True, needs_sync=True,
+                    options={"a": "AWG"}, selected=["a"], summary=["VLESS · Happ"],
+                    sync_apps=True, enable_incy=True, incy_independent=True, restrict_apps=["awg"])
+        for modern in (False, True):
+            for shared in (False, True):
+                current = dict(data, card_page=modern, shared=shared)
+                with (self.subTest(modern=modern, shared=shared),
+                      patch.object(hub, "request", return_value=current) as request,
+                      patch.object(ui, "choose", return_value=0) as choose):
+                    self.assertEqual(delivery.page(self.root, card, back="К выдаче"), "")
+                    request.assert_called_once_with(self.root, "options", card["id"])
+                    self.assertEqual(choose.call_args.args[1], ["Отозвать ссылку"] if shared else [])
+                    self.assertIn(warning, choose.call_args.args[2])
+                    self.assertEqual("VLESS · Happ" in choose.call_args.args[2], shared)
+                    self.assertEqual(choose.call_args.args[3], "К выдаче")
+                    self.assertEqual(choose.call_args.kwargs["default"], 0)
+        with (patch.object(hub, "request", return_value=dict(data, shared=True, card_page=True)),
+              patch.object(ui, "choose", return_value=1),
+              patch.object(delivery, "apply", return_value=True) as apply):
+            self.assertEqual(delivery.page(self.root, card), "Ссылка отозвана.")
+            self.assertEqual(apply.call_args.args[2:4], ("unshare", ""))
+        with (patch.object(hub, "request", return_value=dict(data, shared=True)),
+              patch.object(ui, "choose", side_effect=[1, 0]) as choose,
+              patch.object(delivery, "fresh"), patch.object(delivery, "policy", return_value="") as edit):
+            self.assertEqual(delivery.applications(self.root, dict(card, shared=True, router_capable=True)), "")
+            self.assertEqual(len(choose.call_args.args[1]), 2)
+            self.assertEqual(choose.call_args.args[1][-1], "Роутер")
+            self.assertEqual(edit.call_args.args[2], card["profiles"][0])
 
     def test_application_router_keys_cancel_and_select_by_id_without_page_changes(self):
         import az_console_delivery as delivery
@@ -564,7 +606,7 @@ class Console(unittest.TestCase):
               patch.object(ui, "choose", side_effect=[2, 0]) as choose,
               patch.object(delivery, "apply", return_value=None) as save):
             self.assertEqual(delivery.applications(self.root, card), "")
-            self.assertEqual(choose.call_args.args[1][-2:], ["Подключить INCY", "Обновить права ссылки"])
+            self.assertEqual(choose.call_args.args[1][-2:], ["Добавить AWG в подписку INCY", "Обновить права ссылки"])
             self.assertEqual(choose.call_args.args[3], "К карточке")
             request.assert_called_with(self.root, "share", card["id"], "a,v:incy")
             self.assertEqual(save.call_args.args[2:4], ("share-keep", "a,v:incy"))
@@ -573,8 +615,58 @@ class Console(unittest.TestCase):
               patch.object(ui, "choose", side_effect=[2, 0]) as choose,
               patch.object(delivery, "apply", return_value=None)):
             self.assertEqual(delivery.applications(self.root, card), "")
-            self.assertEqual(choose.call_args.args[1][1:], ["Подключить INCY"])
+            self.assertEqual(choose.call_args.args[1][1:], ["Добавить AWG в подписку INCY"])
             req.assert_called_with(self.root, "share", card["id"], "a,v:incy")
+
+    def test_application_card_returns_to_profile_by_reference_after_incy_change(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        row = dict(name="one", label="AWG 3.1", ref="one", source="awg31/vpn", wg_delivery=True)
+        other = dict(row, ref="two")
+        card = dict(card, profiles=[other, row])
+        state = dict(supported=["amnezia", "awg", "incy"], apps=["amnezia"], conf=False)
+        plan = dict(confirm="keep", before=["amnezia"], after=["amnezia", "incy"], follows_card=True)
+        for accepted in (False, True):
+            replies = [state, plan]
+            if accepted:
+                replies.append(dict(card, profiles=[row, other]))
+            with (self.subTest(accepted=accepted), patch.object(delivery, "fresh"),
+                  patch.object(hub, "request", side_effect=replies),
+                  patch.object(ui, "choose", side_effect=[2, 3, 5, 0]) as choose,
+                  patch.object(delivery, "apply", return_value=accepted) as save):
+                self.assertEqual(delivery.applications(self.root, card), "")
+                first, picker, draft, last = choose.call_args_list
+                self.assertEqual(first.args[1][0], first.args[1][1])
+                self.assertEqual(picker.args[3], "К приложениям")
+                self.assertIn("✓  INCY", draft.args[1])
+                self.assertEqual(first.args[0], last.args[0])
+                self.assertEqual(last.args[3], "К карточке")
+                self.assertEqual(last.kwargs["default"], 1 if accepted else 2)
+                self.assertEqual("Права выдачи сохранены." in last.args[2], accepted)
+                self.assertEqual(save.call_args.args[3], "one:amnezia,incy:off:v2")
+
+    def test_incy_shortcut_success_stays_in_card_applications(self):
+        import az_console_delivery as delivery
+        card = dict(self.card(), shared=True)
+        data = dict(card_page=True, shared=True, enable_incy=True, incy_independent=True, selected=["a"],
+                    options={"a": "AWG"})
+        plan = dict(keep_confirm="keep", incy_independent=True, enable_incy=["AWG"])
+        later = dict(data, enable_incy=False)
+        with (patch.object(hub, "request", side_effect=[data, plan, card, later]),
+              patch.object(ui, "choose", side_effect=[2, 0]) as choose,
+              patch.object(delivery, "apply", return_value=True)):
+            self.assertEqual(delivery.applications(self.root, card), "")
+            first, last = choose.call_args_list
+            self.assertEqual(first.args[0], last.args[0])
+            self.assertEqual(last.args[3], "К карточке")
+            self.assertNotIn("Добавить AWG в подписку INCY", last.args[1])
+            self.assertIn("AWG добавлен в подписку INCY", last.args[2])
+            self.assertEqual(last.kwargs["default"], 0)
+        other = dict(card, client_id="different")
+        with (patch.object(hub, "request", side_effect=[data, plan, other]),
+              patch.object(ui, "choose", side_effect=[2]), patch.object(delivery, "apply", return_value=True),
+              self.assertRaisesRegex(ValueError, "Карточка изменилась")):
+            delivery.applications(self.root, card)
 
     def test_card_page_real_router_device_needs_grant_and_revokes_without_rotating_page(self):
         import az_console_delivery as delivery

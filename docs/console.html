@@ -394,7 +394,7 @@ function applications(note=''){
   const ids=grants();
   const {enable,lines:details}=summary(ids);
   lines.push(...details.filter(line=>line.startsWith('INCY · ')));
-  if(enable)rows.push(['Подключить INCY',()=>confirmPlan('Подключить INCY · Anna',[
+  if(enable)rows.push(['Добавить AWG в подписку INCY',()=>confirmPlan('Добавить AWG в подписку INCY · Anna',[
     'В INCY появится единая подписка VLESS и AWG.',
     'В подписку INCY войдут профили AWG',
     '  • '+offers.awg,

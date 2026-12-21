@@ -173,7 +173,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                 patch.object(bot.registry_reader, "deliver", side_effect=delivery), \
                 patch.object(bot, "vl_call", return_value={"alex": dict(page_policy=(["happ"], False))}):
             apps = await self.click(apps_key)
-            self.assertIn("Подключить INCY", apps)
+            self.assertIn("Добавить AWG в подписку INCY", apps)
             for name in ("VLESS", "AWG 2.0"):
                 edit = await self.click(next(v for k, v in apps.items() if name in k))
                 self.assertEqual(edit[BACK], apps_key)

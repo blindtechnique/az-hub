@@ -11,6 +11,8 @@ APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN",
         "happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box", "incy": "INCY"}
 AWG = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
 VL = ("happ", "v2rayng", "singbox")
+ADD_AWG_INCY = "Добавить AWG в подписку INCY"
+PROXY_UNAVAILABLE = "Не удалось проверить прокси. Повторите выдачу позже."
 
 
 def enabled(root):
@@ -21,7 +23,7 @@ def enabled(root):
         return False
 
 
-def pick(title, entries, selected, submit, hint="", *, groups=(), recommended=None):
+def pick(title, entries, selected, submit, hint="", *, groups=(), recommended=None, back="Назад"):
     """Local draft. Back discards all check marks."""
     pos = 1
     draft = set(selected)
@@ -33,7 +35,7 @@ def pick(title, entries, selected, submit, hint="", *, groups=(), recommended=No
         if recommended and draft != {recommended}:
             rows.append("Рекомендуемые · " + entries[recommended])
             details += "\nНабор «Рекомендуемые» снимет в черновике остальные отметки, включая скачивание."
-        pos = ui.choose(title, rows, details, default=pos)
+        pos = ui.choose(title, rows, details, back, default=pos)
         if not pos:
             return None
         if pos == len(keys) + 1:
@@ -64,7 +66,8 @@ def grants(data):
 
 def can_enable_incy(data) -> bool:
     # Older plans would also enable AmneziaWG and file downloads.
-    return data.get("incy_independent") is True and bool(data.get("enable_incy"))
+    return (not data.get("proxy_unavailable") and data.get("incy_independent") is True
+            and bool(data.get("enable_incy")))
 
 
 def page_summary(data, *, card_apps=False):
@@ -84,10 +87,10 @@ def page_summary(data, *, card_apps=False):
         elif data.get("follows_card"):
             lines.append("Страница обновляется вместе с карточкой клиента.")
         if can_enable_incy(data):
-            lines.append("Подключить INCY можно в карточке клиента → «Приложения».")
+            lines.append(ADD_AWG_INCY + " можно в карточке клиента → «Приложения».")
     elif card_apps and (can_enable_incy(data) or data.get("sync_apps") or data.get("restrict_apps")):
         if data["options"]:
-            action = "Подключить INCY" if can_enable_incy(data) else "Изменить права ссылки"
+            action = ADD_AWG_INCY if can_enable_incy(data) else "Изменить права ссылки"
             lines.append(action + " можно в карточке клиента → «Приложения».")
     elif data.get("sync_apps") and not can_enable_incy(data):
         lines.append("На странице доступны не все приложения профилей. Права можно обновить в «Приложениях».")
@@ -106,9 +109,16 @@ def applications(root, card):
     return ""
 
 
+def reload_apps(root, card, *, options=True):
+    current = hub.request(root, "show", card["id"])
+    if card.get("client_id") and current.get("client_id") != card["client_id"]:
+        raise ValueError("Карточка изменилась. Откройте её заново.")
+    return current, hub.request(root, "options", card["id"]) if options else {}
+
+
 def application_list(root, card, data, *, from_card=False):
     back = "К карточке" if from_card else "К странице"
-    note = ""
+    note, previous = "", ""
     while True:
         # A profile with every app disabled has no page options but must stay editable here.
         rows = [r for r in card.get("profiles", []) if configurable(r)]
@@ -119,9 +129,11 @@ def application_list(root, card, data, *, from_card=False):
         selected = data.get("sync_selection") or current
         actions = []
         if from_card and can_enable_incy(data) and current:
-            choices.append("Подключить INCY")
+            choices.append(ADD_AWG_INCY)
             actions.append(":incy")
-        if not data.get("card_page"):
+        if data.get("proxy_unavailable"):
+            hint.append(PROXY_UNAVAILABLE)
+        elif not data.get("card_page"):
             if data.get("sync_apps") and selected:
                 choices.append("Обновить права ссылки")
                 actions.append(":both")
@@ -134,9 +146,13 @@ def application_list(root, card, data, *, from_card=False):
             hint.append("Файлы для роутеров · " + ("разрешены" if card.get("router_files", True) else "запрещены"))
         if note:
             hint.append(note)
-        pos = ui.choose("Приложения · " + card["name"], choices, "\n".join(hint), back)
+        # A saved change can reorder profiles or remove the shortcut entirely.
+        targets = [row["ref"] for row in rows] + actions + ([":router"] if router else [])
+        default = targets.index(previous) + 1 if previous in targets else (0 if previous else 1)
+        pos = ui.choose("Приложения · " + card["name"], choices, "\n".join(hint), back, default=default)
         if not pos:
             return card, data
+        previous = targets[pos-1]
         if router and pos == len(choices):
             note = router_policy(root, card)
         elif pos > len(rows):
@@ -145,11 +161,9 @@ def application_list(root, card, data, *, from_card=False):
             note = publish(root, card, data, targets, ",".join(targets) + suffix, sync=True)
         else:
             fresh(root, card)
-            note = policy(root, card, rows[pos-1])
+            note = policy(root, card, rows[pos-1], back="К приложениям")
         if note:
-            card = hub.request(root, "show", card["id"])
-            if data:
-                data = hub.request(root, "options", card["id"])
+            card, data = reload_apps(root, card, options=bool(data))
 
 
 def router_policy(root, card):
@@ -194,7 +208,15 @@ def router_policy(root, card):
     return "Права роутеров сохранены." if saved else ""
 
 
+def unavailable_page(data):
+    choices = {"revoke": "Отозвать ссылку"} if data["shared"] else {}
+    summary = [ui.clean(label) for label in data.get("summary", ())] if data["shared"] else []
+    return choices, "\n".join([*summary, PROXY_UNAVAILABLE])
+
+
 def card_page_menu(data):
+    if data.get("proxy_unavailable"):
+        return unavailable_page(data)
     choices = {}
     preview = page_summary(data)
     if data["shared"] and data.get("summary", True):
@@ -215,6 +237,8 @@ def card_page_menu(data):
 
 
 def legacy_page_menu(card, data):
+    if data.get("proxy_unavailable"):
+        return unavailable_page(data)
     choices = {}
     if data["shared"] and data.get("summary", True):
         choices["link"] = "Ссылка и QR"
@@ -227,7 +251,7 @@ def legacy_page_menu(card, data):
         if data.get("configurable", True) or data.get("sync_apps") or data.get("restrict_apps"):
             choices["apps"] = "Приложения"
         if can_enable_incy(data) and grants(data):
-            choices["incy"] = "Подключить INCY"
+            choices["incy"] = ADD_AWG_INCY
     preview = page_summary(data, card_apps=card_apps)
     if not data["options"]:
         preview += ("\nПроверьте доступ, сроки и раздел «Приложения» в карточке клиента." if card_apps
@@ -239,22 +263,29 @@ def page(root, card, *, back="К карточке"):
     from az_console_files import link
     key, name = card["id"], card["name"]
     data = hub.request(root, "options", key)
-    if not data.get("card_page") and not data.get("retain_grants") and not data["shared"] and data["options"]:
+    if (not data.get("proxy_unavailable") and not data.get("card_page") and not data.get("retain_grants")
+            and not data["shared"] and data["options"]):
         return edit_page(root, card, data)
+    note, previous = "", ""
     while True:
         choices, preview = card_page_menu(data) if data.get("card_page") else legacy_page_menu(card, data)
-        pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, back,
-                        default=0 if next(iter(choices), None) in ("replace", "revoke") else 1)
+        if note:
+            preview += "\n" + note
+        default = 0 if not choices or next(iter(choices)) in ("replace", "revoke") else 1
+        if previous in ("apps", "incy"):
+            default = list(choices).index(previous) + 1 if previous in choices else 0
+        pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, back, default=default)
         if not pos:
             return ""
-        action = list(choices)[pos-1]
+        previous = action = list(choices)[pos-1]
+        note = ""
         if action == "apps":
             card, data = application_list(root, card, data)
         elif action == "incy":
             selected = grants(data)
-            result = publish(root, card, data, selected, ",".join(selected) + ":incy", sync=True)
-            if result:
-                return result
+            note = publish(root, card, data, selected, ",".join(selected) + ":incy", sync=True)
+            if note:
+                card, data = reload_apps(root, card)
         elif action == "link":
             address = hub.request(root, "link", key)["url"]
             fresh(root, card)
@@ -333,9 +364,9 @@ def confirm_incy(root, card, arg, plan):
     lines.extend(["Подписка содержит ключи подключения. Доступ получат все, у кого есть ссылка.",
                   "Права на AmneziaWG, .conf, QR и файлы для роутеров на странице и в /my не изменятся.",
                   "Ключи и адрес страницы останутся прежними."])
-    saved = apply(root, card, "share-keep", arg, "Подключить INCY · " + card["name"], lines,
+    saved = apply(root, card, "share-keep", arg, ADD_AWG_INCY + " · " + card["name"], lines,
                   dict(plan, confirm=plan["keep_confirm"]))
-    return "INCY подключён. Адрес страницы сохранён." if saved else ""
+    return "AWG добавлен в подписку INCY. Адрес страницы сохранён." if saved else ""
 
 
 def plan_lines(data, selected, plan):
@@ -441,7 +472,7 @@ def names(items):
     return ", ".join(APPS[k] for k in items) or "нет"
 
 
-def policy(root, card, row):
+def policy(root, card, row, *, back="К карточке"):
     vl = row["source"] == "vless"
     key, ref, name = card["id"], row["ref"], row["name"]
     separate_key = False
@@ -492,7 +523,7 @@ def policy(root, card, row):
     if not vl and card.get("shared") and "published" in state:
         hint += "\nПо действующей ссылке · " + names(state["published"])
     title = name + " · " + row.get("label", "VLESS" if vl else "WG / AWG")
-    selected = pick(title, entries, saved, "Сохранить", hint, recommended=recommended)
+    selected = pick(title, entries, saved, "Сохранить", hint, recommended=recommended, back=back)
     if selected is None:
         return ""
     download = "files" in selected

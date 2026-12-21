@@ -654,7 +654,7 @@ function render(page='home',announce=true,fromRequest=null){
       row(button('VLESS',()=>{appDraft=new Set(state.apps);render('vlessApps')}));
       row(button('Роутер',()=>{routerDraft=state.routers;render('router')}));
       if(incyHint)text+='\n\n'+incyHint;
-      if(canCombine)row(button('Подключить INCY',()=>confirm('<b>Подключить INCY?</b>',
+      if(canCombine)row(button('Добавить AWG в подписку INCY',()=>confirm('<b>Добавить AWG в подписку INCY?</b>',
         pageSummary(selectedMode,[...published,'incy'])+'\n\nINCY · VLESS и AWG в одной подписке\n\nПодписка содержит ключи подключения. '+
         'Права на AmneziaWG, .conf, QR и файлы для роутеров на странице и в /my не изменятся.'+
         '\n\n⚠️ Адрес сохранится. Расширенный доступ получат все, у кого есть ссылка.',()=>{

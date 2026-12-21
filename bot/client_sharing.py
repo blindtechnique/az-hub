@@ -21,6 +21,7 @@ PAGE_ACTIONS = {"sharing", "choose", "toggle", "more", "issue", "link", "unshare
                 "apps", "app", "syncapps", "incy", "onlyawg", "onlyamnezia"} | CARD_ACTIONS | ROUTER_ACTIONS
 WG_ACTIONS = {"wg", "wgset"}
 PAGE_SIZE = 10
+ADD_AWG_INCY = "Добавить AWG в подписку INCY"
 AWG_PAGE_APPS = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
 WG_CLIENT_APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN", "incy": "INCY"}
 AWG_SERVICES = {"antizapret", "vpn", "antizapret3", "vpn3", "antizapret31", "vpn31"}
@@ -100,7 +101,8 @@ def page_selection(options, suggestions):
 
 def can_enable_incy(options) -> bool:
     # Older workers bundled the shortcut with file, QR and AmneziaWG grants.
-    return options.get("incy_independent") is True and bool(options.get("enable_incy"))
+    return (not options.get("proxy_unavailable") and options.get("incy_independent") is True
+            and bool(options.get("enable_incy")))
 
 
 def incy_hint(options, selected, apps=None):
@@ -136,6 +138,11 @@ def card_page_menu(options, key, origin):
     revision = options["selection_revision"]
     lines = [heading("🔗", "Страница подключения", options["client"])]
     rows = []
+    if options.get("proxy_unavailable"):
+        lines.append("\nНе удалось проверить прокси. Повторите выдачу позже.")
+        if options["shared"]:
+            rows.append([("Отозвать общую ссылку", "hub:unshare:" + key + suffix)])
+        return "\n".join(lines), kb(rows + [back(f"hub:{origin or 'card'}:{key}")])
     if options["shared"]:
         prefix = options["client"] + " · "
         if options["summary"]:
@@ -153,7 +160,7 @@ def card_page_menu(options, key, origin):
         if options.get("router_files") is False:
             lines.append("Выдача файлов для роутеров отключена.")
         if can_enable_incy(options):
-            lines.append("Добавить AWG в INCY можно в «Приложениях» карточки.")
+            lines.append(f"В карточке выберите «Приложения → {ADD_AWG_INCY}».")
     else:
         lines.append("\nСтраница получит доступные подключения и приложения из карточки.")
     if options["card_ready"]:
@@ -193,13 +200,16 @@ class Sharing:
         router = from_card and card.get("router_capable")
         # Do not bypass the controls for an existing link, even for one profile.
         separate_rules = not options.get("card_page") and (options.get("sync_apps") or options.get("restrict_apps"))
-        if (from_card and state is not None and len(profiles) == 1
-                and not router and not can_enable_incy(options) and not separate_rules):
+        shortcut = (from_card and len(profiles) == 1 and not router
+                    and not can_enable_incy(options) and not separate_rules)
+        if shortcut and state is not None and suffix == "card":
             return await self.edit_profile(c, state, card, key + ":direct", profiles[0])
         pages = max(1, (len(profiles)+PAGE_SIZE-1)//PAGE_SIZE)
         page = min(max(0, page), pages-1)
         rows = []
-        path = (":" + origin if origin else "") + (f":{page}" if page else "")
+        # An action may remove the INCY button, leaving one profile. Its Back
+        # must still open this list instead of jumping to the same editor again.
+        path = (":" + origin if origin else "") + (f":{page}" if page or shortcut else "")
         labels = [r["label"] if r["name"] == card["name"] else r["name"] + " · " + r["label"]
                   for r in profiles]
         for i, r in enumerate(profiles[page*PAGE_SIZE:(page+1)*PAGE_SIZE], page*PAGE_SIZE):
@@ -229,8 +239,10 @@ class Sharing:
             source = {"card": "c", "give": "g"}.get(origin, "p")
             return f"hub:{action}:{key}:{options['selection_revision']}:{source}{page}"
 
+        if not options.get("proxy_unavailable") and options.get("incy_hint"):
+            text += "\n\n" + html.escape(options["incy_hint"])
         if from_card and can_enable_incy(options):
-            rows.append([("Подключить INCY", preview("incy"))])
+            rows.append([(ADD_AWG_INCY, preview("incy"))])
         if separate_rules and options.get("sync_apps"):
             text += "\n\nПрежняя ссылка разрешает меньше приложений. Расширить её права можно отдельно."
             rows.append([("Обновить права ссылки", preview("syncapps"))])
@@ -346,7 +358,7 @@ class Sharing:
         revision, _, origin = arg.partition(":")
         shared = options["shared"]
         keep = op == "psync"
-        if (origin not in ("give", "tg", "") or revision != options["selection_revision"]
+        if (options.get("proxy_unavailable") or origin not in ("give", "tg", "") or revision != options["selection_revision"]
                 or not options["card_ready"] or shared != (op != "pnew")
                 or (keep and not options["needs_sync"])):
             raise ValueError(STALE_PAGE)
@@ -484,7 +496,7 @@ class Sharing:
             if not plan.get("keep_confirm") or (op == "incy" and (
                     not can_enable_incy(plan) or not isinstance(plan["enable_incy"], list))):
                 raise ValueError("Проверьте права прежней ссылки заново.")
-            await state.update_data(page_update=key, page_from_apps=origin.startswith("c"))
+            await state.update_data(page_update=key, page_origin=origin)
             return await self.review(c, state, "share-keep", key, value, plan, update=op, previous=previous)
         if op == "sharing" and modern:
             # Only older cards open sharing directly and need a profile editor here.
@@ -503,10 +515,10 @@ class Sharing:
             else:
                 text += "\n\nВыберите подключения, которые получит клиент по одной ссылке."
             if on_card and can_enable_incy(options):
-                text += "\nДобавить AWG в INCY можно в «Приложениях» карточки."
+                text += f"\nВ карточке выберите «Приложения → {ADD_AWG_INCY}»."
             elif can_enable_incy(options):
                 origin = ":give" if arg == "give" else ""
-                rows.append([("Подключить INCY", f"hub:incy:{key}:" + options["selection_revision"] + origin)])
+                rows.append([(ADD_AWG_INCY, f"hub:incy:{key}:" + options["selection_revision"] + origin)])
             elif options.get("sync_apps"):
                 text += "\n\nПриложений по ссылке меньше, чем в профилях. Проверьте раздел «Приложения»."
             if options["options"]:
@@ -664,7 +676,7 @@ class Sharing:
             title[op] = {"pnew": "Создать страницу?", "psync": "Синхронизировать с карточкой?",
                          "preplace": "Заменить ссылку?"}[update]
         elif update:
-            title[op] = "Подключить INCY?" if update == "incy" else "Обновить права прежней ссылки?"
+            title[op] = ADD_AWG_INCY + "?" if update == "incy" else "Обновить права прежней ссылки?"
         if update.startswith("only"):
             title[op] = "Ограничить приложения AWG по ссылке?"
         lines = ["<b>" + title[op] + "</b>"]
