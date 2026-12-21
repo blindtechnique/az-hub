@@ -71,9 +71,10 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         result = az_clients.request(self.root, op, key, arg, confirm)
         return result if confirm else dict(az_bot_limits.preview(op, result), confirm=result["confirm"])
 
-    async def click(self, callback, uid=43, *, private=True):
+    async def click(self, callback, uid=43, *, private=True, message_id=100):
         self.actor.return_value = uid
-        message = SimpleNamespace(chat=SimpleNamespace(id=uid, type="private" if private else "group"))
+        message = SimpleNamespace(chat=SimpleNamespace(id=uid, type="private" if private else "group"),
+                                  message_id=message_id)
         event = SimpleNamespace(message=message, from_user=SimpleNamespace(id=uid), answer=AsyncMock(), data=callback)
         self.show.reset_mock()
         await bot.on_cb(event, self.state)
@@ -105,12 +106,55 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         methods = await self.click(give)
         self.assertNotIn("✈️ MTProxyL", methods)
         self.assertEqual(methods[BACK], self.card)
-        self.assertTrue({"🔗 Страница подключения", "💬 Telegram · /my", "📥 Скачать из профиля"} <= methods.keys())
+        self.assertTrue({"🔗 Страница подключения", "📥 Скачать из профиля"} <= methods.keys())
+        self.assertIn("💬 Telegram", buttons)
+        self.assertNotIn("💬 Telegram · /my", methods)
+        self.assertNotIn("✈️ MTProxyL", await self.click(give, 42))
         self.assertEqual((await self.click(methods["📥 Скачать из профиля"]))[BACK], give)
         with patch.object(bot.registry_reader, "deliver", return_value=dict(
                 retain_grants=True, client="alex", shared=False, summary=[], options={"a": "alex"})) as delivery:
             self.assertEqual((await self.click(methods["🔗 Страница подключения"]))[BACK], give)
             delivery.assert_called_once_with(43, "options", self.key, "", "")
+        self.assertFalse(self.calls)
+
+    async def test_file_navigation_keeps_give_or_profiles_and_single_app_editor(self):
+        user = dict(expires=0, page_policy=(["happ"], False), file_transports=["tcp"])
+        def vl_read(op, *args):
+            self.assertIn(op, ("list", "settings"))
+            return {"alex": user} if op == "list" else {}
+        self.enterContext(patch.object(bot, "vl_call", side_effect=vl_read))
+        self.enterContext(patch.object(bot, "stats", return_value=""))
+        self.enterContext(patch.object(bot, "vl_addresses", AsyncMock(return_value="")))
+        card = await self.click(self.card)
+        give = card["🔗 Выдать доступ"]
+        downloads = (await self.click(give))["📥 Скачать из профиля"]
+        for path, parent in ((downloads, give), (card["📁 Профили и файлы"], self.card)):
+            profiles = await self.click(path)
+            for label in ("AWG", "VLESS"):
+                opened = next(value for text, value in profiles.items() if label in text or
+                              label == "AWG" and "AmneziaWG" in text)
+                buttons = await self.click(opened)
+                self.assertEqual(buttons[BACK], path)
+                self.assertNotIn("Выбор приложений для клиента", buttons)
+                self.assertNotIn("Приложения и JSON", buttons)
+                if label == "VLESS":
+                    for op in ("renew", "quota"):
+                        prompt = await self.click(f"vl:{op}:alex")
+                        self.assertEqual(self.data, {"client": "alex", "operation": op})
+                        self.assertEqual(prompt[BACK], opened)
+                        buttons = await self.click(prompt[BACK])
+                files = await self.click(buttons["📥 Скачать конфиг"])
+                if label == "VLESS":
+                    sub = await self.click("vl:files:alex")
+                    files = await self.click(sub[BACK])
+                profile = await self.click(files[BACK])
+                self.assertEqual(profile[BACK], path)
+                self.assertNotIn("Приложения и JSON", profile)
+                self.assertEqual((await self.click(profile[BACK]))[BACK], parent)
+        # A legacy callback from a different message must not inherit the previous route.
+        await self.click(next(v for t, v in (await self.click(downloads)).items() if "VLESS" in t))
+        self.assertEqual((await self.click("vl:user:alex", message_id=101))[BACK], self.card)
+        self.assertIn(BACK, await self.click("vl:policy:alex"))
         self.assertFalse(self.calls)
 
     async def test_vless_and_awg_application_settings_return_to_original_card(self):
@@ -136,6 +180,25 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.click(toggle))[BACK], apps_key)
                 self.assertEqual((await self.click(apps_key))[BACK], self.card)
         self.assertFalse(self.calls)
+
+    async def test_cancel_profile_deletion_returns_to_origin_and_consumes_ticket(self):
+        self.enterContext(patch.object(bot, "vl_call", return_value={"alex": dict(expires=0)}))
+        self.enterContext(patch.object(bot, "stats", return_value=""))
+        self.enterContext(patch.object(bot, "vl_addresses", AsyncMock(return_value="")))
+        worker = self.enterContext(patch.object(bot.registry_reader, "change_profile", return_value={"confirm": "plan"}))
+        path = "hub:protocols:" + self.key + ":give"
+        profiles = await self.click(path)
+        for opened in [value for value in profiles.values() if value.startswith("hub:open:")]:
+            buttons = await self.click(opened)
+            preview = await self.click(next(v for t, v in buttons.items() if "Удалить" in t))
+            token = preview["Удалить в течение 2 минут"]
+            restored = await self.click(preview[BACK])
+            self.assertIn("📥 Скачать конфиг", restored)
+            self.assertEqual(restored[BACK], path)
+            self.assertNotIn("profile_delete", self.data)
+            await self.click(token)
+        self.assertEqual(worker.call_count, 2)
+        self.assertTrue(all(call.args[-1] == "" for call in worker.call_args_list))
 
     async def test_preview_cancel_apply_once_and_preserve_credentials(self):
         before = (self.conf.read_bytes(), self.vless.read_bytes())

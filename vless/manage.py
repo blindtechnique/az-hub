@@ -1109,11 +1109,15 @@ def main(a):
             print(json.dumps(online.client(query, a.name, identity(a.name) if a.last else None)))
     elif cmd == "page-policy" and a.value is None:
         apps, files = p.page_policy(c["users"][a.name])
-        print(json.dumps(dict(apps=apps, json=files)))
+        result = dict(apps=apps, json=files)
+        if "page_amnezia" in c["users"][a.name]:
+            result["amnezia"] = p.page_amnezia(c["users"][a.name])
+        print(json.dumps(result))
     elif cmd == "list":
         print(json.dumps({n: dict(p.status(u), transport=p.transports(u), custom=list(u.get("transport", {})),
                                   pages=bool(c["base"]), page_policy=p.page_policy(u), hwid=bool(u.get("device_binding")),
                                   file_transports=list(p.inputs(c)), enabled_modes=p.enabled_modes(u), native_apps=True,
+                                  page_amnezia=p.page_amnezia(u),
                                   primary=p.primary(c), tcp=bool(c["port"]))
                           if a.all else u["expires"] for n, u in c["users"].items()
                           if a.all or p.active(u)}))
@@ -1177,6 +1181,8 @@ def main(a):
                 user.pop("device_binding", None)
             else:
                 p.require(a.value != "bind" or not previous, "Для смены используйте сброс")
+                if not previous:
+                    p.require("happ" in p.page_policy(user)[0], "Перед привязкой HWID разрешите Happ в приложениях VLESS")
                 user["device_binding"] = dict(nonce=secrets.token_hex(32))
         elif cmd == "add":
             p.require(all(a.name.lower() != n.lower() for n in c["users"]), "Имя уже занято")

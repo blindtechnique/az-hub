@@ -30,6 +30,9 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((actor, key), (43, self.lab.key))
         if op == "options":
             return self.options
+        if op == "unshare":
+            self.assertFalse(confirm)
+            return dict(replacing=True, confirm="preview", labels=["AWG"])
         if op == "share":
             self.assertFalse(confirm)
             self.plans.append(arg)
@@ -90,6 +93,92 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.writes)
         self.assertIn("🔌 Подключения", await self.click(preview["Применить"]))
         self.assertEqual(self.writes, [("a" * 32, "43")])
+
+    async def test_amnezia_only_requires_json_off_and_keeps_back_route(self):
+        self.single("vless")
+        self.vless.update(page_amnezia=False)
+        editor = await self.click(self.open)
+        self.assertNotIn("AmneziaVPN скрыт", self.lab.text)
+        draft = await self.click(editor["▫️ AmneziaVPN"])
+        draft = await self.click(draft["✅ v2rayNG"])
+        self.assertIn("Снимите отметку", self.lab.text)
+        self.assertNotIn("Сохранить", draft)
+        draft = await self.click(draft["✅ Скачивание JSON"])
+        self.assertEqual([s for s in draft if s.startswith("✅")], ["✅ AmneziaVPN"])
+        preview = await self.click(draft["Сохранить"])
+        self.assertEqual(self.plans, [("page-policy", "alex", "43", ":off:amnezia=on")])
+        self.assertIn("Приложения · AmneziaVPN", self.lab.text)
+        self.assertIn("🔌 Подключения", await self.click(preview[BACK]))
+        self.assertFalse(self.writes)
+
+    async def test_independent_amnezia_and_recommended_permissions(self):
+        self.single("vless")
+        self.vless.update(page_amnezia=True)
+        editor = await self.click(self.open)
+        self.assertIn("✅ AmneziaVPN", editor)
+        draft = await self.click(editor["▫️ Happ и INCY"])
+        await self.click(draft["Сохранить"])
+        self.assertEqual(self.plans[-1][-1], "happ,v2rayng:on:amnezia=on")
+        editor = await self.click(self.open)
+        draft = await self.click(editor[HAPP])
+        self.assertEqual([s for s in draft if s.startswith("✅")], ["✅ Happ и INCY"])
+        await self.click(draft["Сохранить"])
+        self.assertEqual(self.plans[-1][-1], "happ:off:amnezia=off")
+        self.assertFalse(self.writes)
+
+    async def test_key_right_and_hwid_changes_invalidate_old_previews(self):
+        self.single("vless")
+        legacy = await self.click(self.open)
+        self.assertNotIn("▫️ AmneziaVPN", legacy)
+        old = await self.click(legacy[HAPP])
+        self.vless.update(page_amnezia=False)
+        await self.click(old["Сохранить"])
+        self.assertIn("Настройки изменились", self.lab.text)
+        editor = await self.click(self.open)
+        draft = await self.click(editor["▫️ AmneziaVPN"])
+        for change in (dict(page_amnezia=True), dict(hwid=True)):
+            with patch.dict(self.vless, change):
+                await self.click(draft["Сохранить"])
+                self.assertIn("Настройки изменились", self.lab.text)
+        self.assertFalse(self.plans or self.writes)
+        self.vless.update(page_amnezia=True, hwid=True)
+        editor = await self.click(self.open)
+        self.assertFalse(any("AmneziaVPN" in label for label in editor))
+        draft = await self.click(editor["▫️ Happ"])
+        await self.click(draft["Сохранить"])
+        self.assertEqual(self.plans[-1][-1], "happ,v2rayng:on:amnezia=on")
+
+    def test_amnezia_download_independent_of_happ_and_json(self):
+        from vless_delivery import native_access
+        self.vless.update(pages=True, file_transports=["tls"], page_policy=([], False), page_amnezia=True)
+        self.assertEqual(native_access(self.vless), (False, True))
+        for hold in ("hwid", "paused", "expired", "exhausted"):
+            self.assertEqual(native_access(dict(self.vless, **{hold: True})), (False, False))
+        self.vless.update(page_policy=(["happ"], True), page_amnezia=False)
+        self.assertEqual(native_access(self.vless), (True, False))
+        del self.vless["page_amnezia"]
+        self.assertEqual(native_access(self.vless), (True, True))
+
+    async def test_only_key_menu_and_stale_download_after_revocation(self):
+        self.single("vless")
+        self.vless.update(pages=True, file_transports=["tls"], page_policy=([], False), page_amnezia=True,
+                          enabled_modes=["az"])
+
+        def read(op, *args):
+            self.assertIn(op, ("list", "settings"))
+            return {"alex": self.vless} if op == "list" else dict(base=True, app_subscriptions=True)
+
+        with patch.object(bot, "vl_call", side_effect=read):
+            downloads = await self.click("vl:download:alex")
+            self.assertFalse(any("Happ" in label or "INCY" in label for label in downloads))
+            keys = await self.click(downloads["AmneziaVPN · ключ"])
+            self.assertIn("vl:files.tls.amnezia.az:alex", keys.values())
+            self.assertNotIn("vl:files.tls.amnezia.vpn:alex", keys.values())
+            self.vless.update(page_policy=(["happ"], True), page_amnezia=False)
+            self.assertNotIn("AmneziaVPN · ключ", await self.click("vl:download:alex"))
+            stale = await self.click("vl:files.tls.amnezia.az:alex")
+            self.assertEqual(stale[BACK], "vl:download:alex")
+            self.assertIn("Ключ AmneziaVPN недоступен", self.lab.text)
 
     async def test_awg_direct_draft_cancel_commit_and_return(self):
         row = self.single("vpn")
@@ -201,12 +290,45 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         preview = await self.click(shortcut)
         self.assertEqual(preview[BACK], start)
         self.assertIn("2/2", await self.click(preview[BACK]))
+        profile = next(v for v in menu.values() if v.startswith("hub:app:"))
+        self.assertEqual((await self.click(profile))[BACK], start)
         legacy = shortcut.rpartition(":")[0]
         self.assertEqual((await self.click(legacy))[BACK], "hub:apps:" + self.lab.key)
         await self.click(legacy + ":delete")
         self.options["selection_revision"] = "b" * 20
         await self.click(shortcut)
         self.assertEqual(self.plans, ["one:only-amnezia"] * 2)
+        self.assertFalse(self.writes)
+
+    async def test_connection_page_back_stack_keeps_draft_but_invalidates_confirmation(self):
+        self.card["shared"] = True
+        key = self.lab.key
+        self.options = dict(shared=True, client="alex", summary=["alex · AWG"], configurable=True,
+                            options={"one": "AWG", "two": "VLESS"}, retain_grants=True, selected=["one"],
+                            restrict_apps=["amnezia"], selection_revision="a" * 20)
+        give = "hub:give:" + key
+        start = "hub:sharing:" + key + ":give"
+        menu = await self.click(start)
+        self.assertEqual(menu[BACK], give)
+        self.assertEqual((await self.click(menu["Отозвать общую ссылку"]))[BACK], start)
+        apps = await self.click(menu["📱 Приложения"])
+        self.assertEqual(apps[BACK], start)
+        action = apps["AWG по ссылке · только AmneziaVPN"]
+        self.assertEqual((await self.click(action))[BACK], menu["📱 Приложения"])
+        picker = await self.click(menu["Изменить подключения"])
+        self.assertEqual(picker[BACK], start)
+        picked = await self.click(picker["☐ VLESS"])
+        addresses = await self.click(picked["Проверить выбор · 2"])
+        preview = await self.click(addresses["🔗 Сохранить прежнюю ссылку"])
+        cancelled = preview["Подтвердить в течение 2 минут"]
+        addresses = await self.click(preview[BACK])
+        self.assertIn("🔄 Создать новую ссылку", addresses)
+        picked = await self.click(addresses[BACK])
+        self.assertIn("☑ VLESS", picked)
+        self.assertEqual(picked[BACK], start)
+        self.assertEqual((await self.click(picked[BACK]))[BACK], give)
+        self.assertNotIn("hub_pending", self.lab.data)
+        await self.click(cancelled)
         self.assertFalse(self.writes)
 
     async def test_distinct_labels_for_parallel_awg(self):

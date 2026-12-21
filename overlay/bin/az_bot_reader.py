@@ -211,7 +211,9 @@ def vless_profiles(root: Path) -> Payload:
                        custom=list(user.get("transport", {})), pages=bool(state.get("base")),
                        page_policy=profiles.page_policy(user), hwid=bool(user.get("device_binding")), native_apps=native_apps,
                        file_transports=list(profiles.inputs(state)), enabled_modes=modes(user),
-                       primary=profiles.primary(state), tcp=bool(state["port"]))
+                       primary=profiles.primary(state), tcp=bool(state["port"]),
+                       **({"page_amnezia": profiles.page_amnezia(user)}
+                          if native_apps and hasattr(profiles, "page_amnezia") else {}))
             for name, user in state["users"].items()}
 
 

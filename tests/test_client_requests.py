@@ -505,5 +505,63 @@ class Requests(unittest.TestCase):
             self.portal.tg(71, "rq-menu", self.handle, "0"*20)
 
 
+class InboxNavigation(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import test_client_connections as harness
+        import request_review
+
+        self.lab = harness.Connections()
+        self.lab.enterContext = self.enterContext
+        self.lab.setUp()
+        self.click = self.lab.click
+        self.back = harness.BACK
+        self.enterContext(patch.object(harness.bot.bot, "id", fixture.BOT, create=True))
+        self.item = dict(id="d" * 20, uid=71, created=1700000000, state="pending", valid=True, title="Запрос",
+                         card=self.lab.key, name="alex", kind="term", revision="d" * 20)
+        self.enterContext(patch.object(request_review, "_admin", side_effect=self.admin))
+        self.write = self.enterContext(patch.object(request_review, "write"))
+
+    async def admin(self, c, panel, op, key):
+        if op == "rq-list":
+            self.assertEqual(key, "1")
+            return dict(items=[self.item], more=False)
+        self.assertEqual((op, key), ("rq-item", self.item["id"]))
+        return self.item
+
+    async def test_queue_card_and_cancel_return_to_same_request_and_page(self):
+        queue = await self.click("rq:list:1")
+        view = next(v for v in queue.values() if v.startswith("rq:view:"))
+        detail = await self.click(view)
+        card = await self.click(detail["👤 Карточка клиента"])
+        self.assertEqual(card["📨 К заявке"], view)
+        detail = await self.click(card["📨 К заявке"])
+        ask = await self.click(detail["Отклонить"])
+        self.assertEqual(ask[self.back], view)
+        detail = await self.click(ask[self.back])
+        self.assertNotIn("client_decision", self.lab.data)
+        self.assertEqual(detail[self.back], "rq:list:1")
+        self.assertEqual(await self.click(detail[self.back]), queue)
+        await self.click(ask["Отклонить"])
+        self.write.assert_not_awaited()
+        legacy = await self.click("rq:view:" + self.item["id"])
+        self.assertEqual(legacy[self.back], "rq:list:0")
+        self.assertEqual(legacy["👤 Карточка клиента"], "rq:card:" + self.item["id"])
+
+    async def test_first_access_preview_cancel_preserves_page_without_changing_worker_id(self):
+        self.item.update(card="", name="", kind="new", protocols={"vless": "VLESS"})
+        self.write.return_value = dict(self.item, days=7, protocol="VLESS", plan={}, confirm="nonce")
+        queue = await self.click("rq:list:1")
+        view = next(v for v in queue.values() if v.startswith("rq:view:"))
+        detail = await self.click(view)
+        term = await self.click(detail["VLESS"])
+        preview = await self.click(term["7 дней"])
+        self.write.assert_awaited_once_with(43, True, self.item["id"], f"{fixture.BOT}:vless.7")
+        self.assertEqual(preview[self.back], detail["VLESS"])
+        self.assertEqual((await self.click(preview[self.back]))[self.back], view)
+        self.assertNotIn("client_decision", self.lab.data)
+        await self.click(preview["✅ Подтвердить"])
+        self.write.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()

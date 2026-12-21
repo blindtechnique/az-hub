@@ -141,7 +141,7 @@ class Console(unittest.TestCase):
                 self.assertEqual(save.call_args.args[6]["confirm"], "keep" if shared else "new")
                 link.assert_called_once_with(self.root, "example", "https://example.test")
 
-    def test_page_apps_reopens_disabled_profiles_and_uses_same_profile_shortcut(self):
+    def test_page_apps_reopens_disabled_profiles_without_duplicate_editor(self):
         import az_console_delivery as delivery
         import az_console_files as files
         card = self.card()
@@ -150,21 +150,30 @@ class Console(unittest.TestCase):
         card["profiles"] = [wg, vl, dict(name="one", source="ovpn")]
         data = dict(shared=False, retain_grants=True, options={})
         with (patch.object(hub, "request", return_value=data) as request,
-              patch.object(ui, "choose", side_effect=[2, 1, 2, 0, 0]) as choose,
+              patch.object(ui, "choose", side_effect=[1, 1, 2, 0, 0]) as choose,
               patch.object(delivery, "fresh"), patch.object(delivery, "policy", return_value="") as edit):
             self.assertEqual(delivery.page(self.root, card), "")
-            self.assertEqual(choose.call_args_list[0].args[1], ["Создать страницу", "Приложения"])
+            self.assertEqual(choose.call_args_list[0].args[1], ["Приложения"])
             self.assertEqual(len(choose.call_args_list[1].args[1]), 2)
             self.assertEqual([call.args[2] for call in edit.call_args_list], [wg, vl])
             self.assertEqual(choose.call_args.args[0], choose.call_args_list[0].args[0])
             request.assert_called_once_with(self.root, "options", card["id"])
-        for row, index in ((wg, 2), (vl, 3)):
+        for row in (wg, vl):
             with (self.subTest(row=row["source"]), patch.object(hub, "request", return_value=card),
-                  patch.object(ui, "choose", side_effect=[index, 0]) as choose,
+                  patch.object(ui, "choose", return_value=0) as choose,
                   patch.object(delivery, "policy", return_value="") as edit):
                 files.profile(self.root, card, row, "example", "")
-                self.assertEqual(choose.call_args_list[0].args[1][index-1], "Приложения на странице подключения")
-                edit.assert_called_once_with(self.root, card, row)
+                self.assertNotIn("Приложения на странице подключения", choose.call_args.args[1])
+                edit.assert_not_called()
+
+    def test_empty_published_page_can_revoke_but_not_offer_unavailable_links(self):
+        import az_console_delivery as delivery
+        data = dict(shared=True, retain_grants=True, options={}, summary=[], configurable=False)
+        with patch.object(hub, "request", return_value=data) as request, patch.object(ui, "choose", return_value=0) as choose:
+            delivery.page(self.root, {"id": self.key, "name": "one"})
+        self.assertEqual(choose.call_args.args[1], ["Отозвать ссылку"])
+        self.assertEqual(choose.call_args.kwargs["default"], 0)
+        request.assert_called_once_with(self.root, "options", self.key)
 
     def test_page_app_sync_is_explicit_reconfirmed_and_never_rotates_link(self):
         import az_console_delivery as delivery
@@ -315,6 +324,58 @@ class Console(unittest.TestCase):
                 if expected:
                     cmd.assert_called_with(self.root, "confirm", "draft", "0")
 
+    def test_vless_separate_amnezia_key_and_preset(self):
+        import access_policy
+        import az_console_delivery as delivery
+        card = self.card()
+        state = dict(page_policy=[["happ"], False], native_apps=True, hwid=False, page_amnezia=False)
+        for saved, sequence, expected in (
+                (False, [1, 4, 6], ":off:amnezia=on"),
+                (False, [4, 2, 5, 6], "happ,v2rayng:on:amnezia=on"),
+                (True, [7, 6], "happ:off:amnezia=off")):
+            with (self.subTest(expected=expected), patch.object(delivery, "info", return_value=dict(state, page_amnezia=saved)),
+                  patch.object(ui, "choose", side_effect=sequence) as choose,
+                  patch.object(ui, "approve", return_value=True) as approve,
+                  patch.object(delivery, "vless", return_value="draft") as cmd):
+                self.assertEqual(delivery.applications(self.root, card), "Права выдачи сохранены.")
+                menu = choose.call_args_list[0].args[1]
+                self.assertEqual(menu[3], ("✓  " if saved else "·  ") + "AmneziaVPN")
+                self.assertIn("Рекомендуемые · Happ и INCY", menu if saved else choose.call_args_list[-1].args[1])
+                self.assertEqual(cmd.call_args_list[0].args, (self.root, "prepare", "page-policy", "one", "0", expected))
+                self.assertEqual(cmd.call_count, 2)
+                cmd.assert_called_with(self.root, "confirm", "draft", "0")
+                self.assertEqual("AmneziaVPN" in approve.call_args.args[1][0], expected.endswith("amnezia=on"))
+                user = dict(page_apps=["happ"], page_json=False, page_amnezia=saved, token="old-link")
+                access_policy.change_access({"users": {"one": user}}, "one", "page-policy",
+                                            cmd.call_args_list[0].args[-1], 0, self.fail)
+                self.assertEqual(user["page_amnezia"], expected.endswith("amnezia=on"))
+                self.assertEqual(user["page_json"], ":on:" in expected)
+                self.assertEqual(user["page_apps"], list(filter(None, expected.partition(":")[0].split(","))))
+                self.assertEqual(user["token"], "old-link")
+        with (patch.object(delivery, "info", return_value=state),
+              patch.object(ui, "choose", side_effect=[1, 4, 5, 6]),
+              patch.object(delivery, "vless") as cmd, self.assertRaisesRegex(ValueError, "Для JSON")):
+            delivery.applications(self.root, card)
+        cmd.assert_not_called()
+
+    def test_vless_amnezia_hwid_preserves_hidden_value_and_rejects_stale_preview(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        state = dict(page_policy=[["happ", "v2rayng"], False], native_apps=True, page_amnezia=True, hwid=True)
+        with (patch.object(delivery, "info", return_value=state),
+              patch.object(ui, "choose", side_effect=[2, 5]) as choose,
+              patch.object(ui, "approve", return_value=False), patch.object(delivery, "vless", return_value="draft") as cmd):
+            self.assertEqual(delivery.applications(self.root, card), "")
+            self.assertNotIn("AmneziaVPN", " ".join(choose.call_args.args[1]))
+            cmd.assert_called_once_with(self.root, "prepare", "page-policy", "one", "0", "happ:off:amnezia=on")
+        state["hwid"] = False
+        with (patch.object(delivery, "info", side_effect=[state, dict(state, page_amnezia=False)]),
+              patch.object(ui, "choose", side_effect=[2, 6]), patch.object(ui, "approve") as approve,
+              patch.object(delivery, "vless", return_value="draft") as cmd, self.assertRaisesRegex(ValueError, "Права изменились")):
+            delivery.applications(self.root, card)
+        self.assertEqual(cmd.call_count, 1)
+        approve.assert_not_called()
+
     def test_application_card_refuses_stale_hwid_and_skips_unsupported_recommendations(self):
         import az_console_delivery as delivery
         card = self.card()
@@ -447,10 +508,33 @@ class Console(unittest.TestCase):
             self.assertEqual(output.call_args.args[-2:], ("vpn-tls-amnezia-one.vpn", b"vpn://test"))
             self.assertNotIn("vpn://test", sys.stdout.getvalue())
             for denied in (dict(hwid=True), dict(page_policy=[["happ"], False]), dict(native_apps=False)):
-                with patch.dict(state, denied), patch.object(ui, "choose", side_effect=[1, 0]) as choose:
+                with patch.dict(state, denied), patch.object(ui, "choose", side_effect=[1, 0, 0]) as choose:
                     files.vless_file(*args)
-                    self.assertNotIn("AmneziaVPN", str(choose.call_args.args[1]))
+                    self.assertNotIn("AmneziaVPN", str(choose.call_args_list[1].args[1]))
+                    self.assertEqual(choose.call_args_list[0].args, choose.call_args_list[2].args)
             self.assertEqual(cmd.call_count, 2)
+
+    def test_separate_amnezia_export_does_not_grant_incy_or_json(self):
+        import az_console_files as files
+        state = dict(native_apps=True, page_policy=[[], False], page_amnezia=True, hwid=False,
+                     enabled_modes=["az"], pages=True, file_transports=["tls"], tcp=False)
+        card = self.card()
+        row, = card["profiles"]
+        with (patch.object(files, "info", return_value=state),
+              patch.object(files, "vless", return_value="vpn://example") as cmd,
+              patch.object(files, "output") as output,
+              patch.object(ui, "choose", side_effect=lambda title, rows, *_:
+                           next((i for i, label in enumerate(rows, 1) if "AmneziaVPN" in label), 1))):
+            files.vless_file(self.root, card, row)
+            cmd.assert_called_once_with(self.root, "export", "one", "--xhttp-tls", "--file-app", "amnezia", "--mode", "az")
+            output.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "Нет доступных подписок"):
+                files.subscriptions(self.root, card, row)
+        for denied in (dict(page_amnezia=False, page_policy=[["happ"], True]), dict(hwid=True),
+                       dict(native_apps=False), dict(paused=True), dict(expired=True), dict(exhausted=True)):
+            with (patch.dict(state, denied), patch.object(ui, "choose", return_value=0) as choose):
+                files.vless_format(state, "tls")
+                self.assertNotIn("AmneziaVPN", " ".join(choose.call_args.args[1]))
 
     def test_qr_terminal_and_png(self):
         import az_console_files as files
@@ -476,6 +560,20 @@ class Console(unittest.TestCase):
             decoded = subprocess.run(["zbarimg","-q","--raw","-"],input=png,capture_output=True,check=True)
             self.assertEqual(decoded.stdout.strip().decode(),url)
         self.assertIsNone(files.qr("x"*5000))
+
+    def test_awg31_back_from_preset_returns_to_file_list(self):
+        import az_console_files as files
+        row = dict(source="awg3/antizapret", name="phone", version="3.1", label="AWG 3.1 · AntiZapret")
+        with (patch.object(files.hub, "inspect", return_value={"issues": []}),
+              patch.object(files.share, "source", return_value=("id", b"secret", 0)),
+              patch.object(files.share, "router_files", return_value={}),
+              patch.object(files.share, "router_wg", side_effect=ValueError),
+              patch.object(files, "output") as output,
+              patch.object(ui, "choose", side_effect=[1, 0, 0]) as choose):
+            files.local_file(self.root, {}, row)
+        self.assertEqual(choose.call_args_list[0].args, choose.call_args_list[2].args)
+        self.assertIn("Текущий вариант", choose.call_args_list[1].args[1])
+        output.assert_not_called()
 
     def test_awg31_direct_qr_uses_current_native_profile(self):
         import az_console_files as files
@@ -509,8 +607,9 @@ class Console(unittest.TestCase):
 
     def test_confirm_cancel_pause_extend_and_manual_quota(self):
         old = self.v.read_bytes()
-        with patch("builtins.input", side_effect=["2", "0"]):
+        with patch("builtins.input", side_effect=["2", "0", "0"]):
             ui.policy(self.root, self.card(), "access")
+        self.assertEqual(sys.stdout.getvalue().count("Приостановить"), 2)
         self.assertNotIn("access", self.card())
         with patch("builtins.input", side_effect=["2","1","6","1","1","1","6","1"]):
             ui.policy(self.root, self.card(), "access")
@@ -534,6 +633,10 @@ class Console(unittest.TestCase):
     def test_period_and_rate_action(self):
         with patch.object(ui,"confirm",return_value=True):
             ui.edit(self.root,self.card(),"budget","100")
+            with patch.object(ui,"choose",side_effect=[8,0,9,0,0]) as menus, patch.object(ui,"edit") as edit:
+                ui.policy(self.root,self.card(),"budget")
+                self.assertEqual([c.args[0] for c in menus.call_args_list[::2]], ["one"]*3)
+                edit.assert_not_called()
             with patch.object(ui,"choose",side_effect=[8,3,9,2]), patch("builtins.input",return_value="2"):
                 ui.policy(self.root,self.card(),"budget")
                 ui.policy(self.root,self.card(),"budget")
@@ -859,7 +962,7 @@ class Console(unittest.TestCase):
             launch.assert_not_called()
         self.assertEqual((directory/"include-warp-hosts.txt").read_text(),"example.org\n")
         self.assertEqual((directory/"exclude-warp-hosts.txt").read_text(),"xn--80aswg.xn--p1ai\n")
-        with patch("builtins.input",side_effect=["4","4","0","5","4","1","7","1","0"]), \
+        with patch("builtins.input",side_effect=["4","4","0","0","5","4","1","7","1","0"]), \
                 patch.object(pr,"job",return_value="OK") as launch:
             pr.stock(self.root)
             launch.assert_called_once()
@@ -877,7 +980,7 @@ class Console(unittest.TestCase):
         path.write_text("# comment\nlab.example\n")
         path.chmod(0o640)
         for choice in ("0","1"):
-            with patch("builtins.input",side_effect=["1","new.example",choice]):
+            with patch("builtins.input",side_effect=["1","new.example",choice,"0"]):
                 pr.edit_list(self.root,"include-hosts")
             self.assertEqual("new.example" in path.read_text(),choice=="1")
         self.assertEqual(path.stat().st_mode & 0o777,0o640)
@@ -888,10 +991,10 @@ class Console(unittest.TestCase):
                 self.assertRaises(ValueError):
             pr.edit_list(self.root,"include-hosts")
         self.assertEqual(path.read_text(),"changed.example\n")
-        with patch("builtins.input",side_effect=["4","0"]):
+        with patch("builtins.input",side_effect=["3","0","4","0","0"]):
             self.assertFalse(pr.edit_list(self.root,"include-hosts"))
         self.assertEqual(path.read_text(),"changed.example\n")
-        with patch("builtins.input",side_effect=["4"]), patch.object(ui,"approve",return_value=False) as ask:
+        with patch("builtins.input",side_effect=["4","0"]), patch.object(ui,"approve",return_value=False) as ask:
             pr.edit_list(self.root,"include-hosts")
             self.assertEqual(ask.call_args.args[0],path.name)
             self.assertIn("строки · 1",ask.call_args.args[1][0])
@@ -1101,8 +1204,9 @@ class Console(unittest.TestCase):
         wg.parent.mkdir()
         wg.write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
         original = self.v.read_bytes(),wg.read_bytes()
-        with patch("builtins.input", side_effect="9 2 1 0 0".split()):
+        with patch("builtins.input", side_effect="9 2 1 0 0 0".split()):
             ui.card_menu(self.root,self.key)
+        self.assertEqual(sys.stdout.getvalue().count("Дополнительно · one"), 2)
         self.assertEqual(len(self.card()["profiles"]),1)
         other = next(c for c in hub.request(self.root,"list")["clients"] if c["id"]!=self.key)
         def change(*args):

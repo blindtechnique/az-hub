@@ -125,9 +125,8 @@ def admin_file(c: Config, name: str, app: str, kind: str, mode: str) -> Config |
     p.require(p.eligible(user), "Проверьте срок и доступ клиента")
     amnezia_key = app == "amnezia"
     if amnezia_key:
-        apps, files = p.effective_page_policy(user)
-        p.require(files and "happ" in apps and mode in p.enabled_modes(user),
-                  "Для AmneziaVPN требуется разрешение на скачивание JSON Happ в выбранном режиме")
+        p.require(p.allow_amnezia(user) and mode in p.enabled_modes(user),
+                  "Разрешите AmneziaVPN в приложениях VLESS и проверьте режим и HWID")
         app = "happ"
     ports = p.inputs(p.advertised(c))
     p.require(kind in ports and (app != "singbox" or kind == "tcp")

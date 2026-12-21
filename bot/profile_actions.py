@@ -210,7 +210,8 @@ async def enter_name(m, state, *, bot, is_admin, name_re, services, create_profi
 
 async def isolated_delete(c, state, d, *, show, hub_call, private_admin, client_notice, services):
     """Keep the secret service ticket in private FSM storage, never callback_data."""
-    pending = (await state.get_data()).get("profile_delete")
+    data = await state.get_data()
+    pending = data.get("profile_delete")
     nav = kb([back("clients:menu")])
     if not private_admin(c):
         return
@@ -227,12 +228,21 @@ async def isolated_delete(c, state, d, *, show, hub_call, private_admin, client_
             return
         token = "clconfirm:" + secrets.token_hex(8)
         await state.clear()
-        await state.update_data(profile_delete=(token, time.monotonic()+120, arg, plan["confirm"]))
+        # Carry only navigation for this message. Never reuse a previous operation or ticket.
+        route = data.get("vl_profile" if svc == "vless" else "profile_back") or {}
+        target = "vl:user:" + name if svc == "vless" else "clients:menu"
+        extra = {}
+        message = getattr(c.message, "message_id", None)
+        if message and route.get("message") == message and route.get("name") == name:
+            if svc == "vless":
+                extra["vl_profile"] = route
+            elif route.get("service") == svc:
+                target = route["target"]
+        await state.update_data(profile_delete=(token, time.monotonic()+120, arg, plan["confirm"]), **extra)
         title = {"vanilla":"WireGuard / AWG 1.5 · оба режима", "ovpn":"OpenVPN",
                  "vless":"VLESS · оба режима"}.get(svc, services.get(svc, svc))
         return await show(c, heading("🗑", name, title) + "\n\nУдалить доступ?",
-                          kb([[("Удалить в течение 2 минут", token)],
-                              back("vl:user:"+name if svc == "vless" else "clients:menu")]))
+                          kb([[("Удалить в течение 2 минут", token)], back(target)]))
     if not pending or pending[0] != d or pending[1] <= time.monotonic() or len(pending) != 4:
         return await show(c, "Подтверждение устарело.", nav)
     await state.clear()

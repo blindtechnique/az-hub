@@ -173,7 +173,7 @@ def render_protocols(card, presence, now, hold, *, from_give=False):
         dot = "🟢 " if online else "⚪ "
         if all(m in blocked for m in modes) or (reason and reason != "статус неизвестен"):
             dot = "⏸ "
-        rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
+        rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}" + (":give" if from_give else ""))])
         extra = []
         if card.get("connections"):
             extra.extend(label + " выключен" for m, label in (("az", "AntiZapret"), ("vpn", "Полный VPN"))
@@ -404,10 +404,9 @@ def card_section(card, section, *, page_available, mtproxyl):
         if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
             from client_portal import menu_enabled
             if menu_enabled():
-                lines.append("Telegram · привяжите аккаунт и разрешите ссылку или файлы в /my.")
-                rows.append([("💬 Telegram · /my", "hub:tg:" + key + ":give")])
+                lines.append("В разделе «Telegram» карточки можно разрешить ссылку или файлы в /my.")
             if mtproxyl:
-                rows.append([("✈️ MTProxyL", "hub:mtp:" + key)])
+                lines.append("Ссылка и QR для прокси находятся в разделе «MTProxyL» карточки.")
         if card["profiles"]:
             lines.append("Для разовой выдачи откройте нужный профиль и скачайте конфиг.")
             rows.append([("📥 Скачать из профиля", "hub:protocols:" + key + ":give")])

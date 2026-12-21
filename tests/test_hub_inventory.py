@@ -214,7 +214,9 @@ class Inventory(unittest.TestCase):
                     return {b.text:b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row}
                 buttons = await click(f"open:{key}:{ref}")
                 admin_button = buttons["📥 Скачать конфиг"]
-                settings = buttons["Выбор приложений для клиента"].removeprefix("hub:")
+                self.assertNotIn("Выбор приложений для клиента", buttons)
+                # The editor moved to Applications. Already sent buttons still work.
+                settings = f"wg:{key}:{ref}"
                 buttons = await click(settings)
                 self.assertIn("✅ WireGuard",buttons)
                 buttons = await click(buttons["✅ Скачивание .conf и QR"].removeprefix("hub:"))
@@ -360,8 +362,11 @@ class Inventory(unittest.TestCase):
                 profile = f"hub:open:{key}:{ref[:20]}"
                 buttons = await click(profile)
                 admin_button = buttons["📥 Скачать конфиг"]
-                buttons = await click(buttons["Выбор приложений для клиента"])
-                self.assertEqual(buttons["⬅️ Назад"], profile)
+                self.assertNotIn("Выбор приложений для клиента", buttons)
+                apps = "hub:apps:" + key + ":card"
+                buttons = await click(apps)
+                buttons = await click(next(v for v in buttons.values() if v.startswith(f"hub:app:{key}:{ref[:20]}")))
+                self.assertEqual(buttons["⬅️ Назад"], apps)
                 buttons = await click(buttons["✅ AmneziaWG"])
                 buttons = await click(buttons["✅ Скачивание .conf и QR"])
                 buttons = await click(buttons["Сохранить"])
@@ -370,6 +375,8 @@ class Inventory(unittest.TestCase):
                     await click(stale)
                 self.assertIsNotNone(resolve(original["file"]))
                 buttons = await click(current)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                buttons = await click(profile)
                 self.assertEqual(buttons["📥 Скачать конфиг"], admin_button)
                 with self.assertRaisesRegex(ValueError, "устарело"):
                     await click(current)
@@ -453,6 +460,7 @@ class Inventory(unittest.TestCase):
                     asyncio.run(bot.on_cb(cb, AsyncMock()))
                     self.assertIn(expected,str(show.await_args.args[2]))
                     if key == "component:page":
+                        self.assertIn("«Выдать доступ» → «Страница подключения»", show.await_args.args[1])
                         self.assertNotIn("clients:menu", str(show.await_args.args[2]))
                     self.assertEqual(show.await_args.args[2][-1], bot.back("menu:main" if key=="component:list" else "component:list"))
             self.put("services.env","LAYER2=0\nLAYER3=1\n")

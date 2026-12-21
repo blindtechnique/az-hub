@@ -56,6 +56,27 @@ class Incy(unittest.TestCase):
         self.assertNotIn(self.page.encode(),raw)
         return json.loads(raw)["profiles"]
 
+    def test_independent_amnezia_on_old_page_does_not_restore_happ_json_or_incy(self):
+        self.user.update(page_apps=[], page_json=False, page_amnezia=True)
+        self.build()
+        self.assertEqual(len(self.profiles()), 1)
+        self.assertEqual(self.profiles()[0]["type"], "amneziawg")
+        self.assertTrue(any("VLESS" in s and "AmneziaVPN" in s for s in self.call("options")["summary"]))
+        vl, = (b for b in self.lab.page(self.page)["bundles"] if "combined" in b)
+        self.assertFalse(vl["choices"] or vl["combined"] or vl["files"])
+        self.assertEqual({m for _, m, _ in vl["amneziaKeys"]}, {"az", "vpn"})
+        self.assertIsNone(share.vless_mode(vl, "az", []))
+        self.assertIsNone(share.vless_mode(vl, "both", ["vpn"]))
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://elsewhere.example/connect")))
+        issued = self.lab.issue(self.az)
+        page = json.loads(share.resolve(self.root, issued, standalone=True)[1])
+        self.assertFalse(page.get("incy"))
+        keys = page["bundles"][0]["amneziaKeys"]
+        self.assertEqual(len(keys), 3)
+        for kind, mode, url in keys:
+            self.assertEqual(mode, "az")
+            self.assertTrue(url.startswith(self.cfg["base"] + "/"))
+
     def test_exact_profiles_refresh_and_rotation(self):
         self.assertNotIn("PrivateKey", json.dumps(self.lab.page(self.page)))
         self.assertNotEqual(self.page,self.key)

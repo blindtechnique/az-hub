@@ -39,7 +39,8 @@ def parser() -> argparse.ArgumentParser:
         if cmd == "transport":
             a.add_argument("value", help="Формат:uTLS:on|off или формат:default. Форматы happ, v2rayng, singbox, vpn")
         if cmd == "page-policy":
-            a.add_argument("value", nargs="?", help="Например happ,v2rayng:off. on/off разрешает или запрещает клиентское скачивание JSON")
+            a.add_argument("value", nargs="?", help="Например happ,v2rayng:off или :off:amnezia=on. "
+                           "Первый on/off управляет скачиванием JSON, amnezia=on/off отдельно управляет ключом AmneziaVPN.")
         if cmd in ("subscriptions", "export"):
             transport = a.add_mutually_exclusive_group()
             transport.add_argument("--xhttp", action="store_true", default=None, help="Профили XHTTP Reality")
@@ -61,7 +62,7 @@ def parser() -> argparse.ArgumentParser:
             formats.add_argument("--android", choices=android_profile.TARGETS,
                            help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
             formats.add_argument("--file-app", choices=(*p.PAGE_APPS, "v2rayng-tun", "amnezia"),
-                                 help="Файл для администратора. Для amnezia нужен разрешённый JSON Happ")
+                                 help="Файл для администратора. Для amnezia разрешите AmneziaVPN без HWID")
             a.add_argument("--mode", choices=p.MODES, help="Режим для --file-app")
     for cmd in ("backup", "restore"):
         a = sub.add_parser(cmd)

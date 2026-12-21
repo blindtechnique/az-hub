@@ -16,6 +16,12 @@ HOME = "rq:list:0"
 CLOSE = {"decline": "Отклонить", "done": "Уже применено", "skip": "Не применено"}
 DAYS = {"7": "7 дней", "30": "30 дней", "90": "90 дней", "0": "Бессрочно"}
 CONFIRM = re.compile(r"rq:apply:(?:([0-9a-f]{20}):)?([0-9a-f]{16})")
+ROUTE = r"([0-9a-f]{20})(?:@([1-9][0-9]{0,4}))?"
+
+
+def reference(rid, page):
+    """Keep pagination on read-only navigation buttons, never on a worker ID."""
+    return f"{rid}@{page}" if page else rid
 
 
 def summary(item):
@@ -29,7 +35,7 @@ def listing(result, page):
     rows = []
     for row in result["items"]:
         mark = {"pending": "⏳", "review": "🔎", "running": "⚙️"}[row["state"]]
-        rows.append([(f"{mark} {row['uid']} · " + row["title"], "rq:view:" + row["id"])])
+        rows.append([(f"{mark} {row['uid']} · " + row["title"], "rq:view:" + reference(row["id"], page))])
     nav = []
     if page:
         nav.append(("←", f"rq:list:{page-1}"))
@@ -41,12 +47,13 @@ def listing(result, page):
     return text, rows + [[("🔄 Обновить", f"rq:list:{page}")], back()]
 
 
-def detail(item, actor):
-    rid, status = item["id"], item["state"]
+def detail(item, actor, page=0):
+    rid, status = reference(item["id"], page), item["state"]
     text = summary(item) + "\n" + STATES[status]
     rows = []
     if item["card"]:
-        rows.append([("👤 Карточка клиента", "hub:card:" + item["card"])])
+        target = "hub:card:" + item["card"] if item["kind"] == "new" else "rq:card:" + rid
+        rows.append([("👤 Карточка клиента", target)])
     if actor == item["uid"]:
         text += "\nСвою заявку должен рассмотреть другой администратор."
     elif status == "pending":
@@ -68,7 +75,7 @@ def detail(item, actor):
         text += ("\n\nРезультат не подтверждён. Сначала проверьте профиль и журнал. "
                  "Эти кнопки только закроют заявку, без повторного выполнения.")
         rows.append([(CLOSE[op], f"rq:ask:{rid}:{op}") for op in ("done", "skip")])
-    return text, rows + [back(HOME)]
+    return text, rows + [back(f"rq:list:{page}")]
 
 
 def preview(data):
@@ -148,16 +155,17 @@ async def navigate(c, state, action, panel, pending):
                           [("🔗 Страница подключения", "give:page:" + rid)], *rows, [("Позже", HOME)]]
         return "📨 Заявка · " + STATES[result["state"]], rows + [back(HOME)]
 
-    match = re.fullmatch(r"rq:(view|term|plan|ask):([0-9a-f]{20})(?::([a-z0-9.]{1,18}))?", action)
+    match = re.fullmatch(r"rq:(view|term|plan|ask):" + ROUTE + r"(?::([a-z0-9.]{1,18}))?", action)
     if not match:
         raise ValueError
-    step, rid, option = match.groups()
+    step, rid, page, option = match.groups()
     item = await _admin(c, panel, "rq-item", rid)
     if step == "view":
-        return detail(item, actor)
+        return detail(item, actor, page or 0)
     if actor == item["uid"]:
         raise ValueError
-    to_item = back("rq:view:" + rid)
+    origin = reference(rid, page)
+    to_item = back("rq:view:" + origin)
     plan = dict(actor=actor, id=rid, nonce=secrets.token_hex(8), deadline=time.monotonic() + 120)
     if step == "ask":
         if option not in CLOSE or item["state"] != ("pending" if option == "decline" else "review"):
@@ -170,7 +178,7 @@ async def navigate(c, state, action, panel, pending):
             raise ValueError
         if step == "term":
             text = summary(item) + "\n\nСрок · " + escape(item["protocols"][option])
-            return text, [[(label, f"rq:plan:{rid}:{option}.{days}")] for days, label in DAYS.items()] + [to_item]
+            return text, [[(label, f"rq:plan:{origin}:{option}.{days}")] for days, label in DAYS.items()] + [to_item]
         profiles = item["kind"] in ("new", "protocol", "lost")
         arg = f"{panel.bot.id}:{option or ''}"
         data = await write(actor, profiles, rid, arg)
@@ -179,7 +187,7 @@ async def navigate(c, state, action, panel, pending):
         if item["kind"] == "lost":
             label = "Отозвать ключи устройства"
         if item["kind"] == "new":
-            to_item = back(f"rq:term:{rid}:" + option.split(".")[0])
+            to_item = back(f"rq:term:{origin}:" + option.split(".")[0])
     await state.update_data(client_decision=plan)
     return text, [[(label, f"rq:apply:{rid}:" + plan["nonce"])], to_item]
 
@@ -217,13 +225,14 @@ async def menu(c, state, action, panel, *, show_card):
         return
     pending = (await state.get_data()).get("client_decision")
     try:
-        if match := re.fullmatch("rq:card:([0-9a-f]{20})", action):
+        if match := re.fullmatch("rq:card:" + ROUTE, action):
             await state.clear()
             item = await _admin(c, panel, "rq-item", match[1])
+            origin = reference(match[1], match[2])
             if item.get("name") and item["card"] and item["kind"] != "new":
-                return await show_card(c, item["card"], request_id=match[1])
+                return await show_card(c, item["card"], request_id=origin)
             return await panel.show(c, "Карточка больше недоступна по этой заявке.",
-                                    kb([[("Открыть заявку", "rq:view:" + match[1])], back(HOME)]))
+                                    kb([[("Открыть заявку", "rq:view:" + origin)], back("rq:list:" + (match[2] or "0"))]))
         text, rows = await navigate(c, state, action, panel, pending)
     except bot_admins.Revoked:
         return

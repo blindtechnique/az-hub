@@ -50,7 +50,8 @@ def validate_change(op: str, arg: str) -> None:
     if op in ("rotate", "reset-quota"):
         require(not arg)
     elif op == "page-policy":
-        require(re.fullmatch("(?:happ|v2rayng|singbox)(?:,(?:happ|v2rayng|singbox)){0,2}:(?:on|off)", arg))
+        require(arg == ":off:amnezia=on" or re.fullmatch(
+            "(?:happ|v2rayng|singbox)(?:,(?:happ|v2rayng|singbox)){0,2}:(?:on|off)(?::amnezia=(?:on|off))?", arg))
     elif op == "renew":
         require(re.fullmatch("[0-9]{1,5}", arg) and int(arg) <= 36500)
     elif op == "quota":

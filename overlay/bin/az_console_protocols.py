@@ -333,6 +333,14 @@ def list_value(key, text):
 
 
 def edit_list(root, key):
+    while True:
+        result = _list_action(root, key)
+        if result is not None:
+            return result
+
+
+def _list_action(root, key):
+    """Reload the list before reopening its menu after a preview or cancellation."""
     if key not in LISTS:
         raise ValueError("Список недоступен.")
     directory = root / "root/antizapret/config"
@@ -355,7 +363,7 @@ def edit_list(root, key):
                 options[-10] = "Предыдущие"
             step = select(path.name, options, "\n".join(ui.clean(v.rstrip()) for v in lines[page:page+10]) or "Пусто")
             if not step:
-                return ""
+                return None
             page += step
     if pos == 4:
         if not raw:
@@ -365,7 +373,7 @@ def edit_list(root, key):
     else:
         value = input("  Одна запись · Enter для отмены › ").strip()
         if not value:
-            return ""
+            return None
         if pos == 1:
             value = list_value(key, value)
             if any(s.strip() == value for s in lines):
@@ -379,7 +387,7 @@ def edit_list(root, key):
         if key == "include-warp-hosts" and pos == 1 and value == ".":
             change = "Направлять все домены через WARP, кроме исключений?"
     if not ui.approve(path.name, [change, "Для применения отдельно выберите «Обновить списки»."]):
-        return ""
+        return None
     # Cooperate with the bot without creating a lockfile in AntiZapret.
     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
     try:

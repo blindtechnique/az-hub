@@ -139,6 +139,76 @@ class AppExport(unittest.TestCase):
         self.user["token"] = "d" * 64
         self.assertIn(b"404", fetch(self.build(), key)[0])
 
+    def test_independent_amnezia_keeps_keys_without_json_or_subscription(self):
+        baseline = self.build()
+        path = m.mobile_path(self.c, self.user, "page-az")
+        legacy = baseline["pages"][path]["amneziaFiles"]
+        m.change_access(self.c, "alice", "page-policy", ":off:amnezia=on", 0)
+        data = self.build()
+        self.assertTrue(self.cli("list", "--all")["alice"]["page_amnezia"])
+        self.assertEqual(self.cli("page-policy", "alice"), dict(apps=[], json=False, amnezia=True))
+        page = data["pages"][path]
+        self.assertFalse(page["choices"] or page["combined"] or page["files"] or page.get("amneziaFiles"))
+        self.assertEqual({t for _, _, t in page["amneziaKeys"]}, set(legacy.values()))
+        self.assertEqual(m.app_link(self.c, self.user, data, "incy"), {})
+        for token in legacy:
+            self.assertIn(b"404", fetch(data, token)[0])
+        for scope in ("az", "vpn", "both"):
+            source = m.mobile_path(self.c, self.user, "app-happ-" + scope)
+            self.assertNotIn(source, data.get("groups", {}))
+            self.assertIn(b"404", fetch(data, source[1:])[0])
+            specific = data["pages"][m.mobile_path(self.c, self.user, "page-" + scope)]
+            self.assertNotIn(source, str(specific))
+            self.assertEqual({mode for _, mode, _ in specific["amneziaKeys"]},
+                             {"az", "vpn"} if scope == "both" else {scope})
+            for kind, mode, token in specific["amneziaKeys"]:
+                headers, uri = fetch(data, token)
+                self.assertIn(b"200 OK", headers)
+                self.check_key(uri.decode(), m.admin_file(self.c, "alice", "happ", kind, mode), mode)
+        for rule in (dict(device_binding=dict(nonce="a"*64)), dict(hub_access=dict(disabled_modes=["az"])),
+                     dict(hub_access=dict(paused=True)), dict(expires=1)):
+            with self.subTest(rule=rule), patch.dict(self.user, rule):
+                narrowed = self.build()
+                for key in legacy.values():
+                    self.assertIn(b"404", fetch(narrowed, key)[0])
+
+    def test_explicit_amnezia_switch_does_not_change_other_permissions(self):
+        path = m.mobile_path(self.c, self.user, "page-az")
+        m.change_access(self.c, "alice", "page-policy", "happ:off:amnezia=on", 0)
+        data = self.build()
+        page = data["pages"][path]
+        self.assertTrue(page["combined"] and page["amneziaKeys"])
+        self.assertFalse(page["files"] or any(row[4] for row in page["combined"]))
+        self.assertTrue(m.app_link(self.c, self.user, data, "incy"))
+        m.change_access(self.c, "alice", "page-policy", "happ:on:amnezia=off", 0)
+        data = self.build()
+        updated = data["pages"][path]
+        self.assertTrue(updated["files"])
+        self.assertFalse(updated.get("amneziaKeys") or updated.get("amneziaFiles"))
+        for _, _, key in page["amneziaKeys"]:
+            self.assertIn(b"404", fetch(data, key)[0])
+        self.assertEqual(updated["combined"][0][3], page["combined"][0][3])
+        old = copy.deepcopy(self.user)
+        for invalid in (":on:amnezia=on", ":off:amnezia=off", "happ:off:amnezia=yes", "happ:on:"):
+            with self.assertRaises(ValueError):
+                m.change_access(self.c, "alice", "page-policy", invalid, 0)
+            self.assertEqual(self.user, old)
+
+    def test_bound_profile_cannot_change_to_key_only_or_lose_happ(self):
+        self.user.update(device_binding=dict(nonce="a"*64), page_apps=["happ"], page_json=False)
+        before = copy.deepcopy(self.user)
+        for arg in (":off:amnezia=on", "happ:off:amnezia=on", "v2rayng:off:amnezia=off"):
+            with self.assertRaises(ValueError):
+                m.change_access(self.c, "alice", "page-policy", arg, 0)
+            self.assertEqual(before, self.user)
+        del self.user["device_binding"]
+        self.user.update(page_apps=[], page_amnezia=True)
+        name = "azd" + "1"*12
+        self.c["users"][name] = self.c["users"].pop("alice")
+        with self.assertRaisesRegex(ValueError, "Happ"):
+            self.cli("--device-key", m.device_ref(self.user), "device-binding", name, "bind")
+        self.assertNotIn("device_binding", self.user)
+
     def test_restrictions_revoke_keys_and_preserve_other_grants(self):
         before = self.build()
         page = m.mobile_path(self.c, self.user, "page-az")

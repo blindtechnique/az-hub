@@ -302,7 +302,7 @@ function pick(title,items,selected,submit,hint,apply,previous,group=()=>false){
   draw();
 }
 const awgApps={amnezia:'AmneziaVPN',awg:'AmneziaWG',both:'AmneziaWG, AmneziaVPN'};
-const vlApps={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box'};
+const vlApps={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN'};
 function summary(ids,grant){
   const vl=ids.some(isVless)&&account.apps.includes('happ');
   const awg=ids.includes('awg');
@@ -310,7 +310,6 @@ function summary(ids,grant){
     if(id==='awg')return offers[id]+' · '+awgApps[grant];
     if(!isVless(id))return offers[id];
     const apps=account.apps.map(key=>vlApps[key]).filter(Boolean);
-    if(account.apps.includes('happ')&&account.apps.includes('files'))apps.push('AmneziaVPN');
     return offers[id]+' · '+apps.join(', ');
   });
   const enable=vl&&awg&&grant==='amnezia'&&ids.length===account.page.length&&ids.every(id=>account.page.includes(id));
@@ -323,10 +322,11 @@ function summary(ids,grant){
 }
 const cardPage=()=>card(9);
 function vlessPolicy(previous){
-  pick('Anna',[['happ','Happ и INCY'],['v2rayng','v2rayNG'],['singbox','sing-box'],['files','Скачивание JSON']],
-    account.apps,'Сохранить','Права клиента по ссылке. Администратор сможет сохранить файлы отдельно.\nДля ключа AmneziaVPN нужны Happ и скачивание JSON.',ids=>{
+  pick('Anna',[['happ','Happ и INCY'],['v2rayng','v2rayNG'],['singbox','sing-box'],['amnezia','AmneziaVPN'],['files','Скачивание JSON']],
+    account.apps,'Сохранить','Права клиента по ссылке. Администратор сможет сохранить файлы отдельно.\nAmneziaVPN · отдельный ключ для импорта. Happ и скачивание JSON не требуются.',ids=>{
       const apps=ids.filter(id=>id!=='files');
-      if(!apps.length)return card(9,'Оставьте хотя бы одно приложение.');
+      if(!apps.length)return previous('Оставьте хотя бы одно приложение.');
+      if(ids.includes('files')&&apps.every(a=>a==='amnezia'))return previous('Для отдельного ключа отключите скачивание JSON.');
       if(ids.join()===account.apps.join())return previous('Без изменений.');
       confirmPlan('Anna',[
         'Приложения · '+apps.map(id=>id==='happ'?'Happ и INCY':vlApps[id]).join(', '),
@@ -335,8 +335,9 @@ function vlessPolicy(previous){
       ],()=>{account.apps=ids;previous('Права выдачи сохранены.')},previous);
     },previous);
 }
-function applications(note=''){
-  const rows=[[protocols[2]],['VLESS',()=>vlessPolicy(applications)]];
+function applications(note='',fromCard=false){
+  const reopen=message=>applications(message,fromCard);
+  const rows=[[protocols[2]],['VLESS',()=>vlessPolicy(reopen)]];
   const lines=['Выберите профиль. Запреты действуют и на старые ссылки.'];
   const ids=grants();
   if(ids.includes('awg')&&ids.length===account.page.length&&account.awgBoth&&ids.every(id=>account.page.includes(id))){
@@ -350,11 +351,11 @@ function applications(note=''){
           'Изменится только выдача AWG по этой ссылке. Права профилей и адрес сохранятся.',
         'Прежние ссылки на изменённые файлы могут перестать работать.',
         'Все, у кого есть ссылка, получат выбранные профили.'
-      ],()=>{account.grant=grant;applications('Права ссылки обновлены.')},applications)]);
+      ],()=>{account.grant=grant;reopen('Права ссылки обновлены.')},reopen)]);
     }
   }
   if(note)lines.push(note);
-  show('Приложения · Anna',lines.join('\n'),rows,connectionPage,1,'К странице');
+  show('Приложения · Anna',lines.join('\n'),rows,fromCard?()=>card(10):connectionPage,1,fromCard?'К карточке':'К странице');
 }
 function editPage(){
   const allowed=options(),selected=grants();
@@ -382,6 +383,11 @@ function linkMenu(previous){
   show('Anna','Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале.\nДемо · ссылки и QR не выдаются.',
     [['Показать ссылку'],['Показать QR'],['Сохранить QR в PNG']],previous,0);
 }
+function issue(){
+  show('Выдать доступ · Anna','Доступ к странице и файлам в /my выдаётся отдельно в Telegram.',[
+    ['Страница подключения',connectionPage],['Конфиги и QR для администратора',()=>profiles(false,true)]
+  ],cardPage,1,'К карточке');
+}
 function connectionPage(){
   const shared=account.page.length>0;
   const {lines,enable}=summary(grants(),account.grant);
@@ -402,11 +408,11 @@ function connectionPage(){
     'Если скачивание в /my уже разрешено, клиент сможет получить файлы и там.',
     'Ключи и адрес страницы останутся прежними.'
   ],()=>{account.awgBoth=true;account.grant='both';card(9,'INCY подключён. Адрес страницы сохранён.')},connectionPage)]);
-  show('Страница подключения · Anna',lines.join('\n'),rows,cardPage,1,'К карточке');
+  show('Страница подключения · Anna',lines.join('\n'),rows,issue,1,'К выдаче');
 }
 const traffic='Всего   ↓ 35 ГБ    ↑ 3 ГБ\nСегодня   ↓ 1,4 ГБ   ↑ 92 МБ';
 const address=()=>'192.0.2.24 · Москва · '+(online()?'сейчас':'2 мин назад');
-function profiles(stats=false){
+function profiles(stats=false,files=false){
   const totals=['1 ГБ','0 Б','10 ГБ','4 ГБ','23 ГБ'];
   const rows=protocols.map((title,i)=>{
     const dot=stopped()||!(account.az||i>=3&&account.vpn)?'Пауза · ':i===4?'● ':'○ ';
@@ -414,8 +420,8 @@ function profiles(stats=false){
   });
   const hint=stats?traffic+'\n'+address()+'\nСегодня по UTC · ↓ скачано   ↑ отправлено':'Выберите профиль для просмотра.';
   if(stats)rows.push(['Обновить',()=>profiles(true)]);
-  else if(!stopped())rows.push(['Добавить протокол']);
-  show((stats?'Статистика':'Протоколы')+' · Anna',hint,rows,()=>card(stats?7:1),1,'К карточке');
+  else if(!files&&!stopped())rows.push(['Добавить протокол']);
+  show((stats?'Статистика':'Профили и файлы')+' · Anna',hint,rows,files?issue:()=>card(stats?7:1),1,files?'К выдаче':'К карточке');
 }
 function devices(){
   const device=(index,title)=>[title,()=>{
@@ -436,10 +442,10 @@ function card(index=1,note=''){
   lines.push('Скорость   '+speed(limit),'Описание   Анна · ноутбук и роутер',traffic,'IP   '+address());
   if(note)lines.push(note);
   show('Anna',lines.join('\n'),[
-    ['Протоколы · '+protocols.length,profiles],['Устройства · 2',devices],
+    ['Профили и файлы · '+protocols.length,profiles],['Устройства · 2',devices],
     ['Режимы доступа',modes],['Доступ и срок',access],['Общая квота',budget],['Скорость',rates],
-    ['Статистика',()=>profiles(true)],['Описание'],['Страница подключения',connectionPage],
-    ['Объединить'],['Отделить профиль'],['Обновить',()=>card(12)]
+    ['Статистика',()=>profiles(true)],['Описание'],['Выдать доступ',issue],['Приложения',()=>applications('',true)],
+    ['Объединить'],['Отделить профиль'],['Обновить',()=>card(13)]
   ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{

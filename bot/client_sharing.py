@@ -28,10 +28,18 @@ def preview_back(key: str, origin: str) -> str:
     if not origin or origin == "give":
         return "hub:sharing:" + key + (":give" if origin else "")
     # Short enough for Telegram's 64-byte limit with a 20-byte key and revision.
-    if not re.fullmatch(r"[cp][0-9]{1,5}", origin):
+    if not re.fullmatch(r"[cpg][0-9]{1,5}", origin):
         raise ValueError("Откройте настройки приложений заново.")
     page = int(origin[1:])
-    return "hub:apps:" + key + (":card" if origin[0] == "c" else "") + (f":{page}" if page else "")
+    suffix = {"c": ":card", "p": "", "g": ":give"}[origin[0]]
+    return "hub:apps:" + key + suffix + (f":{page}" if page else "")
+
+
+def application_origin(value: str) -> tuple[str, int]:
+    if not re.fullmatch(r"(?:direct|(?:give|card)(?::[0-9]{1,5})?|[0-9]{0,5})", value):
+        raise ValueError("Откройте настройки приложений заново.")
+    source, _, number = value.partition(":")
+    return ("", int(source)) if source.isdigit() else (source, int(number or 0))
 
 
 def profile_buttons(matches):
@@ -115,7 +123,9 @@ class Sharing:
 
     async def applications(self, c, apps_key, notice="", page=0, *, state=None):
         # The optional navigation suffix stays in Telegram, never in the worker's key.
-        key, _, origin = apps_key.partition(":")
+        key, _, suffix = apps_key.partition(":")
+        origin, number = application_origin(suffix)
+        page = number or page
         if origin == "direct":
             return await self.show_card(c, key, prefix=notice + "\n\n" if notice else "")
         from_card = origin == "card"
@@ -129,13 +139,14 @@ class Sharing:
         pages = max(1, (len(profiles)+PAGE_SIZE-1)//PAGE_SIZE)
         page = min(max(0, page), pages-1)
         rows = []
+        path = (":" + origin if origin else "") + (f":{page}" if page else "")
         labels = [r["label"] if r["name"] == card["name"] else r["name"] + " · " + r["label"]
                   for r in profiles]
         for i, r in enumerate(profiles[page*PAGE_SIZE:(page+1)*PAGE_SIZE], page*PAGE_SIZE):
             label = labels[i]
             if labels.count(label) > 1 and r["service"] in ("antizapret31", "vpn31"):
                 label += " (параллельный)"
-            rows.append([(label, f"hub:app:{key}:{r['ref'][:20]}" + (":card" if from_card else ""))])
+            rows.append([(label, f"hub:app:{key}:{r['ref'][:20]}" + path)])
         text = heading("📱", "Приложения", card["name"])
         if notice:
             text += "\n" + html.escape(notice)
@@ -145,13 +156,13 @@ class Sharing:
         else:
             text += "\nНет профилей с выбором приложений."
         if pages > 1:
-            prefix = f"hub:apps:{key}:" + ("card:" if from_card else "")
+            prefix = f"hub:apps:{key}:" + (origin + ":" if origin else "")
             rows.append([("⬅️", prefix + str((page-1)%pages)),
                          (f"{page+1}/{pages}", prefix + str(page)),
                          ("➡️", prefix + str((page+1)%pages))])
 
         def preview(action):
-            source = "c" if from_card else "p"
+            source = {"card": "c", "give": "g"}.get(origin, "p")
             return f"hub:{action}:{key}:{options['selection_revision']}:{source}{page}"
 
         if from_card and options.get("enable_incy"):
@@ -161,8 +172,8 @@ class Sharing:
             rows.append([("Обновить права ссылки", preview("syncapps"))])
         for app in options.get("restrict_apps", ()):
             rows.append([("AWG по ссылке · только " + WG_CLIENT_APPS[app], preview("only" + app))])
-        target = "hub:card:" if from_card or not card.get("shared", True) else "hub:sharing:"
-        return await self.show(c, text, kb(rows + [back(target + key)]))
+        target = "hub:card:" + key if from_card else preview_back(key, "give" if origin == "give" else "")
+        return await self.show(c, text, kb(rows + [back(target)]))
 
     @staticmethod
     def configurable(card):
@@ -170,7 +181,8 @@ class Sharing:
 
     async def open_application(self, c, state, key, arg):
         short, _, origin = arg.partition(":")
-        apps_key = key + (":" + origin if origin in ("card", "direct") else "")
+        application_origin(origin)
+        apps_key = key + (":" + origin if origin else "")
         card = await bot_jobs.shared_read(self.call, "show", key)
         matches = [r for r in self.configurable(card) if r["ref"][:20] == short]
         if len(matches) != 1:
@@ -259,17 +271,18 @@ class Sharing:
         await vless_delivery.finish_delivery(message, self.home)
 
     async def menu(self, c, state, data, op, key, arg):
-        nav = back(("hub:give:" if op == "sharing" and arg == "give" else "hub:card:") + key)
+        editing = op in ("toggle", "more", "issue", "awgapps")
+        via_give = data.get("share_parent") == key if editing else arg == "give"
+        suffix = ":give" if via_give else ""
+        page_target = "hub:sharing:" + key + suffix
+        nav = back(("hub:give:" if via_give else "hub:card:") + key)
         if op == "apps":
-            origin, _, page = arg.partition(":")
-            if origin in ("card", "direct"):
-                return await self.applications(c, key + ":" + origin, page=int(page or 0), state=state)
-            return await self.applications(c, key, page=int(arg or 0))
+            return await self.applications(c, key + (":" + arg if arg else ""), state=state)
         if op == "link":
             result = await self.call("link", key)
             return await self.deliver(c.message, key, result)
         if op == "unshare":
-            return await self.plan(c, state, op, key, "")
+            return await self.plan(c, state, op, key, "", previous=page_target)
         options = await bot_jobs.shared_read(self.call, "options", key)
         modern = options.get("retain_grants")
         if op in ("syncapps", "incy", "onlyawg", "onlyamnezia"):
@@ -315,13 +328,13 @@ class Sharing:
             elif options.get("sync_apps"):
                 text += "\n\nПриложений по ссылке меньше, чем в профилях. Проверьте раздел «Приложения»."
             if options["options"]:
-                rows.append([("Изменить подключения" if options["shared"] else "Создать страницу", "hub:choose:" + key)])
+                rows.append([("Изменить подключения" if options["shared"] else "Создать страницу", "hub:choose:" + key + suffix)])
             else:
                 text += "\nПроверьте разрешённые приложения, сроки и наличие ключей."
             if options.get("configurable"):
-                rows.append([("📱 Приложения", "hub:apps:" + key)])
+                rows.append([("📱 Приложения", "hub:apps:" + key + suffix)])
             if options["shared"]:
-                rows.append([("Отозвать общую ссылку", "hub:unshare:" + key)])
+                rows.append([("Отозвать общую ссылку", "hub:unshare:" + key + suffix)])
             return await self.show(c, text, kb(rows + [nav]))
         if op == "sharing" and options["shared"]:
             visible = options.get("visible")
@@ -343,14 +356,14 @@ class Sharing:
             rows.append([("Отозвать общую ссылку", "hub:unshare:" + key)])
             return await self.show(c, text, kb(rows + [nav]))
         if options["shared"] or modern:
-            nav = back("hub:sharing:" + key)
+            nav = back(page_target)
         items = options["options"]
         if not items:
             return await self.show(c, "Нет доступных файлов. Проверьте срок, ключи и наличие готовых конфигураций.", kb([nav]))
         selected = page_selection(options, data.get("suggested", ()))
         page = 0
         apps = "both" if modern else options.get("awg_apps", "both")
-        if op in ("toggle", "more", "issue", "awgapps"):
+        if editing:
             saved = data.get("share_selection")
             if not saved or saved[0] != key:
                 raise ValueError("Откройте выбор профилей заново")
@@ -366,7 +379,9 @@ class Sharing:
                     choice += ":retain"
                 elif apps != "both" and set(selected).intersection(options.get("awg_options", [])):
                     choice += ":" + apps
-                return await self.plan(c, state, "share", key, choice)
+                await state.update_data(share_selection=saved, share_revision=data.get("share_revision"),
+                                        share_parent=key if via_give else "")
+                return await self.plan(c, state, "share", key, choice, previous=f"hub:more:{key}:{page}")
             if op == "more":
                 page = int(arg)
             elif op == "awgapps":
@@ -409,6 +424,7 @@ class Sharing:
         if selected:
             rows.append([(f"Проверить выбор · {len(selected)}", "hub:issue:" + key)])
         await state.update_data(share_selection=(key, selected, page, apps),
+                                share_parent=key if via_give else "",
                                 share_revision=options.get("selection_revision"))
         text = "<b>Какие подключения показать?</b>"
         if options.get("vless_groups"):
@@ -431,7 +447,7 @@ class Sharing:
             text += incy_hint(options, selected, apps)
         return await self.show(c, text, kb(rows + [nav]))
 
-    async def plan(self, c, state, op, key, arg):
+    async def plan(self, c, state, op, key, arg, *, previous=None):
         plan = await self.call(op, key, arg)
         if op == "share" and plan.get("keep_confirm"):
             nonce = secrets.token_hex(8)
@@ -441,18 +457,24 @@ class Sharing:
                 "Если сохранить ссылку, все, у кого она есть, увидят выбранные подключения.",
                 kb([[("🔗 Сохранить прежнюю ссылку", f"hub:address:{nonce}:keep")],
                     [("🔄 Создать новую ссылку", f"hub:address:{nonce}:new")],
-                    back("hub:sharing:" + key)]))
-        return await self.review(c, state, op, key, arg, plan)
+                    back(previous or "hub:sharing:" + key)]))
+        return await self.review(c, state, op, key, arg, plan, previous=previous)
 
     async def address(self, c, state, draft, nonce, choice, offer=None):
         if not draft or draft[0] != nonce or draft[1] < time.monotonic() or choice not in ("new", "keep"):
             raise ValueError("Выбор устарел. Откройте страницу клиента заново.")
         _, _, key, arg, plan = draft
+        data = await state.get_data()
         await state.clear()
+        previous = None
+        if data.get("share_selection") and data["share_selection"][0] == key:
+            await state.update_data(share_selection=data["share_selection"], share_revision=data.get("share_revision"),
+                                    share_parent=data.get("share_parent", ""))
+            previous = "hub:issue:" + key
         if offer and offer["key"] == key:
             await state.update_data(page_offer=offer)
         op = "share-keep" if choice == "keep" else "share"
-        return await self.review(c, state, op, key, arg, plan)
+        return await self.review(c, state, op, key, arg, plan, previous=previous)
 
     async def review(self, c, state, op, key, arg, plan, *, update="", previous=None):
         keep = op == "share-keep"

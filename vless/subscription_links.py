@@ -187,6 +187,10 @@ def restrict_feeds(c, data):
             path = mobile_path(c, user, key)
             item = groups.get(path) or data.get(path)
             if item and item["target"].removesuffix("-tun") not in apps:
+                # The Amnezia key needs the Xray render parameters, never a public
+                # subscription endpoint. Keep them out of the routable groups.
+                if path in groups and item["target"] == "happ" and p.allow_amnezia(user):
+                    data.setdefault("_amnezia_groups", {})[path] = item
                 data.pop(path, None)
                 groups.pop(path, None)
 
@@ -200,6 +204,7 @@ def connection_pages(c, feed):
         if not p.active(user):
             continue
         apps, json_files = p.effective_page_policy(user)
+        amnezia = p.allow_amnezia(user)
         modes = p.enabled_modes(user)
         choices = []
         for kind in transports:
@@ -242,22 +247,32 @@ def connection_pages(c, feed):
                     if grant == "both" and modes != p.MODES:
                         continue
                     url = app_link(c, user, feed, app, grant).get(app)
-                    if not url:
-                        continue
                     source = mobile_path(c, user, f"app-{app}-{grant}")
+                    if not url and not (app == "happ" and amnezia):
+                        continue
+                    group = feed.get("groups", {}).get(source) or feed.get("_amnezia_groups", {}).get(source)
+                    if not group:
+                        continue
                     files = []
-                    for spec in (feed["groups"][source]["profiles"] if json_files else ()):
+                    for spec in group["profiles"]:
                         kind, mode = spec["kind"], spec["mode"]
+                        if mode not in modes or (scope != "both" and mode != scope):
+                            continue
                         token = hashlib.sha256(encode(["app-download", path, source, kind, mode])).hexdigest()
-                        files.append([kind, mode, token])
-                        downloads["/" + token] = dict(page=path, group=source, kind=kind, mode=mode,
-                                                      filename=f"{mode}-{app}-{kind}-{name}.json")
-                        if app == "happ":
+                        if json_files and url:
+                            files.append([kind, mode, token])
+                            downloads["/" + token] = dict(page=path, group=source, kind=kind, mode=mode,
+                                                          filename=f"{mode}-{app}-{kind}-{name}.json")
+                        if app == "happ" and amnezia:
                             key = hashlib.sha256(encode(["amnezia-vpn", path, source, kind, mode])).hexdigest()
-                            page.setdefault("amneziaFiles", {})[token] = key
+                            if json_files and url:
+                                page.setdefault("amneziaFiles", {})[token] = key
+                            elif grant != "both":
+                                page.setdefault("amneziaKeys", []).append([kind, mode, key])
                             downloads["/" + key] = dict(page=path, group=source, kind=kind, mode=mode,
                                                         amnezia=True, filename=f"{mode}-amnezia-{kind}-{name}.vpn")
-                    page["combined"].append([app, "all", grant, url, files])
+                    if url:
+                        page["combined"].append([app, "all", grant, url, files])
             page["files"] = {}
             if not json_files:
                 continue

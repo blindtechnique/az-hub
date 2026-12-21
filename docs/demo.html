@@ -102,7 +102,9 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 </main>
 <script>
 const screenEl=document.querySelector('#screen');
-const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,
+const vlApps={happ:'Happ и INCY',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN',files:'Скачивание JSON'};
+let appDraft,appParent='home';
+const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
   shareAZ:true,shareVPN:true,shareAWG:true,incy:false,revoked:false,serial:1,period:0,critical:true,
   portal:true,intake:false,pageGrant:true,requests:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
@@ -138,7 +140,7 @@ function syncPageLink(personal){
   const selectedMode=shared.length===2?'both':shared[0];
   link.hidden=!hasPage||(personal&&!state.pageGrant);
   if(!link.hidden)link.href='connect.html#'+new URLSearchParams({vless:+!!shared.length,ref:state.serial,days:state.days,quota:state.quota,
-    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),...(awg?{awg31:state.incy?'full':'limited'}:{})});
+    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),apps:state.apps.join(','),...(awg?{awg31:state.incy?'full':'limited'}:{})});
   else link.removeAttribute('href');
   document.querySelector('#sampleNote').textContent=hasPage?'На момент открытия · '+[shared.length?'VLESS · '+pageModes[selectedMode]:'',awg?awgLabel:''].filter(Boolean).join(', '):state.revoked?'Общая ссылка отозвана.':'Нет доступных профилей для этой ссылки.';
   if(personal&&!state.pageGrant)document.querySelector('#sampleNote').textContent='Выдача ссылки в /my не разрешена.';
@@ -147,12 +149,13 @@ function syncPageLink(personal){
 function render(page='home',announce=true,fromRequest=null){
   const personal=page.startsWith('my')||page==='mine';
   const {link,shared,awg,hasPage,selectedMode}=syncPageLink(personal);
-  const canCombine=awg&&shared.length&&!state.incy;
-  const incyHint=awg?(shared.length?(state.incy?'INCY · VLESS и AWG в одной подписке':'INCY · пока только VLESS. Можно добавить AWG в ту же подписку.'):
-    state.incy?'INCY · подписка AWG':'INCY · Для AWG нужны AmneziaWG и выдача .conf.'):'INCY · подписка VLESS';
+  const incyVless=shared.length&&state.apps.includes('happ');
+  const canCombine=awg&&incyVless&&!state.incy;
+  const incyHint=awg?(incyVless?(state.incy?'INCY · VLESS и AWG в одной подписке':'INCY · пока только VLESS. Можно добавить AWG в ту же подписку.'):
+    state.incy?'INCY · подписка AWG':'INCY · Для AWG нужны AmneziaWG и выдача .conf.'):incyVless?'INCY · подписка VLESS':'';
   const pageSummary=(mode,showAWG,full)=>[
     showAWG?awgLabel+' · '+(full?'AmneziaWG, ':'')+'AmneziaVPN':'',
-    mode?'VLESS · '+pageModes[mode]+' · Happ, v2rayNG, '+(mode!=='vpn'?'sing-box, ':'')+'AmneziaVPN':''
+    mode?'VLESS · '+pageModes[mode]+' · '+state.apps.filter(a=>a!=='files'&&(a!=='singbox'||mode!=='vpn')).map(a=>a==='happ'?'Happ':vlApps[a]).join(', '):''
   ].filter(Boolean).join('\n');
   document.querySelector('#account').textContent=personal?'бот · чат Анны':'бот · чат владельца';
   document.querySelector('[data-go=mine]').disabled=!state.portal;
@@ -170,6 +173,7 @@ function render(page='home',announce=true,fromRequest=null){
   const button=(label,action)=>({label,action});
   const row=(...buttons)=>rows.push(buttons);
   const go=(label,target)=>button(label,()=>render(target,true));
+  const openApps=()=>button('📱 Приложения',()=>{appParent=page;render('apps')});
   const back=(target='home')=>row(go('⬅️ Назад',target));
   const myCard=()=>go('👤 Карточка клиента','home');
   const option=(label,key,target)=>button(label,()=>{state[key]=!state[key];render(target)});
@@ -289,12 +293,13 @@ function render(page='home',announce=true,fromRequest=null){
       text+='\n'+quota();
       text+=(state.speed?'\n🚦 '+speed():'')+(online()?'\n🟢 Онлайн':'\n⚪ Офлайн');
       text+='\n\n'+traffic+'\n\n🌐 <b>Последний IP</b>\n<code>192.0.2.24</code>\nМосква · 15 мин назад';
-      row(go('🔌 Протоколы','profiles'),go('📱 Устройства · '+state.devices.size,'devices'));
-      row(go('🔐 Режимы доступа','modes'),go('📅 Доступ и срок','term'));
+      row(go('🔌 Подключения','modes'));
+      row(openApps(),go('🔗 Выдать доступ','give'));
+      row(go('📁 Профили и файлы','profiles'),go('📱 Устройства · '+state.devices.size,'devices'));
+      row(go('📅 Доступ и срок','term'));
       row(go('📦 Квота','quota'),go('🚦 Скорость','speed'));
       row(go('📊 Статистика','stats'),go('📝 Описание','note'));
       if(state.portal)row(go('💬 Telegram','telegram'));
-      row(go('🔗 Страница подключения','page'));
       row(button('Объединить'),button('Отделить профиль'));
       row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
       break;
@@ -443,19 +448,25 @@ function render(page='home',announce=true,fromRequest=null){
       for(const group of [[5,10,20],[25,50,90]])row(...group.map(n=>button((n===state.threshold?'✓ ':'')+n+'%',()=>{state.threshold=n;render('threshold')})));
       row(button('Другой процент'));
       back('alerts');break;
+    case 'give':
+      text='🔗 <b>Выдать доступ</b> · Anna\n\nСтраница подключения · выберите, что доступно по общей ссылке.';
+      if(state.portal)text+='\nВ разделе «Telegram» карточки можно разрешить ссылку или файлы в /my.';
+      row(go('🔗 Страница подключения','page'));
+      row(go('📥 Скачать из профиля','files'));back();break;
+    case 'files':
     case 'profiles':
-      text='🔌 <b>Протоколы</b>\n📅 '+duration();
+      text='📁 <b>Профили и файлы</b>\n📅 '+duration();
       profileNames.forEach((name,index)=>{
         const keys=index<3?['az']:['az','vpn'];
         const label=name+(index<3?' · AntiZapret':'');
         row(button((keys.some(allowed)?(name==='VLESS'?'🟢 ':'⚪ '):'⏸ ')+label,()=>{
           const info=keys.map(m=>modes[m]+(allowed(m)?' · доступ открыт':' · недоступен')).join('\n');
           draw('<b>'+name+'</b>\n\n'+info+'\n\n'+duration()+'. Квота общая для всех подключений.',
-            [[go('⬅️ Назад','profiles')]],true);
+            [[button('📥 Скачать конфиг')],[go('⬅️ Назад',page)]],true);
         }));
       });
-      row(button('➕ Добавить протокол'));
-      back();break;
+      if(page==='profiles')row(button('➕ Добавить протокол'));
+      back(page==='files'?'give':'home');break;
     case 'stats':
       text='👤 <b>Anna</b>\n\n'+traffic+'\n<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>\n\nVLESS    23 ГБ\nAmneziaWG 3.1    10 ГБ\nOpenVPN    4 ГБ\nWireGuard / AWG 1.5    1 ГБ\nAmneziaWG 2.0    0 Б\n\n🌐 <b>Последние IP</b>\n<code>192.0.2.24</code>\nМосква · 15 мин назад\n\n<code>198.51.100.5</code>\nКазань · '+utc(state.created-3*86400000).slice(0,10);
       row(go('🔄 Обновить','stats'));
@@ -528,19 +539,25 @@ function render(page='home',announce=true,fromRequest=null){
       if(allowed('az')||allowed('vpn'))row(button(state.revoked?'Создать страницу':'Изменить подключения',()=>{
         draft=selectedMode||'';draftAWG=awg;render('choose');
       }));
-      row(go('📱 Приложения','apps'));
+      row(openApps());
       if(!state.revoked)row(button('Отозвать общую ссылку',()=>confirm('Отозвать общую ссылку?','Личная страница закроется. Выданные ключи останутся действительными.',()=>{
         state.revoked=true;state.pageGrant=false;
       },'page')));
       if(hasPage&&!state.pageGrant&&state.portal)guide.textContent='Для выдачи изменённой страницы в /my откройте «Telegram → Открыть доступ к ссылке» в карточке. Демо страницы можно открыть по ссылке рядом с чатом.';
-      back();break;
+      back('give');break;
     case 'apps':
-      text='📱 <b>Приложения</b> · Anna\n\nВыберите профиль. Эти настройки действуют и в разделе «Протоколы».\nЗапрет сразу ограничит выдачу по прежней ссылке.';
+      text='📱 <b>Приложения</b> · Anna\n\nВыберите профиль. Запрет сразу ограничит выдачу по прежней ссылке.';
       for(const name of profileNames.slice(0,3))row(button(name+' · AntiZapret'));
-      row(go('VLESS','vlessApps'));back('page');break;
+      row(button('VLESS',()=>{appDraft=new Set(state.apps);render('vlessApps')}));back(appParent);break;
     case 'vlessApps':
-      text='📱 <b>Приложения и JSON</b> · Anna\n\nДля ключа AmneziaVPN нужны Happ и скачивание JSON.';
-      for(const label of ['Happ и INCY','v2rayNG','sing-box','Скачивание JSON'])row(button('✅ '+label));
+      text='📱 <b>Приложения VLESS</b> · Anna\n\nAmneziaVPN · отдельный ключ для импорта. Happ и скачивание JSON не требуются.';
+      for(const [id,label] of Object.entries(vlApps))row(button((appDraft.has(id)?'✅ ':'⬜ ')+label,()=>{
+        if(appDraft.has(id))appDraft.delete(id);else appDraft.add(id);
+        render('vlessApps');
+      }));
+      if(![...appDraft].some(a=>a!=='files'))text+='\nОставьте хотя бы одно приложение.';
+      else if(appDraft.has('files')&&![...appDraft].some(a=>a!=='files'&&a!=='amnezia'))text+='\nДля отдельного ключа отключите скачивание JSON.';
+      else row(button('Сохранить',()=>confirm('Изменить приложения VLESS?', [...appDraft].map(a=>vlApps[a]).join(', ')+'\nПрежние ссылки на исключённые форматы перестанут работать.',()=>{state.apps=[...appDraft]},'apps')));
       back('apps');break;
     case 'choose':
       text='<b>Какие подключения показать?</b>\nVLESS · один вариант на профиль.';

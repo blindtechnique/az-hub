@@ -707,7 +707,7 @@ async def vl_access_input(m: Message, state: FSMContext):
     return await vless_clients.access_input(m, state, vl_call)
 
 
-async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None):
+async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None, profile_apps=False, from_give=False):
     if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
         return await c.message.answer("VLESS доступен администратору в личном чате.")
     hub = has_registry()
@@ -716,7 +716,7 @@ async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None):
         # Pre-registry keyboards may still be visible after an upgrade.
         return await registry_screen(c, state, "new" if op == "add" else "page")
     pending = (await state.get_data()).get("protocol_pending") if registry_reader.isolated() and op=="save" else None
-    data = await state.get_data() if hub and (op == "confirm" or op.startswith(("policy-", "savepolicy-"))) else {}
+    data = await state.get_data() if hub else {}
     origin = data.get("page_vless") if isinstance(data, dict) else None
     if hub and origin and (op == "confirm" or (op.startswith(("policy-", "savepolicy-")) and origin[1] == name)):
         apps_key = origin[0]
@@ -728,6 +728,11 @@ async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None):
             await state.update_data(page_vless=(apps_key, name))
     if device:
         target = f"hub:phone:{parent}:{device}"
+    elif from_give and parent:
+        target = f"hub:protocols:{parent}:give"
+    profile = None
+    if hub and not apps_key:
+        profile = await vless_clients.profile_navigation(c, state, data, op, name, target, profile_apps)
     nav = kb([back(target or ("clients:menu" if hub else "vl:menu"))])
     try:
         if op in vless_settings.ACTIONS:
@@ -750,7 +755,7 @@ async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None):
     clients = vless_clients.Clients(
         vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice,
         privileged=manager(c.message.chat.id), applications=sharing_panel().applications)
-    return await clients.menu(c, state, op, name, hub=hub, target=target, nav=nav)
+    return await clients.menu(c, state, op, name, hub=hub, target=target, nav=nav, profile=profile)
 
 
 # ── все callbacks (через show() — редактирование одного сообщения) ───────────
@@ -1147,7 +1152,7 @@ async def hub_menu(c, state, action):
             import client_downloads
             await client_downloads.check_offer(c, admin_panel(), offer, pending[3])
         saved = await hub_call(*pending[2:])
-        if pending[2] == "wg-policy" and data.get("page_wg") in (pending[3], pending[3] + ":card", pending[3] + ":direct"):
+        if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["page_wg"], "✅ Изменения сохранены.")
         if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
             return await sharing_panel().menu(c, state, {}, "sharing", pending[3], "")

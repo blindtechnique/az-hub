@@ -392,10 +392,16 @@ def policy(root, card, op):
         if q.get("limit"):
             choices.extend([("Период квоты", "period"), ("После исчерпания", "action")])
         hint = "Одна квота на все протоколы и устройства. " + quota(q)
-    index = choose(card["name"], [s for s, _ in choices], hint)
-    if not index:
-        return ""
-    value = choices[index - 1][1]
+    while True:
+        index = choose(card["name"], [s for s, _ in choices], hint)
+        if not index:
+            return ""
+        result = policy_change(root, card, op, choices[index - 1][1])
+        if result:
+            return result
+
+
+def policy_change(root, card, op, value):
     if value == "period":
         i = choose("Обновлять квоту в 00:00 UTC", ["Каждый день","По понедельникам","1-го числа месяца","Не обновлять"], "Текущий расход сохранится.")
         if not i:

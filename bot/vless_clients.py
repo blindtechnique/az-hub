@@ -152,6 +152,24 @@ async def vl_parent(name, read_cards):
         return None
 
 
+async def profile_navigation(c, state, data, op, name, target, profile_apps):
+    """Remember navigation only within this profile and Telegram message."""
+    message = getattr(c.message, "message_id", None)
+    if target:
+        route = dict(message=message, name=name, target=target, central=profile_apps)
+        if re.fullmatch(r"hub:d?open:[a-f0-9]{20}:[a-f0-9]{20}(?::give)?", getattr(c, "data", "") or ""):
+            route["reopen"] = c.data
+    else:
+        route = data.get("vl_profile") if isinstance(data, dict) else None
+        if (not route or not message or route["message"] != message or op == "confirm"
+                or route["name"] != name.partition(":")[0]):
+            return None
+    # Resumable input prompts store only client and operation, never extra FSM fields.
+    if message and op not in ("renew", "quota"):
+        await state.update_data(vl_profile=route)
+    return route
+
+
 @dataclass(frozen=True)
 class Clients:
     call: Callable
@@ -165,7 +183,7 @@ class Clients:
     privileged: bool = False
     applications: Callable | None = None
 
-    async def menu(self, c, state, op, name, *, hub, target, nav):
+    async def menu(self, c, state, op, name, *, hub, target, nav, profile=None):
         saved = ""
         deleting = False
         previous = None
@@ -248,7 +266,7 @@ class Clients:
                           "Завершение открытых соединений зависит от сборки Xray.")
                 if hub:
                     prompt += "\n\nОбщий срок и квота карточки останутся в силе."
-                return await self.show(c, prompt, kb([back("vl:user:" + name)]))
+                return await self.show(c, prompt, kb([back((profile or {}).get("reopen", "vl:user:" + name))]))
             if vless_delivery.handles(op):
                 return await self.downloads.menu(c, op, name, info, modern=modern, nav=nav)
             if op in ("delete", "rotate", "reset-quota"):
@@ -273,6 +291,8 @@ class Clients:
                 returning = not saved and op == "user" and vl_return_name(c.message) == name
                 prefix = "hub:protocols:" if returning else "hub:card:"
                 target = prefix + parent if parent else "clients:menu"
+                if profile and profile["target"].split(":")[2] == parent:
+                    target = profile["target"]
             if saved:
                 lines.insert(0, saved)
             partial = len(info.get("enabled_modes", ("az", "vpn"))) == 1
@@ -284,7 +304,7 @@ class Clients:
                 if "enabled_modes" in info:
                     lines.extend(("✅ " if mode in info["enabled_modes"] else "⏸ ") + label
                                  for mode, label in (("az","AntiZapret"), ("vpn","Полный VPN")))
-                if "page_policy" in info:
+                if "page_policy" in info and not (profile and profile["central"]):
                     rows.append([("Приложения и JSON", "vl:policy:" + name)])
                 rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
                 rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])

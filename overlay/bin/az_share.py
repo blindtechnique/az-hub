@@ -72,6 +72,8 @@ def settings(root, standalone=None, *, snapshot=None):
         downloads = ("https://" + urlsplit(base).hostname + "/az"
                      if state.get("shared_443") in ("on", "only") else base)
         for page in feed.get("pages", {}).values():
+            for entry in page.get("amneziaKeys", []):
+                entry[2] = downloads + "/" + entry[2]
             for key, token in page.get("amneziaFiles", {}).items():
                 page["amneziaFiles"][key] = downloads + "/" + token
             for row in page.get("combined", []):
@@ -378,6 +380,11 @@ def formats(row):
 def vless_mode(page, issued, disabled):
     """The scope identifies a stable URL. The live feed may grant less."""
     modes = {row[2] for field in ("choices", "combined") for row in page.get(field, [])}
+    for kind, mode, token in page.get("amneziaKeys", []):
+        if (kind not in ("tcp", "xhttp", "tls") or mode not in ("az", "vpn")
+                or not re.fullmatch("[a-f0-9]{64}", urlsplit(token).path.rsplit("/", 1)[-1])):
+            return None
+        modes.add(mode)
     if not modes or not modes.issubset(MODES):
         return None
     if "both" in modes:
@@ -440,7 +447,7 @@ def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=N
                     enabled = {r[0] for field in ("choices", "combined") for r in content.get(field, [])}
                     labels = [title for app, title in (("happ", "Happ"), ("v2rayng", "v2rayNG"),
                               ("singbox", "sing-box")) if app in enabled]
-                    if content.get("amneziaFiles") and not row.get("hwid"):
+                    if (content.get("amneziaFiles") or content.get("amneziaKeys")) and not row.get("hwid"):
                         labels.append("AmneziaVPN")
                     vl_apps[key] = labels
                 if fmt == "vless" and snapshot and incy_vless is not None:
@@ -1037,7 +1044,10 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                         return amnezia(content, filename[:-5], fmt == "am")
                     return filename, content
                 if fmt == "vless":
-                    bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined", "amneziaFiles") if k in content}
+                    bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined",
+                                                     "amneziaFiles", "amneziaKeys") if k in content}
+                    if row.get("hwid"):
+                        bundle.pop("amneziaKeys", None)
                     mode = vless_mode(bundle, mode, disabled)
                     if not mode:
                         continue

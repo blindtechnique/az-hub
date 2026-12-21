@@ -76,9 +76,22 @@ def change_access(c: Config, name: str, action: str, value: str | None, now: int
             raise ValueError("Укажите значение")
         value = ""
     if action == "page-policy":
-        names, _, download = value.partition(":")
+        names, _, settings = value.partition(":")
+        download, sep, option = settings.partition(":")
         p.require(download in ("on", "off"), "Укажите приложения и :on или :off для JSON")
-        apps, files = p.page_policy(dict(page_apps=names.split(","), page_json=download == "on"))
+        changes = dict(user, page_apps=names.split(",") if names else [], page_json=download == "on")
+        if sep:
+            p.require(option in ("amnezia=on", "amnezia=off"), "Проверьте настройку AmneziaVPN")
+            changes["page_amnezia"] = option == "amnezia=on"
+            if user.get("device_binding"):
+                p.require(changes["page_amnezia"] == p.page_amnezia(user) or not changes["page_amnezia"],
+                          "При HWID недоступен импорт ключа AmneziaVPN")
+        apps, files = p.page_policy(changes)
+        p.require(apps or (sep and p.allow_amnezia(changes)), "Оставьте хотя бы одно приложение")
+        if user.get("device_binding"):
+            p.require("happ" in apps, "Оставьте Happ для привязки HWID")
+        if sep:
+            user["page_amnezia"] = changes["page_amnezia"]
         user["page_apps"], user["page_json"] = apps, files
     elif action == "transport":
         key, choice = value.split(":", 1)

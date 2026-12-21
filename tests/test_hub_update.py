@@ -445,6 +445,49 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
         registry.write_text('{"groups":{}}')
         self.assertFalse(hub.switch_blocker(self.dest, "v1.5.1"))
 
+    def test_channel_preview_backtracks_and_expires_previous_confirmation(self):
+        self.release = ("v1.2.0", self.sha)
+        with patch.object(ui, "start_update") as start:
+            for target in ("main", "alpha"):
+                with self.subTest(target=target):
+                    _, channels = self.call("upd:channels")
+                    self.assertEqual(channels[-1], "upd:menu")
+                    selected = "upd:plan:" + target
+                    self.assertIn(selected, channels)
+                    _, plan = self.call(selected)
+                    self.assertEqual(plan[-1], "upd:channels")
+                    _, review = self.call(plan[0])
+                    self.assertEqual(review[-1], selected)
+                    _, reopened = self.call(review[-1])
+                    self.assertNotEqual(reopened[0], plan[0])
+                    self.assertEqual(reopened[-1], "upd:channels")
+                    self.assertIn("устарело", self.call(review[0])[0])
+                    self.assertEqual(self.call(reopened[-1])[1], channels)
+                    self.assertNotIn(11, ui._plans)
+                    self.assertIn("устарело", self.call(reopened[0])[0])
+            start.assert_not_called()
+
+    def test_isolated_channel_preview_back_on_failed_refresh_is_safe(self):
+        actor = SimpleNamespace(id=11)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=actor), from_user=actor)
+        info = dict(branch="alpha", rev="a"*12, installed="1.0", available="1.2",
+                    parts=[], fingerprint="fingerprint")
+        remote = dict(branch="alpha", alerts=False, confirm="one", data=(info, {"main": self.sha}, {}))
+
+        def click(action):
+            asyncio.run(ui.isolated_menu(cb, action, show=self.show, is_admin=lambda _: True, standalone=False))
+            return [b.callback_data for row in self.show.await_args.args[2].inline_keyboard for b in row]
+
+        with patch.object(ui, "remote_call", side_effect=[remote, OSError()]) as worker:
+            plan = click("upd:plan:main")
+            review = click(plan[0])
+            self.assertEqual(review[-1], "upd:plan:main")
+            self.assertEqual(click(review[-1])[-1], "upd:channels")
+            self.assertNotIn(11, ui._plans)
+            click(review[0])
+            self.assertIn("устарело", self.show.await_args.args[1])
+            self.assertEqual([call.args for call in worker.await_args_list], [(11, "menu", "main")] * 2)
+
     def test_preview_rights_and_one_shot(self):
         self.release = ("v1.2.0", self.sha)
         text, actions = self.call("upd:plan:main")

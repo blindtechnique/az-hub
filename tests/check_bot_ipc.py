@@ -43,7 +43,7 @@ def check_contracts() -> None:
         "vless/management_confirm.py", "vless/profile_delivery.py", "vless/speed_routes.py", "vless/xray_runtime.py")
     run("mypy", "--config-file", "tests/mypy-ipc.ini", *CONTRACTS)
     for suite in ("vless", "bot_paging", "install_components", "hub_update",
-                  "connection_policy", "client_connections", "console"):
+                  "connection_policy", "client_connections", "amnezia_export", "console"):
         filters = ["-k", "contract_"]
         if suite == "vless":
             for case in ("staged_manager", "settings_confirmation", "restore_review",
@@ -51,7 +51,7 @@ def check_contracts() -> None:
                          "disabled_card", "selective_mode", "mode_hwid", "test_vless_pages_and_telegram_limits",
                          "test_per_client_transport", "test_page_policy_keeps_scopes"):
                 filters.extend(("-k", case))
-        elif suite in ("connection_policy", "client_connections"):
+        elif suite in ("connection_policy", "client_connections", "amnezia_export"):
             filters = []
         elif suite == "console":
             filters = ["-k", "connection_matrix"]

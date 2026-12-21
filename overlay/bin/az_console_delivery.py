@@ -118,7 +118,7 @@ def application_list(root, card, data, *, from_card=False):
             return card, data
         if pos > len(rows):
             suffix = actions[pos-len(rows)-1]
-            targets = current if suffix == ":incy" else selected
+            targets = selected if suffix == ":both" else current
             note = publish(root, card, data, targets, ",".join(targets) + suffix, sync=True)
         else:
             fresh(root, card)
@@ -136,20 +136,27 @@ def page(root, card, *, back="К карточке"):
     if not data.get("retain_grants") and not data["shared"] and data["options"]:
         return edit_page(root, card, data)
     while True:
-        choices = ({"link": "Ссылка и QR", "edit": "Изменить подключения", "revoke": "Отозвать ссылку"}
-                   if data["shared"] else {"edit": "Создать страницу"})
-        choices["apps"] = "Приложения"
+        choices = {}
+        if data["shared"] and data.get("summary", True):
+            choices["link"] = "Ссылка и QR"
+        if data["options"]:
+            choices["edit"] = "Изменить подключения" if data["shared"] else "Создать страницу"
+        if data["shared"]:
+            choices["revoke"] = "Отозвать ссылку"
+        if data.get("configurable", True) or data.get("sync_apps") or data.get("restrict_apps"):
+            choices["apps"] = "Приложения"
         selected = grants(data)
         if data.get("enable_incy") and selected:
             choices["incy"] = "Подключить INCY"
         preview = page_summary(data)
         if not data["options"]:
-            preview += "\nСначала разрешите приложения в профилях и проверьте доступ."
-        pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, back)
+            preview += "\nПроверьте доступ, сроки и права приложений в профилях."
+        pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, back,
+                        default=0 if next(iter(choices), None) == "revoke" else 1)
         if not pos:
             return ""
         action = list(choices)[pos-1]
-        if action == "apps" or (action == "edit" and not data["options"]):
+        if action == "apps":
             card, data = application_list(root, card, data)
         elif action == "incy":
             result = publish(root, card, data, selected, ",".join(selected) + ":incy", sync=True)
@@ -305,10 +312,21 @@ def names(items):
 def policy(root, card, row):
     vl = row["source"] == "vless"
     key, ref, name = card["id"], row["ref"], row["name"]
+    separate_key = False
+    saved_key = None
     if vl:
         state = info(root, name)
         current, files = state["page_policy"]
         supported = VL
+        if "page_amnezia" in state:
+            saved_key = state["page_amnezia"]
+            if type(saved_key) is not bool:
+                raise ValueError("Проверьте права AmneziaVPN.")
+        separate_key = saved_key is not None and state.get("native_apps") is True and state["hwid"] is False
+        if separate_key:
+            supported = (*VL, "amnezia")
+            if saved_key:
+                current = [*current, "amnezia"]
     else:
         state = hub.request(root, "wg-policy", key, ref)
         supported, current, files = state["supported"], state["apps"], state["conf"]
@@ -326,9 +344,12 @@ def policy(root, card, row):
     elif vl and state.get("native_apps"):
         recommended = "happ"
         entries["happ"] = "Happ и INCY"
-        missing = [key for key, ok in (("Happ", "happ" in current), ("«Скачивание JSON»", files)) if not ok]
-        hint += ("\nСейчас AmneziaVPN скрыт. Включите " + " и ".join(missing) + "." if missing else
-                 "\nСейчас AmneziaVPN доступен, пока включены Happ и скачивание JSON.")
+        if separate_key:
+            hint += "\nAmneziaVPN · отдельный ключ для импорта. Happ и скачивание JSON не требуются."
+        else:
+            missing = [key for key, ok in (("Happ", "happ" in current), ("«Скачивание JSON»", files)) if not ok]
+            hint += ("\nСейчас AmneziaVPN скрыт. Включите " + " и ".join(missing) + "." if missing else
+                     "\nСейчас AmneziaVPN доступен, пока включены Happ и скачивание JSON.")
     elif "awg" in supported:
         hint += "\nДля INCY нужны AmneziaWG и скачивание .conf."
     if row["source"].partition("/")[0] in ("awg2", "awg3", "awg31") and "amnezia" in supported:
@@ -346,18 +367,24 @@ def policy(root, card, row):
     apps = [k for k in selected if k != "files"]
     if set(current).intersection(supported) == set(apps) and files == download:
         return "Без изменений."
-    arg = ",".join(apps) + (":on" if download else ":off")
+    base_apps = [k for k in apps if k in VL] if vl else apps
+    arg = ",".join(base_apps) + (":on" if download else ":off")
     lines = ["Приложения · " + (", ".join(entries[k] for k in apps) or "нет"),
              label + (" разрешено" if download else " запрещено")]
     if vl:
         if not apps or (state["hwid"] and "happ" not in apps):
             raise ValueError("Оставьте Happ для HWID." if state["hwid"] else "Оставьте хотя бы одно приложение.")
+        if download and not base_apps:
+            raise ValueError("Для JSON выберите ещё одно приложение или отключите скачивание JSON.")
+        if saved_key is not None:
+            allow_key = "amnezia" in apps if separate_key else saved_key
+            arg += ":amnezia=" + ("on" if allow_key else "off")
         nonce = vless(root, "prepare", "page-policy", name, "0", arg)
         latest = info(root, name)
-        if any(latest.get(k) != state.get(k) for k in ("page_policy", "hwid", "native_apps")):
+        if any(latest.get(k) != state.get(k) for k in ("page_policy", "hwid", "native_apps", "page_amnezia")):
             raise ValueError("Права изменились. Откройте настройки заново.")
         fresh(root, card)
-        if state.get("native_apps"):
+        if state.get("native_apps") and not separate_key:
             lines.append("AmneziaVPN · " + ("разрешён импорт по ключу" if download and "happ" in apps
                                              and not state["hwid"] else "скрыт"))
         lines.append("Прежние ссылки на исключённые форматы перестанут работать.")

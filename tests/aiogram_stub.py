@@ -125,7 +125,7 @@ def install():
         "aiogram.exceptions": dict(TelegramAPIError=TelegramAPIError, TelegramBadRequest=TelegramBadRequest,
                                    TelegramNetworkError=TelegramNetworkError),
         "aiogram.types": dict(Message=Message, FSInputFile=FSInputFile, BufferedInputFile=FSInputFile,
-                              CallbackQuery=CallbackQuery, BotCommand=BotCommand,
+                              CallbackQuery=CallbackQuery, BotCommand=BotCommand, LinkPreviewOptions=types.SimpleNamespace,
                               InlineKeyboardMarkup=InlineKeyboardMarkup,
                               InlineKeyboardButton=InlineKeyboardButton),
     }

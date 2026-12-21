@@ -332,12 +332,14 @@ class Feed(Response):
         root = Path(__file__).resolve().parent
         nonce = secrets.token_hex(16)
         public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files",
-                                       "combined", "bundles", "account", "incy", "incyVless", "amneziaFiles", "mtproxy") if k in page}
+                                       "combined", "bundles", "account", "incy", "incyVless", "amneziaFiles",
+                                       "amneziaKeys", "mtproxy") if k in page}
         bindings = self.server.get("_bindings", {})
         if bindings and any("/" + urlsplit(row[3]).path.split("/")[-1] in bindings
                             for rows in ("choices", "combined") for row in page.get(rows, []) if row[0] == "happ"):
             public["hwid"] = True
             public.pop("amneziaFiles", None)
+            public.pop("amneziaKeys", None)
         template = root.joinpath("connect.html").read_text(encoding="utf-8")
         if "_appearance" in self.server:
             import page_style
@@ -353,7 +355,7 @@ class Feed(Response):
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
-        connect = "connect-src 'self'; " if "bundles" in public or "amneziaFiles" in public else ""
+        connect = "connect-src 'self'; " if public.keys() & {"bundles", "amneziaFiles", "amneziaKeys"} else ""
         self.send_header("Content-Security-Policy", connect + "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'; "
                          f"form-action 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'")
         self.end_headers()
@@ -364,6 +366,8 @@ class Feed(Response):
         page = self.server["pages"].get(grant["page"])
         grouped = "group" in grant
         item = self.server.get("groups", {}).get(grant["group"]) if grouped else self.server.get(grant["source"])
+        if grouped and grant.get("amnezia") and not item:
+            item = self.server.get("_amnezia_groups", {}).get(grant["group"])
         if not page or not item or any(x["expires"] and x["expires"] <= time.time() for x in (page, item)):
             return self.send_error(404)
         if grouped:

@@ -375,6 +375,12 @@ def result_text(unit_active):
 _plans = {}
 
 
+def preview_back(action):
+    if action.startswith("upd:plan:"):
+        return "upd:channels"
+    return "menu:main" if action == "upd:menu" else "upd:menu"
+
+
 def default_channel():
     url = INSTALL_SH_URL
     if not url.startswith(OFFICIAL) or not url.endswith("/install.sh"):
@@ -416,12 +422,13 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         if d.startswith("upd:review:"):
             apply = "upd:apply:" + secrets.token_hex(10)
             display = plan.get("display", plan["sha"][:12])
+            origin = plan.pop("origin", "upd:menu")
             _plans[actor] = (apply, expiry, plan)
             return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{display}</code>?\n\n'
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
                               "Бот перезапустится, возможен краткий перерыв связи."
                               + approval_hint(plan.get("approval")),
-                              kb([[("✅ Подтвердить обновление", apply)], back("upd:menu")]))
+                              kb([[("✅ Подтвердить обновление", apply)], back(origin)]))
         if remote is not None:
             message = (await remote_call(actor, "apply", plan["target"], plan["ticket"]))["text"]
         else:
@@ -466,6 +473,8 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             token = "upd:review:" + secrets.token_hex(10)
             plan = dict(actor=actor, branch=branch, target=target, sha=sha,
                         fingerprint=info["fingerprint"], display=info["available"])
+            if d.startswith("upd:plan:") or d == "upd:check":
+                plan["origin"] = d
             if remote is not None:
                 plan["ticket"] = remote["confirm"]
                 plan["approval"] = remote.get("approval")
@@ -486,7 +495,7 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             rows.append([("🔄 Обновление AntiZapret", "upd:base")])
         rows.extend([[("🔎 Проверить код AntiZapret", "upd:upstream")],
                      [("📋 Обновить списки АнтиЗапрета", "upd:doall")]])
-    rows.append(back() if d == "upd:menu" else back("upd:menu"))
+    rows.append(back(preview_back(d)))
     return await show(c, "\n".join(lines), kb(rows))
 
 
@@ -521,15 +530,17 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
         return await show(c, "Действие недоступно.", kb([back()]))
     if d not in ("upd:doall", "upd:result", "upd:upstream"):
         need_refs = d != "upd:channels" and not d.startswith(("upd:review:", "upd:apply:"))
+        if need_refs or d == "upd:channels":
+            _plans.pop(actor, None)
         if need_refs:
-            await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back("upd:menu")]))
+            await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back(preview_back(d))]))
         target = d.split(":")[-1] if d.startswith("upd:plan:") else None
         result = await bot_jobs.shared_read(asyncio.to_thread, discover, run, need_refs, target)
         if result:
             return await preview(c, d, *result, owner=owner, standalone=standalone, unit_active=unit_active,
                                  run=run, show=show, is_admin=is_admin)
         if d.startswith(("upd:plan:", "upd:review:", "upd:apply:")) or d == "upd:channels" or standalone:
-            return await show(c, "Проверьте источник обновления через SSH.", kb([back()]))
+            return await show(c, "Проверьте источник обновления через SSH.", kb([back(preview_back(d))]))
     if d == "upd:menu":
         return await show(c, "🔄 <b>Обновление</b>", upd_menu(owner if c.message.chat.id == owner else None))
 
@@ -656,6 +667,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
                     if result["enabled"] else "Уведомления о релизах main выключены.")
             return await show(c, text, kb([alert_button(uid, result["enabled"]), back("upd:menu")]))
         if d == "upd:channels":
+            _plans.pop(uid, None)
             remote = await remote_call(uid, "channels")
             return await preview(c, d, remote["branch"], None, remote=remote, **args)
         if d.startswith(("upd:review:", "upd:apply:")):
@@ -666,7 +678,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
         # Old one-click confirmations reopen a fresh plan, never install blindly.
         target = d.split(":")[-1] if d.startswith("upd:plan:") else ""
         _plans.pop(uid, None)
-        await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", nav)
+        await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back(preview_back(d))]))
         remote = await remote_call(uid, "menu", target)
         branch = remote["branch"]
         if remote.get("mirror"):
@@ -683,7 +695,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
         return await preview(c, d, branch, remote.get("data"), remote=remote, **args)
     except (OSError, ValueError, KeyError):
         return await show(c, "Действие не подтверждено. Проверьте права и результат обновления.",
-                          kb([[("📋 Результат обновления", "upd:result")], back("upd:menu" if d != "upd:menu" else "menu:main")]))
+                          kb([[("📋 Результат обновления", "upd:result")], back(preview_back(d))]))
 
 
 async def deliver_remote(bot, admins, uid, release=False):

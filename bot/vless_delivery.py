@@ -19,6 +19,8 @@ VL_PAGES = {"az": "AntiZapret", "both": "AntiZapret + полный VPN", "vpn": 
 
 
 VL_APPS = {"happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box"}
+JSON_BIT = 8
+AMNEZIA_BIT = 16
 SUBSCRIPTION_APPS = {**VL_APPS, "incy": "INCY"}
 FILE_APPS = {**VL_APPS, "v2rayng-tun": "v2rayNG · TUN Xray"}
 TRANSPORTS = {"tcp": ("TCP REALITY", "--tcp"), "xhttp": ("XHTTP REALITY", "--xhttp"),
@@ -52,11 +54,12 @@ def handles(op):
 
 
 def native_access(info):
-    """Keep the original policy bits. INCY uses Happ, a static key also needs JSON."""
+    """INCY uses Happ. On legacy servers only, a static key needs both Happ and JSON."""
     apps, files = info.get("page_policy", ([], False))
-    available = (info.get("native_apps") and info.get("hwid") is False and "happ" in apps
+    available = (info.get("native_apps") and info.get("hwid") is False
                  and not any(info.get(k) for k in ("paused", "expired", "exhausted")))
-    return bool(available and info.get("pages")), bool(available and files and info.get("file_transports"))
+    key = info.get("page_amnezia", "happ" in apps and files) is True
+    return bool(available and "happ" in apps and info.get("pages")), bool(available and key and info.get("file_transports"))
 
 
 def qr_png(value):
@@ -143,53 +146,84 @@ class Downloads:
         apps, files = info["page_policy"]
         labels = dict(VL_APPS)
         recommended = info.get("native_apps") and info.get("hwid") is False
+        separate = "page_amnezia" in info
+        can_select_key = separate and recommended
         if recommended:
             labels["happ"] = "Happ и INCY"
+
         def amnezia_status(mask):
             if not info.get("native_apps"):
                 return ""
             if info.get("hwid"):
                 return "\nAmneziaVPN недоступен при привязке HWID."
-            missing = [label for bit, label in ((1, "Happ"), (8, "«Скачивание JSON»")) if not mask & bit]
+            if separate:
+                return "\nКлюч AmneziaVPN выдаётся отдельно от подписок и JSON." if mask & AMNEZIA_BIT else ""
+            missing = [label for bit, label in ((1, "Happ"), (JSON_BIT, "«Скачивание JSON»")) if not mask & bit]
             if missing:
                 return "\nAmneziaVPN скрыт. Чтобы выдать ключ, включите " + " и ".join(missing) + "."
             return "\nAmneziaVPN · разрешён импорт по ключу."
-        current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) + (8 if files else 0)
+
+        def selected_labels(mask):
+            names = [labels[a] for i, a in enumerate(VL_APPS) if mask & (1 << i)]
+            if can_select_key and mask & AMNEZIA_BIT:
+                names.append("AmneziaVPN")
+            return ", ".join(names) or "нет"
+
+        current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) | (JSON_BIT if files else 0)
+        if info.get("page_amnezia") is True:
+            current |= AMNEZIA_BIT
+        # Old keyboards cannot express an independent key permission. Require a fresh
+        # preview after an upgrade or HWID change, even if the lower bits still match.
+        original = current
+        if separate:
+            original |= 32 if can_select_key else 64
         mask = current
         if op != "policy":
-            action, original, draft = op.split("-")
+            _, revision, draft = op.split("-")
             mask = int(draft)
-            if int(original) != current or not 0 <= mask < 16:
+            if (int(revision) != original or not 0 <= mask < 32
+                    or (not can_select_key and (mask ^ current) & AMNEZIA_BIT)):
                 return await self.show(c, "Настройки изменились. Откройте их заново.", kb([nav]))
-            if action == "savepolicy" and mask & 7:
-                selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
-                value = ",".join(selected) + (":on" if mask & 8 else ":off")
-                nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
-                text = (heading("📱", "Применить настройки выдачи?", name)
-                        + "\n\nПриложения · " + ", ".join(labels[a] for a in selected)
-                        + "\nСкачивание JSON: " + ("разрешено" if mask & 8 else "запрещено")
-                        + amnezia_status(mask)
-                        + "\nПрежние ссылки на исключённые форматы перестанут работать.")
-                return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], nav]))
+        selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
+        warning = ""
+        if not selected:
+            if not (can_select_key and mask & AMNEZIA_BIT):
+                warning = "Выберите хотя бы одно приложение."
+            elif mask & JSON_BIT:
+                warning = "Снимите отметку «Скачивание JSON» или выберите приложение для JSON."
+        if op.startswith("savepolicy-") and not warning and current != mask:
+            value = ",".join(selected) + (":on" if mask & JSON_BIT else ":off")
+            if separate:
+                value += ":amnezia=" + ("on" if mask & AMNEZIA_BIT else "off")
+            nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
+            text = (heading("📱", "Применить настройки выдачи?", name)
+                    + "\n\nПриложения · " + selected_labels(mask)
+                    + "\nСкачивание JSON: " + ("разрешено" if mask & JSON_BIT else "запрещено")
+                    + amnezia_status(mask)
+                    + "\nПрежние ссылки на исключённые форматы перестанут работать.")
+            return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], nav]))
         rows = []
-        for i, label in enumerate([*labels.values(), "Скачивание JSON"]):
-            bit = 1 << i
-            rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{current}-{mask ^ bit}:{name}")])
+        choices = {1 << i: label for i, label in enumerate(labels.values())}
+        if can_select_key:
+            choices[AMNEZIA_BIT] = "AmneziaVPN"
+        choices[JSON_BIT] = "Скачивание JSON"
+        for bit, label in choices.items():
+            rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{original}-{mask ^ bit}:{name}")])
         text = (heading("📱", "VLESS · Приложения и JSON", name)
-                + "\n\nСохранено · " + ", ".join(labels[a] for a in labels if a in apps)
+                + "\n\nСохранено · " + selected_labels(current)
                 + "\nСкачивание JSON · " + ("разрешено" if files else "запрещено"))
         text += "\nОграничения действуют на странице и в /my."
         if recommended and mask != 1:
-            rows.insert(0, [("Рекомендуемые · Happ и INCY", f"vl:policy-{current}-1:{name}")])
+            rows.insert(0, [("Рекомендуемые · Happ и INCY", f"vl:policy-{original}-1:{name}")])
             text += "\nНабор «Рекомендуемые» снимет остальные отметки, включая скачивание."
         if info.get("hwid"):
             text += "\nПривязка HWID допускает только Happ и закрывает скачивание JSON."
         text += amnezia_status(mask)
-        if not mask & 7:
-            text += "\nВыберите хотя бы одно приложение."
+        if warning:
+            text += "\n" + warning
         elif current != mask:
             text += "\nГалочками отмечен новый выбор. После сохранения потребуется подтверждение."
-            rows.append([("Сохранить", f"vl:savepolicy-{current}-{mask}:{name}")])
+            rows.append([("Сохранить", f"vl:savepolicy-{original}-{mask}:{name}")])
         return await self.show(c, text, kb(rows + [nav]))
 
     async def admin_files(self, c, op, name, info):

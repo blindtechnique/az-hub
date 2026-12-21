@@ -27,10 +27,21 @@ PAGE_APPS = ("happ", "v2rayng", "singbox")
 def page_policy(user):
     apps = user.get("page_apps", list(PAGE_APPS))
     files = user.get("page_json", True)
-    require(isinstance(apps, list) and apps and all(a in PAGE_APPS for a in apps)
+    require(type(user.get("page_amnezia", False)) is bool and isinstance(apps, list)
+            and (apps or (user.get("page_amnezia") and not files)) and all(a in PAGE_APPS for a in apps)
             and len(set(apps)) == len(apps) and type(files) is bool,
             "Проверьте разрешённые приложения и настройку JSON")
     return [a for a in PAGE_APPS if a in apps], files
+
+
+def page_amnezia(user):
+    """Unmigrated profiles keep exactly the key access they had before the split."""
+    apps, files = page_policy(user)
+    return user.get("page_amnezia", files and "happ" in apps)
+
+
+def allow_amnezia(user):
+    return not user.get("device_binding") and page_amnezia(user)
 
 
 def effective_page_policy(user):

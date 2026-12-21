@@ -67,7 +67,9 @@ def after_save(saved: dict[str, Any], pending: Sequence[Any]) -> tuple[str, str]
 async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[str, Any], *,
                   isolated: bool, name_re: re.Pattern[str], label: Callable[[dict[str, Any]], str],
                   vl_menu: Handler, profile_info: Handler, show: Handler) -> Any:
-    matches = [r for r in card["profiles"] if r["ref"].startswith(arg)]
+    ref = arg.removesuffix(":give")
+    from_give = ref != arg
+    matches = [r for r in card["profiles"] if ref and r["ref"].startswith(ref)]
     if len(matches) != 1:
         raise ValueError("Профиль изменился")
     row = matches[0]
@@ -77,7 +79,14 @@ async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[st
     # The same profile can be opened from both Protocols and Devices.
     device = row.get("device") if op in ("dopen", "dinfo", "dfiles") else None
     target = f"hub:phone:{key}:{device}" if device else "hub:protocols:" + key
+    if from_give and not device:
+        target += ":give"
+    # Device-only policies and older cards still need their per-profile editor.
+    central = bool(card.get("connections")) and row in client_sharing.configurable_profiles(card)
     if svc == "vless":
+        if central or from_give:
+            return await vl_menu(c, state, "user:" + name, parent=key, device=device,
+                                 profile_apps=central, from_give=from_give)
         return await vl_menu(c, state, "user:" + name, parent=key, device=device)
     if svc == "ovpn" and row.get("certificate_record") != "V":
         return await show(c, "Архивная запись сертификата OpenVPN.", kb([back(target)]))
@@ -88,7 +97,7 @@ async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[st
     text = html.escape(label(row))
     if svc == "vanilla":
         text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
-    delivery = client_sharing.profile_buttons([(key, row)])
+    delivery = [] if central else client_sharing.profile_buttons([(key, row)])
     mobile = row.get("version") in ("2.0", "3.1") and svc in legacy_clients.SVC_TAG
     keenetic = isolated and (row.get("router_mode") or svc == "ovpn" or mobile)
     if op in ("files", "dfiles"):
@@ -96,5 +105,9 @@ async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[st
                           legacy_clients.download_menu(svc, name, f"{prefix}open:{key}:{arg}",
                                                        mobile=mobile, keenetic=keenetic))
     download = f"{prefix}files:{key}:{arg}" if mobile or keenetic else None
+    message = getattr(getattr(c, "message", None), "message_id", None)
+    if isolated and message:
+        await state.update_data(profile_back=dict(message=message, service=svc, name=name,
+                                                  target=f"{prefix}open:{key}:{arg}"))
     return await show(c, text, legacy_clients.client_menu(
         svc, name, target=target, detail=detail, delivery=delivery, download=download))

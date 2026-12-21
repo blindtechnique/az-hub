@@ -753,6 +753,11 @@ const qrLibrary=(()=>{
  }
  function appChoices(bundle){
   const choices=[...(bundle.combined||[]),...(bundle.choices||[])]
+  if(!bundle.hwid)for(const [kind,grant,file] of bundle.amneziaKeys||[]){
+   if(!['tcp','xhttp','tls'].includes(kind)||!['az','vpn'].includes(grant))continue
+   const key=resource(file)
+   if(key)choices.push(['amnezia',kind,grant,key])
+  }
   for(const [,,scope,link,files] of incyGroups(bundle)){
    // INCY understands full Xray JSON. Never substitute a plain VLESS URI.
    choices.push(['incy','all',scope,link])

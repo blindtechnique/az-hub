@@ -225,6 +225,9 @@ class ConsoleTelegram(unittest.TestCase):
         self.assertEqual(self.tasks.describe("report", 77), "Выключено")
 
     def test_cancel_and_failure_to_resolve_address(self):
+        text = self.menu(11, 3, 3, 0, 0, 0, 0)
+        self.assertEqual(text.count("Назначить суперадмином"), 3)
+        self.assertEqual(tg.roster(self.root)[99], "admin")
         self.menu(11, 4, 555, 0, 0, 0)
         self.assertNotIn(555, tg.roster(self.root))
         self.run.assert_not_called()

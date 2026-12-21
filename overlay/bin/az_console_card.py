@@ -307,7 +307,7 @@ def profile_title(card):
     return "Профили и файлы" if "connections" in card else "Протоколы"
 
 
-def profiles(root, key, stats=False, *, back="К карточке"):
+def profiles(root, key, stats=False, *, back="К карточке", files_only=False):
     pos, note = 1, ""
     while True:
         card = hub.request(root, "show", key)
@@ -333,7 +333,7 @@ def profiles(root, key, stats=False, *, back="К карточке"):
             labels.append("Обновить")
         else:
             hint = ["Выберите профиль для просмотра." if rows else "Нет доступных профилей. Проверьте устройства."]
-            if not card["missing"] and not hub.closed(card):
+            if not files_only and not card["missing"] and not hub.closed(card):
                 labels.append("Добавить протокол")
         if note:
             hint.append(note)
@@ -531,15 +531,22 @@ def additional(root, card):
         options["merge"] = "Объединить"
         if sum(not r.get("device") for r in card["profiles"]) > 1:
             options["detach"] = "Отделить профиль"
-    pos = ui.choose("Дополнительно · " + card["name"], list(options.values()),
-                    ui.clean(card["description"]), "К карточке")
-    if not pos:
-        return ""
-    op = list(options)[pos-1]
-    if op != "describe":
-        return grouping(root, card, op)
-    value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
-    return ui.edit(root, card, "describe", "" if value == "-" else value) if value else ""
+    pos = 1
+    while True:
+        pos = ui.choose("Дополнительно · " + card["name"], list(options.values()),
+                        ui.clean(card["description"]), "К карточке", default=pos)
+        if not pos:
+            return ""
+        op = list(options)[pos-1]
+        if op == "describe":
+            value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
+            if not value:
+                continue
+            result = ui.edit(root, card, "describe", "" if value == "-" else value)
+        else:
+            result = grouping(root, card, op)
+        if result:
+            return result
 
 
 def issue(root, card):
@@ -548,7 +555,10 @@ def issue(root, card):
         options = {}
         if card.get("shared") or delivery.enabled(root):
             options["page"] = "Страница подключения"
-        options["files"] = "Конфиги и QR для администратора"
+        if card["profiles"]:
+            options["files"] = "Конфиги и QR для администратора"
+        if not options:
+            return ""
         hint = ["Доступ к странице и файлам в /my выдаётся отдельно в Telegram."]
         if card.get("shared"):
             hint.insert(0, "У клиента есть страница. Можно показать прежнюю ссылку или изменить её состав.")
@@ -562,7 +572,7 @@ def issue(root, card):
             if saved:
                 return saved
         else:
-            profiles(root, card["id"], back="К выдаче")
+            profiles(root, card["id"], back="К выдаче", files_only=True)
         card = hub.request(root, "show", card["id"])
 
 

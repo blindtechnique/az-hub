@@ -1,5 +1,5 @@
 // Optional: node tests/demo_pages.cjs [--screenshots] [--menus-only] with Playwright and local Chrome.
-// Only the files under docs/ are opened. Sample inputs contain no real keys or IPs.
+// --amnezia-only renders the server template locally with synthetic grants and no network.
 const {chromium}=require('playwright');
 const {pathToFileURL}=require('node:url');
 const path=require('node:path');
@@ -7,6 +7,63 @@ const assert=require('node:assert/strict');
 const docs=path.resolve(__dirname,'../docs');
 const write=process.argv.includes('--screenshots');
 const menusOnly=process.argv.includes('--menus-only');
+async function checkVlessAmnezia(browser){
+  const file=name=>require('node:fs').readFileSync(path.resolve(__dirname,'../vless',name),'utf8');
+  const template=file('connect.html').replaceAll('@NONCE@','offline').replace('/*@QR@*/',()=>file('lean-qr.js'));
+  const page=await browser.newPage({locale:'ru-RU',serviceWorkers:'block',viewport:{width:390,height:900}});
+  const base='https://offline.invalid/connect/';
+  const url=base+'0'.repeat(64), az='a'.repeat(64), tls='b'.repeat(64), vpn='c'.repeat(64);
+  const keys=new Map([[base+az,'vpn://TEST_TCP_AZ'],[base+tls,'vpn://TEST_TLS_AZ'],[base+vpn,'vpn://TEST_XHTTP_VPN']]);
+  const errors=[],requested=[];
+  let grant;
+  page.setDefaultTimeout(4000);
+  page.on('pageerror',err=>errors.push(err.message));
+  await page.route('**/*',route=>{
+    const request=route.request().url();
+    if(request===url)return route.fulfill({contentType:'text/html; charset=utf-8',
+      body:template.replace('/*@PAGE@*/null',()=>JSON.stringify(grant))});
+    if(keys.has(request)){
+      requested.push(request);
+      return route.fulfill({contentType:'text/plain',body:keys.get(request)});
+    }
+    errors.push(request);
+    return route.abort();
+  });
+  const el=selector=>page.locator(selector);
+  const onlyKey=async token=>{
+    await el('#open').waitFor();
+    assert.deepEqual(await el('#apps button').allTextContents(),['AmneziaVPN']);
+    assert.equal(await el('#open').getAttribute('href'),keys.get(base+token));
+    assert.equal(await el('#url').inputValue(),keys.get(base+token));
+    assert(await el('#download').isHidden());
+    assert.equal(await el('#files a').count(),0);
+    assert(await el('#incy').isHidden());
+  };
+  // Neither Happ, combined subscriptions nor downloadable JSON are granted.
+  grant={title:'AZ Hub',client:'Demo',amneziaKeys:[['tcp','az',az]]};
+  await page.goto(url);
+  await onlyKey(az);
+  await el('#toggle').click();
+  assert(await el('#qr').isVisible());
+  const bundle={label:'VLESS',amneziaKeys:[['tcp','az',az],['tls','az',base+tls],['xhttp','vpn',vpn]]};
+  grant={title:'AZ Hub',bundles:[bundle]};
+  await page.goto(url);
+  await el('#device').selectOption('Android');
+  await onlyKey(az);
+  await el('#transport').selectOption('tls');
+  await onlyKey(tls);
+  await el('#scope').selectOption('vpn');
+  await onlyKey(vpn);
+  const count=requested.length;
+  grant={title:'AZ Hub',bundles:[{...bundle,hwid:true}]};
+  await page.goto(url);
+  assert(await el('#empty').isVisible());
+  assert.equal(await el('#apps button').count(),0);
+  assert.equal(requested.length,count);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('OK: AmneziaVPN-only VLESS page, QR, transports, scopes and HWID');
+}
 async function check(browser){
   const errors=[];
   const page=await browser.newPage({viewport:{width:414,height:1080},deviceScaleFactor:2,
@@ -93,6 +150,9 @@ async function check(browser){
   await button('Подтвердить в течение 2 минут');
   assert.match(await el('#screen').innerText(),/осталось 82 ГБ/);
   await button('⬅️ Назад');
+  await button('🔗 Выдать доступ');
+  await button('📥 Скачать из профиля');await button('⬅️ Назад');
+  assert.doesNotMatch(await chat(),/💬 Telegram|MTProxyL/);
   await button('🔗 Страница подключения');
   assert.match(await el('#screen').innerText(),/Что видит клиент/);
   const limited=await el('#sampleLink').evaluate(a=>a.href);
@@ -158,7 +218,17 @@ async function check(browser){
   await button('Проверить выбор · 1');
   await button('Подтвердить в течение 2 минут');
   assert.match(await el('#sampleLink').getAttribute('href'),/az=0&vpn=1/);
+  await button('⬅️ Назад');await button('⬅️ Назад');
+  await button('📱 Приложения');await button('VLESS');
+  for(const name of ['Happ и INCY','v2rayNG','sing-box','Скачивание JSON'])await button('✅ '+name);
+  await button('Сохранить');await button('Подтвердить в течение 2 минут');await button('⬅️ Назад');
+  assert.match(await chat(),/Выдать доступ/);
+  const amnezia=await el('#sampleLink').evaluate(a=>a.href);
+  assert.match(amnezia,/apps=amnezia$/);
   if(!menusOnly){
+    await page.goto(amnezia);await el('#device').selectOption('Android');
+    assert.deepEqual(await el('#apps button').allTextContents(),['AmneziaVPN']);
+    await page.goto('about:blank');
     await page.goto(limited);
     await el('#device').selectOption('Android');
     assert(await el('#incy').isHidden());
@@ -200,7 +270,11 @@ async function check(browser){
   await key('Home');
   await key('Enter');await key('Enter');
   assert.match(await el('#name').innerText(),/Anna/);
-  await key('9');await key('Enter');
+  await cli(10);await cli(2);
+  assert.match(await el('#items').innerText(),/AmneziaVPN/);
+  await key('Escape');await key('Escape');await cli(9);await cli(2);await key('Escape');
+  assert.match(await el('#name').innerText(),/Выдать доступ/);
+  await cli(1);
   assert.match(await el('#name').innerText(),/Страница подключения/);
   await cli(2);
   assert.match(await el('#items').innerText(),/✓\s+Anna · VLESS · AntiZapret/);
@@ -222,6 +296,7 @@ async function check(browser){
   await key('5');await key('Enter');await key('ArrowUp');await key('Enter');
   assert.match(await el('#hint').innerText(),/INCY подключён. Адрес страницы сохранён/);
   await key('Enter'); // CLI returns to the card, with its previous entry selected
+  await cli(1);
   assert.match(await el('#hint').innerText(),/VLESS и AWG в одной подписке/);
   assert.doesNotMatch(await el('#items').innerText(),/Подключить INCY/);
   await cli(2);await cli(6);await cli(8);await cli(1);
@@ -238,7 +313,7 @@ async function check(browser){
   assert.match(await el('#hint').innerText(),/Права ссылки расширятся/);
   await approveCli();await key('Escape');
   assert.match(await el('#hint').innerText(),/VLESS и AWG в одной подписке/);
-  await key('Escape');
+  await key('Escape');await key('Escape');
   await key('5');await key('Enter');
   await key('ArrowDown');await key('End');await key('Home');
   await key('5');await key('Enter');
@@ -254,20 +329,20 @@ async function check(browser){
   await key('3');await key('Enter');await key('2');await key('Enter');
   await key('ArrowUp');await key('Enter');
   assert.match(await el('#hint').innerText(),/Доступ открыт частично/);
-  await key('1');await key('2');await key('Enter');
+  await key('1');await key('3');await key('Enter');
   assert.match(await el('#name').innerText(),/Anna/);
-  await cli(9);await cli(2);
+  await cli(9);await cli(1);await cli(2);
   assert.doesNotMatch(await el('#items').innerText(),/Полный VPN|полный VPN/);
   await key('Escape');await cli(3);await approveCli();
   assert.match(await el('#hint').innerText(),/Ссылка отозвана/);
-  await cli(9);
+  await cli(9);await cli(1);
   assert.match(await el('#items').innerText(),/Создать страницу/);
   await cli(1);await cli(4);await cli(5);await approveCli();
   assert.match(await el('#hint').innerText(),/Демо · ссылки и QR не выдаются/);
-  await cli(0);await cli(9);
+  await cli(0);await cli(9);await cli(1);
   assert.match(await el('#hint').innerText(),/INCY · подписка VLESS/);
   assert.doesNotMatch(await el('#hint').innerText(),/AWG/);
-  await key('Escape');
+  await key('Escape');await key('Escape');
   await key('ArrowLeft');await key('Escape');
   assert.match(await el('#name').innerText(),/UTC · alpha/);
   await el('#reset').click();await cli(4);await cli(9);
@@ -363,5 +438,8 @@ async function check(browser){
 }
 (async()=>{
   const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking']});
-  try{await check(browser)}finally{await browser.close()}
+  try{
+    if(!menusOnly)await checkVlessAmnezia(browser);
+    if(!process.argv.includes('--amnezia-only'))await check(browser);
+  }finally{await browser.close()}
 })().catch(err=>{console.error(err);process.exitCode=1});

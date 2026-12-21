@@ -116,7 +116,7 @@ class Grants(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertIsNone(resolve(new))
-        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="3 1 3 1 0".split()):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="3 1 1 1 0".split()):
             ui.card_menu(self.root, self.id)
         self.assertIn("Страница подключения", out.getvalue())
         self.assertIn("Ссылка отозвана", out.getvalue())
@@ -134,20 +134,21 @@ class Grants(unittest.TestCase):
         # Back out of the editor once, reopen it, allow WG + downloads and create
         # a page without leaving the connection page menu.
         with (contextlib.redirect_stdout(io.StringIO()) as out,
-              patch("builtins.input", side_effect="2 1 0 1 1 2 3 1 0 1 1 2 1 0".split())):
+              patch("builtins.input", side_effect="1 1 0 1 1 2 3 1 0 1 1 2 1 0".split())):
             self.assertEqual(delivery.page(self.root, self.call("show")), "Страница сохранена.")
         address = self.call("link")["url"]
         token = address.rsplit("/", 1)[1]
         self.assertTrue(share.resolve(self.root, token, standalone=True))
         self.assertNotIn(token, out.getvalue())
         self.assertIn("Права выдачи сохранены", out.getvalue())
-        # The profile shortcut edits the same policy. Reopening it must use the
-        # new revision and return to the profile, not to the connection page.
+        # Administrative files no longer expose a second editor. The card's
+        # application menu can still restrict a previously published profile.
         card = self.call("show")
         with (contextlib.redirect_stdout(io.StringIO()) as out,
-              patch("builtins.input", side_effect="2 2 3 1 2 0 0".split())):
+              patch("builtins.input", side_effect="0 2 3 1".split())):
             files.profile(self.root, card, card["profiles"][0], "WG", "")
-        self.assertEqual(out.getvalue().count("Приложения на странице подключения"), 3)
+            self.assertEqual(delivery.applications(self.root, card), "Права выдачи сохранены.")
+        self.assertNotIn("Приложения на странице подключения", out.getvalue())
         self.assertNotIn("Карточка изменилась", out.getvalue())
         self.assertFalse(self.call("wg-policy", ref)["conf"])
         self.assertIsNone(share.resolve(self.root, token, standalone=True))

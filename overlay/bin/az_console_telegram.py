@@ -145,7 +145,7 @@ def role(root, uid, name, action):
     identity = name if name == f"Telegram ID {uid}" else f"{name} · ID {uid}"
     if not ui.approve(VERBS[action] + "?", [identity, impact[action],
                           "Работающий бот ненадолго остановится. Незавершённые диалоги сбросятся."]):
-        return
+        return False
     validate_role(root, plan)
     if root != Path("/") or os.geteuid():
         raise ValueError("Требуется локальная консоль root.")
@@ -157,6 +157,7 @@ def role(root, uid, name, action):
     if job.returncode:
         raise ValueError("Проверьте список прав, службу awg-bot и журнал az-hub-admin-change.")
     input("  Список обновлён. Enter  ·  Назад ")
+    return True
 
 
 def require_role(root, uid, expected, privileged=False):
@@ -257,8 +258,7 @@ def account(root, tasks, uid, expected, name):
             notifications(root, tasks, uid, expected, name)
         elif action in ("report", "personal"):
             delivery(root, tasks, uid, expected, action, name)
-        else:
-            role(root, uid, name, action)
+        elif role(root, uid, name, action):
             return
 
 
