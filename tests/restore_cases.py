@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -13,6 +14,7 @@ AZ = (ROOT / "overlay").exists()
 BIN = (ROOT / "overlay" if AZ else ROOT) / "bin"
 DEST = "/opt/antizapret-awg" if AZ else "/opt/awg3"
 CLI = "client-awg.sh" if AZ else "awg-client.sh"
+REGISTRY_MODULES = runpy.run_path(str(BIN / "az_paths.py"))["REGISTRY_MODULES"] if AZ else ()
 
 
 class Restore(unittest.TestCase):
@@ -48,7 +50,7 @@ class Restore(unittest.TestCase):
         if AZ:
             # --for-update captures the access services as well as file state.
             for name in ("az_kmod.py", "az_paths.py", "az_access.py", "az_job_limits.py",
-                         "az_clients.py", "az_identity.py", *(p.name for p in BIN.glob("az_registry_*.py"))):
+                         "az_clients.py", "az_identity.py", *REGISTRY_MODULES):
                 shutil.copyfile(BIN / name, self.d / name)
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
