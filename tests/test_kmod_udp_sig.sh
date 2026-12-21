@@ -36,7 +36,7 @@ ok()  { printf '  ✔ %s\n' "$1"; }
 bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=1; }
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-SRCF=patches/antizapret-awg-integration.sh
+SRCF=overlay/bin/az_awg_kernel.sh
 PATCHER=patches/kmod-udp-tunnel-sig.py
 
 WORK="$(mktemp -d)"

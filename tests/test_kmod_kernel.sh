@@ -30,7 +30,7 @@ ok()  { printf '  ✔ %s\n' "$1"; }
 bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=1; }
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-DOC=overlay/bin/awg-doctor.sh
+DOC=overlay/bin/awg-doctor-kernel.sh
 # Вырезаем ОБЕ функции: check_kmod зовёт kmod_generation, и без неё стенд
 # падал бы на «command not found», а не проверял поведение.
 FN="$(sed -n '/^check_kmod()/,/^}$/p' "$DOC")"

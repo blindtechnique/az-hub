@@ -1,9 +1,37 @@
 """Build the offline GitHub Pages example from the production connection template."""
+import json
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 src = ROOT / "vless"
 demo = ROOT / "docs" / "connect.html"
+
+
+def vless_catalogue():
+    """Run the server's own builders offline. Export labels only, never feed URLs."""
+    sys.path.insert(0, str(src))
+    import profiles
+    import subscription_links as links
+
+    user = dict(expires=0, token="sample", az="demo-az", vpn="demo-vpn")
+    config = dict(base="https://demo.invalid/az-hub", host="demo.invalid", sni="demo.invalid",
+                  port=24443, xhttp_port=24444, tls_port=443, fake="198.18.0.0/15",
+                  az="172.29.240.0/24", vpn="172.28.240.0/24", private="example",
+                  public="example", sid="sample", users={"Anna": user})
+    data = {"/sample": {}, links.mobile_path(config, user, "vpn"): {"target": "vpn"}}
+    profile = profiles.client(config, {"az": ""}, "az", [config["fake"]])
+    links.mobile_feed(config, profile, data)
+    links.ng_xhttp_feed(config, data)
+    links.app_groups(config, data)
+    links.connection_pages(config, data)
+    page = data["pages"][links.mobile_path(config, user, "page-both")]
+    rows = [row[:3] for row in page["choices"]]
+    rows.extend([app, kind, scope, [f[:2] for f in files]]
+                for app, kind, scope, _, files in page["combined"])
+    return json.dumps(rows, separators=(",", ":"))
+
+
 fixture = r"""
  const demoKeys=new Map()
  const page=(()=>{
@@ -11,51 +39,67 @@ fixture = r"""
  const num=(key,lo,hi,d)=>{const v=Number(input.get(key));return Number.isInteger(v)&&v>=lo&&v<=hi?v:d}
  const vpn=input.get('vpn')!=='0',az=!vpn||input.get('az')!=='0'
  const base='https://demo.invalid/az-hub/'
- const choices=[],combined=[],amneziaFiles={}
+ const choices=[],combined=[],amneziaFiles={},files={}
  const ticket=n=>n.toString(16).padStart(64,'0')
- for(const app of ['happ','v2rayng','singbox']){
-  for(const scope of [...(az?['az']:[]),...(vpn?['vpn']:[]),...(az&&vpn?['both']:[])]){
-   if(app==='singbox'&&scope!=='az')continue
-   const url=t=>base+[app,t,scope].join('-')
-   const kinds=app==='singbox'?['tcp']:['tcp','xhttp','tls']
-   const files=kinds.flatMap(t=>(scope==='both'?['az','vpn']:[scope]).map(m=>[t,m,url(t)+'-'+m+'.json']))
-   for(const t of kinds)choices.push([app,t,scope,app==='singbox'?'sing-box://import-remote-profile?url='+encodeURIComponent(url(t)):url(t),files.filter(f=>f[0]===t)])
-   if(kinds.length>1){
-     const groupFiles=app==='happ'?files.map(([kind,mode])=>{
-       const id=100+demoKeys.size*2
-       const file=ticket(id),key=ticket(id+1)
-       amneziaFiles[file]=key
-       demoKeys.set(base+key,'vpn://DEMO_ONLY_'+kind+'_'+mode)
-       return [kind,mode,file]
-     }):files
-     combined.push([app,'all',scope,url('all'),groupFiles])
+ let id=100
+ for(const [app,kind,scope,group] of /*@CATALOGUE@*/){
+   if((!az&&scope!=='vpn')||(!vpn&&scope!=='az'))continue
+   const name=[app,kind,scope].join('-'),url=base+name
+   if(!group){
+     choices.push([app,kind,scope,app==='singbox'?'sing-box://import-remote-profile?url='+encodeURIComponent(url):url])
+     const modes=scope==='both'?['az','vpn']:[scope]
+     files[name]=Object.fromEntries(modes.map(mode=>[mode,ticket(id++)]))
+     continue
    }
-  }
+   combined.push([app,kind,scope,url,group.map(([transport,mode])=>{
+     const file=ticket(id++)
+     if(app==='happ'){
+       const key=ticket(id++)
+       amneziaFiles[file]=key
+       demoKeys.set(base+key,'vpn://DEMO_ONLY_'+transport+'_'+mode)
+     }
+     return [transport,mode,file]
+   })])
  }
- const bundles=[{label:'VLESS',choices,combined,amneziaFiles}]
+ // The bot passes a snapshot of the granted modes, never a secret or a real URL.
+ // An unqualified visit to connect.html shows the full sample catalogue.
+ const catalogue=!input.has('vless')
+ const awg31=input.get('awg31')
+ const vless=input.get('vless')!=='0'||!['limited','full'].includes(awg31)
+ const bundles=vless?[{label:'VLESS',choices,combined,files,amneziaFiles}]:[]
  // Mirror the production grants. Router files need their own download tokens.
  const standard={mikrotik:ticket(2),'mikrotik-routes':ticket(3),openwrt:ticket(4),tplink:ticket(5)}
- if(az&&input.get('vless')!=='1'){
-   for(const [i,version] of ['3.1','2.0','1.5'].entries()){
+ const versions=catalogue?(az?['3.1','2.0','1.5']:[]):['limited','full'].includes(awg31)?['3.1']:[]
+ for(const [i,version] of versions.entries()){
      const prefix=base+'awg-'+version
-     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:'awg',routerWG:version,
-        keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},mode:'az',file:prefix+'.conf'}
+     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',
+        mode:'az',amnezia:{},variants:{}}
+     const limited=!catalogue&&awg31==='limited'
+     if(limited)bundle.qr=false
+     else Object.assign(bundle,{routerWG:version,keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},file:prefix+'.conf'})
      if(version==='3.1'){
        bundle.issued='default'
        bundle.variants={testa:prefix+'-quic.conf',testb:prefix+'-dns.conf',testc:prefix+'-random.conf'}
      }
+     for(const [j,preset] of ['',...Object.keys(bundle.variants)].entries()){
+       const key=ticket(40+i*10+j)
+       demoKeys.set(base+key,'vpn://DEMO_ONLY_awg'+version.replace('.','')+'_'+(preset||'default'))
+       bundle.amnezia[preset]=key
+       if(limited&&preset)bundle.variants[preset]=key
+     }
      bundles.push(bundle)
-   }
+ }
+ if(az&&catalogue){
    bundles.push({label:'WireGuard · AntiZapret',format:'wg',routerWG:'wg',keenetic:ticket(1),
      routers:standard,mode:'az',file:base+'wireguard.conf'})
    bundles.push({label:'OpenVPN · AntiZapret',format:'ovpn',keenetic:ticket(6),mode:'az',
      routers:{mikrotik:ticket(7),openwrt:ticket(8),tplink:ticket(9)},file:base+'sample.ovpn'})
  }
- if(vpn&&input.get('vless')!=='1')bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
+ if(vpn&&catalogue)bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
     routers:{mikrotik:ticket(30),openwrt:ticket(31),tplink:ticket(32)},file:base+'full.ovpn'})
- const mixed=bundles.some(bundle=>bundle.format==='awg')
- return {title:'AZ Hub',client:'Анна',support:base+'support',bundles,
-  incy:mixed?ticket(90):null,incyVless:mixed,
+ const incy=bundles.some(bundle=>['awg','am'].includes(bundle.format)&&bundle.file)
+ return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
+  incy:incy?ticket(90):null,incyVless:incy&&vless,
   account:{limit:input.get('quota')==='0'?0:num('quota',38,10000,100)*1024**3,used:38*1024**3,
     until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*num('days',1,36500,30)}}
  })()
@@ -76,8 +120,8 @@ fixture = r"""
  const fetch=async url=>({ok:true,text:async()=>demoKeys.get(url)||'AZ Hub · DEMO · '+el('bundle').value+' · '+el('variant').value})
 """
 banner = """<aside class="sample"><div><a href="index.html">← AZ Hub</a>
-<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо</b></div>
-Ссылки, ключи и QR в демо не дают доступа к VPN.</aside>
+<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.6.0 alpha</b></div>
+Ссылки, ключи и QR учебные. Файлы и приложения не открываются.</aside>
 <div id="demoNotice" role="status" hidden></div>
 <main>"""
 css = """
@@ -97,9 +141,10 @@ html = html.replace('</style>',css+'</style>').replace('<main>',banner)
 html = html.replace("location.href", "'https://demo.invalid/az-hub/'")
 html = html.replace('/*@QR@*/',(src / "lean-qr.js").read_text(encoding="utf-8"))
 html = html.replace(' const page=/*@PAGE@*/null',fixture).replace('az-page-', 'az-demo-')
+html = html.replace('/*@CATALOGUE@*/', vless_catalogue())
+assert "https://demo.invalid/" in html and "demo-az" not in html and "demo-vpn" not in html
 assert '/*@' not in html and 'return {title:' in html
 if __name__ == "__main__":
-    import sys
     if sys.argv[1:] == ["--check"]:
         if demo.read_text(encoding="utf-8") != html:
             raise SystemExit("Regenerate docs/connect.html with tests/render_connect_demo.py")

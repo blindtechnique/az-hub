@@ -22,7 +22,7 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 DOC=CONSISTENCY.md
-CHK=overlay/bin/awg-doctor.sh
+CHK=(overlay/bin/awg-doctor{,-endpoints,-profiles,-kernel}.sh)
 [ -f "$DOC" ] || { bad "нет $DOC" "модель не описана"; echo; exit 1; }
 
 # Таблица размечена комментариями — так её границы не зависят от вёрстки
@@ -34,7 +34,7 @@ table="$(sed -n '/CONSISTENCY-TABLE-START/,/CONSISTENCY-TABLE-END/p' "$DOC")"
 named="$(printf '%s\n' "$table" | awk -F'|' '/^\|/ {gsub(/[ `]/,"",$5); if ($5 ~ /^check_/) print $5}' | sort -u)"
 # Все проверки, объявленные в докторе.
 # Цифра в классе обязательна: без неё check_v3_stale режется на «check_v».
-defined="$(grep -oE '^check_[a-z0-9_]+' "$CHK" | sort -u)"
+defined="$(grep -hoE '^check_[a-z0-9_]+' "${CHK[@]}" | sort -u)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "1. Каждая проверка из таблицы существует и вызывается"
@@ -42,13 +42,13 @@ n=0
 for f in $named; do
     n=$((n + 1))
     if ! printf '%s\n' "$defined" | grep -qx "$f"; then
-        bad "$f названа в $DOC, но её нет в $CHK" "документ описывает несуществующее"
+        bad "$f названа в $DOC, но её нет в ${CHK[*]}" "документ описывает несуществующее"
         continue
     fi
     # Вызов, а не только объявление: проверка, которую не зовут, ничего не даёт.
     # Вызов может идти и без аргументов (check_marks, check_endpoint) —
     # тогда за именем сразу конец строки.
-    if grep -qE "^ *$f( |\"|$)" "$CHK"; then
+    if grep -qE "^ *$f( |\"|$)" "${CHK[@]}"; then
         ok "$f есть и вызывается"
     else
         bad "$f объявлена, но нигде не вызывается" "в документе она числится работающей"
@@ -72,7 +72,7 @@ for f in $defined; do
     if printf '%s\n' "$named" | grep -qx "$f"; then
         ok "$f описана"
     else
-        bad "$f есть в $CHK, но её нет в таблице $DOC" \
+        bad "$f есть в ${CHK[*]}, но её нет в таблице $DOC" \
             "модель описывает меньше, чем проверяет код — документ устарел"
     fi
 done

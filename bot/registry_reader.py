@@ -1,5 +1,8 @@
 """Socket clients for registry reads and confirmed changes in isolated mode. No local CLI fallback."""
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 import errno
 import threading
 import time
@@ -10,6 +13,10 @@ import os
 import secrets
 import socket
 import struct
+from typing import TYPE_CHECKING, Any, TypeVar, TypedDict
+
+if TYPE_CHECKING:
+    from aiogram.types import InlineKeyboardMarkup
 
 import bot_jobs
 
@@ -26,15 +33,28 @@ CARD_READ_TIMEOUT = 2.5  # Includes service activation, inventory and the 1.5s X
 _read_slots = threading.BoundedSemaphore(6)
 
 
-_context: ContextVar[dict] = ContextVar("registry_features", default={})
-_delivery: ContextVar[dict | None] = ContextVar("delivery_scope", default=None)
+# The workers validate operation-specific JSON. Keep the envelopes separate
+# from the per-update grant and the opaque, single-use VLESS confirmations.
+Payload = dict[str, Any]
+Presence = tuple[bool | None, list[Payload]]
+Buttons = list[list[tuple[str, str]]]
+Reply = TypeVar("Reply")
+
+
+class DeliveryScope(TypedDict, total=False):
+    actor: int
+    grant: str
+
+
+_context: ContextVar[Payload] = ContextVar("registry_features", default={})
+_delivery: ContextVar[DeliveryScope | None] = ContextVar("delivery_scope", default=None)
 
 
 _actor: ContextVar[int | None] = ContextVar("registry_actor", default=None)
 
 
 @contextmanager
-def reading_as(uid):
+def reading_as(uid: int) -> Iterator[None]:
     """Bind reads (including work in asyncio.to_thread) to the current administrator."""
     if type(uid) is not int or not 0 < uid < 2**52:
         raise PermissionError
@@ -45,19 +65,19 @@ def reading_as(uid):
         _actor.reset(token)
 
 
-def isolated():
+def isolated() -> bool:
     return os.environ.get("AZ_HUB_BOT_ISOLATED") == "1"
 
 
-def enabled():
+def enabled() -> bool:
     return isolated() or os.environ.get("AZ_HUB_BOT_READER") == "1"
 
 
-def features():
+def features() -> Payload:
     return _context.get()
 
 
-def refresh_roles(roster):
+def refresh_roles(roster: Payload) -> None:
     # The same callback redraws the list after a successful change.
     _context.set(dict(features(), role_owner=roster["owner"],
                       delegates=[x for x in roster["managers"] if x != roster["owner"]]))
@@ -67,7 +87,7 @@ class Restricted(Exception):
     """No direct privileged fallback in the isolated service."""
 
 
-def needs_worker(action):
+def needs_worker(action: str) -> bool:
     if action in ("azcfg:menu", "azcfg:openvpn", "azcfg:patch", "azcfg:dco",
                   "obf:show", "obf:show:3", "parallel31:show"):
         return False
@@ -78,7 +98,7 @@ def needs_worker(action):
     ))
 
 
-async def middleware(handler, event, data):
+async def middleware(handler: Callable[[Any, Payload], Awaitable[Any]], event: Any, data: Payload) -> Any:
     from bot_keyboard import kb, back
     message = getattr(event, "message", None) or event
     try:
@@ -103,7 +123,7 @@ async def middleware(handler, event, data):
         return await message.answer(text, reply_markup=kb([back()]))
 
 
-def report(*args):
+def report(*args: str) -> str:
     if args == ("server",):
         return fetch("overview")["text"]
     if len(args) != 3 or args[0] != "client":
@@ -119,7 +139,7 @@ def report(*args):
     raise ValueError
 
 
-def fetch(op, key=""):
+def fetch(op: str, key: str = "") -> Payload:
     if op in ("list", "features", "vless", "overview", "versions") and not key:
         request = {"op": op}
     elif op in ("show", "profile") and key:
@@ -132,17 +152,21 @@ def fetch(op, key=""):
     deadline = time.monotonic() + (CARD_READ_TIMEOUT if op == "show" else 2)
     if not _read_slots.acquire(timeout=2):
         raise TimeoutError("Служба чтения занята")
+
+    def read_once() -> Payload:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Служба чтения занята")
+        return exchange(SOCKET, dict(request, actor=actor), remaining)
+
     try:
-        for attempt in range(2):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Служба чтения занята")
-            try:
-                return exchange(SOCKET, dict(request, actor=actor), remaining)
-            except OSError as exc:
-                if attempt or exc.errno not in (errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN):
-                    raise
-                time.sleep(0.05)
+        try:
+            return read_once()
+        except OSError as exc:
+            if exc.errno not in (errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN):
+                raise
+            time.sleep(0.05)
+        return read_once()
     finally:
         _read_slots.release()
 
@@ -150,7 +174,8 @@ def fetch(op, key=""):
 COMPONENT_SOCKET = "/run/az-hub-bot-ipc/components.sock"
 
 
-def component(actor, op, **params):
+def component(actor: int, op: str, **params: Any) -> Payload:
+    request: Payload
     if op == "plan":
         request = dict(op=op, kind=params["kind"], value=params["value"])
     elif op == "start":
@@ -188,7 +213,8 @@ PAGE_OPS = {"options", "link", "share", "share-keep", "unshare", "wg-policy", "d
 _pending: dict[int, tuple[str, tuple[str, str, str], str]] = {}
 
 
-async def guard_delivery(make_request, bot, method):
+async def guard_delivery(make_request: Callable[[Any, Any], Awaitable[Reply]],
+                         bot: Any, method: Any) -> Reply:
     """Stop multipart sends when the ACL changes even if the UI has a stale admin list."""
     scope = _delivery.get()
     if scope and method.__api_method__ in ("sendMessage", "sendDocument", "sendPhoto"):
@@ -206,7 +232,7 @@ async def guard_delivery(make_request, bot, method):
     return await make_request(bot, method)
 
 
-def deliver(actor, op, key="", arg="", confirm=""):
+def deliver(actor: int, op: str, key: str = "", arg: str = "", confirm: str = "") -> Payload:
     try:
         result = exchange(DELIVERY_SOCKET, dict(actor=actor, op=op, key=key, arg=arg, confirm=confirm), 95)
     except (OSError, ValueError):
@@ -216,7 +242,7 @@ def deliver(actor, op, key="", arg="", confirm=""):
     if "payload" in result and result.get("grant"):
         scope = _delivery.get()
         if scope is not None:
-            scope.update(actor=actor, grant=result["grant"])
+            scope.update({"actor": actor, "grant": result["grant"]})
         result = result["payload"]
     if not result or result.get("error") or (confirm and op != "appearance" and result.get("saved") is not True):
         if confirm:
@@ -225,11 +251,11 @@ def deliver(actor, op, key="", arg="", confirm=""):
     return result
 
 
-def cancel_vless(actor):
+def cancel_vless(actor: int) -> None:
     _pending.pop(actor, None)
 
 
-async def vless_delivery(actor, args):
+async def vless_delivery(actor: int, args: Sequence[str]) -> Payload | str:
     op = args[0]
     try:
         if op in ("export", "subscriptions"):
@@ -258,7 +284,7 @@ async def vless_delivery(actor, args):
     raise Restricted()
 
 
-def change_profile(actor, op, key, arg, confirm):
+def change_profile(actor: int, op: str, key: str, arg: str, confirm: str) -> Payload:
     request = dict(actor=actor, op=op, key=key, arg=arg, confirm=confirm)
     try:
         result = exchange(PROFILES_SOCKET, request, 890 if confirm else 20)
@@ -274,7 +300,7 @@ def change_profile(actor, op, key, arg, confirm):
     return result
 
 
-def change_limits(actor, op, key, arg, confirm):
+def change_limits(actor: int, op: str, key: str, arg: str, confirm: str) -> Payload:
     # Never cache, retry or coalesce a plan or its confirmation.
     request = dict(actor=actor, op=op, key=key, arg=arg, confirm=confirm)
     try:
@@ -291,7 +317,7 @@ def change_limits(actor, op, key, arg, confirm):
     return result
 
 
-def exchange(path, request, timeout):
+def exchange(path: str, request: Mapping[str, object], timeout: float) -> Payload:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout)
         conn.connect(path)
@@ -316,16 +342,16 @@ def exchange(path, request, timeout):
         return result
 
 
-async def snapshot(op, key=""):
+async def snapshot(op: str, key: str = "") -> Payload:
     return await bot_jobs.shared_read(asyncio.to_thread, fetch, op, key, actor=_actor.get())
 
 
-async def browse(page=0, query="", parent=""):
+async def browse(page: int = 0, query: str = "", parent: str = "") -> tuple[str, InlineKeyboardMarkup]:
     data = await snapshot("list")
     return hub_list(data, page=page, query=query, parent=parent)
 
 
-async def profile(service, name):
+async def profile(service: str, name: str) -> Payload:
     """Resolve legacy detail buttons without passing arbitrary names to the service."""
     inventory = await snapshot("list")
     matches = [(c["id"], p["ref"]) for c in inventory["clients"] for p in c["profiles"]
@@ -339,9 +365,9 @@ async def profile(service, name):
     return detail["traffic"][ref]
 
 
-async def vless_online(name):
+async def vless_online(name: str) -> Payload:
     info = await profile("vless", name)
-    data = dict(online=info.get("online"), addresses=[], total=info.get("address_count", 0))
+    data: Payload = dict(online=info.get("online"), addresses=[], total=info.get("address_count", 0))
     for item in info["recent"]:
         provider, _, city = item.get("location", "").partition(" · ")
         row = dict(ip=item["ip"], provider=provider, city=city, seen=item.get("seen", 0))
@@ -352,7 +378,7 @@ async def vless_online(name):
     return data
 
 
-async def indicators(card):
+async def indicators(card: Payload) -> dict[str, Payload]:
     """One read per card, including all devices. Never probe locally on failure."""
     try:
         data = await asyncio.wait_for(snapshot("show", card["id"]), timeout=CARD_READ_TIMEOUT)
@@ -361,19 +387,19 @@ async def indicators(card):
         return {}
 
 
-def status(row, history, indicators):
+def status(row: Payload, history: Payload, indicators: Mapping[str, Payload]) -> Presence:
     info = indicators.get(row["ref"][:20])
     if info is None:
         return None, [dict(a, live=False) for a in history.get("recent", [])]
     return info.get("online"), info.get("recent", [])
 
 
-async def device_presence(row, info):
+async def device_presence(row: Payload, info: Payload) -> Presence:
     # Both values come from the same projected show response.
     return info.get("online"), info.get("recent", [])
 
 
-async def card(key, *, page_available=False, view="card"):
+async def card(key: str, *, page_available: bool = False, view: str = "card") -> tuple[str, Buttons]:
     data = await snapshot("show", key)
     statuses = [status(p, {}, data["traffic"]) for p in data["profiles"]]
     return render_card(data, statuses, page_available=page_available, view=view,

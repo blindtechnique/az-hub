@@ -412,9 +412,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        sys.stdout.flush()
     except BrokenPipeError:
-        try:
-            sys.stdout.close()
-        except Exception:
-            pass
+        # Закрытие stdout повторило бы запись в уже закрытый канал.
         os._exit(0)

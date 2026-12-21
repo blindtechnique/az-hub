@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
+from functools import partial
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "obfuscation"))
@@ -191,10 +192,11 @@ def deploy(stack, dest, bindir):
     # or replacement of the running Go executable.
     names = [
         "az_paths.py", "az_state_readers.py", "awg_archive.py", "awg_rollback.py", "az_kmod.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
-        "awg-doctor.sh",
+        *az_paths.DOCTOR_MODULES, "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
+        *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES,
         "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py", "az_clients.py", "az_share.py", "az_incy.py", "az_router.py",
         "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",
@@ -426,7 +428,7 @@ def configure_ports(args, etc=ETC, dest=DEST):
                 replace(stack, env, replace_number(env.read_bytes(), b"PORT", previous, new))
             fields[key + "_PORT"] = new
             client_endpoints.rewrite_clients(files, dest, stack, replace,
-                                             lambda data: client_endpoints.change_endpoint(data, port=new))
+                                             partial(client_endpoints.change_endpoint, port=new))
         replace(stack, services, merge_state(services.read_text(), fields).encode())
         refresh_client_tools(dest, stack)
         refresh_bot_code(dest, stack)
@@ -458,7 +460,7 @@ def refresh_client_tools(dest, stack):
         if path.exists() or path.is_symlink():
             protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
-    for name in ("az_paths.py", "az_state_readers.py", "client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
+    for name in ("az_paths.py", "az_state_readers.py", "client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", *az_paths.DOCTOR_MODULES, "awg-doctor.sh",
                  "awg-doctor-deep.py", "awg-doctor-vless.py", "awg3-uapi.py", "client_testa.py"):
         source = ROOT / "bin" / name
         target = dest / name

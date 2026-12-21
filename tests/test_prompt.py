@@ -32,7 +32,7 @@ class Prompt(unittest.TestCase):
         saved = termios.tcgetattr(slave)
         saved[0] &= ~0x4000  # Linux IUTF8
         termios.tcsetattr(slave, termios.TCSANOW, saved)
-        snippet = (ROOT / "install.sh").read_text()
+        snippet = (ROOT / "overlay/bin/az_install_wizard.sh").read_text()
         snippet = snippet[snippet.index("has_tty() {"):snippet.index("ask_valid() {")]
         command = ('if ask_yn "Вопрос?" n; then echo yes; else echo no; fi'
                    if confirm else 'read_choice item 3 || exit 2; echo "$item"')
@@ -52,7 +52,7 @@ class Prompt(unittest.TestCase):
                     proc.kill()
 
     def test_component_menu_keeps_numbers_and_terminal(self):
-        text = (ROOT / "install.sh").read_text()
+        text = (ROOT / "overlay/bin/az_install_menu.sh").read_text()
         menu = text[text.index("installer_menu() {"):].split("\n}", 1)[0] + "\n}"
         script = ('REPO_DIR=$PWD\n' + menu +
                   '\ninstaller_menu answer_id 3 "Установка" "Тест" 1:AWG 3:Оба 4:VLESS 6:HTTPS 12:Страница || exit 2\n'

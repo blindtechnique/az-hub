@@ -19,7 +19,7 @@ import subscription_port as https
 SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC.parent / "overlay/bin"))
 import host_guard
-import az_paths
+from management import az_paths
 import az_prompt
 import az_install_report as report
 APP = Path("/opt/az-hub-page")
@@ -127,7 +127,7 @@ def files(policy):
         if name in page_style.SITES and (APP/name).exists() and page_style.HOME.is_file() and page_style.read()["site"] == name:
             continue
         result[APP/name] = ((SRC/name).read_bytes(), 0o644)
-    shared = ("az_paths.py", "az_identity.py", "az_clients.py", "az_access.py", "az_quota.py",
+    shared = ("az_paths.py", "az_identity.py", *az_paths.REGISTRY_MODULES, "az_clients.py", "az_access.py", "az_quota.py",
               "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_incy.py", "az_router.py")
     for name in (*shared, "client_testa.py", "awg-export.py"):
         data = (SRC.parent/"overlay/bin"/name).read_bytes()

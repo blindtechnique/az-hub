@@ -2,10 +2,12 @@
 import asyncio
 import json
 import html
+import logging
 import secrets
 import subprocess
 import time
 
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 import bot_jobs
 from bot_keyboard import back, kb
 from message_format import heading
@@ -149,19 +151,29 @@ async def enter_name(m, state, *, bot, is_admin, name_re, services, create_profi
     data = await state.get_data()
     await state.clear()
     mid = data.get("_mid")
+    logger = logging.getLogger(__name__)
     try:
         await m.delete()                     # убрать введённое имя — меньше сообщений
-    except Exception:  # noqa: BLE001
-        pass
+    except (TelegramAPIError, OSError):
+        logger.debug("Telegram не подтвердил удаление сообщения с именем")
+    except Exception as exc:
+        logger.warning("Ошибка удаления сообщения с именем (%s)", type(exc).__name__)
 
     async def upd(text, markup=None):        # редактируем исходное сообщение диалога
         if mid:
             try:
                 return await bot.edit_message_text(text, m.chat.id, mid,
                                                    parse_mode="HTML", reply_markup=markup)
-            except Exception:  # noqa: BLE001
-                pass
-        await m.answer(text, parse_mode="HTML", reply_markup=markup)
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.debug("Исходное сообщение диалога нельзя изменить")
+            except (TelegramAPIError, OSError):
+                logger.debug("Telegram не подтвердил изменение сообщения диалога")
+            except Exception as exc:
+                logger.warning("Ошибка изменения сообщения диалога (%s)", type(exc).__name__)
+        if is_admin(m.chat.id):
+            await m.answer(text, parse_mode="HTML", reply_markup=markup)
 
     kind = data.get("kind")
     duration, preset = "", "default"

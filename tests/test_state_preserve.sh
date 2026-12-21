@@ -36,7 +36,7 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 # Run the real collector and Python planner, redirect only the host probes.
-CC="$(sed -n '/^install_plan()/,/^}$/p;/^pending_choices()/,/^}$/p;/^collect_choices()/,/^}$/p;/^publish_choices()/,/^}$/p' install.sh)"
+CC="$(sed -n '/^install_plan()/,/^}$/p;/^pending_choices()/,/^}$/p;/^collect_choices()/,/^}$/p;/^publish_choices()/,/^}$/p' overlay/bin/az_install_wizard.sh)"
 CC="${CC//\/run\/az-hub-install./$WORK/az-hub-install.}"
 [ -n "$CC" ] || exit 1
 

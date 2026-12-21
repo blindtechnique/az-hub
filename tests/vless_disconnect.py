@@ -244,7 +244,7 @@ def main(tmp, stack):
     legacy = os.getenv("AZ_TEST_LEGACY") == "1"
     channels = {k:datagram(v) for k,v in proxies.items()}
     for reason in (("profile",) if legacy else ("vpn", "az", "pause", "deadline", "profile", "quota")):
-        def denied(k):
+        def denied(k, reason=reason):
             return k[0] == "alice" and (reason not in p.MODES or k[2] == reason)
 
         with contextlib.ExitStack() as held:

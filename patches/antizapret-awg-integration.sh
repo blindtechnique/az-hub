@@ -161,264 +161,11 @@ pick_random_port() {  # pick_random_port [исключить...] — свобо�
 
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
-# ── 1. amneziawg ─────────────────────────────────────────────────────────────
-# Короткая ревизия из версии пакета Launchpad. Отдельной функцией — чтобы её
-# можно было прогнать на стенде: версии PPA выглядят как
-# «1.0.0-0~202609140848+4569c4c~ubuntu26.04.1», и ревизия сидит между первым
-# «+» и следующим «~». Форма проверена на всех сборках, которые PPA отдавал на
-# 05.11.2026, включая обе ветки нумерации (amneziawg и amneziawg-linux-kmod).
-# Многострочной она сделана сознательно: стенды режут функции по
-# `sed -n '/^имя()/,/^}$/p'`, и однострочную такой шаблон не захватит.
-kmod_pkg_rev() {  # kmod_pkg_rev <версия пакета> → короткая ревизия или ?
-    local v="${1:-}" s
-    case "$v" in
-        *+*~*) s="${v#*+}"; s="${s%%\~*}" ;;
-        *)     s="?" ;;
-    esac
-    printf '%s' "$s"
-}
-
-# Патч совместимости для ПАКЕТНОГО модуля. Апстрим выбирает форму вызова
-# setup_udp_tunnel_sock по НОМЕРУ версии ядра, а Ubuntu внесла новую сигнатуру
-# бэкпортом в 7.0.0-38 и в HWE-ядро 24.04, номер не тронув: сборка падает на
-# «incompatible pointer type» — upstream issue #259. Ровно это положило боевой
-# сервер: модуль не пересобрался после обновления ядра, оба юнита слоя 2.0
-# ушли в failed, 62 клиента остались без связи.
-#
-# Правим то дерево, из которого DKMS пересобирает модуль при каждом новом
-# ядре: /usr/src/amneziawg-*. Решение о форме при этом НЕ вшивается — патч
-# кладёт в Kbuild способ его получить, и заголовки читаются на каждой сборке.
-# Вшитый сегодня ответ после обновления ядра стал бы ложью.
-#
-# DKMS also patches each fresh build tree via /etc/dkms/amneziawg.conf.
-# This covers replacement of /usr/src on subsequent package upgrades.
-patch_kmod_src() {
-    local d n=0
-    [ -f "$SIGPATCH" ] || {
-        err "нет $SIGPATCH — патч совместимости не наложен"
-        err "На ядрах с бэкпортом сигнатуры модуль не соберётся: upstream #259."
-        return 1; }
-    # Глоб, а не `ls … | head -1`: под pipefail такая труба отдаёт 141, потому
-    # что head выходит первым и ls получает SIGPIPE. Класс уже ловили здесь же.
-    for d in /usr/src/amneziawg-*; do
-        [ -d "$d" ] && [ -f "$d/compat/compat.h" ] || continue
-        if python3 "$SIGPATCH" "$d"; then
-            n=$((n + 1))
-        else
-            err "патч совместимости не лёг на $d"
-            err "Скорее всего апстрим переписал блок в compat/compat.h: патч надо"
-            err "привести в соответствие, а не обходить. См. upstream #259 и PR #218."
-            return 1
-        fi
-    done
-    if [ "$n" = 0 ]; then
-        log "исходников модуля в /usr/src нет — патчить нечего"
-    else
-        log "патч совместимости наложен, деревьев: $n"
-    fi
-    return 0
-}
-
-# Пересборка пакетного модуля — ТОЛЬКО когда он не загружается. Если modprobe
-# прошёл, трогать нечего: патч уже лежит и сработает при следующем обновлении
-# ядра, а лишняя пересборка гасила бы живые интерфейсы на ровном месте.
-#
-# Порядок здесь проще, чем в awg3, и вот почему. Сюда попадают лишь когда
-# modprobe НЕ прошёл, то есть модуля в памяти нет и интерфейсы слоя 2.0 всё
-# равно не подняты — им нужен этот самый модуль. Значит гасить нечего, и
-# рассинхрон «новый .ko на диске, старый в памяти», от которого awg зависает
-# намертво, здесь невозможен.
-rebuild_kmod() {
-    local d ver="" kr; kr="$(uname -r)"
-    for d in /usr/src/amneziawg-*; do
-        [ -d "$d" ] || continue
-        ver="${d##*/amneziawg-}"
-        break
-    done
-    [ -n "$ver" ] || { err "в /usr/src нет исходников amneziawg — пересобирать нечем"; return 1; }
-    command -v dkms >/dev/null 2>&1 || { err "нет dkms — пересобрать модуль нечем"; return 1; }
-    log "пересборка модуля amneziawg/$ver под ядро $kr…"
-    dkms build -m amneziawg -v "$ver" -k "$kr" || return 1
-    dkms install -m amneziawg -v "$ver" -k "$kr" --force || return 1
-    depmod -a || true
-    modprobe amneziawg 2>/dev/null
-}
-
-kernel_flavour() {
-    # Ubuntu 6.8.0-90-generic, Debian 6.12.57+deb13-cloud-amd64.
-    printf '%s\n' "$1" | sed -E 's/^[^-]+-([0-9]+-)?//'
-}
-
-header_packages() {
-    local os="$1" kernel="$2" flavour arch
-    flavour="$(kernel_flavour "$kernel")"
-    arch="$(dpkg --print-architecture)"
-    { dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Depends}\n' 'linux-image-*' 2>/dev/null || true; } |
-        python3 -IB "$OVERLAY/bin/az_install_checks.py" headers "$os" "$kernel" "$flavour" "$arch"
-}
-
-ensure_headers() {
-    local os="$1" kernel meta packages
-    kernel="$(uname -r)"
-    if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
-        apt-get install -y "linux-headers-$kernel" || {
-            err "Не установлены заголовки работающего ядра $kernel"
-            kernel_warning=1
-        }
-    fi
-    packages="$(header_packages "$os" "$kernel")" || packages=""
-    if [ -z "$packages" ]; then
-        err "Не определена линия заголовков для $kernel. Проверь DKMS до перезагрузки."
-        kernel_warning=1
-        return
-    fi
-    while read -r meta; do
-        if [ "$(dpkg-query -W -f='${db:Status-Status}' "$meta" 2>/dev/null || true)" != installed ]; then
-            apt-get install -y "$meta" || {
-                err "Не установлен $meta. При смене ядра модуль может не собраться."
-                kernel_warning=1
-            }
-        fi
-    done <<< "$packages"
-}
-
-check_next_kernel() {
-    local running image next
-    running="$(uname -r)"
-    for image in /boot/vmlinuz-*; do
-        [ -f "$image" ] || continue
-        next="${image#/boot/vmlinuz-}"
-        [ "$(kernel_flavour "$next")" = "$(kernel_flavour "$running")" ] || continue
-        dpkg --compare-versions "$next" gt "$running" || continue
-        if [ ! -f "/lib/modules/$next/build/Makefile" ]; then
-            apt-get install -y "linux-headers-$next" || err "Не установлены заголовки $next"
-        fi
-        if [ ! -f "/lib/modules/$next/build/Makefile" ] || ! python3 -IB "$OVERLAY/bin/az_kmod.py" --prepare "$next"; then
-            err "Не перезагружай сервер в $next до проверки заголовков и сборки amneziawg (dkms status)."
-            kernel_warning=1
-        fi
-    done
-}
-
-kernel_warning=0
-audit_kernel() {
-    local os_id
-    os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
-    export NEEDRESTART_MODE=l
-    python3 -IB "$OVERLAY/bin/az_kmod.py" --install || return 1
-    ensure_headers "$os_id"
-    check_next_kernel
-    if [ "$kernel_warning" = 1 ]; then
-        err "Перед перезагрузкой проверьте dkms status и заголовки нового ядра."
-    fi
-}
-
-record_kmod_version() {
-    local kpkg="" ksha=""
-    local pkg
-    # amneziawg is a metapackage. Its revision can belong to the tools.
-    for pkg in amneziawg-dkms amneziawg-linux-kmod; do
-        kpkg="$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$pkg" 2>/dev/null || true)"
-        if [[ "$kpkg" == installed\ * ]]; then
-            kpkg="${kpkg#installed }"
-            break
-        fi
-        kpkg=""
-    done
-    ksha="$(kmod_pkg_rev "$kpkg")"
-    if [ -n "$kpkg" ]; then
-        log "amneziawg установлен; модуль из PPA: $kpkg (ревизия $ksha)"
-        install -d -m 0755 "$SRC" 2>/dev/null || true
-        printf '%s\t%s\t%s\n' "$kpkg" "$ksha" "$(uname -r)" \
-            > "$AWG_KMOD_STAMP" 2>/dev/null || true
-        if [ "$ksha" != "$AWG_KMOD_EXPECT" ]; then
-            err "Ревизия AWG из PPA ($ksha) отличается от проверенной ($AWG_KMOD_EXPECT)."
-            err "После установки проверьте dkms status и awg-doctor --deep, затем подключитесь со старым профилем."
-        fi
-    else
-        log "amneziawg установлен (версию пакета определить не удалось)"
-    fi
-}
-
 install_qr() {
     # Use the signed distribution packages for the system CLI, including AWG 3.1 alone.
     if /usr/bin/python3 -I -c 'import segno' 2>/dev/null; then return 0; fi
     if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove --no-upgrade python3-segno; then
         err "Для QR в консоли нужен пакет python3-segno. Выдача файлов доступна."
-    fi
-}
-
-install_awg() {
-    python3 "$SIGPATCH" --install-dkms || return 1
-    if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
-        log "amneziawg уже установлен"; record_kmod_version; return
-    fi
-    export DEBIAN_FRONTEND=noninteractive
-    local os_id="ubuntu"
-    [ -r /etc/os-release ] && os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
-    apt-get update -y
-    apt-get install -y ca-certificates curl gnupg2 dkms build-essential \
-        python3-venv || true
-    # kernel headers: имена различаются (Debian cloud vs обычные ядра)
-    ensure_headers "$os_id"
-
-    if [ "$os_id" = "ubuntu" ]; then
-        log "Установка amneziawg (Ubuntu PPA + DKMS)…"
-        apt-get install -y software-properties-common python3-launchpadlib
-        add-apt-repository -y ppa:amnezia/ppa
-        apt-get update -y
-        apt-get install -y amneziawg
-    else
-        # Debian и прочие не-Ubuntu: PPA недоступны. Добавляем репозиторий Amnezia
-        # вручную (deb822, Suites: focal — DKMS-исходники дистро-независимы). Ключ с
-        # keyserver.ubuntu.com. Метод по гайду mk16.de (проверен на Debian 13).
-        log "Установка amneziawg (Debian: ручной репозиторий Amnezia + DKMS)…"
-        install -d -m 0755 /usr/share/keyrings
-        # ВАЖНО: на Debian 13 верификатор sqv работает от пользователя _apt и
-        # не может прочитать keyring, созданный с прежним umask (600) → ошибка
-        # "Permission denied (os error 13)". Пишем во временный файл и ставим 0644.
-        umask 022
-        curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x75C9DD72C799870E310542E24166F2C257290828" \
-            | gpg --dearmor > /usr/share/keyrings/amnezia.gpg.tmp
-        install -m 0644 /usr/share/keyrings/amnezia.gpg.tmp /usr/share/keyrings/amnezia.gpg
-        rm -f /usr/share/keyrings/amnezia.gpg.tmp
-        chmod 0644 /usr/share/keyrings/amnezia.gpg
-        cat > /etc/apt/sources.list.d/amnezia.sources <<'EOF'
-Types: deb
-URIs: https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu
-Suites: focal
-Components: main
-Signed-By: /usr/share/keyrings/amnezia.gpg
-EOF
-        apt-get update -y
-        apt-get install -y amneziawg amneziawg-tools
-    fi
-
-    # Патч накладываем ДО проверки загрузки и независимо от её исхода: он нужен
-    # не сегодняшней сборке, а завтрашней — той, которую DKMS сделает сам после
-    # обновления ядра. Отказ патча НЕ валит установку: модуль может работать
-    # уже сейчас, и ломать рабочую интеграцию из-за будущей беды неправильно.
-    # Но и молчать нельзя — последствие названо вслух.
-    patch_kmod_src || err "патч не наложен: следующее обновление ядра может положить слой 2.0"
-
-    if command -v awg >/dev/null 2>&1 && modprobe amneziawg 2>/dev/null; then
-        record_kmod_version
-    else
-        # Модуль не загрузился — но дерево уже пропатчено, и самая частая
-        # причина отказа на сегодня это ровно та сигнатура (upstream #259,
-        # Ubuntu 7.0.0-38 и HWE-24.04). Поэтому одна попытка пересборки, и
-        # только теперь: до патча она повторила бы тот же отказ.
-        if rebuild_kmod; then
-            record_kmod_version
-            log "модуль amneziawg собран и загружен после патча совместимости"
-        else
-            err "Модуль amneziawg не загрузился, и пересборка не помогла."
-            err "На свежих ядрах Debian сборка DKMS может падать (upstream #143);"
-            err "на ядрах Ubuntu с бэкпортом сигнатуры setup_udp_tunnel_sock —"
-            err "см. upstream #259. Проверь:"
-            err "    dkms status ; cat /var/lib/dkms/amneziawg/*/build/make.log"
-            err "Рекомендуемая платформа — Ubuntu 24.04 (протестирована)."
-        fi
     fi
 }
 
@@ -530,6 +277,15 @@ for rel in json.load(sys.stdin):
 }
 
 # ── 2. overlay ───────────────────────────────────────────────────────────────
+# При ошибке на одном источнике cp продолжает копировать остальные файлы.
+# Проверяем модули до замены прежних точек входа и до установки пакетов.
+OVERLAY_MODULES=(
+    "$OVERLAY/bin/az_registry_store.py" "$OVERLAY/bin/az_registry_inventory.py" "$OVERLAY/bin/az_registry_cards.py"
+    "$OVERLAY/bin/az_registry_devices.py" "$OVERLAY/bin/az_registry_traffic.py"
+    "$OVERLAY/bin/awg_stats_wg.py" "$OVERLAY/bin/awg_stats_ovpn.py" "$OVERLAY/bin/awg_stats_vless.py" "$OVERLAY/bin/awg_stats_views.py"
+    "$OVERLAY/bin/awg-doctor-endpoints.sh" "$OVERLAY/bin/awg-doctor-profiles.sh" "$OVERLAY/bin/awg-doctor-kernel.sh"
+)
+
 deploy_overlay() {
     python3 -B "$OVERLAY/bin/host_guard.py" dropins || return 1
     log "Развёртывание overlay в $DEST"
@@ -552,6 +308,7 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-export.py" "$OVERLAY/bin/client-awg.sh" "$OVERLAY/bin/client_testa.py" \
        "$OVERLAY/bin/awg-backup.sh" "$OVERLAY/bin/awg-reintegrate.sh" \
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" "$OVERLAY/bin/az_base_update.py" \
+       "${OVERLAY_MODULES[@]}" \
        "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_paths.py" "$OVERLAY/bin/az_state_readers.py" "$OVERLAY/bin/az_identity.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" "$OVERLAY/bin/az_incy.py" "$OVERLAY/bin/az_router.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
@@ -852,69 +609,6 @@ EOF
     rm -f "$SERVICES.new"
 }
 
-# ── слой 3.0: интерфейсы, профиль обфускации, юниты ─────────────────────────
-# Ключ сервера наследуется из своего же конфига, как и у слоя 2.0, — чтобы
-# переустановка не выбивала уже розданных клиентов.
-build_iface3() {
-    local name="$1" subnet="$2" port="$3"
-    local conf="$AWG_DIR/${name}.conf" priv="" peers=""
-    # `|| true` обязателен: код функции — это код конвейера, а grep без
-    # совпадения отдаёт 1. Присваивания ниже — простые, в теле if, поэтому
-    # маскировки нет: build_iface умирал молча, и заготовленные ветки
-    # «ключ отсутствует или битый» были недостижимы именно тогда, когда нужны
-    # (конфиг перезаписывается усекающим редиректом — прерывание в этом окне
-    # оставляет файл без строки PrivateKey). Пустую строку отбракует _valid_key.
-    _extract_key3() { grep '^PrivateKey' "$1" 2>/dev/null | head -1 | cut -d= -f2- | tr -d ' \t' || true; }
-    _valid_key3()   { [ -n "$1" ] && awg pubkey >/dev/null 2>&1 <<< "$1"; }
-    if [ -f "$conf" ]; then
-        priv="$(_extract_key3 "$conf")"
-        peers="$(awk '/^\[Peer\]/{p=1} p{print}' "$conf")"
-    fi
-    if _valid_key3 "$priv"; then
-        log "Интерфейс $name: ключ сервера сохранён"
-    else
-        if ! priv="$(awg genkey)" || ! _valid_key3 "$priv"; then
-            err "Не удалось получить ключ для $name. Конфигурация сохранена без изменений."
-            return 1
-        fi
-        log "Интерфейс $name: сгенерирован новый ключ"
-    fi
-    umask 077
-    {
-        echo "# AntiZapret-AWG — серверный интерфейс $name (слой 3.0)"
-        echo "# Параметры 3.0 лежат отдельно в ${name}.v3: awg setconf их не понимает."
-        echo "[Interface]"
-        echo "PrivateKey = $priv"
-        echo "Address = ${subnet}.1/24"
-        echo "ListenPort = $port"
-        echo "MTU = $MTU3"
-        echo "__AWG3_OBFUSCATION__"
-        [ -n "$peers" ] && { echo; printf '%s\n' "$peers"; }
-    } > "$conf.new"
-    # Через временный файл и mv, а не усекающим редиректом: единственная копия
-    # списка пиров на время записи живёт в переменной, и обрыв в этом окне
-    # оставлял конфиг без единого [Peer]. Ключ сервера при этом перевыпускается
-    # вслух, у пиров такой ветки нет — они исчезали молча, а живое ядро
-    # переставало быть копией на ближайшем же перезапуске интерфейса.
-    # mv в пределах каталога атомарен: конфиг либо прежний, либо новый.
-    chmod 600 "$conf.new"
-    mv -f "$conf.new" "$conf"
-    # параметры интерфейса для датапаса. NAT=0: за него отвечает AntiZapret,
-    # свой MASQUERADE дал бы двойной NAT
-    {
-        echo "SUBNET=${subnet}.0/24"
-        echo "PORT=$port"
-        echo "NAT=0"
-        echo "DNS=$SERVER_DNS"
-    } > "$AWG_DIR/${name}.env"
-    chmod 600 "$AWG_DIR/${name}.env"
-}
-
-build_interfaces3() {
-    build_iface3 "$AZ3_IFACE"  "$AZ3_SUBNET"  "$AZ3_PORT"
-    build_iface3 "$VPN3_IFACE" "$VPN3_SUBNET" "$VPN3_PORT"
-}
-
 gen_obfuscation3() {
     # Пусто — берём настройки слоя 2.0: так вели себя все установки до
     # появления раздельных пресетов, и молча менять им профиль нельзя.
@@ -936,93 +630,12 @@ gen_obfuscation3() {
         --fp "$FP" --mtu "$MTU3" ${HOST:+--host "$HOST"} "$mode3" "${options3[@]}"
 }
 
-switch_services3() {
-    cp "$OVERLAY/systemd/awg3@.service" /etc/systemd/system/awg3@.service
-    systemctl daemon-reload
-    systemctl enable "awg3@${AZ3_IFACE}" "awg3@${VPN3_IFACE}" >/dev/null 2>&1 || true
-    local i
-    for i in "$AZ3_IFACE" "$VPN3_IFACE"; do
-        systemctl stop "awg3@$i" 2>/dev/null || true
-        ip link del "$i" 2>/dev/null || true
-    done
-    local failed=0
-    for i in "$AZ3_IFACE" "$VPN3_IFACE"; do
-        systemctl start "awg3@$i" 2>/dev/null && continue
-        failed=1
-        err "слой 3.0: awg3@$i не стартовал. Последние строки журнала:"
-        journalctl -u "awg3@$i" -n 12 --no-pager 2>/dev/null | sed 's/^/    /' >&2
-    done
-    # Раньше здесь при любом исходе печаталось «Слой 3.0 поднят» — прямо после
-    # сообщения об ошибке. Теперь итог соответствует тому, что произошло.
-    if finish_engine "$failed" "$AZ3_IFACE" "$VPN3_IFACE"; then
-        log "Слой 3.x поднят: $AZ3_IFACE (порт $AZ3_PORT), $VPN3_IFACE (порт $VPN3_PORT)"
-    else
-        err "слой 3.0 не поднялся; слой 2.0 и ваниль не затронуты. Диагностика: awg-doctor"
-        return 1
-    fi
-}
-
 # Keep the legacy cache consistent with the endpoint actually used by exports.
 resolve_host() {
     local host
     host="$("$DEST/client-awg.sh" endpoint-default)" || return 1
     [[ "$host" =~ ^[A-Za-z0-9._:-]+$ ]] || { err "Некорректный Endpoint"; return 1; }
     printf '%s\n' "$host" > "$AWG_DIR/server_host"
-}
-
-# ── 4. серверные awg-интерфейсы (ключи наследуются, не пересоздаются) ─────────
-build_iface() {
-    local name="$1" subnet="$2" port="$3" src_wg="$4"
-    local conf="$AWG_DIR/${name}.conf" priv=""
-    # извлечение ключа через cut (сохраняет хвостовой '=' base64) + валидация
-    # `|| true` обязателен: код функции — это код конвейера, а grep без
-    # совпадения отдаёт 1. Присваивания ниже — простые, в теле if, поэтому
-    # маскировки нет: build_iface умирал молча, и заготовленные ветки
-    # «ключ отсутствует или битый» были недостижимы именно тогда, когда нужны
-    # (конфиг перезаписывается усекающим редиректом — прерывание в этом окне
-    # оставляет файл без строки PrivateKey). Пустую строку отбракует _valid_key.
-    _extract_key() { grep '^PrivateKey' "$1" 2>/dev/null | head -1 | cut -d= -f2- | tr -d ' \t' || true; }
-    _valid_key()   { [ -n "$1" ] && awg pubkey >/dev/null 2>&1 <<< "$1"; }
-
-    if [ -f "$conf" ]; then priv="$(_extract_key "$conf")"; fi
-    if ! _valid_key "$priv" && [ -f "$src_wg" ]; then priv="$(_extract_key "$src_wg")"; fi
-    if _valid_key "$priv"; then
-        log "Интерфейс $name: ключ сервера валиден, сохраняю"
-    else
-        if ! priv="$(awg genkey)" || ! _valid_key "$priv"; then
-            err "Не удалось получить ключ для $name. Конфигурация сохранена без изменений."
-            return 1
-        fi
-        log "Интерфейс $name: сгенерирован новый ключ (старый отсутствовал/битый)"
-    fi
-    # сохраняем существующие [Peer]-блоки
-    local peers=""
-    [ -f "$conf" ] && peers="$(awk '/^\[Peer\]/{p=1} p{print}' "$conf")"
-    {
-        echo "# AntiZapret-AWG server interface $name"
-        echo "[Interface]"
-        echo "PrivateKey = $priv"
-        echo "Address = ${subnet}.1/24"
-        echo "ListenPort = $port"
-        echo "MTU = $MTU"
-        echo "__AWG_OBFUSCATION__"
-        if [ -n "$peers" ]; then echo; echo "$peers"; fi
-    } > "$conf.new"
-    # Через временный файл и mv, а не усекающим редиректом: единственная копия
-    # списка пиров на время записи живёт в переменной, и обрыв в этом окне
-    # оставлял конфиг без единого [Peer]. Ключ сервера при этом перевыпускается
-    # вслух, у пиров такой ветки нет — они исчезали молча, а живое ядро
-    # переставало быть копией на ближайшем же перезапуске интерфейса.
-    # mv в пределах каталога атомарен: конфиг либо прежний, либо новый.
-    chmod 600 "$conf.new"
-    mv -f "$conf.new" "$conf"
-}
-
-build_interfaces() {
-    # ключ сервера наследуем от ванильного WG только как fallback при первой
-    # установке — иначе ключ берётся из нашего же существующего конфига
-    build_iface "$AZ_IFACE"  "$AZ_SUBNET"  "$AZ_PORT"  "$WG_DIR/antizapret.conf"
-    build_iface "$VPN_IFACE" "$VPN_SUBNET" "$VPN_PORT" "$WG_DIR/vpn.conf"
 }
 
 # ── 5. обфускация ────────────────────────────────────────────────────────────
@@ -1047,214 +660,6 @@ gen_obfuscation() {
     AWG_AZ_CONF="$AWG_DIR/${AZ_IFACE}.conf" AWG_VPN_CONF="$AWG_DIR/${VPN_IFACE}.conf" \
         "$DEST/awg-obfuscation.sh" --preset "$PRESET" ${TEMPLATE:+--template "$TEMPLATE"} --fp "$FP" --mtu "$MTU" ${HOST:+--host "$HOST"} "$mode"
 }
-
-# ── 6. сервисы ───────────────────────────────────────────────────────────────
-switch_services() {
-    systemctl enable "awg-quick@${AZ_IFACE}" "awg-quick@${VPN_IFACE}"
-    # Надёжный (пере)запуск: stop сбрасывает состояние сервиса и делает down,
-    # ip link del принудительно убирает «зависший» интерфейс (иначе awg-quick up
-    # падает с «already exists»), затем чистый start.
-    for i in "$AZ_IFACE" "$VPN_IFACE"; do
-        systemctl stop "awg-quick@$i" 2>/dev/null || true
-        ip link del "$i" 2>/dev/null || true
-    done
-    systemctl start "awg-quick@${AZ_IFACE}" "awg-quick@${VPN_IFACE}" || {
-        err "awg-quick не стартовал — проверь modprobe amneziawg (возможен reboot) и логи"
-        return 1
-    }
-    # gen_obfuscation may return 3 before the first start. Do not turn that
-    # provisional state into success or publish clients without verification.
-    for i in "$AZ_IFACE" "$VPN_IFACE"; do
-        python3 "$DEST/awg2-verify-profile.py" \
-            "$AWG_DIR/obfuscation.env" "$AWG_DIR/$i.conf" "$i" || return 1
-    done
-    systemctl restart antizapret 2>/dev/null || true
-    log "awg-quick@${AZ_IFACE} и awg-quick@${VPN_IFACE} перезапущены (чистый старт)"
-    # DNS: view в kresd.conf для наших подсетей (идемпотентно)
-    # Без глушилки: шаг, который умеет тихо не сработать, и вызов, который это
-    # проглатывает, — так пропажа DNS-view и прожила незамеченной.
-    "$DEST/awg-knot-view.sh" || err "DNS: view для подсетей слоя не добавлены (см. вывод выше)"
-}
-
-# ── 7. МИГРАЦИЯ старых режимов (replace/keep) → parallel ─────────────────────
-# После миграции клиентам нужно раздать обновлённые конфиги: у keep меняется
-# только порт Endpoint, у replace — ещё и туннельный IP (подсеть +1). Ключи
-# клиентов НЕ меняются.
-_rewrite_client_confs() {  # svc old_subnet new_subnet new_port
-    local svc="$1" old_sub="$2" new_sub="$3" new_port="$4"
-    local dir="$DATA_DIR/clients/$svc" conf name
-    [ -d "$dir" ] || return 0
-    for conf in "$dir"/*-am.conf; do
-        [ -f "$conf" ] || continue
-        python3 - "$conf" "$old_sub" "$new_sub" "$new_port" <<'PY'
-import re, sys
-path, old, new, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-txt = open(path, encoding="utf-8").read()
-txt = re.sub(r'(Endpoint = .*:)\d+', r'\g<1>' + port, txt)
-if old != new:
-    # Address = 10.29.8.X/32 → 10.29.9.X/32 ; AllowedIPs = 10.29.8.0/24 → 10.29.9.0/24
-    txt = txt.replace(f"Address = {old}.", f"Address = {new}.")
-    txt = txt.replace(f"AllowedIPs = {old}.0/24", f"AllowedIPs = {new}.0/24")
-open(path, "w", encoding="utf-8").write(txt)
-PY
-        name="$(basename "$conf" | sed "s/^${svc}-//;s/-am.conf//")"
-        python3 "$DEST/awg-export.py" "$conf" --name "${svc}-${name}" \
-            --outdir "$dir" --all >/dev/null 2>&1 || true
-        log "  клиент $svc/$name: конфиг и QR обновлены"
-    done
-}
-
-_renumber_server_peers() {  # conf old_subnet new_subnet
-    python3 - "$1" "$2" "$3" <<'PY'
-import sys
-path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
-txt = open(path, encoding="utf-8").read()
-txt = txt.replace(f"AllowedIPs = {old}.", f"AllowedIPs = {new}.")
-open(path, "w", encoding="utf-8").write(txt)
-PY
-}
-
-do_migrate() {
-    [ -f "$SERVICES" ] || { err "Слой не установлен — мигрировать нечего"; exit 1; }
-    # shellcheck disable=SC1090
-    . "$SERVICES"
-    local old_mode="${MODE:-replace}"
-    # Метка незавершённой операции важнее записанного режима. write_services
-    # пишет MODE=parallel вторым шагом, а восстановление ванили — пятым:
-    # смерть между ними оставляла «заявлено parallel, работа не доделана», и
-    # повторный запуск коротил ровно здесь, выходя с кодом 0. Вместе с MODE
-    # терялся и старый режим, то есть доделать было уже нечем — метка хранит
-    # его и снимается последним шагом.
-    local resumed=0
-    if [ -s "$MIGRATE_MARK" ]; then
-        # shellcheck disable=SC1090
-        . "$MIGRATE_MARK"
-        old_mode="${MARK_MODE:-$old_mode}"
-        resumed=1
-        log "Найдена незавершённая миграция ($old_mode → parallel) — доделываю"
-    elif [ "$old_mode" = parallel ]; then
-        log "Уже режим parallel — миграция не нужна"; return 0
-    fi
-    # При ПОВТОРЕ имена старых интерфейсов брать из services.env нельзя: он уже
-    # перезаписан, old_if совпал бы с new_if, ветка переименования пропустилась
-    # бы целиком — а прогон всё равно дошёл бы до «✅ Миграция завершена».
-    # Поэтому на этот случай они лежат в самой метке.
-    local old_az_iface="$AZ_IFACE" old_vpn_iface="$VPN_IFACE"
-    if [ "$resumed" = 1 ]; then
-        old_az_iface="${MARK_AZ_IFACE:-$old_az_iface}"
-        old_vpn_iface="${MARK_VPN_IFACE:-$old_vpn_iface}"
-    fi
-    local old_az_sub="$AZ_SUBNET" old_vpn_sub="$VPN_SUBNET"
-    if [ "$resumed" = 1 ]; then
-        old_az_sub="${MARK_AZ_SUBNET:-$old_az_sub}"
-        old_vpn_sub="${MARK_VPN_SUBNET:-$old_vpn_sub}"
-    fi
-    log "Миграция $old_mode → parallel…"
-
-    # Метку кладём ДО первой необратимой записи, иначе смысла в ней нет.
-    mkdir -p "$(dirname "$MIGRATE_MARK")"
-    # Кладём всё, что понадобится повтору и чего он уже не найдёт в
-    # services.env после первой же записи.
-    {
-        printf 'MARK_MODE=%s\n' "$old_mode"
-        # Именно old_*, а не текущие значения. На ПОВТОРЕ services.env уже
-        # перезаписан, и $AZ_IFACE там — новое имя: метка переписывалась
-        # мигрированными именами, и второе прерывание стирало единственный
-        # след незавершённости. Дальше сервер оставался наполовину
-        # мигрированным и объявленным здоровым, а штатный путь починки
-        # закрывался навсегда. old_* восстановлены из метки выше — там же,
-        # где это уже делается для режима.
-        printf 'MARK_AZ_IFACE=%s\n' "$old_az_iface"
-        printf 'MARK_VPN_IFACE=%s\n' "$old_vpn_iface"
-        printf 'MARK_AZ_SUBNET=%s\n' "$old_az_sub"
-        printf 'MARK_VPN_SUBNET=%s\n' "$old_vpn_sub"
-    } > "$MIGRATE_MARK"
-
-    # новый план (интерфейсы/подсети/рандомные порты); закреплённые 51xxx/52xxx
-    # отбрасываются внутри plan_services
-    plan_services
-    write_services
-
-    # серверные конфиги: перенести на новые имена, переписать Address/ListenPort,
-    # перенумеровать peer AllowedIPs при смене подсети (последний октет сохраняется)
-    local pairs=("$old_az_iface:$AZ_IFACE:$old_az_sub:$AZ_SUBNET:$AZ_PORT"
-                 "$old_vpn_iface:$VPN_IFACE:$old_vpn_sub:$VPN_SUBNET:$VPN_PORT")
-    local p old_if new_if old_sub new_sub port oc nc
-    for p in "${pairs[@]}"; do
-        IFS=: read -r old_if new_if old_sub new_sub port <<< "$p"
-        oc="$AWG_DIR/${old_if}.conf"; nc="$AWG_DIR/${new_if}.conf"
-        if [ "$old_if" != "$new_if" ]; then
-            systemctl disable --now "awg-quick@${old_if}" 2>/dev/null || true
-            ip link del "$old_if" 2>/dev/null || true
-            [ -f "$oc" ] && mv "$oc" "$nc"
-        fi
-        [ -f "$nc" ] || { err "нет $nc — пропускаю $new_if"; continue; }
-        sed -i -E "s|^Address = .*|Address = ${new_sub}.1/24|; s|^ListenPort = .*|ListenPort = ${port}|" "$nc"
-        [ "$old_sub" != "$new_sub" ] && _renumber_server_peers "$nc" "$old_sub" "$new_sub"
-    done
-
-    # replace-режим гасил ванильный WG — возвращаем к жизни
-    if [ "$old_mode" = replace ]; then
-        for s in wg-quick@antizapret wg-quick@vpn; do
-            systemctl enable --now "$s" 2>/dev/null && log "включён ванильный $s" || true
-        done
-    fi
-
-    # keep-режим удалял из up.sh редирект 52xxx→51xxx (порты отбирались под AWG)
-    # и добавлял ACCEPT 52xxx — возвращаем ваниль в исходное состояние
-    if [ "$old_mode" = keep ]; then
-        local up=/root/antizapret/up.sh difc
-        # `|| true`: статус подстановки — это статус всего конвейера, и под
-        # pipefail он приезжает от ip (rc=2 на хосте без маршрута по умолчанию)
-        # или от grep без совпадения. set -e убивал do_migrate прямо здесь —
-        # уже ПОСЛЕ того, как конфиги переименованы и в services.env лёг
-        # MODE=parallel. Повторный --migrate после этого коротит на «уже
-        # parallel», и ванильный редирект не вернётся никогда. Пустой difc
-        # законен: ветка `if [ -n "$difc" ]` ниже написана ровно на него.
-        difc="$(ip route get 1.2.3.4 2>/dev/null | grep -oP 'dev \K\S+' || true)"
-        if [ -f "$up" ] && ! grep -q 'dport 52443 -j REDIRECT' "$up"; then
-            # якорь — родной комментарий ванили (legacy-патч удалял только iptables-строки).
-            # Вставка после якоря вида '/dport 580/a' НЕЛЬЗЯ: она попадает внутрь
-            # блока if WIREGUARD_BACKUP, а у ванили редирект 52xxx безусловный.
-            if grep -q '^# AmneziaWG redirection ports to WireGuard' "$up"; then
-                sed -i '/^# AmneziaWG redirection ports to WireGuard/a iptables -w -t nat -A PREROUTING -i $DEFAULT_INTERFACE -p udp --dport 52080 -j REDIRECT --to-ports 51080\niptables -w -t nat -A PREROUTING -i $DEFAULT_INTERFACE -p udp --dport 52443 -j REDIRECT --to-ports 51443' "$up" \
-                    && log "up.sh: восстановлен ванильный редирект 52xxx→51xxx"
-            else
-                err "якорь для редиректа 52xxx в up.sh не найден — файл восстановится при следующем полном обновлении AntiZapret"
-            fi
-        fi
-        sed -i '/dport 52443 -j ACCEPT/d;/dport 52080 -j ACCEPT/d' "$up" 2>/dev/null || true
-        # живые правила: вернуть редирект, убрать наши ACCEPT
-        if [ -n "$difc" ]; then
-            for pp in "52080:51080" "52443:51443"; do
-                iptables -w -t nat -C PREROUTING -i "$difc" -p udp --dport "${pp%%:*}" -j REDIRECT --to-ports "${pp##*:}" 2>/dev/null \
-                    || iptables -w -t nat -A PREROUTING -i "$difc" -p udp --dport "${pp%%:*}" -j REDIRECT --to-ports "${pp##*:}" 2>/dev/null || true
-            done
-        fi
-        for pp in 52443 52080; do
-            iptables -w -D INPUT -p udp --dport "$pp" -j ACCEPT 2>/dev/null || true
-        done
-        log "живой iptables: редирект 52xxx возвращён ванили"
-    fi
-
-    switch_services
-    _rewrite_client_confs antizapret "$old_az_sub" "$AZ_SUBNET" "$AZ_PORT"
-    _rewrite_client_confs vpn        "$old_vpn_sub" "$VPN_SUBNET" "$VPN_PORT"
-
-    echo
-    # Снимаем последним шагом: до этой строки операция считается незавершённой.
-    rm -f "$MIGRATE_MARK"
-
-    log "✅ Миграция завершена. ВАЖНО: всем клиентам AmneziaWG нужно раздать"
-    log "   обновлённые конфиги/QR из $DATA_DIR/clients/ —"
-    if [ "$old_mode" = keep ]; then
-        log "   изменился порт Endpoint (ключи и IP прежние)."
-    else
-        log "   изменились порт Endpoint и туннельный IP (ключи прежние)."
-    fi
-    log "   Порты: antizapret=$AZ_PORT vpn=$VPN_PORT"
-}
-
 
 # ── план: что сделает прогон, ничего при этом не делая ──────────────────────
 # Порты и подсети считает тот же plan_services, режим профиля — тот же
@@ -1398,8 +803,37 @@ plan_report() {
     return 0
 }
 
+require_integration_module() {
+    local file="$1"
+    if [[ ! -f $file || ! -s $file || ! -r $file || -L $file ]]; then
+        err "Не удалось загрузить модуль установки: $file"
+        return 1
+    fi
+}
+
+load_integration_modules() {
+    local file
+    require_integration_module "$OVERLAY/bin/az_awg_kernel.sh" || return 1
+    # shellcheck source=overlay/bin/az_awg_kernel.sh
+    . "$OVERLAY/bin/az_awg_kernel.sh" || return 1
+    if [[ -n "${COMPONENT_DEPS:-}" ]]; then return 0; fi
+
+    require_integration_module "$OVERLAY/bin/az_awg_interfaces.sh" || return 1
+    # shellcheck source=overlay/bin/az_awg_interfaces.sh
+    . "$OVERLAY/bin/az_awg_interfaces.sh" || return 1
+    if [[ $MIGRATE == 1 ]]; then
+        require_integration_module "$OVERLAY/bin/az_awg_migration.sh" || return 1
+        # shellcheck source=overlay/bin/az_awg_migration.sh
+        . "$OVERLAY/bin/az_awg_migration.sh" || return 1
+    fi
+    for file in "${OVERLAY_MODULES[@]}" "$OVERLAY/bin/"{az_clients.py,awg_stats.py,awg-doctor.sh}; do
+        require_integration_module "$file" || return 1
+    done
+}
+
 main() {
     if [ -n "${COMPONENT_DEPS:-}" ]; then
+        load_integration_modules || return 1
         export NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive
         umask 022
         case "$COMPONENT_DEPS" in
@@ -1463,6 +897,9 @@ main() {
         plan_report
         return 0
     fi
+    # --plan остаётся автономным. Для применения загружаем код из той же
+    # поставки до первой записи, в том числе при повторе после обрыва.
+    load_integration_modules || return 1
     local base_settings=""
     if [ "$MIGRATE" = 0 ] && [ -f "$SERVICES" ]; then
         base_settings="$(python3 -B "$OVERLAY/bin/host_guard.py" awg-base)" || return 1

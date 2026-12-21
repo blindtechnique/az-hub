@@ -140,6 +140,14 @@ class Budget(unittest.TestCase):
             partial.write_bytes(data)
             self.assertFalse(list(events.pending()))
             self.assertTrue(partial.exists())
+            with self.assertRaises(ValueError):
+                list(events.pending(audit=True))
+            self.assertTrue(partial.exists())
+            partial.unlink()
+            path.write_bytes(b"broken")
+            with self.assertRaises(ValueError):
+                list(events.pending(audit=True))
+            self.assertEqual(path.read_bytes(), b"broken")
 
     def test_disconnect_backlog_before_quota_reset(self):
         self.apply("budget", "1")
@@ -163,6 +171,8 @@ class Budget(unittest.TestCase):
         with patch.object(events, "STATE", folder.parent), patch.multiple(
                 stats, OVPN_EVENTS_DB=stats.DB_PATH, VLESS=str(self.root/"missing"),
                 AWG_LOCK=str(self.root/"poll.lock")):
+            self.assertEqual(len(list(events.pending(audit=True))), 300)
+            self.assertEqual(len(list(events.pending())), 128)
             self.poll()
             self.assertEqual(len(list(folder.iterdir())), 172)
             with patch.object(quota, "sample", checkpoint):
@@ -460,7 +470,8 @@ class Budget(unittest.TestCase):
         self.poll(self.session(1, 120, 80))
         self.refresh()
         read = quota.totals
-        for first in ("billing", "topup"):
+
+        def check_order(first):
             with self.subTest(first=first):
                 before = self.show()["budget"]
                 base = before["used"]
@@ -503,6 +514,9 @@ class Budget(unittest.TestCase):
                         used=base + 250, limit=before["limit"] + quota.GIB // 2, exhausted=False))
                 with self.assertRaisesRegex(ValueError, "Карточка изменилась"):
                     self.call(*args, token)
+
+        for first in ("billing", "topup"):
+            check_order(first)
 
     def test_merge_pending_bytes_and_unlimited_history(self):
         wire, proxy = self.ids["wire"], self.ids["proxy"]

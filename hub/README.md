@@ -2,6 +2,8 @@
 
 [Краткое руководство](../docs/clients.md) · [Полный справочник](../docs/clients-reference.md)
 
+В 1.6.0 (alpha) доступны [клиентское меню и заявки](../docs/client-menu.md), [INCY и AmneziaVPN](../docs/clients.md#incy-и-amneziavpn).
+
 - <a id="доустановка-из-telegram"></a>[Доустановка из Telegram](../docs/clients-reference.md#доустановка-из-telegram)
 - <a id="карточка-клиента"></a>[Карточка клиента](../docs/clients-reference.md#карточка-клиента)
 - <a id="создание-клиента"></a>[Создание клиента](../docs/clients-reference.md#создание-клиента)
@@ -22,7 +24,7 @@
 - <a id="установка-страницы"></a>[Установка страницы](../docs/clients-reference.md#установка-страницы)
 <a id="общая-страница-подключения"></a>
 
-- <a id="протоколы-страницы-подключения"></a>[Протоколы страницы подключения](../docs/clients-reference.md#протоколы-страницы-подключения)
+- <a id="протоколы-страницы-подключения"></a>[Страница подключения](../docs/clients-reference.md#страница-подключения)
   - <a id="кто-получит-доступ"></a>[Кто получит доступ](../docs/clients-reference.md#кто-получит-доступ)
 - <a id="устройства"></a>[Устройства](../docs/clients-reference.md#устройства)
   - <a id="привязка-подписки-vless-к-hwid"></a>[Привязка подписки VLESS к HWID](../docs/clients-reference.md#привязка-подписки-vless-к-hwid)

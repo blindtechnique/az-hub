@@ -8,11 +8,18 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"overlay/bin"))
 from az_bot_runtime import WORKERS
+from az_paths import REGISTRY_MODULES, STATS_MODULES
 
 MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "decisions", "files", "hwid")]
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
-           "bot/dialog_storage.py", "overlay/bin/az_audit.py", "bot/registry_reader.py",
-           "overlay/bin/az_approval.py")
+           "overlay/bin/az_audit.py", "bot/registry_reader.py", "overlay/bin/az_approval.py",
+           "overlay/bin/az_bot_runtime.py", "overlay/bin/az_bot_envs.py")
+# Real FSM coverage is collected by runtime122.py with the pinned aiogram.
+SUPPORT_CASES = {
+    "registry_ipc": (), "message_format": (), "bot_envs": (),
+    "bot_installation": ("bot_only", "running_frontend", "dedicated_account", "foreign_units"),
+    "hub_backup": ("receipt_parts",),
+}
 CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/access_policy.py",
              "vless/restore_policy.py", "vless/service_files.py", "bot/client_routes.py",
              "overlay/bin/az_install_checks.py")
@@ -26,6 +33,9 @@ def run(tool: str, *args: str) -> None:
 
 
 def check_contracts() -> None:
+    run("mypy", "--config-file", "tests/mypy-ipc.ini",
+        *(f"overlay/bin/{name}" for name in (*REGISTRY_MODULES, *STATS_MODULES)),
+        "vless/management_confirm.py", "vless/profile_delivery.py", "vless/speed_routes.py", "vless/xray_runtime.py")
     run("mypy", "--config-file", "tests/mypy-ipc.ini", *CONTRACTS)
     for suite in ("vless", "bot_paging", "install_components", "hub_update"):
         filters = ["-k", "contract_"]
@@ -45,16 +55,33 @@ def check_contracts() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:] not in ([], ["--support"], ["--contracts"]):
+        sys.exit("Usage: check_bot_ipc.py [--support | --contracts]")
+    support_only = sys.argv[1:] == ["--support"]
     with tempfile.TemporaryDirectory() as work:
         os.environ["COVERAGE_FILE"] = str(Path(work)/".coverage")
-        check_contracts()
+        if not support_only:
+            check_contracts()
         if sys.argv[1:] == ["--contracts"]:
             return
+        # New helpers as well as socket workers need an explicit per-file gate.
+        services = {p.relative_to(ROOT).as_posix() for p in (ROOT / "overlay/bin").glob("az_bot_*.py")}
+        missing = services.difference(MODULES, SUPPORT)
+        if missing:
+            sys.exit("Нет проверки типов и покрытия для " + ", ".join(sorted(missing)))
         os.environ["COVERAGE_FILE"] = str(Path(work)/".coverage-workers")
-        run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT)
-        for suite in SUITES:
+        run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT, "bot/dialog_storage.py")
+        for suite in (("registry_reader", "bot_admin_service") if support_only else SUITES):
             # Separate processes keep the Telegram and installed-module stubs isolated.
             run("coverage", "run", "--branch", "--append", f"tests/test_{suite}.py")
+        for suite, cases in SUPPORT_CASES.items():
+            filters = [item for case in cases for item in ("-k", case)]
+            run("coverage", "run", "--branch", "--append", "--include=" + ",".join(SUPPORT),
+                f"tests/test_{suite}.py", *filters)
+        for module in SUPPORT:
+            run("coverage", "report", "--precision=1", "--fail-under=75", module)
+        if support_only:
+            return
         run("coverage", "report", "--fail-under=60",
             "--include=*/az_bot_admin.py,*/az_audit.py,*/bot_admins.py")
         run("coverage", "report", "--precision=1", *MODULES)

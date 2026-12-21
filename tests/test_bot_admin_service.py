@@ -292,6 +292,45 @@ class Administration(unittest.TestCase):
         with self.assertRaises(ValueError), az_audit.action(self.root, 42, "secret-fixture"):
             self.fail("unexpected action")
 
+    def test_approval_summary_shows_only_the_reviewed_target(self):
+        import az_approval
+        sha = "a" * 40
+        plan = dict(branch="main", target="v1.5.1", sha=sha)
+        record = dict(request={"token": "private-token"}, confirm={"plan": plan})
+        pinned = az_approval.summary(42, record, "update-plans")
+        self.assertIn("42", pinned)
+        self.assertIn("main → v1.5.1", pinned)
+        self.assertIn(sha, pinned)
+        plan["mirror"] = "https://example.test/private"
+        mirror = az_approval.summary(42, record, "update-plans")
+        self.assertIn("версия не закреплена", mirror)
+        self.assertNotIn(sha, mirror)
+        self.assertNotIn("private", pinned + mirror)
+        record["confirm"] = dict(revision="release", stamp="b" * 64)
+        self.assertIn("b" * 64, az_approval.summary(42, record, "base-plans"))
+        record["confirm"] = dict(kind="vless", value="1\n2", digest="c" * 64)
+        component = az_approval.summary(42, record, "components")
+        self.assertIn(r"1\n2", component)
+        self.assertIn("c" * 64, component)
+        with self.assertRaises(ValueError):
+            az_approval.summary(42, record, "unknown")
+
+    def test_failed_final_audit_write_does_not_replay_the_change(self):
+        import az_audit
+        import contextlib
+        import io
+        log = io.StringIO()
+        change = Mock()
+        initial = az_audit.database(self.root)
+        with patch.object(az_audit, "database", side_effect=[initial, OSError("private-error")]), \
+                contextlib.redirect_stderr(log):
+            with az_audit.action(self.root, 42, "speed", self.key, value="20"):
+                change()
+        change.assert_called_once()
+        self.assertIn("статус", log.getvalue())
+        self.assertNotIn("private-error", log.getvalue())
+        self.assertEqual(self.call(42, "history", 0)["rows"][0][-1], "начато")
+
     def test_cli_audit_keeps_only_safe_arguments(self):
         import az_audit
         import contextlib

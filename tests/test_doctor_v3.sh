@@ -51,7 +51,7 @@ run() {
     # статически такую связь не увидеть
     # shellcheck disable=SC2034
     ( set -uo pipefail
-      AWG_DIR="$d/etc"; DEST="$d/dest"
+      AWG_DIR="$d/etc"; DEST="$d/dest"; DATA="$DEST"
       AZ3_IFACE=antizapret-awg3; VPN3_IFACE=vpn-awg3
       # Склейка та же, что в настоящих ok/warn/bad: второй аргумент —
       # объяснение, и приклеивается он через тире, а не пробелом.

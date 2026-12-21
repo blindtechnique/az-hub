@@ -158,7 +158,7 @@ class WarpPorts(unittest.TestCase):
                 self.assertEqual(g.warp_state()[0], {})
 
     def test_upstream_reconfigure_disable_remove_and_unexpected_loss(self):
-        for name, (key, off) in g.WARP_SWITCHES.items():
+        def check_switch(name, key, off):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as d, \
                     patch.object(g, "WG", Path(d)), patch.object(g, "AZ_SETUP", Path(d)/"setup"), \
                     patch.object(g, "run") as run, patch.object(g, "listeners") as sockets, \
@@ -188,6 +188,9 @@ class WarpPorts(unittest.TestCase):
                 sockets.return_value = {}
                 with self.assertRaisesRegex(ValueError, "sshd|22"):
                     g.verify(old, 1)
+
+        for name, (key, off) in g.WARP_SWITCHES.items():
+            check_switch(name, key, off)
 
     def test_port_change_requires_matching_device_and_both_families(self):
         def state(port):

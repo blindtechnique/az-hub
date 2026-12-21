@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/"overlay/bin"), str(ROOT/"bot")]
@@ -228,6 +228,33 @@ class RegistryReader(unittest.TestCase):
                 self.assertTrue(any(i["online"] for i in data["traffic"].values()))
         finally:
             stop.set()
+
+    def test_failed_shared_probe_reports_once_and_keeps_other_protocol(self):
+        profiles = [dict(service="ovpn", ref="private-a", name="first"),
+                    dict(service="ovpn", ref="private-b", name="second"),
+                    dict(service="vless", ref="private-c", name="alex")]
+        unavailable = Mock(side_effect=RuntimeError("private first second"))
+        with (patch.object(live, "live_sources", return_value=(unavailable, xray)),
+              patch.object(live, "check_bindings", return_value={p["ref"] for p in profiles}),
+              self.assertLogs("az_bot_presence", "WARNING") as logs):
+            result = live.probe(self.root, profiles)
+        unavailable.assert_called_once_with()
+        self.assertEqual(set(result), {"private-c"})
+        self.assertTrue(result["private-c"]["online"])
+        line, = logs.output
+        self.assertIn("OpenVPN", line)
+        self.assertIn("RuntimeError", line)
+        self.assertNotRegex(line, "private|first|second|alex")
+
+    def test_invalid_presence_response_keeps_other_protocol(self):
+        full = self.merged()
+        broken = Mock(return_value={"online": "invalid"})
+        with (patch.object(live, "live_sources", return_value=(self.openvpn, broken)),
+              self.assertNoLogs("az_bot_presence", "WARNING")):
+            view = live.attach(self.root, full, service.card_view(full))
+        status = {p["service"]: view["traffic"][p["ref"][:20]]["online"] for p in full["profiles"]}
+        self.assertIsNone(status["vless"])
+        self.assertTrue(status["ovpn"])
 
     def test_wg_age_and_missing_observation(self):
         full = az_clients.request(self.root, "show", self.key)

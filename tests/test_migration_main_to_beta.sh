@@ -280,7 +280,7 @@ echo "══ Пути, которые ПРОСЯТ новый профиль, е
 # при блокировках тихо перестала бы работать.
 
 # 1) решение о флаге — вырезаем из настоящего awg_layer
-dec="$(grep -n 'rec=--reconfigure; fi' install.sh | head -1 | cut -d: -f2-)"
+dec="$(grep -n 'rec=--reconfigure; fi' overlay/bin/az_install_awg.sh | head -1 | cut -d: -f2-)"
 if [ -z "$dec" ]; then
     echo "  ✘ в awg_layer нет решения о --reconfigure"; fail=1
 else
@@ -297,7 +297,7 @@ else
 fi
 
 # 2) пункт меню «новый профиль с текущими настройками» обязан ставить флаг
-menu="$(sed -n '/^menu_existing()/,/^}/p' install.sh)"
+menu="$(sed -n '/^menu_existing()/,/^}/p' overlay/bin/az_install_menu.sh)"
 got="$(printf '%s\n' "$menu" | awk '
     /^        2\)/      {on=1}
     on && /RECONFIGURE=1/ {print "yes"; exit}

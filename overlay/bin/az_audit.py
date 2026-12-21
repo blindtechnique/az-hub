@@ -1,5 +1,8 @@
 """Bounded local history of administrative operations. Never persist raw requests or replies."""
-from contextlib import closing, contextmanager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, closing, contextmanager
+from pathlib import Path
+from typing import TypedDict
 import os
 import re
 import sqlite3
@@ -46,7 +49,7 @@ STATUS = {"start": "начато", "ok": "принято", "error": "ошибк�
 
 
 @contextmanager
-def database(root):
+def database(root: Path) -> Iterator[sqlite3.Connection]:
     folder = root / "var/lib/az-hub-audit"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     file = folder / "actions.db"
@@ -62,20 +65,20 @@ def database(root):
 
 
 @contextmanager
-def action(root, actor, name, target=None, *, value=None):
+def action(root: Path, actor: int, name: str, target: object = None, *, value: object = None) -> Iterator[None]:
     if type(actor) is not int or not 0 < actor < 2**52:
         raise ValueError
     with _record(root, actor, name, target, value):
         yield
 
 
-def console(root, name, target=None, value=None):
+def console(root: Path, name: str, target: object = None, value: object = None) -> AbstractContextManager[None]:
     # Actor zero is reserved for local administration. Never accepted on IPC.
     return _record(root, 0, name, target, value)
 
 
 @contextmanager
-def _record(root, actor, name, target, value):
+def _record(root: Path, actor: int, name: str, target: object, value: object) -> Iterator[None]:
     if name not in LABELS:
         raise ValueError
     subject = ""
@@ -96,6 +99,8 @@ def _record(root, actor, name, target, value):
     with database(root) as db:
         row = db.execute("INSERT INTO actions(at,actor,action,target,status) VALUES(?,?,?,?,'start')",
                          (int(time.time()), actor, name, subject)).lastrowid
+        if row is None:
+            raise sqlite3.DatabaseError("Не удалось зарегистрировать действие")
         db.execute("DELETE FROM actions WHERE id<=?", (row - LIMIT,))
     status = "error"
     try:
@@ -114,7 +119,12 @@ def _record(root, actor, name, target, value):
             print("Не удалось обновить статус в журнале действий", file=sys.stderr)
 
 
-def page(root, offset):
+class AuditPage(TypedDict):
+    more: bool
+    rows: list[list[str | int]]
+
+
+def page(root: Path, offset: int) -> AuditPage:
     if type(offset) is not int or not 0 <= offset < LIMIT:
         raise ValueError
     with database(root) as db:

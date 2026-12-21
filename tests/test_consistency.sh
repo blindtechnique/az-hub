@@ -31,8 +31,9 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 DOC=overlay/bin/awg-doctor.sh
-FN="$(sed -n '/^check_peers()/,/^}$/p' "$DOC")"
-[ -n "$FN" ] || { bad "не нашли check_peers в $DOC" "мерить нечего"; echo; exit 1; }
+PROFILES=overlay/bin/awg-doctor-profiles.sh
+FN="$(sed -n '/^check_peers()/,/^}$/p' "$PROFILES")"
+[ -n "$FN" ] || { bad "не нашли check_peers в $PROFILES" "мерить нечего"; echo; exit 1; }
 
 # Заглушка awg: check_peers сравнивает выведенные ключи между собой, поэтому
 # достаточно детерминированного отображения приватного ключа в «публичный».
@@ -213,9 +214,9 @@ fi
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "9. Застрявший .v3 виден и без демона"
-VS="$(sed -n '/^check_v3_stale()/,/^}$/p' "$DOC")"
+VS="$(sed -n '/^check_v3_stale()/,/^}$/p' "$PROFILES")"
 if [ -z "$VS" ]; then
-    bad "не нашли check_v3_stale в $DOC" "мерить нечего"
+    bad "не нашли check_v3_stale в $PROFILES" "мерить нечего"
 else
     vs() {  # vs <содержимое .v3 | -> нет файла> <объявлена ли в профиле>
         local d="$WORK/vs"; rm -rf "$d"; mkdir -p "$d"
@@ -315,9 +316,9 @@ head_ "11. MTU у выданных конфигов сверяется с объ
 # regen-all MTU не меняет — он правит только строки обфускации. Значит после
 # смены MTU все выданные конфиги молча остаются на прежнем, и вред тише, чем у
 # порта: соединение встаёт, мелкие запросы ходят, а крупные пакеты пропадают.
-MF="$(sed -n '/^check_client_mtu()/,/^}$/p' "$DOC")"
+MF="$(sed -n '/^check_client_mtu()/,/^}$/p' "$PROFILES")"
 if [ -z "$MF" ]; then
-    bad "не нашли check_client_mtu в $DOC" "мерить нечего"
+    bad "не нашли check_client_mtu в $PROFILES" "мерить нечего"
 else
     mkm() {  # mkm <каталог> <mtu…> — по конфигу на значение, «-» значит без MTU
         local d="$1"; shift
@@ -405,9 +406,9 @@ head_ "12. Живой интерфейс сверяется с серверны�
 # может быть согласовано, а интерфейс поднят из прежнего состояния. Так
 # выглядит «конфиг переписали, а awg setconf не сделали», и именно это остаётся
 # после восстановления, убитого между копированием файлов и перезапуском.
-LV="$(sed -n '/^check_live()/,/^}$/p' "$DOC")"
+LV="$(sed -n '/^check_live()/,/^}$/p' "$PROFILES")"
 if [ -z "$LV" ]; then
-    bad "не нашли check_live в $DOC" "мерить нечего"
+    bad "не нашли check_live в $PROFILES" "мерить нечего"
 else
     LS="$WORK/livestub"; mkdir -p "$LS"
     printf '#!/bin/sh\nexit 0\n' > "$LS/ip"
@@ -491,9 +492,9 @@ head_ "13. Копия параметров для датапаса сверяе�
 # <iface>.env пишет установщик, а читает датапас, поднимая интерфейс. Если она
 # разошлась с services.env, интерфейс встанет по СВОЕЙ копии, а весь остальной
 # проект будет считать иначе — и никто об этом не скажет.
-IE="$(sed -n '/^check_iface_env()/,/^}$/p' "$DOC")"
+IE="$(sed -n '/^check_iface_env()/,/^}$/p' "$PROFILES")"
 if [ -z "$IE" ]; then
-    bad "не нашли check_iface_env в $DOC" "мерить нечего"
+    bad "не нашли check_iface_env в $PROFILES" "мерить нечего"
 else
     ie() {  # ie <строки файла через |> <подсеть> <порт> <mtu> <wan>
         local d="$WORK/ie" body="$1"; shift
@@ -606,9 +607,9 @@ head_ "15. Слой выключен в плане, а файлы на мест�
 # LAYER2/LAYER3 читаются с умолчанием, поэтому обрезанный services.env
 # объявляет слой выключенным — и НИ ОДНА проверка по нему не делается, а внизу
 # печатается «проблем не найдено». То же остаётся после снятия слоя не до конца.
-CP="$(sed -n '/^check_plan()/,/^}$/p' "$DOC")"
+CP="$(sed -n '/^check_plan()/,/^}$/p' "$PROFILES")"
 if [ -z "$CP" ]; then
-    bad "не нашли check_plan в $DOC" "мерить нечего"
+    bad "не нашли check_plan в $PROFILES" "мерить нечего"
 else
     plan() {  # plan <включён: 1|0> <что положить: conf|env|v3|client|ничего>
         local d="$WORK/plan"; rm -rf "$d"; mkdir -p "$d/cl"
@@ -670,7 +671,7 @@ head_ "16. <iface>.env спрашивают только у того слоя, �
 #
 # Ищем именно ВЫЗОВ, а не упоминание: рядом с местом, где вызова нет, лежит
 # комментарий, объясняющий почему, и на него первая редакция теста и попалась.
-INT=patches/antizapret-awg-integration.sh
+INT=overlay/bin/az_awg_interfaces.sh
 B3="$(sed -n '/^build_iface3()/,/^}$/p' "$INT")"
 B2="$(sed -n '/^build_iface()/,/^}$/p' "$INT")"
 L2="$(sed -n '/^if \[ "$LAYER2" = 1 \]; then/,/^fi$/p' "$DOC")"

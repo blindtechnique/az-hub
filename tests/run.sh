@@ -85,6 +85,9 @@ run "Безопасное удаление AZ Hub" "$PY" tests/test_uninstall.py
 run "Защита соседних служб и проверка конфликтов" "$PY" tests/test_host_guard.py
 run "Выбор AWG и VLESS при первой установке" "$PY" tests/test_install_components.py
 run "Мастер установки AZ Hub и проверка перед применением" "$PY" tests/test_install_wizard.py
+run "Модули установщика и совместимость CLI" "$PY" tests/test_install_modules.py
+run "Установка AWG: модульный патч и возобновление" "$PY" tests/test_integration_split.py
+run "Модули Доктора и совместимость CLI" "$PY" tests/test_doctor_modules.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "INCY и общие подписки" "$PY" tests/test_incy.py
 run "Ключи AmneziaVPN и ссылки INCY" "$PY" tests/test_amnezia_export.py
@@ -107,7 +110,18 @@ run "OpenVPN и скорость при смене адреса" "$PY" tests/tes
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
+run "AZ Hub: совместимость модулей реестра, CLI и старых подтверждений" "$PY" tests/test_registry_split.py
+run "AZ Hub: выборочная сборка карточки и проверка всего реестра" "$PY" tests/test_registry_selective.py
 run "AZ Hub: постоянные идентификаторы клиентов, устройств и серверов" "$PY" tests/test_hub_identity.py
+run "AZ Hub: перенос VLESS и HWID" "$PY" tests/test_move_vless.py
+run "AZ Hub: привязки Telegram при переносе" "$PY" tests/test_move_telegram.py
+run "AZ Hub: перенос трафика по идентификаторам" "$PY" tests/test_move_traffic.py
+run "AZ Hub: разрывы связи при переносе между ВМ" "$PY" tests/test_move_transport.py
+run "AZ Hub: перенос одной карточки и возврат" "$PY" tests/test_move_card.py
+run "AZ Hub: перенос WG и AWG" "$PY" tests/test_move_wg.py
+run "AZ Hub: перенос сертификатов и запретов OpenVPN" "$PY" tests/test_move_ovpn.py
+run "AZ Hub: перенос счётчиков WG, AWG и OpenVPN" "$PY" tests/test_move_native_traffic.py
+run "AZ Hub: смешанная карточка, INCY и возврат на исходную ВМ" "$PY" tests/test_move_mixed.py
 run "AZ Hub: формат сообщений и направления трафика" "$PY" tests/test_message_format.py
 run "AZ Hub: создание и отзыв профилей в Telegram" "$PY" tests/test_profile_actions.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
@@ -169,6 +183,7 @@ run "из какого состояния каким действием и чт�
 
 head_ "Обфускация: границы"
 run "окно junk-пакетов и неизменность на рабочем MTU" "$PY" tests/test_junk_range.py
+run "AWG: ошибки UAPI, статистики и вывода CLI" "$PY" tests/test_awg_cli_errors.py
 
 head_ "Модель согласованности"
 run "CONSISTENCY.md сверен с кодом в обе стороны" \
@@ -236,6 +251,7 @@ run "AWG — выбор маскировки в боте" "$PY" tests/test_bot_t
 head_ "Бот"
 run "меню обфускации: предупреждение, фон, исход" "$PY" tests/test_bot_obfuscation.py
 run "AZ Hub: чтение реестра без прав root" "$PY" tests/test_registry_reader.py
+run "AZ Hub: подтверждения, права и обрывы связи с реестром" "$PY" tests/test_registry_ipc.py
 run "AZ Hub: подтверждение изменений через службу ограничений" "$PY" tests/test_bot_limits_service.py
 run "AZ Hub: архивы и расписания через отдельную службу" "$PY" tests/test_bot_archive_service.py
 run "AZ Hub: выдача конфигов и страницы через отдельную службу" "$PY" tests/test_bot_delivery_service.py
@@ -245,6 +261,8 @@ run "пояснение про «version 3.1» у слоя 3.0"      "$PY" tests
 
 head_ "Статистика"
 run "карточка клиента суммирует его интерфейсы" "$PY" tests/test_stats_client.py
+run "Статистика: совместимость модулей и транзакций" "$PY" tests/test_stats_split.py
+run "VLESS: совместимость модулей и команд" "$PY" tests/test_vless_split.py
 run "VLESS: общая история, сбросы счётчиков и диагностика" "$PY" tests/test_vless_stats.py
 run "VLESS: обновление инструментов без изменения AWG" "$PY" tests/test_vless_management.py
 run "счётчик считает людей, а не конфиги"       "$PY" tests/test_stats_overview.py

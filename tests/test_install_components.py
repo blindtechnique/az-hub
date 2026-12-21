@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 import pty
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -116,7 +117,7 @@ class Components(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         if wizard:
-            (self.root / "overlay").symlink_to(ROOT / "overlay", target_is_directory=True)
+            shutil.copytree(ROOT / "overlay", self.root / "overlay", ignore=shutil.ignore_patterns("__pycache__"))
         else:
             folder = Path("overlay/bin")
             (self.root / folder).mkdir(parents=True)
@@ -135,16 +136,19 @@ class Components(unittest.TestCase):
             "import os, sys\nwith open(os.environ['TRACE'], 'a') as f: print(sys.argv[1], file=f)\n"
             "sys.exit(int(os.getenv('VLESS_RC', '0')))\n"
         )
-        src = (ROOT / "install.sh").read_text()
-        # Keep the argument parser, menu, terminal reads and VLESS dispatch.
-        # Redirect all host paths and replace the privileged installation steps.
-        src = src.replace('$(id -u)', '0')
-        for prefix in ('/etc/', '/opt/', '/usr/local/', '/root/'):
-            src = src.replace(prefix, str(self.root) + prefix)
-        src = src.replace("/run/az-hub-install.", str(self.root / "az-hub-install."))
-        src = src.removesuffix("\nmain\n")
+        # Keep the actual loader, argument parser, menus and VLESS dispatch.
+        # Redirect every module before any of the privileged steps can run.
+        def sandbox(path):
+            src = (ROOT / path).read_text().replace('$(id -u)', '0')
+            for prefix in ('/etc/', '/opt/', '/usr/local/', '/root/', '/var/lib/az-hub/'):
+                src = src.replace(prefix, str(self.root) + prefix)
+            return src.replace("/run/az-hub-", str(self.root / "az-hub-"))
+
+        for module in (ROOT / "overlay/bin").glob("az_install_*.sh"):
+            path = module.relative_to(ROOT)
+            (self.root / path).write_text(sandbox(path).replace("collect_choices() {", "real_choices() {"))
+        src = sandbox("install.sh").removesuffix("\nmain\n")
         self.assertTrue(src.rstrip().endswith('}'))
-        src = src.replace("collect_choices() {", "real_choices() {")
         (self.root / "install.sh").write_text(src + """
 base_installed() { return 0; }
 layer_installed() { test -e "$REPO_DIR/awg"; }

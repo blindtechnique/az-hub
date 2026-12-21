@@ -540,8 +540,11 @@ def exercise(tmp, ips, sessions, app_dns):
                     # Install the real optional history writer only for this scenario.
                     writer = Path("/opt/antizapret-awg/awg_stats.py")
                     writer.parent.mkdir(exist_ok=True)
-                    assert not writer.exists()
-                    shutil.copyfile(root / "overlay/bin/awg_stats.py", writer)
+                    sources = root / "overlay/bin"
+                    writers = [writer, *(writer.parent / p.name for p in sources.glob("awg_stats_*.py"))]
+                    assert not any(os.path.lexists(path) for path in writers)
+                    for path in writers:
+                        shutil.copyfile(sources / path.name, path)
 
                     # The installed wrapper must forward stdin. Ignore mismatched credentials.
                     run(ctl, "stats", "--record")
@@ -648,7 +651,8 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(temp["vpn"], True)
                     print("Expired client renewed through the bot with original credentials and URL", flush=True)
                     run(ctl, "delete", "temporary")
-                    writer.unlink()
+                    for path in writers:
+                        path.unlink()
                     run(ctl, "doctor")
                     exchange()
             finally:

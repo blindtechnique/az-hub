@@ -36,6 +36,18 @@ class Delivery(unittest.TestCase):
         result = worker.respond(self.root, json.dumps(data).encode())
         return result.get("payload", result)
 
+    def assert_router_export(self, card, label, expected):
+        import az_console_files as console
+
+        def choose(_, options, *args):
+            self.assertEqual(options.count(label), 1)
+            return options.index(label) + 1
+
+        with patch.object(console.ui, "choose", side_effect=choose), patch.object(console, "output") as send:
+            console.local_file(self.root, card, card["profiles"][0])
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[2:], expected)
+
     def test_keenetic_udp_copies_only_the_authorized_antizapret_profile(self):
         import az_console_files as console
         index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t20990101000000Z\t\t01\tunknown\t/CN=alex\n")
@@ -80,7 +92,7 @@ class Delivery(unittest.TestCase):
         by_mode = {b["mode"]:b for b in self.page(token)["bundles"]}
         for vendor, title in worker.az_router.VENDORS.items():
             reply = self.rpc("files","ovpn:"+vendor,key="alex")["files"]
-            self.assertEqual(len(reply), 2)
+            self.assertCountEqual([row["mode"] for row in reply], ["az", "vpn"])
             for record in reply:
                 mode = record["mode"]
                 name, raw = self.get(by_mode[mode]["routers"][vendor])
@@ -94,12 +106,8 @@ class Delivery(unittest.TestCase):
                     self.assertTrue(raw.startswith(b"proto udp\nremote "))
                 if vendor == "openwrt":
                     self.assertTrue(raw.startswith(b"pull-filter ignore block-outside-dns"))
-                def pick_router(_, options, *args):
-                    return next(i for i,v in enumerate(options,1)
-                                if title in v and worker.az_share.MODES[mode] in v)
-                with patch.object(console.ui,"choose",side_effect=pick_router), patch.object(console,"output") as send:
-                    console.local_file(self.root,card,card["profiles"][0])
-                    self.assertEqual(send.call_args.args[2:],(name,raw))
+                label = f"{title} · OpenVPN · {worker.az_share.MODES[mode]} UDP"
+                self.assert_router_export(card, label, (name, raw))
         tp = by_mode["az"]["routers"]["tplink"]
         self.assertTrue(self.get(tp)[1].startswith(routes.encode()))
         for invalid in (routes+"up /bin/false\n",routes.replace("172.29.","10.29."),routes+"route 0.0.0.0 0.0.0.0\n"):
@@ -278,7 +286,6 @@ class Delivery(unittest.TestCase):
         self.assertEqual(fixture.Grants.http_status(self,link,"GET"),404)
 
     def test_vendor_wg_permissions_and_original_files(self):
-        import az_console_files as console
         self.wg.write_text(self.router_fixture())
         am = self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.router_fixture("1.5"))
         originals = self.wg.read_bytes(), am.read_bytes()
@@ -289,7 +296,7 @@ class Delivery(unittest.TestCase):
         card = self.call("show")
         for vendor,title in worker.az_router.VENDORS.items():
             reply = self.rpc("files","vanilla:"+vendor,key="alex")["files"]
-            self.assertEqual(len(reply),2 if vendor=="openwrt" else 1)
+            self.assertCountEqual([row["fmt"] for row in reply], ["wg", "am"] if vendor == "openwrt" else ["wg"])
             for record in reply:
                 fmt = record["fmt"]
                 name, raw = self.get(grants[fmt]["routers"][vendor])
@@ -297,12 +304,9 @@ class Delivery(unittest.TestCase):
                 self.assertEqual(b"MTU =" in raw,vendor!="tplink")
                 self.assertIn(b"PresharedKey =",raw)
                 self.assertEqual(b"Jc =" in raw, fmt=="am")
-                def select(_, choices, *args):
-                    proto = "WireGuard" if fmt=="wg" else "AmneziaWG"
-                    return next(i for i,v in enumerate(choices,1) if title in v and proto in v)
-                with patch.object(console.ui,"choose",side_effect=select), patch.object(console,"output") as send:
-                    console.local_file(self.root,card,card["profiles"][0])
-                    self.assertEqual(send.call_args.args[2:],(name,raw))
+                self.assertEqual(record["mode"], "az")
+                proto = "WireGuard" if fmt == "wg" else "AmneziaWG 1.5"
+                self.assert_router_export(card, f"{title} · {proto} · AntiZapret", (name, raw))
         self.assertEqual((self.wg.read_bytes(),am.read_bytes()),originals)
         forged = worker.hub.fingerprint("mikrotik", grants["am"]["file"])
         self.assertIsNone(self.get(forged))

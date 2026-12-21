@@ -15,6 +15,19 @@ PROGRAM = Path("/opt/antizapret-awg")
 REL = Path("var/lib/az-hub/state")
 MARKER = ".state-v1"
 TRANSFER = ".state-transfer-v1"
+# Keep these lists self-contained for standalone copies and layout recovery.
+# An older updater reads the target lists via az_install_manifest.checkout_paths.
+# The standalone page needs only the registry. Install dependencies before entry points.
+REGISTRY_MODULES = (
+    "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
+    "az_registry_devices.py", "az_registry_traffic.py",
+)
+STATS_MODULES = (
+    "awg_stats_wg.py", "awg_stats_ovpn.py", "awg_stats_vless.py", "awg_stats_views.py",
+)
+DOCTOR_MODULES = (
+    "awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
+)
 FILES = {
     "clients", "client-registry.json", "client-registry.lock", "client-registry.actions.lock",
     "client-registry.access.lock", "access-status.json", "install-state.env", "bot.env", "expiry.tsv",
@@ -277,6 +290,23 @@ def upgrade(base: Path, *, undo=None):
         raise
 
 
+def _state_consumers(directory: Path, base: Path) -> list[Path]:
+    """Include new dependencies of existing helpers on pre-state-layout hosts."""
+    required = ["az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py"]
+    if (base / "az_clients.py").is_file():
+        required.extend(REGISTRY_MODULES)
+    if (base / "awg_stats.py").is_file():
+        required.extend(STATS_MODULES)
+    if (base / "awg-doctor.sh").is_file():
+        required.extend(DOCTOR_MODULES)
+    # Missing required sources must fail the transfer before publishing a new
+    # entry point. The caller rolls back any helpers already written.
+    return [directory / name for name in required] + [
+        path for path in sorted(directory.iterdir())
+        if path.suffix in (".py", ".sh") and path.name not in required and (base / path.name).is_file()
+    ]
+
+
 def deploy(branch: str = "") -> None:
     """Switch helpers, systemd policies and state together on the first update."""
     import az_access
@@ -302,14 +332,11 @@ def deploy(branch: str = "") -> None:
         with upgrade(base, undo=stack):
             # Also handle --install-bot on an older layer. Switch all previously
             # installed state consumers, without installing optional components.
-            for src in sorted((repo / "overlay/bin").iterdir()):
+            for src in _state_consumers(repo / "overlay/bin", base):
                 dst = base / src.name
-                if src.suffix not in (".py", ".sh"):
-                    continue
-                required = src.name in ("az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py")
-                if required or dst.is_file():
-                    if not dst.is_file() or dst.read_bytes() != src.read_bytes():
-                        replace(stack, dst, src.read_bytes(), 0o755)
+                content = src.read_bytes()
+                if not dst.is_file() or dst.read_bytes() != content:
+                    replace(stack, dst, content, 0o755)
             for name in ("awg-stats.service", "awg-expire.service"):
                 if (units / name).exists():
                     unit = (repo / "bot" / name).read_bytes()

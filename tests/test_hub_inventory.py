@@ -1254,7 +1254,7 @@ class Inventory(unittest.TestCase):
         files = self.snapshot()
         fetch = source.side_effect
         for broken in (b"not gzip", gzip.compress(b"partial")[:-3], gzip.compress(b"2024-12")):
-            def bad(url, timeout):
+            def bad(url, timeout, *, broken=broken):
                 return io.BytesIO(broken) if "asn-" in url else fetch(url, timeout)
             source.side_effect = bad
             with patch.object(az_geo, "already_installed", return_value=False), \
@@ -1303,7 +1303,7 @@ class Inventory(unittest.TestCase):
         _, mm = self.geo_source()
         original = mm.open_database
         for problem in ("type", "empty", "limit"):
-            def invalid(path):
+            def invalid(path, *, problem=problem):
                 ctx = original(path)
                 db = ctx.__enter__.return_value
                 if problem == "type":
@@ -1323,7 +1323,7 @@ class Inventory(unittest.TestCase):
         old = az_geo.generation()
         write = az_geo.write
         for error in ("space", "disabled"):
-            def intercept(path, value):
+            def intercept(path, value, *, error=error):
                 if error == "space" and path.name=="current":
                     raise OSError("no space")
                 if error == "disabled" and path.name=="release":

@@ -222,7 +222,8 @@ class PageSetup(unittest.TestCase):
     def test_disable_home_preserves_vless_443_and_subscription_site(self):
         style = p.page_style
         host = "test.example"
-        for mode in ("off", "on", "keep", "only", "tls-only"):
+
+        def check(mode):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 front = root/"az-hub-public.conf"
@@ -261,6 +262,9 @@ class PageSetup(unittest.TestCase):
                 self.assertEqual(site.stat().st_ino,inode)
                 self.assertEqual([x.args for x in command.call_args_list],
                                  [("nginx","-t"),("systemctl","reload","nginx")])
+
+        for mode in ("off", "on", "keep", "only", "tls-only"):
+            check(mode)
 
     def test_first_default_and_decline_are_persistent(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:

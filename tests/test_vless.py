@@ -579,8 +579,7 @@ class Profiles(unittest.TestCase):
         self.assertFalse(upstream.snat_present(nat + " -p udp", "warp-vpn", "10.28.240.2", "0x4"))
 
     def test_warp_global_masked_rules(self):
-        for table, mark, mode, dev in (("1", 2, "az", "warp-antizapret"),
-                                       ("2", 4, "vpn", "warp-vpn")):
+        def check(table, mark, mode, dev):
             rule = dict(src="all", table=table, fwmark=hex(mark), fwmask="0x6")
             route = dict(table=table, dst="default", dev=dev)
             nat = f"-A POSTROUTING -s {self.c[mode]} -o {dev} -j MASQUERADE"
@@ -604,6 +603,9 @@ class Profiles(unittest.TestCase):
                         self.assertFalse(upstream.warp(run, self.c, [], nat)["policies"])
                 with patch.dict(route, dev="eth0"):
                     self.assertFalse(upstream.warp(run, self.c, [], nat.replace(dev, "eth0"))["policies"])
+
+        check("1", 2, "az", "warp-antizapret")
+        check("2", 4, "vpn", "warp-vpn")
 
     def test_wrong_warp_route_is_visible(self):
         report = {"policies": [dict(mode="az", table="13335", mark="0x2",
@@ -649,6 +651,20 @@ class Profiles(unittest.TestCase):
         rule["expr"].pop(0)
         with self.assertRaises(ValueError):
             n.ports.check(nft, 8443, items, set())
+
+    def test_deferred_nat_lookups_use_each_rules_family_and_table(self):
+        expr = [{"match": {"left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                           "op": "in", "right": "@incoming"}}, {"redirect": {"port": 9443}}]
+        sets = {("ip", "first", "incoming"): [8443], ("inet", "second", "incoming"): [8080]}
+        items = [{"rule": dict(family=family, table=table, chain="in", handle=1, expr=expr)}
+                 for family, table, _ in sets]
+
+        def nft(*args):
+            return json.dumps({"nftables": [{"set": {"name": "incoming", "elem": sets[args[-3:]]}}]})
+
+        with patch.object(n.ports, "contains", return_value=False) as deferred:
+            n.ports.check(nft, 8443, items, set())
+        self.assertEqual([n.ports.contains(*call.args) for call in deferred.call_args_list], [True, False])
 
     def test_separation(self):
         c, u = self.c, self.u
@@ -1555,6 +1571,17 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             self.assertEqual(restored["digest"],digest)
             self.assertFalse(feed.bind_once(restored,"b"*64,True))
 
+    def test_page_links_keep_user_and_transport(self):
+        c = dict(self.c, xhttp_port=24443, tls_port=9443, primary="tls")
+        c["users"]["bob"] = p.new_user()
+        data = m.profile_delivery.render_feed(c, [c["fake"]])
+        for name, user in c["users"].items():
+            page = data["pages"][m.mobile_path(c, user, "page-az")]
+            self.assertEqual(page["client"], name)
+            self.assertEqual([(kind, link) for app, kind, _, link in page["choices"] if app == "happ"],
+                             [(kind, c["base"] + m.mobile_path(c, user, key))
+                              for kind, key in (("tls", "tls-happ-az"), ("tcp", "happ-az"), ("xhttp", "xhttp-happ-az"))])
+
     def test_private_connection_pages(self):
         c, user = self.c, self.u
         def build():
@@ -1611,9 +1638,9 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
         self.assertTrue(set(paths.values()).isdisjoint(build()["pages"]))
 
     def test_creation_only_sends_az(self):
-        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
-                              text="alice 7", answer=AsyncMock())
-        for links in ({"happ": "https://sub.example/az/limited"}, {}):
+        def check(links):
+            msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
+                                  text="alice 7", answer=AsyncMock())
             replies = [None, links]
             with patch.object(bot, "vl_call", AsyncMock(side_effect=replies)) as call, \
                     patch.object(bot.vless_delivery, "send_link", AsyncMock()) as link, \
@@ -1637,6 +1664,9 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 else:
                     raw.assert_awaited_once_with(msg, "alice")
                     link.assert_not_awaited()
+
+        check({"happ": "https://sub.example/az/limited"})
+        check({})
 
     def test_delivery_error_returns_home(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), from_user=SimpleNamespace(id=42),
@@ -2413,15 +2443,11 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             call.assert_not_awaited()
 
     def test_xhttp_delivery_scope_and_home(self):
-        chat = SimpleNamespace(type="private", id=42)
-        msg = SimpleNamespace(chat=chat, delete=AsyncMock(side_effect=lambda: events.append("removed")))
-        cb = SimpleNamespace(message=msg, from_user=chat)
-        for op, target, scope in (("xhapp", "happ", "az"), ("xboth", "happ", "both"),
-                                  ("xng", "v2rayng", "az"), ("xtun", "v2rayng-tun", "az"),
-                                  ("xngboth", "v2rayng", "both"), ("xngvpn", "v2rayng", "vpn"),
-                                  ("xfileh", "happ", None), ("xfileng", "v2rayng", None),
-                                  ("xfilevpn", "vpn", None)):
+        def check(op, target, scope):
             events = []
+            chat = SimpleNamespace(type="private", id=42)
+            msg = SimpleNamespace(chat=chat, delete=AsyncMock(side_effect=lambda: events.append("removed")))
+            cb = SimpleNamespace(message=msg, from_user=chat)
             result = {target: "url"} if scope else ({"az": "private", "vpn": "file"} if target == "vpn" else "file")
             with (self.subTest(op=op), patch.object(bot, "vl_call", AsyncMock(side_effect=[
                     {"alice": {"expires": 0}}, {"xhttp_port": 24443}, result])) as call,
@@ -2439,6 +2465,13 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                     call.assert_awaited_with("export", "alice", "--xhttp", *args)
                     self.assertEqual(events, ["file", "removed", "home"])
                     self.assertIn("alice", doc.await_args.args[3])
+
+        for op, target, scope in (("xhapp", "happ", "az"), ("xboth", "happ", "both"),
+                                  ("xng", "v2rayng", "az"), ("xtun", "v2rayng-tun", "az"),
+                                  ("xngboth", "v2rayng", "both"), ("xngvpn", "v2rayng", "vpn"),
+                                  ("xfileh", "happ", None), ("xfileng", "v2rayng", None),
+                                  ("xfilevpn", "vpn", None)):
+            check(op, target, scope)
 
     def test_client_addresses(self):
         import online
@@ -2565,7 +2598,7 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             self.assertTrue(all(c.args == ("list",) for c in hub.await_args_list))
 
     def test_client_card_returns_home_after_each_delivery(self):
-        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink"):
+        def check(op):
             events = []
             msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), delete=AsyncMock(side_effect=lambda: events.append("removed")),
                                   answer=AsyncMock(side_effect=lambda text, **kw: events.append(text)))
@@ -2587,6 +2620,9 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 if op == "vpnlink":
                     self.assertEqual(send.await_args.args[-1], "uri")
                 msg.answer.assert_awaited_once_with("home", parse_mode="HTML", reply_markup="keyboard")
+
+        for op in ("send", "sendvpn", "happ", "happfull", "v2rayng", "v2rayng-tun", "singbox", "vpnsub", "vpnlink"):
+            check(op)
 
     def test_bot_private_only(self):
         msg = SimpleNamespace(chat=SimpleNamespace(type="group", id=-1), answer=AsyncMock())
@@ -2990,7 +3026,7 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             system.assert_called_once_with("daemon-reload")
 
     def test_request_unit_with_membership_change_publishes_first(self):
-        for fail in (True, False):
+        def exercise(fail):
             with self.subTest(fail=fail), self.request_unit_fixture() as (apply, system, reconcile):
                 path = m.UNIT/"az-vless-feed@.service"
                 path.write_bytes(b"old")
@@ -3014,6 +3050,9 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                     check.assert_called_once()
                     reconcile.assert_called_once_with({})
                     self.assertEqual((m.ETC/"pending.json").exists(), fail)
+
+        exercise(True)
+        exercise(False)
 
     def test_request_unit_never_masks_core_or_network_changes(self):
         with self.request_unit_fixture() as (apply, system, _):

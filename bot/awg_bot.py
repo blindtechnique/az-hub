@@ -11,6 +11,7 @@ import asyncio
 from pathlib import Path
 import html
 import json
+import logging
 import os
 import re
 import socket
@@ -63,7 +64,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from dialog_storage import DialogStorage
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError
 from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup,
@@ -272,10 +273,15 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
         if await bot_jobs.edit_screen(c.message, text, markup, is_admin):
             return c.message
     except TelegramBadRequest:
+        if not bot_jobs.current_visit(is_admin) or not is_admin(c.message.chat.id):
+            return
         try:
             return await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-        except Exception:  # noqa: BLE001
-            pass
+        except (TelegramAPIError, OSError):
+            # Delivery may have succeeded. Do not send again or replay the callback.
+            logging.getLogger(__name__).warning("Telegram не подтвердил отправку экрана")
+        except Exception as exc:
+            logging.getLogger(__name__).error("Ошибка отправки экрана (%s)", type(exc).__name__)
 
 
 # ── меню ──────────────────────────────────────────────────────────────────────

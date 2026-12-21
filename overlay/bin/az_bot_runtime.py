@@ -1,4 +1,5 @@
 """Prepare an immutable bot runtime before touching the active service."""
+from collections.abc import Iterable
 import fcntl
 import grp
 import hashlib
@@ -9,17 +10,27 @@ import re
 import subprocess as sp
 import sys
 import tempfile
+from typing import TextIO, TypedDict
+
+Edit = tuple[Path, bytes, int]
+
+
+class BuildOptions(TypedDict):
+    check: bool
+    stdout: TextIO
+    umask: int
+    pass_fds: tuple[int, ...]
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "bot/requirements.txt"
 
 
-def directory(dest):
+def directory(dest: Path) -> Path:
     digest = hashlib.sha256(LOCK.read_bytes()).hexdigest()
     return dest / "bot-envs" / f"{sys.implementation.cache_tag}-{digest}-isolated"
 
 
-def smoke(python):
+def smoke(python: Path) -> bool:
     if not python.is_file():
         return False
     env = dict(os.environ, AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="1")
@@ -27,8 +38,8 @@ def smoke(python):
                    ROOT / "bot/awg_bot.py"], env=env, capture_output=True, timeout=30).returncode == 0
 
 
-_staged = {}
-_plans = {}
+_staged: dict[Path, TextIO] = {}
+_plans: dict[Path, tuple[bytes, set[str]]] = {}
 
 
 def stage(parent: Path, python: Path) -> Path:
@@ -72,7 +83,7 @@ def discard_unpublished(target: Path) -> None:
         sync_dir(target.parent)
 
 
-def prepare(dest):
+def prepare(dest: Path) -> Path:
     target = directory(dest)
     parent = target.parent
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -109,7 +120,7 @@ def prepare(dest):
             sync_dir(parent)
         try:
             # Keep the install lock until any surviving writer has exited.
-            build = dict(check=True, stdout=sys.stderr, umask=0o022, pass_fds=(lock.fileno(),))
+            build: BuildOptions = dict(check=True, stdout=sys.stderr, umask=0o022, pass_fds=(lock.fileno(),))
             sp.run([sys.executable, "-Im", "venv", target], **build)
             flags = ["--disable-pip-version-check", "--no-input", "--require-hashes",
                      "--only-binary=:all:", "--timeout", "20", "--retries", "2"]
@@ -140,7 +151,7 @@ SCRIPTS = ("az_audit.py", "az_approval.py", "restore_guide.py", "az_bot_presence
            *(f"az_bot_{w}.py" for w in WORKERS))
 
 
-def account():
+def account() -> None:
     # A second member of this group would gain access to all worker sockets.
     try:
         user = pwd.getpwnam(USER)
@@ -158,12 +169,12 @@ def account():
         raise ValueError(f"Занят системный пользователь или группа {USER}")
 
 
-def frontend_files(dest, edits):
+def frontend_files(dest: Path, edits: Iterable[Edit]) -> dict[Path, bytes]:
     return {path.relative_to(dest): data for path, data, _ in edits
             if path.parent == dest / "bot" or path in (dest / "az_reports.py", dest / "az_schedule.py")}
 
 
-def verify_frontend(dest: Path, edits, proc: Path = Path("/proc")) -> None:
+def verify_frontend(dest: Path, edits: Iterable[Edit], proc: Path = Path("/proc")) -> None:
     """Compare the planned payload with the read-only mount seen by the running bot."""
     def main_pid() -> str:
         value = sp.check_output(["systemctl", "show", "awg-bot.service", "-p", "MainPID", "--value"],
@@ -201,7 +212,7 @@ def verify_frontend(dest: Path, edits, proc: Path = Path("/proc")) -> None:
                 guard.close()
 
 
-def frontend(dest, edits):
+def frontend(dest: Path, edits: Iterable[Edit]) -> str:
     # Publish a complete read-only tree. Old units keep their original code
     # until restart, and a rollback only needs to restore the previous unit.
     files = frontend_files(dest, edits)
@@ -227,7 +238,7 @@ def frontend(dest, edits):
     return target.name
 
 
-def matches(template, service):
+def matches(template: str, service: str) -> bool:
     # Accept only the exact older EnvironmentFile when retiring an old unit.
     if "EnvironmentFile=/opt/antizapret-awg/bot.env\n" in service:
         template = template.replace("EnvironmentFile=/var/lib/az-hub/state/bot.env\n",
@@ -236,7 +247,7 @@ def matches(template, service):
     return bool(re.fullmatch(pattern.replace("@SOURCE@", r"frontend-[0-9a-f]{64}"), service))
 
 
-def deployment(dest, units, edits, python):
+def deployment(dest: Path, units: Path, edits: Iterable[Edit], python: Path) -> list[Edit]:
     result = []
     for name in SCRIPTS:
         result.append((dest / name, (ROOT / "overlay/bin" / name).read_bytes(), 0o644))

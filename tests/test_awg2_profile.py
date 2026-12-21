@@ -346,7 +346,7 @@ class CliTests(unittest.TestCase):
 
     def test_installer_rejects_failed_or_mismatched_awg2_start(self):
         self.assertEqual(self.run_cli().returncode, 0)
-        source = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
+        source = (ROOT / "overlay/bin/az_awg_interfaces.sh").read_text()
         block = re.search(r"^switch_services\(\).*?^\}", source, re.M | re.S).group()
         dest = self.root / "installed"
         dest.mkdir()

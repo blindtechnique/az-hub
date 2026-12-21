@@ -188,7 +188,7 @@ class Review(unittest.TestCase):
             self.assertNotEqual(runner._proxy_blob(local, settings), runner._blob_id(raw))
 
     def test_pinned_source_matches_installer(self):
-        install = (ROOT / "install.sh").read_text()
+        install = (ROOT / "overlay/bin/az_install_base.sh").read_text()
         self.assertIn(f'local ref="{runner.BASE_COMMIT}"', install)
         self.assertIn(f'local tree="{runner.BASE_TREE}"', install)
 
@@ -254,11 +254,11 @@ class Transaction(unittest.TestCase):
         import os
         import signal
 
-        def interrupted(action):
+        def interrupted(action, *args):
             pid = os.fork()
             if pid == 0:
                 try:
-                    action()
+                    action(*args)
                 finally:
                     os._exit(1)
             _, status = os.waitpid(pid, 0)
@@ -276,8 +276,8 @@ class Transaction(unittest.TestCase):
                 for name in list(self.base.PINS)[:count-1]:
                     self.change(name)
                 with patch.object(self.base, "replace", side_effect=kill_after_write):
-                    interrupted(lambda: self.change(list(self.base.PINS)[count-1]))
-                    interrupted(lambda: self.base.rollback(self.root))
+                    interrupted(self.change, list(self.base.PINS)[count-1])
+                    interrupted(self.base.rollback, self.root)
                 self.assertTrue((self.state/"pending.json").exists())
                 self.base.rollback(self.root)
                 self.assertFalse((self.state/"pending.json").exists())

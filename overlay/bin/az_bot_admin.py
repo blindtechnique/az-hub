@@ -218,9 +218,9 @@ def respond(root: Path, raw: bytes) -> Payload:
     tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
     if op == "history":
         access = manager(root, uid)
-        data = az_audit.page(root, value)
+        history = az_audit.page(root, value)
         require(manager(root, uid) == access)
-        return data
+        return dict(history)
     if op in ACTIONS:
         return roles(root, tasks, uid, op, value, token)
     if op == "take":

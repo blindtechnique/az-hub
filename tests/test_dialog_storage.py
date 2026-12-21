@@ -1,6 +1,7 @@
 """Run with the real pinned aiogram runtime, without Telegram or live profiles."""
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -64,6 +65,19 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await (await self.open(admins=[43])).get_state())
         self.assertIsNone(await (await self.open(epoch="changed")).get_state())
         self.assertIsNone(await (await self.open()).get_state())
+
+    async def test_invalid_saved_data_does_not_block_a_different_admin(self):
+        await self.first.set_state("Flow:hub_input")
+        await self.first.update_data(hub_edit="client")
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO dialogs SELECT 43,epoch,expires,state,'{' FROM dialogs WHERE uid=42")
+        store = DialogStorage(self.db)
+        await store.activate(18, {42, 43}, "a")
+        self.assertEqual(await store.get_state(self.key), "Flow:hub_input")
+        self.assertIsNone(await store.get_state(StorageKey(bot_id=18, user_id=43, chat_id=43)))
+        await store.activate(18, {43}, "b")
+        self.assertIsNone(await store.get_state(self.key))
+        self.assertEqual(await store.get_data(self.key), {})
 
     async def test_expiry(self):
         await self.first.set_state("Flow:hub_input")

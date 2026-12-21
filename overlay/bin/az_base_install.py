@@ -70,7 +70,8 @@ def stage(root: Path, expected: str, target: Path) -> None:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with stock.extractfile(item) as src, dest.open("wb") as out:
                     shutil.copyfileobj(src, out)
-                dest.chmod(0o600)
+                mode = recovery.ca_mode(item.mode) if item.name == recovery.CA_CERT else 0o600
+                dest.chmod(mode)
 
 
 def finish(root: Path, expected: str) -> None:

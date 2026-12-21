@@ -29,6 +29,7 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 INTEG=patches/antizapret-awg-integration.sh
+AWG_SOURCES=("$INTEG" overlay/bin/az_awg_{kernel,interfaces,migration}.sh)
 
 # Подставной ss: обе раскладки, с колонкой Netid и без неё. Настоящий ss
 # печатает её не всегда, и правка, угадавшая одну, обязана работать в обеих.
@@ -190,12 +191,13 @@ fi
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "6. Заплаты на месте"
-if grep -q "print \$5" "$INTEG" install.sh; then
+INSTALL_SOURCES=(install.sh overlay/bin/az_install_*.sh)
+if grep -q "print \$5" "${AWG_SOURCES[@]}" "${INSTALL_SOURCES[@]}"; then
     bad "где-то вернулся жёсткий \$5" "ss печатает Netid не всегда"
 else
     ok "номер колонки ss нигде не зашит наглухо"
 fi
-for f in "$INTEG" install.sh overlay/bin/client-awg.sh; do
+for f in "${AWG_SOURCES[@]}" "${INSTALL_SOURCES[@]}" overlay/bin/client-awg.sh; do
     if grep -v '^[[:space:]]*#' "$f" | grep -q 'grep -qx'; then
         bad "в $f осталась труба с grep -qx" "она отдаёт 141 на длинном выводе"
     else
@@ -210,7 +212,7 @@ head_ "7. Миграция переживает хост без маршрута
 # do_migrate прямо здесь — уже ПОСЛЕ того, как конфиги переименованы и в
 # services.env лёг MODE=parallel. Повторный --migrate после этого коротит на
 # «уже parallel», и ванильный редирект не вернётся никогда.
-DL="$(grep -F 'difc="$(ip route get' "$INTEG")"
+DL="$(grep -F 'difc="$(ip route get' overlay/bin/az_awg_migration.sh)"
 if [ -z "$DL" ]; then
     bad "не нашли определение difc в do_migrate" "мерить нечего"
 else
@@ -230,7 +232,7 @@ head_ "8. Конфиг без PrivateKey не убивает сборку инт
 # написаны ровно на этот случай — и были недостижимы, потому что присваивание
 # умирало раньше.
 for fn in _extract_key _extract_key3; do
-    EK="$(grep -F "${fn}() {" "$INTEG")"
+    EK="$(grep -F "${fn}() {" overlay/bin/az_awg_interfaces.sh)"
     if [ -z "$EK" ]; then
         bad "не нашли $fn в интеграции" "мерить нечего"
         continue
@@ -287,7 +289,7 @@ fi
 # Повторный запрос после неверного MTU проверяет PTY в test_install_components.py.
 
 # Проверка статическая: убеждаемся, что рубежа с диапазоном там НЕТ.
-for f in "$INTEG" overlay/bin/awg-obfuscation.sh; do
+for f in "${AWG_SOURCES[@]}" overlay/bin/awg-obfuscation.sh; do
     if grep -v '^[[:space:]]*#' "$f" | grep -q '\-ge 576'; then
         bad "$f режет сохранённый MTU" "это сломает --update там, где значение уже записано"
     else

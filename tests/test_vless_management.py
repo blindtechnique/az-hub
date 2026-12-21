@@ -169,6 +169,8 @@ class Tools(unittest.TestCase):
             self.apply()
             state = self.r / "var/lib/az-hub/state"
             self.assertEqual(m.az_paths.data(m.DEST), state)
+            for name in (*m.az_paths.DOCTOR_MODULES, "awg-doctor.sh"):
+                self.assertEqual((m.DEST / name).read_bytes(), (m.ROOT / "overlay/bin" / name).read_bytes())
             self.assertEqual((state / "bot.env").read_bytes(), b"secret")
             self.assertTrue((state / "stats.db").is_file())
             self.assertIn(f"EnvironmentFile={state}/bot.env", (m.UNITS / m.BOT).read_text())

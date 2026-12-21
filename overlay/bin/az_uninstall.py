@@ -357,9 +357,10 @@ class Plan:
         # A page-only install uses just a small subset of the shared helpers.
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or (DEST / ".layer-rev").is_file()
                 or str(SYSTEM / "awg-bot.service") in self.files):
-            for name in ("az_paths", "az_identity", "az_clients", "az_access", "az_quota", "az_speed", "az_queues",
-                         "az_ovpn_speed", "az_vless_speed", "az_share", "az_router"):
-                path = DEST / (name + ".py")
+            for name in ("az_paths.py", "az_identity.py", *az_paths.REGISTRY_MODULES, "az_clients.py", "az_access.py",
+                         "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
+                         "az_share.py", "az_router.py"):
+                path = DEST / name
                 source = SRC / "overlay/bin" / path.name
                 if path.is_file() and path.read_bytes() == source.read_bytes():
                     self.add(path, source.read_bytes())

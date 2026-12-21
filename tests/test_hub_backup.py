@@ -71,7 +71,7 @@ class Cases(unittest.TestCase):
         h.page.write_text('{"enabled":true,"base":"https://example.org"}')
         return self.start(patch.object(page_style, "CONFIG", h.style))
 
-    def recovery_pair(self):
+    def recovery_pair(self, *, ca_mode=None):
         import tarfile
         import az_recover as r
         home = self.root / "fresh/root"
@@ -82,6 +82,8 @@ class Cases(unittest.TestCase):
                 path = self.a.root / r.info.IDENTITY.get(name, "fixture/" + name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(name.encode())
+                if name == r.CA_CERT and ca_mode is not None:
+                    path.chmod(ca_mode)
                 tar.add(path, arcname=name)
         setup = self.a.root / "root/antizapret/setup"
         setup.parent.mkdir(parents=True)
@@ -301,6 +303,53 @@ class Cases(unittest.TestCase):
         self.assertTrue((target/installer.base.RECEIPT).is_file())
         self.assertEqual(backup.digest(restored), expected)
         self.assertEqual(backup.digest(native), expected)
+
+    def test_native_ca_permissions_survive_import_and_resume(self):
+        import az_base_install as installer
+        import az_recover as recovery
+        self.page(self.a)
+        root, native, _ = self.recovery_pair(ca_mode=0o600)
+        stage = root/"staging"
+        stage.mkdir()
+        installer.stage(root, installer.preview(root), stage)
+        cert = stage / installer.destination(recovery.CA_CERT)
+        self.assertEqual(cert.stat().st_mode & 0o7777, 0o600)
+        self.assertEqual(cert.read_bytes(), recovery.CA_CERT.encode())
+        recovery.verify_peers(stage, native)
+        cert.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "ca.crt"):
+            recovery.verify_peers(stage, native)
+        other = cert.rename(cert.with_suffix(".original"))
+        other.chmod(0o600)
+        cert.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "ca.crt"):
+            recovery.verify_peers(stage, native)
+        self.assertEqual(other.stat().st_mode & 0o7777, 0o600)
+
+    def test_native_ca_modes_are_scoped_to_the_public_certificate(self):
+        import az_base_install as installer
+        import az_recover as recovery
+        import tarfile
+        self.page(self.a)
+        root, native, _ = self.recovery_pair()
+        for mode in (0o400, 0o440, 0o444, 0o600, 0o640, 0o644, 0o666, 0o755, 0o777):
+            with self.subTest(mode=oct(mode)):
+                with tarfile.open(native, "w:gz") as tar:
+                    for name in sorted(recovery.REQUIRED):
+                        path = self.a.root / recovery.info.IDENTITY.get(name, "fixture/" + name)
+                        path.chmod(mode)
+                        tar.add(path, arcname=name)
+                expected = installer.preview(root)
+                stage = root / str(mode)
+                stage.mkdir()
+                installer.stage(root, expected, stage)
+                for name in recovery.REQUIRED:
+                    dest = stage / installer.destination(name)
+                    want = mode if name == recovery.CA_CERT and mode <= 0o644 else 0o600
+                    self.assertEqual(dest.stat().st_mode & 0o7777, want)
+                    self.assertEqual(dest.read_bytes(), name.encode())
+                recovery.verify_peers(stage, native)
+                self.assertEqual(backup.digest(native), expected)
 
     def test_native_install_refuses_ambiguous_or_replaced_archive(self):
         import az_base_install as installer

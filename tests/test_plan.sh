@@ -148,7 +148,9 @@ for branch in main alpha; do
     lab="$WORK/upgrade-$branch"
     mk_stand "$lab" 2 1 >/dev/null
     mkdir -p "$lab/patches" "$lab/root/antizapret"
-    ln -s "$PWD/overlay" "$lab/overlay"
+    cp -R overlay "$lab/overlay"
+    sed -i -e "s|/etc/amnezia/amneziawg|$lab/etc|g" \
+        -e "s|/opt/antizapret-awg|$lab/dest|g" "$lab"/overlay/bin/az_install_*.sh
     cp "$(integ "$lab")" "$lab/patches/antizapret-awg-integration.sh"
     sed -i 's/10\.29\.9/172.22.9/g;s/10\.29\.8\.1/172.22.8.9/g' "$lab/etc/services.env"
     if [ "$branch" = main ]; then
@@ -235,7 +237,7 @@ if plan "$fresh" 3 --update --awg31 >/dev/null; then bad "3.1 при --update" "
 head_ "9. install.sh: флаг доходит вниз"
 # ${PLAN:+…} здесь уже ловили в соседнем месте: «0» тоже непустое, и план
 # уезжал бы вниз всегда — то есть ровно наоборот.
-DEC="$(grep -F 'plan=--plan; fi' install.sh | head -1)"
+DEC="$(grep -F 'plan=--plan; fi' overlay/bin/az_install_awg.sh | head -1)"
 if [ -z "$DEC" ]; then
     bad "в install.sh не найдено решение о --plan" "мерить нечего"
 else
@@ -281,7 +283,7 @@ else
 fi
 
 # Ранний выход в awg_layer: план не ставит статистику и бота.
-lay="$(sed -n '/^awg_layer()/,/^}/p' install.sh)"
+lay="$(sed -n '/^awg_layer()/,/^}/p' overlay/bin/az_install_awg.sh)"
 nl_lay() { printf '%s\n' "$lay" | grep -n "$1" | head -1 | cut -d: -f1; }
 r="$(nl_lay 'PLAN" = 1 \] && return 0')"
 s1="$(nl_lay '^    setup_stats$')"; s2="$(nl_lay '^    setup_bot$')"

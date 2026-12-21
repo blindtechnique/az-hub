@@ -15,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1] / "overlay"
 sys.path.insert(0, str(ROOT / "bin"))
 import parallel31 as p
+import awg_archive
 
 
 class Independent(unittest.TestCase):
@@ -112,7 +113,7 @@ class Independent(unittest.TestCase):
         self.engine = patch.object(p, "stage_engine")
         self.engine.start()
         self.addCleanup(self.engine.stop)
-        self.fail = False
+        self.fail_start = False
         for guard in (patch.object(p.host_guard, "check_targets"),
                       patch.object(p.host_guard, "snapshot", return_value={"units": [], "ports": {}})):
             guard.start()
@@ -165,7 +166,7 @@ class Independent(unittest.TestCase):
                 rc = int(unit not in self.active)
         else:
             self.assertEqual(a[2], "verify")
-            if self.fail and len(self.active) == len(p.TARGETS):
+            if self.fail_start and len(self.active) == len(p.TARGETS):
                 raise subprocess.CalledProcessError(1, a)
         if rc and kw.get("check", True):
             raise subprocess.CalledProcessError(rc, a)
@@ -333,12 +334,13 @@ class Independent(unittest.TestCase):
         (self.d / "up.sh").touch()
         shutil.copyfile(ROOT.parent / "update.sh", repo / "update.sh")
         installer = repo / "install.sh"
-        installer.write_text((ROOT.parent / "install.sh").read_text()
-                             .replace("/root/antizapret/", str(self.d) + "/")
-                             .replace("/etc/amnezia/amneziawg", str(self.d))
-                             .replace("/etc/systemd/system", str(self.units))
-                             .replace("/opt/antizapret-awg", str(self.dest))
-                             .replace('$(id -u)', '0'))
+        for path in [installer, *(repo / "overlay/bin").glob("az_install_*.sh")]:
+            path.write_text((ROOT.parent / path.relative_to(repo)).read_text()
+                            .replace("/root/antizapret/", str(self.d) + "/")
+                            .replace("/etc/amnezia/amneziawg", str(self.d))
+                            .replace("/etc/systemd/system", str(self.units))
+                            .replace("/opt/antizapret-awg", str(self.dest))
+                            .replace('$(id -u)', '0'))
         shutil.copy(ROOT.parent / "bot/awg-bot.service", repo / "bot")
         # No user creation or pip access in the PTY fixture.
         with (repo / "overlay/bin/az_bot_runtime.py").open("a") as out:
@@ -407,6 +409,8 @@ esac''',
             os.close(master)
             os.close(slave)
         self.assertEqual(proc.returncode, 0, output)
+        for module in (*p.az_paths.DOCTOR_MODULES, "awg-doctor.sh"):
+            self.assertEqual((self.dest / module).read_bytes(), (repo / "overlay/bin" / module).read_bytes())
         updater = self.bindir / "az-awg2-update"
         self.assertEqual(updater.read_bytes(), (repo / "update.sh").read_bytes())
         self.assertTrue(os.access(updater, os.X_OK))
@@ -451,6 +455,33 @@ esac''',
                     "vpn name", "$(id)", "host\nX=y", "x';id"):
             with self.assertRaises(ValueError, msg=bad):
                 validate(bad)
+
+    def test_deferred_endpoint_rewrites_keep_layer_hosts(self):
+        rewrites = [(["antizapret"], "two.example"), (["vpn3"], "three.example")]
+        with patch.object(p.client_endpoints, "rewrite_clients", return_value=1) as rewrite:
+            p.client_endpoints.apply(rewrites, self.dest, None, None)
+        original = b"[Peer]\r\nEndpoint = old.example:41111 # keep\r\n"
+        self.assertEqual([call.args[-1](original) for call in rewrite.call_args_list],
+                         [original.replace(b"old.example", host.encode()) for _, host in rewrites])
+
+    def test_deferred_restore_keeps_layer_hosts_and_service_ports(self):
+        plan = dict(AWG_ENDPOINT2="two.example", AZ_IFACE="az", AZ_PORT="41111", VPN_IFACE="vpn", VPN_PORT="41112",
+                    AWG_ENDPOINT3="three.example", AZ3_IFACE="az3", AZ3_PORT="42131", VPN3_IFACE="vpn3", VPN3_PORT="42132")
+        original = b"[Peer]\nEndpoint = old.example:12345\n"
+        for service in ("antizapret", "vpn", "antizapret3", "vpn3"):
+            directory = self.d / awg_archive.CLIENTS / service
+            directory.mkdir(parents=True)
+            (directory / (service + "-test-am.conf")).write_bytes(original)
+        args = SimpleNamespace(telegram=False, rewrite_endpoints=True)
+        with patch.object(p.client_endpoints, "rewrite_clients") as rewrite:
+            awg_archive.saved_endpoints(self.d, self.dest, plan, ("2", "3"), args)
+        actual = {call.args[0][0].parent.name: call.args[-1](original) for call in rewrite.call_args_list}
+        self.assertEqual(actual, {
+            "antizapret": b"[Peer]\nEndpoint = two.example:41111\n",
+            "vpn": b"[Peer]\nEndpoint = two.example:41112\n",
+            "antizapret3": b"[Peer]\nEndpoint = three.example:42131\n",
+            "vpn3": b"[Peer]\nEndpoint = three.example:42132\n",
+        })
 
     def test_issue_and_readdress(self):
         self.legacy()
@@ -648,7 +679,12 @@ esac''',
         self.assertEqual(live, original)
         self.assertEqual(self.snapshot(), before)
         failure = False
-        change("да")
+        with patch.object(p.client_endpoints, "rewrite_clients", wraps=p.client_endpoints.rewrite_clients) as rewrite:
+            change("да")
+        # Replay each transform after both interfaces have switched ports.
+        for call in rewrite.call_args_list:
+            path, = call.args[0]
+            self.assertEqual(call.args[-1](before[path]), path.read_bytes())
         after = p.read_state(self.services)
         for key, path, number in (("AZ", two, "45131"), ("VPN3", three, "45132")):
             iface = old[key+"_IFACE"]
@@ -711,7 +747,7 @@ esac''',
             with self.assertRaises(ValueError):
                 self.install()
         self.args.ports31 = None
-        self.fail = True
+        self.fail_start = True
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
         self.assertFalse(self.active)

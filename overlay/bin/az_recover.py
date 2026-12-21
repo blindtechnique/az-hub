@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -27,6 +28,12 @@ from az_stock import REQUIRED
 PROJECT = Path(__file__).resolve().parents[2]
 ROOTS = {"wireguard", "easyrsa3", "config", "custom", "knot-resolver"}
 RESUME = "bash /var/lib/az-hub/recovery/project/install.sh --recover"
+CA_CERT = "easyrsa3/pki/ca.crt"
+
+
+def ca_mode(mode: int) -> int:
+    """Keep normal certificate read permissions, never trust executable or writable-by-others modes."""
+    return mode if mode in (0o400, 0o440, 0o444, 0o600, 0o640, 0o644) else 0o600
 
 
 def stock_keys(path):
@@ -257,6 +264,14 @@ def verify_peers(root, stock):
     def peers(data):
         return sorted(re.findall(rb"(?mi)^[ \t]*PublicKey[ \t]*=[ \t]*([^\s#]+)", data))
     with tarfile.open(stock, "r:gz") as archive:
+        # Also check a resumed import where the original installer never reached finish().
+        cert = root / "etc/openvpn" / CA_CERT
+        meta = cert.lstat()
+        allowed = ca_mode(archive.getmember(CA_CERT).mode)
+        require(cert.resolve() == cert and stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                and meta.st_uid == os.geteuid() and meta.st_mode & 0o400
+                and not stat.S_IMODE(meta.st_mode) & ~allowed,
+                "Проверьте владельца и права восстановленного ca.crt")
         for mode in ("antizapret", "vpn"):
             name = f"wireguard/{mode}.conf"
             with archive.extractfile(name) as src:

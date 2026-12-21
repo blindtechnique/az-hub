@@ -65,6 +65,50 @@ class ProfileActions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.data)
         self.assertEqual(self.stock.call_count, 3)
 
+    async def test_cleanup_and_edit_errors_keep_creation_and_menu(self):
+        await self.click("vanilla:add")
+        self.msg.delete.side_effect = RuntimeError("private alex")
+        bot.bot.edit_message_text.side_effect = [bot.TelegramBadRequest(), RuntimeError("private alex")]
+        with self.assertLogs("profile_actions", "WARNING") as logs:
+            await bot.on_name(self.msg, self.state)
+        self.assertEqual(len(logs.output), 2)
+        for line in logs.output:
+            self.assertNotIn("alex", line)
+            self.assertNotIn("42", line)
+        self.assertFalse(self.data)
+        self.stock.assert_called_once_with(["4", "alex"])
+        self.sent.assert_awaited_once_with(42, "vanilla", "alex")
+        self.notice.assert_awaited_once()
+        progress, result, menu = self.msg.answer.await_args_list
+        self.assertIn("Создаю профиль", progress.args[0])
+        self.assertIn("Профиль создан", result.args[0])
+        self.assertEqual(menu.args[0], "home")
+        self.assertIs(menu.kwargs["reply_markup"], bot.after_creation.return_value)
+
+    async def test_already_visible_status_is_not_sent_again(self):
+        await self.click("vanilla:add")
+        self.msg.delete.side_effect = bot.TelegramBadRequest()
+        unchanged = bot.TelegramBadRequest()
+        unchanged.args = ("message is not modified",)
+        bot.bot.edit_message_text.side_effect = unchanged
+        with self.assertNoLogs("profile_actions", "WARNING"):
+            await bot.on_name(self.msg, self.state)
+        self.stock.assert_called_once_with(["4", "alex"])
+        self.msg.answer.assert_awaited_once()
+        self.assertEqual(self.msg.answer.await_args.args[0], "home")
+
+    async def test_revoked_during_edit_skips_fallback_and_creation(self):
+        async def revoke(*args, **kwargs):
+            self.allowed = False
+            raise bot.TelegramNetworkError("connection lost")
+
+        await self.click("vanilla:add")
+        bot.bot.edit_message_text.side_effect = revoke
+        await bot.on_name(self.msg, self.state)
+        self.msg.answer.assert_not_awaited()
+        self.stock.assert_not_called()
+        self.sent.assert_not_awaited()
+
     async def test_unknown_buttons_do_not_create_or_delete(self):
         for action in ("ovpndays:0","tempod:3650","temptype:missing","cldel:other:alex","cldel:ovpn:"):
             await self.click(action)

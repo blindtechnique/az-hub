@@ -57,10 +57,14 @@ def sock_path(iface: str) -> str:
     return os.path.join(RUN_DIRS[0], iface + ".sock")
 
 
+class _MissingSocket(SystemExit):
+    """Для wait отсутствие сокета временно, для остальных команд это ошибка CLI."""
+
+
 def talk(iface: str, payload: str) -> str:
     path = sock_path(iface)
     if not os.path.exists(path):
-        raise SystemExit(f"[awg3-uapi] нет UAPI-сокета {path} — интерфейс {iface} не поднят?")
+        raise _MissingSocket(f"[awg3-uapi] нет UAPI-сокета {path} — интерфейс {iface} не поднят?")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(10)
     try:
@@ -147,14 +151,16 @@ def cmd_show(iface: str) -> int:
 def cmd_wait(iface: str, timeout: float = 15.0) -> int:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        p = sock_path(iface)
-        if os.path.exists(p):
-            # сокет есть — убедимся, что демон уже отвечает
-            try:
-                talk(iface, "get=1\n\n")
-                return 0
-            except Exception:
-                pass
+        try:
+            reply = talk(iface, "get=1\n\n")
+        except (_MissingSocket, OSError):
+            # При старте демон может создать сокет раньше, чем начнёт отвечать.
+            reply = ""
+        except Exception as exc:
+            raise SystemExit(f"[awg3-uapi] {iface}: ошибка опроса UAPI ({type(exc).__name__})") from None
+        # EOF или обрыв посреди ответа ещё не означают готовность интерфейса.
+        if reply == "errno=0\n\n" or reply.endswith("\nerrno=0\n\n"):
+            return 0
         time.sleep(0.25)
     raise SystemExit(f"[awg3-uapi] {iface}: UAPI-сокет не появился за {timeout}s")
 

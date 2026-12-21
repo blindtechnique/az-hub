@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>AZ Hub 1.5.0 · Демо Telegram-бота</title>
+<title>AZ Hub 1.6.0 alpha · Демо Telegram-бота</title>
 <link rel="icon" href="assets/az-hub.svg">
 <style>
 :root{color-scheme:light dark;--bg:#fafbf8;--card:#fff;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9}
@@ -60,6 +60,15 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 #screen{background-color:#142939}
 #screen article{overflow-wrap:anywhere}
 .bar span{font-size:11px}
+.commands{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:5px;border:1px solid var(--line);border-radius:16px;margin-bottom:12px}
+.commands button{font-size:14px;min-height:44px;line-height:1.35;border-radius:12px;padding:6px 4px}
+.commands button[aria-current]{background:var(--tint);color:var(--accent)}
+.commands button:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+.commands button:disabled{opacity:.55;cursor:default}
+.chat a{font-size:15px;letter-spacing:0;text-decoration:underline;color:#99f5dc}
+.chat .note{margin:10px 0}
+.chat{min-width:0}
+.row button{overflow-wrap:anywhere}
 @media(max-width:720px){.related{margin-bottom:4px}#sampleNote{margin:4px 0 12px}}
 </style>
 </head>
@@ -67,60 +76,204 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" height="36" alt="">AZ Hub</a><button id="reset">↺ Сбросить</button></header>
 <main>
 <section>
-<div class="kicker">Telegram · AZ Hub 1.5.0</div>
-<h1>Управление клиентом</h1>
-<p>У Анны два устройства и одна квота. Попробуйте продлить доступ или оставить на её странице только AntiZapret.</p>
+<div class="kicker">Telegram · AZ Hub 1.6.0 alpha</div>
+<h1>Клиент и администратор</h1>
+<p>В демо два отдельных чата. В <strong>/my</strong> запросите для Анны ещё 5 ГБ. В <strong>/start</strong> откройте «Заявки» и проверьте новую квоту перед подтверждением.</p>
 <nav aria-label="Сценарии">
 <button data-go="home"><b>01</b><span>Карточка<small>Профили, устройства и расход трафика</small></span></button>
 <button data-go="term"><b>02</b><span>Срок и квота<small>Продлите доступ или добавьте 10 ГБ</small></span></button>
-<button data-go="page"><b>03</b><span>Выдача клиенту<small>Выберите, что Анна увидит по ссылке</small></span></button>
+<button data-go="page"><b>03</b><span>Страница и INCY<small>Объедините VLESS и AWG 3.1 в одной подписке</small></span></button>
 <button data-go="modes"><b>04</b><span>Режимы доступа<small>Проверьте, какие ключи продолжат работать</small></span></button>
 <button data-go="speed"><b>05</b><span>Скорость<small>Задайте общий лимит для всех устройств</small></span></button>
 <button data-go="alerts"><b>06</b><span>Уведомления<small>Настройте предупреждение об остатке трафика</small></span></button>
 </nav>
-<p class="note">Приглушённые кнопки в демо недоступны. Пример страницы Анны показывает выбор на момент открытия. Для сброса обновите демо.</p><p class="related"><a href="console.html">Консоль ↗</a><a id="sampleLink" href="connect.html" target="_blank" rel="noopener">Открыть страницу Анны ↗</a></p><p id="sampleNote" class="note" role="status"></p>
+<p class="note">Анна уже привязана к карточке. Данные вымышлены, Telegram и сервер не используются. В демо нет ожидания между заявками. Приглушённые кнопки недоступны.</p><p class="related"><a href="console.html">Консоль ↗</a><a id="sampleLink" href="connect.html" target="_blank" rel="noopener">Открыть страницу Анны ↗</a></p><p id="sampleNote" class="note" role="status"></p>
 </section>
-<section class="phone" aria-label="Пример диалога в Telegram">
-<div class="bar"><div class="person"><img src="assets/az-hub.svg" alt="" width="40" height="40"><strong>AZ Hub<small>бот</small></strong></div><span>ДЕМО</span></div>
+<section class="chat" aria-label="Пример диалога в Telegram">
+<div class="commands" role="group" aria-label="Два учебных аккаунта">
+<button data-go="main">/start · Владелец</button><button data-go="mine">/my · Анна</button>
+</div>
+<div class="phone">
+<div class="bar"><div class="person"><img src="assets/az-hub.svg" alt="" width="40" height="40"><strong>AZ Hub<small id="account">бот</small></strong></div><span>ДЕМО</span></div>
 <div id="screen"><noscript>Включите JavaScript для работы интерактивного примера.</noscript></div>
+</div>
+<p id="guide" class="note" role="status"></p>
 </section>
 </main>
 <script>
 const screenEl=document.querySelector('#screen');
-const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,shareAZ:true,shareVPN:true,revoked:false,serial:1,period:0,critical:true});
+const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,
+  shareAZ:true,shareVPN:true,shareAWG:true,incy:false,revoked:false,serial:1,period:0,critical:true,
+  portal:true,intake:false,pageGrant:true,requests:[],devices:new Set(['phone','laptop']),
+  hwidReset:false,bound:true,muted:new Set()});
 let state=initial();
 const modes={az:'AntiZapret',vpn:'Полный VPN'};
-const expiry=()=>new Date(state.created+state.days*86400000).toLocaleString('ru-RU',
+const utc=stamp=>new Date(stamp).toLocaleString('ru-RU',
   {timeZone:'UTC',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}).replace(',','');
-const status=()=>state.paused?'⏸ Пауза':state.az&&state.vpn?'🟢 Доступ открыт':
-  state.az||state.vpn?'🟡 Доступ открыт частично':'⏸ Оба режима выключены';
+const expiry=()=>utc(state.created+state.days*86400000);
+const status=()=>state.paused?'⏸ Доступ приостановлен · ручная пауза':state.az&&state.vpn?'🟢 Доступ открыт':
+  state.az||state.vpn?'🟡 Доступ открыт частично':'⏸ Доступ приостановлен';
 const allowed=m=>!state.paused&&state[m];
 const available=()=>state.revoked?[]:Object.keys(modes).filter(m=>allowed(m)&&(m==='az'?state.shareAZ:state.shareVPN));
 const pageModes={...modes,both:'AntiZapret + полный VPN'};
-let draft='';
+let draft='',draftAWG=false;
 const used=38;
-const quota=()=>state.quota?'📦 Общий лимит · '+state.quota+' ГБ\nПотрачено · 38 ГБ · осталось '+(state.quota-used)+' ГБ ('+Math.floor((state.quota-used)*1000/state.quota)/10+'%)'+
+const quota=()=>state.quota?'📦 Общий лимит · '+state.quota+' ГБ\nПотрачено · 38 ГБ · осталось '+(state.quota-used)+' ГБ ('+String(Math.floor((state.quota-used)*1000/state.quota)/10).replace('.',',')+'%)'+
   (state.period?'\nПериод · '+periods[state.period]:'')+(state.slow?'\nПосле исчерпания · до '+state.slow+' Мбит/с':''):'📦 Общий трафик · без лимита\nУчтено ранее · 38 ГБ';
 const periods=['Без сброса','Каждый день','По понедельникам','1-го числа месяца'];
 const speed=()=>state.speed?'Скорость ↓ '+state.speed+'  ↑ '+state.speed+' Мбит/с':'Скорость без ограничений';
 const duration=()=>state.days?'До '+expiry()+' UTC':'Без ограничения срока';
 const profileNames=['WireGuard / AWG 1.5','AmneziaWG 2.0','AmneziaWG 3.1','OpenVPN','VLESS'];
-function render(page='home',announce=true){
+const traffic='📊 <b>Трафик</b>\nВсего    ↓ 35 ГБ    ↑ 3 ГБ\nСегодня    ↓ 1,4 ГБ    ↑ 92 МБ';
+const awgLabel='AWG 3.1 · AntiZapret';
+const requestStates={pending:'⏳ Ожидает решения',done:'✅ Выполнена',cancelled:'Отменена',declined:'Отклонена'};
+const pending=()=>state.requests.filter(item=>item.status==='pending');
+const deviceNames={phone:'Телефон',laptop:'Ноутбук'};
+const online=()=>state.devices.has('phone')&&!state.paused&&(state.az||state.vpn);
+const demoID='000001';
+function syncPageLink(personal){
   const link=document.querySelector('#sampleLink');
-  const shared=available();
-  link.hidden=!shared.length;
-  if(shared.length)link.href='connect.html#'+new URLSearchParams({vless:1,ref:state.serial,days:state.days,quota:state.quota,az:+shared.includes('az'),vpn:+shared.includes('vpn')});
+  const shared=available(),awg=!state.revoked&&allowed('az')&&state.shareAWG;
+  const hasPage=!!(shared.length||awg);
+  const selectedMode=shared.length===2?'both':shared[0];
+  link.hidden=!hasPage||(personal&&!state.pageGrant);
+  if(!link.hidden)link.href='connect.html#'+new URLSearchParams({vless:+!!shared.length,ref:state.serial,days:state.days,quota:state.quota,
+    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),...(awg?{awg31:state.incy?'full':'limited'}:{})});
   else link.removeAttribute('href');
-  document.querySelector('#sampleNote').textContent=shared.length?'Демо страницы · VLESS · '+shared.map(m=>modes[m]).join(' + '):state.revoked?'Общая ссылка отозвана.':'Нет доступных профилей для этой ссылки.';
+  document.querySelector('#sampleNote').textContent=hasPage?'На момент открытия · '+[shared.length?'VLESS · '+pageModes[selectedMode]:'',awg?awgLabel:''].filter(Boolean).join(', '):state.revoked?'Общая ссылка отозвана.':'Нет доступных профилей для этой ссылки.';
+  if(personal&&!state.pageGrant)document.querySelector('#sampleNote').textContent='Выдача ссылки в /my не разрешена.';
+  return {link,shared,awg,hasPage,selectedMode};
+}
+function render(page='home',announce=true,fromRequest=null){
+  const personal=page.startsWith('my')||page==='mine';
+  const {link,shared,awg,hasPage,selectedMode}=syncPageLink(personal);
+  const canCombine=awg&&shared.length&&!state.incy;
+  const incyHint=awg?(shared.length?(state.incy?'INCY · VLESS и AWG в одной подписке':'INCY · пока только VLESS. Можно добавить AWG в ту же подписку.'):
+    state.incy?'INCY · подписка AWG':'INCY · Для AWG нужны AmneziaWG и выдача .conf.'):'INCY · подписка VLESS';
+  const pageSummary=(mode,showAWG,full)=>[
+    showAWG?awgLabel+' · '+(full?'AmneziaWG, ':'')+'AmneziaVPN':'',
+    mode?'VLESS · '+pageModes[mode]+' · Happ, v2rayNG, '+(mode!=='vpn'?'sing-box, ':'')+'AmneziaVPN':''
+  ].filter(Boolean).join('\n');
+  document.querySelector('#account').textContent=personal?'бот · чат Анны':'бот · чат владельца';
+  document.querySelector('[data-go=mine]').disabled=!state.portal;
+  document.querySelectorAll('.commands button').forEach(el=>{
+    if(el.dataset.go===(personal?'mine':'main'))el.setAttribute('aria-current','true');
+    else el.removeAttribute('aria-current');
+  });
+  const guide=document.querySelector('#guide');
+  guide.textContent=!state.portal?'Включить /my можно в «Компоненты → Клиентское меню».':
+    personal&&pending().length?'Решение принимает другой аккаунт. Откройте /start → «Заявки».':
+    personal?'В /my у Анны только её карточка. Управление доступом остаётся у администратора.':
+    'В демо клиентское меню уже включено. На новом сервере его включает владелец в «Компонентах».';
 
   const rows=[];
   const button=(label,action)=>({label,action});
   const row=(...buttons)=>rows.push(buttons);
   const go=(label,target)=>button(label,()=>render(target,true));
   const back=(target='home')=>row(go('⬅️ Назад',target));
+  const myCard=()=>go('👤 Карточка клиента','home');
+  const option=(label,key,target)=>button(label,()=>{state[key]=!state[key];render(target)});
+  function notice(name){
+    const off=state.muted.has(name);
+    row(button((off?'🔕 ':'🔔 ')+name,()=>{
+      if(off)state.muted.delete(name);else state.muted.add(name);
+      render(page);
+    }));
+  }
+  function showLink(){
+    if(!hasPage)return draw('Доступ не подтверждён или данные изменились. Откройте /my или обратитесь к администратору.',[[go('⬅️ Назад','myCard')]],true);
+    const example=link.cloneNode(true);
+    example.removeAttribute('id');
+    example.textContent='Открыть страницу Anna ↗';
+    const previous=screenEl.querySelector('.reply');
+    if(previous)previous.remove();
+    const reply=document.createElement('article');
+    reply.className='reply';
+    reply.append('🔗 Страница подключения\n',example);
+    screenEl.append(reply);
+    example.focus();
+  }
+  // Only the two sample chats above can start their respective workflows.
+  // Each plan depends on the limits at submission and may be applied once.
+  function requestOptions(){
+    const values=[5,10,25,50,100];
+    const closed={paused:'Снять ручную паузу',az:'Включить AntiZapret',vpn:'Включить Полный VPN'};
+    return {
+      access:{label:'Открыть доступ',values:Object.keys(closed).filter(k=>k==='paused'?state.paused:!state[k]),
+        caption:k=>closed[k],base:[state.paused,state.az,state.vpn,state.days].join('-')},
+      budget:{label:'Увеличить квоту',values:state.quota?values:[],caption:n=>'Квота · +'+n+' ГБ',base:state.quota+'-'+state.period},
+      speed:{label:'Повысить скорость',values:state.speed?values:[],caption:n=>'Скорость · ↓ '+(state.speed+n)+' ↑ '+(state.speed+n)+' Мбит/с',base:state.speed},
+      term:{label:'Продлить срок',values:state.days?[7,30,90,365]:[],caption:n=>'Продлить на '+n+' дней',base:state.days}
+    };
+  }
+  const requestTitle='📝 <b>Заявки</b> · Anna\n\n';
+  function offer(request,previous){
+    const lost=request.kind==='lost';
+    const hint=lost?'\n\nПопросить администратора отозвать все ключи этого устройства и выдать замену? До отзыва старые ключи продолжают работать. Сброс HWID их не отключает.':
+      '\nИзменения вступят в силу только после одобрения.';
+    draw(requestTitle+request.title+hint,[
+      [button('Отправить заявку',()=>{
+        if(!pending().some(item=>item.kind===request.kind&&(!lost||item.delta===request.delta))){
+          state.requests.unshift({...request,status:'pending',created:Date.now()});
+          const history=state.requests.filter(item=>item.status!=='pending');
+          state.requests=[...pending(),...history].slice(0,10);
+        }
+        render('myRequests');
+      })],
+      [button('⬅️ Назад',previous)]
+    ],true);
+  }
+  function pick(kind){
+    const choice=requestOptions()[kind];
+    const send=(delta,back)=>offer({kind,delta,base:choice.base,title:choice.caption(delta)},back);
+    if(choice.values.length===1)return send(choice.values[0],()=>render('myRequests'));
+    const options=choice.values.map(delta=>[button(choice.caption(delta),()=>send(delta,()=>pick(kind)))]);
+    draw(requestTitle+choice.label,[...options,[go('⬅️ Назад','myRequests')]],true);
+  }
+  function review(request){
+    const {kind,title,delta,created,base}=request;
+    const summary='📨 <b>'+title+'</b>\n👤 Anna\nTelegram ID · <code>'+demoID+'</code>\n'+utc(created)+' UTC';
+    const lost=kind==='lost';
+    const valid=()=>request.status==='pending'&&(lost?state.devices.has(delta):requestOptions()[kind].base===base);
+    const details=[[button('👤 Карточка клиента',()=>render('home',true,request))]];
+    function plan(approve){
+      const deadline=Date.now()+120000;
+      let change='';
+      if(kind==='budget')change='Новая квота · '+(state.quota+delta)+' ГБ\nУже использовано · 38 ГБ';
+      if(kind==='term'||kind==='access'){
+        const days=state.days+(kind==='term'?delta:0);
+        if(days)change='Доступ до '+utc(state.created+days*86400000)+' UTC';
+      }
+      if(lost)change='Будут отозваны · '+(delta==='phone'?'VLESS':awgLabel)+'\nКлючи других устройств сохранятся. Новое устройство добавляется отдельно.';
+      const text=approve?(change?change+'\n\n':'')+'Подтвердить изменение?':'Закрыть заявку без изменения профиля?';
+      const label=lost?'Отозвать ключи устройства':'✅ Подтвердить';
+      draw(summary+'\n\n'+text,[[button(approve?label:'Отклонить',()=>{
+        if(Date.now()>=deadline||request.status!=='pending'||(approve&&!valid()))return render('inbox');
+        if(approve){
+          if(kind==='budget')state.quota+=delta;
+          if(kind==='speed')state.speed+=delta;
+          if(kind==='term')state.days+=delta;
+          if(kind==='access')state[delta]=delta!=='paused';
+          if(lost)state.devices.delete(delta);
+        }
+        request.status=approve?'done':'declined';
+        syncPageLink(personal);
+        const revoked=lost&&approve;
+        const result=revoked?'✅ Ключи потерянного устройства отозваны. Добавьте устройство и выдайте новые ключи.':'📨 Заявка · '+requestStates[request.status];
+        const rows=[[myCard()],[go('⬅️ Назад','inbox')]];
+        if(revoked)rows.unshift([button('➕ Добавить устройство')]);
+        draw(result,rows,true);
+        guide.textContent='Статус виден Анне в /my → Anna → «Заявки».';
+      })],[button('⬅️ Назад',()=>review(request))]],true);
+    }
+    if(valid())details.push([button(lost?'Проверить отзыв':'Проверить изменение',()=>plan(true))]);
+    details.push([button('Отклонить',()=>plan(false))],[go('⬅️ Назад','inbox')]);
+    const hint=lost?'\n\nКлиент просит отозвать ключи потерянного устройства и выдать замену.':'';
+    draw(summary+'\n⏳ Ожидает решения'+(valid()?hint:'\nДанные изменились. Попросите клиента отправить новую заявку.'),details,true);
+  }
   function confirm(title,info,change,target){
     const until=Date.now()+120000;
-    draw(title+'\n\n'+info,[[button('Подтвердить в течение 2 минут',()=>{if(Date.now()<until)change();else return draw('Подтверждение устарело.',[[go('⬅️ Назад',target)]],true);render(target)})],[go('Отмена',target)]],true);
+    draw(title+'\n\n'+info,[[button('Подтвердить в течение 2 минут',()=>{if(Date.now()<until)change();else return draw('Подтверждение устарело.',[[go('⬅️ Назад',target)]],true);render(target)})],[go('⬅️ Назад',target)]],true);
   }
   const section={quota:'term',period:'term',choose:'page',review:'page',apps:'page',vlessApps:'page',server:'alerts',threshold:'alerts',action:'term',stats:'home',profiles:'home',devices:'home'}[page]||page;
   document.querySelectorAll('nav button').forEach(el=>{
@@ -130,46 +283,160 @@ function render(page='home',announce=true){
   let text='';
   switch(page){
     case 'home':
-      text=`👤 <b>Анна</b>\n\n📅 ${duration()}\n${status()}\n${quota()}`;
-      text+=(state.speed?'\n🚦 '+speed():'')+(state.paused||!state.az&&!state.vpn?'\n⚪ Офлайн':'\n🟢 Онлайн');
-      for(const m of Object.keys(modes))if(!state[m])text+='\n⏸ '+modes[m]+' выключен';
-      text+='\n\n📊 <b>Трафик</b>\nВсего     ↓ 35 ГБ    ↑ 3 ГБ\nСегодня  ↓ 1,4 ГБ   ↑ 92 МБ\n\n🌐 <b>Последний IP</b>\n192.0.2.24\nМосква · 15 мин назад';
-      row(go('🔌 Протоколы','profiles'),go('📱 Устройства · 2','devices'));
+      if(fromRequest)row(button('📨 К заявке',()=>review(fromRequest)));
+      text='👤 <b>Anna</b>\n\n📅 '+duration()+'\n'+status();
+      if(!state.az||!state.vpn)text+='\n⏸ Выключено · '+Object.keys(modes).filter(m=>!state[m]).map(m=>modes[m]).join(', ');
+      text+='\n'+quota();
+      text+=(state.speed?'\n🚦 '+speed():'')+(online()?'\n🟢 Онлайн':'\n⚪ Офлайн');
+      text+='\n\n'+traffic+'\n\n🌐 <b>Последний IP</b>\n<code>192.0.2.24</code>\nМосква · 15 мин назад';
+      row(go('🔌 Протоколы','profiles'),go('📱 Устройства · '+state.devices.size,'devices'));
       row(go('🔐 Режимы доступа','modes'),go('📅 Доступ и срок','term'));
       row(go('📦 Квота','quota'),go('🚦 Скорость','speed'));
       row(go('📊 Статистика','stats'),go('📝 Описание','note'));
+      if(state.portal)row(go('💬 Telegram','telegram'));
       row(go('🔗 Страница подключения','page'));
       row(button('Объединить'),button('Отделить профиль'));
       row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
       break;
     case 'list':
-      text='👥 <b>Клиенты</b>\n\nВ демо доступна одна карточка.';
+      text='👥 <b>Клиенты</b> · 1';
       row(button('➕ Создать'),button('🔍 Найти'));
-      row(go((state.paused||!state.az&&!state.vpn?'':'🟢 ')+'Анна','home'));back('main');break;
+      row(go((online()?'🟢 ':'')+'Anna','home'));back('main');break;
     case 'main':
       text='🔐 <b>AZ Hub</b> · demo.invalid\nГлавное меню';
       row(go('👥 Клиенты','list'));
+      if(state.portal)row(go('📨 Заявки','inbox'));
       row(button('ℹ️ Информация'),button('🩺 Диагностика'));
-      row(button('🧩 Компоненты'));
+      row(go('🧩 Компоненты','components'));
       row(button('🔄 Обновление'),go('🔔 Уведомления','alerts'));
       row(button('💾 Бэкап'),button('♻️ Восстановить'));break;
+    case 'components':
+      text='🧩 <b>Компоненты</b>\nШтатные протоколы · WireGuard / AmneziaWG 1.5, OpenVPN\nВсе компоненты установлены.';
+      for(const name of ['⚙️ AntiZapret','🔒 OpenVPN','🛡 AmneziaWG 2.0','🛡 AmneziaWG 3.1','🔐 VLESS','🌐 Страница подключения','🏠 Заглушка'])row(button(name));
+      row(go('👤 Клиентское меню','portal'));
+      row(button('📋 Результат установки'));back('main');break;
+    case 'portal':
+      text='👤 <b>Клиентское меню</b> · '+(state.portal?'включено':'выключено')+
+        '\n\nВ карточке клиента откройте «Telegram» и передайте приглашение лично. После вашей проверки клиент увидит свой доступ через /my. Права администраторов сохраняются.'+
+        '\n\nПри выключении приглашения отменяются. Подтверждённые привязки сохраняются до повторного включения.';
+      row(button(state.portal?'Выключить':'Включить',()=>{
+        state.portal=!state.portal;
+        state.requests=[];
+        render('portal');
+      }));
+      if(state.portal){
+        text+='\n\nПервый доступ без приглашения · '+(state.intake?'включён':'выключен')+
+          '\nЕсли включить, любой пользователь сможет подать заявку через /start в личном чате. Профиль создаётся только после одобрения администратором. Привязанные клиенты могут подавать заявки независимо от этой настройки.';
+        row(option((state.intake?'✅':'⬜')+' Первый доступ','intake','portal'));
+      }
+      back('components');break;
+    case 'telegram':
+      text='💬 <b>Anna</b> · Telegram\n\nTelegram ID · <code>'+demoID+'</code>\n\n✅ Привязка подтверждена · /my';
+      row(button('📥 Файлы в /my'));
+      row(state.hwidReset?option('✅ Сброс HWID · разрешён','hwidReset','telegram'):go('⬜ Сброс HWID · запрещён','allowReset'));
+      if(!state.revoked){
+        if(state.pageGrant)text+='\nСсылка доступна. Запрет новой выдачи сохранит уже полученную ссылку.';
+        row(state.pageGrant?option('Скрыть ссылку в боте','pageGrant','telegram'):go('Открыть доступ к ссылке','allowPage'));
+      }
+      row(button('Отвязать аккаунт'));back();break;
+    case 'allowPage':
+      text='💬 <b>Anna</b> · Telegram\n\nРазрешить получение действующей ссылки со всеми выбранными для неё протоколами? Для отзыва самой ссылки используйте «Страница подключения».';
+      row(option('Разрешить выдачу','pageGrant','telegram'));back('telegram');break;
+    case 'allowReset':
+      text='💬 <b>Anna</b> · Telegram\n\nРазрешить сброс HWID подписки VLESS в /my? Один сброс за 24 часа на всю карточку. Следующее приложение с прежней ссылкой сможет занять привязку. Скачанные ключи продолжат работать.';
+      row(option('Разрешить сброс HWID','hwidReset','telegram'));back('telegram');break;
+    case 'mine':
+      text='👤 <b>Мой доступ</b>\n\nВыберите карточку.';
+      row(go('Anna','myCard'));break;
+    case 'myCard':
+      text='👤 <b>Anna</b>\n\n'+status()+'\n📅 '+duration()+'\n'+quota()+'\n🚦 '+speed()+'\n📱 Устройства · '+state.devices.size+'\n\n'+traffic;
+      row(go('🔌 Протоколы','myProfiles'),go('📱 Устройства','myDevices'));
+      if(!state.revoked&&state.pageGrant)row(button('🔗 Страница подключения',showLink));
+      row(go('📝 Заявки','myRequests'));
+      row(go('🔄 Обновить','myCard'),go('👤 Мой доступ','mine'));break;
+    case 'myProfiles':
+      text='👤 <b>Anna</b>';
+      profileNames.forEach((name,index)=>{
+        for(const m of index<3?['az']:['az','vpn'])text+='\n\n'+(allowed(m)?'✅ ':'⏸ ')+name+' · '+modes[m]+
+          (allowed(m)?'':state.paused?' · ручная пауза':' · режим выключен');
+      });
+      back('myCard');break;
+    case 'myDevices':
+      text='📱 <b>Устройства</b> · Anna\n\n'+(state.devices.size?'Выберите устройство.':'Нет отдельных устройств.');
+      for(const id of state.devices)row(go('📱 '+deviceNames[id],id==='phone'?'myPhone':'myLaptop'));
+      back('myCard');break;
+    case 'myPhone':
+    case 'myLaptop':{
+      const id=page==='myPhone'?'phone':'laptop';
+      const loss=pending().find(r=>r.kind==='lost'&&r.delta===id);
+      text=page==='myPhone'?'📱 <b>Телефон</b>\n🔐 VLESS · '+(state.bound?'HWID привязан':'ожидает привязки HWID'):'📱 <b>Ноутбук</b>\nAmneziaWG 3.1 · AntiZapret';
+      if(loss){
+        text+='\n\nЗаявка о потере уже отправлена. Сброс HWID закрыт до решения.';
+        row(button('Отменить заявку о потере',()=>{loss.status='cancelled';render('myRequests')}));
+        row(go('📝 Заявки','myRequests'));
+      }else if(page==='myPhone'&&state.bound){
+        if(state.hwidReset)row(go('Сбросить HWID','myReset'));
+        else text+='\n\nДля сброса HWID обратитесь к администратору.';
+      }else if(page==='myPhone'&&state.hwidReset&&state.resetUntil)text+='\n\nСледующий сброс в этой карточке · '+utc(state.resetUntil)+' UTC';
+      if(!loss)row(button('Сообщить о потере устройства',()=>offer({
+        kind:'lost',delta:id,title:'Потеря устройства · '+deviceNames[id]
+      },()=>render(page))));
+      back('myDevices');break;
+    }
+    case 'myReset':{
+      const until=Date.now()+120000;
+      text='🔐 <b>Сброс HWID</b> · Телефон\n\nИспользуйте после переустановки приложения. Остановите обновление подписки на старом устройстве. Первое приложение, обновившее подписку по прежней ссылке, займёт привязку.'+
+        '\n\nСкачанные ключи продолжат работать. При потере устройства отправьте заявку на отзыв.\n\nОдин сброс за 24 часа на всю карточку. Подтвердите в течение 2 минут.';
+      row(button('Подтвердить сброс',()=>{
+        if(Date.now()>=until||!state.hwidReset||!state.bound)return render('myPhone');
+        state.bound=false;
+        state.resetUntil=Date.now()+86400000;
+        render('myPhone');
+        screenEl.querySelector('article').prepend('✅ Привязка HWID сброшена. Обновите подписку на нужном устройстве по прежней ссылке.\n\n');
+      }));
+      row(go('Отмена','myPhone'));break;
+    }
+    case 'myRequests':
+      text='📝 <b>Заявки</b> · Anna';
+      if(!state.requests.length)text+='\n\nВыберите, что хотите изменить.';
+      for(const [kind,choice] of Object.entries(requestOptions())){
+        if(choice.values.length&&!pending().some(item=>item.kind===kind))row(button(choice.label,()=>pick(kind)));
+      }
+      if(state.devices.size)row(go('📱 Сообщить о потере устройства','myDevices'));
+      for(const request of [...pending(),...state.requests.filter(item=>item.status!=='pending')]){
+        text+='\n\n'+request.title+'\n'+requestStates[request.status]+' · '+utc(request.created)+' UTC';
+        if(request.status==='pending')row(button('Отменить · '+request.title,()=>{
+          request.status='cancelled';render('myRequests');
+        }));
+      }
+      if(state.requests.length)row(go('🔄 Обновить','myRequests'));
+      back('myCard');break;
+    case 'inbox':
+      text='📨 <b>Заявки клиентов</b>';
+      if(!pending().length)text+='\n\nНет открытых заявок.';
+      for(const request of pending())row(button('⏳ '+demoID+' · '+request.title,()=>review(request)));
+      row(go('🔄 Обновить','inbox'));back('main');break;
     case 'note':
-      text='📝 <b>Описание</b>\n\nАнна · телефон и ноутбук\n<i>Только для администратора</i>';
+      text='Введите описание до 400 символов. Минус очищает текст. После изменения публикацию нужно подтвердить заново.';
+      guide.textContent='В демо пример описания «Анна · телефон и ноутбук» можно только просмотреть. Текст не отправляется.';
       back();break;
     case 'speed':
-      text='🚦 <b>Скорость · Анна</b>\n\n'+speed()+'\nЛимит общий для устройств и протоколов.\n\nПри исчерпании квоты '+(state.slow?'скорость снизится до '+state.slow+' Мбит/с.':'доступ приостановится.');
+      text='🚦 <b>Скорость</b> · Anna\n\n'+speed()+'\nЛимит общий для устройств и протоколов.'+(state.quota?'\n\nПри исчерпании квоты '+(state.slow?'скорость снизится до '+state.slow+' Мбит/с.':'доступ приостановится.'):'');
       row(...[5,10,20].map(v=>button(v+' Мбит/с',()=>confirm('Изменить скорость?',v+' Мбит/с для всех подключений Анны.',()=>state.speed=v,'speed'))));
       row(button('Своя скорость'));
-      row(button('Без ограничений',()=>confirm('Снять лимит скорости?','Квота трафика сохранится.',()=>state.speed=0,'speed')));
+      if(state.speed)row(button('Без ограничений',()=>confirm('Снять лимит скорости?','Квота трафика сохранится.',()=>state.speed=0,'speed')));
       back();break;
     case 'alerts':
-      text='🔔 <b>Уведомления</b>\n\nВаши настройки не влияют на других администраторов.';
+      text='🔔 <b>Уведомления</b>\n\n🔔 Включено   🔕 Выключено\nНастройки действуют только для вас.\nСоздание и удаление — только действия других администраторов.';
+      for(const name of ['До остановки · 24 ч','До удаления · 24 ч'])notice(name);
       row(button((state.alerts?'🔔 ':'🔕 ')+'Остаток · '+state.threshold+'%',()=>{state.alerts=!state.alerts;render('alerts')}),go('Изменить порог','threshold'));
-      row(go('🖥 Сервер','server'));back('main');break;
+      for(const name of ['Квота исчерпана','Сброс HWID клиентом','Создание клиентов','Удаление клиентов','Вход по SSH'])notice(name);
+      row(go('🖥 Сервер','server'),button('📊 Отчёты'));back('main');break;
     case 'server':
       text='🖥 <b>Сервер</b>\n\nДоктор сообщит о новой критической ошибке и её устранении.';
+      for(const name of ['Службы','Сверка доступа','Перезагрузка','Заполнение диска','Срок сертификатов','Модуль AWG','Обновление геобазы'])notice(name);
       row(button((state.critical?'🔔 ':'🔕 ')+'Доктор · критические ошибки',()=>{state.critical=!state.critical;render('server')}));
-      row(button('🔔 Релизы main'),button('🔔 Версии AntiZapret'));
+      notice('Релизы main');notice('Версии AntiZapret');
       back('alerts');break;
     case 'threshold':
       text='<b>Остаток трафика</b>\nПредупредить, когда останется '+state.threshold+'% квоты.'+(state.alerts?'':'\n🔕 Предупреждение выключено.');
@@ -177,7 +444,7 @@ function render(page='home',announce=true){
       row(button('Другой процент'));
       back('alerts');break;
     case 'profiles':
-      text='🔌 <b>Протоколы Анны</b>\n\nВыберите профиль, чтобы проверить доступ по старому конфигу.';
+      text='🔌 <b>Протоколы</b>\n📅 '+duration();
       profileNames.forEach((name,index)=>{
         const keys=index<3?['az']:['az','vpn'];
         const label=name+(index<3?' · AntiZapret':'');
@@ -190,25 +457,42 @@ function render(page='home',announce=true){
       row(button('➕ Добавить протокол'));
       back();break;
     case 'stats':
-      text='📊 <b>Расход за всё время</b>\n\nVLESS · 23 ГБ\nAmneziaWG 3.1 · 10 ГБ\nOpenVPN · 4 ГБ\nWireGuard / AWG 1.5 · 1 ГБ\nAmneziaWG 2.0 · 0 Б\n\nВсего · 38 ГБ\n'+quota()+'\n\n🌐 <b>Последние IP</b>\n192.0.2.24\nМосква · 15 мин назад\n198.51.100.5 · Казань · 3 дня назад';
+      text='👤 <b>Anna</b>\n\n'+traffic+'\n<i>За сутки по UTC · ↓ скачано, ↑ отправлено клиентом</i>\n\nVLESS    23 ГБ\nAmneziaWG 3.1    10 ГБ\nOpenVPN    4 ГБ\nWireGuard / AWG 1.5    1 ГБ\nAmneziaWG 2.0    0 Б\n\n🌐 <b>Последние IP</b>\n<code>192.0.2.24</code>\nМосква · 15 мин назад\n\n<code>198.51.100.5</code>\nКазань · '+utc(state.created-3*86400000).slice(0,10);
+      row(go('🔄 Обновить','stats'));
       back();break;
     case 'devices':
-      text='📱 <b>Устройства Анны</b>\n\nТелефон · VLESS\nНоутбук · AmneziaWG 3.1\n\nОба устройства используют общий срок и квоту клиента.\n\n'+status()+'\n'+quota();
+      text='📱 <b>Устройства</b> · Anna\n\nЗарегистрировано · '+state.devices.size+' · без лимита\n\n<i>Смена IP и старые профили не занимают места. Копии одного ключа не различаются.</i>';
+      for(const id of state.devices)row(go(deviceNames[id],id));
+      row(button('➕ Добавить устройство'));row(button('Лимит устройств'));
       back();break;
+    case 'phone':
+    case 'laptop':{
+      const phone=page==='phone';
+      const label=phone?'VLESS':awgLabel;
+      text='📱 <b>'+(phone?'Телефон':'Ноутбук')+'</b> · Anna\n\n<b>'+label+'</b> · '+(phone&&!state.paused&&(state.az||state.vpn)?'🟢 Онлайн':'⚪ Офлайн');
+      row(button(label));
+      if(phone){
+        text+='\nHWID · '+(state.bound?'привязан':'ожидается первый запрос')+'\n\n<i>HWID проверяется при обновлении подписки VLESS. Нужна поддержка X-HWID. При привязке JSON на сайте недоступен. Для замены ключей отзовите устройство.</i>';
+        row(button('Сбросить HWID'),button('Отключить'));
+      }
+      row(button('➕ Добавить протокол'));row(button('Переименовать'),button('Отозвать'));back('devices');break;
+    }
     case 'term':
-      text=`📅 <b>Доступ и срок</b>\n\n${status()}\n${duration()}\n${quota()}\n\nПауза действует на все профили. Снятие паузы сохранит выбранные режимы.`;
+      text='📅 <b>Доступ и срок</b> · Anna\n\n'+duration()+'\n'+(state.paused?status():'🟢 Общей блокировки нет')+
+        '\n\nДля всех протоколов и устройств. Дни добавляются к оставшемуся сроку или отсчитываются с текущего момента. Продление сохраняет ручную паузу. Отдельные ограничения профилей остаются в силе.';
       row(...[7,30,90].map(days=>button('+'+days+' дн.',()=>confirm('Продлить доступ Анне?','Добавится дней · '+days+'. Расход сохранится.',()=>state.days=Math.min(36500,state.days+days),'term'))));
       row(button('Другой срок или дата'));
       row(button('Убрать общий срок',()=>confirm('Убрать общий срок?','Ограничения отдельных профилей сохранятся.',()=>state.days=0,'term')));
       row(button(state.paused?'▶️ Снять паузу':'⏸ Приостановить',()=>confirm(state.paused?'Снять паузу?':'Приостановить доступ?','Изменение коснётся обоих устройств.',()=>state.paused=!state.paused,'term')));
       back();break;
     case 'quota':
-      text='📦 <b>Квота · Анна</b>\n\n'+quota()+'\nИзрасходовано 38 ГБ. Учитываются скачивание и отправка на обоих устройствах.';
+      text='📦 <b>Квота</b> · Anna\n\n'+quota().slice('📦 '.length)+'\n\nОдна квота на все устройства и протоколы. Считаются оба направления через сервер. Первый отсчёт начинается при включении. Продление и смена лимита сохраняют расход. При отключённом лимите счётчик квоты стоит. Возможен перерасход между опросами.';
+      if(state.quota&&!state.slow)text+='\nПосле исчерпания доступ закрывается.';
       row(button('10 ГБ'),...[50,100].map(q=>button(q+' ГБ',()=>confirm('Изменить квоту?',q+' ГБ. Расход сохранится.',()=>state.quota=q,'quota'))));
       row(button('Свой объём'));
       if(state.quota)row(go('Период','period'),go('После исчерпания','action'));
       if(state.quota&&state.quota<10000)row(button('Пополнить',()=>{
-        draw('На сколько ГБ пополнить квоту?',[[go('⬅️ Назад','quota')]],true);
+        draw('Сколько ГБ добавить?',[[go('⬅️ Назад','quota')]],true);
         const form=document.createElement('form'),amount=document.createElement('input'),send=document.createElement('button');
         amount.type='number';amount.min=1;amount.max=10000-state.quota;amount.required=true;amount.value=Math.min(10,10000-state.quota);
         amount.setAttribute('aria-label','Гигабайт');send.textContent='Отправить';
@@ -230,37 +514,56 @@ function render(page='home',announce=true){
       row(button('Своя скорость'));
       back('quota');break;
     case 'page':
-      text='🔗 <b>Страница подключения · Анна</b>\n\n';
-      text+=state.revoked?'Выберите подключения, которые получит клиент по одной ссылке.':shared.length?
-        '<b>Что видит клиент</b>\nVLESS · '+pageModes[shared.length===2?'both':shared[0]]+' · Happ, v2rayNG, '+(shared.includes('az')?'sing-box, ':'')+'AmneziaVPN\n\nINCY · подписка VLESS':
+      text='🔗 <b>Страница подключения</b> · Anna\n\n';
+      text+=state.revoked?'Выберите подключения, которые получит клиент по одной ссылке.':hasPage?
+        '<b>Что видит клиент</b>\n'+pageSummary(selectedMode,awg,state.incy)+'\n\n'+incyHint:
         'На странице пока нет доступных подключений.';
-      if(shared.length)row(button('Отправить ссылку и QR'));
+      if(hasPage)row(button('Отправить ссылку и QR'));
+      if(canCombine)row(button('Подключить INCY',()=>confirm('<b>Подключить INCY?</b>',
+        pageSummary(selectedMode,true,true)+'\n\nINCY · VLESS и AWG в одной подписке\n\nAmneziaWG, скачивание .conf и QR откроются для профилей\nAnna · '+awgLabel+
+        '\nЭто включает совместимые файлы для роутеров. В /my файл появится, если его выдача там уже разрешена.'+
+        '\n\n⚠️ Адрес сохранится. Расширенный доступ получат все, у кого есть ссылка.',()=>{
+          state.incy=true;state.pageGrant=false;
+        },'page')));
       if(allowed('az')||allowed('vpn'))row(button(state.revoked?'Создать страницу':'Изменить подключения',()=>{
-        draft=shared.length===2?'both':shared[0]||'';render('choose')
+        draft=selectedMode||'';draftAWG=awg;render('choose');
       }));
       row(go('📱 Приложения','apps'));
-      if(!state.revoked)row(button('Отозвать общую ссылку',()=>confirm('Отозвать общую ссылку?','Личная страница закроется. Выданные ключи останутся действительными.',()=>state.revoked=true,'page')));
+      if(!state.revoked)row(button('Отозвать общую ссылку',()=>confirm('Отозвать общую ссылку?','Личная страница закроется. Выданные ключи останутся действительными.',()=>{
+        state.revoked=true;state.pageGrant=false;
+      },'page')));
+      if(hasPage&&!state.pageGrant&&state.portal)guide.textContent='Для выдачи изменённой страницы в /my откройте «Telegram → Открыть доступ к ссылке» в карточке. Демо страницы можно открыть по ссылке рядом с чатом.';
       back();break;
     case 'apps':
-      text='📱 <b>Приложения · Анна</b>\n\nВыберите профиль. Эти настройки действуют и в разделе «Протоколы».\nЗапрет сразу ограничит выдачу по прежней ссылке.';
+      text='📱 <b>Приложения</b> · Anna\n\nВыберите профиль. Эти настройки действуют и в разделе «Протоколы».\nЗапрет сразу ограничит выдачу по прежней ссылке.';
       for(const name of profileNames.slice(0,3))row(button(name+' · AntiZapret'));
       row(go('VLESS','vlessApps'));back('page');break;
     case 'vlessApps':
-      text='📱 <b>Приложения и JSON · Анна</b>\n\nДля ключа AmneziaVPN нужны Happ и скачивание JSON.';
+      text='📱 <b>Приложения и JSON</b> · Anna\n\nДля ключа AmneziaVPN нужны Happ и скачивание JSON.';
       for(const label of ['Happ и INCY','v2rayNG','sing-box','Скачивание JSON'])row(button('✅ '+label));
       back('apps');break;
     case 'choose':
       text='<b>Какие подключения показать?</b>\nVLESS · один вариант на профиль.';
+      if(allowed('az')){
+        text+='\nAWG · каждый режим требует своего готового профиля.';
+        row(button((draftAWG?'☑ ':'☐ ')+awgLabel,()=>{draftAWG=!draftAWG;render('choose')}));
+      }
+      if(!state.revoked)text+='\nИзменения вступят в силу после подтверждения.';
+      if(hasPage&&draft===selectedMode&&draftAWG===awg)text+='\n\n'+incyHint;
       for(const [id,label] of Object.entries(pageModes)){
         if(id==='both'?!(allowed('az')&&allowed('vpn')):!allowed(id))continue;
         row(button((draft===id?'☑ ':'☐ ')+'VLESS · '+label,()=>{draft=draft===id?'':id;render('choose')}));
       }
-      if(draft)row(go('Проверить выбор · 1','review'));
+      if(draft||draftAWG)row(go('Проверить выбор · '+(Number(!!draft)+Number(draftAWG)),'review'));
       back('page');break;
     case 'review':{
-      const save=keep=>confirm(state.revoked?'Создать общую страницу?':keep?'Сохранить прежнюю ссылку?':'Создать новую ссылку?','VLESS · '+pageModes[draft],()=>{
+      const save=keep=>confirm(state.revoked?'Создать общую страницу?':keep?'Сохранить прежнюю ссылку?':'Создать новую ссылку?',
+        pageSummary(draft,draftAWG,state.incy)+(keep?'\n\n⚠️ Все, у кого есть прежняя ссылка, получат эти подключения. Ссылки на файлы исключённых профилей перестанут работать.':
+        state.revoked?'\n\nКаждый владелец ссылки получит выбранные подключения.':'\n\nПрежняя общая страница и её ссылки на файлы WG, AWG и OpenVPN перестанут открываться.')+
+        '\n\nРанее полученные ключи, файлы, отдельные страницы и подписки VLESS останутся действительными.',()=>{
         if(!keep)state.serial++;
-        state.shareAZ=draft!=='vpn';state.shareVPN=draft!=='az';state.revoked=false;
+        if(!keep||draft!==selectedMode||draftAWG!==awg)state.pageGrant=false;
+        state.shareAZ=!!draft&&draft!=='vpn';state.shareVPN=!!draft&&draft!=='az';state.shareAWG=draftAWG;state.revoked=false;
       },'page');
       if(state.revoked)return save(false);
       text='<b>Как выдать выбранные подключения?</b>\n\nНовая ссылка закроет прежнюю страницу. Отправьте новый адрес клиенту.\n\nЕсли сохранить ссылку, все, у кого она есть, увидят выбранные подключения.';
@@ -269,12 +572,15 @@ function render(page='home',announce=true){
       back('page');break;
     }
     case 'modes':
-      text='🔐 <b>Режимы доступа · Анна</b>\n\n'+Object.keys(modes).map(m=>(state[m]?'✅ ':'⏸ ')+modes[m]).join('\n')+
+      text='🔐 <b>Режимы доступа</b> · Anna\n\n'+Object.keys(modes).map(m=>(state[m]?'✅ ':'⏸ ')+modes[m]).join('\n')+
         '\n\nДля всех устройств клиента и всех его протоколов. Ссылка на страницу сохранится.'+
         (state.paused?'\n\n⏸ Общая блокировка · пауза':'');
       for(const m of Object.keys(modes)){
         const action=(state[m]?'Отключить ':'Включить ')+(m==='vpn'?'полный VPN':modes[m]);
-        row(button(action,()=>confirm(action+'?', 'Для всех устройств Анны. Другой режим и адрес страницы сохранятся.',()=>state[m]=!state[m],'modes')));
+        const detail=state[m]?'Старые конфиги этого режима перестанут передавать трафик после применения. Из общей подписки режим исчезнет при её обновлении.':
+          'Старые конфиги снова заработают в пределах срока и квоты. Общая пауза сохранится. Обновите подписку, чтобы вернуть режим в приложение.';
+        row(button(action,()=>confirm('<b>'+(state[m]?'Отключить':'Включить')+' «'+modes[m]+'» для Anna?</b>',
+          detail+'\n\nИзменение коснётся всех устройств клиента. Второй режим и ссылка останутся прежними.',()=>state[m]=!state[m],'modes')));
       }
       back();break;
   }

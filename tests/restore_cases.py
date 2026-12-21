@@ -48,7 +48,7 @@ class Restore(unittest.TestCase):
         if AZ:
             # --for-update captures the access services as well as file state.
             for name in ("az_kmod.py", "az_paths.py", "az_access.py", "az_job_limits.py",
-                         "az_clients.py", "az_identity.py"):
+                         "az_clients.py", "az_identity.py", *(p.name for p in BIN.glob("az_registry_*.py"))):
                 shutil.copyfile(BIN / name, self.d / name)
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")

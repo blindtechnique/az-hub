@@ -142,17 +142,52 @@ def build(root, installed=""):
         "vless/*.html",
     ):
         paths.extend(root.glob(pattern))
-    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in paths}
+    files = {}
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Неполная копия установщика AZ-Hub — {name}")
+        files[name] = path.read_bytes()
     for name in (
         "vless/components.py",
         "vless/https_socket.py",
         "vless/manage.py",
+        "vless/management.py",
+        "vless/management_confirm.py",
+        "vless/profile_delivery.py",
+        "vless/speed_routes.py",
+        "vless/xray_runtime.py",
         "vless/page_setup.py",
         "overlay/bin/parallel31.py",
+        "overlay/bin/az_install_manifest.py",
+        "overlay/bin/az_paths.py",
+        "overlay/bin/az_clients.py",
+        "overlay/bin/az_registry_store.py",
+        "overlay/bin/az_registry_inventory.py",
+        "overlay/bin/az_registry_cards.py",
+        "overlay/bin/az_registry_devices.py",
+        "overlay/bin/az_registry_traffic.py",
+        "overlay/bin/awg_stats.py",
+        "overlay/bin/awg_stats_wg.py",
+        "overlay/bin/awg_stats_ovpn.py",
+        "overlay/bin/awg_stats_vless.py",
+        "overlay/bin/awg_stats_views.py",
+        "overlay/bin/az_install_base.sh",
+        "overlay/bin/az_install_wizard.sh",
+        "overlay/bin/az_install_services.sh",
+        "overlay/bin/az_install_awg.sh",
+        "overlay/bin/az_install_menu.sh",
+        "overlay/bin/az_awg_kernel.sh",
+        "overlay/bin/az_awg_interfaces.sh",
+        "overlay/bin/az_awg_migration.sh",
+        "overlay/bin/awg-doctor.sh",
+        "overlay/bin/awg-doctor-endpoints.sh",
+        "overlay/bin/awg-doctor-profiles.sh",
+        "overlay/bin/awg-doctor-kernel.sh",
         "overlay/systemd/awg3@.service",
     ):
-        if name not in files:
-            raise ValueError("Неполная копия установщика AZ-Hub")
+        if not files.get(name):
+            raise ValueError(f"Неполная копия установщика AZ-Hub — {name}")
     files["__main__.py"] = ENTRY.encode()
     label = revision(root)
     if label:
@@ -181,6 +216,7 @@ if __name__ == "__main__":
         print(checkout_channel(root))
         sys.exit()
     dest = Path(sys.argv[1])
+    payload = build(root)
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
-        f.write(build(Path(__file__).resolve().parents[2]))
+        f.write(payload)
     os.replace(f.name, dest)

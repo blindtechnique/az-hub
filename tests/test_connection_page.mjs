@@ -602,6 +602,46 @@ for(const mode of ['az','vpn']){
   assert.equal(limited.open.href,'vpn://DEMO_ONLY_tcp_'+mode)
 }
 console.log('Pages demo keeps INCY and AmneziaVPN local and respects VLESS-only links')
+const catalogue=render(null,null,'Android',undefined,{},demoHTML)
+for(const [app,scope,transports] of [
+  ['happ','vpn',['all','tcp']],
+  ['v2rayng','both',['all','xhttp','tls']],
+  ['happ','az',['all','tcp','xhttp','tls']],
+]){
+  appButton(catalogue,app).onclick()
+  catalogue.scope.value=scope
+  catalogue.scope.onchange()
+  assert.deepEqual(Array.from(catalogue.transport.children,o=>o.value),transports)
+  catalogue.transport.value=transports.at(-1)
+  catalogue.transport.onchange()
+  assert.equal(catalogue.files.children.length,scope==='both'?2:1)
+  assert(catalogue.files.children.every(a=>a.href.startsWith('https://demo.invalid/az-hub/')))
+}
+for(const vless of [0,1]){
+  for(const grant of ['limited','full']){
+    const shared=render(null,null,'Android',undefined,{},demoHTML,'#vless='+vless+'&az=0&vpn=1&awg31='+grant)
+    const restricted=grant==='limited'
+    assert.equal(shared.incy.hidden,restricted)
+    assert.equal(shared.device.children.some(o=>o.value==='router'),!restricted)
+    if(!restricted)assert.equal(shared.incySummary.textContent,vless?'VLESS и AmneziaWG по одной ссылке':'Профили AmneziaWG')
+    if(vless){
+      assert.deepEqual(Array.from(shared.scope.children,o=>o.value),['vpn'])
+      assert.equal(shared.bundle.children.length,2)
+      shared.bundle.value=shared.bundle.children.find(o=>o.text==='AmneziaWG 3.1 · AntiZapret').value
+      shared.bundle.onchange()
+    }else assert.equal(shared.picker.hidden,true)
+    await settle()
+    assert.equal(shared.nativeOpen.href,'vpn://DEMO_ONLY_awg31_default')
+    assert.equal(shared.nativeFiles.hidden,restricted)
+    assert.equal(shared.nativeToggle.hidden,restricted)
+    assert.equal(shared.nativeFiles.children.length,restricted?0:1)
+    shared.variant.value=shared.variant.children[1].value
+    shared.variant.onchange()
+    await settle()
+    assert.equal(shared.nativeOpen.href,'vpn://DEMO_ONLY_awg31_testa')
+  }
+}
+console.log('Bot snapshots keep AWG keys, downloads and INCY grants separate from VLESS modes')
 for(const version of ['3.1','2.0','1.5','3.1']){
   demo.bundle.value=demo.bundle.children.find(o=>o.text==='AmneziaWG '+version+' · AntiZapret').value
   demo.bundle.onchange()

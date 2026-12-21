@@ -255,6 +255,10 @@ def traffic():
     import base64
     import socket
     import awg3_obfuscate as gen
+
+    def raw(value):
+        return base64.b64decode(value).hex()
+
     for i, path in enumerate(sorted(DATA.glob("*-am.conf"))):
         values = {k.strip().lower(): v.strip() for line in path.read_text().splitlines()
                   for k, sep, v in [line.partition("=")] if sep}
@@ -274,12 +278,10 @@ def traffic():
             run("ip", "-n", ns, "link", "set", iface, "up")
             run("ip", "-n", ns, "route", "add", target+"/32", "dev", iface)
             params = {k: values[k.lower()] for k in gen.IFACE_KEYS if k.lower() in values}
-            def raw(k):
-                return base64.b64decode(values[k]).hex()
             if "headerprotectionkey" in values:
-                params["_HeaderProtectionKeyHex"] = raw("headerprotectionkey")
-            fields = ["set=1", "private_key="+raw("privatekey"), gen.to_uapi(params),
-                      "public_key="+raw("publickey"), "preshared_key="+raw("presharedkey"),
+                params["_HeaderProtectionKeyHex"] = raw(values["headerprotectionkey"])
+            fields = ["set=1", "private_key="+raw(values["privatekey"]), gen.to_uapi(params),
+                      "public_key="+raw(values["publickey"]), "preshared_key="+raw(values["presharedkey"]),
                       "endpoint="+values["endpoint"], "allowed_ip="+target+"/32", "", ""]
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.connect("/run/amneziawg/"+iface+".sock")

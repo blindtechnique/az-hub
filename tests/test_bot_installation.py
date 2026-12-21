@@ -69,7 +69,8 @@ class IsolatedInstall(unittest.TestCase):
 
     def test_bot_only_carries_complete_doctor(self):
         files = {path: (data, mode) for path, data, mode in self.edits}
-        for name in ("awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py"):
+        for name in ("awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
+                     "awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py"):
             self.assertEqual(files[self.dest / name],
                              ((ROOT / "overlay/bin" / name).read_bytes(), 0o755))
         self.assertNotIn(self.dest / ".layer-rev", files)
@@ -106,9 +107,10 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
 
     def test_system_qr_uses_only_apt(self):
         script = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
+        script += (ROOT / "overlay/bin/az_awg_kernel.sh").read_text()
         self.assertNotIn("--break-system-packages", script)
         self.assertNotIn("pip3 install", script)
-        qr = script[script.index("install_qr() {"):script.index("install_awg() {")]
+        qr = script[script.index("install_qr() {"):].split("\n}", 1)[0] + "\n}\n"
         for available, result in ((True, 0), (False, 0), (False, 1)):
             stub = ("set -eu\nerr(){ echo warning; }\n"
                     'apt-get(){ echo "$@"; return ' + str(result) + "; }\n")

@@ -170,7 +170,7 @@ client_sh() {  # client_sh <каталог> → путь
 # Режим выбирает НАСТОЯЩАЯ функция из установщика, а не её копия здесь.
 # Пустая выборка = тест мерит сам себя, поэтому она фатальна.
 OBF_MODE_FN="$(sed -n '/^obf_mode()/,/^}/p' patches/antizapret-awg-integration.sh)"
-REC="$(grep -F 'rec=--reconfigure; fi' install.sh | head -1)"
+REC="$(grep -F 'rec=--reconfigure; fi' overlay/bin/az_install_awg.sh | head -1)"
 [ -n "$OBF_MODE_FN" ] || { echo "не нашли obf_mode в интеграции — мерить нечего"; exit 1; }
 [ -n "$REC" ] || { echo "не нашли выбор --reconfigure в install.sh — мерить нечего"; exit 1; }
 

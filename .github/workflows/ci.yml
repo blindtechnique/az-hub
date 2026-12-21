@@ -77,11 +77,11 @@ jobs:
       - name: Проверить ссылки и разделы руководства
         run: python3 tests/check_manual_links.py
 
-      - name: Проверить импорты и имена Python
+      - name: Проверить импорты, имена, замыкания и обработку ошибок Python
         run: |
           python3 -m venv "$RUNNER_TEMP/az-lint"
           "$RUNNER_TEMP/az-lint/bin/python" -m pip install --only-binary=:all: --require-hashes -r tests/ruff.txt
-          "$RUNNER_TEMP/az-lint/bin/ruff" check --select F401,F821,F811,F601,F602,F631,F632,F704,F706,E9 bot overlay vless tests patches
+          "$RUNNER_TEMP/az-lint/bin/ruff" check --select F401,F821,F811,F601,F602,F631,F632,F704,F706,E9,B023,S110,S112,E722 .
 
       - name: Проверить типы и покрытие административных операций
         run: |
@@ -92,7 +92,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/az-download"
           export AZ_BOT_WHEELS="$RUNNER_TEMP/az-wheels"
           "$RUNNER_TEMP/az-download/bin/python" -m pip download --only-binary=:all: --require-hashes -d "$AZ_BOT_WHEELS" -r bot/requirements.txt
-          python3 tests/runtime122.py
+          /usr/bin/python3 tests/runtime122.py --coverage
 
       - name: Проверить QUIC Initial старого и новых TestA
         run: |

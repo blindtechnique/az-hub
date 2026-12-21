@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 log() { :; }
 err() { :; }
-eval "$(sed -n '/^check_base_script()/,/^}$/p; /^verify_base_checkout()/,/^}$/p' install.sh)"
+eval "$(sed -n '/^check_base_script()/,/^}$/p; /^verify_base_checkout()/,/^}$/p' overlay/bin/az_install_base.sh)"
 (
     set -eu
     cd "$tmp"
@@ -31,7 +31,7 @@ for cmd in reboot '  /sbin/reboot' 'systemctl reboot' 'shutdown -r now'; do
     if check_base_script "$tmp/setup.sh"; then exit 1; fi
 done
 # Exercise real installer helpers with mock package metadata, without root.
-eval "$(sed -n '/^record_kmod_version()/,/^}$/p; /^kmod_pkg_rev()/,/^}$/p; /^resolve_host()/,/^}$/p' "$src")"
+eval "$(sed -n '/^record_kmod_version()/,/^}$/p; /^kmod_pkg_rev()/,/^}$/p; /^resolve_host()/,/^}$/p' "$src" overlay/bin/az_awg_kernel.sh)"
 AWG_KMOD_STAMP=$tmp/stamp
 dpkg-query() {
     case "${!#}" in
@@ -59,7 +59,7 @@ resolve_host
 unset HOME GOPATH GOCACHE GOMODCACHE
 eval "$(sed -n '/^    export HOME=/,/^    export GOMODCACHE=/p' "$src")"
 [[ $HOME == /root && $GOCACHE == /root/.cache/go-build && $GOMODCACHE == /root/go/pkg/mod ]]
-! grep -q 'trusted=yes' install.sh
+! grep -q 'trusted=yes' install.sh overlay/bin/az_install_*.sh
 grep -q 'ExecStart=openvpn ' patches/base-install.patch
 # Exercise the actual Knot edits in the pinned upstream patch, in a private tree.
 sed -n '/^+policy_file=/,/^+sed -i -z /{s/^+//;s|/usr/lib/|usr/lib/|g;p;}' \

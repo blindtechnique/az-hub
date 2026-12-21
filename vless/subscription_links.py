@@ -1,4 +1,5 @@
 """Build published links and filter subscription contents. No file or service access."""
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -202,10 +203,7 @@ def connection_pages(c, feed):
         modes = p.enabled_modes(user)
         choices = []
         for kind in transports:
-            opts = dict(xhttp=kind != "tcp", tls=kind == "tls")
-            def links(**kw):
-                return published_links(c, user, feed, **opts, **kw)
-
+            links = partial(published_links, c, user, feed, xhttp=kind != "tcp", tls=kind == "tls")
             limited = links()
             for app in ("happ", "v2rayng", "singbox"):
                 if app in limited:

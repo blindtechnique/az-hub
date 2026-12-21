@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AZ Hub 1.5.1 · Управление VPN на сервере AntiZapret</title>
+<title>AZ Hub 1.5.1 · Управление VPN на AntiZapret и демо 1.6.0 alpha</title>
 <link rel="icon" href="assets/az-hub.svg">
-<meta name="description" content="AZ Hub объединяет OpenVPN, WireGuard, AmneziaWG и VLESS на вашем сервере AntiZapret. Одна карточка клиента, общая квота и личная ссылка для всех устройств.">
+<meta name="description" content="Управляйте OpenVPN, WireGuard, AmneziaWG и VLESS на своём сервере AntiZapret через Telegram и SSH. Попробуйте заявки клиентов и подписку INCY в демо 1.6.0 alpha.">
 <style>
 :root{color-scheme:light dark;--bg:#fafbf8;--card:white;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9;--cta:#daf8ae;--night:#0d2525}
 *{box-sizing:border-box}
@@ -49,7 +49,10 @@ details[open] summary:after{content:"−"}
 details,.tile{border:1px solid var(--line);border-radius:18px;background:var(--card)}
 details{margin-top:12px}
 .inside{padding:0 24px 20px}
-.intro{max-width:85ch}
+.intro{max-width:80ch;text-wrap:pretty}
+.intro a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.intro+.intro{margin-top:12px}
+.intro+.grid{margin-top:24px}
 .inside p,.intro,.tile p,footer{color:var(--soft)}
 .inside a,.tile a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
 .shell{margin:16px 0;background:var(--night);color:#e2fff7;border-radius:14px;padding:15px 20px 20px}
@@ -69,7 +72,17 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1a1b;--card:#152527;--ink:#eff8f4;--line:#314142;--accent:#97e1c4;--soft:#b0c5bf;--tint:#1d443c;--night:#091515}.stage{background:linear-gradient(140deg,#23574c,#60957d)}}
 @media(max-width:850px){.hero{grid-template-columns:1fr 1fr;gap:24px}.grid{grid-template-columns:1fr 1fr}.stage{height:410px}.stage a{width:78%}.jump{display:block;margin:16px 0 0}nav{gap:14px}button{padding:7px 10px}}
 @media(max-width:720px){.hero,.grid{grid-template-columns:1fr}header{height:66px}nav a:not(:last-child){display:none}.hero{padding:32px 0}.lead{font-size:17px;margin:18px 0}.jump{display:inline-block;margin:12px}section{padding:35px 0}.inside{padding:0 14px 14px}summary{font-size:16px;padding:15px}.shell{padding:12px}pre{font-size:13px}.stage{height:380px}.stage a{width:min(76%,248px)}.tile{padding:20px}.tile small{margin-bottom:2px}h1{font-size:clamp(34px,9vw,46px)}}
-.version{display:inline-block;background:var(--tint);padding:5px 10px;border-radius:8px;margin-right:8px;letter-spacing:.06em}
+.version{display:inline-block;background:var(--tint);padding:5px 10px;border-radius:8px;margin-right:8px;letter-spacing:.06em;text-transform:none}
+.hero .kicker{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hero .lead strong{color:var(--ink);font-weight:620}
+.hero .jump{white-space:nowrap}
+.stage a:last-child img{max-height:354px;object-fit:contain}
+.examples .tile{grid-template-rows:auto auto 1fr auto;gap:13px}
+.examples .tile small{margin:0}
+.examples .tile span{color:var(--accent);font-weight:650;font-size:15px;margin-top:8px}
+.examples .tile h3{color:var(--ink)}
+.examples .tile:hover span{text-decoration:underline;text-underline-offset:4px}
+.example-note{color:var(--soft);font-size:14px;margin-top:16px}
 .upgrade{margin:19px 0 0;font-size:15px}
 .upgrade a,.examples h3{color:var(--accent)}
 .examples a{border:1px solid var(--line);border-radius:20px;background:var(--card);color:var(--ink);font-weight:400;line-height:1.55}
@@ -87,40 +100,41 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <main id="top">
 <div class="hero">
 <div>
-<p class="kicker"><span class="version">AZ Hub 1.5.1</span> Telegram · SSH</p>
+<p class="kicker"><span class="version">AZ Hub 1.5.1 · стабильная</span> Telegram · SSH</p>
 <h1>Все VPN-профили<br>в одной карточке</h1>
-<p class="lead">AZ Hub — расширение для вашего сервера AntiZapret. К действующим профилям OpenVPN и WireGuard можно добавить AmneziaWG и VLESS. Срок, квота и скорость задаются для клиента сразу по всем протоколам. Списки доменов, DNS и маршруты WARP по-прежнему обслуживает AntiZapret.</p>
-<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Попробовать демо →</a>
+<p class="lead">AZ Hub расширяет возможности вашего сервера AntiZapret. Добавьте к OpenVPN и WireGuard профили AmneziaWG и VLESS. Задайте <strong>общий срок, квоту и скорость</strong> для всех устройств клиента. DNS, списки сайтов и маршруты остаются у AntiZapret.</p>
+<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Демо 1.6.0 alpha →</a>
 <p class="upgrade"><a href="#migration">Уже есть az-awg2? Переход с main или alpha ↓</a></p>
 </div>
 <figure>
 <div class="stage">
 <a href="connect.html"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 62 ГБ" src="assets/connect.png"></a>
 <a hidden href="demo.html"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
-<a hidden href="console.html"><img alt="Открыть меню управления сроком и квотой по SSH" src="assets/console.png"></a>
+<a hidden href="console.html"><img alt="Открыть консоль с правами страницы подключения и подпиской INCY" src="assets/console.png"></a>
 </div>
 <div class="switch" hidden role="group" aria-label="Примеры интерфейса">
 <button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
 </div>
-<figcaption aria-live="polite">Страница клиента · нажмите, чтобы открыть демо</figcaption>
+<figcaption aria-live="polite"><a href="connect.html">Открыть страницу клиента · 1.6.0 alpha ↗</a></figcaption>
 <nav class="demos" aria-label="Интерактивные примеры"><a href="connect.html">Страница клиента ↗</a><a href="demo.html">Бот ↗</a><a href="console.html">Консоль ↗</a></nav>
 </figure>
 </div>
 <section id="examples">
-<p class="kicker">Без установки</p>
-<h2>Один клиент, два устройства</h2>
-<p class="intro">У Анны VLESS на телефоне и AmneziaWG 3.1 на ноутбуке. Из общих 100 ГБ осталось 62. В Telegram или по SSH вы можете продлить доступ на обоих устройствах за один раз. А если отключите полный VPN, выбранные сайты по-прежнему будут открываться через AntiZapret.</p>
-<p class="intro">Анне достаточно одной ссылки. На своей странице она выбирает устройство и получает подходящий конфиг или QR. У каждого демо своя копия данных.</p>
+<p class="kicker">Демо 1.6.0 alpha · без установки</p>
+<h2>Как это работает у Анны</h2>
+<p class="intro">У Анны два устройства и одна квота. В карточке <strong>Anna</strong> осталось 62 ГБ из 100. Попробуйте запросить ещё 5 ГБ от клиента, проверить права ссылки в консоли и посмотреть, как Анна добавит оба протокола на телефон.</p>
 <div class="grid examples">
-<a class="tile" href="demo.html"><small>01 / Telegram</small><h3>Оставить только AntiZapret ↗</h3><p>Выберите протоколы страницы и сохраните ссылку. В «Режимах доступа» проверьте, что происходит со старыми ключами.</p></a>
-<a class="tile" href="console.html"><small>02 / Консоль</small><h3>Пополнить квоту ↗</h3><p>Откройте карточку, добавьте 12,5 ГБ и проверьте остаток. Используйте стрелки и Enter или выбирайте пункты мышью.</p></a>
-<a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Подобрать файл для роутера ↗</h3><p>В «Платформе» выберите «Роутер». Сравните доступные файлы для Keenetic / Netcraze, MikroTik, OpenWrt и TP-Link.</p></a>
+<a class="tile" href="demo.html"><small>01 / Telegram</small><h3>Заявка на 5 ГБ</h3><p>В чате клиента откройте /my → Anna → «Заявки». Запросите увеличение квоты. В чате владельца откройте /start → «Заявки» и проверьте расчёт.</p><span>Открыть оба чата →</span></a>
+<a class="tile" href="console.html"><small>02 / Консоль</small><h3>Права прежней ссылки</h3><p>Откройте «Клиенты» → Anna → «Страница подключения» → «Подключить INCY». Перед подтверждением посмотрите, какие файлы станут доступны.</p><span>Открыть меню az-hub →</span></a>
+<a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Два протокола в INCY</h3><p>На Android выберите «Единая подписка INCY» для VLESS и AWG. Для отдельных ключей выберите AmneziaVPN. В разделе «Роутер» сравните файлы для разных прошивок.</p><span>Открыть страницу →</span></a>
 </div>
+<p class="example-note">В каждом демо своя копия данных. Ссылка из демо бота открывает страницу с выбранными правами. Реальных ключей нет, сервер и Telegram не используются.</p>
 </section>
 <section id="start">
-<p class="kicker">Быстрый старт</p>
+<p class="kicker">Стабильный канал · main</p>
 <h2>С чего начинаете?</h2>
-<p class="intro">Проверьте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md#системные-требования"><u>системные требования</u></a> и <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md#ограничения-vless"><u>ограничения VLESS</u></a>. Войдите на сервер по SSH от root. Команды загружают стабильную ветку main. Если AZ Hub уже установлен, откройте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md"><u>инструкцию обновления</u></a>.</p>
+<p class="intro">Проверьте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md#системные-требования">системные требования</a> и <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md#ограничения-vless">ограничения VLESS</a>. Войдите на сервер по SSH от root. Если AZ Hub уже установлен, откройте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md">инструкцию обновления</a>.</p>
+<p class="intro">Команды ниже устанавливают стабильную версию. Клиентское меню Telegram и общая подписка INCY из демо пока доступны только в alpha. Перед тестированием сохраните бэкап вне VPS. После переноса данных вернуться к 1.5.1 простой сменой канала нельзя.</p>
 <details open>
 <summary>AntiZapret уже установлен</summary>
 <div class="inside"><p>Если портами пользуются другие службы, сначала <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/coexistence.md">проверьте совместимость</a>. Сохраните резервную копию вне VPS. Запустите мастер и выберите нужные компоненты.</p>
@@ -186,11 +200,16 @@ const migration=document.getElementById('migration')
 document.querySelector('a[href="#migration"]').addEventListener('click',()=>{migration.open=true})
 if(location.hash==='#migration')migration.open=true
 const gallery=document.querySelector('.switch')
+document.querySelector('.demos').hidden=true
+const previewLink=document.querySelector('figcaption a')
 gallery.hidden=false
 gallery.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{
   gallery.querySelectorAll('button').forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))
-  document.querySelectorAll('.stage a').forEach((link,j)=>link.hidden=i!==j)
-  document.querySelector('figcaption').textContent=['Страница клиента','Карточка клиента в макете Telegram','Консоль az-hub'][i]+' · нажмите, чтобы открыть демо'
+  document.querySelectorAll('.stage a').forEach((link,j)=>{
+    link.hidden=i!==j
+    if(!link.hidden)previewLink.href=link.href
+  })
+  previewLink.textContent=['Открыть страницу клиента','Открыть демо бота','Открыть консоль'][i]+' · 1.6.0 alpha ↗'
 })
 for(const box of document.querySelectorAll('.shell')){
  const btn=box.querySelector('button'),code=box.querySelector('code')

@@ -7,7 +7,7 @@ import re
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-GUIDES = ("README.md", "CHANGELOG.md", "hub/README.md", "vless/README.md", "SECURITY.md", "CONTRIBUTING.md")
+GUIDES = ("README.md", "CHANGELOG.md", "RELEASE.md", "hub/README.md", "vless/README.md", "SECURITY.md", "CONTRIBUTING.md")
 
 
 @lru_cache(maxsize=None)
@@ -43,9 +43,12 @@ def check_release_summary():
     stable = (os.environ.get("GITHUB_REF") == "refs/heads/main"
               or os.environ.get("GITHUB_BASE_REF") == "main")
     releases = []
+    previews = []
     for guide in ("CHANGELOG.md", "docs/release-notes.md"):
         text = (ROOT / guide).read_text(encoding="utf-8")
         headings = re.findall(r"^## (.+)$", text, re.MULTILINE)
+        preview = re.search(r"^## Не выпущено\s+### (\d+\.\d+\.\d+) · этап разработки в alpha$", text, re.MULTILINE)
+        previews.append(preview[1] if preview else None)
         if not stable and headings[:1] == ["Не выпущено"]:
             headings.pop(0)
         match = re.fullmatch(r"(\d+\.\d+\.\d+) — (\d{4}-\d{2}-\d{2})", next(iter(headings), ""))
@@ -54,11 +57,20 @@ def check_release_summary():
         releases.append(match.groups())
     if releases[0] != releases[1]:
         raise SystemExit("CHANGELOG.md and docs/release-notes.md disagree on the latest release")
+    if previews[0] != previews[1]:
+        raise SystemExit("CHANGELOG.md and docs/release-notes.md disagree on the development milestone")
     version = releases[0][0]
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     if re.findall(r"^## Что изменилось в (.+)$", readme, re.MULTILINE) != [version]:
         raise SystemExit(f"README.md: update the summary for {version}")
     home = (ROOT / "docs/index.html").read_text(encoding="utf-8")
+    if previews[0]:
+        if f"## {previews[0]} · возможности alpha" not in readme:
+            raise SystemExit(f"README.md: missing alpha summary for {previews[0]}")
+        for name in ("index", "demo", "console", "connect"):
+            path = ROOT / "docs" / f"{name}.html"
+            if f"{previews[0]} alpha" not in path.read_text(encoding="utf-8"):
+                raise SystemExit(f"{path.name}: missing {previews[0]} alpha label")
     for marker in ('<title>AZ Hub ', '<span class="version">AZ Hub ', '<footer><span>AZ Hub · '):
         if not re.search(re.escape(marker + version) + r"(?=[ <])", home):
             raise SystemExit(f"docs/index.html: expected {version} after {marker}")

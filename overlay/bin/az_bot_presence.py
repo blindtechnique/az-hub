@@ -3,6 +3,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 import importlib.util
 import ipaddress
 import json
+import logging
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -166,6 +167,7 @@ def probe(root: Path, profiles: list[Payload]) -> dict[str, Payload]:
         if not done:
             return {}
         bound = check_bindings(root, profiles)
+        warned: set[str] = set()
         for row in profiles:
             ref = row["ref"]
             ovpn = row["service"] == "ovpn"
@@ -175,9 +177,15 @@ def probe(root: Path, profiles: list[Payload]) -> dict[str, Payload]:
             try:
                 raw = future.result()
                 results[ref] = openvpn_result(raw, row["name"]) if ovpn else vless_result(raw)
-            except Exception:
+            except (ImportError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
                 # One unavailable backend must not hide another protocol or the card.
                 continue
+            except Exception as exc:
+                # All OpenVPN profiles share one future. Never log the payload or client.
+                source = "OpenVPN" if ovpn else "VLESS"
+                if source not in warned:
+                    logging.getLogger(__name__).warning("Ошибка проверки активности %s (%s)", source, type(exc).__name__)
+                    warned.add(source)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return results

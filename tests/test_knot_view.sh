@@ -122,7 +122,7 @@ esac
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "5. Вызовы в интеграции больше не глушат отказ"
-CALLS="$(grep -n 'awg-knot-view.sh"' patches/antizapret-awg-integration.sh | grep -v '^\s*#' || true)"
+CALLS="$(grep -h 'awg-knot-view.sh"' patches/antizapret-awg-integration.sh overlay/bin/az_awg_interfaces.sh | grep -v '^\s*#' || true)"
 n_mute="$(printf '%s\n' "$CALLS" | grep -c '2>/dev/null || true' || true)"
 [ "$n_mute" = 0 ] \
     && ok "ни один вызов не проглатывает отказ" \

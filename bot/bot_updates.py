@@ -3,6 +3,7 @@ import asyncio
 import base64
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -259,7 +260,11 @@ async def release_loop(bot, admins, owner):
 
 async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
     """Retry failed recipients only. A removed administrator loses pending delivery."""
+    # The update broker also imports this module without aiogram installed.
+    from aiogram.exceptions import TelegramAPIError
+
     pending = set(admins if pending is None else pending)
+    warned = False
     for attempt in range(30):
         for admin in sorted(pending):
             ids = await asyncio.to_thread(configured_ids)
@@ -269,7 +274,13 @@ async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
             if admin in admins and admin in allowed:
                 try:
                     await bot.send_message(admin, text, parse_mode="HTML")
-                except Exception:
+                except (TelegramAPIError, OSError):
+                    # Keep this recipient pending until the next permissions check.
+                    continue
+                except Exception as exc:
+                    if not warned:
+                        logging.getLogger(__name__).warning("Ошибка отправки отчёта об обновлении (%s)", type(exc).__name__)
+                        warned = True
                     continue
             pending.discard(admin)
             if checkpoint:

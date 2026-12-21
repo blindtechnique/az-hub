@@ -42,10 +42,10 @@ def check(run, port, items, verified):
             continue
         where = f'{rule["table"]}/{rule["chain"]}'
 
-        def lookup(name):
+        def lookup(name, family=rule["family"], table=rule["table"]):
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
                 raise ValueError("Неизвестное имя набора nft")
-            data = json.loads(run("nft", "-j", "-n", "list", "set", rule["family"], rule["table"], name))
+            data = json.loads(run("nft", "-j", "-n", "list", "set", family, table, name))
             for row in data["nftables"]:
                 if row.get("set", {}).get("name") == name:
                     return row["set"].get("elem", [])

@@ -1,4 +1,5 @@
 """Shared Telegram display conventions. No bot runtime or configuration imports."""
+from collections.abc import Callable, Mapping, Sequence
 from html import escape
 from ipaddress import ip_address
 import time
@@ -10,7 +11,7 @@ def heading(icon: str, title: str, subject: str = "") -> str:
     return f"{icon} <b>{escape(title)}</b>{suffix}"
 
 
-def address_lines(ip, location, when):
+def address_lines(ip: str, location: str | None, when: str) -> list[str]:
     return [f"<code>{escape(ip)}</code>", " · ".join(filter(None, (escape((location or "")[:100]), when)))]
 
 
@@ -18,13 +19,14 @@ def number(value: float, digits: int = 1) -> str:
     return f"{value:.{digits}f}".rstrip("0").rstrip(".").replace(".", ",") if digits else f"{value:.0f}"
 
 
-def volume(value):
+def volume(value: float | None) -> str:
     if value is None:
         return "—"
-    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"):
-        if value < 1024 or unit == "ПБ":
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if value < 1024:
             return f"{number(value)} {unit}"
         value /= 1024
+    return f"{number(value)} ПБ"
 
 
 def traffic(down: float | None, up: float | None) -> str:
@@ -41,11 +43,18 @@ def presence(online: bool | None) -> str:
     return "🟢 Онлайн" if online else "⚪ Офлайн"
 
 
-def vless(name, active, seen, parts):
+# Rows from awg_stats_views, in the collector's order (upload before download).
+ModeTotals = tuple[int, int, int, int, int | None]
+Peer = tuple[str, str, int, int, int, str, str]
+Session = tuple[int, str, int, int]
+
+
+def vless(name: str, active: int, seen: int | None, parts: Mapping[str, ModeTotals]) -> str:
     lines = [f"📊 <b>{escape(name)}</b> · VLESS" + ("" if active else " · архив")]
     if not parts:
         return "\n".join(lines + ["Пока нет сохранённых показаний."])
-    up, down, day_up, day_down = (sum(row[i] for row in parts.values()) for i in range(4))
+    up, down = sum(row[0] for row in parts.values()), sum(row[1] for row in parts.values())
+    day_up, day_down = sum(row[2] for row in parts.values()), sum(row[3] for row in parts.values())
     lines.extend([f"Всего    {traffic(down, up)}    Σ {volume(down + up)}",
                   f"Сегодня (UTC)    {traffic(day_down, day_up)}", ""])
     for mode, title in (("az", "AntiZapret"), ("vpn", "Полный VPN")):
@@ -59,14 +68,16 @@ def vless(name, active, seen, parts):
     return "\n".join(lines)
 
 
-def peers(name, layer, rows, today, history, location, now, window, session):
+def peers(name: str, layer: str, rows: Sequence[Peer], today: tuple[int, int],
+          history: Sequence[tuple[int, str]], location: Callable[[str], str], now: int,
+          window: int, session: Session | None) -> str:
     # The collector records server RX/TX. The arrows always describe the client.
     lines = [f"📊 <b>{escape(name)}</b> · {escape(layer)}"]
     latest = max(rows, key=lambda row: row[4])
     online = bool(latest[4] and now - latest[4] < window)
     if layer != "OpenVPN":  # Live OpenVPN sessions are shown separately.
         lines.append(presence(online))
-    sent, received = (sum(row[i] for row in rows) for i in (2, 3))
+    sent, received = sum(row[2] for row in rows), sum(row[3] for row in rows)
     lines.extend([f"Всего    {traffic(received, sent)}    Σ {volume(received + sent)}",
                   f"Сегодня (UTC)    {traffic(*today)}"])
     if len(rows) > 1:
@@ -95,7 +106,9 @@ def peers(name, layer, rows, today, history, location, now, window, session):
     return "\n".join(lines)
 
 
-def server(cpu, ram, disk, uptime, load, counts, today, total, vl, top):
+def server(cpu: float, ram: tuple[int, int], disk: str, uptime: str, load: str,
+           counts: tuple[int, int, int] | None, today: int | None, total: int | None,
+           vl: tuple[int, int, int, int, int] | None, top: Sequence[tuple[str, str, int]]) -> str:
     used, capacity = ram
     mem = f"{number(100*used/capacity, 0)}% ({volume(used)} / {volume(capacity)})" if capacity else "—"
     lines = ["🖥 <b>Сервер</b>", f"<b>CPU</b> {number(cpu)}% · <b>RAM</b> {mem}",
@@ -120,7 +133,7 @@ def server(cpu, ram, disk, uptime, load, counts, today, total, vl, top):
     return "\n".join(lines)
 
 
-def headings(text):
+def headings(text: str) -> str:
     """Report/notification bodies are plain text, including user-supplied names."""
     lines = []
     ssh = False

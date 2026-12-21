@@ -9,7 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bot"), str(ROOT / "overlay/bin")]
@@ -40,10 +40,36 @@ class Messages(unittest.TestCase):
 
     def test_units_zero_time_and_markup(self):
         for raw, text in [(None, "—"), (0, "0 Б"), (999, "999 Б"), (1024, "1 КБ"),
-                          (1536, "1,5 КБ"), (10*1024**2, "10 МБ"), (1024**4, "1 ТБ")]:
+                          (1536, "1,5 КБ"), (10*1024**2, "10 МБ"), (1024**4, "1 ТБ"),
+                          (1024**5, "1 ПБ"), (1024**6, "1024 ПБ")]:
             self.assertEqual(fmt.volume(raw), text)
         self.assertEqual(fmt.utc(1704067200), "01.01.2024 00:00 UTC")
         self.assertEqual(fmt.headings("👤 A&B\n<admin>"), "👤 <b>A&amp;B</b>\n&lt;admin&gt;")
+
+    def test_vless_totals_and_archive_preserve_direction_and_escaping(self):
+        parts = {"az": (512, 1536, 8, 24, 1704067200), "vpn": (0, 512, 0, 120, None)}
+        text = fmt.vless("<alex>", False, 1704067260, parts)
+        for token in ("&lt;alex&gt;", "архив", "↓ 2 КБ    ↑ 512 Б", "↓ 144 Б    ↑ 8 Б",
+                      "AntiZapret    ↓ 1,5 КБ    ↑ 512 Б", "Полный VPN    ↓ 512 Б    ↑ 0 Б",
+                      "01.01.2024 00:00 UTC", "01.01.2024 00:01 UTC"):
+            self.assertIn(token, text)
+        self.assertNotIn("Последний трафик", fmt.vless("alex", True, None, {"az": (0, 0, 0, 0, 0)}))
+
+    def test_two_peers_use_latest_session_and_keep_keys_private(self):
+        rows = [("old", "awg2", 10, 40, 100, "", "private-old"),
+                ("active", "awg2", 512, 768, 990, "[2001:db8::1]:4000", "private-new")]
+        text = fmt.peers("alex", "AWG 2.0", rows, (40, 10), [(900, "192.0.2.1")],
+                         lambda ip: "A&B", 1000, 180, (900, "2001:db8::1", 256, 512))
+        self.assertIn("↓ 808 Б    ↑ 522 Б", text)
+        self.assertIn("↓ 256 Б    ↑ 256 Б", text)
+        self.assertIn("🟢 active", text)
+        self.assertIn("⚪ old", text)
+        self.assertIn("<code>2001:db8::1</code>", text)
+        self.assertIn("<code>192.0.2.1</code> · A&amp;B", text)
+        self.assertNotIn("private-", text)
+        vpn = fmt.peers("alex", "OpenVPN", rows, (0, 0), [], lambda ip: "", 1000, 180, None)
+        self.assertNotIn("Онлайн", vpn)
+        self.assertNotIn("🟢", vpn)
 
     def test_device_status_traffic_and_navigation(self):
         profile = dict(label="VLESS", service="vless", device="d", ref="one", hwid="bound")
@@ -158,8 +184,11 @@ class Messages(unittest.TestCase):
         event = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)))
         for privileged in (True, False):
             show = AsyncMock()
+            manager = Mock(return_value=privileged)
             asyncio.run(bot_info.server(event, stats=lambda _: "test", versions=lambda: "AZ-Hub · <alpha>",
-                                        manager=lambda uid: privileged, show=show, stats_py=stats.__file__))
+                                        manager=manager, show=show, stats_py=stats.__file__))
+            manager.assert_called_once_with(42)
+            show.assert_awaited_once()
             _, body, markup = show.await_args.args
             self.assertIn("&lt;alpha&gt;", body)
             buttons = [b.callback_data for row in markup.inline_keyboard for b in row]

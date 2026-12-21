@@ -10,6 +10,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def measure_dialogs(python: Path, work: Path) -> None:
+    # Keep coverage out of the signed-off bot environment. The extra pass uses
+    # the system test runner with the same aiogram as the isolated checks above.
+    site = sp.check_output([python, "-IB", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                           text=True).strip()
+    env = dict(os.environ, COVERAGE_FILE=str(work / ".coverage-dialogs"))
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (site, env.get("PYTHONPATH"))))
+    command = [sys.executable, "-B", "-m", "coverage"]
+    sp.run([*command, "run", "--branch", "--include=bot/dialog_storage.py", "tests/test_dialog_storage.py"],
+           cwd=ROOT, env=env, check=True)
+    sp.run([*command, "report", "--precision=1", "--fail-under=75", "bot/dialog_storage.py"],
+           cwd=ROOT, env=env, check=True)
+
+
 def main():
     if not os.environ.get("AZ_BOT_WHEELS"):
         sys.exit("Укажите AZ_BOT_WHEELS с проверенными пакетами")
@@ -30,6 +44,8 @@ def main():
         assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
         for script in ("test_dialog_storage.py", "reader_dispatch.py", "portal_dispatch.py"):
             sp.run([old, "-IB", ROOT / "tests" / script], check=True)
+        if sys.argv[1:] == ["--coverage"]:
+            measure_dialogs(old, base)
         original = lock.read_text()
         lock.write_text(re.sub(r"(?<=sha256:)[0-9a-f]{64}", "0"*64, original, count=1))
         failure = sp.run(cmd, env=env, capture_output=True, text=True)

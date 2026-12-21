@@ -4,6 +4,7 @@ Only import trusted local backups. They can contain privileged service hooks.
 Telegram imports additionally require a signature from this installation.
 """
 import argparse
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -616,7 +617,7 @@ def saved_endpoints(folder, dest, plan, slots, args):
             checked = endpoints.validate(host)
             require(checked, "Задайте конкретный адрес")
             endpoints.rewrite_clients(different, az_paths.code(dest), None, lambda _, path, data: atomic(path, data) if data is not None else path.unlink(missing_ok=True),
-                                      lambda data: endpoints.change_endpoint(data, host=checked, port=port))
+                                      partial(endpoints.change_endpoint, host=checked, port=port))
             log(f"Подготовлена замена на {expected} в конфигурациях, ссылках и QR. "
                 "Раздайте файлы заново после восстановления.")
 

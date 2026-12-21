@@ -83,6 +83,34 @@ class Unified(unittest.TestCase):
         folder.mkdir()
         return str(folder)
 
+    def test_checkout_payload_ignores_cached_pre_split_paths(self):
+        # Both CLI and Telegram import the old az_paths before update_install
+        # prepends the new vless directory in the same interpreter.
+        (self.root / "az_paths.py").write_text("PROGRAM = 'old'\n")
+        probe = """
+import sys
+from pathlib import Path
+repo = Path(sys.argv[1])
+sys.path.insert(0, str(Path.cwd()))
+import az_paths as old
+sys.path.insert(0, str(repo / "vless"))
+import manage, page_setup, management, bot_upgrade
+paths = management.az_paths
+helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
+assert helpers <= set(management.SCRIPTS)
+page_setup.APP = Path.cwd() / "page"
+page_setup.TOOLS = Path.cwd() / "tools"
+page = page_setup.files({"managed": False})
+for name in paths.REGISTRY_MODULES:
+    assert page_setup.APP / name in page and page_setup.TOOLS / name in page
+edits = bot_upgrade.bot_files(repo, page_setup.TOOLS)
+assert helpers <= {path.name for path, _, _ in edits}
+assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", probe, ROOT], cwd=self.root,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def plan(self):
         return dict(actor=11, target="main", branch="alpha", sha=self.sha,
                     fingerprint=hub.inventory(self.dest, "alpha")["fingerprint"])
@@ -420,7 +448,7 @@ class Unified(unittest.TestCase):
 
     def test_missing_page_socket_fails_before_backup_and_vless(self):
         for mode in ("is-active", "is-enabled"):
-            def unavailable(*args):
+            def unavailable(*args, mode=mode):
                 if args == ("systemctl", mode, "--quiet", recovery.SOCKET):
                     raise subprocess.CalledProcessError(3, args)
 

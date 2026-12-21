@@ -28,7 +28,11 @@ import profiles as p
 import subscription_port
 import service_files
 from service_files import durable, point, write
+import management_confirm
 import management_plan
+import profile_delivery
+import speed_routes as speed
+import xray_runtime
 import subscription_links
 import units
 from management_cli import parser
@@ -36,6 +40,11 @@ from restore_policy import (restore_report as restore_report, restores_client as
                             prepare_snapshot, review_restore, withdrawn)
 
 # Keep the public functions used by the CLI, restore tools and older integrations.
+admin_file = profile_delivery.admin_file
+export = profile_delivery.export
+accounts = xray_runtime.accounts
+traffic_snapshot = xray_runtime.traffic_snapshot
+speed_lock = speed.speed_lock
 SUBSCRIPTIONS = subscription_links.SUBSCRIPTIONS
 LINK_KEYS = subscription_links.LINK_KEYS
 encode = subscription_links.encode
@@ -63,9 +72,12 @@ CTL = Path(units.CTL)
 UNIT = Path("/etc/systemd/system")
 XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
-FILES = ("manage.py", "management_cli.py", "management_plan.py", "service_files.py", "restore_policy.py", "access_policy.py", "subscription_links.py", "amnezia.py", "profiles.py", "network.py", "units.py", "feed.py", "ports.py", "probe.py", "upstream.py",
-         "android_profile.py", "singbox.py", "options.py", "disconnect.py", "setup_vless.py", "online.py", "entry.py",
-         "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "https_socket.py")
+FILES = ("manage.py", "management_cli.py", "management_plan.py", "management_confirm.py",
+         "profile_delivery.py", "speed_routes.py", "xray_runtime.py", "service_files.py", "restore_policy.py",
+         "access_policy.py", "subscription_links.py", "amnezia.py", "profiles.py", "network.py", "units.py",
+         "feed.py", "ports.py", "probe.py", "upstream.py", "android_profile.py", "singbox.py", "options.py",
+         "disconnect.py", "setup_vless.py", "online.py", "entry.py", "subscription_port.py",
+         "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "https_socket.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
 ENTRY = "az-vless-entry.socket"
@@ -189,35 +201,12 @@ def rotate_keys(c, now):
 
 
 def subscriptions(c, name, happ="az", *, vpn_only=False, xhttp=None, tls=False, v2rayng="az"):
-    if xhttp is None and not vpn_only:
-        tls = tls or p.primary(c) == "tls"
-        xhttp = p.primary(c) == "xhttp"
-    xhttp = xhttp or tls
-    p.require(v2rayng == "az" or (xhttp and v2rayng in ("both", "vpn") and happ == "az"),
-              "Для полной подписки v2rayNG выберите XHTTP Reality или XHTTP TLS")
-    p.require(xhttp or c["port"], "TCP Reality выключен")
-    if xhttp:
-        p.require(c.get("tls_port" if tls else "xhttp_port") and not vpn_only, "Нужен включённый XHTTP и подписка Happ или v2rayNG")
-    user = c["users"][name]
-    p.require(p.active(user), "Проверьте паузу в карточке, срок и лимит трафика")
-    if not c["base"]:
-        return {}
-    published = json.loads(FEED.read_bytes())
-    return published_links(c, user, published, happ, vpn_only, xhttp, tls, v2rayng)
+    return profile_delivery.subscriptions(c, name, happ, feed=FEED, vpn_only=vpn_only,
+                                          xhttp=xhttp, tls=tls, v2rayng=v2rayng)
 
 
 def page_link(c, name, scope):
-    policy = Path("/etc/az-hub/page.json")
-    if policy.exists() and not json.loads(policy.read_bytes()).get("enabled"):
-        return {}
-    user = c["users"][name]
-    p.require(p.active(user), "Проверьте паузу в карточке, срок и лимит трафика")
-    if not c["base"]:
-        return {}
-    path = mobile_path(c, user, "page-" + scope)
-    if path not in json.loads(FEED.read_bytes()).get("pages", {}):
-        return {}
-    return {"page": p.advertised(c)["base"] + path}
+    return profile_delivery.page_link(c, name, scope, feed=FEED)
 
 
 def binding_snapshot(c, folder=delivery.BINDINGS):
@@ -254,78 +243,16 @@ def forward_hwid():
         guard.unlink(missing_ok=True)
         raise
 
+
 def build(c, nets, binary, verify=True):
-    p.validate(c)
-    server = p.server(c)
-    if verify:
-        check(binary, server)
-    feed = {}
-    sample = next((u for u in c["users"].values() if p.active(u)), None) or p.new_user()
-    if verify:
-        for mode in p.MODES:
-            if c["port"]:
-                check(binary, p.client(c, sample, mode, nets))
-            if c.get("xhttp_port"):
-                check(binary, p.xhttp_profile(p.client(c, sample, mode, nets), c["xhttp_port"]))
-            if c.get("tls_port"):
-                check(binary, p.xhttp_profile(p.client(c, sample, mode, nets), c["tls_port"], urlsplit(c["base"]).hostname))
-    if c["base"]:
-        for u in c["users"].values():
-            if p.active(u):
-                feed["/" + u["token"]] = dict(expires=p.deadline(u), uid=u["az"], **profile_options(u))
-                if not c["port"]:
-                    continue
-                # Independent of FakeDNS pool availability and all AZ URLs.
-                item = dict(target="vpn", expires=p.deadline(u), uri=p.link(c, u))
-                if "quota" in u:
-                    item["usage"] = usage(u["quota"])
-                feed[mobile_path(c, u, "vpn")] = item
-        if feed:
-            feed["titles"] = dict(p.titles(c), update_hours=c.get("update_hours", 6))
-            if c.get("xhttp_port"):
-                feed["xhttp_titles"] = dict(p.titles(c, xhttp=True), update_hours=c.get("update_hours", 6))
-            if c.get("tls_port"):
-                feed["tls_titles"] = dict(p.titles(c, tls=True), update_hours=c.get("update_hours", 6))
-            # Store one route list regardless of the number of subscribers.
-            feed["template"] = p.client(c, {"az": ""}, "az", nets)
-            mobile_feed(p.advertised(c), feed["template"], feed)
-            ng_xhttp_feed(p.advertised(c), feed)
-            if not c["port"]:
-                # Only publish XHTTP tokens. The shared templates are converted at request time.
-                feed = {k: v for k, v in feed.items() if not k.startswith("/") or v.get("xhttp_port")}
-            quotas = {u["az"]: u["quota"] for u in c["users"].values() if "quota" in u}
-            for path, item in feed.items():
-                if not path.startswith("/"):
-                    continue
-                q = quotas.get(item.get("uid"))
-                if q:
-                    item["usage"] = usage(q)
-            app_groups(c, feed)
-            restrict_feeds(c, feed)
-            connection_pages(c, feed)
-            protect_subscriptions(c, feed)
+    server, feed = profile_delivery.build(c, nets, binary, check if verify else None)
     return {SERVER: encode(server), FEED: encode(feed), STATE: encode(c),
             ETC / "resolv.conf": b"nameserver 127.0.0.1\n"}
 
 
 def ready(timeout=5.0):
-    """Wait for a live Stats API, including probe execution in the deadline."""
-    deadline = time.monotonic() + timeout
-    while (left := deadline - time.monotonic()) > 0:
-        try:
-            if live(CORE, timeout=min(1.0, left)):
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                result = counters(timeout=min(2.0, left))
-                if time.monotonic() <= deadline:
-                    return result
-                break
-        except (ValueError, subprocess.TimeoutExpired):
-            pass
-        if (left := deadline - time.monotonic()) > 0:
-            time.sleep(min(.25, left))
-    raise ValueError("Xray не ответил на локальный Stats API")
+    return xray_runtime.ready(timeout, probe=lambda timeout: live(CORE, timeout=timeout),
+                               counters=counters, monotonic=time.monotonic, sleep=time.sleep)
 
 
 def api(command, *args, data=None, timeout=30):
@@ -333,50 +260,20 @@ def api(command, *args, data=None, timeout=30):
                    "--server=127.0.0.1:10085", *args, data=data, timeout=timeout)
 
 
-def accounts(server, tag=p.INBOUND):
-    inbound, = [i for i in server["inbounds"] if i["tag"] == tag]
-    return {u["email"]: (u["id"], u.get("flow") or None) for u in inbound["settings"]["clients"]}
-
-
 def running_accounts(tag=p.INBOUND):
-    # Never log API output. It contains credentials for both profiles.
-    rows = json.loads(api("inbounduser", "-tag=" + tag)).get("users") or []
-    result = {u["email"]: (u["account"]["id"], u["account"].get("flow") or None) for u in rows}
-    p.require(len(result) == len(rows), "Повтор учётной записи Xray")
-    return result
+    return xray_runtime.running_accounts(tag, api)
 
 
 def verify_accounts():
-    server = json.loads(SERVER.read_bytes())
-    for inbound in server["inbounds"]:
-        tag = inbound["tag"]
-        p.require(running_accounts(tag) == accounts(server, tag),
-                  f"Список клиентов Xray на входе {tag} расходится с server.json")
+    xray_runtime.verify_accounts(json.loads(SERVER.read_bytes()), running_accounts)
 
 
 def reconcile(server):
-    changed = []
-    # Withdraw on every transport before granting on any of them.
-    for inbound in server["inbounds"]:
-        tag = inbound["tag"]
-        wanted, current = accounts(server, tag), running_accounts(tag)
-        if current == wanted:
-            continue
-        remove = [name for name in current if current[name] != wanted.get(name)]
-        add = [u for u in inbound["settings"]["clients"] if current.get(u["email"]) != wanted[u["email"]]]
-        for i in range(0, len(remove), 100):
-            api("rmu", "-tag=" + tag, "--", *remove[i:i + 100])
-        changed.append((tag, inbound["port"], wanted, add))
-    for tag, port, wanted, add in changed:
-        if add:
-            inbound = dict(tag=tag, protocol="vless", port=port, settings=dict(decryption="none", clients=add))
-            api("adu", "stdin:", data=json.dumps(dict(inbounds=[inbound])))
-        p.require(running_accounts(tag) == wanted, f"Xray не подтвердил состав клиентов на входе {tag}")
+    xray_runtime.reconcile(server, running_accounts=running_accounts, api=api)
 
 
 def counters(*, timeout=30):
-    raw = api("statsquery", timeout=timeout)
-    return {r["name"]: int(r.get("value", 0)) for r in json.loads(raw).get("stat") or []}
+    return xray_runtime.decode_counters(json.loads(api("statsquery", timeout=timeout)))
 
 
 # Keep the original API for CLI consumers and the restore tools.
@@ -407,45 +304,8 @@ def change_access(c, name, action, value, now):
 STATS = Path("/opt/antizapret-awg/awg_stats.py")
 
 
-def traffic_snapshot(c, invocation, raw):
-    # Xray keys its counters by email. Reissuing the same name can reuse
-    # the counter, but must not transfer the previous owner's lifetime total.
-    users = {}
-    for name, user in c["users"].items():
-        identity = hashlib.sha256(encode([user[m] for m in p.MODES])).hexdigest()
-        users[name] = dict(identity=identity, active=p.active(user))
-    traffic = {}
-    for key, value in raw.items():
-        match = re.fullmatch(r"user>>>(" + p.NAME + r"@(az|vpn))>>>traffic>>>(uplink|downlink)", key)
-        if match:
-            traffic.setdefault(match[1], {})[match[3]] = value
-    return dict(invocation=invocation, users=users, traffic=traffic)
-
-
 def record_traffic(c, retiring=False):
-    # Called under the VLESS lock. Only quota snapshots allow a short
-    # wait for AWG. Never reset Xray counters or pass credentials to the writer.
-    def query(*args):
-        return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=3).strip()
-
-    def invocation():
-        return query("systemctl", "show", "--property=InvocationID", "--value", CORE)
-
-    run = invocation()
-    p.require(re.fullmatch("[0-9a-f]{32}", run) and int(run, 16), "Нет запуска Xray")
-    raw = json.loads(query("ip", "netns", "exec", net.NS, XR, "api", "statsquery",
-                           "--server=127.0.0.1:10085"))
-    p.require(invocation() == run, "Xray перезапустился во время опроса")
-    values = {r["name"]: int(r.get("value", 0)) for r in raw.get("stat") or []}
-    snapshot = traffic_snapshot(c, run, values)
-    if retiring:
-        for user in snapshot["users"].values():
-            user["active"] = False
-    result = subprocess.run([sys.executable, "-I", STATS, "ingest-vless"], input=encode(snapshot),
-                            capture_output=True, timeout=4)
-    p.require(result.returncode == 0 and result.stdout.strip() == b"saved",
-              "Не удалось сохранить статистику VLESS. Проверьте версию слоя AWG и доступ к базе")
-    return run, values
+    return xray_runtime.record_traffic(c, retiring, core=CORE, binary=XR, stats=STATS)
 
 
 def checkpoint_traffic(c, retiring=False):
@@ -528,20 +388,6 @@ def hot_generation(c, files, recovering):
     return target
 
 
-def speed_lock(lock, timeout=5.0):
-    """Wait out a periodic sync without waiting indefinitely under Hub locks."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise
-            time.sleep(min(left, 0.1))
-
-
 def speed_refs():
     registry = delivery.registry_path(ETC.parent.parent)
     try:
@@ -555,61 +401,15 @@ def speed_refs():
 
 
 def speed_outbounds(out):
-    def current():
-        return {o["tag"]: o for o in json.loads(api("lso"))["outbounds"]}
-
-    installed = current()
-    missing = [o for o in out if o["tag"] not in installed]
-    if missing:
-        api("ado", "stdin:", data=json.dumps(dict(outbounds=missing)))
-        installed = current()
-    for expected in out:
-        actual = installed.get(expected["tag"], {})
-        p.require(actual.get("senderSettings", {}).get("via") == expected["sendThrough"]
-                  and actual.get("proxySettings", {}).get("_TypedMessage_") == "xray.proxy.freedom.Config",
-                  "Не подтверждён исходящий адрес Xray")
+    speed.speed_outbounds(out, api)
 
 
 def speed_routes(c, server, marker, requested=(), *, boot=False):
-    """Only steer proven UUID pairs. Never match a public IP or a display name."""
-    owner = json.loads(net.OWNER.read_bytes())
-    users = {device_ref(u): name for name, u in c["users"].items()}
-    p.require(set(requested) <= users.keys(), "Профиль VLESS изменился")
-    known = owner.get("speed_slots", {})
-    wanted = (set(requested) | known.keys()) & users.keys()
-    if boot:
-        available = max(0, 252 - len(known))
-        wanted.update(sorted((speed_refs() & users.keys()) - known.keys())[:available])
-    old = owner.get("speed_active", {})
-    if not wanted and not old:
-        return
-    p.require("RoutingService" in server["api"]["services"], "Обновите модуль VLESS")
-    net.speed_addresses(c, owner, wanted)
-    active = {ref: users[ref] for ref in sorted(wanted)}
-    invocation = marker["invocation"]
-    if old == active and owner.get("speed_run") == invocation:
-        return
-    template = {o["tag"]: o for o in server["outbounds"]}
-    rules = list(server["routing"]["rules"])
-    tags = [i["tag"] for i in server["inbounds"]]
-    routes, out = [], []
-    for ref, name in active.items():
-        slot = owner["speed_slots"][ref]
-        for mode in p.MODES:
-            tag = f"azhub-{slot}-{mode}"
-            out.append(dict(template[mode], tag=tag, sendThrough=p.addr(c, mode, slot)))
-            routes.append(p.rule(tag, inboundTag=tags, user=[f"regexp:^{name}@{mode}$"]))
-    # Add new freedom handlers before changing routes. Retain the resolver and
-    # fallback rules verbatim. Existing connections never have to be recycled.
-    speed_outbounds(out)
-    rules[1:1] = routes
-    api("adrules", "stdin:", data=json.dumps(dict(routing=dict(rules=rules))))
-    actual = [r["tag"] for r in json.loads(api("lsrules"))["rules"]]
-    p.require(actual == [r["outboundTag"] for r in rules], "Не подтверждены маршруты скорости Xray")
-    p.require(system("show", "--property=InvocationID", "--value", CORE).strip() == invocation,
-              "Сменился запуск Xray")
-    owner.update(speed_active=active, speed_run=invocation)
-    net.save_owner(owner, "ready")
+    def current_run():
+        return system("show", "--property=InvocationID", "--value", CORE).strip()
+
+    speed.apply(c, server, marker, requested, boot=boot, speed_refs=speed_refs,
+                speed_outbounds=speed_outbounds, api=api, current_run=current_run)
 
 
 def publish_users(c, files, changed, target, pending):
@@ -1049,54 +849,6 @@ def remove(c):
     print("VLESS отключён. Сохранены закрытое состояние и версии модуля. Для возврата используйте install --restore.")
 
 
-def export(c, name):
-    u = c["users"][name]
-    p.require(p.active(u), "Проверьте паузу в карточке, срок и лимит трафика")
-    nets = net.discover(c)
-    return dict(az=p.client(c, u, "az", nets), vpn=ng_vpn(c, u),
-                link=p.link(c, u, name) if c["port"] else "",
-                subscription=c["base"] + "/" + u["token"] if c["base"] and c["port"] and "az" in p.enabled_modes(u)
-                and p.effective_page_policy(u)[0] == list(p.PAGE_APPS) else "")
-
-
-def admin_file(c, name, app, kind, mode):
-    """Render one file locally for the administrator without publishing any URL."""
-    user = c["users"][name]
-    p.require(p.eligible(user), "Проверьте срок и доступ клиента")
-    amnezia_key = app == "amnezia"
-    if amnezia_key:
-        apps, files = p.effective_page_policy(user)
-        p.require(files and "happ" in apps and mode in p.enabled_modes(user),
-                  "Для AmneziaVPN требуется разрешение на скачивание JSON Happ в выбранном режиме")
-        app = "happ"
-    ports = p.inputs(p.advertised(c))
-    p.require(kind in ports and (app != "singbox" or kind == "tcp")
-              and (mode == "az" or app in ("happ", "v2rayng")), "Этот вариант недоступен")
-    classic = p.client(c, {"az": ""}, "az", net.discover(c))
-    flags = options.flags(c)
-    if mode == "vpn":
-        data = {"ng_vpn": ng_vpn(c, {"vpn": ""}),
-                "happ_vpn": android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), flags["vpn"])}
-    else:
-        target = "v2rayng" if app == "singbox" else app
-        data = {"template": classic, "mobile": {target: android_profile.android(classic, target, flags["az"])}}
-    key = "v2rayng" if app == "v2rayng-tun" else "vpn" if mode == "vpn" and app != "happ" else app
-    pair = user.get("transport", {}).get(key)
-    if app == "singbox":
-        item = dict(target=app, uid=user["az"], **profile_options(user))
-        if pair:
-            item["transport"] = pair
-        return delivery.render(data, item)
-    spec = dict(uid=user[mode], kind=kind, mode=mode, port=ports[kind],
-                transport=pair, happ_fp=user.get("happ_fingerprint", "firefox"),
-                host=urlsplit(c["base"]).hostname if kind == "tls" else "")
-    profile = delivery.app_profile(data, dict(target=app, **profile_options(user)), spec)
-    if amnezia_key:
-        from amnezia import export_uri
-        return export_uri(profile, f"{name} · {profile['remarks']}")
-    return profile
-
-
 def sync():
     try:
         pending = ETC / "pending.json"
@@ -1118,58 +870,24 @@ def sync():
 
 
 def ticket(c, action, name, admin, value=None):
-    p.require(name in c["users"], "Клиент не найден")
-    if action in ("renew", "quota", "reset-quota", "transport", "page-policy"):
-        p.require(action == "reset-quota" or value, "Укажите значение")
-        change_access({"users": {name: dict(c["users"][name])}}, name, action, value, int(time.time()))
-    return dict(action=action, name=name, admin=admin, value=value, revision=revision(c))
+    return management_confirm.ticket(c, action, name, admin, value, change_access=change_access,
+                                     revision=revision)
 
 
 def confirmation(c, a):
-    directory = CONFIRM
-    directory.mkdir(mode=0o700, exist_ok=True)
-    now = time.time()
-    for path in directory.glob("*.json"):
-        if now - path.stat().st_mtime > 120:
-            path.unlink(missing_ok=True)
-    if a.cmd == "prepare":
-        nonce = secrets.token_hex(16)
-        write(directory / (nonce + ".json"), encode(dict(
-            ticket(c, a.action, a.name, a.admin, getattr(a, "value", None)), until=now+120)))
-        print(json.dumps(nonce))
-        return
-    p.require(re.fullmatch("[0-9a-f]{32}", a.nonce), "Неверное подтверждение")
-    path = directory / (a.nonce + ".json")
-    saved = json.loads(path.read_bytes())
-    path.unlink()
-    p.require(saved.pop("until") >= now and saved == ticket(c, saved["action"], saved["name"], a.admin, saved.get("value")),
-              "Подтверждение устарело")
-    a.cmd, a.name = saved["action"], saved["name"]
-    a.value = saved["value"]
+    management_confirm.confirmation(c, a, directory=CONFIRM, ticket=ticket, write=write)
 
 
 def revision(c):
-    if "policy_revision" in c:
-        users = {n: access_policy(u) for n, u in c["users"].items()}
-        return hashlib.sha256(encode(dict(c, users=users))).hexdigest()
-    stat = STATE.stat() if STATE.exists() else None
-    return [stat.st_ino if stat else None, stat.st_ctime_ns if stat else None, hashlib.sha256(encode(c)).hexdigest()]
+    return management_confirm.revision(c, STATE)
 
 
 def settings(c, a):
     # Telegram stores only the proposed arguments, bound to this administrator
     # and state revision. Recheck network availability at confirmation time.
-    confirmed = False
-    if a.confirm:
-        p.require(not a.plan and not a.prepare, "Подтверждение нельзя совместить с планом")
-        p.require(a.admin and re.fullmatch("[0-9a-f]{32}", a.confirm), "Неверное подтверждение")
-        path = CONFIRM / ("settings-" + a.confirm + ".json")
-        saved = json.loads(path.read_bytes())
-        path.unlink()
-        p.require(saved["until"] >= time.time() and saved["admin"] == a.admin
-                  and saved["revision"] == revision(c), "Подтверждение устарело")
-        a = argparse.Namespace(**saved["args"])
-        confirmed = True
+    confirmed = bool(a.confirm)
+    if confirmed:
+        a = management_confirm.confirmed_settings(c, a, directory=CONFIRM, revision=revision)
     target, https, report, changed = management_plan.settings(c, a, XR, build)
     if not changed:
         print(json.dumps(report))
@@ -1181,14 +899,8 @@ def settings(c, a):
     if a.certificate == "status" or a.plan:
         pass
     elif a.prepare and not confirmed:
-        CONFIRM.mkdir(mode=0o700, exist_ok=True)
-        for path in CONFIRM.glob("settings-*.json"):
-            if time.time() - path.stat().st_mtime > 120:
-                path.unlink(missing_ok=True)
-        nonce = secrets.token_hex(16)
-        write(CONFIRM / ("settings-" + nonce + ".json"), encode(dict(
-            admin=a.prepare, revision=revision(c), args=vars(a), until=time.time()+120)))
-        report["nonce"] = nonce
+        report["nonce"] = management_confirm.prepare_settings(c, a, directory=CONFIRM,
+                                                               write=write, revision=revision)
     else:
         if report["confirm"] and not (a.yes or confirmed):
             print(json.dumps(report, ensure_ascii=False, indent=2), file=sys.stderr)
@@ -1380,7 +1092,7 @@ def main(a):
                               **{k: c[k] for k in ("host", "sni", "port", "az", "vpn", "transit", "fake")})))
     elif cmd in ("online", "observe"):
         def identity(name):
-            return hashlib.sha256(encode([c["users"][name][m] for m in p.MODES])).hexdigest()
+            return xray_runtime.identity(c["users"][name])
 
         def query(email):
             return online.query(net.NS, XR, email)
