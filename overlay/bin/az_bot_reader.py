@@ -16,6 +16,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients
 import az_bot_presence
+import az_mtproxyl
 import az_paths
 
 # Validated JSON objects have operation-specific fields. Keep transport,
@@ -176,6 +177,7 @@ def features(root: Path) -> Payload:
                 page_configured=(etc/"az-hub/page.json").is_file(),
                 existing_https=bool(page.get("base") or (etc/"az-subscription/base").is_file()),
                 home=bool(style.get("site") or style.get("public")),
+                mtproxyl=az_mtproxyl.present(root),
                 standalone=(base/".vless-tools").is_file() and not (base/".layer-branch").exists() and not layer,
                 awg2=bool(layer and layer.get("LAYER2", "1")=="1"),
                 third_version=("3.1" if third.get("AWG_RandomTrailers")=="on" else "3.0")

@@ -97,6 +97,7 @@ sys.path.insert(0, str(repo / "vless"))
 import manage, page_setup, management, bot_upgrade
 paths = management.az_paths
 helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
+helpers.add("az_mtproxyl.py")
 assert helpers <= set(management.SCRIPTS)
 page_setup.APP = Path.cwd() / "page"
 page_setup.TOOLS = Path.cwd() / "tools"

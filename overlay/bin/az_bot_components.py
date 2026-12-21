@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE/"bot" if (HERE/"bot").is_dir() else HERE.parents[1]/
 import hub_update
 import telegram_store
 import az_paths
+import az_mtproxyl
 from az_bot_limits import Authorize, Outcome, confirmed, grant
 from az_bot_reader import CODE, Payload, features, fields, serve_request, unique_fields
 
@@ -48,6 +49,11 @@ def decode(raw: bytes) -> tuple[int, Payload]:
         require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
+    elif op == "adopt_mtproxyl":
+        require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str)
+        require(data["confirm"] == "" or HEX.fullmatch(data["confirm"]))
+    elif op == "mtproxyl":
+        require(data.keys() == {"op"})
     elif op == "start":
         require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str and HEX.fullmatch(data["confirm"]))
     elif op == "home":
@@ -200,6 +206,11 @@ def respond(root: Path, raw: bytes) -> Payload:
         if manager(root, actor) != epoch:
             raise PermissionError
 
+    if op == "mtproxyl":
+        result = az_mtproxyl.status(root)
+        check()
+        return result
+
     if op == "view":
         result = view(root, data["kind"])
         check()
@@ -216,6 +227,8 @@ def respond(root: Path, raw: bytes) -> Payload:
     request = dict(action="install" if op != "home" else "home", epoch=epoch)
     if op == "home":
         request["enabled"] = data["enabled"]
+    elif op == "adopt_mtproxyl":
+        request["action"] = op
 
     def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         def approve() -> None:
@@ -224,6 +237,12 @@ def respond(root: Path, raw: bytes) -> Payload:
             authorize()
             check()
 
+        if op == "adopt_mtproxyl":
+            if saved:
+                return az_mtproxyl.adopt(root, saved["digest"], approve)
+            preview, digest = az_mtproxyl.plan(root)
+            check()
+            return preview, dict(digest=digest, text=preview["text"])
         if op == "home":
             result, stamp = home(root, data["enabled"], saved, approve)
             check()
@@ -254,7 +273,7 @@ def respond(root: Path, raw: bytes) -> Payload:
 def reply(root: Path, raw: bytes) -> Payload:
     try:
         return respond(root, raw)
-    except Refused as exc:
+    except (Refused, az_mtproxyl.Refused) as exc:
         return dict(error="validation", message=str(exc))
 
 

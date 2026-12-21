@@ -384,11 +384,13 @@ async def component_call(op, **params):
         actor = bot_admins.request_actor()
         if not actor or not manager(actor):
             raise registry_reader.Restricted()
-        if op in ("plan", "start", "status", "view") or (op == "appearance" and params.get("key") == "public"):
+        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl")
+                or (op == "appearance" and params.get("key") == "public")):
             result = await asyncio.to_thread(registry_reader.component, actor, op, **params)
             if bot_admins.request_actor() != actor or not manager(actor):
                 raise registry_reader.Restricted()
-            if op == "start" or (op == "status" and result["state"] in ("ok", "error")):
+            if (op == "start" or (op == "status" and result["state"] in ("ok", "error"))
+                    or (op == "adopt_mtproxyl" and params.get("confirm"))):
                 bot_jobs.invalidate_reads()
             return result
         if op not in ("appearance", "icon"):
@@ -400,6 +402,8 @@ async def component_call(op, **params):
         if not manager(actor):
             raise registry_reader.Restricted()
         return result
+    if op in ("mtproxyl", "adopt_mtproxyl"):
+        raise registry_reader.Restricted()
     return await bot_components.call_installer(component_bundle(), op, **params)
 
 
@@ -1254,8 +1258,14 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
         return await appearance_panel().action(c, state, d[6:])
 
     if d.startswith("component:"):
+        if not private_admin(c):
+            return
+        if d == "component:mtproxyl" or d.startswith("component:mtproxyl:"):
+            if not registry_reader.isolated() or not manager(c.from_user.id):
+                return
+            return await bot_components.mtproxyl(c, state, d, component_inventory(), call=component_call, show=show)
         if bot_components.install_action(d):
-            return await bot_components.install(c, state, d, owner=private_admin(c) and manager(c.message.chat.id),
+            return await bot_components.install(c, state, d, owner=manager(c.message.chat.id),
                                                 inventory=component_inventory, input_state=Flow.component_input,
                                                 call=component_call, show=show)
         await state.clear()

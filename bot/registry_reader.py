@@ -178,11 +178,11 @@ def component(actor: int, op: str, **params: Any) -> Payload:
     request: Payload
     if op == "plan":
         request = dict(op=op, kind=params["kind"], value=params["value"])
-    elif op == "start":
+    elif op in ("start", "adopt_mtproxyl"):
         request = dict(op=op, confirm=params["confirm"])
     elif op == "view":
         request = dict(op=op, kind=params["kind"])
-    elif op == "status":
+    elif op in ("status", "mtproxyl"):
         request = dict(op=op)
     elif op == "appearance" and params.get("key") == "public":
         request = dict(op="home", enabled=params["value"],

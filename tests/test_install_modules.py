@@ -160,7 +160,7 @@ class InstallerModules(unittest.TestCase):
         paths = [self.modules[0]]
         paths.extend(self.lib / name for name in (
             *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-            "az_clients.py", "awg_stats.py", "az_install_manifest.py", "az_paths.py"))
+            "az_clients.py", "awg_stats.py", "az_install_manifest.py", "az_paths.py", "az_mtproxyl.py"))
         paths.extend(self.repo / "vless" / name for name in (
             "management.py", "management_confirm.py", "profile_delivery.py", "speed_routes.py", "xray_runtime.py"))
         for path in paths:

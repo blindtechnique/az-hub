@@ -37,6 +37,7 @@ LABELS = {
     "renew": "Срок VLESS", "quota": "Лимит VLESS", "reset-quota": "Сброс расхода VLESS",
     "transport": "Транспорт VLESS", "delivery": "Страница подключения", "appearance": "Оформление",
     "components": "Компоненты", "home": "Публичная главная", "update-plans": "Запуск обновления", "base-plans": "Обновление AntiZapret",
+    "adopt_mtproxyl": "Подключение MTProxyL",
     "settings-awg": "Настройки AWG", "settings-vless": "Настройки VLESS",
     "settings-clear": "Очистка списка", "edit": "Изменение списка", "refresh": "Обновление списков",
     "settings": "Настройки AntiZapret", "geo": "Геолокация", "geo-https": "Внешнее гео",

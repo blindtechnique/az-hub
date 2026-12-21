@@ -104,6 +104,7 @@ run "AZ Hub: личные устройства, сброс HWID и потеря"
 run "AZ Hub: возврат клиентского меню после отката и сохранность обеих баз" "$PY" tests/test_portal_rollback.py
 run "AZ Hub: геолокация через отдельную службу" "$PY" tests/test_bot_geo_service.py
 run "AZ Hub: привилегированная служба компонентов" "$PY" tests/test_bot_component_service.py
+run "AZ Hub: обнаружение и принятие MTProxyL" "$PY" tests/test_mtproxyl.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
 run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
 run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py

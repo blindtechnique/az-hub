@@ -755,5 +755,138 @@ class Components(unittest.TestCase):
         asyncio.run(exercise())
 
 
+class MTProxyL(unittest.IsolatedAsyncioTestCase):
+    target = "component:mtproxyl"
+    plan = target + ":plan"
+    ticket = "ab" * 32
+
+    def setUp(self):
+        self.features = dict(standalone=False, awg2=False, third_version="", parallel31=False, vless=False,
+                             hub=True, page=False, page_configured=False, home=False, wireguard=False, openvpn=False,
+                             bundle=True, role_owner=42, delegates=[44], mtproxyl=True)
+        self.enterContext(patch.dict(os.environ, AZ_HUB_BOT_ISOLATED="1"))
+        self.show = AsyncMock()
+        self.enterContext(patch.multiple(bot, ADMINS={42, 43, 44}, OWNER=42, show=self.show))
+        self.enterContext(patch.object(bot.registry_reader, "features", return_value=self.features))
+        self.actor = self.enterContext(patch.object(bot.bot_admins, "request_actor", return_value=42))
+        self.exchange = self.enterContext(patch.object(bot.registry_reader, "exchange"))
+        self.state, self.data = AsyncMock(), {}
+        self.state.get_data.side_effect = self.data.copy
+        self.state.update_data.side_effect = lambda **kw: self.data.update(kw)
+        self.state.clear.side_effect = self.data.clear
+
+    async def click(self, action, uid=42, chat_type="private"):
+        user = SimpleNamespace(id=uid, type=chat_type)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user, answer=AsyncMock(), data=action)
+        self.actor.return_value = uid
+        self.show.reset_mock()
+        await bot.on_cb(cb, self.state)
+        if not self.show.await_count:
+            return {}
+        _, self.text, markup = self.show.await_args.args
+        return {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
+
+    async def preview(self):
+        self.exchange.return_value = dict(text="План <проверить>", confirm=self.ticket, approval="12" * 8)
+        buttons = await self.click(self.plan)
+        self.assertIn("План &lt;проверить&gt;", self.text)
+        self.assertIn("az-hub --approval " + "12" * 8, self.text)
+        self.assertNotIn("12" * 8, str(buttons))
+        self.assertNotIn(self.ticket, self.text + str(buttons))
+        self.assertEqual(buttons["Отмена"], self.target)
+        self.assertLessEqual(len(buttons["Подтвердить"].encode()), 64)
+        return buttons["Подтвердить"]
+
+    async def test_roles_inventory_and_legacy_bot(self):
+        for uid in (42, 44):
+            self.assertEqual((await self.click("component:list", uid))["✈️ MTProxyL"], self.target)
+        self.assertNotIn(self.target, (await self.click("component:list", 43)).values())
+        for action in (self.target, self.plan, self.target + ":apply:old"):
+            self.assertFalse(await self.click(action, 43))
+            self.assertFalse(await self.click(action, 42, "group"))
+        self.features.pop("mtproxyl")
+        self.assertNotIn("MTProxyL", str(await self.click("component:list")))
+        self.assertEqual((await self.click(self.target))["⬅️ Назад"], "component:list")
+        with patch.dict(os.environ, AZ_HUB_BOT_ISOLATED="0"), patch.object(bot.bot_components, "call_installer") as local:
+            self.assertFalse(await self.click(self.target))
+            with self.assertRaises(bot.registry_reader.Restricted):
+                await bot.component_call("adopt_mtproxyl", confirm="")
+            local.assert_not_called()
+        self.exchange.assert_not_called()
+
+    async def test_status_and_confirm_once(self):
+        for mode in ("absent", "blocked", "changed", "managed", "external"):
+            allowed = mode in ("external", "changed")
+            self.exchange.return_value = dict(state=mode, text="Прокси & Telegram", can_adopt=allowed)
+            buttons = await self.click(self.target, 44)
+            self.assertEqual(self.exchange.call_args.args[:2],
+                             (bot.registry_reader.COMPONENT_SOCKET, dict(actor=44, op="mtproxyl")))
+            self.assertIn("Прокси &amp; Telegram", self.text)
+            self.assertEqual(self.plan in buttons.values(), allowed)
+            self.assertEqual(buttons["⬅️ Назад"], "component:list")
+            self.assertEqual(buttons["🔄 Обновить"], self.target)
+        self.assertEqual(buttons["Подключить к AZ Hub"], self.plan)
+        action = await self.preview()
+        self.assertEqual(self.exchange.call_args.args[1], dict(actor=42, op="adopt_mtproxyl", confirm=""))
+        self.exchange.reset_mock()
+        self.assertFalse(await self.click(action, 43))
+        self.exchange.return_value = dict(state="managed", text="Подключён", can_adopt=False)
+        self.assertNotIn(self.plan, (await self.click(action)).values())
+        self.assertIn("Подключён", self.text)
+        await self.click(action)
+        self.assertIn("устарело", self.text)
+        self.assertEqual(self.exchange.call_count, 1)
+        self.assertEqual(self.exchange.call_args.args[1], dict(actor=42, op="adopt_mtproxyl", confirm=self.ticket))
+
+    async def test_back_expiry_and_stale_preview(self):
+        for destination in (self.target, "component:list"):
+            action = await self.preview()
+            self.exchange.return_value = dict(state="external", text="Прокси", can_adopt=True)
+            await self.click(destination)
+            self.exchange.reset_mock()
+            await self.click(action)
+            self.exchange.assert_not_called()
+        action = await self.preview()
+        self.exchange.reset_mock()
+        with patch.object(bot.bot_components.time, "monotonic", return_value=time.monotonic() + 121):
+            await self.click(action)
+        self.exchange.assert_not_called()
+
+        async def late_preview(*args, **kwargs):
+            await self.click("component:list")
+            return dict(text="План", confirm=self.ticket)
+
+        with patch.object(bot, "component_call", side_effect=late_preview):
+            await self.click(self.plan)
+        self.assertIn("Компоненты", self.text)
+        self.assertNotIn("mtproxyl_pending", self.data)
+
+    async def test_double_click_while_worker_is_busy(self):
+        action = await self.preview()
+
+        async def apply(op, **params):
+            self.assertFalse(await self.click(action))
+            return dict(text="Подключён", state="managed", can_adopt=False)
+
+        with patch.object(bot, "component_call", side_effect=apply) as call:
+            await self.click(action)
+        call.assert_awaited_once_with("adopt_mtproxyl", confirm=self.ticket)
+        self.assertIn("Подключён", self.text)
+        self.assertNotIn(self.ticket, str(self.data))
+
+    async def test_invalid_ticket_and_worker_failure(self):
+        self.exchange.return_value = dict(text="План", confirm="")
+        self.assertNotIn("Подтвердить", await self.click(self.plan))
+        self.assertNotIn("mtproxyl_pending", self.data)
+        self.exchange.return_value = dict(error="validation", message="Изменился <порт>")
+        self.assertNotIn("Подтвердить", await self.click(self.plan))
+        self.assertIn("Изменился &lt;порт&gt;", self.text)
+        self.exchange.side_effect = OSError("private")
+        with patch.object(bot.bot_components, "call_installer") as local:
+            self.assertEqual((await self.click(self.target))["🔄 Обновить"], self.target)
+            self.assertNotIn("private", self.text)
+            local.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

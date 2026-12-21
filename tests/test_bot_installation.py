@@ -95,6 +95,8 @@ assert callable(az_bot_clients.respond) and callable(az_bot_admin.respond)
 import az_bot_requests, az_bot_decisions
 assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change)
 import az_access, awg_stats
+import az_bot_components, az_mtproxyl
+assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
 assert az_bot_delivery.az_router.VENDORS
 assert callable(az_bot_delivery.az_share.router_files)
 assert callable(az_bot_presence.az_clients.stats_reader)
@@ -131,6 +133,12 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         unit = deployed[self.units / "awg-bot.service"].decode()
         template = (ROOT / "bot/awg-bot.service").read_text()
         self.assertTrue(runtime.matches(template, unit.replace(str(self.dest), "/opt/antizapret-awg")))
+        isolated = "InaccessiblePaths=-/opt/mtproxyl\n"
+        self.assertIn(isolated, unit)
+        old = unit.replace(str(self.dest), "/opt/antizapret-awg").replace(isolated, "")
+        self.assertTrue(runtime.matches(template, old))
+        self.assertFalse(runtime.matches(template, old.replace("User=az-hub-bot", "User=root")))
+        self.assertIn(b"touch /run/az-hub-components.lock", deployed[self.units / "az-hub-components.socket"])
         self.assertFalse(runtime.matches(template, template + "\nUser=root"))
         for key in ("User=az-hub-bot", "Group=az-hub-bot", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
                     "Type=notify", "ProtectSystem=strict", "Environment=AZ_HUB_BOT_ISOLATED=1"):

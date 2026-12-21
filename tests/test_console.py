@@ -613,6 +613,69 @@ class Console(unittest.TestCase):
             cm.install(self.root,"home",True)
         call.assert_called_once_with(self.root,"plan",kind="home",value="")
 
+    def test_mtproxyl_inventory_and_refresh_without_bot_or_installer(self):
+        import az_console_components as cm
+        states = [dict(state="blocked", text="Нужна проверка", can_adopt=False),
+                  dict(state="changed", text="Установка изменилась", can_adopt=False)]
+        with (patch.object(ui, "protocols", return_value={}),
+              patch.object(ui.info, "units", return_value={}),
+              patch.object(cm.proxy, "present", return_value=False) as present,
+              patch.object(cm.proxy, "status", side_effect=states) as status,
+              patch.object(cm.proxy, "plan") as plan, patch.object(cm.proxy, "adopt") as adopt,
+              patch.object(ui.subprocess, "run") as run,
+              patch("builtins.input", side_effect=["4", "1", "1", "0", "0", "0"])):
+            self.assertNotIn("mtproxyl", cm.inventory(self.root, {})[0])
+            present.return_value = True
+            self.assertEqual(cm.inventory(self.root, {})[0]["mtproxyl"], "MTProxyL")
+            ui.console(self.tasks, self.root)
+        self.assertEqual(status.call_count, 2)
+        plan.assert_not_called()
+        adopt.assert_not_called()
+        run.assert_not_called()
+        text = sys.stdout.getvalue()
+        for state in states:
+            self.assertIn(state["text"], text)
+        self.assertNotIn("Подключить к AZ Hub", text)
+
+    def test_mtproxyl_cancel_timeout_and_confirm_fresh_plan(self):
+        import az_console_components as cm
+        current = dict(state="external", text="Внешняя установка", can_adopt=True)
+        managed = dict(state="managed", text="Подключено к AZ Hub", can_adopt=False)
+        plans = [(dict(text="План подключения\nПорт 4443"), f"private-stamp-{i}") for i in range(3)]
+        with (patch.object(cm.proxy, "status", return_value=current),
+              patch.object(cm.proxy, "plan", side_effect=plans),
+              patch.object(cm.proxy, "adopt", return_value=managed) as adopt,
+              patch.object(ui, "choose", wraps=ui.choose) as choose,
+              patch.object(ui.time, "monotonic", side_effect=[0, 1, 122, 200, 201]),
+              patch("builtins.input", side_effect=["1", "", "1", "1", "1", "1", "0"])):
+            cm.mtproxyl(self.root)
+        adopt.assert_called_once_with(self.root, "private-stamp-2")
+        approvals = [call for call in choose.call_args_list if call.args[1] == ["Подтвердить"]]
+        self.assertEqual(len(approvals), 3)
+        for call in approvals:
+            self.assertEqual(call.args[2], plans[0][0]["text"])
+            self.assertEqual(call.kwargs["default"], 0)
+        self.assertEqual(choose.call_args.args[1], ["Обновить"])
+        text = sys.stdout.getvalue()
+        self.assertIn("Подтверждение устарело", text)
+        self.assertIn(managed["text"], text)
+        self.assertNotIn("private-stamp", text)
+
+    def test_mtproxyl_refusal_and_unexpected_errors_do_not_expose_details(self):
+        import az_console_components as cm
+        current = dict(state="external", text="Внешняя установка", can_adopt=True)
+        plans = [(dict(text="План подключения"), "token"), ValueError("private-error")]
+        with (patch.object(cm.proxy, "status", return_value=current),
+              patch.object(cm.proxy, "plan", side_effect=plans),
+              patch.object(cm.proxy, "adopt", side_effect=cm.proxy.Refused("План изменился.")) as adopt,
+              patch("builtins.input", side_effect=["1", "1", "1", "0"])):
+            cm.mtproxyl(self.root)
+        adopt.assert_called_once_with(self.root, "token")
+        text = sys.stdout.getvalue()
+        self.assertIn("План изменился.", text)
+        self.assertIn("Проверьте доступ", text)
+        self.assertNotIn("private-error", text)
+
     def test_component_style_draft_and_icon_path(self):
         import az_console_components as cm
         fields = dict(heading="",tab="",accent="",icon=False,public=False)

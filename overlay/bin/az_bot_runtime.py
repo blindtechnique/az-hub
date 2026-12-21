@@ -239,6 +239,9 @@ def frontend(dest: Path, edits: Iterable[Edit]) -> str:
 
 
 def matches(template: str, service: str) -> bool:
+    # Uninstall also recognizes the exact unit from before MTProxyL support.
+    if "InaccessiblePaths=-/opt/mtproxyl\n" not in service:
+        template = template.replace("InaccessiblePaths=-/opt/mtproxyl\n", "")
     # Accept only the exact older EnvironmentFile when retiring an old unit.
     if "EnvironmentFile=/opt/antizapret-awg/bot.env\n" in service:
         template = template.replace("EnvironmentFile=/var/lib/az-hub/state/bot.env\n",

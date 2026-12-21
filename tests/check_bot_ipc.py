@@ -12,10 +12,12 @@ from az_paths import REGISTRY_MODULES, STATS_MODULES
 
 MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "decisions", "files", "hwid")]
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
+           "overlay/bin/az_mtproxyl.py",
            "overlay/bin/az_audit.py", "bot/registry_reader.py", "overlay/bin/az_approval.py",
            "overlay/bin/az_bot_runtime.py", "overlay/bin/az_bot_envs.py")
 # Real FSM coverage is collected by runtime122.py with the pinned aiogram.
 SUPPORT_CASES = {
+    "mtproxyl": (),
     "registry_ipc": (), "message_format": (), "bot_envs": (),
     "bot_installation": ("bot_only", "running_frontend", "dedicated_account", "foreign_units"),
     "hub_backup": ("receipt_parts",),

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import html
 import json
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import time
@@ -49,6 +50,7 @@ class Inventory:
     wireguard: bool
     openvpn: bool
     existing_https: bool = False
+    mtproxyl: bool = False
 
     def buttons(self):
         entries = []
@@ -64,6 +66,8 @@ class Inventory:
             entries.append(("🛡 AmneziaWG 3.1", "parallel31:show"))
         if self.vless:
             entries.append(("🔐 VLESS", "vl:settings" if self.hub else "vl:menu"))
+        if self.mtproxyl is True:
+            entries.append(("✈️ MTProxyL", "component:mtproxyl"))
         if self.page or self.page_configured:
             entries.append(("🌐 Страница подключения", "component:page"))
         if self.home:
@@ -74,6 +78,63 @@ class Inventory:
         present = dict(awg2=self.awg2, awg31=self.parallel31 or self.third_version == "3.1",
                        vless=self.vless, page=self.page, home=self.home)
         return [kind for kind in COMPONENTS if not present[kind]]
+
+
+_mtproxyl_claim = asyncio.Lock()
+
+
+async def mtproxyl(c, state, action, installed, *, call, show):
+    target = "component:mtproxyl"
+    nav = back("component:list")
+    title = "✈️ <b>MTProxyL</b>\n\n"
+    if installed.mtproxyl is not True:
+        await state.clear()
+        return await show(c, title + "Компонент недоступен.", kb([nav]))
+    refresh = [("🔄 Обновить", target)]
+    nonce = secrets.token_hex(12)
+    applying = action.startswith(target + ":apply:")
+    # Consume the previous ticket before starting any I/O with the worker.
+    async with _mtproxyl_claim:
+        data = await state.get_data()
+        if applying and data.get("mtproxyl_applying") == action:
+            return
+        pending = data.get("mtproxyl_pending")
+        await state.clear()
+        await state.update_data(mtproxyl_visit=nonce, mtproxyl_applying=action if applying else None)
+
+    try:
+        if action == target:
+            result = await call("mtproxyl")
+        elif action == target + ":plan":
+            result = await call("adopt_mtproxyl", confirm="")
+        elif applying:
+            if (not pending or pending[0] != c.from_user.id or action != target + ":apply:" + pending[1]
+                    or time.monotonic() >= pending[2]):
+                raise ValueError("Подтверждение устарело. Откройте план заново.")
+            result = await call("adopt_mtproxyl", confirm=pending[3])
+        else:
+            raise ValueError("Кнопка устарела. Обновите статус.")
+        if (await state.get_data()).get("mtproxyl_visit") != nonce:
+            return
+        text = html.escape(result["text"])
+        if action == target + ":plan":
+            ticket = result.get("confirm")
+            if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{64}", ticket):
+                raise ValueError("План недоступен. Обновите статус.")
+            text += "\n\nПодтверждение действует 2 минуты." + approval_hint(result.get("approval"))
+            await state.update_data(mtproxyl_pending=(c.from_user.id, nonce, time.monotonic() + 120, ticket))
+            rows = [[("Подтвердить", target + ":apply:" + nonce)], [("Отмена", target)]]
+        else:
+            rows = [refresh, nav]
+            if result.get("can_adopt") is True:
+                rows.insert(0, [("Подключить к AZ Hub", target + ":plan")])
+    except ValueError as exc:
+        if (await state.get_data()).get("mtproxyl_visit") != nonce:
+            return
+        text, rows = html.escape(str(exc)), [refresh, nav]
+    if applying:
+        await state.clear()
+    return await show(c, title + text, kb(rows))
 
 
 async def call_installer(bundle, op, **params):

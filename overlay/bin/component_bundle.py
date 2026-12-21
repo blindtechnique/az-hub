@@ -160,6 +160,7 @@ def build(root, installed=""):
         "vless/page_setup.py",
         "overlay/bin/parallel31.py",
         "overlay/bin/az_install_manifest.py",
+        "overlay/bin/az_mtproxyl.py",
         "overlay/bin/az_paths.py",
         "overlay/bin/az_clients.py",
         "overlay/bin/az_registry_store.py",

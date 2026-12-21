@@ -9,6 +9,7 @@ import time
 
 import az_console as ui
 import az_console_info as info
+import az_mtproxyl as proxy
 
 LABELS = {"awg2": "AmneziaWG 2.0", "awg31": "AmneziaWG 3.1", "vless": "VLESS",
           "page": "Страница подключения", "home": "Заглушка"}
@@ -234,6 +235,40 @@ def portal(root):
                 note += " Проверьте awg-bot.service и обновите команды перезапуском бота."
 
 
+def mtproxyl(root):
+    def request(operation, *args):
+        try:
+            return operation(root, *args)
+        except proxy.Refused as exc:
+            raise ValueError(ui.clean(exc)) from None
+        except ui.ERRORS:
+            raise ValueError("Проверьте доступ и состояние MTProxyL.") from None
+
+    current = request(proxy.status)
+    note = ""
+    while True:
+        rows = ["Обновить"]
+        if current["can_adopt"]:
+            rows.insert(0, "Подключить к AZ Hub")
+        lines = [ui.clean(line) for line in current["text"].splitlines()]
+        if note:
+            lines.append(note)
+        pos = ui.choose("MTProxyL", rows, "\n".join(lines))
+        if not pos:
+            return
+        note = ""
+        if pos == 1 and current["can_adopt"]:
+            try:
+                preview, stamp = request(proxy.plan)
+                lines = [ui.clean(line) for line in preview["text"].splitlines()]
+                if ui.approve("Подключить MTProxyL к AZ Hub?", lines):
+                    current = request(proxy.adopt, stamp)
+                    continue
+            except ValueError as exc:
+                note = ui.paint(ui.message(exc), "31")
+        current = request(proxy.status)
+
+
 def inventory(root, units):
     choices = ui.protocols(root)
     entries = {}
@@ -249,6 +284,8 @@ def inventory(root, units):
             entries["awg"+(suffix or "2")] = title.split(" · ")[0].replace("AmneziaWG", "AWG")
     if "vless" in choices or "VLESS" in units:
         entries["vless"] = "VLESS"
+    if proxy.present(root):
+        entries["mtproxyl"] = "MTProxyL"
     page_config = metadata(root, "page.json")
     appearance = metadata(root, "appearance.json")
     if page_config.get("base"):
@@ -330,6 +367,8 @@ def show(root):
                 protocols.stock(root)
             elif op == "portal":
                 portal(root)
+            elif op == "mtproxyl":
+                mtproxyl(root)
             elif op == "ovpn":
                 protocols.openvpn(root)
             elif op.startswith("awg"):

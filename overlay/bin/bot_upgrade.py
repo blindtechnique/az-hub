@@ -79,6 +79,7 @@ WORKER_LIBRARIES = (
     "az_identity.py", "az_clients.py", "az_access.py", "az_quota.py", "az_ovpn_speed.py", "az_vless_speed.py",
     "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py", "awg-doctor.sh",
     "az_share.py", "az_incy.py", "az_router.py", "az_geo.py", "awg_stats.py", "awg_archive.py",
+    "az_mtproxyl.py",
 )
 
 

@@ -293,6 +293,8 @@ def upgrade(base: Path, *, undo=None):
 def _state_consumers(directory: Path, base: Path) -> list[Path]:
     """Include new dependencies of existing helpers on pre-state-layout hosts."""
     required = ["az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py"]
+    if (base / "az_console_components.py").is_file() or (base / "az_bot_reader.py").is_file():
+        required.append("az_mtproxyl.py")
     if (base / "az_clients.py").is_file():
         required.extend(REGISTRY_MODULES)
     if (base / "awg_stats.py").is_file():
