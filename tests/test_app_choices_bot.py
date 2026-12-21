@@ -30,6 +30,10 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((actor, key), (43, self.lab.key))
         if op == "options":
             return self.options
+        if op == "share":
+            self.assertFalse(confirm)
+            self.plans.append(arg)
+            return dict(replacing=True, keep_confirm="plan", labels=["AWG"], description="", enable_incy=["AWG"])
         self.assertEqual(op, "wg-policy")
         if ":" not in arg:
             return self.wg.copy()
@@ -155,6 +159,55 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
             edit = next(cb for cb in menu.values() if cb.startswith("hub:app:"))
             self.assertEqual((await self.click(edit))[BACK], self.open)
         self.assertFalse(self.plans or self.writes)
+
+    async def test_link_preview_returns_to_exact_menu_and_cancels_confirmation(self):
+        self.card["shared"] = True
+        self.options = dict(shared=True, client="alex", summary=["alex · AWG"], configurable=True,
+                            options={"one": "AWG"}, retain_grants=True, selected=["one"],
+                            restrict_apps=["amnezia", "awg"], enable_incy=True, sync_apps=True,
+                            selection_revision="a" * 20)
+        key = self.lab.key
+        for start, parent in ((self.open, self.lab.card), ("hub:apps:" + key, "hub:sharing:" + key)):
+            menu = await self.click(start)
+            cases = [("AWG по ссылке · только AmneziaVPN", ":only-amnezia"),
+                     ("AWG по ссылке · только AmneziaWG", ":only-awg"),
+                     ("Обновить права ссылки", ":both")]
+            if start == self.open:
+                cases.append(("Подключить INCY", ":incy"))
+            for label, suffix in cases:
+                preview = await self.click(menu[label])
+                self.assertEqual(preview[BACK], start)
+                self.assertEqual(self.plans[-1], "one" + suffix)
+                cancelled = preview["Подтвердить в течение 2 минут"]
+                restored = await self.click(preview[BACK])
+                self.assertEqual(restored[BACK], parent)
+                self.assertIn(label, restored)
+                self.assertNotIn("hub_pending", self.lab.data)
+                await self.click(cancelled)
+        for start in ("hub:sharing:" + key, "hub:sharing:" + key + ":give"):
+            menu = await self.click(start)
+            preview = await self.click(menu["Подключить INCY"])
+            self.assertEqual(preview[BACK], start)
+        self.assertFalse(self.writes)
+
+    async def test_link_preview_preserves_pagination_and_checks_revision(self):
+        row = self.single("vpn")
+        self.card.update(shared=True, profiles=[dict(row, ref=f"{i:020x}") for i in range(11)])
+        self.options = dict(retain_grants=True, selected=["one"], restrict_apps=["amnezia"],
+                            selection_revision="a" * 20)
+        start = self.open + ":1"
+        menu = await self.click(start)
+        shortcut = menu["AWG по ссылке · только AmneziaVPN"]
+        preview = await self.click(shortcut)
+        self.assertEqual(preview[BACK], start)
+        self.assertIn("2/2", await self.click(preview[BACK]))
+        legacy = shortcut.rpartition(":")[0]
+        self.assertEqual((await self.click(legacy))[BACK], "hub:apps:" + self.lab.key)
+        await self.click(legacy + ":delete")
+        self.options["selection_revision"] = "b" * 20
+        await self.click(shortcut)
+        self.assertEqual(self.plans, ["one:only-amnezia"] * 2)
+        self.assertFalse(self.writes)
 
     async def test_distinct_labels_for_parallel_awg(self):
         row = self.single("vpn")

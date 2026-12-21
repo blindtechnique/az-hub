@@ -1,6 +1,7 @@
 """Protocol selection and per-profile permissions for personal connection pages."""
 from dataclasses import dataclass
 import html
+import re
 import secrets
 import subprocess
 import time
@@ -20,6 +21,17 @@ PAGE_SIZE = 10
 AWG_PAGE_APPS = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
 WG_CLIENT_APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
 AWG_SERVICES = {"antizapret", "vpn", "antizapret3", "vpn3", "antizapret31", "vpn31"}
+
+
+def preview_back(key: str, origin: str) -> str:
+    """Keep the caller on the button itself, independent of other open messages."""
+    if not origin or origin == "give":
+        return "hub:sharing:" + key + (":give" if origin else "")
+    # Short enough for Telegram's 64-byte limit with a 20-byte key and revision.
+    if not re.fullmatch(r"[cp][0-9]{1,5}", origin):
+        raise ValueError("Откройте настройки приложений заново.")
+    page = int(origin[1:])
+    return "hub:apps:" + key + (":card" if origin[0] == "c" else "") + (f":{page}" if page else "")
 
 
 def profile_buttons(matches):
@@ -137,13 +149,18 @@ class Sharing:
             rows.append([("⬅️", prefix + str((page-1)%pages)),
                          (f"{page+1}/{pages}", prefix + str(page)),
                          ("➡️", prefix + str((page+1)%pages))])
+
+        def preview(action):
+            source = "c" if from_card else "p"
+            return f"hub:{action}:{key}:{options['selection_revision']}:{source}{page}"
+
         if from_card and options.get("enable_incy"):
-            rows.append([("Подключить INCY", f"hub:incy:{key}:" + options["selection_revision"])])
+            rows.append([("Подключить INCY", preview("incy"))])
         if options.get("sync_apps"):
             text += "\n\nПрежняя ссылка разрешает меньше приложений. Расширить её права можно отдельно."
-            rows.append([("Обновить права ссылки", f"hub:syncapps:{key}:" + options["selection_revision"])])
+            rows.append([("Обновить права ссылки", preview("syncapps"))])
         for app in options.get("restrict_apps", ()):
-            rows.append([("AWG по ссылке · только " + WG_CLIENT_APPS[app], f"hub:only{app}:{key}:" + options["selection_revision"])])
+            rows.append([("AWG по ссылке · только " + WG_CLIENT_APPS[app], preview("only" + app))])
         target = "hub:card:" if from_card or not card.get("shared", True) else "hub:sharing:"
         return await self.show(c, text, kb(rows + [back(target + key)]))
 
@@ -256,6 +273,11 @@ class Sharing:
         options = await bot_jobs.shared_read(self.call, "options", key)
         modern = options.get("retain_grants")
         if op in ("syncapps", "incy", "onlyawg", "onlyamnezia"):
+            revision, _, origin = arg.partition(":")
+            # Older AWG and sync shortcuts existed only in the applications list.
+            if not origin and op != "incy":
+                origin = "p0"
+            previous = preview_back(key, origin)
             selected = options.get("selected", [])
             if op == "syncapps":
                 allowed, suffix = options.get("sync_apps"), ":both"
@@ -265,14 +287,14 @@ class Sharing:
             else:
                 app = op.removeprefix("only")
                 allowed, suffix = app in options.get("restrict_apps", ()), ":only-" + app
-            if not modern or not allowed or not selected or arg != options["selection_revision"]:
+            if not modern or not allowed or not selected or revision != options["selection_revision"]:
                 raise ValueError("Настройки изменились. Откройте страницу заново.")
             value = ",".join(selected) + suffix
             plan = await self.call("share", key, value)
             if not plan.get("keep_confirm") or (op == "incy" and not plan.get("enable_incy")):
                 raise ValueError("Проверьте права прежней ссылки заново.")
             await state.update_data(page_update=key)
-            return await self.review(c, state, "share-keep", key, value, plan, update=op)
+            return await self.review(c, state, "share-keep", key, value, plan, update=op, previous=previous)
         if op == "sharing" and modern:
             text = heading("🔗", "Страница подключения", options["client"])
             rows = []
@@ -288,7 +310,8 @@ class Sharing:
             else:
                 text += "\n\nВыберите подключения, которые получит клиент по одной ссылке."
             if options.get("enable_incy"):
-                rows.append([("Подключить INCY", f"hub:incy:{key}:" + options["selection_revision"])])
+                origin = ":give" if arg == "give" else ""
+                rows.append([("Подключить INCY", f"hub:incy:{key}:" + options["selection_revision"] + origin)])
             elif options.get("sync_apps"):
                 text += "\n\nПриложений по ссылке меньше, чем в профилях. Проверьте раздел «Приложения»."
             if options["options"]:
@@ -431,7 +454,7 @@ class Sharing:
         op = "share-keep" if choice == "keep" else "share"
         return await self.review(c, state, op, key, arg, plan)
 
-    async def review(self, c, state, op, key, arg, plan, *, update=""):
+    async def review(self, c, state, op, key, arg, plan, *, update="", previous=None):
         keep = op == "share-keep"
         title = {"share": "Создать новую ссылку?" if plan["replacing"] else "Создать общую страницу?",
                  "share-keep": "Сохранить прежнюю ссылку?", "unshare": "Отозвать общую ссылку?"}
@@ -473,4 +496,4 @@ class Sharing:
             lines.append("Ранее полученные ключи, файлы, отдельные страницы и подписки VLESS останутся действительными.")
         apply = await confirmation(state, op, key, arg, plan["keep_confirm" if keep else "confirm"])
         return await self.show(c, "\n".join(lines), kb([
-            [("Подтвердить в течение 2 минут", apply)], back("hub:sharing:" + key)]))
+            [("Подтвердить в течение 2 минут", apply)], back(previous or "hub:sharing:" + key)]))
