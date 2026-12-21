@@ -77,6 +77,9 @@ jobs:
       - name: Проверить ссылки и разделы руководства
         run: python3 tests/check_manual_links.py
 
+      - name: Проверить канал быстрого старта и подготовку README для main
+        run: python3 tests/test_main_readme.py
+
       - name: Проверить импорты, имена, замыкания и обработку ошибок Python
         run: |
           python3 -m venv "$RUNNER_TEMP/az-lint"
@@ -99,13 +102,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/testa"
           "$RUNNER_TEMP/testa/bin/pip" install 'aioquic==1.9.2'
           "$RUNNER_TEMP/testa/bin/python" tests/testa_quic.py
-
-      - name: Проверить команды стабильного канала
-        run: |
-          python3 tests/main_readme.py > "$RUNNER_TEMP/README.main.md"
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            diff -u README.md "$RUNNER_TEMP/README.main.md"
-          fi
 
       - name: Приёмка
         run: bash tests/run.sh
