@@ -59,6 +59,8 @@ def after_save(saved: dict[str, Any], pending: Sequence[Any]) -> tuple[str, str]
         return "open", saved["wg_ref"][:20]
     if pending[2] == "access" and pending[4].startswith("mode-"):
         return "modes", ""
+    if pending[2] == "access" and pending[4].startswith("matrix:"):
+        return "matrix", ""
     return "card", ""
 
 

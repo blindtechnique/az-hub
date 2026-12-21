@@ -122,6 +122,28 @@ class Requests(unittest.TestCase):
         self.assertEqual(rule["until"], until + 30*86400)
         self.assertFalse(self.call(42, "list", "0")["items"])
 
+    def test_matrix_requests_target_only_one_protocol_and_reject_old_broad_approval(self):
+        with patch.object(profiles, "issue", side_effect=self.issue):
+            self.apply(self.submit("pvless"), worker=profiles)
+        self.set_rule("access", "mode-az-off")
+        broad = self.submit("maz")
+        old = self.change(broad)["confirm"]
+        groups = hub.load(self.path)
+        groups[self.card]["connections"] = {"vless": {"vpn": False}}
+        hub.save(self.path, groups)
+        self.assertFalse(self.call(43, "item", broad)["valid"])
+        with self.assertRaises(PermissionError):
+            self.change(broad, old)
+        self.close(broad)
+        menu = self.call(71, "menu", self.handle)["options"]
+        self.assertEqual(set(menu), {"mwgaz", "mvlessaz", "mvlessvpn"})
+        self.assertIn("VLESS · AntiZapret", menu["mvlessaz"]["title"])
+        self.apply(self.submit("mvlessaz"))
+        group = hub.load(self.path)[self.card]
+        self.assertEqual(hub.disabled_modes(group, "vless"), ["vpn"])
+        self.assertEqual(hub.disabled_modes(group, "wg"), ["az"])
+        self.assertEqual(set(self.call(71, "menu", self.handle)["options"]), {"mwgaz", "mvlessvpn"})
+
     def test_two_admins_only_one_quota_topup(self):
         self.set_rule("budget", "10")
         self.set_rule("budget", "period-week")

@@ -7,9 +7,9 @@ import time
 import az_audit
 import az_clients as hub
 import az_console as ui
+from az_connections import MODES
 from az_reports import volume
 
-MODES = {"az": "AntiZapret", "vpn": "Полный VPN"}
 PRESETS = {"default": "Стандартный", "testa": "Имитация QUIC", "testb": "Имитация DNS",
            "testc": "Случайный пакет"}
 
@@ -57,8 +57,10 @@ def overview(card, recent):
     lines = [ui.paint(state, color) + ("   " + live if live else ""),
              "Срок   " + ui.when(card.get("access", {}).get("until", 0)),
              "Квота   " + ui.quota(card.get("budget", {}))]
-    disabled = card.get("access", {}).get("disabled_modes", [])
-    if disabled:
+    if "connections" in card:
+        from az_console_connections import summary
+        lines.extend(summary(card["connections"]["rows"]))
+    elif disabled := card.get("access", {}).get("disabled_modes", []):
         lines.append("Отключено   " + ", ".join(MODES[m] for m in disabled))
     if card.get("speed_warning"):
         lines.append(ui.paint("Проверьте ограничитель скорости", "33"))
@@ -98,7 +100,7 @@ def profile_problem(row):
 
 def profile_info(root, card, row, recent):
     lines = [ui.clean(row["name"])]
-    disabled = card.get("access", {}).get("disabled_modes", [])
+    disabled = ui.disabled_modes(card, row)
     lines += [MODES[m] + (" · выключен" if m in disabled else " · включён") for m in hub.profile_modes(row)]
     if hub.closed(card):
         lines.append("Действует общая блокировка")
@@ -120,7 +122,8 @@ def profile_info(root, card, row, recent):
 
 def fresh(root, card):
     current = hub.request(root, "show", card["id"])
-    if current["revision"] != card["revision"]:
+    if (current["revision"] != card["revision"]
+            or card.get("client_id") and current.get("client_id") != card["client_id"]):
         raise ValueError("Карточка изменилась. Проверьте её заново.")
     return current
 
@@ -224,7 +227,7 @@ def grouping(root, card, op):
     return result_note(result) if result else ""
 
 
-def add_profile(root, card, did=""):
+def add_profile(root, card, did="", *, service_only=""):
     key = card["id"]
     if card["missing"] or hub.closed(card):
         raise ValueError("Сначала проверьте доступ и отсутствующие профили.")
@@ -245,7 +248,7 @@ def add_profile(root, card, did=""):
     used = {p["service"] for c in data["clients"] for p in c["profiles"]
             if p["name"] == name and p.get("certificate_record", "V") == "V"}
     options = {k: v for k, v in ui.protocols(root).items()
-               if k not in used and (not did or k in hub.DEVICE_SERVICES)}
+               if k not in used and (not did or k in hub.DEVICE_SERVICES) and (not service_only or k == service_only)}
     if did and "ovpn" in options:
         options["ovpn"] = "OpenVPN UDP · роутер"
     n = ui.choose("Добавить протокол · " + display, list(options.values()),
@@ -300,15 +303,19 @@ def add_profile(root, card, did=""):
     return result_note(result)
 
 
-def profiles(root, key, stats=False):
+def profile_title(card):
+    return "Профили и файлы" if "connections" in card else "Протоколы"
+
+
+def profiles(root, key, stats=False, *, back="К карточке"):
     pos, note = 1, ""
     while True:
         card = hub.request(root, "show", key)
         recent = ui.recent_activity(root, card)
         rows = card["profiles"]
         labels = []
-        off = card.get("access", {}).get("disabled_modes", [])
         for row in rows:
+            off = ui.disabled_modes(card, row)
             live = activity(card, row, recent)
             dot = "● " if live else "○ " if live is False else "· "
             counters = card["traffic"].get(row["ref"], {})
@@ -325,13 +332,13 @@ def profiles(root, key, stats=False):
             hint.append("Сегодня по UTC · ↓ скачано   ↑ отправлено")
             labels.append("Обновить")
         else:
-            hint = ["Выберите профиль для просмотра."]
+            hint = ["Выберите профиль для просмотра." if rows else "Нет доступных профилей. Проверьте устройства."]
             if not card["missing"] and not hub.closed(card):
                 labels.append("Добавить протокол")
         if note:
             hint.append(note)
-        pos = ui.choose(("Статистика" if stats else "Протоколы") + " · " + card["name"],
-                        labels, "\n".join(hint), "К карточке", default=pos)
+        pos = ui.choose(("Статистика" if stats else profile_title(card)) + " · " + card["name"],
+                        labels, "\n".join(hint), back, default=pos)
         if not pos:
             return
         note = ""
@@ -465,8 +472,12 @@ def mtproxyl(root, card):
 
     labels = {"create": "Создать пользователя", "bind": "Привязать существующего",
               "link": "Показать ссылку", "qr": "Показать QR",
+              "page-on": "На странице подключения · выкл.", "page-off": "На странице подключения · вкл.",
+              "menu-on": "В меню клиента · выкл.", "menu-off": "В меню клиента · вкл.",
               "enable": "Возобновить доступ", "disable": "Приостановить доступ",
               "unbind": "Отвязать от карточки", "delete": "Удалить пользователя"}
+    changes = {"page-on": "Показать прокси на странице подключения", "page-off": "Скрыть прокси на странице подключения",
+               "menu-on": "Показать прокси в меню клиента", "menu-off": "Скрыть прокси в меню клиента"}
     name = ui.clean(card["name"])
     view = request("view")
     note = ""
@@ -506,10 +517,53 @@ def mtproxyl(root, card):
         lines = [ui.clean(line) for line in plan["text"].splitlines()]
         lines += ["", "Подтверждение действует 2 минуты."]
         try:
-            if ui.approve(labels[op] + " · " + name, lines):
+            if ui.approve(changes.get(op, labels[op]) + " · " + name, lines):
                 view = request(op, user, ticket)
         finally:
             mt.discard_plan(root)
+
+
+def additional(root, card):
+    options = {"describe": "Описание"}
+    if card["missing"]:
+        options["forget"] = "Отвязать отсутствующие профили"
+    else:
+        options["merge"] = "Объединить"
+        if sum(not r.get("device") for r in card["profiles"]) > 1:
+            options["detach"] = "Отделить профиль"
+    pos = ui.choose("Дополнительно · " + card["name"], list(options.values()),
+                    ui.clean(card["description"]), "К карточке")
+    if not pos:
+        return ""
+    op = list(options)[pos-1]
+    if op != "describe":
+        return grouping(root, card, op)
+    value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
+    return ui.edit(root, card, "describe", "" if value == "-" else value) if value else ""
+
+
+def issue(root, card):
+    import az_console_delivery as delivery
+    while True:
+        options = {}
+        if card.get("shared") or delivery.enabled(root):
+            options["page"] = "Страница подключения"
+        options["files"] = "Конфиги и QR для администратора"
+        hint = ["Доступ к странице и файлам в /my выдаётся отдельно в Telegram."]
+        if card.get("shared"):
+            hint.insert(0, "У клиента есть страница. Можно показать прежнюю ссылку или изменить её состав.")
+        elif "page" not in options:
+            hint.insert(0, "Выдача страниц на сервере отключена.")
+        pos = ui.choose("Выдать доступ · " + card["name"], list(options.values()), "\n".join(hint), "К карточке")
+        if not pos:
+            return ""
+        if list(options)[pos-1] == "page":
+            saved = delivery.page(root, card, back="К выдаче")
+            if saved:
+                return saved
+        else:
+            profiles(root, card["id"], back="К выдаче")
+        card = hub.request(root, "show", card["id"])
 
 
 def show(root, key):
@@ -518,25 +572,23 @@ def show(root, key):
     note, previous = "", ""
     while True:
         card = hub.request(root, "show", key)
-        options = {"profiles": f"Протоколы · {len(card['profiles'])}",
-                   "devices": f"Устройства · {len(card['devices'])}"}
-        if card.get("mode_access"):
+        options = {}
+        if card.get("connections", {}).get("rows"):
+            options["connections"] = "Подключения"
+        if any(delivery.configurable(row) for row in card["profiles"]):
+            options["apps"] = "Приложения"
+        if card["profiles"] or card.get("shared"):
+            options["issue"] = "Выдать доступ"
+        options.update(profiles=f"{profile_title(card)} · {len(card['profiles'])}",
+                       devices=f"Устройства · {len(card['devices'])}")
+        if "connections" not in card and card.get("mode_access"):
             options["modes"] = "Режимы доступа"
-        options.update(access="Доступ и срок", budget="Общая квота")
+        options.update(access="Доступ и срок", stats="Статистика", budget="Общая квота")
         if card.get("speed") or card.get("speed_unavailable"):
             options["speed"] = "Скорость"
-        options.update(stats="Статистика", describe="Описание")
-        if card.get("shared") or delivery.enabled(root):
-            options["page"] = "Страница подключения"
         if mt.available(root):
             options["mtproxyl"] = "MTProxyL"
-        if card["missing"]:
-            options["forget"] = "Отвязать отсутствующие профили"
-        else:
-            options["merge"] = "Объединить"
-            if sum(not r.get("device") for r in card["profiles"]) > 1:
-                options["detach"] = "Отделить профиль"
-        options["refresh"] = "Обновить"
+        options.update(more="Дополнительно", refresh="Обновить")
         hint = overview(card, ui.recent_activity(root, card))
         pos = ui.choose(card["name"], list(options.values()), hint + ("\n" + note if note else ""),
                         "К списку", default=list(options).index(previous)+1 if previous in options else 1)
@@ -547,23 +599,22 @@ def show(root, key):
         try:
             if op in ("access", "budget", "speed"):
                 note = ui.policy(root, card, op)
-            elif op == "page":
-                note = delivery.page(root, card)
+            elif op == "connections":
+                import az_console_connections
+                az_console_connections.edit(root, card)
+            elif op == "apps":
+                note = delivery.applications(root, card)
+            elif op == "issue":
+                note = issue(root, card)
             elif op == "mtproxyl":
                 mtproxyl(root, card)
-            elif op == "describe":
-                if card["description"]:
-                    print("  " + ui.clean(card["description"]))
-                value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
-                if value:
-                    note = ui.edit(root, card, "describe", "" if value == "-" else value)
+            elif op == "more":
+                note = additional(root, card)
             elif op in ("profiles", "stats"):
                 profiles(root, key, op == "stats")
             elif op == "devices":
                 devices(root, key)
             elif op == "modes":
                 note = modes(root, key)
-            elif op in ("merge", "detach", "forget"):
-                note = grouping(root, card, op)
         except ui.ERRORS as exc:
             note = ui.paint(ui.message(exc), "31")

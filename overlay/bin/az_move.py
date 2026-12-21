@@ -153,7 +153,7 @@ def verify_scope(p: Record) -> set[str]:
             require(row["name"] == origin["name"] and row["source"] == origin.get("source", "openvpn")
                     and row["public"] == origin.get("public", ""), "Счётчик не принадлежит профилю")
         refs.update(meters)
-        ovpn.verify_access(certs, hub.effective(group))
+        ovpn.verify_access(certs, hub.profile_access(group, "openvpn"))
     require(len(refs) == len(group["refs"]) and set(group["refs"]) == refs)
     if hub.needs_speed(group):
         hub.speed_module().desired(group)
@@ -180,7 +180,7 @@ def runtime(root: Path, p: Record, *, receiving: bool) -> None:
         for row in inventory["records"]:
             owner = policies.get(row["ref"])
             if owner and "/" in row["source"]:
-                disabled = (hub.effective(owner) or {}).get("disabled_modes", [])
+                disabled = hub.disabled_modes(owner, row)
                 if hub.closed(owner) or set(disabled).intersection(hub.profile_modes(row)):
                     blocked.add(row["ref"])
         az_access.firewall(az_access.networks(interfaces, blocked))
@@ -215,7 +215,7 @@ def capture(root: Path, client: str, *, checkpoint: bool = False) -> Record:
         key, group, names = selection(root, client)
     profiles = vless.export(root, names)
     require(profiles)
-    require(all(user.get("hub_access") == hub.effective(group) for user in profiles["users"].values()),
+    require(all(user.get("hub_access") == hub.profile_access(group, "vless") for user in profiles["users"].values()),
             "Сначала выполните сверку прав и квот VLESS с реестром")
     p: Record = dict(key=key, group=group, names=names, vless=profiles, page=page_base(root, group),
                      telegram=telegram.export(root, key, group), traffic=traffic.export(root, profiles["users"]))
@@ -364,7 +364,7 @@ def receive(root: Path, data: Record) -> None:
     if native := p.get("native"):
         native_traffic.replace(root, {}, native["traffic"])
         wg.replace(root, {}, native["wg"])
-        ovpn.verify_access(native["ovpn"], hub.effective(p["group"]))
+        ovpn.verify_access(native["ovpn"], hub.profile_access(p["group"], "openvpn"))
         ovpn.replace(root, {}, native["ovpn"])
     vless.replace(root, p["names"], {}, p["vless"])
     runtime(root, p, receiving=True)

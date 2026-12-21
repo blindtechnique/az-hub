@@ -55,11 +55,11 @@ summary{cursor:pointer;font-weight:600;padding:12px 0}
 #nativeKey{font-size:16px;margin-top:8px}
 #nativeQR{text-align:center;margin-top:15px}
 #nativeCode{width:min(100%,300px);height:auto;image-rendering:pixelated}
-#qr,#incyQR{text-align:center;margin-top:16px}
-#code,#incyCode{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
+#qr,#incyQR,#mtQR{text-align:center;margin-top:16px}
+#code,#incyCode,#mtCode{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
 p{margin:10px 0 0}
 footer{margin-top:16px}
-#status,#incyStatus{color:var(--green)}
+#status,#incyStatus,#mtStatus{color:var(--green)}
 #description{white-space:pre-wrap}
 #manual input{font-size:16px}
 .hero{position:relative;isolation:isolate;overflow:hidden;color:white;border:0;background:#262243;background:linear-gradient(114deg,#191932 2%,#30296b 65%,var(--button));margin-bottom:15px;box-shadow:0 6px 20px #11183b18}
@@ -79,14 +79,16 @@ footer{margin-top:16px}
 .setup label{font-size:20px;font-weight:700;margin:0}.setup select{width:auto;max-width:60%;min-width:0}
 .connection section{background:none;border:0;border-radius:0;padding:0}
 .connection .setup{padding-bottom:14px;border-bottom:1px solid var(--line)}
-#incy{border-radius:14px;border:1px solid var(--line);margin:16px 0;background:linear-gradient(120deg,var(--soft),transparent)}
-#incy summary{display:flex;align-items:center;gap:12px;padding:13px;list-style:none}
-#incy summary::-webkit-details-marker{display:none}
-#incy summary::after{content:"";flex:none;margin:0 6px 0 auto;width:8px;height:8px;border:solid var(--brand);border-width:0 2px 2px 0;transform:rotate(45deg)}
-#incy[open] summary::after{transform:rotate(225deg)}
-#incy small{display:block;color:var(--dim);font-size:13px;font-weight:400}
-#incy .guide{margin:0;padding:14px;border-top:1px solid var(--line);background:var(--paper);border-radius:0 0 14px 14px}
+.quick{border-radius:14px;border:1px solid var(--line);margin:16px 0;background:linear-gradient(120deg,var(--soft),transparent)}
+.quick summary{display:flex;align-items:center;gap:12px;padding:13px;list-style:none}
+.quick summary::-webkit-details-marker{display:none}
+.quick summary::after{content:"";flex:none;margin:0 6px 0 auto;width:8px;height:8px;border:solid var(--brand);border-width:0 2px 2px 0;transform:rotate(45deg)}
+.quick[open] summary::after{transform:rotate(225deg)}
+.quick small{display:block;color:var(--dim);font-size:13px;font-weight:400}
+.quick .guide,#mtActions{margin:0;padding:14px;border-top:1px solid var(--line);background:var(--paper);border-radius:0 0 14px 14px}
 #incy .open{margin-top:10px}
+#mtOpen{margin-top:0}
+#mtproxy svg{flex:none;padding:5px;border-radius:50%;background:#168ace;color:white}
 .guide{margin:20px 0 0;padding:0;counter-reset:guide;list-style:none}
 .guide>li{position:relative;counter-increment:guide;padding:0 0 23px 42px}
 .guide>li:last-child{padding-bottom:0}
@@ -188,7 +190,7 @@ header h1{min-width:0}
 </ol>
 </div>
 </section>
-<details id="incy" hidden>
+<details id="incy" class="quick" hidden>
 <summary><span class="incy-mark" aria-hidden="true">IN</span>
 <span><span data-en="INCY subscription">Единая подписка INCY</span>
 <small id="incySummary"></small></span></summary>
@@ -205,6 +207,18 @@ header h1{min-width:0}
 </li><li><h3 class="step" data-en="Select a profile and connect">Выберите профиль и подключитесь</h3>
 <p data-en="Keep the DNS and routes supplied by the profile. Refresh this subscription in INCY after changes.">Оставьте DNS и маршруты из профиля. После изменений обновите эту же подписку в INCY.</p>
 </li></ol></details>
+<details id="mtproxy" class="quick" hidden>
+<summary><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 10 22 2 14 22 10 14 2 10ZM10 14 22 2"/></svg>
+<span><span data-en="Telegram proxy">Прокси для Telegram</span>
+<small data-en="Works independently of your VPN">Работает независимо от VPN</small></span></summary>
+<div id="mtActions">
+<a class="open" id="mtOpen" target="_blank" rel="noopener noreferrer" data-en="Open in Telegram">Открыть в Telegram</a>
+<div class="row"><button id="mtCopy" data-en="Copy link">Скопировать ссылку</button><button id="mtToggle" aria-controls="mtQR" aria-expanded="false" data-en="Show QR">Показать QR</button></div>
+<div id="mtStatus" role="status"></div>
+<div id="mtManual" hidden><label for="mtUrl" data-en="Proxy link">Ссылка на прокси</label><input id="mtUrl" autocomplete="off" spellcheck="false" readonly></div>
+<div id="mtQR" hidden><img id="mtCode" alt="QR-код прокси для Telegram"></div>
+<p data-en="Confirm the connection in Telegram. Keep your link and QR code private.">Подтвердите подключение в Telegram. Не пересылайте ссылку и QR-код.</p>
+</div></details>
 <section id="picker" hidden>
 <label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle" aria-describedby="incyHint"></select>
 <p id="incyHint" hidden></p>
@@ -420,6 +434,7 @@ const qrLibrary=(()=>{
   el('support').setAttribute('aria-label',el('support').title)
   for(const [id,ru,en] of [['totalMeter','Расход квоты','Quota usage'],['nativeKey','Ключ AmneziaVPN','AmneziaVPN key']])el(id).setAttribute('aria-label',tr(ru,en))
   el('incyCode').alt=tr('QR-код подписки INCY','INCY subscription QR code')
+  el('mtCode').alt=tr('QR-код прокси для Telegram','Telegram proxy QR code')
   el('nativeCode').alt=tr('QR-код конфигурации','Configuration QR code')
  }
  function platformOptions(value){
@@ -522,7 +537,7 @@ const qrLibrary=(()=>{
   }
   document.addEventListener('change',event=>{if(event.target.matches('select'))tap()})
   document.addEventListener('click',event=>{
-   if(event.target.closest('#apps button,#nativeChoices button,#toggle,#nativeToggle,#open,#nativeOpen,#incyOpen,#incyToggle'))tap()
+   if(event.target.closest('#apps button,#nativeChoices button,#toggle,#nativeToggle,#open,#nativeOpen,#incyOpen,#incyToggle,#mtOpen,#mtToggle'))tap()
   })
   const saved=preference('os')
   platformOptions(detectOS()||(systems.includes(saved)?saved:systems[0]))
@@ -629,7 +644,7 @@ const qrLibrary=(()=>{
    if(current===keyRevision)el('nativeHelp').textContent=hasFile?tr('Ключ AmneziaVPN недоступен. Скачайте файл .conf.','AmneziaVPN key unavailable. Download the .conf file.'):tr('Не удалось загрузить ключ AmneziaVPN. Обновите страницу.','Could not load the AmneziaVPN key. Refresh the page.')
   }
  }
- // Keep the page-wide INCY subscription separate from the selected VLESS profile.
+ // Keep each page-wide grant separate from the selected VPN profile.
  function importControls(...ids){
   const [open,copy,toggle,manual,url,qr,code,status]=ids.map(el)
   function hideQR(){
@@ -678,6 +693,26 @@ const qrLibrary=(()=>{
  }
  const subscription=importControls('open','copy','toggle','manual','url','qr','code','status')
  const unified=importControls('incyOpen','incyCopy','incyToggle','incyManual','incyUrl','incyQR','incyCode','incyStatus')
+ const proxy=importControls('mtOpen','mtCopy','mtToggle','mtManual','mtUrl','mtQR','mtCode','mtStatus')
+ function showProxy(){
+  const panel=el('mtproxy'), grant=page.mtproxy
+  proxy.clear()
+  panel.hidden=true
+  if(!systems.includes(device.value)||!page.bundles?.length||!page.client||grant?.name!==page.client||
+     typeof grant.link!=='string'||(page.account?.until&&page.account.until<=Date.now()/1000)){
+   panel.open=false
+   return
+  }
+  // Only accept the canonical URL issued by Telemt. Its IPv6 query value has no brackets.
+  const parsed=/^https:\/\/t\.me\/proxy\?server=([A-Za-z0-9.:-]{1,253})&port=([1-9]\d{0,4})&secret=([a-fA-F0-9]{32}|dd[a-fA-F0-9]{32}|ee[a-fA-F0-9]{32}(?:[a-fA-F0-9]{2}){1,253})$/.exec(grant.link)
+  if(!parsed||Number(parsed[2])>65535)return
+  const host=parsed[1]
+  if(host.includes(':')){
+   try{new URL('https://['+host+']')}catch{return}
+  }else if(!host.includes('.')||!host.split('.').every(part=>/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(part)))return
+  proxy.show(grant.link,grant.link)
+  panel.hidden=false
+ }
  const isToken=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)
  function showUnified(){
   unified.clear()
@@ -757,6 +792,7 @@ const qrLibrary=(()=>{
   clearKey()
   revision++
   showUnified()
+  showProxy()
   subscription.clear()
   el('panel').hidden=true
   el('native').hidden=true

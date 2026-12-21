@@ -99,14 +99,24 @@ paths = management.az_paths
 helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
 helpers.update(paths.MTPROXYL_MODULES)
 assert helpers <= set(management.SCRIPTS)
-page_setup.APP = Path.cwd() / "page"
-page_setup.TOOLS = Path.cwd() / "tools"
+page_setup.APP = Path.cwd() / "isolated-page"
+page_setup.TOOLS = Path.cwd() / "isolated-tools"
 page = page_setup.files({"managed": False})
-for name in paths.REGISTRY_MODULES:
+for name in (*paths.REGISTRY_MODULES, *paths.MT_DELIVERY_MODULES):
     assert page_setup.APP / name in page and page_setup.TOOLS / name in page
+import subprocess
+for target in (page_setup.APP, page_setup.TOOLS):
+    target.mkdir()
+    for path, (data, _) in page.items():
+        if path.parent == target and path.suffix == ".py":
+            path.write_bytes(data)
+    subprocess.run([sys.executable, "-IB", "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import az_share, az_mt_delivery",
+                    str(target)], check=True)
 edits = bot_upgrade.bot_files(repo, page_setup.TOOLS)
 assert helpers <= {path.name for path, _, _ in edits}
 assert page_setup.TOOLS / "bot/mt_card.py" in {path for path, _, _ in edits}
+assert {"client_connections.py", "az_console_connections.py", "az_connections.py"} <= {path.name for path, _, _ in edits}
 assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
 """
         result = subprocess.run([sys.executable, "-IB", "-c", probe, ROOT], cwd=self.root,
@@ -426,6 +436,14 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
         with self.assertRaisesRegex(ValueError, "скорости"):
             tx.verify_plan(plan)
         self.assertEqual(self.branch.read_text(), "alpha")
+
+    def test_switch_does_not_drop_matrix_on_legacy_layout(self):
+        registry = self.dest / "client-registry.json"
+        registry.write_text('{"groups":{"c":{"connections":{"wg":{"vpn":false}}}}}')
+        self.assertIn("права подключений", hub.switch_blocker(self.dest, "v1.5.1"))
+        self.assertFalse(hub.switch_blocker(self.dest, "v1.7.0"))
+        registry.write_text('{"groups":{}}')
+        self.assertFalse(hub.switch_blocker(self.dest, "v1.5.1"))
 
     def test_preview_rights_and_one_shot(self):
         self.release = ("v1.2.0", self.sha)

@@ -382,6 +382,13 @@ def vless_mode(page, issued, disabled):
         return None
     if "both" in modes:
         modes = {"az", "vpn"}
+    # A stale download map must not expose the other mode on a narrowed URL.
+    files = [entry for row in page.get("combined", []) if len(row) > 4 for entry in row[4]]
+    tokens = {urlsplit(entry[2]).path.rsplit("/", 1)[-1] for entry in files}
+    if (any(entry[1] not in modes for entry in files)
+            or any(not modes.issuperset(group) for group in page.get("files", {}).values())
+            or not tokens.issuperset(page.get("amneziaFiles", {}))):
+        return None
     # Fail closed while the feed still contains the just-disabled mode.
     if modes.intersection(disabled) or (issued != "both" and modes != {issued}):
         return None
@@ -390,10 +397,10 @@ def vless_mode(page, issued, disabled):
 
 def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=None, vl_apps=None):
     result = {}
-    disabled = card.get("access", {}).get("disabled_modes", [])
     for row in card["profiles"]:
         if not allowed(row, issues):
             continue
+        disabled = registry.disabled_modes(card, row)
         if row.get("device"):
             # Device credentials are private by default. Only the router export
             # may be explicitly granted, never a sibling file or mode.
@@ -481,7 +488,7 @@ def wg_policy(root, groups, card, arg, confirm, issues):
     available = {(item["fmt"], item["mode"], item["digest"]) for item in items}
     grant = group.get("share", {})
     def published(rule):
-        if registry.closed(group):
+        if registry.closed(group) or set(registry.profile_modes(row)).intersection(registry.disabled_modes(group, row)):
             return []
         return sorted({app for item in grant.get("items", []) if item["ref"] == ref
                        and (item["fmt"], item["mode"], item["digest"]) in available
@@ -641,7 +648,9 @@ def preview(ids, items, standalone, policies, vl_apps, incy_vless):
         labels = []
         if item["fmt"] == "vless":
             labels = vl_apps.get(key, [])
-            vless |= key in incy_vless
+            if key in incy_vless:
+                labels = [*labels, "INCY"]
+                vless = True
         elif item["fmt"] in AWG_FORMATS:
             has_awg = True
             rule = policies.get(item["ref"])
@@ -933,12 +942,12 @@ def account_summary(root, group, inventory=None):
     return summary
 
 
-def resolve(root, token, standalone=False, *, groups=None):
+def resolve(root, token, standalone=False, *, groups=None, inventory=None):
     """Only an exact random capability can select a grant. Never accept a path."""
     require(re.fullmatch("[0-9a-f]{64}", token))
     if groups is None:
         groups = registry.load(root / registry.STORE)
-    for group in groups.values():
+    for key, group in groups.items():
         grant = group.get("share")
         if not grant or bool(grant.get("standalone")) != standalone:
             continue
@@ -950,14 +959,14 @@ def resolve(root, token, standalone=False, *, groups=None):
         if not items:
             continue
         require(not registry.closed(group))
-        disabled = group.get("access", {}).get("disabled_modes", [])
         snapshot = {}
         _, title, pages = settings(root, standalone, snapshot=snapshot if landing else None)
         if subscription and snapshot.get("ready") is False and any(i["fmt"] == "vless" for i in items):
             # A partial 200 would make the client remove profiles during a reboot.
             return "retry", b""
         incy = az_incy.Subscription()
-        inventory = registry.inspect(root, with_peer_keys=landing)
+        if inventory is None:
+            inventory = registry.inspect(root, with_peer_keys=landing)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
                    if allowed(r, inventory["issues"])}
         bundles = []
@@ -965,10 +974,11 @@ def resolve(root, token, standalone=False, *, groups=None):
         for item in items:
             try:
                 ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
-                if mode in disabled or len(disabled) == 2:
-                    continue
                 require(ref in group["refs"])
                 row = current[ref]
+                disabled = registry.disabled_modes(group, row)
+                if mode in disabled or len(disabled) == 2:
+                    continue
                 digest, content, expiry = source(root, row, fmt, mode, pages)
                 require(digest == item["digest"])
                 rule = policies.get(ref)
@@ -1093,6 +1103,8 @@ def resolve(root, token, standalone=False, *, groups=None):
                 return "incy", json.dumps(incy.response(snapshot, account)).encode()
             page = dict(title=title, client=" / ".join(dict.fromkeys(names)), bundles=bundles,
                         account=account_summary(root, group, inventory))
+            if proxy := _page_proxy(root, key, token, page["client"]):
+                page["mtproxy"] = proxy
             if incy and incy.awg:
                 page["incy"] = az_incy.token(grant)
                 page["incyVless"] = bool(incy.vless)
@@ -1100,4 +1112,15 @@ def resolve(root, token, standalone=False, *, groups=None):
                 page["description"] = group["description"]
             return "", json.dumps(page).encode()
         break
+    return None
+
+
+def _page_proxy(root: Path, key: str, token: str, name: str) -> dict[str, str] | None:
+    # The public template and optional helpers may be upgraded separately.
+    try:
+        if (root / "var/lib/az-hub/components/mt-users.json").is_file():
+            import az_mt_delivery
+            return az_mt_delivery.page(root, key, token, name)
+    except (ImportError, OSError, AttributeError):
+        return None
     return None

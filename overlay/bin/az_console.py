@@ -108,8 +108,12 @@ def viewport(lines, entries, selected, width, height, page):
     return shown + entries[first:last + 1], page, pages
 
 
-def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None, toggles=()):
-    """Numbers + Enter over pipes, arrow keys in an interactive terminal."""
+def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None, toggles=(), paired=None):
+    """Numbers + Enter over pipes, arrow keys in an interactive terminal.
+
+    paired=(count, left, right) lays out the first count pairs side by side.
+    A narrow terminal keeps the same numbers with the column in each label.
+    """
     # Installer numbers stay stable when an optional component is absent.
     numbered = isinstance(rows, dict)
     labels = dict(rows) if numbered else dict(enumerate(rows, 1))
@@ -139,20 +143,38 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
         lines = [paint(line, "1;36") for line in titles] + ["  " + rule]
         if hint:
             lines += ["  " + line for line in hint.splitlines()] + [""]
+        pairs, left, right = paired or (0, "", "")
+        split = 2 * pairs
+        columns = left, right
+        cell_width = 10 + max(len(left), len(right), *(len(clean(labels[i])) for i in order[:split]))
+        together = pairs and 2 * cell_width <= width
+        if together:
+            lines.append(" " * 8 + paint(left.ljust(cell_width) + right, "1;36"))
         entries = []
-        for i in order:
+        selected = 0
+        for index, i in enumerate(order):
             label = clean(labels[i])
+            if index < split and not together:
+                label += " · " + columns[index % 2]
             if interactive and width >= 20:
                 label = "\n        ".join(textwrap.wrap(label, width - 8, break_on_hyphens=False))
             line = f"{i:2}   {label}"
             if colors and i in colors:
                 line = paint(line, colors[i])
             if interactive and i == active:
-                entries.append(paint(" › ", "1;36") + paint(line, "1;7"))
+                entry = paint(" › ", "1;36") + paint(line, "1;7")
             else:
-                entries.append("   " + line)
+                entry = "   " + line
+            if together and index < split and index % 2:
+                entries[-1] += entry
+            else:
+                if together and index < split:
+                    entry += " " * (cell_width - 8 - len(label))
+                entries.append(entry)
+            if i == active:
+                selected = len(entries) - 1
         if interactive:
-            lines, page, pages = viewport(lines, entries, order.index(active), width, height, page)
+            lines, page, pages = viewport(lines, entries, selected, width, height, page)
             nav = "  ↑ ↓  Выбор    Enter  Открыть    ←  Назад    " if width >= 52 else "  ↑↓  Enter  ← Назад  "
             if width < 27:
                 nav = " ↑↓ Enter ← "
@@ -218,6 +240,14 @@ def when(seconds):
     return time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(seconds)) if seconds else "без срока"
 
 
+def disabled_modes(card, row):
+    if "disabled_modes" in row:
+        return row["disabled_modes"]
+    if card.get("connection_rules"):
+        return hub.disabled_modes(card, row)
+    return card.get("access", {}).get("disabled_modes", [])
+
+
 def access(card):
     rule = card.get("access", {})
     end = rule.get("until", 0)
@@ -231,8 +261,11 @@ def access(card):
         return "Квота исчерпана", "31"
     if card.get("access_warning") or card.get("missing"):
         return "Нужна проверка", "33"
-    disabled = rule.get("disabled_modes", [])
-    if disabled:
+    if card.get("profiles") and (card.get("connection_rules") or rule.get("disabled_modes")):
+        enabled = [mode not in disabled_modes(card, row) for row in card["profiles"] for mode in hub.profile_modes(row)]
+        if enabled and not all(enabled):
+            return ("Доступ открыт частично", "33") if any(enabled) else ("Все подключения отключены", "33")
+    elif disabled := rule.get("disabled_modes", []):
         return ("Оба режима отключены", "33") if len(disabled) == 2 else ("Доступ открыт частично", "33")
     return "Без общей блокировки", "32"
 

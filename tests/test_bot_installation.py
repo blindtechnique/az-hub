@@ -54,6 +54,7 @@ class IsolatedInstall(unittest.TestCase):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         self.assertEqual((folder / "awg_bot.py").read_bytes(), (ROOT / "bot/awg_bot.py").read_bytes())
         self.assertEqual((folder / "mt_card.py").read_bytes(), (ROOT / "bot/mt_card.py").read_bytes())
+        self.assertEqual((folder / "client_connections.py").read_bytes(), (ROOT / "bot/client_connections.py").read_bytes())
 
     def test_first_bot_preserves_existing_directory_and_rejects_symlink(self):
         folder = self.dest / "bot"
@@ -158,7 +159,11 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             self.assertIn(self.dest / "bot/mt_card.py", targets)
             frontend = runtime.frontend_files(self.dest, self.edits)
             self.assertIn(Path("bot/mt_card.py"), frontend)
-            for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_users.py"):
+            self.assertIn(Path("bot/client_connections.py"), frontend)
+            for name in ("az_connections.py", "az_console_connections.py"):
+                self.assertIn(self.dest / name, targets)
+                self.assertNotIn(name, {path.name for path in frontend})
+            for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py", "az_mt_users.py"):
                 self.assertIn(self.dest / name, targets)
                 self.assertIn((self.dest / name, (ROOT / "overlay/bin" / name).read_bytes(), 0o755), self.edits)
                 self.assertNotIn(name, {path.name for path in frontend})

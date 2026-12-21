@@ -102,6 +102,10 @@ def card_view(card: Payload) -> Payload:
     rule = card.get("access", {})
     out["access"] = fields(rule, "until paused")
     out["access"]["disabled_modes"] = [m for m in ("az", "vpn") if m in rule.get("disabled_modes", ())]
+    if "connections" in card:
+        matrix = card["connections"]
+        out["connections"] = dict(revision=matrix["revision"],
+                                  rows=[fields(row, "id label az vpn") for row in matrix["rows"]])
     out["budget"] = fields(card.get("budget", {}), "limit used exhausted slowed throttle period base_limit next_reset")
     for field in ("speed", "normal_speed"):
         if card.get(field):
@@ -109,6 +113,8 @@ def card_view(card: Payload) -> Payload:
     profiles, traffic = [], {}
     for row in card["profiles"]:
         view = fields(row, "name label service version device expires certificate_record limit_bytes exhausted wg_delivery")
+        if "disabled_modes" in row:
+            view["disabled_modes"] = [m for m in ("az", "vpn") if m in row["disabled_modes"]]
         if row.get("source") in ("wg/antizapret", "wg/vpn"):
             view["router_mode"] = "vpn" if row["source"] == "wg/vpn" else "az"
         if row.get("hwid") in ("bound", "waiting"):

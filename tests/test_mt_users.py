@@ -26,7 +26,8 @@ class Users(unittest.TestCase):
         self.root, self.config = self.fx.root, self.fx.config
         self.db = self.root / store.DB
         self.fx.put(self.db, "# existing\n" + RECORD, 0o600)
-        self.config.write_text(fx.CONFIG.replace("[server]", '[general.links]\nshow = ["private_client"]\n[server]'))
+        self.config.write_text(fx.CONFIG.replace("[server]", '[general.links]\nshow = ["private_client"]\n[server]')
+                               + '\n[censorship]\ntls_domain = "proxy.test"\n')
         self.wg = self.root / "etc/wireguard/antizapret.conf"
         self.fx.put(self.wg, "# Client = alice\n[Peer]\nPublicKey = fixture1\n"
                              "# Client = bob\n[Peer]\nPublicKey = fixture2\n")
@@ -44,7 +45,8 @@ class Users(unittest.TestCase):
         self.baseline = self.files()
 
     def api(self, root, info, config):
-        return {name: dict(connections=self.active.get(name, 0), link="https://t.me/proxy?secret=" + key)
+        return {name: dict(connections=self.active.get(name, 0),
+                           link=users.engine.published_link(config, "192.0.2.1", key, info.port))
                 for name, key in config["access"]["users"].items()}
 
     def files(self):
@@ -64,6 +66,138 @@ class Users(unittest.TestCase):
     def raw(self, command, user="", ticket="", actor=42):
         return json.dumps(dict(op="mt_user", actor=actor, key=self.key, command=command,
                                user=user, confirm=ticket)).encode()
+
+    def page_fixture(self, standalone=False):
+        import test_hub_share
+        grant = test_hub_share.Grants()
+        self.addCleanup(grant.doCleanups)
+        grant.setUp()
+        self.fx.put(self.wg, grant.server.read_text())
+        self.fx.put(self.root / grant.wg.relative_to(grant.root), grant.raw)
+        for name in ("state.json", "feed.json"):
+            path = Path("etc/antizapret-vless") / name
+            self.fx.put(self.root / path, (grant.root / path).read_text())
+        if standalone:
+            self.fx.put(self.root / "etc/az-hub/page.json",
+                        json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        grant.root = self.root
+        self.key = grant.id
+        return grant
+
+    def test_proxy_only_on_opted_in_landing_not_download_or_other_grants(self):
+        import az_share
+        grant = self.page_fixture()
+        token = grant.issue()
+        original = grant.page(token)
+        binding = self.apply("create")["binding"]
+        link = self.cli("link", binding)
+        self.assertEqual(link["name"], "alex")
+        self.assertIn("alex|", self.db.read_text())
+        self.assertEqual(original, grant.page(token))
+        before = self.files()
+        path = self.root / users.registry.STORE
+        registry = path.read_bytes()
+        group = users.registry.load(path)[self.key]
+        file = next(iter(az_share.downloads(group["share"]["items"][0], False)))
+        download = grant.get(file)
+        plan = self.bot("page-on", binding)
+        self.assertNotIn(link["link"], str(plan))
+        self.assertNotIn(token, str(plan))
+        with self.assertRaises(PermissionError):
+            self.bot("page-on", binding, actor=43)
+        view = self.bot("page-on", binding, plan["confirm"])
+        self.assertIn("page-off", view["actions"])
+        self.assertNotIn("menu-on", view["actions"])
+        self.assertEqual(self.files()[:2], before[:2])
+        self.assertEqual(path.read_bytes(), registry)
+        self.assertNotIn(token, self.files()[2])
+        self.assertNotIn(link["link"].split("secret=")[1][2:34], self.files()[2])
+        with patch.object(users.engine, "users", side_effect=AssertionError):
+            page = grant.page(token)
+            self.assertEqual(page.pop("mtproxy"), link)
+            self.assertEqual(page, original)
+            self.assertEqual(grant.get(file), download)
+            self.assertFalse(users.delivery.shared(self.root, self.other, "page", anchor=token))
+            self.assertFalse(users.delivery.shared(self.root, self.key, "menu", anchor=token))
+            self.assertIsNone(users.delivery.page(self.root, self.key, "f"*64, "alex"))
+        self.apply("disable", binding)
+        self.assertEqual(grant.page(token), original)
+        self.apply("enable", binding)
+        self.assertEqual(grant.page(token)["mtproxy"], link)
+        self.apply("page-off", binding)
+        self.assertEqual(grant.page(token), original)
+        self.assertEqual(self.cli("link", binding), link)
+
+    def test_proxy_never_follows_replacement_page_or_binding(self):
+        grant = self.page_fixture()
+        token = grant.issue()
+        binding = self.apply("bind", self.cli()["choices"][0]["id"])["binding"]
+        self.apply("page-on", binding)
+        self.assertIn("mtproxy", grant.page(token))
+        new = grant.issue()
+        self.assertNotEqual(token, new)
+        self.assertIsNone(grant.get(token))
+        self.assertNotIn("mtproxy", grant.page(new))
+        plan = self.cli("page-on", binding)
+        new = grant.issue()
+        with self.assertRaises(proxy.Refused):
+            self.cli("page-on", binding, plan["confirm"])
+        self.apply("page-on", binding)
+        self.assertIn("mtproxy", grant.page(new))
+        self.apply("unbind", binding)
+        self.apply("bind", self.cli()["choices"][0]["id"])
+        self.assertNotIn("mtproxy", grant.page(new))
+        self.assertEqual(self.files()[:2], self.baseline[:2])
+
+    def test_proxy_failure_does_not_hide_standalone_vpn_page(self):
+        import az_share
+        grant = self.page_fixture(standalone=True)
+        token = grant.issue()
+
+        def page():
+            return json.loads(az_share.resolve(self.root, token, standalone=True)[1])
+
+        original = page()
+        binding = self.apply("create")["binding"]
+        self.apply("page-on", binding)
+        self.assertIn("mtproxy", page())
+        import sys
+        with patch.dict(sys.modules, {"az_mt_delivery": None}):
+            self.assertEqual(page(), original)
+        for path in store.UPDATES:
+            self.fx.put(self.root / path, "{}")
+            self.assertEqual(page(), original)
+            (self.root / path).unlink()
+        pending = self.root / store.PENDING
+        pending.touch()
+        self.assertEqual(page(), original)
+        pending.unlink()
+        grant.apply("access", "pause")
+        with self.assertRaises(ValueError):
+            page()
+        grant.apply("access", "resume")
+        self.assertIn("mtproxy", page())
+        self.config.write_text(self.config.read_text() + "# drift\n")
+        self.assertEqual(page(), original)
+        self.config.write_text(self.config.read_text().removesuffix("# drift\n"))
+        self.assertIn("mtproxy", page())
+        path = self.root / store.BINDINGS
+        state = json.loads(path.read_text())
+        state["alex"]["grants"]["page"]["host"] = "192.0.2.200"
+        path.write_text(json.dumps(state))
+        self.assertEqual(page(), original)
+        path.write_text("invalid")
+        self.assertEqual(page(), original)
+
+    def test_name_collision_cannot_claim_existing_user_or_replace_keys(self):
+        self.wg.write_text(self.wg.read_text().replace("alice", LEGACY))
+        self.assertIn("занято", self.cli("create")["text"])
+        binding = self.apply("create")["binding"]
+        self.assertTrue(self.db.read_text().startswith(self.baseline[0]))
+        self.assertRegex(next(iter(store.bindings(self.files()[2]))), store.GENERATED)
+        self.assertEqual(self.cli("link", binding)["name"], LEGACY)
+        self.apply("delete", binding)
+        self.assertEqual(self.files()[:2], self.baseline[:2])
 
     def test_existing_link_is_read_only_and_card_scoped(self):
         before = self.fx.snapshot()
@@ -171,7 +305,7 @@ class Users(unittest.TestCase):
             with self.assertRaises(proxy.Refused):
                 self.cli(op, binding)
             with self.assertRaisesRegex(proxy.Refused, "последнюю"):
-                store.edit(self.db.read_text(), self.config.read_text(), name, op)
+                store.edit(self.db.read_text(), self.config.read_text(), name, op, named=True)
 
     def test_closed_missing_and_stale_clients_fail_closed(self):
         binding = self.apply("create")["binding"]

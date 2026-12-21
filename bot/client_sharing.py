@@ -9,6 +9,7 @@ from typing import Callable
 import bot_jobs
 import vless_delivery
 from bot_keyboard import back, kb
+from client_card import configurable_profiles
 from message_format import heading
 
 
@@ -18,6 +19,7 @@ WG_ACTIONS = {"wg", "wgset"}
 PAGE_SIZE = 10
 AWG_PAGE_APPS = {"both": "Оба приложения", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
 WG_CLIENT_APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN"}
+AWG_SERVICES = {"antizapret", "vpn", "antizapret3", "vpn3", "antizapret31", "vpn31"}
 
 
 def profile_buttons(matches):
@@ -96,53 +98,76 @@ class Sharing:
     call: Callable
     show: Callable
     home: Callable
+    vless: Callable
+    show_card: Callable
 
-    async def applications(self, c, key, notice="", page=0):
+    async def applications(self, c, apps_key, notice="", page=0, *, state=None):
+        # The optional navigation suffix stays in Telegram, never in the worker's key.
+        key, _, origin = apps_key.partition(":")
+        if origin == "direct":
+            return await self.show_card(c, key, prefix=notice + "\n\n" if notice else "")
+        from_card = origin == "card"
         card = await bot_jobs.shared_read(self.call, "show", key)
-        options = await bot_jobs.shared_read(self.call, "options", key)
+        options = await bot_jobs.shared_read(self.call, "options", key) if card.get("shared", True) else {}
         profiles = self.configurable(card)
+        # Do not bypass the controls for an existing link, even for one profile.
+        if (from_card and state is not None and len(profiles) == 1
+                and not any(options.get(k) for k in ("enable_incy", "sync_apps", "restrict_apps"))):
+            return await self.edit_profile(c, state, card, key + ":direct", profiles[0])
         pages = max(1, (len(profiles)+PAGE_SIZE-1)//PAGE_SIZE)
         page = min(max(0, page), pages-1)
         rows = []
-        for r in profiles[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
-            label = r["label"] if r["name"] == card["name"] else r["name"] + " · " + r["label"]
-            rows.append([(label, f"hub:app:{key}:{r['ref'][:20]}")])
+        labels = [r["label"] if r["name"] == card["name"] else r["name"] + " · " + r["label"]
+                  for r in profiles]
+        for i, r in enumerate(profiles[page*PAGE_SIZE:(page+1)*PAGE_SIZE], page*PAGE_SIZE):
+            label = labels[i]
+            if labels.count(label) > 1 and r["service"] in ("antizapret31", "vpn31"):
+                label += " (параллельный)"
+            rows.append([(label, f"hub:app:{key}:{r['ref'][:20]}" + (":card" if from_card else ""))])
         text = heading("📱", "Приложения", card["name"])
         if notice:
             text += "\n" + html.escape(notice)
         if rows:
-            text += ("\n\nВыберите профиль. Эти настройки действуют и в разделе «Протоколы»."
-                     "\nЗапрет сразу ограничит выдачу по прежней ссылке.")
+            text += ("\n\nВыберите профиль. Запреты действуют и для страницы, и для меню клиента."
+                     "\nПрава ранее выданной ссылки расширяются только после подтверждения.")
         else:
             text += "\nНет профилей с выбором приложений."
         if pages > 1:
-            rows.append([("⬅️", f"hub:apps:{key}:{(page-1)%pages}"),
-                         (f"{page+1}/{pages}", f"hub:apps:{key}:{page}"),
-                         ("➡️", f"hub:apps:{key}:{(page+1)%pages}")])
+            prefix = f"hub:apps:{key}:" + ("card:" if from_card else "")
+            rows.append([("⬅️", prefix + str((page-1)%pages)),
+                         (f"{page+1}/{pages}", prefix + str(page)),
+                         ("➡️", prefix + str((page+1)%pages))])
+        if from_card and options.get("enable_incy"):
+            rows.append([("Подключить INCY", f"hub:incy:{key}:" + options["selection_revision"])])
         if options.get("sync_apps"):
             text += "\n\nПрежняя ссылка разрешает меньше приложений. Расширить её права можно отдельно."
             rows.append([("Обновить права ссылки", f"hub:syncapps:{key}:" + options["selection_revision"])])
         for app in options.get("restrict_apps", ()):
             rows.append([("AWG по ссылке · только " + WG_CLIENT_APPS[app], f"hub:only{app}:{key}:" + options["selection_revision"])])
-        return await self.show(c, text, kb(rows + [back("hub:sharing:" + key)]))
+        target = "hub:card:" if from_card or not card.get("shared", True) else "hub:sharing:"
+        return await self.show(c, text, kb(rows + [back(target + key)]))
 
     @staticmethod
     def configurable(card):
-        return [r for r in card["profiles"] if not r.get("device")
-                and (r.get("wg_delivery") or r["service"] == "vless")]
+        return configurable_profiles(card)
 
-    async def open_application(self, c, state, key, short, vless):
+    async def open_application(self, c, state, key, arg):
+        short, _, origin = arg.partition(":")
+        apps_key = key + (":" + origin if origin in ("card", "direct") else "")
         card = await bot_jobs.shared_read(self.call, "show", key)
         matches = [r for r in self.configurable(card) if r["ref"][:20] == short]
         if len(matches) != 1:
             raise ValueError("Профиль изменился. Откройте страницу заново.")
-        row, = matches
-        if row["service"] == "vless":
-            return await vless(c, state, "policy:" + row["name"], apps_key=key)
-        return await self.wg_menu(c, state, key, short, None, from_page=True)
+        return await self.edit_profile(c, state, card, apps_key, matches[0])
 
-    async def wg_menu(self, c, state, key, arg, draft, *, from_page=False):
-        card = await bot_jobs.shared_read(self.call, "show", key)
+    async def edit_profile(self, c, state, card, apps_key, row):
+        if row["service"] == "vless":
+            return await self.vless(c, state, "policy:" + row["name"], apps_key=apps_key)
+        return await self.wg_menu(c, state, card["id"], row["ref"][:20], None, apps_key=apps_key, card=card)
+
+    async def wg_menu(self, c, state, key, arg, draft, *, apps_key="", card=None):
+        if card is None:
+            card = await bot_jobs.shared_read(self.call, "show", key)
         short, _, action = arg.partition(":")
         matches = [r for r in card["profiles"] if r.get("wg_delivery") and r["ref"][:20] == short]
         if len(matches) != 1:
@@ -152,9 +177,11 @@ class Sharing:
         info = await bot_jobs.shared_read(self.call, "wg-policy", key, ref)
         origin = [key, ref, card.get("revision", info.get("draft")), info]
         current = [a for a in WG_CLIENT_APPS if a in info["apps"] and a in info["supported"]]
+        recommended = row.get("service") in AWG_SERVICES and "amnezia" in info["supported"]
         apps, conf = current.copy(), info["conf"]
-        from_page = from_page or bool(action and draft and draft.get("from_page"))
-        nav = back("hub:apps:" + key if from_page else f"hub:open:{key}:{short}")
+        if action and draft:
+            apps_key = draft.get("apps_key", "")
+        nav = back("hub:apps:" + apps_key if apps_key else f"hub:open:{key}:{short}")
         callback = f"hub:wgset:{key}:{short}:"
         if action:
             if not draft or draft["origin"] != origin:
@@ -168,22 +195,32 @@ class Sharing:
                         f"Приложения: {app_names(apps)}\n.conf и QR: {'разрешены' if conf else 'запрещены'}\n"
                         f"По действующей странице: {app_names(plan['before'])} → {app_names(plan['after'])}.\n"
                         "Адрес страницы сохраняется. Ранее скачанные ключи продолжают работать.")
-                if from_page:
-                    await state.update_data(page_wg=key)
-                previous = "app" if from_page else "wg"
-                return await self.show(c, text, kb([[("Подтвердить", apply)], back(f"hub:{previous}:{key}:{short}")]))
-            if action == "conf":
+                if plan["before"] and not plan["after"]:
+                    text += "\n\n⚠️ Этот профиль больше не будет доступен по действующей ссылке."
+                if apps_key:
+                    await state.update_data(page_wg=apps_key)
+                previous = "app" if apps_key else "wg"
+                origin_tag = apps_key[len(key):]
+                return await self.show(c, text, kb([[("Подтвердить", apply)],
+                                                    back(f"hub:{previous}:{key}:{short}" + origin_tag)]))
+            if action == "rec" and recommended:
+                apps, conf = ["amnezia"], False
+            elif action == "conf":
                 conf = not conf
             elif action in info["supported"]:
                 apps = [a for a in WG_CLIENT_APPS if (a in apps) != (a == action)]
             else:
                 raise ValueError("Выберите доступное приложение")
         text = (heading("📱", "Выбор приложений для клиента", row["name"]) + f"\n\n{html.escape(row['label'])}\n"
-                "Настройки профиля действуют для всех способов выдачи клиенту.\n"
-                f"Сейчас по общей странице: {app_names(info['published'])}.")
+                f"Сохранено · {app_names(current)} · .conf и QR {'разрешены' if info['conf'] else 'запрещены'}\n"
+                f"По действующей ссылке · {app_names(info['published'])}.\n"
+                "Ограничения действуют на странице и в /my.")
         rows = [[(("✅ " if a in apps else "▫️ ") + label, callback + a)]
                 for a, label in WG_CLIENT_APPS.items() if a in info["supported"]]
         if rows:
+            if recommended and (apps, conf) != (["amnezia"], False):
+                rows.insert(0, [("Рекомендуемые · AmneziaVPN", callback + "rec")])
+                text += "\nНабор «Рекомендуемые» снимет остальные отметки, включая скачивание."
             if "awg" in info["supported"]:
                 text += "\nДля INCY нужны AmneziaWG и скачивание .conf."
             rows.append([(("✅ " if conf else "▫️ ") + "Скачивание .conf и QR", callback + "conf")])
@@ -191,8 +228,9 @@ class Sharing:
                 text += ("\nДоступен только импорт по ключу AmneziaVPN в пределах выданной ссылки."
                          if "amnezia" in apps else "\nПолучение этого профиля со страницы закрыто.")
             if (apps, conf) != (current, info["conf"]):
+                text += "\nГалочками отмечен новый выбор. После сохранения потребуется подтверждение."
                 rows.append([("Сохранить", callback + "save")])
-            await state.update_data(wg_draft=dict(origin=origin, apps=apps, conf=conf, from_page=from_page))
+            await state.update_data(wg_draft=dict(origin=origin, apps=apps, conf=conf, apps_key=apps_key))
         else:
             text += "\nУ этого профиля нет готовых файлов для выдачи."
         return await self.show(c, text, kb(rows + [nav]))
@@ -204,8 +242,11 @@ class Sharing:
         await vless_delivery.finish_delivery(message, self.home)
 
     async def menu(self, c, state, data, op, key, arg):
-        nav = back("hub:card:" + key)
+        nav = back(("hub:give:" if op == "sharing" and arg == "give" else "hub:card:") + key)
         if op == "apps":
+            origin, _, page = arg.partition(":")
+            if origin in ("card", "direct"):
+                return await self.applications(c, key + ":" + origin, page=int(page or 0), state=state)
             return await self.applications(c, key, page=int(arg or 0))
         if op == "link":
             result = await self.call("link", key)

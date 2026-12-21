@@ -1,6 +1,6 @@
 """Card-scoped MTProxyL operations. Shared by the local console and the worker."""
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 import fcntl
 import json
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import sys
 import time
 import tomllib
@@ -15,6 +16,7 @@ from typing import Any
 
 import az_approval
 import az_audit
+import az_mt_delivery as delivery
 import az_mt_store as store
 import az_mt_telemt as engine
 import az_mtproxyl as proxy
@@ -26,7 +28,7 @@ from az_registry_inventory import fingerprint
 
 Payload = dict[str, Any]
 Permit = Callable[[], None]
-COMMANDS = {"create", "bind", "unbind", "enable", "disable", "delete"}
+COMMANDS = {"create", "bind", "unbind", "enable", "disable", "delete"} | delivery.COMMANDS
 NEED = "Сначала подключите MTProxyL в разделе «Компоненты»."
 REOPEN = "Карточка или привязка изменились. Откройте MTProxyL заново."
 EXTERNAL = "Существующий пользователь. Управление доступом остаётся в MTProxyL."
@@ -46,17 +48,36 @@ def validate(key: str, command: str, user: str, confirm: str) -> None:
         raise Refused(REOPEN)
 
 
+def _bound(root: Path, key: str, handle: str) -> bool:
+    # Unlink deletes the portal row. The registry anchor alone is not proof
+    # that an administrator is still addressing a real recipient.
+    path = root / "var/lib/az-hub-schedules/client-telegram.db"
+    try:
+        proxy._trusted(path.parent, directory=True)
+        proxy._trusted(path)
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            return bool(db.execute("SELECT 1 FROM bindings b JOIN portal p ON p.bot=b.bot "
+                                   "WHERE p.enabled=1 AND b.card=? AND b.handle=?", (key, handle)).fetchone())
+    except (OSError, sqlite3.Error, Refused):
+        return False
+
+
 def _card(root: Path, key: str) -> Payload:
     groups = registry.load(root / registry.STORE)
     card = cards.cards(inventory.inspect(root), groups, only=key).get(key)
     if not card or not card["profiles"] or card.get("deleting"):
         raise Refused(REOPEN)
+    anchors = delivery.targets(groups.get(key, {}))
+    if "menu" in anchors and not _bound(root, key, anchors["menu"]):
+        del anchors["menu"]
+    card["_targets"] = anchors
     return card
 
 
 def _unbind(bindings: store.Rows, name: str) -> None:
     if bindings[name]["owned"]:
         bindings[name]["client"] = ""
+        bindings[name].pop("grants", None)
     else:
         del bindings[name]
 
@@ -68,7 +89,8 @@ def _guard(root: Path, command: str, write: bool) -> Iterator[None]:
             raise Refused(proxy.UNSAFE)
         if not available(root):
             raise Refused(NEED)
-        with store.locked(root, vendor=write and command not in ("bind", "unbind")), ExitStack() as stack:
+        vendor = write and command in {"create", "enable", "disable", "delete"}
+        with store.locked(root, vendor=vendor), ExitStack() as stack:
             # Never create or rewrite the VPN registry. Serialize with its writers.
             if write or command == "link":
                 for suffix in (".actions.lock", ".lock"):
@@ -99,6 +121,11 @@ class State:
     def name(self) -> str:
         return next((n for n, b in self.bindings.items() if b["client"] == self.card["client_id"]), "")
 
+    def new_label(self) -> str:
+        label = self.card["name"]
+        taken = {n.casefold() for n in self.rows.keys() | self.bindings.keys()}
+        return label if store.NAMED.fullmatch(label) and label.casefold() not in taken else ""
+
     def options(self) -> dict[str, str]:
         return {fingerprint(self.card["client_id"], name, row.identity)[:16]: name
                 for name, row in self.rows.items() if not self.bindings.get(name, {}).get("client")
@@ -124,13 +151,27 @@ class State:
             lines.append(store.OWNER)
             actions.append("unbind")
         else:
-            lines.append("Пользователь · " + name)
+            if name != self.card["name"]:
+                lines.append("Имя в MTProxyL · " + name)
             lines.append("🟢 Доступ открыт" if row.enabled else "⏸ Доступ приостановлен")
             connections = self.online.get(name, {}).get("connections", 0)
             if row.enabled:
                 lines.append(f"Подключений · {connections}")
                 if allowed:
                     actions.append("link")
+            anchors = self.card["_targets"]
+            link = self.online.get(name, {}).get("link", "")
+            for channel in delivery.CHANNELS:
+                granted = delivery.authorized(current, channel, anchors.get(channel, ""), link)
+                if granted or (channel in current.get("grants", {}) and channel in anchors and not (row.enabled and allowed)):
+                    actions.append(channel + "-off")
+                elif row.enabled and allowed and channel in anchors:
+                    actions.append(channel + "-on")
+            if allowed and row.enabled:
+                if "page" not in anchors:
+                    lines.append("Для выдачи на странице сначала создайте общую страницу подключения.")
+                if "menu" not in anchors:
+                    lines.append("Для выдачи в /my включите клиентское меню и привяжите Telegram клиента.")
             actions.append("unbind")
             if not current["owned"] or not row.plain():
                 lines.append(EXTERNAL)
@@ -176,16 +217,26 @@ class State:
             "enable": f"Возобновить доступ {name} по прежней ссылке?",
             "disable": f"Приостановить доступ {name}? Для возобновления сохранится тот же ключ.",
             "delete": f"Удалить {name} из MTProxyL? Ссылка этого пользователя перестанет работать. Отменить удаление нельзя.",
+            "page-on": "Показать ссылку и QR-код всем, у кого есть действующая ссылка на эту страницу подключения?",
+            "menu-on": "Показывать ссылку и QR-код в /my текущему привязанному аккаунту Telegram?",
+            "page-off": "Убрать прокси со страницы? Уже полученная ссылка продолжит работать.",
+            "menu-off": "Скрыть прокси в /my? Уже полученная ссылка продолжит работать.",
         }[command]
+        if command == "create":
+            text += ("\nИмя в MTProxyL · " + self.new_label() if self.new_label() else
+                     "\nИмя занято или несовместимо с MTProxyL. В менеджере будет отдельный логин.")
+        if command.endswith("-on"):
+            text += "\nПосле скрытия ранее полученная ссылка продолжит работать."
         if command in ("create", "enable"):
             text += "\nTelemt может записать полную ссылку в свой журнал. Ограничьте доступ к нему."
         digest = fingerprint(command, user, self.card["id"], self.card["client_id"],
-                             self.card["revision"], self.info.invocation, self.files)
+                             self.card["revision"], self.info.invocation, self.files, self.card["_targets"],
+                             self.online[name]["link"] if command.endswith("-on") else "")
         return dict(text=self.card["name"] + "\n" + text + "\n" + SEPARATE, digest=digest)
 
     def recheck(self, root: Path, authorize: Permit) -> None:
         card = _card(root, self.card["id"])
-        if any(card[k] != self.card[k] for k in ("client_id", "revision")):
+        if any(card[k] != self.card[k] for k in ("client_id", "revision", "_targets")):
             raise Refused(REOPEN)
         authorize()
 
@@ -196,17 +247,24 @@ class State:
         db, raw = self.files[:2]
         if db is None or raw is None:
             raise Refused(store.INVALID)
+        named = bool(self.bindings.get(name, {}).get("named"))
         if command == "create":
-            name = "az_" + secrets.token_hex(8)
-            if name in self.bindings:
+            label = self.new_label()
+            name, named = label or "az_" + secrets.token_hex(8), bool(label)
+            if name in self.bindings or name in self.rows:
                 raise Refused(REOPEN)
-        if command in ("bind", "unbind"):
-            if command == "bind":
+        if command in ("bind", "unbind") or command in delivery.COMMANDS:
+            if command in delivery.COMMANDS:
+                delivery.change(self.bindings[name], command, self.card["_targets"],
+                                self.online.get(name, {}).get("link", ""))
+            elif command == "bind":
                 old = self.bindings.get(name, {})
                 token = self.rows[name].identity
                 owned = bool(old.get("owned") and old.get("identity") == token)
                 self.bindings[name] = dict(client=self.card["client_id"], identity=token,
                                            owned=owned, id=secrets.token_hex(8))
+                if owned and named:
+                    self.bindings[name]["named"] = True
             else:
                 _unbind(self.bindings, name)
             self.recheck(root, authorize)
@@ -214,16 +272,21 @@ class State:
             authorize()
             store.replace(root / store.BINDINGS, json.dumps(self.bindings, sort_keys=True))
         else:
-            db, raw = store.edit(db, raw, name, command)
+            db, raw = store.edit(db, raw, name, command, named=named)
             self.rows = store.parse(db, tomllib.loads(raw))
             if command == "delete":
                 del self.bindings[name]
             elif command == "create":
                 self.bindings[name] = dict(client=self.card["client_id"], identity=self.rows[name].identity,
                                            owned=True, id=secrets.token_hex(8))
+                if named:
+                    self.bindings[name]["named"] = True
             self.recheck(root, authorize)
             self.online = store.commit(root, self.info, self.files, db, raw, self.bindings, authorize,
                                        lambda: self.recheck(root, authorize))
+        if command in delivery.COMMANDS:
+            where = delivery.CHANNELS[command.partition("-")[0]]
+            return self.view(f"Выдача {where} " + ("включена." if command.endswith("-on") else "выключена."))
         return self.view({"create":"Пользователь создан.", "bind":"Пользователь привязан.",
                           "unbind":"Привязка снята. Доступ не менялся.", "delete":"Пользователь удалён.",
                           "enable":"Ссылка снова действует.", "disable":"Доступ приостановлен."}[command])

@@ -1,9 +1,12 @@
 """Presentation of the unified AZ Hub client card."""
 import html
 import os
+import re
 import time
 
 from message_format import address_lines, heading, presence as status_text, traffic as traffic_line, utc, volume as card_bytes
+
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 def hub_profile(row):
@@ -92,6 +95,22 @@ def access_reason(rule, now):
     return ""
 
 
+def access_hold(card, now):
+    budget = card.get("budget", {})
+    return access_reason(card.get("access", {}), now) or (
+        "общая квота исчерпана" if budget.get("exhausted") and not budget.get("slowed") else "")
+
+
+def can_add_profile(card, hold):
+    return (not hold and not card.get("missing") and not card.get("deleting")
+            and any(NAME_RE.fullmatch(n) for n in card.get("names", [])))
+
+
+def configurable_profiles(card):
+    return [p for p in card["profiles"] if not p.get("device")
+            and (p.get("wg_delivery") or p["service"] == "vless")]
+
+
 def speed_text(rate):
     if not rate["down"] and not rate["up"]:
         return "Скорость без ограничений"
@@ -140,14 +159,14 @@ def profile_labels(card, source):
     return proto, button, modes
 
 
-def render_protocols(card, presence, now, hold):
+def render_protocols(card, presence, now, hold, *, from_give=False):
     key = card["id"]
     rule = card.get("access", {})
-    blocked = rule.get("disabled_modes", [])
     lines = card_heading(card)
     rows, links = [], []
     for source, (online, _) in zip(card["profiles"], presence, strict=True):
         _, button, modes = profile_labels(card, source)
+        blocked = source.get("disabled_modes", rule.get("disabled_modes", []))
         reason, date, limit = card_access(source, now)
         reason = hold or reason
         ref = source["ref"]
@@ -156,6 +175,9 @@ def render_protocols(card, presence, now, hold):
             dot = "⏸ "
         rows.append([(dot + button[:90], f"hub:open:{key}:{ref[:20]}")])
         extra = []
+        if card.get("connections"):
+            extra.extend(label + " выключен" for m, label in (("az", "AntiZapret"), ("vpn", "Полный VPN"))
+                         if m in modes and m in blocked)
         if reason and not hold:
             extra.append(reason)
         end = source.get("expires", 0)
@@ -167,8 +189,8 @@ def render_protocols(card, presence, now, hold):
         if extra:
             links.append(html.escape(button) + " · " + " · ".join(extra))
 
-    nav = [("⬅️ Назад", "hub:card:" + key)]
-    lines.append("🔌 <b>Протоколы</b>")
+    nav = [("⬅️ Назад", ("hub:give:" if from_give else "hub:card:") + key)]
+    lines.append("📁 <b>Профили и файлы</b>" if card.get("connections") else "🔌 <b>Протоколы</b>")
     if hold:
         lines.append("⏸ Доступ приостановлен · " + hold)
     if rule.get("until"):
@@ -179,14 +201,16 @@ def render_protocols(card, presence, now, hold):
         lines.append("Нет подключений")
     else:
         for mode_id, label in (("az", "AntiZapret"), ("vpn", "Полный VPN")):
-            if mode_id in rule.get("disabled_modes", []):
+            if not card.get("connections") and mode_id in rule.get("disabled_modes", []):
                 lines.append("⏸ " + label + " выключен для всех протоколов")
         for item in links:
             if len(html.unescape("\n".join(lines + [item]))) > 3850:
                 lines.append("Остальные ограничения смотрите в профилях.")
                 break
             lines.append(item)
-    rows.extend([[("➕ Добавить протокол", "hub:new:" + key)], nav])
+    if not from_give and (not card.get("connections") or can_add_profile(card, hold)):
+        rows.append([("➕ Добавить протокол", "hub:new:" + key)])
+    rows.append(nav)
     return "\n".join(lines), rows
 
 
@@ -206,13 +230,13 @@ def render_card(card, presence, *, page_available, view="card", checking=False, 
     now = int(time.time())
     rule = card.get("access", {})
     budget = card.get("budget", {})
-    hold = access_reason(rule, now) or ("общая квота исчерпана" if budget.get("exhausted") and not budget.get("slowed") else "")
-    if view == "protocols":
-        return render_protocols(card, presence, now, hold)
+    hold = access_hold(card, now)
+    if view in ("protocols", "give-files"):
+        return render_protocols(card, presence, now, hold, from_give=view == "give-files")
     profiles, addresses, states, reasons, dates = [], {}, [], [], set()
-    blocked = rule.get("disabled_modes", [])
     for source, (online, recent) in zip(card["profiles"], presence, strict=True):
         proto, _, modes = profile_labels(card, source)
+        blocked = source.get("disabled_modes", rule.get("disabled_modes", []))
         profiles.append(dict(source, protocol=html.escape(proto)))
         states.append(online)
         for item in recent:
@@ -254,17 +278,23 @@ def render_card(card, presence, *, page_available, view="card", checking=False, 
         lines.append("🟡 Доступ открыт частично")
     if not hold and "лимит исчерпан" in reasons:
         lines.append("📦 Исчерпан отдельный лимит VLESS")
-    if rule.get("disabled_modes"):
+    if card.get("connections"):
+        for mode, title in (("az", "AntiZapret"), ("vpn", "Полный VPN")):
+            allowed = [r["label"] for r in card["connections"]["rows"] if r[mode] is True]
+            if allowed or any(r[mode] is False for r in card["connections"]["rows"]):
+                lines.append(title + " · " + (", ".join(map(html.escape, allowed)) or "выключен"))
+    elif rule.get("disabled_modes"):
         off = rule["disabled_modes"]
         lines.append("⏸ Выключено · " + ", ".join(label for m, label in
                      (("az", "AntiZapret"), ("vpn", "Полный VPN")) if m in off))
+    profile_menu = "«Профили и файлы»" if card.get("connections") else "«Протоколы»"
     if rule.get("until"):
         if any(r["service"] != "ovpn" and r.get("expires") and r["expires"] < rule["until"] for r in profiles):
             lines.append("📅 У части профилей срок короче")
     elif len(dates) == 1:
         lines.append("📅 " + next(iter(dates)))
     elif dates:
-        lines.append("📅 Разные сроки · см. «Протоколы»")
+        lines.append("📅 Разные сроки · см. " + profile_menu)
     limited = [r for r in profiles if r.get("limit_bytes")]
     per_limit = bool(limited) and sum(r["service"] == "vless" for r in profiles) > 1
     lines.append("📦 " + budget_text(budget))
@@ -276,7 +306,7 @@ def render_card(card, presence, *, page_available, view="card", checking=False, 
     if limited and not per_limit:
         lines.append("Лимит " + card_bytes(limited[0]["limit_bytes"]) + " · VLESS")
     elif limited:
-        lines.append("Отдельные лимиты VLESS · см. «Протоколы»")
+        lines.append("Отдельные лимиты VLESS · см. " + profile_menu)
     online = True if any(states) else None if None in states else False
     if states:
         lines.append("⚪️ <i>Проверка</i>" if checking and online is None else status_text(online))
@@ -302,16 +332,30 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
     """Only show a speed control when the caller provides a working action."""
     key = card["id"]
     devices = ("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)
-    rows = [[("🔌 Протоколы", "hub:protocols:" + key), devices]]
+    matrix = bool(card.get("connections"))
+    rows = []
+    if matrix:
+        if card["connections"]["rows"]:
+            rows.append([("🔌 Подключения", "hub:matrix:" + key)])
+        delivery = [("🔗 Выдать доступ", "hub:give:" + key)]
+        if configurable_profiles(card):
+            delivery.insert(0, ("📱 Приложения", "hub:apps:" + key + ":card"))
+        if card["profiles"] or card.get("shared"):
+            rows.append(delivery)
+    profiles = [("📁 Профили и файлы" if matrix else "🔌 Протоколы", "hub:protocols:" + key)]
+    rows.append([*profiles, devices] if card["profiles"] or not matrix else [devices])
     access = [("📅 Доступ и срок", "hub:access:" + key)]
-    if card.get("mode_access"):
+    if matrix:
+        access.append(("📊 Статистика", "hub:stats:" + key))
+    elif card.get("mode_access"):
         access.insert(0, ("🔐 Режимы доступа", "hub:modes:" + key))
     rows.append(access)
     limits = [("📦 Квота", "hub:budget:" + key)]
     if speed_action:
         limits.append(("🚦 Скорость", speed_action))
     rows.append(limits)
-    rows.append([("📊 Статистика", "hub:stats:" + key), ("📝 Описание", "hub:edit:" + key)])
+    if not matrix:
+        rows.append([("📊 Статистика", "hub:stats:" + key), ("📝 Описание", "hub:edit:" + key)])
     telegram = []
     if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
         from client_portal import menu_enabled
@@ -321,8 +365,19 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
             telegram.append(("✈️ MTProxyL", "hub:mtp:" + key))
     if telegram:
         rows.append(telegram)
-    if page_available or card.get("shared"):
-        rows.append([("🔗 Страница подключения", "hub:sharing:" + key)])
+    if matrix:
+        rows.append([("⚙️ Дополнительно", "hub:extra:" + key)])
+    else:
+        if page_available or card.get("shared"):
+            rows.append([("🔗 Страница подключения", "hub:sharing:" + key)])
+        rows.extend(extra_actions(card))
+    rows.append([("🔄 Обновить", "hub:card:" + key), ("⬅️ К списку", "clients:menu")])
+    return rows
+
+
+def extra_actions(card):
+    key = card["id"]
+    rows = []
     if card["public"] or card["description"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
         rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
                      ("Показать на странице", "hub:publish:" + key)])
@@ -332,10 +387,32 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
     rows.append(grouping)
     if card["missing"]:
         rows.append([("Отвязать отсутствующие профили", "hub:forget:" + key)])
-    refresh = ("🔄 Обновить", "hub:card:" + key)
-    back = ("⬅️ К списку", "clients:menu")
-    rows.append([refresh, back])
     return rows
+
+
+def card_section(card, section, *, page_available, mtproxyl):
+    key = card["id"]
+    if section == "extra":
+        text = heading("⚙️", "Дополнительно", card["name"][:120])
+        rows = [[("📝 Описание", "hub:edit:" + key)], *extra_actions(card)]
+    else:
+        lines = [heading("🔗", "Выдать доступ", card["name"][:120]), ""]
+        rows = []
+        if page_available or card.get("shared"):
+            lines.append("Страница подключения · выберите, что доступно по общей ссылке.")
+            rows.append([("🔗 Страница подключения", "hub:sharing:" + key + ":give")])
+        if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
+            from client_portal import menu_enabled
+            if menu_enabled():
+                lines.append("Telegram · привяжите аккаунт и разрешите ссылку или файлы в /my.")
+                rows.append([("💬 Telegram · /my", "hub:tg:" + key + ":give")])
+            if mtproxyl:
+                rows.append([("✈️ MTProxyL", "hub:mtp:" + key)])
+        if card["profiles"]:
+            lines.append("Для разовой выдачи откройте нужный профиль и скачайте конфиг.")
+            rows.append([("📥 Скачать из профиля", "hub:protocols:" + key + ":give")])
+        text = "\n".join(lines)
+    return text, rows + [[("⬅️ Назад", "hub:card:" + key)]]
 
 
 def append_addresses(lines, addresses, now, *, compact):

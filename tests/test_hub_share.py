@@ -116,7 +116,7 @@ class Grants(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertIsNone(resolve(new))
-        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="8 3 1 0".split()):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="3 1 3 1 0".split()):
             ui.card_menu(self.root, self.id)
         self.assertIn("Страница подключения", out.getvalue())
         self.assertIn("Ссылка отозвана", out.getvalue())
@@ -393,6 +393,16 @@ class Grants(unittest.TestCase):
             m.project_access(c,self.root/hub.STORE)
             save()
             self.assertEqual(before,self.page(token))
+
+    def test_narrowed_vless_bundle_rejects_stale_file_maps(self):
+        combined = [["happ", "all", "az", "sub", [["tls", "az", "https://example.org/az/good"]]]]
+        narrow = dict(combined=combined, amneziaFiles={"good": "key"}, files={"happ-tls-az": {"az": "json"}})
+        self.assertEqual(share.vless_mode(narrow, "both", ["vpn"]), "az")
+        for invalid in [dict(files={"happ-tls-both": {"vpn": "bad"}}),
+                        dict(combined=[["happ", "all", "az", "sub", [["tls", "vpn", "good"]]]]),
+                        dict(amneziaFiles={"bad": "vpn-key"})]:
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(share.vless_mode(dict(narrow, **invalid), "both", ["vpn"]))
 
     def test_vless_bundle_uses_issued_scope_after_app_restriction(self):
         row = dict(name="alex", source="vless", ref="ref")
@@ -844,6 +854,31 @@ class Grants(unittest.TestCase):
         config = f"client\n<ca>\n{ca.read_text()}</ca>\n<cert>\n{cert.decode()}</cert>\n<key>\n{key.read_text()}</key>\n"
         path = self.put("root/antizapret/client/openvpn/antizapret/antizapret-alex.ovpn",config)
         return index, path
+
+    def test_matrix_blocks_only_one_openvpn_mode_including_its_router_download(self):
+        _, az = self.openvpn_files()
+        az.write_text(az.read_text() + "dev tun\nremote vpn.example 1194 udp\n")
+        self.put("root/antizapret/client/openvpn/antizapret-udp/antizapret-alex-udp.ovpn", az.read_text())
+        vpn = self.put("root/antizapret/client/openvpn/vpn/vpn-alex.ovpn",
+                       az.read_text() + "redirect-gateway def1\n")
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        token = self.issue()
+        original = self.page(token)
+        bundles = {item["mode"]: item for item in original["bundles"]}
+        direct, router = bundles["az"]["file"], bundles["az"]["keenetic"]
+        before = self.get(router)
+        self.assertTrue(before)
+        for state in ("off", "on"):
+            revision = self.call("show")["connections"]["revision"]
+            self.apply("access", f"matrix:{revision}:openvpn.az.{state}")
+            self.assertEqual(self.get(bundles["vpn"]["file"])[1], vpn.read_bytes())
+            if state == "off":
+                self.assertEqual(self.page(token)["bundles"], [bundles["vpn"]])
+                self.assertIsNone(self.get(direct))
+                self.assertIsNone(self.get(router))
+        self.assertEqual(self.get(router), before)
+        self.assertEqual(self.get(direct)[1], az.read_bytes())
+        self.assertEqual(self.page(token), original)
 
     def test_openvpn_certificate_and_revocation(self):
         index, path = self.openvpn_files()

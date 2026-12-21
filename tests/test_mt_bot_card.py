@@ -108,6 +108,10 @@ class Card(unittest.IsolatedAsyncioTestCase):
     async def test_mutations_require_one_fresh_plan(self):
         for name, command, user in (
             ("➕ Создать пользователя", "create", ""),
+            ("⬜ На странице подключения", "page-on", USER),
+            ("✅ На странице подключения", "page-off", USER),
+            ("⬜ В меню клиента", "menu-on", USER),
+            ("✅ В меню клиента", "menu-off", USER),
             ("⏸ Приостановить доступ", "disable", USER),
             ("▶️ Возобновить доступ", "enable", USER),
             ("Отвязать от карточки", "unbind", USER),
@@ -124,6 +128,28 @@ class Card(unittest.IsolatedAsyncioTestCase):
                 await self.click(apply)
                 self.assertIn("устарела", self.text)
                 self.assertEqual(self.exchange.call_count, 1)
+        self.message.answer.assert_not_awaited()
+        self.message.answer_photo.assert_not_awaited()
+
+    async def test_sharing_switches_independent_cancel_and_return(self):
+        self.exchange.return_value = view("link", "page-on", "menu-off")
+        rows = await self.click(SCREEN)
+        self.assertIn("✅ В меню клиента", rows)
+        apply = await self.preview(rows["⬜ На странице подключения"], "page-on")
+        self.exchange.return_value = view("link", "page-off", "menu-off")
+        rows = await self.click(apply)
+        self.request("page-on", USER, TICKET)
+        self.assertIn("✅ На странице подключения", rows)
+        self.assertNotIn("⬜ На странице подключения", rows)
+        stale = await self.preview(rows["✅ В меню клиента"], "menu-off")
+        self.exchange.return_value = view("link", "page-off", "menu-off")
+        rows = await self.click(SCREEN)  # Отмена
+        self.request("view")
+        self.assertIn("✅ В меню клиента", rows)
+        self.assertEqual(rows["⬅️ Назад"], "hub:card:" + KEY)
+        self.exchange.reset_mock()
+        await self.click(stale)
+        self.exchange.assert_not_called()
         self.message.answer.assert_not_awaited()
         self.message.answer_photo.assert_not_awaited()
 

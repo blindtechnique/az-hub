@@ -1,5 +1,6 @@
 """AZ Hub registry API shared by the console, bot workers and local tools."""
 import argparse
+from collections.abc import Iterable
 import json
 import re
 import sys
@@ -11,9 +12,10 @@ if __name__ == "__main__":
 import az_identity
 import az_registry_cards
 import az_registry_devices
+from az_connections import connection_matrix, disabled_modes
 from az_registry_cards import (
     cards, change, check_profile_speed, closed, effective, exhausted,
-    label, needs_speed, profile_modes, service,
+    label, needs_speed, profile_access, profile_modes, service,
 )
 from az_registry_devices import DEVICE_OPS, DEVICE_SERVICES, device_command
 from az_registry_inventory import SAFE_NAME, compare, fingerprint, inspect, summary
@@ -21,13 +23,36 @@ from az_registry_store import STORE, access_module, load, quota_module, save, sp
 from az_registry_traffic import mark_online, missing_peer_labels, stats_reader, traffic
 
 __all__ = [
+    "connection_matrix", "disabled_modes", "profile_access",
     "DEVICE_OPS", "DEVICE_SERVICES", "SAFE_NAME", "STORE", "access_module", "attach",
     "cards", "change", "check_profile_speed", "closed", "compare", "device_action",
     "device_command", "effective", "exhausted", "fingerprint", "identities", "inspect",
     "label", "load", "main", "mark_online", "missing_peer_labels", "needs_speed",
-    "profile_modes", "quota_module", "register_issued", "request", "save", "service",
+    "profile_modes", "quota_module", "register_issued", "request", "save", "service", "set_initial_apps",
     "speed_module", "speed_sync", "stats_reader", "summary", "traffic", "validate_devices", "writer",
 ]
+
+
+def set_initial_apps(root: Path, group: az_identity.Record, rows: Iterable[az_identity.Record]) -> None:
+    """Apply the AWG preset only to verified new keys, before the registry commit."""
+    refs = [row["ref"] for row in rows if not row.get("device")
+            and row["source"].partition("/")[0] in ("awg2", "awg3", "awg31")]
+    if not refs:
+        return
+    import az_share
+    # Legacy VLESS-hosted pages cannot serve vpn:// keys. Keep their file path
+    # usable, as well as both formats of the shared WireGuard / AWG 1.5 peer.
+    try:
+        standalone = bool(az_share.preferences(root).get("base"))
+    except (OSError, ValueError, AttributeError):
+        # A broken page config must not orphan an already-created key or
+        # implicitly grant file downloads. The page itself still fails closed.
+        standalone = True
+    if not standalone:
+        return
+    rules = group.setdefault("wg_delivery", {})
+    for ref in refs:
+        rules.setdefault(ref, dict(apps=["amnezia"], conf=False))
 
 
 def register_issued(root, card):
@@ -40,6 +65,7 @@ def register_issued(root, card):
         if key in groups or not current or current["revision"] != card["revision"] or len(current["profiles"]) != 1:
             raise ValueError("Новый профиль изменился. Откройте карточку заново")
         groups[key] = az_identity.issued([current["profiles"][0]["ref"]])
+        set_initial_apps(root, groups[key], current["profiles"])
         save(path, groups)
 
 
@@ -116,7 +142,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         groups = load(path)
         if confirm and op in ("device-issue", "device-recover", "device-revoke", "device-clean"):
             group = groups.get(key, {})
-            sync_access = bool(group.get("access") or group.get("budget", {}).get("limit"))
+            sync_access = bool(group.get("access") or group.get("connections") or group.get("budget", {}).get("limit"))
         # Recheck after quota sampling, inventory and waiting for both registry locks.
         if authorize:
             authorize()
@@ -140,10 +166,14 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         if op == "show":
             if key not in view:
                 raise ValueError("Карточка недоступна")
+            view[key]["connections"] = connection_matrix(view[key])
             for row in view[key]["profiles"]:
+                if "connection_rules" in view[key]:
+                    row["disabled_modes"] = disabled_modes(view[key], row)
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
-            info = access_module().status(path, key) if (path.parent / "access-status.json").exists() or "access" in view[key] or view[key].get("budget",{}).get("limit") else {}
+            info = access_module().status(path, key) if ((path.parent / "access-status.json").exists()
+                or "access" in view[key] or "connection_rules" in view[key] or view[key].get("budget",{}).get("limit")) else {}
             if root == Path("/"):
                 info.update(speed_module().details(root, view[key], groups.get(key, {}).get("speed")))
             if view[key]["missing"]:
@@ -210,6 +240,9 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         if op == "attach":
             result = attach(groups, view, key, arg, confirm)
             if confirm:
+                new_refs = set(groups[key]["refs"]) - {r["ref"] for r in view[key]["profiles"]}
+                set_initial_apps(root, groups[key], (r for r in inventory["records"] if r["ref"] in new_refs))
+                sync_access = bool(groups[key].get("access") or groups[key].get("connections"))
                 save(path, groups)
             return result
         if op in ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
@@ -263,6 +296,9 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
                     raise ValueError("Профиль изменился")
                 value = matches[0]
             plan = change(groups, view, op, key, value, confirm)
+            if confirm and op in ("merge", "detach") and (
+                    groups[key].get("connections") or view[key].get("connection_rules")):
+                sync_access = True
             if baseline and groups[key].get("budget",{}).get("limit"):
                 quota_module().account(root,{key:groups[key]},inventory,baseline=baseline)
         if confirm:
@@ -308,7 +344,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("/"))
     parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
-    parser.add_argument("value", nargs="?", default="", help="speed: Мбит/с, например 20, 20/5 (скачивание/отдача), 0 (без лимита). budget: ГБ, +ГБ, reset, 0 (без лимита), period-day, period-week, period-month, period-off, slow-2, block. access: mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
+    parser.add_argument("value", nargs="?", default="", help="speed: Мбит/с, например 20, 20/5 (скачивание/отдача), 0 (без лимита). budget: ГБ, +ГБ, reset, 0 (без лимита), period-day, period-week, period-month, period-off, slow-2, block. access: matrix:REV:vless.vpn.off (REV из show → connections.revision), mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")
     args = parser.parse_args()
     try:

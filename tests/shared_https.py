@@ -56,6 +56,8 @@ def exercise(tmp, install, args, ctl, run, fails, sessions, app_dns):
         run(*install, "--host", "vpn.example", "--sni", "lab.test", "--port", "443",
             "--base", base, "--xhttp-tls-port", "19444", *args)
         run(ctl, "add", "secure")
+        # This scenario explicitly downloads Happ JSON and exercises both clients.
+        run(ctl, "page-policy", "secure", "happ,v2rayng:on")
         c = m.read()
         backend = profiles.addr(c, "transit")+":14443"
         entry.MOUNT.mkdir(exist_ok=True)

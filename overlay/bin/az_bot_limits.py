@@ -15,6 +15,7 @@ import time
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients
+import az_connections
 import az_approval
 from az_bot_reader import Payload, fields, grant, serve_request, unique_fields
 
@@ -28,7 +29,7 @@ Handler = Callable[[Path, Payload, Any, Authorize | None, Path], Outcome]
 MAX_REQUEST = 512
 ARGUMENTS = {
     "rq-apply": r"[1-9][0-9]{0,15}:",
-    "access": r"pause|resume|unlimited|retain|mode-(az|vpn)-(on|off)|\+?[0-9]{1,5}[mh]?|[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    "access": az_connections.MATRIX_ACTION + r"|pause|resume|unlimited|retain|mode-(az|vpn)-(on|off)|\+?[0-9]{1,5}[mh]?|[0-9]{4}-[0-9]{2}-[0-9]{2}",
     "budget": r"reset|block|period-(day|week|month|off)|slow-[1-9][0-9]{0,4}|\+?[0-9]{1,10}(?:[.,][0-9]{1,9})?",
     "speed": r"0|[1-9][0-9]{0,4}(?:/[1-9][0-9]{0,4})?",
 }
@@ -61,6 +62,8 @@ def preview(op: str, plan: Payload) -> Payload:
     out["access"] = fields(plan["access"], "until paused")
     out["access"]["disabled_modes"] = [m for m in ("az", "vpn") if m in plan["access"].get("disabled_modes", ())]
     out["warnings"] = list(plan["warnings"])
+    if plan.get("changes"):
+        out["changes"] = list(plan["changes"])
     return out
 
 
@@ -182,6 +185,9 @@ def confirmed(
 # Arbitrary CLI exceptions can contain private paths or identifiers.
 VALIDATION = frozenset({
     "Режим уже изменён. Обновите карточку.",
+    "Карточка изменилась. Откройте подключения заново",
+    "Проверьте выбранные подключения и обновите карточку",
+    "Часть профилей недоступна. Проверьте их перед включением",
     "Проверьте дату", "Укажите сегодняшнюю или будущую дату UTC",
     "Введите от 1 до 36500 дней или дату ГГГГ-ММ-ДД", "Слишком большой срок",
     "Допустимая скорость от 1 до 10000 Мбит/с", "Введите скорость от 1 до 10000 Мбит/с",

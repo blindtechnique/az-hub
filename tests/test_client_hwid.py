@@ -235,6 +235,24 @@ class SelfService(unittest.TestCase):
             self.reset()
         self.run_cmd.assert_not_called()
 
+    def test_matrix_blocks_reset_on_disabled_vless_but_preserves_loss_report(self):
+        self.enable()
+        token = self.reset()["confirm"]
+        groups = hub.load(self.portal.path)
+        groups[self.key]["connections"] = {"vless": {"az": False, "vpn": False}}
+        hub.save(self.portal.path, groups)
+        device = self.items()["items"][self.tag]
+        self.assertTrue(device["report"])
+        self.assertFalse(device["reset"])
+        with self.assertRaises(PermissionError):
+            self.reset(token)
+        self.run_cmd.assert_not_called()
+        groups[self.key]["access"] = dict(paused=False, until=0, disabled_modes=["az", "vpn"])
+        groups[self.key]["connections"] = {"vless": {"vpn": True}}
+        hub.save(self.portal.path, groups)
+        self.assertTrue(self.items()["items"][self.tag]["reset"])
+        self.assertFalse(self.items(72, self.other)["items"][self.foreign_tag]["reset"])
+
     def test_loss_before_confirm_and_cancellation(self):
         self.enable()
         preview = self.reset()["confirm"]

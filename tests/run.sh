@@ -114,6 +114,10 @@ run "VLESS и общая скорость карточки" "$PY" tests/test_vle
 run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
 run "AZ Hub: общий срок, пауза и продление" "$PY" tests/test_hub_access.py
+run "AZ Hub: права отдельных подключений и сверка режимов" "$PY" tests/test_connection_policy.py
+run "AZ Hub: матрица подключений в боте" "$PY" tests/test_client_connections.py
+run "AZ Hub: выбор приложений в боте" "$PY" tests/test_app_choices_bot.py
+run "AZ Hub: приложения при создании профиля" "$PY" tests/test_profile_defaults.py
 run "AZ Hub: карточки, объединение и видимость описаний" "$PY" tests/test_hub_inventory.py
 run "AZ Hub: совместимость модулей реестра, CLI и старых подтверждений" "$PY" tests/test_registry_split.py
 run "AZ Hub: выборочная сборка карточки и проверка всего реестра" "$PY" tests/test_registry_selective.py

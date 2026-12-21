@@ -115,6 +115,7 @@ def install():
     root.Bot, root.Dispatcher, root.F = Bot, Dispatcher, _Any()
     mods = {
         "aiogram": root,
+        "aiogram.methods": dict(SendDocument=type("SendDocument", (), {}), SendPhoto=type("SendPhoto", (), {})),
         "aiogram.filters": dict(Command=lambda *a, **k: _Any()),
         "aiogram.fsm": {},
         "aiogram.fsm.context": dict(FSMContext=FSMContext),

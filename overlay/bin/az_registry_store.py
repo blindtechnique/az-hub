@@ -9,6 +9,7 @@ from types import ModuleType
 from typing import TextIO
 
 import az_identity
+import az_connections
 from az_identity import Record
 import az_paths
 
@@ -74,6 +75,8 @@ def load(path: Path) -> dict[str, Record]:
                 or not isinstance(group["description"], str)
                 or not isinstance(group["public"], list) or not set(group["public"]) <= set(refs)):
             raise ValueError("Повреждена карточка клиента")
+        if "connections" in group:
+            az_connections.validate(group["connections"])
         if "access" in group:
             rule = group["access"]
             if (not isinstance(rule, dict) or set(rule)-{"disabled_modes"} != {"until", "paused"}
@@ -110,6 +113,9 @@ def load(path: Path) -> dict[str, Record]:
 def save(path: Path, groups: dict[str, Record]) -> None:
     import os
     import tempfile
+    for group in groups.values():
+        if "connections" in group:
+            az_connections.validate(group["connections"])
     az_identity.prepare(groups)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)

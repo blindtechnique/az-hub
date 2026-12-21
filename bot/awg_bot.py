@@ -23,7 +23,7 @@ import time
 # The management installer also validates this entry point with isolated Python.
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client_card import card_access as card_access, hub_profile, render_card
+from client_card import NAME_RE, card_access as card_access, card_section, hub_profile, render_card
 from bot_keyboard import back, kb
 import client_groups
 import legacy_clients
@@ -53,6 +53,7 @@ import registry_reader
 from profile_files import CLIENT_PRESETS
 import profile_actions
 import client_creation
+import client_connections
 import client_devices
 import client_list
 import client_sharing
@@ -98,7 +99,6 @@ VANILLA_AM_DIR = os.environ.get("AWG_VANILLA_AM_DIR", "/root/antizapret/client/a
 CLIENT_SH_LOCK = os.environ.get("AWG_CLIENT_SH_LOCK", "/run/antizapret-client.lock")
 CLIENT_SH_LOCK_WAIT = 30
 
-NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 if "bot-envs" in Path(sys.prefix).parts and VENV_PY == "/opt/antizapret-awg/venv/bin/python":
     VENV_PY = sys.executable
 PY = VENV_PY if os.path.exists(VENV_PY) else "python3"
@@ -929,7 +929,7 @@ async def hub_input(m: Message, state: FSMContext):
 
 
 def sharing_panel():
-    return client_sharing.Sharing(hub_call, show, vl_home)
+    return client_sharing.Sharing(hub_call, show, vl_home, vl_menu, show_client_card)
 
 
 def installed_profiles():
@@ -1079,9 +1079,9 @@ async def registry_screen(c, state, action):
         if op == "page":
             rows.append([("🔄 Повторить", "clients:menu")])
         else:
-            if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices", "tg"):
+            if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices", "tg", "matrix", "give", "extra"):
                 rows.append([("🔄 Повторить", f"hub:{op}:{key}")])
-            if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget")):
+            if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget", "matrix", "give", "extra")):
                 rows.append([("👤 К карточке", "hub:card:" + key)])
             rows.append([("👥 Клиенты", "clients:menu")])
         msg = str(exc) if type(exc) is ValueError else "Реестр временно недоступен"
@@ -1103,34 +1103,52 @@ async def hub_menu(c, state, action):
     data = await state.get_data()
     if op == "address":
         return await sharing_panel().address(c, state, data.get("share_address"), key, arg, data.get("page_offer"))
+    if op in ("matrix", "modes"):
+        card = await hub_call("show", key)
+        if op == "matrix" or card.get("connections"):
+            # Old global mode keyboards may outlive per-protocol exceptions.
+            return await client_connections.menu(
+                c, state, key, arg if op == "matrix" else "", card, data.get("matrix"),
+                call=hub_call, show=show, add=creation_flow().attach_menu)
+        await state.clear()
+        return await show(c, *await client_limits.menu(
+            op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
     if op == "apply":
         pending = data.get("hub_pending")
         if not pending or pending[0] != key or pending[1] < time.monotonic():
             # An old button must not discard the current draft or confirmation.
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
-    await state.clear()
+    if op == "apply" and pending[2] == "access" and pending[4].startswith("matrix:"):
+        await client_connections.claim_confirmation(c.from_user.id, state, pending)
+    else:
+        await state.clear()
     if op in ("page", "search", "pick"):
         return await show(c, *await client_list.menu(
             op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=menu_list))
     if op == "card":
         return await show_client_card(c, key)
+    if op in ("give", "extra"):
+        card = await hub_call("show", key)
+        text, rows = card_section(card, op, page_available=page_enabled(), mtproxyl=mt_card_available())
+        return await show(c, text, kb(rows))
     if op == "tg" and registry_reader.isolated():
         import client_portal
         return await client_portal.admin_card(c, key, arg, admin_panel())
     if op in ("protocols", "stats"):
+        view = "give-files" if op == "protocols" and arg == "give" else op
         if registry_reader.enabled():
-            text, rows = await registry_reader.card(key, page_available=page_enabled(), view=op)
+            text, rows = await registry_reader.card(key, page_available=page_enabled(), view=view)
             return await show(c, text, kb(rows))
         card = await bot_jobs.shared_read(hub_call, "show", key)
-        return await show(c, *await hub_card(card, view=op))
+        return await show(c, *await hub_card(card, view=view))
     if op == "apply":
         offer = data.get("page_offer")
         if offer and pending[2] in ("share", "share-keep"):
             import client_downloads
             await client_downloads.check_offer(c, admin_panel(), offer, pending[3])
         saved = await hub_call(*pending[2:])
-        if pending[2] == "wg-policy" and data.get("page_wg") == pending[3]:
-            return await sharing_panel().applications(c, pending[3], "✅ Изменения сохранены.")
+        if pending[2] == "wg-policy" and data.get("page_wg") in (pending[3], pending[3] + ":card", pending[3] + ":direct"):
+            return await sharing_panel().applications(c, data["page_wg"], "✅ Изменения сохранены.")
         if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
             return await sharing_panel().menu(c, state, {}, "sharing", pending[3], "")
         if saved.get("url"):
@@ -1139,11 +1157,14 @@ async def hub_menu(c, state, action):
             return await sharing_panel().deliver(c.message, pending[3], saved)
         key = saved["id"]
         op, arg = client_routes.after_save(saved, pending)
+        if op == "matrix":
+            return await client_connections.menu(c, state, key, "", await hub_call("show", key), None,
+                                                 call=hub_call, show=show, add=creation_flow().attach_menu, saved=True)
         if op == "card" and registry_reader.isolated():
             return await show_client_card(c, key)
     if op in client_sharing.PAGE_ACTIONS:
         if op == "app":
-            return await sharing_panel().open_application(c, state, key, arg, vl_menu)
+            return await sharing_panel().open_application(c, state, key, arg)
         if op in ("toggle", "more", "issue", "awgapps") and data.get("page_offer", {}).get("key") == key:
             await state.update_data(page_offer=data["page_offer"])
         return await sharing_panel().menu(c, state, data, op, key, arg)

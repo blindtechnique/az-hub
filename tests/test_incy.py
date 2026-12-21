@@ -95,6 +95,40 @@ class Incy(unittest.TestCase):
         self.apply("unshare")
         self.assertIsNone(self.lab.get(self.key))
 
+    def test_matrix_does_not_leak_a_disabled_mode_via_a_dual_mode_page_or_subscription(self):
+        path = self.root / hub.STORE
+        groups = hub.load(path)
+        group = groups[self.lab.id]
+        grant = group["share"]
+        original_profiles = self.profiles()
+        original_page = self.lab.page(self.page)
+        file, = [b["file"] for b in original_page["bundles"] if "file" in b]
+        group["connections"] = {"vless": {"az": False}}
+        hub.save(path, groups)
+        # A stale VLESS feed still contains both modes. Keep just the AWG profile until it catches up.
+        self.assertEqual(self.profiles(), original_profiles[-1:])
+        self.assertEqual(self.lab.get(file)[1], self.conf.read_bytes())
+        self.assertFalse(self.lab.page(self.page)["incyVless"])
+        m.project_access(self.cfg, path)
+        self.build()
+        self.assertEqual(len(self.profiles()), 4)
+        self.assertNotIn(self.user["az"], str(self.profiles()))
+        self.assertIn(self.user["vpn"], str(self.profiles()))
+        self.assertEqual(self.lab.page(self.page)["incy"], self.key)
+        self.assertEqual(self.lab.get(file)[1], self.conf.read_bytes())
+        group["connections"]["awg3"] = {"az": False}
+        hub.save(path, groups)
+        self.assertIsNone(self.lab.get(file))
+        self.assertEqual(len(self.profiles()), 3)
+        self.assertFalse(any("file" in b for b in self.lab.page(self.page)["bundles"]))
+        del group["connections"]
+        hub.save(path, groups)
+        m.project_access(self.cfg, path)
+        self.build()
+        self.assertEqual(hub.load(path)[self.lab.id]["share"], grant)
+        self.assertEqual(self.profiles(), original_profiles)
+        self.assertEqual(self.lab.page(self.page), original_page)
+
     def test_no_bypass_of_hwid_policy_identity_or_changed_conf(self):
         data = self.build()
         data["_bindings"] = {p:{"nonce":"a"*64} for p in data["groups"]}
@@ -112,6 +146,34 @@ class Incy(unittest.TestCase):
         self.conf.write_text(self.lab.raw+"\n")
         self.assertIsNone(self.lab.get(self.key))
         self.assertNotIn("incy",self.lab.page(self.page))
+
+    def test_recommended_apps_need_explicit_awg_expansion(self):
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True,base="https://elsewhere.example/connect")))
+        self.put("etc/antizapret-vless/active.json",json.dumps({"boot":feed.boot_id()}))
+        self.user.update(page_apps=["happ"], page_json=False)
+        self.build()
+        ref, = (r["ref"] for r in self.call("show")["profiles"] if r["source"].startswith("awg"))
+        self.apply("wg-policy", ref+":amnezia:off")
+        selection = self.awg + "," + self.az
+        token = self.lab.issue(selection)
+        def landing():
+            return json.loads(share.resolve(self.root, token, standalone=True)[1])
+        initial = landing()
+        self.assertNotIn("incy", initial)
+        awg, = (b for b in initial["bundles"] if "amnezia" in b)
+        self.assertNotIn("file", awg)
+        vl, = (b for b in initial["bundles"] if "combined" in b)
+        self.assertEqual({(a, mode) for a, _, mode, *_ in vl["combined"]}, {("happ", "az")})
+        self.assertFalse(vl.get("amneziaFiles") or vl.get("files"))
+        options = self.call("options")
+        self.assertTrue(options["enable_incy"])
+        self.assertEqual(options["selected"], [self.awg, self.az])
+        self.assertTrue(any("Happ" in line and "INCY" in line for line in options["summary"]))
+        plan = self.call("share", selection+":incy")
+        self.assertEqual(landing(), initial)
+        self.call("share-keep", selection+":incy", plan["keep_confirm"])
+        self.assertTrue(landing()["incyVless"])
+        self.assertEqual(len(json.loads(share.resolve(self.root, landing()["incy"], standalone=True)[1])["profiles"]), 4)
 
     def test_standalone_readiness_cross_origin_and_file_policy(self):
         self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True,base="https://elsewhere.example/connect")))
@@ -154,7 +216,7 @@ class Incy(unittest.TestCase):
         self.assertTrue(opts["sync_apps"])
         self.assertTrue(opts["enable_incy"])
         self.assertIn("добавить AWG", opts["incy_hint"])
-        self.assertTrue(any("Happ" in line for line in opts["summary"]))
+        self.assertTrue(any("Happ" in line and "INCY" in line for line in opts["summary"]))
         self.assertFalse(opts["shared_incy_awg"])
         self.assertNotIn("incy", json.loads(share.resolve(self.root, page, standalone=True)[1]))
         self.assertEqual(original, (self.root / hub.STORE).read_bytes())

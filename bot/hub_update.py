@@ -315,16 +315,21 @@ def legacy_release(tag):
 
 def switch_blocker(dest, tag):
     """Block downgrades that cannot read the active state or access policy."""
-    if (dest / ".state-v1").exists() and tuple(map(int, tag.removeprefix("v").split("."))) <= (1, 5, 1):
-        return "Этот релиз не поддерживает отдельный каталог данных AZ Hub."
-    if not legacy_release(tag):
+    version = tuple(map(int, tag.removeprefix("v").split(".")))
+    if version > (1, 5, 1):
         return ""
+    if (dest / ".state-v1").exists():
+        return "Этот релиз не поддерживает отдельный каталог данных AZ Hub."
     try:
         dest = state_dir(dest)
         registry = dest / "client-registry.json"
         if registry.is_symlink() or STATE.is_symlink() or (dest / "bot.env").is_symlink():
             raise ValueError
         groups = json.loads(registry.read_bytes())["groups"] if registry.exists() else {}
+        if any("connections" in group for group in groups.values()):
+            return "Релиз не поддерживает отдельные права подключений."
+        if not legacy_release(tag):
+            return ""
         for group in groups.values():
             if "disabled_modes" in group.get("access", {}):
                 return "Релиз не поддерживает раздельное отключение режимов доступа."

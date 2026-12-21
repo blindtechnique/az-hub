@@ -256,6 +256,10 @@ def exercise(tmp, ips, sessions, app_dns):
     print("Installed with empty iptables chains, rejected busy TCP 443, migrated to nft map", flush=True)
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
     run(ctl, "add", "alice", "--days", "1")
+    # These fixtures exercise all legacy mobile URLs and the generic subscription.
+    legacy_apps = "happ,v2rayng,singbox:on"
+    assert json.loads(run(ctl, "page-policy", "alice")) == {"apps": ["happ"], "json": False}
+    run(ctl, "page-policy", "alice", legacy_apps)
     run(ctl, "doctor", "--domain", "blocked.test", "--probe-port", "8080")
     invocation = Path("/tmp/vl-units/invocation")
     invocation.write_text("f" * 32)
@@ -320,6 +324,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert get().split(b"\r\n\r\n", 1)[1] == original
     before_export = invocation.read_text()
     run(ctl, "add", "dual", "--days", "1", "--quota", "0.001")
+    run(ctl, "page-policy", "dual", legacy_apps)
     plain = json.loads(run(ctl, "export", "dual"))
     dual = json.loads(run(ctl, "export", "dual", "--xhttp"))
     urls = json.loads(run(ctl, "subscriptions", "dual", "--xhttp"))
@@ -571,6 +576,7 @@ def exercise(tmp, ips, sessions, app_dns):
                                 "WHERE name='Bob' GROUP BY mode"))
 
                     run(ctl, "add", "Bob", "--days", "1")
+                    run(ctl, "page-policy", "Bob", legacy_apps)
 
                     def bob():
                         return json.loads(run(ctl, "list", "--all"))["Bob"]
@@ -636,6 +642,7 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(other["az"], False)
                     assert first == json.loads(run(ctl, "export", "alice"))
                     run(ctl, "add", "temporary")
+                    run(ctl, "page-policy", "temporary", legacy_apps)
                     temp = json.loads(run(ctl, "export", "temporary"))
                     temp_key = urlsplit(temp["subscription"]).path.rsplit("/", 1)[1]
                     assert b"200 OK" in get(temp_key, "HEAD")

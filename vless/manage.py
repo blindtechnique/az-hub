@@ -1180,7 +1180,10 @@ def main(a):
                 user["device_binding"] = dict(nonce=secrets.token_hex(32))
         elif cmd == "add":
             p.require(all(a.name.lower() != n.lower() for n in c["users"]), "Имя уже занято")
-            c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c))
+            # Happ and INCY share one grant. Missing policy on older profiles
+            # keeps its historical meaning during reads, restores and rotations.
+            c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c),
+                                      page_apps=["happ"], page_json=False)
             if a.quota:
                 change_access(c, a.name, "quota", a.quota, int(time.time()))
         elif cmd in ("renew", "quota", "reset-quota", "transport", "page-policy"):

@@ -216,6 +216,79 @@ const appProfile={choices:[['happ','tcp','az',base+'legacy']],combined:[
   ['happ','all','vpn',base+'full', [['xhttp','vpn',hex(5)]]]
 ],amneziaFiles:{[hex(1)]:hex(11),[hex(2)]:hex(12),[hex(3)]:hex(13)}}
 const appCard={incy:hex(10),incyVless:true,bundles:[appProfile,{format:'awg',file:hex(15),mode:'az',routerWG:'3.1',keenetic:hex(23)}]}
+// An explicit card grant is independent of subscriptions, file access and router profiles.
+const mtSecret=hex(90).slice(-32)
+const mtLink='https://t.me/proxy?server=proxy.example.test&port=4443&secret=ee'+mtSecret+'746573742e6f7267'
+const mtPage={...appCard,client:'alex',mtproxy:{name:'alex',link:mtLink}}
+const mtCopies=[],mtPrefs=new Map()
+const mt=render(mtPage,undefined,'Android',mtPrefs,{clipboard:{writeText:async text=>mtCopies.push(text)}})
+assert.equal(mt.mtproxy.hidden,false)
+assert.equal(mt.mtOpen.href,mtLink)
+assert.equal(mt.incyUrl.value,base+hex(10))
+assert.notEqual(mt.url.value,mtLink)
+assert.equal(mt.bundle.children.length,2)
+assert.equal(mt.mtCode.src,undefined)
+await mt.mtCopy.onclick()
+assert.deepEqual(mtCopies,[mtLink])
+assert.equal(mt.mtStatus.textContent,'Ссылка скопирована')
+mt.mtToggle.onclick()
+assert.equal(mt.mtQR.hidden,false)
+assert.equal(mt.mtToggle['aria-expanded'],'true')
+assert.equal(mt.observed.at(-1),mtLink)
+mt.bundle.value='1'
+mt.bundle.onchange()
+assert.equal(mt.mtOpen.href,mtLink)
+assert.equal(mt.mtCode.src,undefined)
+assert.equal(mt.mtStatus.textContent,'')
+mt.language.onclick()
+assert.equal(mt.mtCode.alt,'Telegram proxy QR code')
+assert.equal(mt.mtCopy.textContent,'Copy link')
+for(const device of ['Windows','Linux','macOS','iOS','Android']){
+  mt.device.value=device
+  mt.device.onchange()
+  assert.equal(mt.mtproxy.hidden,false)
+  assert.equal(mt.mtOpen.href,mtLink)
+}
+mt.mtToggle.onclick()
+mt.mtproxy.open=true
+mt.device.value='router'
+mt.device.onchange()
+assert.equal(mt.mtproxy.hidden,true)
+assert.equal(mt.mtproxy.open,false)
+assert.equal(mt.mtOpen.href,undefined)
+assert.equal(mt.mtUrl.value,'')
+assert.equal(mt.mtCode.src,undefined)
+assert.equal(mt.mtCopy.onclick,null)
+assert.equal(mt.mtToggle.onclick,null)
+assert.ok(![...mtPrefs.values()].includes(mtLink))
+mt.device.value='Android'
+mt.device.onchange()
+assert.equal(mt.mtOpen.href,mtLink)
+assert.equal(mt.mtQR.hidden,true)
+const mtOnly=link=>({...mtPage,bundles:[vless],incy:null,mtproxy:{name:'alex',link}})
+for(const link of ['https://t.me/proxy?server=2001:db8::1&port=443&secret=dd'+mtSecret,
+                   'https://t.me/proxy?server=192.0.2.1&port=65535&secret='+mtSecret]){
+  const manual=render(mtOnly(link))
+  assert.equal(manual.mtOpen.href,link)
+  await manual.mtCopy.onclick()
+  assert.equal(manual.mtManual.hidden,false)
+  assert.equal(manual.mtUrl.selected,true)
+  assert.equal(manual.mtUrl.value,link)
+  manual.mtToggle.onclick()
+  assert.equal(manual.observed.at(-1),link)
+}
+assert.equal(legacy.mtproxy.hidden,true)
+for(const invalid of [appCard,{...mtPage,bundles:[]},{...mtPage,client:'bob'},
+      {...mtPage,account:{until:1}},{...vless,client:'alex',mtproxy:mtPage.mtproxy},
+      ...[null,{},'javascript:alert(1)',mtLink.replace('t.me','t.me.evil.test'),mtLink+'&server=evil.test',
+          mtLink.replace('4443','0'),mtLink.replace('4443','65536'),mtLink.replace('proxy.example.test','bad::ip'),
+          mtLink.replace('ee'+mtSecret,'x'),mtLink+'#other'].map(mtOnly)]){
+  const hidden=render(invalid)
+  assert.equal(hidden.mtproxy.hidden,true)
+  assert.equal(hidden.mtOpen.href,undefined)
+  assert.equal(hidden.mtUrl.value,'')
+  assert.equal(hidden.mtToggle.onclick,null)
+}
 const appButton=(page,value)=>page.apps.children.find(button=>button.value===value)
 const settle=()=>new Promise(resolve=>setImmediate(resolve))
 // An AWG key-only grant cannot join INCY. The VLESS subscription remains

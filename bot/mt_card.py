@@ -74,7 +74,9 @@ def _rows(data: Payload, key: str, nonce: str, *, page: int | None = None,
         if "link" in actions:
             text += "\n\nСсылка и QR-код дают доступ к прокси. Отправьте их только этому клиенту."
             rows.append([button("🔗 Ссылка", "link", binding), button("📱 QR-код", "qr", binding)])
-        for command, label in (("disable", "⏸ Приостановить доступ"), ("enable", "▶️ Возобновить доступ"),
+        for command, label in (("page-on", "⬜ На странице подключения"), ("page-off", "✅ На странице подключения"),
+                               ("menu-on", "⬜ В меню клиента"), ("menu-off", "✅ В меню клиента"),
+                               ("disable", "⏸ Приостановить доступ"), ("enable", "▶️ Возобновить доступ"),
                                ("unbind", "Отвязать от карточки"), ("delete", "Удалить пользователя")):
             if command in actions:
                 rows.append([button(label, command, binding)])

@@ -1,4 +1,5 @@
 """Use the production dispatcher, pinned aiogram and root worker, no Telegram calls."""
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -23,10 +24,12 @@ import az_bot_limits
 import az_bot_profiles
 import az_bot_requests
 import az_clients as hub
+import az_mt_delivery
 import az_console
 import bot_admins
 import bot_jobs
 import client_portal
+import client_downloads
 import client_hwid
 import test_client_hwid
 import client_requests
@@ -131,7 +134,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(path.endswith("/admin.sock"))
             if uid not in app.ADMINS:
                 self.assertIn(op, ("tg-claim", "tg-mine", "tg-card", "tg-page", "tg-files", "tg-file",
-                                   "tg-devices", "tg-hwid-cancel",
+                                   "tg-devices", "tg-hwid-cancel", "tg-mt",
                                    "tg-rq-menu", "tg-rq-submit", "tg-rq-cancel", "tg-rq-result"))
             if revoked and op == "tg-card":
                 revoked = False
@@ -150,7 +153,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(username="same_name")
             if method.__api_method__ == "answerCallbackQuery":
                 return True
-            self.assertIn(method.__api_method__, ("editMessageText", "sendMessage", "sendDocument"))
+            self.assertIn(method.__api_method__, ("editMessageText", "sendMessage", "sendDocument", "sendPhoto"))
             if method.reply_markup:
                 for value in buttons(method).values():
                     self.assertLessEqual(len(value.encode()), 64)
@@ -435,6 +438,36 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Запросить доступ", buttons(free))
         self.assertEqual(app.ADMINS, {42, 43, 44})
         self.assertEqual(env.read_bytes(), original)
+
+        # A personal proxy is independent of page and file permissions. Revoke
+        # it while the QR is being created, before the middleware's final read.
+        from vless_delivery import qr_png
+        label = "✈️ Прокси для Telegram"
+        link = "https://t.me/proxy?server=example.org&port=4443&secret=" + "a" * 32
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 4, time=time.time)
+        with patch.object(client_portal, "time", clock), \
+                patch.object(az_mt_delivery, "shared", return_value="b" * 16) as share, \
+                patch.object(az_mt_delivery, "deliver", return_value=dict(link=link)):
+            mine = await click(77, await feed(77, "/my"), "boris")
+            button = buttons(mine)[label]
+            self.assertNotIn(link, str(mine))
+            self.assertNotIn("🔗 Страница подключения", buttons(mine))
+            self.assertIsNone(await feed(77, callback=button, kind="group"))
+            self.assertIsNone(await feed(77, callback=button, forwarded=True))
+            self.assertEqual((await feed(72, callback=button)).text, client_portal.UNAVAILABLE)
+            photo = await click(77, mine, label)
+            self.assertEqual(photo.chat_id, 77)
+            self.assertTrue(photo.protect_content)
+            self.assertIn("boris", photo.caption)
+            self.assertIn(link, unescape(photo.caption))
+            self.assertEqual(photo.photo.data, qr_png(link))
+            self.assertFalse(client_downloads.matches_proxy(photo, dict(name="other", link=link)))
+            self.assertFalse(client_downloads.matches_proxy(photo, dict(name="boris", link=link[:-1]+"f")))
+            with self.assertRaises(bot_admins.Revoked):
+                await bot(photo)
+            share.side_effect = ("b" * 16, "")
+            self.assertEqual((await click(77, mine, label)).text, client_portal.UNAVAILABLE)
+            self.assertEqual(sum(m.__api_method__ == "sendPhoto" for m in sent), 1)
 
         # A fresh host, with an existing valid connection page and a dual-role user.
         fixture = test_hub_share.Grants()

@@ -11,7 +11,7 @@ import time
 
 from bot_keyboard import back, kb
 from message_format import heading
-from client_card import access_reason, deletion_date
+from client_card import access_hold, deletion_date
 import client_devices
 
 
@@ -36,6 +36,8 @@ class CreationFlow:
     isolated: bool = False
 
     async def menu(self, c, state, op, key, arg, data):
+        if op == "new" and key and arg == "matrix":
+            return await self.attach_menu(c, state, key, from_matrix=True)
         if op == "dissue":
             if not arg:
                 raise ValueError("Откройте список устройств заново")
@@ -183,24 +185,35 @@ class CreationFlow:
         return await render(title+text,rows+[back(start)])
 
 
-    async def attach_menu(self, c, state, key, step="", pending=None, device=""):
+    async def attach_menu(self, c, state, key, step="", pending=None, device="", *, connection="", from_matrix=False):
         """The user selects a protocol in a card. Never infer ownership from a name alone."""
         data = await self.call("list")
         card = next((i for i in data["clients"] if i["id"] == key), None)
         if not card or card["missing"]:
             raise ValueError("Проверьте отсутствующие профили в карточке.")
-        if access_reason(card.get("access", {}), time.time()) or (card.get("budget",{}).get("exhausted") and not card["budget"].get("slowed")):
+        if access_hold(card, time.time()):
             raise ValueError("Сначала возобновите доступ в карточке.")
         names = [n for n in card["names"] if self.name_re.fullmatch(n)]
-        nav = back("hub:protocols:" + key)
+        nav = back(("hub:matrix:" if connection or from_matrix else "hub:protocols:") + key)
         if not names and not (device or step):
             return await self.show(c, "У клиента нет подходящего имени для нового профиля.", kb([nav]))
         choice = {}
+        if from_matrix:
+            choice["from_matrix"] = True
+        if connection:
+            proto, _, mode = connection.partition(".")
+            service = {"wg": "vanilla", "openvpn": "ovpn", "vless": "vless"}.get(proto)
+            if service is None:
+                suffix = {"awg2": "", "awg3": "3", "awg31": "31"}[proto]
+                service = {"az": "antizapret", "vpn": "vpn"}[mode] + suffix
+            choice.update(service=service, connection=connection)
         if step:
             if (not pending or pending["key"] != key or pending["revision"] != card["revision"]
                     or not 0 <= time.time() - pending["time"] <= 120 or step not in pending["actions"]):
                 return await self.show(c, "Выбор устарел. Откройте карточку заново.", kb([nav]))
             choice = pending["actions"][step].copy()
+            if choice.get("connection") or choice.get("from_matrix"):
+                nav = back("hub:matrix:" + key)
         nonce = secrets.token_hex(5)
         actions = {}
         rows = []
@@ -243,6 +256,8 @@ class CreationFlow:
             return await self.show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
         else:
             text = heading("👤", display, installed[svc]) + "\n\n"
+            if choice.get("connection") and svc in ("vanilla", "ovpn", "vless"):
+                text += "Этот профиль создаётся сразу для двух режимов. Проверьте права в «Подключениях».\n"
             presets = {"default": "Стандартный", **self.presets}
             needs_preset = svc in self.services and not (svc.endswith("3") and (await asyncio.to_thread(self.version)) == "3.0")
             durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
@@ -301,7 +316,8 @@ class CreationFlow:
                     text += "\n⚠️ Без продления новый профиль также будет удалён " + deletion_date(card["delete_at"])
                 option("✅ Добавить", confirm=plan["confirm"])
         if step:
-            rows.append(nav if device else back("hub:new:" + key))
+            rows.append(nav if device or choice.get("connection") else back(
+                "hub:new:" + key + (":matrix" if choice.get("from_matrix") else "")))
             rows.append([("К карточке", "hub:card:" + key)])
         else:
             rows.append(nav)

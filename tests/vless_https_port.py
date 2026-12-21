@@ -63,6 +63,11 @@ def lifecycle(tmp, install, args, ctl, run, fails, sessions, tcp):
             return json.loads(run(ctl, "subscriptions", "secure", *flags))
         old = links()["happ"]
         page = links("--page", "az")["page"]
+        assert json.loads(run(ctl, "page-policy", "secure")) == {"apps": ["happ"], "json": False}
+        assert not json.loads(m.FEED.read_bytes())["pages"]["/" + page.rsplit("/", 1)[1]]["files"]
+        # Exercise HTTPS file downloads with an explicit grant, keeping both URLs.
+        run(ctl, "page-policy", "secure", "happ,v2rayng:on")
+        assert links()["happ"] == old and links("--page", "az")["page"] == page
         html = run("curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "5",
                    "--resolve", f"{host}:19443:127.0.0.1", page)
         assert old in html and "qrLibrary" in html and "/*@PAGE@*/" not in html

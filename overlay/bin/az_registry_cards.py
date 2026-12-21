@@ -4,6 +4,7 @@ import json
 import secrets
 
 import az_identity
+import az_connections
 from az_identity import Record
 from az_registry_inventory import fingerprint
 from az_registry_store import quota_module, speed_module
@@ -25,14 +26,11 @@ def effective(group: Record) -> Record | None:
     return rule
 
 
-def profile_modes(row: Record) -> tuple[str, ...]:
-    """Mode names are independent of protocol and interface names."""
-    origin, _, tunnel = row["source"].partition("/")
-    if origin in ("vless", "openvpn"):
-        return ("az", "vpn")
-    if tunnel in ("antizapret", "vpn"):
-        return ("az" if tunnel == "antizapret" else "vpn",)
-    raise ValueError("Нет обработчика режимов для " + origin)
+profile_modes = az_connections.profile_modes
+
+
+def profile_access(group: Record, row: Record | str) -> Record | None:
+    return az_connections.project(group, row, effective(group))
 
 
 def closed(group: Record, now: float | None = None) -> bool:
@@ -100,6 +98,8 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
         meta = groups.get(key, {})
         if "access" in meta:
             card["access"] = meta["access"]
+        if "connections" in meta:
+            card["connection_rules"] = meta["connections"]
         if meta.get("temporary"):
             card["temporary"] = True
             card["delete_at"] = meta["access"]["until"] + 3*86400
@@ -154,6 +154,7 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
         refs = groups[key]["refs"]
     note = card["description"]
     target = None
+    connections = az_connections.overrides(card)
     public: list[str] = []
     if op == "describe":
         note = arg.strip()
@@ -175,6 +176,8 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
             raise ValueError("Откройте временную карточку первой или сначала отключите автоудаление")
         if card.get("access") != target.get("access") and not (card.get("temporary") and not target.get("access")):
             raise ValueError("Перед объединением задайте обеим карточкам одинаковую дату и состояние паузы")
+        if connections or target.get("connection_rules"):
+            connections = az_connections.merged(card, target)
         refs += [r["ref"] for r in target["profiles"]]
         note = "\n".join(dict.fromkeys(x for x in (note, target["description"]) if x))
         if len(note) > 400:
@@ -187,7 +190,7 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
         raise ValueError("Неизвестное действие")
     if op == "forget" and not card["missing"]:
         raise ValueError("Отсутствующих профилей больше нет. Обновите карточку")
-    if op == "forget" and card.get("access"):
+    if op == "forget" and (card.get("access") or connections):
         raise ValueError("Нельзя отвязать отсутствующие профили с общим ограничением")
     owners = [x for x in (card, target) if x and (x.get("devices") or x.get("device_limit"))]
     if len(owners) > 1:
@@ -242,11 +245,18 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
         policy["temporary"] = True
     if op == "detach":
         separated = dict(az_identity.issued([arg]), **policy)
+        if connections:
+            own = az_connections.scoped(connections, [r for r in card["profiles"] if r["ref"] == arg])
+            if own:
+                separated["connections"] = own
+            connections = az_connections.scoped(connections, [r for r in card["profiles"] if r["ref"] != arg])
         if arg in delivery:
             separated["wg_delivery"] = {arg: delivery.pop(arg)}
         if plan.get("pause_detached"):
             separated["access"] = dict(policy.get("access", {"until":0}), paused=True)
         groups[secrets.token_hex(10)] = separated
+    if connections:
+        policy["connections"] = connections
     if owner_budget or other_budget:
         q = dict(owner_budget if owner_budget.get("limit") else other_budget or owner_budget)
         if target:

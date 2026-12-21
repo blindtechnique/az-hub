@@ -608,14 +608,17 @@ class Inventory(unittest.TestCase):
             await click(buttons["➡️"])
             self.assertEqual(buttons["office12"], "hub:card:" + key)
             await click(buttons["office12"])
-            await click(buttons["🔐 Режимы доступа"])
-            await click(buttons["Отключить полный VPN"])
+            self.assertNotIn("🔐 Режимы доступа", buttons)
+            await click(buttons["🔌 Подключения"])
+            await click(buttons["✅ WG / 1.5 · АЗ"])
+            await click(buttons["Проверить изменения · 1"])
             await click(buttons["⬅️ Назад"])
-            self.assertNotIn("access",self.call("show",key))
-            await click(buttons["Отключить полный VPN"])
+            self.assertNotIn("connection_rules", self.call("show", key))
+            await click(buttons["Проверить изменения · 1"])
             await click(buttons["Подтвердить в течение 2 минут"])
-            self.assertEqual(self.call("show",key)["access"]["disabled_modes"],["vpn"])
-            await click(buttons["Включить полный VPN"])
+            self.assertEqual(self.call("show", key)["connection_rules"], {"wg": {"az": False}})
+            await click(buttons["⏸ WG / 1.5 · АЗ"])
+            await click(buttons["Проверить изменения · 1"])
             await click(buttons["Подтвердить в течение 2 минут"])
             await click(buttons["⬅️ Назад"])
             for label, custom, value in (("📅 Доступ и срок", "Другой срок или дата", "31.12.2090"),
@@ -1024,6 +1027,7 @@ class Inventory(unittest.TestCase):
         card = dict(self.call("show",key), profiles=profiles, names=["alex"], name="alex", mode_access=True,
                     devices={"d": {"label":"Phone", "refs":["8"*32]}}, access={"until": end, "disabled_modes":["vpn"]},
                     delete_at=end+259200)
+        card.pop("connections", None)  # Legacy reader without a per-protocol projection.
         current = card_actions(card, page_available=True)
         future = card_actions(card, page_available=True, speed_action="speed:demo")
         self.assertEqual(len(current),len(future))

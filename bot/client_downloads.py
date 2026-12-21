@@ -1,11 +1,12 @@
-"""Client file delivery and the administrator's post-approval choice."""
+"""Private file and proxy delivery and the administrator's post-approval choice."""
+import asyncio
 from base64 import b64decode
 from html import escape
 import re
 import secrets
 import time
 
-from aiogram.methods import SendDocument
+from aiogram.methods import SendDocument, SendPhoto
 from aiogram.types import BufferedInputFile
 
 import bot_admins
@@ -24,6 +25,23 @@ def matches(method, current):
             and method.caption == caption(current) and not method.reply_markup)
 
 
+def _proxy(data):
+    from mt_card import _url
+    from vless_delivery import qr_png
+    link = _url(data["link"])
+    title = "✈️ <b>Прокси для Telegram</b> · " + escape(data["name"][:200])
+    return (qr_png(link), title + f'\n\n<a href="{escape(link)}">Подключить прокси</a>'
+            + "\n\nНе передавайте ссылку и QR-код другим людям.")
+
+
+def matches_proxy(method, current):
+    png, text = _proxy(current)
+    return (method.protect_content is True and not method.reply_markup and method.parse_mode == "HTML"
+            and not method.caption_entities and method.caption == text
+            and isinstance(method.photo, BufferedInputFile) and method.photo.data == png
+            and method.photo.filename == "mtproxyl.png")
+
+
 async def client(bot, uid, action, message_id):
     if match := re.fullmatch(r"mine:files:([0-9a-f]{20}):([0-9]{1,5})", action):
         handle = match[1]
@@ -35,14 +53,19 @@ async def client(bot, uid, action, message_id):
             title = "Сейчас нет доступных файлов."
         return await portal._reply_to(bot, uid, title, rows + nav + [back("mine:card:" + handle)],
                                       message_id=message_id, proof=("files", handle, data["stamp"]))
-    match = re.fullmatch(r"mine:file:([0-9a-f]{20}):([0-9a-f]{20})", action)
+    match = re.fullmatch(r"mine:(file|mt):([0-9a-f]{20}):([0-9a-f]{20})", action)
     if not match:
         raise ValueError
-    handle, fid = match.groups()
-    data = await portal._read(bot, uid, "file", handle, fid)
-    file = BufferedInputFile(b64decode(data["content"], validate=True), filename=data["filename"])
-    method = SendDocument(chat_id=uid, document=file, caption=caption(data), parse_mode="HTML")
-    token = portal._reply.set((method, uid, ("file", handle, data["stamp"], fid)))
+    op, handle, fid = match.groups()
+    data = await portal._read(bot, uid, op, handle, fid)
+    if op == "mt":
+        png, text = await asyncio.to_thread(_proxy, data)
+        method = SendPhoto(chat_id=uid, photo=BufferedInputFile(png, filename="mtproxyl.png"),
+                           caption=text, parse_mode="HTML", protect_content=True)
+    else:
+        file = BufferedInputFile(b64decode(data["content"], validate=True), filename=data["filename"])
+        method = SendDocument(chat_id=uid, document=file, caption=caption(data), parse_mode="HTML")
+    token = portal._reply.set((method, uid, (op, handle, data["stamp"], fid)))
     try:
         await bot(method)
     finally:
@@ -77,6 +100,10 @@ def picker(info, draft):
              + f"\nTelegram ID · <code>{info['uid']}</code>\n\n")
     options = info["options"]
     rows = []
+    if draft.get("check_apps"):
+        title += ("Для нового подключения нет доступного файла. Проверьте срок и разрешения "
+                  "на скачивание в «Приложениях». Можно выдать страницу без файлов в чате.\n\n")
+        rows.append([("📱 Приложения", "hub:apps:" + key + ":card")])
     if options:
         title += "Отметьте файлы, которые клиент сможет скачать прямо в чате."
         if any(s.endswith("(.json)") for s in options.values()):
@@ -85,7 +112,7 @@ def picker(info, draft):
         for code, label in items:
             rows.append([(("✅ " if code in selected else "⬜ ") + label, f"give:toggle:{nonce}:{code}")])
         rows.extend(nav)
-    else:
+    elif not draft.get("check_apps"):
         title += "Нет доступных файлов. Проверьте ограничения профиля и срок доступа."
     if info["stored"]:
         title += "\n\nЗапрет новой выдачи сохранит уже скачанные ключи и действующие ссылки."
@@ -123,11 +150,14 @@ async def admin(c, state, action, panel, sharing):
             if mode == "page":
                 await state.update_data(page_offer=offer)
                 return await sharing.menu(c, state, {"suggested": suggested}, "choose", key, "")
-            selected = set(info["selected"]) | (set(suggested) & info["options"].keys())
+            available = set(suggested) & info["options"].keys()
+            selected = set(info["selected"]) | available
             draft = dict(actor=actor, key=key, revision=info["revision"], selected=sorted(selected), page=0)
             if offer:
                 await state.update_data(offer=offer)
                 draft["rid"] = offer["rid"]
+                if suggested and not available and offer["issued"][1] != "ovpn":
+                    draft["check_apps"] = True
         else:
             match = re.fullmatch(r"give:(save|clear|toggle|more):([0-9a-f]{16})(?::([0-9a-f]{20}|[0-9]{1,5}))?", action)
             draft = context.get("grant_draft")

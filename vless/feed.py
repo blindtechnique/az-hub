@@ -332,7 +332,7 @@ class Feed(Response):
         root = Path(__file__).resolve().parent
         nonce = secrets.token_hex(16)
         public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files",
-                                       "combined", "bundles", "account", "incy", "incyVless", "amneziaFiles") if k in page}
+                                       "combined", "bundles", "account", "incy", "incyVless", "amneziaFiles", "mtproxy") if k in page}
         bindings = self.server.get("_bindings", {})
         if bindings and any("/" + urlsplit(row[3]).path.split("/")[-1] in bindings
                             for rows in ("choices", "combined") for row in page.get(rows, []) if row[0] == "happ"):

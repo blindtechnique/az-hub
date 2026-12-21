@@ -63,25 +63,29 @@ async def authorized(bot, method):
     if scope is None or scope[0] is not method:
         return False
     _, uid, proof = scope
-    document = method.__api_method__ == "sendDocument"
-    if method.chat_id != uid or method.__api_method__ not in ("sendMessage", "editMessageText", "sendDocument"):
+    attachment = {"sendDocument": "file", "sendPhoto": "mt"}.get(method.__api_method__)
+    if method.chat_id != uid or (not attachment and method.__api_method__ not in ("sendMessage", "editMessageText")):
         raise bot_admins.Revoked()
     if proof is not None:
         op, key, stamp, *args = proof
-        if document:
-            if op != "file" or len(args) != 1:
+        if attachment:
+            if op != attachment or len(args) != 1:
                 raise bot_admins.Revoked()
         elif op not in ("mine", "card", "devices", "page", "files", "rq-menu", "rq-result") or args:
             raise bot_admins.Revoked()
         current = await _read(bot, uid, op, key, *args)
-        if document:
+        if op == "file":
             from client_downloads import matches
             if not matches(method, current):
+                raise bot_admins.Revoked()
+        if op == "mt":
+            from client_downloads import matches_proxy
+            if not await asyncio.to_thread(matches_proxy, method, current):
                 raise bot_admins.Revoked()
         if not stamp or current.get("stamp") != stamp or not bot_jobs.current_visit():
             raise bot_admins.Revoked()
     else:
-        if document or method.text not in (UNAVAILABLE, EMPTY, LINKED, BUSY, _pending(uid)):
+        if attachment or method.text not in (UNAVAILABLE, EMPTY, LINKED, BUSY, _pending(uid)):
             raise bot_admins.Revoked()
         if method.reply_markup and method.reply_markup != kb([back("mine:list:0")]):
             raise bot_admins.Revoked()
@@ -125,7 +129,8 @@ def _card(data, view, index):
     for profile in data["profiles"]:
         reason, date, limit = card_access(profile, now)
         for mode in profile["modes"]:
-            status = hold or reason or ("режим выключен" if mode in data["disabled"] else "")
+            disabled = profile.get("disabled_modes", data["disabled"])
+            status = hold or reason or ("режим выключен" if mode in disabled else "")
             states.append(status)
             label = profile["label"]
             if len(profile["modes"]) > 1:
@@ -161,6 +166,8 @@ def _card(data, view, index):
         rows.append([("🔗 Страница подключения", "mine:page:" + handle)])
     if data.get("downloads"):
         rows.append([("📥 Скачать конфиги", "mine:files:" + handle + ":0")])
+    if data.get("mtproxy"):
+        rows.append([("✈️ Прокси для Telegram", f"mine:mt:{handle}:{data['mtproxy']}")])
     rows.append([("📝 Заявки", "mine:q:m:" + handle)])
     rows.append([("🔄 Обновить", "mine:card:" + handle), ("👤 Мой доступ", "mine:list:0")])
     return "\n".join(lines), rows
@@ -170,7 +177,7 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name=""):
     if action.startswith(("mine:devices:", "mine:h:")):
         import client_hwid
         return await client_hwid.client(bot, uid, action, message_id)
-    if action.startswith(("mine:file:", "mine:files:")):
+    if action.startswith(("mine:file:", "mine:files:", "mine:mt:")):
         import client_downloads
         return await client_downloads.client(bot, uid, action, message_id)
     if action.startswith("mine:q:"):
@@ -337,7 +344,9 @@ async def admin_card(c, key, arg, panel):
     if not panel.private_admin(c):
         return
     base = "hub:tg:" + key
-    to_card = back("hub:card:" + key)
+    to_card = back(("hub:give:" if arg == "give" else "hub:card:") + key)
+    if arg == "give":
+        arg = ""
     action, _, revision = arg.partition(":")
     if action == "invite":
         try:

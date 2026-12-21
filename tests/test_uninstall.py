@@ -195,6 +195,12 @@ class Uninstall(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "штатного клиента"):
                     u.inventory(self.root)
             groups["card"]["access"] = {}
+            groups["card"]["connections"] = {"wg": {"az": False}}
+            with self.assertRaises(ValueError):
+                u.inventory(self.root)
+            groups["card"]["connections"] = {"vless": {"az": False}}
+            self.assertTrue(u.inventory(self.root)["stock"])
+            groups["card"].pop("connections")
             groups["card"]["budget"] = dict(used=10, limit=10)
             with patch.object(u.clients, "exhausted", return_value=True), self.assertRaises(ValueError):
                 u.inventory(self.root)

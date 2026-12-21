@@ -1,4 +1,4 @@
-"""Reversible card-wide restrictions. No protocol keys or stock units are edited."""
+"""Reversible card and connection restrictions. No keys or stock units are edited."""
 import datetime as dt
 import fcntl
 import hashlib
@@ -14,6 +14,7 @@ import tempfile
 import time
 
 import az_clients as registry
+import az_connections
 
 UTC = dt.timezone.utc
 UNIT = "az-hub-access"
@@ -68,17 +69,24 @@ def change(root, groups, card, action, confirm, now=None):
     duration = re.fullmatch(r"\+?([0-9]{1,5})([mh]?)", action)
     stamp = now
     toggle = re.fullmatch(r"mode-(az|vpn)-(on|off)", action)
-    if toggle:
+    connections = card.get("connection_rules", {})
+    changes = []
+    if original.startswith("matrix:"):
+        connections, changes = az_connections.edit(card, original)
+    elif toggle:
         if temporary and original.startswith("temporary:"):
             raise ValueError("Укажите срок временной карточки")
         mode, state = toggle.groups()
         disabled = set(rule.get("disabled_modes", []))
-        if (mode in disabled) == (state == "off"):
+        if (mode in disabled) == (state == "off") and not any(mode in row for row in connections.values()):
             raise ValueError("Режим уже изменён. Обновите карточку.")
+        # Explicit legacy CLI bulk operations also clear exceptions for this column.
+        connections = {p: {k: v for k, v in row.items() if k != mode}
+                       for p, row in connections.items() if row.keys() - {mode}}
         if state == "off":
             disabled.add(mode)
         else:
-            disabled.remove(mode)
+            disabled.discard(mode)
         if disabled:
             rule["disabled_modes"] = sorted(disabled)
         else:
@@ -114,14 +122,24 @@ def change(root, groups, card, action, confirm, now=None):
     if duration:
         token = str(stamp) + "." + token
     if not confirm:
-        return dict(confirm=token, access=rule,
+        plan = dict(confirm=token, access=rule,
                     selective_disconnect=any(r["source"] == "vless" for r in card["profiles"]) and selective_disconnect(root),
                     delete_at=rule["until"]+3*86400 if temporary else None, profiles=card["profiles"], missing=card["missing"],
                     warnings=warnings(root, card), closed=registry.closed(dict(access=rule,budget=card.get("budget",{})), now))
+        if changes:
+            plan["changes"] = changes
+        if toggle and connections != card.get("connection_rules", {}):
+            plan["warnings"].append("Общая команда заменит индивидуальные настройки столбца "
+                                    + az_connections.MODES[toggle[1]] + " для всех протоколов.")
+        return plan
     if not confirm.isascii() or not secrets.compare_digest(confirm, token):
         raise ValueError("Карточка изменилась. Повторите действие.")
     ensure_timer(root)
     group = groups.setdefault(key, dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    if connections:
+        group["connections"] = connections
+    else:
+        group.pop("connections", None)
     if temporary:
         group["temporary"] = True
     else:
@@ -492,14 +510,24 @@ def check_vless(root, policies):
             raise AwaitingXray("Ожидается синхронизация VLESS")
 
 
+def tracked_policy(group):
+    return bool(registry.effective(group) or group.get("connections") or group.get("budget", {}).get("limit"))
+
+
+def policy_revision(group, now=None):
+    fields = (registry.effective(group), group.get("refs"), registry.closed(group, now))
+    if group.get("connections"):
+        return registry.fingerprint(*fields, group["connections"])
+    return registry.fingerprint(*fields)
+
+
 def status(path, key):
     try:
         report = json.loads((path.parent/"access-status.json").read_bytes())
         group = registry.load(path).get(key, {})
-        rule = registry.effective(group)
-        if not rule and not group.get("budget",{}).get("limit") and key not in report["cards"] and key not in report.get("pending", []):
+        if not tracked_policy(group) and key not in report["cards"] and key not in report.get("pending", []):
             return {}
-        expected = registry.fingerprint(rule, group.get("refs"), registry.closed(group))
+        expected = policy_revision(group)
         if report["errors"]:
             return dict(access_warning=" · ".join(report["errors"])[:350])
         if report.get("waiting_since") is not None:
@@ -555,7 +583,7 @@ def doctor(root, now, command=subprocess.run):
         if not isinstance(report, dict):
             raise ValueError()
         if not any(report.get(k) for k in ("cards", "pending", "errors", "managed")):
-            if not any(registry.effective(g) or g.get("budget", {}).get("limit")
+            if not any(tracked_policy(g)
                        for g in registry.load(path).values()):
                 return None
         timer = command(["systemctl", "is-active", "--quiet", UNIT + ".timer"],
@@ -600,9 +628,9 @@ def sync(root, command=run):
         if not path.exists() and old.get("managed"):
             raise ValueError("Реестр недоступен. Сохраняю ранее применённые запреты")
         now = int(time.time())
-        active = {k:dict(g,access=registry.effective(g)) for k,g in groups.items() if registry.effective(g) or g.get("budget",{}).get("limit")}
-        cards = {k:registry.fingerprint(g["access"], g["refs"], registry.closed(g, now)) for k,g in active.items()}
-        policies = {r:g["access"] for g in active.values() for r in g["refs"]}
+        active = {k:g for k,g in groups.items() if tracked_policy(g)}
+        cards = {k:policy_revision(g, now) for k,g in active.items()}
+        owners = {r:g for g in active.values() for r in g["refs"]}
         blocked = {r for g in active.values() if registry.closed(g, now) for r in g["refs"]}
         previous = set(old.get("managed", []))
         if root != Path("/") and command is run:
@@ -614,11 +642,12 @@ def sync(root, command=run):
         interfaces = {}
         inventory = registry.inspect(root, interfaces=interfaces)
         rows = inventory["records"]
+        policies = {r["ref"]:registry.profile_access(owners[r["ref"]], r) for r in rows if r["ref"] in owners}
         kinds = {("openvpn" if r["source"] == "openvpn" else "vless" if r["source"] == "vless" else "wg")
                  for r in rows if r["ref"] in policies}
         errors = list(meter_errors)
         in_progress = {r for g in active.values() if g.get("deleting") for r in g["refs"]}
-        if policies.keys() - in_progress - {r["ref"] for r in rows}:
+        if owners.keys() - in_progress - policies.keys():
             errors.append("Не все профили найдены")
         managed = sorted(previous | kinds)
         removed = (set(old.get("cards", {})) | set(old.get("pending", []))) - set(cards)

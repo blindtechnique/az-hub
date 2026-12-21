@@ -197,20 +197,21 @@ def register(
     check_pair(rows, svc)
     require(all(owner not in groups and len(view[owner]["profiles"]) == 1 for owner, _ in rows))
     require(svc in STOCK or receipt == rows[0][1]["ref"])
+    issued = [row for _, row in rows]
     if op == "profile-attach":
         hub.attach(groups, view, key, json.dumps([name, svc]), digest)
     else:
         key = rows[0][0]
         # check_pair verified both stock WG modes. All rows are fresh and unowned.
-        groups[key] = az_identity.issued([row["ref"] for _, row in rows])
+        groups[key] = az_identity.issued([row["ref"] for row in issued])
         if term:
             access = hub.access_module()
             card = hub.cards(inventory, groups)[key]
             plan = access.change(root, groups, card, "temporary:" + term, "")
             access.change(root, groups, card, "temporary:" + term, plan["confirm"])
-    if key in groups:
-        hub.save(path, groups)
-    return key, [row for _, row in rows]
+    hub.set_initial_apps(root, groups[key], issued)
+    hub.save(path, groups)
+    return key, issued
 
 
 def unregister(root: Path, rows: list[tuple[str, Payload]]) -> str:

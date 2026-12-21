@@ -18,7 +18,8 @@ import safe_update as su
 import az_paths
 
 ar = su.archive
-UPGRADE_MODULES = (*az_paths.DOCTOR_MODULES, *az_paths.MTPROXYL_MODULES, "bot/mt_card.py")
+UPGRADE_MODULES = (*az_paths.DOCTOR_MODULES, *az_paths.MTPROXYL_MODULES, "bot/mt_card.py",
+                   "az_connections.py", "az_console_connections.py", "bot/client_connections.py")
 
 
 class Update(unittest.TestCase):

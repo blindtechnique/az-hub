@@ -95,14 +95,14 @@ def inventory(root):
         target.append((row["source"], row["name"], row["ref"]))
     for key, group in groups.items():
         modes = (group.get("access") or {}).get("disabled_modes", [])
-        if not (clients.closed(group) or modes or group.get("deleting")):
+        if not (clients.closed(group) or modes or group.get("connections") or group.get("deleting")):
             continue
         profiles = cards.get(key, {}).get("profiles", [])
         require(len(profiles) == len(group["refs"]), "Не все ограниченные профили найдены")
         for row in profiles:
             if row["source"].split("/")[0] in ("wg", "openvpn"):
                 require(not clients.closed(group) and not group.get("deleting") and
-                        not set(modes).intersection(clients.profile_modes(row)),
+                        not set(clients.disabled_modes(group, row)).intersection(clients.profile_modes(row)),
                         "Сначала решите вопрос блокировки штатного клиента " + row["name"])
     for directory in ("ccd", "ccd2"):
         for path in (root / "etc/openvpn/server" / directory).glob("*"):
@@ -357,7 +357,8 @@ class Plan:
         # A page-only install uses just a small subset of the shared helpers.
         if not (hub.awg or hub.v.exists() or hub.reg.exists() or (DEST / ".layer-rev").is_file()
                 or str(SYSTEM / "awg-bot.service") in self.files):
-            for name in ("az_paths.py", "az_identity.py", *az_paths.REGISTRY_MODULES, "az_clients.py", "az_access.py",
+            for name in ("az_paths.py", "az_identity.py", *az_paths.REGISTRY_MODULES, *az_paths.MT_DELIVERY_MODULES,
+                         "az_clients.py", "az_access.py",
                          "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
                          "az_share.py", "az_router.py"):
                 path = DEST / name

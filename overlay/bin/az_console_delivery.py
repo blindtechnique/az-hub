@@ -21,18 +21,27 @@ def enabled(root):
         return False
 
 
-def pick(title, entries, selected, submit, hint="", *, groups=()):
+def pick(title, entries, selected, submit, hint="", *, groups=(), recommended=None):
     """Local draft. Back discards all check marks."""
     pos = 1
     draft = set(selected)
     keys = list(entries)
     while True:
         rows = [("✓  " if k in draft else "·  ") + label for k, label in entries.items()]
-        pos = ui.choose(title, rows + [submit], hint, default=pos)
+        rows.append(submit)
+        details = hint
+        if recommended and draft != {recommended}:
+            rows.append("Рекомендуемые · " + entries[recommended])
+            details += "\nНабор «Рекомендуемые» снимет в черновике остальные отметки, включая скачивание."
+        pos = ui.choose(title, rows, details, default=pos)
         if not pos:
             return None
-        if pos > len(keys):
+        if pos == len(keys) + 1:
             return [k for k in keys if k in draft]
+        if recommended and pos == len(keys) + 2:
+            draft = {recommended}
+            pos = len(keys) + 1
+            continue
         key = keys[pos-1]
         if key in draft:
             draft.remove(key)
@@ -69,7 +78,19 @@ def page_summary(data):
     return "\n".join(lines)
 
 
-def applications(root, card, data):
+def applications(root, card):
+    # Never skip the actions for a previously issued link.
+    data = hub.request(root, "options", card["id"]) if card.get("shared") else {}
+    rows = [r for r in card["profiles"] if configurable(r)]
+    if len(rows) == 1 and not any(data.get(k) for k in ("enable_incy", "sync_apps", "restrict_apps")):
+        fresh(root, card)
+        return policy(root, card, rows[0])
+    application_list(root, card, data, from_card=True)
+    return ""
+
+
+def application_list(root, card, data, *, from_card=False):
+    back = "К карточке" if from_card else "К странице"
     note = ""
     while True:
         # A profile with every app disabled has no page options but must stay editable here.
@@ -77,33 +98,38 @@ def applications(root, card, data):
         choices = [profile_label(card, r) for r in rows]
         hint = ["Выберите профиль. Запреты действуют и на старые ссылки." if rows
                 else "Нет профилей с настройками приложений."]
-        selected = data.get("sync_selection") or grants(data)
+        current = grants(data) if data else []
+        selected = data.get("sync_selection") or current
         actions = []
+        if from_card and data.get("enable_incy") and current:
+            choices.append("Подключить INCY")
+            actions.append(":incy")
         if data.get("sync_apps") and selected:
             choices.append("Обновить права ссылки")
             actions.append(":both")
-            if not data.get("enable_incy"):
-                hint.append("Обновление откроет по ссылке все разрешённые приложения.")
+            hint.append("Обновление прав откроет по ссылке все разрешённые приложения.")
         for app in data.get("restrict_apps", ()):
             choices.append("AWG по ссылке · только " + APPS[app])
             actions.append(":only-" + app)
         if note:
             hint.append(note)
-        pos = ui.choose("Приложения · " + card["name"], choices, "\n".join(hint), "К странице")
+        pos = ui.choose("Приложения · " + card["name"], choices, "\n".join(hint), back)
         if not pos:
             return card, data
         if pos > len(rows):
             suffix = actions[pos-len(rows)-1]
-            note = publish(root, card, data, selected, ",".join(selected) + suffix, sync=True)
+            targets = current if suffix == ":incy" else selected
+            note = publish(root, card, data, targets, ",".join(targets) + suffix, sync=True)
         else:
             fresh(root, card)
             note = policy(root, card, rows[pos-1])
         if note:
             card = hub.request(root, "show", card["id"])
-            data = hub.request(root, "options", card["id"])
+            if data:
+                data = hub.request(root, "options", card["id"])
 
 
-def page(root, card):
+def page(root, card, *, back="К карточке"):
     from az_console_files import link
     key, name = card["id"], card["name"]
     data = hub.request(root, "options", key)
@@ -119,12 +145,12 @@ def page(root, card):
         preview = page_summary(data)
         if not data["options"]:
             preview += "\nСначала разрешите приложения в профилях и проверьте доступ."
-        pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, "К карточке")
+        pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, back)
         if not pos:
             return ""
         action = list(choices)[pos-1]
         if action == "apps" or (action == "edit" and not data["options"]):
-            card, data = applications(root, card, data)
+            card, data = application_list(root, card, data)
         elif action == "incy":
             result = publish(root, card, data, selected, ",".join(selected) + ":incy", sync=True)
             if result:
@@ -291,20 +317,34 @@ def policy(root, card, row):
     label = "Скачивание JSON" if vl else "Скачивание .conf и QR"
     entries = {k: APPS[k] for k in supported}
     entries["files"] = label
-    hint = "Права клиента по ссылке. Администратор сможет сохранить файлы отдельно."
+    recommended = None
+    hint = "Права клиента по ссылке и в /my. Администратор может сохранить файлы отдельно."
     if vl and state["hwid"]:
         hint += "\nПри HWID доступен только Happ без скачивания JSON."
+        if state.get("native_apps"):
+            hint += " AmneziaVPN недоступен."
     elif vl and state.get("native_apps"):
+        recommended = "happ"
         entries["happ"] = "Happ и INCY"
-        hint += "\nДля ключа AmneziaVPN нужны Happ и скачивание JSON."
+        missing = [key for key, ok in (("Happ", "happ" in current), ("«Скачивание JSON»", files)) if not ok]
+        hint += ("\nСейчас AmneziaVPN скрыт. Включите " + " и ".join(missing) + "." if missing else
+                 "\nСейчас AmneziaVPN доступен, пока включены Happ и скачивание JSON.")
     elif "awg" in supported:
         hint += "\nДля INCY нужны AmneziaWG и скачивание .conf."
-    selected = pick(name, entries, current + (["files"] if files else []), "Сохранить", hint)
+    if row["source"].partition("/")[0] in ("awg2", "awg3", "awg31") and "amnezia" in supported:
+        recommended = "amnezia"
+    saved = current + (["files"] if files else [])
+    hint += "\nСохранено · " + (", ".join(entries.get(k) or APPS[k] for k in current) or "нет")
+    hint += " · " + label + (" разрешено" if files else " запрещено")
+    if not vl and card.get("shared") and "published" in state:
+        hint += "\nПо действующей ссылке · " + names(state["published"])
+    title = name + " · " + row.get("label", "VLESS" if vl else "WG / AWG")
+    selected = pick(title, entries, saved, "Сохранить", hint, recommended=recommended)
     if selected is None:
         return ""
     download = "files" in selected
     apps = [k for k in selected if k != "files"]
-    if set(current) == set(apps) and files == download:
+    if set(current).intersection(supported) == set(apps) and files == download:
         return "Без изменений."
     arg = ",".join(apps) + (":on" if download else ":off")
     lines = ["Приложения · " + (", ".join(entries[k] for k in apps) or "нет"),
@@ -313,11 +353,15 @@ def policy(root, card, row):
         if not apps or (state["hwid"] and "happ" not in apps):
             raise ValueError("Оставьте Happ для HWID." if state["hwid"] else "Оставьте хотя бы одно приложение.")
         nonce = vless(root, "prepare", "page-policy", name, "0", arg)
-        if info(root, name)["page_policy"] != state["page_policy"]:
+        latest = info(root, name)
+        if any(latest.get(k) != state.get(k) for k in ("page_policy", "hwid", "native_apps")):
             raise ValueError("Права изменились. Откройте настройки заново.")
         fresh(root, card)
+        if state.get("native_apps"):
+            lines.append("AmneziaVPN · " + ("разрешён импорт по ключу" if download and "happ" in apps
+                                             and not state["hwid"] else "скрыт"))
         lines.append("Прежние ссылки на исключённые форматы перестанут работать.")
-        if not ui.approve(name, lines):
+        if not ui.approve(title, lines):
             return ""
         vless(root, "confirm", nonce, "0")
     else:
@@ -326,8 +370,10 @@ def policy(root, card, row):
         if not download:
             lines.append("Без .conf и QR возможен только импорт в AmneziaVPN.")
         lines.extend(["На текущей странице · " + names(plan["before"]), "После изменения · " + names(plan["after"])])
+        if card.get("shared"):
+            lines.append("Адрес страницы и ранее выданные ключи сохранятся.")
         if not apps or (not download and "amnezia" not in apps):
             lines.append("Этот профиль станет недоступен на странице.")
-        if not apply(root, card, "wg-policy", arg, name, lines, plan):
+        if not apply(root, card, "wg-policy", arg, title, lines, plan):
             return ""
     return "Права выдачи сохранены."

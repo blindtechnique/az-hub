@@ -46,8 +46,7 @@ def devices(root: Path, db: sqlite3.Connection, row: sqlite3.Row, epoch: str, ca
         latest = queue.execute(reports + " AND epoch=? ORDER BY rowid DESC LIMIT 1", scope).fetchone()
     items = {}
     now = time.time()
-    active = (not hub.closed(group, now) and not inventory["issues"] and not card["missing"]
-              and set(group.get("access", {}).get("disabled_modes", [])) != {"az", "vpn"})
+    active = not hub.closed(group, now) and not inventory["issues"] and not card["missing"]
     by_ref = {p["ref"]: p for p in card["profiles"]}
     for tag, did in tags(card, handle).items():
         device = card["devices"][did]
@@ -56,6 +55,7 @@ def devices(root: Path, db: sqlite3.Connection, row: sqlite3.Row, epoch: str, ca
         vl = matches[0] if len(matches) == 1 else {}
         status = vl.get("hwid", "")
         safe = bool(active and not device.get("pending") and status == "bound"
+                    and len(hub.disabled_modes(group, vl)) < 2
                     and vl["name"] == "azd" + did and vl["device"] == did
                     and (not vl["expires"] or vl["expires"] > now)
                     and quotas.get(vl["traffic_id"]) is False)

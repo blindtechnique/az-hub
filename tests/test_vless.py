@@ -1260,6 +1260,82 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
         with self.assertRaises(ValueError):
             p.enabled_modes(dict(hub_access=dict(disabled_modes="vpn")))
 
+    def test_add_defaults_to_happ_and_incy_without_client_json(self):
+        c = dict(self.c, xhttp_port=24443, tls_port=8443)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(m, "ETC", root))
+        self.enterContext(patch.object(m, "FEED", root / "feed.json"))
+        self.enterContext(patch.object(m, "read", return_value=c))
+        def apply(cfg):
+            m.FEED.write_bytes(m.build(cfg, [cfg["fake"]], None, verify=False)[m.FEED])
+
+        self.enterContext(patch.object(m, "apply", side_effect=apply))
+        self.enterContext(patch.object(m, "quota_sample", return_value=("b"*32, {})))
+        self.enterContext(patch.object(m.net, "discover", return_value=[c["fake"]]))
+
+        def cli(*args):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                m.main(m.parser().parse_args(args))
+            return json.loads(out.getvalue()) if out.getvalue() else None
+
+        self.assertIsNone(cli("add", "labxt", "--days", "10", "--quota", "2"))
+        user = c["users"]["labxt"]
+        self.assertEqual(p.page_policy(user), (["happ"], False))
+        self.assertEqual(user["quota"]["limit"], 2 * 1024**3)
+        self.assertEqual(cli("list", "--all")["labxt"]["page_policy"], [["happ"], False])
+        for transport in ("--tcp", "--xhttp", "--xhttp-tls"):
+            self.assertEqual(set(cli("subscriptions", "labxt", transport, "--happ", "both")), {"happ"})
+        for scope in ("az", "vpn", "both"):
+            happ = cli("subscriptions", "labxt", "--app", "happ", "--access", scope)["happ"]
+            self.assertEqual(cli("subscriptions", "labxt", "--app", "incy", "--access", scope), {"incy": happ})
+            self.assertEqual(cli("subscriptions", "labxt", "--app", "v2rayng", "--access", scope), {})
+        self.assertEqual(cli("subscriptions", "labxt", "--app", "singbox"), {})
+        self.assertIn("page", cli("subscriptions", "labxt", "--page", "both"))
+        data = json.loads(m.FEED.read_bytes())
+        group = data["groups"][m.mobile_path(c, user, "app-happ-both")]
+        self.assertEqual(len(group["profiles"]), 6)
+        page = data["pages"][m.mobile_path(c, user, "page-both")]
+        self.assertFalse(page["files"])
+        self.assertFalse(any(row[4] for row in page["combined"]))
+        self.assertNotIn("/" + user["token"], data)
+        self.assertIn(user["az"], str(cli("export", "labxt", "--file-app", "v2rayng", "--mode", "az")))
+        self.assertEqual(cli("export", "labxt")["subscription"], "")
+        self.assertEqual(json.loads(m.FEED.read_bytes()), data)
+        self.assertEqual(cli("page-policy", "labxt"), {"apps": ["happ"], "json": False})
+        page_url = cli("subscriptions", "labxt", "--page", "az")["page"]
+        happ_url = cli("subscriptions", "labxt")["happ"]
+        cli("page-policy", "labxt", "happ,v2rayng:on")
+        self.assertEqual(cli("subscriptions", "labxt", "--page", "az")["page"], page_url)
+        self.assertEqual(cli("subscriptions", "labxt")["happ"], happ_url)
+        issued = json.loads(m.FEED.read_bytes())["pages"]
+        self.assertIn("happ-tls-az", issued[m.mobile_path(c, user, "page-az")]["files"])
+        self.assertIn("v2rayng-tls-both", issued[m.mobile_path(c, user, "page-both")]["files"])
+        cli("page-policy", "labxt", "happ,v2rayng,singbox:on")
+        self.assertTrue(cli("export", "labxt")["subscription"])
+        user["device_binding"] = dict(nonce="a"*64)
+        self.assertEqual(cli("subscriptions", "labxt", "--app", "incy"), {})
+
+    def test_add_keeps_existing_links_and_rotate_keeps_existing_grants(self):
+        c = self.c
+        c["users"]["bob"] = dict(p.new_user(), page_apps=["singbox"], page_json=False)
+        old = copy.deepcopy(c["users"])
+        before = m.profile_delivery.render_feed(c, [c["fake"]])
+        with patch.object(m, "read", return_value=c), patch.object(m, "apply"):
+            m.main(m.parser().parse_args(["add", "new"]))
+            with self.assertRaises(ValueError):
+                m.main(m.parser().parse_args(["add", "BOB"]))
+            after = m.profile_delivery.render_feed(c, [c["fake"]])
+            self.assertNotIn("page_apps", self.u)
+            self.assertEqual(p.page_policy(self.u), (list(p.PAGE_APPS), True))
+            for name, saved in old.items():
+                self.assertEqual(c["users"][name], saved)
+                for scope in ("az", "vpn", "both"):
+                    path = m.mobile_path(c, saved, "page-" + scope)
+                    self.assertEqual(after["pages"][path], before["pages"][path])
+                m.main(m.parser().parse_args(["rotate", name]))
+                self.assertNotEqual(c["users"][name]["token"], saved["token"])
+                self.assertEqual(p.page_policy(c["users"][name]), p.page_policy(saved))
+
     def test_page_policy_keeps_scopes_and_admin_files(self):
         c = dict(self.c, xhttp_port=24443, tls_port=8443)
         c["users"]["bob"] = p.new_user()
@@ -1362,9 +1438,14 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 asyncio.run(bot.vl_menu(cb, AsyncMock(), op + ":sample"))
                 return {b.text: b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row}
             self.assertEqual(click("policy")["✅ Happ и INCY"], "vl:policy-1-0:sample")
+            self.assertIn("AmneziaVPN скрыт", show.await_args.args[1])
+            self.assertIn("включите «Скачивание JSON»", show.await_args.args[1])
+            click("policy-1-9")
+            self.assertIn("AmneziaVPN · разрешён импорт по ключу", show.await_args.args[1])
             self.assertIn("vl:app-incy-az:sample", click("download").values())
             info["hwid"] = True
             self.assertIn("✅ Happ", click("policy"))
+            self.assertIn("AmneziaVPN недоступен при привязке HWID", show.await_args.args[1])
             self.assertNotIn("vl:app-incy-az:sample", click("download").values())
 
     def test_native_apps_delivery_and_stale_buttons(self):

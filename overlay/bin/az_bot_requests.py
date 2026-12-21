@@ -139,10 +139,22 @@ def choices(root: Path, key: str, view: Payload, groups: Payload) -> dict[str, P
             options["l" + tag]["protocols"] = [p["label"] for p in card["profiles"] if p.get("device") == did]
     if paused:
         add("resume", "access", "Снять ручную паузу", "resume", rule)
-    modes = {m for p in card["profiles"] for m in hub.profile_modes(p)}
-    for mode, name in (("az", "AntiZapret"), ("vpn", "Полный VPN")):
-        if mode in disabled and mode in modes:
-            add("m"+mode, "access", "Включить " + name, "mode-" + mode + "-on", rule)
+    modes = (("az", "AntiZapret"), ("vpn", "Полный VPN"))
+    if card.get("connection_rules"):
+        # Never turn an old card-wide request into permission for a single
+        # protocol, or widen a single-cell approval to all other protocols.
+        matrix = hub.connection_matrix(card)
+        for row in matrix["rows"]:
+            for mode, name in modes:
+                if row[mode] is False and not card["missing"]:
+                    arg = f'matrix:{matrix["revision"]}:{row["id"]}.{mode}.on'
+                    add("m" + row["id"] + mode, "access", f'Включить {row["label"]} · {name}',
+                        arg, [rule, card["connection_rules"]])
+    else:
+        present = {m for p in card["profiles"] for m in hub.profile_modes(p)}
+        for mode, name in modes:
+            if mode in disabled and mode in present:
+                add("m"+mode, "access", "Включить " + name, "mode-" + mode + "-on", rule)
     if until:
         for days in (7, 30, 90, 365):
             add("d"+str(days), "term", f"Продлить на {days} дней", "+" + str(days), until)

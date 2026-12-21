@@ -69,6 +69,19 @@ class CardMove(unittest.TestCase):
                 self.assertNotIn("message", agent.journal(root))
                 self.assertEqual(agent.journal_path(root).stat().st_mode & 0o777, 0o600)
 
+    def test_roundtrip_preserves_individual_vless_permission(self):
+        groups = hub.load(self.a / hub.STORE)
+        group = groups[self.key]
+        group["access"].pop("disabled_modes")
+        group["connections"] = {"vless": {"vpn": False}}
+        hub.save(self.a / hub.STORE, groups)
+        self.original = agent.capture(self.a, self.client)
+        self.assertEqual(self.original["group"]["connections"], group["connections"])
+        self.call(self.call()["confirm"])
+        self.only(self.b, self.a)
+        self.call(self.call(reverse=True)["confirm"], reverse=True)
+        self.only(self.a, self.b)
+
     def test_roundtrip_and_outdated_replay(self):
         preview = self.call()
         self.assertNotIn("users", json.dumps(preview))

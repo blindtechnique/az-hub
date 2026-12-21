@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any, TypedDict
 
 import profiles as p
@@ -111,6 +112,21 @@ def change_access(c: Config, name: str, action: str, value: str | None, now: int
         raise ValueError("Неизвестное изменение доступа")
 
 
+def connection_policy(group: Config, rule: Config | None) -> Config | None:
+    # Standalone VLESS does not require the management package. Never load code
+    # from the registry directory. Use the same resolver for CLI and Xray.
+    code = Path(__file__).resolve().parents[1] / "overlay/bin"
+    if not (code / "az_connections.py").is_file():
+        code = Path("/opt/antizapret-awg")
+    sys.path.insert(0, str(code))
+    try:
+        import az_connections
+    finally:
+        sys.path.pop(0)
+    az_connections.validate(group["connections"])
+    return az_connections.project(group, "vless", rule)
+
+
 def project_access(c: Config, path: Path) -> None:
     """Match both immutable credentials. Keep a prior hold if metadata is unavailable."""
     try:
@@ -129,6 +145,8 @@ def project_access(c: Config, path: Path) -> None:
                                      or rule.get("disabled_modes", []) not in ([], ["az"], ["vpn"], ["az","vpn"])
                                      or not 0 <= rule["until"] <= 253402300799):
                 return
+            if "connections" in group:
+                rule = connection_policy(group, rule)
             for ref in group["refs"]:
                 if ref in rules:
                     return

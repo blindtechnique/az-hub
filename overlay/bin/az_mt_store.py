@@ -14,8 +14,6 @@ import time
 import tomllib
 from typing import Any
 
-import az_approval
-import az_audit
 import az_mt_telemt as engine
 import az_mtproxyl as proxy
 from az_mtproxyl import Refused
@@ -25,6 +23,9 @@ DB = proxy.BASE / "secrets.conf"
 BINDINGS = proxy.MARKER.with_name("mt-users.json")
 PENDING = BINDINGS.with_suffix(".pending")
 FILES = (DB, proxy.CONFIG, BINDINGS, proxy.MARKER)
+UPDATES = ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
+           "var/lib/az-awg2-update/pending.json", "etc/antizapret-vless/pending.json",
+           "var/lib/az-hub/recovery/state.json", "etc/amnezia/amneziawg/.restore-in-progress")
 BUSY = "MTProxyL занят. Повторите после завершения операции."
 ACTIVE = "Есть активные подключения. Повторите после отключения пользователя."
 RECOVER = "Изменение не завершено. Проверьте az-hub --mtproxyl recover в консоли."
@@ -33,6 +34,7 @@ INVALID = "Проверьте пользователей MTProxyL и конфи�
 OWNER = "Этот доступ изменён в MTProxyL. Проверьте его и привяжите заново."
 LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}")
 GENERATED = re.compile(r"az_[0-9a-f]{16}")
+NAMED = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}")
 HEX = re.compile(r"[0-9a-f]{16}")
 Rows = dict[str, dict[str, Any]]
 
@@ -97,10 +99,7 @@ def locked(root: Path, *, vendor: bool, recovering: bool = False) -> Iterator[No
                     path.rmdir()
                 raise
         try:
-            if any(os.path.lexists(root / p) for p in (
-                    "var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
-                    "var/lib/az-awg2-update/pending.json", "etc/antizapret-vless/pending.json",
-                    "var/lib/az-hub/recovery/state.json", "etc/amnezia/amneziawg/.restore-in-progress")):
+            if any(os.path.lexists(root / p) for p in UPDATES):
                 raise Refused(BUSY)
             yield
         finally:
@@ -152,21 +151,30 @@ def bindings(data: str | None) -> Rows:
     clients: set[str] = set()
     for name, row in result.items():
         if (not LABEL.fullmatch(name) or not isinstance(row, dict)
-                or set(row) != {"client", "identity", "owned", "id"}
+                or set(row) - {"grants", "named"} != {"client", "identity", "owned", "id"}
                 or type(row["owned"]) is not bool or not HEX.fullmatch(row["id"])
                 or not re.fullmatch("[0-9a-f]{64}", row["identity"])
-                or row["owned"] and not GENERATED.fullmatch(name)
+                or "named" in row and (row["named"] is not True or not row["owned"] or not NAMED.fullmatch(name))
+                or row["owned"] and not (row.get("named") or GENERATED.fullmatch(name))
                 or not isinstance(row["client"], str) or row["client"] in clients):
             raise Refused(INVALID)
+        grants = row.get("grants", {})
+        if not isinstance(grants, dict) or set(grants) - {"menu", "page"} or (grants and not row["client"]):
+            raise Refused(INVALID)
+        for value in grants.values():
+            if (not isinstance(value, dict) or set(value) != {"host", "nonce", "proof"}
+                    or not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", value["host"])
+                    or not HEX.fullmatch(value["nonce"]) or not re.fullmatch("[0-9a-f]{64}", value["proof"])):
+                raise Refused(INVALID)
         if row["client"]:
             import az_identity
             clients.add(az_identity.checked(row["client"]))
     return result
 
 
-def edit_toml(raw: str, config: dict[str, Any], name: str, secret: str | None) -> str:
+def edit_toml(raw: str, config: dict[str, Any], name: str, secret: str | None, *, named: bool = False) -> str:
     """Restrict the TOML diff to one access key and the manager's display list."""
-    if not GENERATED.fullmatch(name):
+    if not (NAMED if named else GENERATED).fullmatch(name):
         raise Refused(INVALID)
     # Never discard vendor rules (including manually added quotas and expiry).
     for section, table in config["access"].items():
@@ -205,7 +213,7 @@ def edit_toml(raw: str, config: dict[str, Any], name: str, secret: str | None) -
     return target
 
 
-def edit(db: str, raw: str, name: str, op: str) -> tuple[str, str]:
+def edit(db: str, raw: str, name: str, op: str, *, named: bool = False) -> tuple[str, str]:
     config = tomllib.loads(raw)
     rows = parse(db, config)
     lines = db.splitlines(keepends=True)
@@ -232,7 +240,7 @@ def edit(db: str, raw: str, name: str, op: str) -> tuple[str, str]:
         db = "".join(lines)
         if op == "delete" and not row.enabled:
             return db, raw
-    updated = edit_toml(raw, config, name, secret)
+    updated = edit_toml(raw, config, name, secret, named=named)
     parse(db, tomllib.loads(updated))
     return db, updated
 
@@ -324,6 +332,7 @@ def rollback(root: Path) -> None:
 
 
 def recover(root: Path) -> None:
+    import az_audit
     if root == Path("/") and os.geteuid():
         raise Refused(proxy.UNSAFE)
     try:
@@ -342,6 +351,7 @@ def recover(root: Path) -> None:
 
 def commit(root: Path, info: proxy.Snapshot, old: list[str | None], db: str,
            config: str, links: Rows, authorize: Callable[[], None], verify: Callable[[], None]) -> Rows:
+    import az_approval
     # Persist a bounded undo record, root-only and only for the transaction.
     planned = proxy._inspect(root, replacement=config.encode())
     previous = tomllib.loads(old[1] or "")

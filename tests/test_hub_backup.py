@@ -1033,6 +1033,29 @@ for name in backup.page_style.SITES:
         g.apply("access", "resume")
         self.assertTrue(g.get(token))
 
+    def test_restore_keeps_matrix_and_original_download(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        file = g.page(token)["bundles"][0]["file"]
+        original = g.get(file)
+        def mode(value):
+            g.apply("access", "matrix:" + g.call("show")["connections"]["revision"] + ":wg.az." + value)
+        mode("off")
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertFalse(g.call("show")["connections"]["rows"][0]["az"])
+        self.assertIsNone(g.get(file))
+        mode("on")
+        self.assertEqual(token, g.call("link")["url"].split("/")[-1])
+        self.assertEqual(original, g.get(file))
+
     def test_disabled_conf_stays_disabled_after_restore(self):
         g = test_hub_share.Grants()
         g.setUp()

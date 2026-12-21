@@ -94,6 +94,7 @@ def preview(data):
         if plan.get("warning"):
             lines.append(escape(plan["warning"]))
     else:
+        lines.extend(escape(s) for s in plan.get("changes", []))
         if plan["access"]["until"]:
             lines.append("Доступ до " + utc(plan["access"]["until"]))
         if plan.get("delete_at"):

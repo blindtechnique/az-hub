@@ -109,7 +109,7 @@ def _host(host: str, config: dict[str, Any]) -> bool:
                    in (host, "0.0.0.0", "::") for entry in listeners))
 
 
-def _link(config: dict[str, Any], links: dict[str, Any], secret: str, port: int) -> str:
+def _encoded(config: dict[str, Any], secret: str) -> tuple[str, str]:
     modes = config["general"]["modes"]
     _require(re.fullmatch(r"[a-fA-F0-9]{32}", secret), _LINK)
     if modes["tls"] is True:
@@ -121,6 +121,19 @@ def _link(config: dict[str, Any], links: dict[str, Any], secret: str, port: int)
     else:
         _require(modes.get("classic") is True, _LINK)
         kind, expected = "classic", secret
+    return kind, expected
+
+
+def published_link(config: dict[str, Any], host: str, secret: str, default_port: int) -> str:
+    """Rebuild the approved link locally. Callers must also verify the grant digest."""
+    port = config["general"].get("links", {}).get("public_port", default_port)
+    _require(type(port) is int and 1 <= port <= 65535, _LINK)
+    _require(re.fullmatch(r"[a-zA-Z0-9.:-]{1,253}", host) and _host(host, config), _LINK)
+    return f"https://t.me/proxy?server={host}&port={port}&secret={_encoded(config, secret)[1]}"
+
+
+def _link(config: dict[str, Any], links: dict[str, Any], secret: str, port: int) -> str:
+    kind, expected = _encoded(config, secret)
     entries = links.get(kind)
     if not isinstance(entries, list):
         raise proxy.Refused(_LINK)

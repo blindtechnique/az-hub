@@ -1,0 +1,301 @@
+"""Telegram card + actual local registry/IPC projections. No network or running services."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / p) for p in ("bot", "overlay/bin")]
+import aiogram_stub
+
+aiogram_stub.install()
+os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43")
+import awg_bot as bot
+import az_bot_limits
+import az_bot_reader
+import az_clients
+import client_portal
+
+BACK = "⬅️ Назад"
+APPLY = "Подтвердить в течение 2 минут"
+
+
+class Connections(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.conf = self.root / "etc/amnezia/amneziawg/vpn-awg.conf"
+        self.conf.parent.mkdir(parents=True)
+        self.conf.write_text("[Peer]\n# alex\nPublicKey = TEST-PEER\n")
+        self.vless = self.root / "etc/antizapret-vless/state.json"
+        self.vless.parent.mkdir()
+        self.vless.write_text(json.dumps(dict(users=dict(
+            alex=dict(az="TEST-AZ", vpn="TEST-VPN", token="TEST-LINK", expires=0)))))
+        a, b = az_clients.request(self.root, "list")["clients"]
+        self.key = a["id"]
+        self.apply("merge", b["id"])
+        self.card = "hub:card:" + self.key
+        self.matrix = "hub:matrix:" + self.key
+        self.show = AsyncMock()
+        self.data, self.state, self.calls = {}, AsyncMock(), []
+        self.state.get_data.side_effect = self.data.copy
+        self.state.clear.side_effect = self.data.clear
+        self.state.update_data.side_effect = lambda **kw: self.data.update(kw)
+        self.features = dict(mtproxyl_managed=True, role_owner=42, delegates=[44], hub=True, page=True)
+        self.enterContext(patch.dict(os.environ, AZ_HUB_BOT_ISOLATED="1"))
+        self.enterContext(patch.multiple(bot, ADMINS={42, 43, 44}, OWNER=42, show=self.show))
+        self.enterContext(patch.object(bot.registry_reader, "features", return_value=self.features))
+        self.enterContext(patch.object(bot.registry_reader, "snapshot", side_effect=self.read))
+        self.enterContext(patch.object(bot.registry_reader, "change_limits", side_effect=self.write))
+        self.enterContext(patch.object(bot.bot_jobs, "watch_card"))
+        self.actor = self.enterContext(patch.object(bot.bot_admins, "request_actor", return_value=43))
+        self.enterContext(patch.object(client_portal, "menu_enabled", return_value=True))
+
+    def apply(self, op, arg):
+        plan = az_clients.request(self.root, op, self.key, arg)
+        return az_clients.request(self.root, op, self.key, arg, plan["confirm"])
+
+    def read(self, op, key=""):
+        if op == "list":
+            return az_bot_reader.view(self.root, op, key)
+        self.assertEqual((op, key), ("show", self.key))
+        return az_bot_reader.card_view(az_clients.request(self.root, op, key))
+
+    def write(self, actor, op, key, arg, confirm):
+        self.calls.append((actor, op, key, arg, confirm))
+        self.assertEqual((actor, op, key), (43, "access", self.key))
+        result = az_clients.request(self.root, op, key, arg, confirm)
+        return result if confirm else dict(az_bot_limits.preview(op, result), confirm=result["confirm"])
+
+    async def click(self, callback, uid=43, *, private=True):
+        self.actor.return_value = uid
+        message = SimpleNamespace(chat=SimpleNamespace(id=uid, type="private" if private else "group"))
+        event = SimpleNamespace(message=message, from_user=SimpleNamespace(id=uid), answer=AsyncMock(), data=callback)
+        self.show.reset_mock()
+        await bot.on_cb(event, self.state)
+        if not self.show.await_count:
+            return {}
+        _, self.text, markup = self.show.await_args.args
+        buttons = {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
+        self.assertTrue(all(0 < len(value.encode()) <= 64 for value in buttons.values()))
+        self.assertNotIn("TEST-", self.text + str(buttons) + repr(self.data))
+        return buttons
+
+    async def test_roles_live_card_extra_and_issue(self):
+        self.assertFalse(await self.click(self.matrix, 45))
+        self.assertFalse(await self.click(self.matrix, private=False))
+        for uid in (42, 44, 43):
+            buttons = await self.click(self.card, uid)
+            self.assertEqual("✈️ MTProxyL" in buttons, uid != 43)
+            self.assertNotIn("🔐 Режимы доступа", buttons)
+            self.assertEqual(buttons["🔌 Подключения"], self.matrix)
+            self.assertEqual(buttons["📁 Профили и файлы"], "hub:protocols:" + self.key)
+            bot.bot_jobs.watch_card.assert_called()
+        more = await self.click(buttons["⚙️ Дополнительно"])
+        self.assertTrue({"📝 Описание", "Объединить", "Отделить профиль"} <= more.keys())
+        self.assertEqual(more[BACK], self.card)
+        apps = await self.click(buttons["📱 Приложения"])
+        self.assertEqual(apps[BACK], self.card)
+        self.assertTrue(any(v.startswith("hub:app:") for v in apps.values()))
+        give = buttons["🔗 Выдать доступ"]
+        methods = await self.click(give)
+        self.assertNotIn("✈️ MTProxyL", methods)
+        self.assertEqual(methods[BACK], self.card)
+        self.assertTrue({"🔗 Страница подключения", "💬 Telegram · /my", "📥 Скачать из профиля"} <= methods.keys())
+        self.assertEqual((await self.click(methods["📥 Скачать из профиля"]))[BACK], give)
+        with patch.object(bot.registry_reader, "deliver", return_value=dict(
+                retain_grants=True, client="alex", shared=False, summary=[], options={"a": "alex"})) as delivery:
+            self.assertEqual((await self.click(methods["🔗 Страница подключения"]))[BACK], give)
+            delivery.assert_called_once_with(43, "options", self.key, "", "")
+        self.assertFalse(self.calls)
+
+    async def test_vless_and_awg_application_settings_return_to_original_card(self):
+        card = self.read("show", self.key)
+        card["shared"] = True
+        apps_key = "hub:apps:" + self.key + ":card"
+        def delivery(actor, op, key, arg, confirm):
+            self.assertEqual((actor, key, confirm), (43, self.key, ""))
+            if op == "options":
+                return dict(enable_incy=True, selection_revision="a" * 20)
+            self.assertEqual(op, "wg-policy")
+            return dict(apps=["awg"], conf=True, supported=["awg"], published=["awg"])
+
+        with patch.object(bot.registry_reader, "snapshot", return_value=card), \
+                patch.object(bot.registry_reader, "deliver", side_effect=delivery), \
+                patch.object(bot, "vl_call", return_value={"alex": dict(page_policy=(["happ"], False))}):
+            apps = await self.click(apps_key)
+            self.assertIn("Подключить INCY", apps)
+            for name in ("VLESS", "AWG 2.0"):
+                edit = await self.click(next(v for k, v in apps.items() if name in k))
+                self.assertEqual(edit[BACK], apps_key)
+                toggle = next(v for k, v in edit.items() if "Скачивание" in k)
+                self.assertEqual((await self.click(toggle))[BACK], apps_key)
+                self.assertEqual((await self.click(apps_key))[BACK], self.card)
+        self.assertFalse(self.calls)
+
+    async def test_preview_cancel_apply_once_and_preserve_credentials(self):
+        before = (self.conf.read_bytes(), self.vless.read_bytes())
+        revision = self.read("show", self.key)["connections"]["revision"]
+        buttons = await self.click(self.matrix)
+        buttons = await self.click(buttons["✅ VLESS · АЗ"])
+        buttons = await self.click(buttons["✅ AWG 2.0 · VPN"])
+        self.assertFalse(self.calls)
+        plan = await self.click(buttons["Проверить изменения · 2"])
+        self.assertIn("Отключить VLESS · AntiZapret", self.text)
+        self.assertIn("Отключить AWG 2.0 · Полный VPN", self.text)
+        self.assertEqual(self.calls[0][3:], (f"matrix:{revision}:awg2.vpn.off,vless.az.off", ""))
+        draft = await self.click(plan[BACK])
+        self.assertIn("⏸ VLESS · АЗ", draft)
+        self.assertNotIn("hub_pending", self.data)
+        self.assertIn("✅ VLESS · АЗ", await self.click(draft["Отменить изменения"]))
+        await self.click(plan[APPLY])
+        self.assertIn("устарело", self.text)
+        self.assertEqual(self.read("show", self.key)["connections"]["revision"], revision)
+        buttons = await self.click(self.matrix)
+        buttons = await self.click(buttons["✅ VLESS · АЗ"])
+        plan = await self.click(buttons["Проверить изменения · 1"])
+        saved = await self.click(plan[APPLY])
+        self.assertEqual(saved[BACK], self.card)
+        self.assertIn("⏸ VLESS · АЗ", saved)
+        self.assertIn("✅ VLESS · VPN", saved)
+        self.assertIn("✅ AWG 2.0 · VPN", saved)
+        await self.click(plan[APPLY])
+        self.assertIn("устарело", self.text)
+        self.assertEqual(sum(bool(c[-1]) for c in self.calls), 1)
+        self.assertEqual((self.conf.read_bytes(), self.vless.read_bytes()), before)
+        await self.click(self.card)
+        self.assertIn("Проверьте фактический доступ", self.text)
+        self.assertIn("AntiZapret · выключен", self.text)
+        with patch.object(az_clients.access_module(), "status", return_value={}):
+            await self.click(self.card)
+            self.assertIn("Доступ открыт частично", self.text)
+        await self.click("hub:protocols:" + self.key)
+        self.assertIn("AntiZapret выключен", self.text)
+
+    async def test_previous_global_grant_can_be_overridden_for_one_cell(self):
+        self.apply("access", "mode-vpn-off")
+        buttons = await self.click(f"hub:modes:{self.key}:mode-vpn-on")
+        self.assertFalse(self.calls)
+        self.assertNotIn(APPLY, buttons)
+        buttons = await self.click(buttons["⏸ VLESS · VPN"])
+        plan = await self.click(buttons["Проверить изменения · 1"])
+        saved = await self.click(plan[APPLY])
+        self.assertIn("⏸ AWG 2.0 · VPN", saved)
+        self.assertIn("✅ VLESS · VPN", saved)
+        card = self.read("show", self.key)
+        self.assertEqual(card["access"]["disabled_modes"], ["vpn"])
+        self.assertEqual({p["service"]: p["disabled_modes"] for p in card["profiles"]},
+                         {"vless": [], "vpn": ["vpn"]})
+        await self.click(self.card)
+        self.assertIn("Полный VPN · VLESS", self.text)
+        self.assertNotIn("Выключено · Полный VPN", self.text)
+
+    async def test_column_excludes_missing_profiles_and_controls_do_not_overlap(self):
+        buttons = await self.click(self.matrix)
+        old = buttons["✅ VLESS · АЗ"]
+        buttons = await self.click(buttons["Откл. все · VPN"])
+        self.assertEqual(self.data["matrix"]["changed"], ["awg2.vpn", "vless.vpn"])
+        await self.click(old)
+        self.assertIn("устарел", self.text)
+        self.assertEqual(self.data["matrix"]["changed"], ["awg2.vpn", "vless.vpn"])
+        buttons = await self.click(buttons["➕ AWG 2.0 · АЗ"])
+        self.assertIn("Сначала примените", self.text)
+        buttons = await self.click(buttons["Вкл. все · VPN"])
+        self.assertEqual(self.data["matrix"]["changed"], [])
+        self.assertNotIn(APPLY, buttons)
+        with patch.object(bot, "installed_profiles", return_value={"antizapret": "AWG 2.0 · AntiZapret"}), \
+                patch.object(bot.registry_reader, "change_profile") as create:
+            wizard = await self.click(buttons["➕ AWG 2.0 · АЗ"])
+            self.assertIn("Выберите маскировку", self.text)
+            self.assertEqual(wizard[BACK], self.matrix)
+            matrix = await self.click(wizard[BACK])
+            choose = await self.click(matrix["➕ Добавить протокол"])
+            self.assertEqual(choose[BACK], self.matrix)
+            self.assertIn("AWG 2.0 · AntiZapret", choose)
+            create.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_stale_revision_expired_draft_and_private_menu(self):
+        buttons = await self.click(self.matrix)
+        changed = await self.click(buttons["✅ VLESS · АЗ"])
+        self.apply("access", "pause")
+        await self.click(changed["Проверить изменения · 1"])
+        self.assertIn("устарел", self.text)
+        buttons = await self.click(self.matrix)
+        self.assertIn("ручная пауза", self.text)
+        self.assertFalse(any(label.startswith("➕") for label in buttons))
+        self.data["matrix"]["until"] = 0
+        await self.click(buttons["✅ VLESS · VPN"])
+        self.assertIn("устарел", self.text)
+        await self.click("hub:access:" + self.key + ":matrix:" + "f" * 24 + ":vless.vpn.off")
+        self.assertNotIn("hub_pending", self.data)
+        self.assertFalse(self.calls)
+
+    async def test_cross_actor_replay_and_simultaneous_confirmation(self):
+        buttons = await self.click(self.matrix)
+        change = buttons["✅ VLESS · АЗ"]
+        await self.click(change, 42)
+        self.assertIn("устарел", self.text)
+        buttons = await self.click(change)
+        plan = await self.click(buttons["Проверить изменения · 1"])
+        await self.click(plan[APPLY], 42)
+        self.assertIn("устарело", self.text)
+        self.assertFalse(any(c[-1] for c in self.calls))
+        # Both callbacks already read the same initial FSM snapshot.
+        gate = asyncio.Barrier(2)
+        reads = 0
+        async def snapshot():
+            nonlocal reads
+            data = self.data.copy()
+            reads += 1
+            if reads <= 2:
+                await asyncio.wait_for(gate.wait(), 2)
+            return data
+        self.state.get_data.side_effect = snapshot
+        await asyncio.gather(self.click(plan[APPLY]), self.click(plan[APPLY]))
+        self.assertEqual(sum(bool(c[-1]) for c in self.calls), 1)
+
+    async def test_device_only_card_offers_cleanup_instead_of_dead_ends(self):
+        card = self.read("show", self.key)
+        card.update(profiles=[], names=[], missing=1, devices={"abc": {"label": "Телефон"}})
+        card["connections"]["rows"] = []
+        with patch.object(bot.registry_reader, "snapshot", return_value=card):
+            buttons = await self.click(self.card)
+            self.assertFalse({"🔐 Режимы доступа", "🔌 Подключения", "📁 Профили и файлы",
+                              "📱 Приложения", "🔗 Выдать доступ"} & buttons.keys())
+            self.assertIn("📱 Устройства · 1", buttons)
+            self.assertIn("Отвязать отсутствующие профили", await self.click(buttons["⚙️ Дополнительно"]))
+            self.assertEqual((await self.click(self.matrix))[BACK], self.card)
+            self.assertIn("Нет подключений", self.text)
+        self.assertFalse(self.calls)
+
+    async def test_old_reader_retains_global_mode_editor_and_confirm_destination(self):
+        card = self.read("show", self.key)
+        del card["connections"]
+        with patch.object(bot.registry_reader, "snapshot", return_value=card):
+            buttons = await self.click(self.card)
+            self.assertNotIn("🔌 Подключения", buttons)
+            self.assertIn("🔌 Протоколы", buttons)
+            modes = await self.click(buttons["🔐 Режимы доступа"])
+            plan = await self.click(modes["Отключить полный VPN"])
+            self.assertEqual(plan[BACK], "hub:modes:" + self.key)
+            saved = await self.click(plan[APPLY])
+            self.assertIn("Режимы доступа", self.text)
+            self.assertEqual(saved[BACK], self.card)
+            self.assertEqual(self.calls[-1][3], "mode-vpn-off")
+
+    def test_my_shows_profile_grants_instead_of_the_previous_global_rule(self):
+        profile = dict(label="VLESS", service="vless", modes=["az", "vpn"], disabled_modes=["az"])
+        text, rows = client_portal._card(dict(name="alex", budget={}, handle="1" * 20,
+            disabled=["vpn"], profiles=[profile]), "profiles", 0)
+        self.assertIn("⏸ VLESS · AntiZapret", text)
+        self.assertIn("✅ VLESS · Полный VPN", text)
+        self.assertFalse(any(action.startswith("hub:") for row in rows for _, action in row))
+
+
+if __name__ == "__main__":
+    unittest.main()

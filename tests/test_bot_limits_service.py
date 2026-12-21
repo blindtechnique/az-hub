@@ -75,6 +75,29 @@ class Limits(unittest.TestCase):
         self.assertEqual(self.change(op, arg, plan["confirm"]), {"saved":True, "id":self.key})
         return hub.request(self.root, "show", self.key)
 
+    def test_matrix_requires_current_rights_and_one_use_ticket(self):
+        card = hub.request(self.root, "show", self.key)
+        arg = "matrix:" + card["connections"]["revision"] + ":wg.az.off"
+        preview = self.change("access", arg)
+        self.assertEqual(preview["changes"], ["Отключить WireGuard / AWG 1.5 · AntiZapret"])
+        self.assertFalse(self.registry.exists())
+        self.acl("42")
+        with self.assertRaises(PermissionError):
+            self.change("access", arg, preview["confirm"])
+        self.assertFalse(self.registry.exists())
+        self.acl("42,43")
+        token = self.change("access", arg)["confirm"]
+        self.assertTrue(self.change("access", arg, token)["saved"])
+        before = self.registry.read_bytes()
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            self.change("access", arg, token)
+        self.assertEqual(before, self.registry.read_bytes())
+        self.assertEqual(hub.disabled_modes(hub.load(self.registry)[self.key], "wg"), ["az"])
+        import az_audit
+        event = az_audit.page(self.root, 0)["rows"][0]
+        self.assertIn("−wg.az", event[3])
+        self.assertNotIn(card["connections"]["revision"], event[3])
+
     def test_only_exact_commands(self):
         with patch.object(hub, "request") as call:
             for raw in [self.raw("access-prune"), self.raw("device-revoke"), self.raw("share"),

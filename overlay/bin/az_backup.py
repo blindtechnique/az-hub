@@ -351,10 +351,16 @@ class Hub:
                 # Check the original grant's source files, including those hidden
                 # by a newer delivery policy. Restore the original group below.
                 check.pop("wg_delivery", None)
-                if registry.closed(group):
-                    check.pop("access", None)
-                    check.pop("budget", None)
-                    items = [i for i in grant["items"] if i["fmt"] != "vless"]
+                # This private copy never reaches disk. Disabled VLESS modes
+                # may have no live feed until access is resumed.
+                check.pop("connections", None)
+                check.pop("access", None)
+                check.pop("budget", None)
+                disabled = registry.disabled_modes(group, "vless")
+                paused = registry.closed(group)
+                if paused or disabled:
+                    items = [i for i in grant["items"] if i["fmt"] != "vless" or
+                             (not paused and len(disabled) < 2 and i["mode"] not in disabled)]
                     if not items:
                         continue
                     check["share"] = dict(grant, items=items)
@@ -362,7 +368,8 @@ class Hub:
                 require(resolved and len(json.loads(resolved[1])["bundles"]) == len(check["share"]["items"]),
                         "Не подтверждены все права старой страницы. Повторите без --keep-links")
         self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-        restricted = any(g.get("speed") or g.get("access") or g.get("budget",{}).get("limit") for g in groups.values())
+        restricted = any(g.get("speed") or g.get("access") or g.get("connections")
+                         or g.get("budget",{}).get("limit") for g in groups.values())
         if restricted:
             registry.access_module().ensure_timer(self.root)
         registry.save(self.reg, groups)

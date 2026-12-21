@@ -13,7 +13,7 @@ from az_paths import REGISTRY_MODULES, STATS_MODULES
 MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "decisions", "files", "hwid")]
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "overlay/bin/az_mtproxyl.py",
-           "overlay/bin/az_mt_telemt.py", "overlay/bin/az_mt_store.py", "overlay/bin/az_mt_users.py",
+           "overlay/bin/az_mt_telemt.py", "overlay/bin/az_mt_store.py", "overlay/bin/az_mt_delivery.py", "overlay/bin/az_mt_users.py",
            "overlay/bin/az_audit.py", "bot/registry_reader.py", "overlay/bin/az_approval.py",
            "overlay/bin/az_bot_runtime.py", "overlay/bin/az_bot_envs.py")
 # Real FSM coverage is collected by runtime122.py with the pinned aiogram.
@@ -26,6 +26,7 @@ SUPPORT_CASES = {
 }
 CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/access_policy.py",
              "vless/restore_policy.py", "vless/service_files.py", "bot/client_routes.py",
+             "overlay/bin/az_connections.py", "overlay/bin/az_console_connections.py", "bot/client_connections.py",
              "overlay/bin/az_install_checks.py")
 SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_hwid", "bot_limits_service", "bot_profiles_service",
           "bot_archive_service", "bot_delivery_service", "bot_component_service",
@@ -41,7 +42,8 @@ def check_contracts() -> None:
         *(f"overlay/bin/{name}" for name in (*REGISTRY_MODULES, *STATS_MODULES)),
         "vless/management_confirm.py", "vless/profile_delivery.py", "vless/speed_routes.py", "vless/xray_runtime.py")
     run("mypy", "--config-file", "tests/mypy-ipc.ini", *CONTRACTS)
-    for suite in ("vless", "bot_paging", "install_components", "hub_update"):
+    for suite in ("vless", "bot_paging", "install_components", "hub_update",
+                  "connection_policy", "client_connections", "console"):
         filters = ["-k", "contract_"]
         if suite == "vless":
             for case in ("staged_manager", "settings_confirmation", "restore_review",
@@ -49,6 +51,10 @@ def check_contracts() -> None:
                          "disabled_card", "selective_mode", "mode_hwid", "test_vless_pages_and_telegram_limits",
                          "test_per_client_transport", "test_page_policy_keeps_scopes"):
                 filters.extend(("-k", case))
+        elif suite in ("connection_policy", "client_connections"):
+            filters = []
+        elif suite == "console":
+            filters = ["-k", "connection_matrix"]
         elif suite == "hub_update":
             # The updater exercises the 1.5.0 watchdog migration in vless/service_files.py.
             filters = ["Unified.test_legacy_recovery_order_only_for_matching_forward_update"]

@@ -142,8 +142,18 @@ class Downloads:
         nav = back(target or "vl:user:" + name)
         apps, files = info["page_policy"]
         labels = dict(VL_APPS)
-        if info.get("native_apps") and info.get("hwid") is False:
+        recommended = info.get("native_apps") and info.get("hwid") is False
+        if recommended:
             labels["happ"] = "Happ и INCY"
+        def amnezia_status(mask):
+            if not info.get("native_apps"):
+                return ""
+            if info.get("hwid"):
+                return "\nAmneziaVPN недоступен при привязке HWID."
+            missing = [label for bit, label in ((1, "Happ"), (8, "«Скачивание JSON»")) if not mask & bit]
+            if missing:
+                return "\nAmneziaVPN скрыт. Чтобы выдать ключ, включите " + " и ".join(missing) + "."
+            return "\nAmneziaVPN · разрешён импорт по ключу."
         current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) + (8 if files else 0)
         mask = current
         if op != "policy":
@@ -158,20 +168,27 @@ class Downloads:
                 text = (heading("📱", "Применить настройки выдачи?", name)
                         + "\n\nПриложения · " + ", ".join(labels[a] for a in selected)
                         + "\nСкачивание JSON: " + ("разрешено" if mask & 8 else "запрещено")
+                        + amnezia_status(mask)
                         + "\nПрежние ссылки на исключённые форматы перестанут работать.")
                 return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], nav]))
         rows = []
         for i, label in enumerate([*labels.values(), "Скачивание JSON"]):
             bit = 1 << i
             rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{current}-{mask ^ bit}:{name}")])
-        text = heading("📱", "Приложения и JSON", name) + "\n\nВыберите приложения, доступные по ссылке клиента."
+        text = (heading("📱", "VLESS · Приложения и JSON", name)
+                + "\n\nСохранено · " + ", ".join(labels[a] for a in labels if a in apps)
+                + "\nСкачивание JSON · " + ("разрешено" if files else "запрещено"))
+        text += "\nОграничения действуют на странице и в /my."
+        if recommended and mask != 1:
+            rows.insert(0, [("Рекомендуемые · Happ и INCY", f"vl:policy-{current}-1:{name}")])
+            text += "\nНабор «Рекомендуемые» снимет остальные отметки, включая скачивание."
         if info.get("hwid"):
             text += "\nПривязка HWID допускает только Happ и закрывает скачивание JSON."
-        elif info.get("native_apps"):
-            text += "\nДля ключа AmneziaVPN нужны Happ и скачивание JSON."
+        text += amnezia_status(mask)
         if not mask & 7:
             text += "\nВыберите хотя бы одно приложение."
         elif current != mask:
+            text += "\nГалочками отмечен новый выбор. После сохранения потребуется подтверждение."
             rows.append([("Сохранить", f"vl:savepolicy-{current}-{mask}:{name}")])
         return await self.show(c, text, kb(rows + [nav]))
 

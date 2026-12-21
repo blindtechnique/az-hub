@@ -30,6 +30,8 @@ def parser() -> argparse.ArgumentParser:
         a = sub.add_parser(cmd)
         a.add_argument("name")
         if cmd == "add":
+            a.description = ("Новый профиль разрешает подписки Happ и INCY. Скачивание JSON клиентом выключено. "
+                             "Изменить приложения и доступ к файлам можно командой az-vless page-policy.")
             a.add_argument("--days", type=int, default=0)
             a.add_argument("--quota", help="Общий лимит обоих режимов в ГБ, например 10 или 500MB")
         if cmd in ("renew", "quota"):

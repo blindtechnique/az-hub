@@ -25,7 +25,7 @@ INVITE = re.compile("[A-Za-z0-9_-]{32}")
 SETTINGS = {"settings", "enable", "disable", "intake-on", "intake-off"}
 ADMIN = SETTINGS | {"status", "invite", "approve", "cancel", "unlink", "allow", "deny", "grants", "grant",
                     "hwid-on", "hwid-off"}
-READS = {"mine", "card", "page", "files", "file", "devices"}
+READS = {"mine", "card", "page", "files", "file", "devices", "mt"}
 
 
 def require(ok: object) -> None:
@@ -48,7 +48,7 @@ def validate(op: str, value: object) -> None:
         require(op in ADMIN | READS | {"hwid-cancel"} and TAG.fullmatch(key))
     if op == "grant":
         require(re.fullmatch("[0-9a-f]{20}(?::[0-9a-f]{20}){0,32}", revision))
-    elif op in ADMIN - {"status", "settings", "grants"} or op in ("file", "hwid-cancel"):
+    elif op in ADMIN - {"status", "settings", "grants"} or op in ("file", "hwid-cancel", "mt"):
         require(TAG.fullmatch(revision))
     else:
         require(not revision)
@@ -186,6 +186,7 @@ def projection(root: Path, card: Payload, group: Payload, inventory: Payload,
     for row in card["profiles"]:
         item = fields(row, "service label expires certificate_record limit_bytes")
         item["modes"] = list(registry.profile_modes(row))
+        item["disabled_modes"] = registry.disabled_modes(group, row)
         if row["source"] == "vless":
             item["exhausted"] = quotas.get(row["traffic_id"])
         profiles.append(item)
@@ -204,6 +205,26 @@ def projection(root: Path, card: Payload, group: Payload, inventory: Payload,
                 page=shared and not registry.closed(group))
 
 
+def _proxy(root: Path, row: sqlite3.Row, card: Payload, epoch: str, expected: str) -> Payload:
+    """Keep the live binding and the actual proxy URL out of the card and callback."""
+    try:
+        import az_mt_delivery
+        token = (az_mt_delivery.shared(root, row["card"], "menu", anchor=row["handle"])
+                 if not registry.closed(card) and not card.get("missing") else "")
+        button = registry.fingerprint(epoch, row["uid"], row["handle"], row["revision"], token)[:20]
+        if not expected:
+            return {"mtproxy": button} if token else {}
+        require(token and secrets.compare_digest(expected, button))
+        data = az_mt_delivery.deliver(root, row["card"], "menu", token, anchor=row["handle"])
+    except (ImportError, AttributeError, OSError, ValueError):
+        if expected:
+            raise PermissionError from None
+        # A busy or unavailable proxy must not prevent access to the VPN card.
+        return {}
+    return dict(name=card["name"], link=data["link"],
+                stamp=registry.fingerprint(button, card["revision"], card["name"], data["link"]))
+
+
 def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key: str,
              epoch: str, file: str = "") -> Payload:
     # Resolve exclusively within the caller's grants before opening the inventory.
@@ -217,7 +238,7 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
             return dict(cards=[], intake=True, stamp=registry.fingerprint(epoch, uid, intake(db, bot)))
         return {"cards": []}
     quotas: Payload = {}
-    inventory = registry.inspect(root, quota_state=quotas, with_peer_keys=op == "card")
+    inventory = registry.inspect(root, quota_state=quotas, with_peer_keys=op in ("card", "page"))
     view = registry.cards(inventory, groups)
     owned = [r for r in owned if view.get(r["card"], {}).get("profiles")]
     if op == "mine":
@@ -234,23 +255,31 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         return az_bot_hwid.devices(root, db, row, epoch, card, group, inventory, quotas)
     if op in ("files", "file"):
         return az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch, file)
+    if op == "mt":
+        return _proxy(root, row, card, epoch, file)
     shared = bool(row["page"] and row["page"] == page_id(root, group))
+    if shared:
+        # A retained grant may currently have no permitted connections. Check the
+        # same live profiles on the card and the button without a second scan.
+        share = group["share"]
+        try:
+            shared = bool(az_share.resolve(root, share["token"], bool(share.get("standalone")),
+                                           groups={card["id"]: group}, inventory=inventory))
+        except az_share.ERRORS:
+            shared = False
     if op == "page":
         require(shared and not registry.closed(group))
-        share = group["share"]
-        # Use the same live policy, expiry and source checks as the HTTPS handler.
-        require(az_share.resolve(root, share["token"], bool(share.get("standalone")),
-                                 groups={card["id"]: group}))
         url = az_share.issue(root, groups, card, "link", "", "", inventory["issues"])["url"]
         require(urlsplit(url).scheme == "https" and not urlsplit(url).username)
         result = dict(url=url)
     else:
         result = projection(root, card, group, inventory, quotas, key, shared)
+        result.update(_proxy(root, row, card, epoch, ""))
         if az_bot_files.saved(db, key):
             permitted = az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch)
             result["downloads"] = bool(permitted["files"])
     result["stamp"] = registry.fingerprint(epoch, uid, key, row["revision"], card["revision"], shared,
-                                           result.get("url"), result.get("downloads"))
+                                           result.get("url"), result.get("downloads"), result.get("mtproxy"))
     return result
 
 

@@ -664,8 +664,11 @@ with socket.socket(socket.AF_UNIX) as conn:
                     budget={"limit":4096,"used":512,"nested":"sensitive"})
         full["traffic"][row["ref"]] = dict(total=2048, down=1536, up=512, unknown="sensitive",
             recent=[dict(ip="192.0.2.1",seen=100,location="City",unknown="sensitive")])
+        full["connections"]["rows"][0]["extra"] = "sensitive"
         data = service.card_view(full)
-        for value in ("sensitive","traffic_id","revision","private-test","public-test","key-1","key-2",row["ref"]):
+        self.assertNotIn("revision", data)
+        self.assertRegex(data["connections"]["revision"], "^[0-9a-f]{24}$")
+        for value in ("sensitive","traffic_id",full["revision"],"private-test","public-test","key-1","key-2",row["ref"]):
             self.assertNotIn(value,json.dumps(data))
         with patch.object(reader,"fetch",return_value=data):
             text, _ = asyncio.run(reader.card(self.key))
@@ -772,7 +775,7 @@ with socket.socket(socket.AF_UNIX) as conn:
         # The renderer has no access to the registry, VPN files or the server modules.
         ui = self.work/"ui"
         ui.mkdir()
-        for filename in ("registry_reader.py","bot_jobs.py","client_card.py","client_list.py","message_format.py","bot_keyboard.py"):
+        for filename in ("registry_reader.py","bot_jobs.py","client_card.py","client_connections.py","client_list.py","message_format.py","bot_keyboard.py"):
             shutil.copyfile(ROOT/"bot"/filename,ui/filename)
         shutil.copyfile(ROOT/"tests/aiogram_stub.py",ui/"aiogram_stub.py")
         for file in ui.iterdir():
@@ -835,7 +838,7 @@ assert "alex" in text and "&lt;phone&gt;" in text
 assert "🟢 Онлайн" in text and "8.8.8.8" in text and "сейчас" in text
 assert not set(sys.modules).intersection({"az_clients", "az_bot_presence", "awg_stats"})
 text, rows = asyncio.run(reader.card(key,view="protocols"))
-assert len(rows)==4 and "Протоколы" in text
+assert len(rows)==4 and "Профили и файлы" in text
 assert any("🟢 VLESS" in button for row in rows for button,_ in row)
 for data in [b'{"op":"merge","actor":42}', b'{"op":"show","key":"00000000000000000000","actor":42}',b'{"op":"list","actor":42}']:
     with socket.socket(socket.AF_UNIX) as client:

@@ -280,8 +280,98 @@ class Console(unittest.TestCase):
                   patch.object(delivery, "vless") as cmd):
                 self.assertEqual(delivery.policy(self.root, card, row), "")
                 self.assertEqual(picker.call_args.args[1]["happ"], "Happ" if hwid else "Happ и INCY")
+                self.assertIn("AmneziaVPN недоступен" if hwid else "AmneziaVPN скрыт. Включите «Скачивание JSON»",
+                              picker.call_args.args[4])
                 self.assertEqual(picker.call_args.args[2], ["happ"])
+                self.assertEqual(picker.call_args.kwargs["recommended"], None if hwid else "happ")
                 cmd.assert_not_called()
+
+    def test_application_card_vless_recommendation_is_an_editable_draft(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        state = dict(page_policy=[["happ", "singbox"], True], native_apps=True, hwid=False)
+        for keys, expected in (([6, 0], None), ([6, 5, 0], None), ([6, 5, 1], "happ:off"),
+                               ([6, 2, 4, 5, 1], "happ,v2rayng:on")):
+            with (self.subTest(keys=keys), patch.object(delivery, "info", return_value=state),
+                  patch.object(ui, "choose", side_effect=keys) as choose,
+                  patch.object(delivery, "vless", return_value="draft") as cmd):
+                result = delivery.applications(self.root, card)
+                self.assertEqual(bool(result), expected is not None)
+                # The single profile opens directly. Only the check marks change.
+                self.assertIn("Рекомендуемые · Happ и INCY", choose.call_args_list[0].args[1])
+                self.assertIn("Сохранено · Happ и INCY, sing-box · Скачивание JSON разрешено",
+                              choose.call_args_list[1].args[2])
+                self.assertNotIn("Рекомендуемые · Happ и INCY", choose.call_args_list[1].args[1])
+                self.assertEqual([s for s in choose.call_args_list[1].args[1] if s.startswith("✓")],
+                                 ["✓  Happ и INCY"])
+                if keys == [6, 0]:
+                    cmd.assert_not_called()
+                    continue
+                self.assertEqual(choose.call_args.args[1], ["Подтвердить"])
+                self.assertIn("Прежние ссылки", choose.call_args.args[2])
+                self.assertEqual(cmd.call_args_list[0].args[1:],
+                                 ("prepare", "page-policy", "one", "0", expected or "happ:off"))
+                self.assertEqual(cmd.call_count, 2 if expected else 1)
+                if expected:
+                    cmd.assert_called_with(self.root, "confirm", "draft", "0")
+
+    def test_application_card_refuses_stale_hwid_and_skips_unsupported_recommendations(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        state = dict(page_policy=[["happ"], True], native_apps=True, hwid=False)
+        with (patch.object(delivery, "info", side_effect=[state, dict(state, hwid=True)]),
+              patch.object(ui, "choose", side_effect=[6, 5]),
+              patch.object(delivery, "vless", return_value="draft") as cmd):
+            with self.assertRaisesRegex(ValueError, "Права изменились"):
+                delivery.applications(self.root, card)
+            cmd.assert_called_once_with(self.root, "prepare", "page-policy", "one", "0", "happ:off")
+        for source, supported in (("wg/antizapret", ["wg", "awg", "amnezia"]), ("awg2/vpn", ["awg"])):
+            row = dict(name="one", source=source, ref="a")
+            state = dict(supported=supported, apps=supported, conf=True)
+            with (self.subTest(source=source), patch.object(hub, "request", return_value=state),
+                  patch.object(ui, "choose", return_value=0) as choose):
+                self.assertEqual(delivery.policy(self.root, card, row), "")
+                self.assertNotIn("Рекомендуемые", " ".join(choose.call_args.args[1]))
+
+    def test_application_card_awg_keeps_link_actions_and_requires_confirmation(self):
+        import az_console_delivery as delivery
+        from test_hub_share import Grants
+        lab = Grants()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        token, _, path = lab.legacy_awg_page()
+        config = path.read_bytes()
+        card = lab.call("show")
+        ref = card["profiles"][0]["ref"]
+        before = lab.call("wg-policy", ref)
+        for accepted in (False, True):
+            with (self.subTest(accepted=accepted),
+                  patch.object(ui, "choose", side_effect=[1, 5, 4, int(accepted), 0]) as choose):
+                delivery.applications(lab.root, card)
+                self.assertIn("Обновить права ссылки", choose.call_args_list[0].args[1])
+                self.assertIn("Рекомендуемые · AmneziaVPN", choose.call_args_list[1].args[1])
+                self.assertIn("Скачивание .conf и QR запрещено", choose.call_args_list[3].args[2])
+                self.assertEqual(choose.call_args_list[3].args[1], ["Подтвердить"])
+                self.assertEqual(lab.call("wg-policy", ref),
+                                 dict(before, apps=["amnezia"], conf=False) if accepted else before)
+                self.assertEqual(lab.call("link")["url"].rsplit("/", 1)[-1], token)
+                self.assertEqual(path.read_bytes(), config)
+
+    def test_application_card_incy_preview_uses_only_selected_options(self):
+        import az_console_delivery as delivery
+        card = dict(self.card(), shared=True)
+        data = dict(shared=True, enable_incy=True, sync_apps=True, selected=["a", "removed", "v"],
+                    sync_selection=["a", "v", "other"], options={"a": "AWG", "v": "VLESS", "other": "WG"})
+        plan = dict(keep_confirm="keep", enable_incy=["AWG"])
+        with (patch.object(hub, "request", side_effect=[data, plan]) as request,
+              patch.object(ui, "choose", side_effect=[2, 0]) as choose,
+              patch.object(delivery, "apply", return_value=None) as save):
+            self.assertEqual(delivery.applications(self.root, card), "")
+            self.assertEqual(choose.call_args.args[1][-2:], ["Подключить INCY", "Обновить права ссылки"])
+            self.assertEqual(choose.call_args.args[3], "К карточке")
+            request.assert_called_with(self.root, "share", card["id"], "a,v:incy")
+            self.assertEqual(save.call_args.args[2:4], ("share-keep", "a,v:incy"))
+            self.assertIn("Ключи и адрес страницы останутся прежними.", save.call_args.args[5])
 
     def test_delivery_vless_hwid_and_files(self):
         import az_console_files as files
@@ -479,7 +569,7 @@ class Console(unittest.TestCase):
         card = hub.request(self.root, "show", key)
         self.assertTrue(card["temporary"])
         self.assertEqual(card["delete_at"],card["access"]["until"]+3*86400)
-        with patch("builtins.input", side_effect=["3","NEW","1","7","secret","1","0","0"]):
+        with patch("builtins.input", side_effect=["3","NEW","1","9","1","secret","1","0","0"]):
             ui.clients(self.root)
         self.assertEqual(hub.request(self.root, "show", key)["description"], "secret")
         self.assertFalse(hub.request(self.root, "show", key)["public"])
@@ -866,20 +956,144 @@ class Console(unittest.TestCase):
 
     def test_card_navigation_and_both_modes(self):
         old = self.v.read_bytes()
-        with patch("builtins.input", side_effect=["1","1","0","0","6","1","0","0","3","2","0","0","0"]):
+        # Profiles, statistics, then cancel the full-VPN preview and abandon the draft.
+        with patch("builtins.input", side_effect="4 1 0 0 7 1 0 0 1 2 3 0 0 0".split()):
             ui.card_menu(self.root, self.key)
         self.assertNotIn("access",self.card())
+        self.assertNotIn("connection_rules", self.card())
         self.assertIn("К карточке",sys.stdout.getvalue())
-        with patch("builtins.input", side_effect=["3","2","1","0"]):
+        self.assertNotIn("Режимы доступа", sys.stdout.getvalue())
+        self.assertIn("Отключить VLESS · Полный VPN", sys.stdout.getvalue())
+        with patch("builtins.input", side_effect="1 2 3 1 0 0".split()):
             ui.card_menu(self.root, self.key)
-        self.assertEqual(self.card()["access"]["disabled_modes"],["vpn"])
-        self.assertIn("Отключено   Полный VPN", sys.stdout.getvalue())
+        self.assertEqual(self.card()["profiles"][0]["disabled_modes"], ["vpn"])
+        self.assertIn("× VLESS", sys.stdout.getvalue())
         self.assertIn("ещё не подтверждено",sys.stdout.getvalue())
         self.assertIn("частично",ui.access(hub.request(self.root,"list")["clients"][0])[0])
-        with patch("builtins.input", side_effect=["3","2","1","0"]):
+        with patch("builtins.input", side_effect="1 2 3 1 0 0".split()):
             ui.card_menu(self.root, self.key)
         self.assertNotIn("access",self.card())
+        self.assertNotIn("connection_rules", self.card())
         self.assertEqual(self.v.read_bytes(),old)
+
+    def test_connection_matrix_one_confirmation_for_column_and_cell(self):
+        wg = self.root / "etc/wireguard/antizapret.conf"
+        wg.parent.mkdir()
+        wg.write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
+        original = self.v.read_bytes(), wg.read_bytes()
+        other = next(c for c in hub.request(self.root, "list")["clients"] if c["id"] != self.key)
+        plan = hub.request(self.root, "merge", self.key, other["id"])
+        hub.request(self.root, "merge", self.key, other["id"], plan["confirm"])
+        matrix = self.card()["connections"]
+        self.assertEqual([r["id"] for r in matrix["rows"]], ["wg", "vless"])
+        self.assertIsNone(matrix["rows"][0]["vpn"])
+        # Disable the AZ column, re-enable VLESS AZ, disable VLESS VPN. WG VPN doesn't exist.
+        with patch("builtins.input", side_effect="1 5 3 4 6 1 0 0".split()), \
+                patch.object(hub, "request", wraps=hub.request) as calls:
+            ui.card_menu(self.root, self.key)
+        mutations = [c.args for c in calls.call_args_list if c.args[1] == "access"]
+        arg = "matrix:" + matrix["revision"] + ":wg.az.off,vless.vpn.off"
+        self.assertEqual([a[3] for a in mutations], [arg, arg])
+        self.assertEqual([len(a) for a in mutations], [4, 5])
+        card = self.card()
+        self.assertEqual({p["source"]: p["disabled_modes"] for p in card["profiles"]},
+                         {"wg/antizapret": ["az"], "vless": ["vpn"]})
+        self.assertIn("Проверить изменения · 2", sys.stdout.getvalue())
+        self.assertIn("Открытые соединения VLESS", sys.stdout.getvalue())
+        with patch("builtins.input", side_effect="4 1 0 2 0 0 0".split()):
+            ui.card_menu(self.root, self.key)
+        self.assertIn("Пауза · WireGuard", sys.stdout.getvalue())
+        self.assertIn("AntiZapret · выключен", sys.stdout.getvalue())
+        self.assertIn("Полный VPN · выключен", sys.stdout.getvalue())
+        self.assertEqual((self.v.read_bytes(), wg.read_bytes()), original)
+
+    def test_connection_matrix_missing_cell_never_issues_without_wizard(self):
+        import az_console_connections as connections
+        import az_console_card as cards
+        card = self.card()
+        card["connections"]["rows"] = [dict(id="awg31", label="AWG 3.1", az=True, vpn=None)]
+        services = {"vpn31": "AWG 3.1 · Полный VPN", "antizapret": "Лишний пункт"}
+        with patch.object(ui, "protocols", return_value=services), patch.object(ui, "create_profile") as create, \
+                patch.object(ui, "choose", side_effect=[2, 0, 0]) as choose:
+            connections.edit(self.root, card)
+            self.assertEqual(choose.call_args_list[1].args[1], ["AWG 3.1 · Полный VPN"])
+            create.assert_not_called()
+        with patch.object(connections, "add_profile", wraps=cards.add_profile) as add, \
+                patch.object(ui, "choose", side_effect=[1, 2, 4, 0]):
+            connections.edit(self.root, card)
+            add.assert_not_called()
+        self.assertNotIn("connection_rules", self.card())
+
+    def test_connection_matrix_legacy_rights_and_stale_confirmation(self):
+        import az_console_connections as connections
+        plan = hub.request(self.root, "access", self.key, "mode-vpn-off")
+        hub.request(self.root, "access", self.key, "mode-vpn-off", plan["confirm"])
+        card = self.card()
+        self.assertFalse(card["connections"]["rows"][0]["vpn"])
+        with patch("builtins.input", side_effect="2 3 0 0".split()):
+            connections.edit(self.root, card)
+        self.assertEqual(self.card()["access"]["disabled_modes"], ["vpn"])
+
+        def concurrent_edit(*_):
+            arg = "Новое описание"
+            plan = hub.request(self.root, "describe", self.key, arg)
+            hub.request(self.root, "describe", self.key, arg, plan["confirm"])
+            return True
+
+        with patch.object(ui, "approve", side_effect=concurrent_edit) as approve:
+            with self.assertRaisesRegex(ValueError, "изменилась"):
+                connections.preview(self.root, card, {("vless", "vpn"): True})
+            with self.assertRaisesRegex(ValueError, "изменилась"):
+                connections.preview(self.root, card, {("vless", "vpn"): True})
+            approve.assert_called_once()
+        current = self.card()
+        self.assertEqual(ui.disabled_modes(current, current["profiles"][0]), ["vpn"])
+        self.assertEqual(self.card()["description"], "Новое описание")
+
+    def test_connection_matrix_empty_card_returns_to_devices(self):
+        plan = hub.request(self.root, "device-add", self.key, "Телефон")
+        hub.request(self.root, "device-add", self.key, "Телефон", plan["confirm"])
+        self.v.write_text('{"users":{}}')
+        card = self.card()
+        self.assertFalse(card["profiles"])
+        self.assertTrue(card["devices"])
+        with patch("builtins.input", side_effect="1 0 2 1 0 0 0".split()):
+            ui.card_menu(self.root, self.key)
+        text = sys.stdout.getvalue()
+        self.assertIn("Профили и файлы · 0", text)
+        self.assertIn("Нет доступных профилей", text)
+        self.assertIn("К устройствам", text)
+        self.assertNotIn("Подключения", text)
+        self.assertNotIn("Режимы доступа", text)
+        self.assertEqual(self.card()["devices"], card["devices"])
+
+    def test_connection_matrix_old_card_and_changed_identity(self):
+        import az_console_card as cards
+        card = self.card()
+        old = card.copy()
+        del old["connections"]
+        with patch.object(hub, "request", return_value=old), patch.object(ui, "choose", return_value=0) as menu:
+            ui.card_menu(self.root, self.key)
+        options = menu.call_args.args[1]
+        self.assertIn("Режимы доступа", options)
+        self.assertIn("Протоколы · 1", options)
+        self.assertNotIn("Подключения", options)
+        with patch.object(hub, "request", return_value=dict(card, client_id="replacement")), \
+                self.assertRaisesRegex(ValueError, "изменилась"):
+            cards.fresh(self.root, card)
+
+    def test_card_shortcuts_without_page_and_back_to_parent(self):
+        import az_console_delivery as delivery
+        with patch.object(delivery, "policy", return_value="") as policy, \
+                patch("builtins.input", side_effect="2 1 0 3 1 0 0 1 3 0 0 0".split()):
+            ui.card_menu(self.root, self.key)
+        policy.assert_called_once()
+        self.assertEqual(policy.call_args.args[2]["ref"], self.card()["profiles"][0]["ref"])
+        text = sys.stdout.getvalue()
+        self.assertIn("Выдача страниц на сервере отключена", text)
+        self.assertIn("К выдаче", text)
+        self.assertIn("К подключениям", text)
+        self.assertFalse(self.card()["shared"])
 
     def test_card_merge_detach_and_stale_target(self):
         import az_console_card as cards
@@ -887,7 +1101,7 @@ class Console(unittest.TestCase):
         wg.parent.mkdir()
         wg.write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
         original = self.v.read_bytes(),wg.read_bytes()
-        with patch("builtins.input", side_effect=["8","1","0","0"]):
+        with patch("builtins.input", side_effect="9 2 1 0 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual(len(self.card()["profiles"]),1)
         other = next(c for c in hub.request(self.root,"list")["clients"] if c["id"]!=self.key)
@@ -898,12 +1112,12 @@ class Console(unittest.TestCase):
         with patch("builtins.input",return_value="1"),patch.object(ui,"confirm",change),self.assertRaises(ValueError):
             cards.grouping(self.root,self.card(),"merge")
         self.assertEqual(len(self.card()["profiles"]),1)
-        with patch("builtins.input",side_effect=["8","1","1","0"]):
+        with patch("builtins.input",side_effect="9 2 1 1 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual(len(self.card()["profiles"]),2)
         self.assertEqual(self.card()["description"],"new")
         self.assertIn("★ one",sys.stdout.getvalue())
-        with patch("builtins.input",side_effect=["9","1","1","0"]):
+        with patch("builtins.input",side_effect="9 3 1 1 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual(len(hub.request(self.root,"list")["clients"]),2)
         self.assertEqual((self.v.read_bytes(),wg.read_bytes()),original)
@@ -977,7 +1191,7 @@ class Console(unittest.TestCase):
                 patch("builtins.input",side_effect=["1","1","1"]),self.assertRaises(ValueError):
             cards.add_profile(self.root,self.card())
         run.assert_not_called()
-        with patch.object(ui.subprocess,"run",issue),patch("builtins.input",side_effect=["1","2","1","1","1","1","0","0"]):
+        with patch.object(ui.subprocess,"run",issue),patch("builtins.input",side_effect="1 4 1 1 1 1 0 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual({p["service"] for p in self.card()["profiles"]},{"vless","antizapret"})
         self.assertEqual(self.v.read_bytes(),old)
@@ -1022,6 +1236,23 @@ class Console(unittest.TestCase):
                 patch.object(ui.shutil, "get_terminal_size", return_value=os.terminal_size((40,24))):
             ui.choose("lab", ["Протоколы"] + ["Пункт"] * 10, "\n".join(["Строка"]*6), default=7)
         self.assertIn("Протоколы", sys.stdout.getvalue())
+
+    def test_connection_matrix_ssh_numbers_and_selection_survive_wrap(self):
+        for width in (32, 80):
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            with self.subTest(width=width), os.fdopen(slave, "r") as stream, patch.object(sys, "stdin", stream), \
+                    patch.object(ui, "terminal", return_value=True), patch.dict(os.environ, NO_COLOR="1"), \
+                    patch.object(ui, "keypress", side_effect=["down", " "]), \
+                    patch.object(ui.shutil, "get_terminal_size", return_value=os.terminal_size((width, 16))):
+                result = ui.choose("Подключения", ["✓ VLESS", "× VLESS", "Проверить"],
+                                   paired=(1, "AntiZapret", "Полный VPN"), toggles=(1, 2))
+                self.assertEqual(result, 2)
+                frame = re.sub(r"\033\[[KJ]", "", sys.stdout.getvalue().split("\033[H")[-1])
+                self.assertIn("›  2   × VLESS", frame)
+                self.assertIn("Полный VPN", frame)
+                self.assertTrue(all(len(line) <= width for line in frame.splitlines()))
+                self.assertEqual(any("✓ VLESS" in s and "× VLESS" in s for s in frame.splitlines()), width == 80)
 
     def test_ssh_viewport_accounts_for_wrapped_actions_and_colours(self):
         labels = ["   1   Клиенты", "   2   Очень длинное имя клиента · Доступ открыт",

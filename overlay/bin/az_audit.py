@@ -42,6 +42,8 @@ LABELS = {
     "mt-unbind": "MTProxyL · отвязка", "mt-enable": "MTProxyL · включение",
     "mt-disable": "MTProxyL · приостановка", "mt-delete": "MTProxyL · удаление",
     "mt-link": "MTProxyL · выдача доступа", "mt-recover": "MTProxyL · откат",
+    "mt-page-on": "MTProxyL · показать на странице", "mt-page-off": "MTProxyL · скрыть со страницы",
+    "mt-menu-on": "MTProxyL · разрешить в меню клиента", "mt-menu-off": "MTProxyL · скрыть в меню клиента",
     "settings-awg": "Настройки AWG", "settings-vless": "Настройки VLESS",
     "settings-clear": "Очистка списка", "edit": "Изменение списка", "refresh": "Обновление списков",
     "settings": "Настройки AntiZapret", "geo": "Геолокация", "geo-https": "Внешнее гео",
@@ -101,6 +103,13 @@ def _record(root: Path, actor: int, name: str, target: object, value: object) ->
     }
     if name in formats and isinstance(value, str) and re.fullmatch(formats[name], value, re.ASCII):
         subject = (subject + " · " if subject else "") + value
+    elif name == "access" and isinstance(value, str) and value.startswith("matrix:"):
+        from az_connections import MATRIX_ACTION
+        if re.fullmatch(MATRIX_ACTION, value):
+            # Keep the actual changes, never the draft revision or a ticket.
+            edits = value.split(":")[2].split(",")
+            subject += " · " + " ".join(("+" if cell.endswith(".on") else "−") + cell.rsplit(".", 1)[0]
+                                         for cell in edits)
     with database(root) as db:
         row = db.execute("INSERT INTO actions(at,actor,action,target,status) VALUES(?,?,?,?,'start')",
                          (int(time.time()), actor, name, subject)).lastrowid
