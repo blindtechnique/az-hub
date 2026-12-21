@@ -86,7 +86,8 @@ def fields(obj: Payload, names: str) -> Payload:
 
 
 def card_view(card: Payload) -> Payload:
-    out = fields(card, "id name description missing shared mode_access delete_at deleting temporary speed_warning")
+    out = fields(card, "id name description missing shared follows_card router_capable router_files "
+                       "mode_access delete_at deleting temporary speed_warning")
     out["public"] = bool(card.get("public"))
     out["names"] = list(card["names"])
     if card.get("missing_labels"):

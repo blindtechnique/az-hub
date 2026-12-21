@@ -212,7 +212,7 @@ PROFILE_OPS = {
 
 
 DELIVERY_SOCKET = "/run/az-hub-bot-ipc/delivery.sock"
-PAGE_OPS = {"options", "link", "share", "share-keep", "unshare", "wg-policy", "describe", "publish", "hide"}
+PAGE_OPS = {"options", "link", "share", "share-keep", "unshare", "wg-policy", "router-policy", "describe", "publish", "hide"}
 _pending: dict[int, tuple[str, tuple[str, str, str], str]] = {}
 
 

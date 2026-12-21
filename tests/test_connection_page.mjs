@@ -48,13 +48,25 @@ function render(page,fetch,agent='Android',storage=new Map(),signals={},source=h
   return nodes
 }
 const vless={choices:[['happ','tcp','az',base+'sub']],files:{'happ-tcp-az':{az:'json'}}}
+const installLabels=group=>Array.from(group.children,a=>a.textContent)
 const legacy=render(vless)
 assert.equal(legacy.support.hidden,true)
 assert.match(legacy.install.children[0].href,/\/Happ\.apk$/)
+assert.deepEqual(installLabels(legacy.install),['Скачать APK'])
+for(const [format,installer] of [['wg',/\.exe$/],['ovpn',/\.msi$/]]){
+  const native=render({bundles:[{format,mode:'az',file:'example'}]},null,'Windows')
+  assert.deepEqual(installLabels(native.nativeInstall),['Скачать для Windows'])
+  const href=native.nativeInstall.children[0].href
+  assert.match(href,installer)
+  native.language.onclick()
+  assert.deepEqual(installLabels(native.nativeInstall),['Download for Windows'])
+  assert.equal(native.nativeInstall.children[0].href,href)
+}
 const branded=render({...vless,title:'Заголовок',support:'https://t.me/example_bot'},null,'iPhone')
 assert.equal(branded.support.href,'https://t.me/example_bot')
 assert.equal(branded.support.hidden,false)
 assert.deepEqual(Array.from(branded.install.children,a=>new URL(a.href).pathname.split('/')[1]),['ru','us'])
+assert.deepEqual(installLabels(branded.install),['App Store · RU (NetTrace Pro)','App Store · Global'])
 const iosImport=branded.open.href
 branded.language.onclick()
 assert.equal(branded.langCode.textContent,'EN')
@@ -64,6 +76,7 @@ assert.equal(branded.title.textContent,'Заголовок')
 branded.device.value='Windows'
 branded.device.onchange()
 assert.deepEqual(Array.from(branded.install.children,a=>a.href.split('/').pop()),['setup-Happ.x64.exe','setup-Happ.arm64.exe'])
+assert.deepEqual(installLabels(branded.install),['Download for Windows · x64','Download for Windows · ARM64'])
 branded.device.value='macOS'
 branded.device.onchange()
 assert.deepEqual(Array.from(branded.install.children,a=>a.href),['https://www.happ.su/main'])
@@ -101,7 +114,9 @@ assert.equal(nodes.nativeKey.hidden,true)
 assert.equal(nodes.nativeFiles.children[0].href,base+'alternative')
 assert.equal(nodes.nativeChoices.hidden,false)
 assert.equal(nodes.nativeSingle.hidden,true)
+assert.deepEqual(installLabels(nodes.nativeInstall),['Google Play','Скачать APK · Android 11+ ARM64','Скачать APK · Android 9–10 ARM64'])
 nodes.nativeChoices.children.find(b=>b.value==='AmneziaWG').onclick()
+assert.deepEqual(installLabels(nodes.nativeInstall),['Google Play','Скачать APK'])
 assert.equal(nodes.nativeChoices.children[1]['aria-pressed'],'true')
 const late=nodes.nativeToggle.onclick()
 await new Promise(resolve=>setImmediate(resolve))
@@ -386,6 +401,7 @@ assert.equal(render({...appCard,bundles:[dedicated]}).incy.hidden,true)
 assert.equal(appsPage.incyOpen.href,'incy://add/'+base+hex(10))
 assert.equal(appsPage.incyDesktop.hidden,true)
 assert.equal(appsPage.incyInstall.children[0].href,'https://play.google.com/store/apps/details?id=llc.itdev.incy')
+assert.deepEqual(installLabels(appsPage.incyInstall),['Google Play','Скачать APK'])
 assert.equal(appsPage.open.href,'happ://add/'+base+'pair')
 appsPage.incyToggle.onclick()
 assert.equal(appsPage.observed.at(-1),base+hex(10))
@@ -393,6 +409,7 @@ assert.equal(appsPage.incyQR.hidden,false)
 await appsPage.incyCopy.onclick()
 assert.equal(copied.at(-1),base+hex(10))
 appButton(appsPage,'incy').onclick()
+assert.deepEqual(installLabels(appsPage.install),installLabels(appsPage.incyInstall))
 assert.equal(appsPage.open.href,'incy://add/'+base+'pair')
 assert.equal(appsPage.transport.hidden,true)
 assert.equal(appsPage.download.hidden,true)
@@ -416,6 +433,7 @@ assert.equal(appsPage.download.hidden,true)
 await settle()
 assert.equal(appsPage.open.href,'vpn://test_b')
 assert.equal(appsPage.install.children[0].href,'https://play.google.com/store/apps/details?id=org.amnezia.vpn')
+assert.deepEqual(installLabels(appsPage.install),['Google Play','Скачать APK · Android 11+ ARM64','Скачать APK · Android 9–10 ARM64'])
 assert.match(appsPage.help.textContent,/не обновляется/)
 await appsPage.copy.onclick()
 assert.equal(copied.at(-1),'vpn://test_b')
@@ -443,6 +461,13 @@ for(const name of ['Android','iOS','Windows','macOS','Linux']){
   assert.ok(appsPage.incyInstall.children.length)
   assert.ok(appsPage.incyInstall.children.every(a=>a.href.startsWith('https://')))
   assert.ok(appsPage.install.children.every(a=>a.href.startsWith('https://')))
+  assert.deepEqual(installLabels(appsPage.incyInstall),{
+    Android:['Google Play','Download APK'],iOS:['App Store'],
+    Windows:['Download for Windows · x64','Download for Windows · ARM64'],
+    macOS:['Download for macOS · Apple Silicon','Download for macOS · Intel'],
+    Linux:['Download DEB · x64','Download RPM · x64','Download DEB · ARM64','Download RPM · ARM64']
+  }[name])
+  if(name!=='Android')assert.deepEqual(installLabels(appsPage.install),['Download for '+name])
   assert.equal(appsPage.open.href,'vpn://test_b')
   assert.equal(appsPage.incyUrl.value,base+hex(10))
 }

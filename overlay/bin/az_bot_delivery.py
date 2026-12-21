@@ -29,7 +29,9 @@ KEY = "[0-9a-f]{20}"
 PAGE_ARGS = {
     "options": "", "link": "", "unshare": "", "publish": "", "hide": "",
     "describe": r"[\s\S]{0,400}",
-    "share": KEY + "(?:," + KEY + "){0,31}(?::(?:both|(?:only-)?(?:awg|amnezia)|retain|incy))?",
+    "share": (KEY + "(?:," + KEY + "){0,31}(?::(?:both|(?:only-)?(?:awg|amnezia)|retain|incy))?"
+              "|card"),
+    "router-policy": "(?:off|on(?::" + KEY + "(?:," + KEY + "){0,31})?)?",
     "wg-policy": KEY + "(?::(?:(?:wg|awg|amnezia)(?:,(?:wg|awg|amnezia)){0,2})?:(?:on|off))?",
 }
 PAGE_ARGS["share-keep"] = PAGE_ARGS["share"]
@@ -234,7 +236,7 @@ def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
             policy = hub.request(root, **request)
             policy["draft"] = hub.fingerprint("delivery", card["revision"])[:20]
             return policy
-    if op in ("options", "link"):
+    if op in ("options", "link") or (op == "router-policy" and not arg):
         require(not token)
         return hub.request(root, **request)
 

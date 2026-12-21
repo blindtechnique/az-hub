@@ -235,7 +235,13 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
     if confirm != token:
         raise ValueError("План изменился. Проверьте его заново")
     delivery = dict(groups.get(key, {}).get("wg_delivery", {}))
+    router = groups.get(key, {}).get("router_policy")
     if target:
+        other_router = groups.get(arg, {}).get("router_policy")
+        # A merge revokes the links. Do not copy private device grants across
+        # owners or silently drop a ban on prepared router files.
+        if router or other_router:
+            router = dict(files=all(r["files"] for r in (router, other_router) if r), devices=[])
         delivery.update(groups.get(arg, {}).get("wg_delivery", {}))
         groups.pop(arg, None)
     policy: Record = {"access": card["access"]} if "access" in card else {}
@@ -252,6 +258,8 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
             connections = az_connections.scoped(connections, [r for r in card["profiles"] if r["ref"] != arg])
         if arg in delivery:
             separated["wg_delivery"] = {arg: delivery.pop(arg)}
+        if router:
+            separated["router_policy"] = dict(files=router["files"], devices=[])
         if plan.get("pause_detached"):
             separated["access"] = dict(policy.get("access", {"until":0}), paused=True)
         groups[secrets.token_hex(10)] = separated
@@ -268,6 +276,8 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
     groups[key] = dict(groups.get(key, {}) if keep else {}, refs=refs, description=note, public=public, generation=secrets.token_hex(12))
     groups[key]["client_id"] = card["client_id"]
     groups[key].update(policy)
+    if router:
+        groups[key]["router_policy"] = router
     if delivery:
         groups[key]["wg_delivery"] = {ref: delivery[ref] for ref in refs if ref in delivery}
     for field in ("devices", "device_limit", "owner_name"):

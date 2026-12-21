@@ -1033,6 +1033,28 @@ for name in backup.page_style.SITES:
         g.apply("access", "resume")
         self.assertTrue(g.get(token))
 
+    def test_restore_preserves_dormant_router_address_after_last_key_revoked(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        g.apply("router-policy", "off")
+        # A legacy page had only one dedicated key. Revocation kept its URL.
+        groups = backup.registry.load(h.reg)
+        groups[g.id]["share"]["items"] = []
+        backup.registry.save(h.reg, groups)
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertFalse(g.call("router-policy")["router_files"])
+        self.assertTrue(g.call("link")["url"].endswith(token))
+        self.assertIsNone(g.get(token))
+        self.assertTrue(g.call("options")["needs_sync"])
+
     def test_restore_keeps_matrix_and_original_download(self):
         g = test_hub_share.Grants()
         g.setUp()

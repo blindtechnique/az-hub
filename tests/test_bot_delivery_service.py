@@ -345,6 +345,28 @@ class Delivery(unittest.TestCase):
             path.write_text(raw + "# new\n")
             self.assertIsNone(self.get(grant["keenetic"]))
 
+    def test_router_policy_disables_only_vendor_files_including_old_urls(self):
+        self.wg.write_text(self.router_fixture())
+        token = self.issue("card")
+        grant, = self.page(token)["bundles"]
+        self.assertTrue(self.call("show")["router_capable"])
+        files = [grant["keenetic"], *grant["routers"].values()]
+        self.assertTrue(all(self.get(f) for f in files))
+        self.assertTrue(self.rpc("router-policy")["router_files"])
+        plan = self.rpc("router-policy", "off")
+        self.assertTrue(plan["follows_card"])
+        self.assertTrue(self.rpc("router-policy", "off", plan["confirm"])["saved"])
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            self.rpc("router-policy", "off", plan["confirm"])
+        for url in files:
+            self.assertIsNone(self.get(url))
+        self.assertEqual(self.get(grant["file"])[1], self.wg.read_bytes())
+        after, = self.page(token)["bundles"]
+        self.assertFalse({"routers", "routerWG", "keenetic"} & after.keys())
+        self.assertFalse(self.call("show")["router_files"])
+        self.apply("router-policy", "on")
+        self.assertEqual(self.page(token)["bundles"], [grant])
+
     def test_router_awg_device_explicit_grant_and_revoke(self):
         token = self.issue()
         before = self.page(token)["bundles"]
@@ -374,6 +396,20 @@ class Delivery(unittest.TestCase):
         self.assertIsNone(self.get(item["routers"]["openwrt"]))
         self.assertEqual(self.page(token)["bundles"],before)
         self.assertEqual(conf.read_text(),raw)
+        self.apply("share-keep", "card")
+        policy = self.rpc("router-policy")
+        self.assertIn(choice, policy["router_options"])
+        self.assertEqual(policy["router_selected"], [])
+        self.assertEqual(self.page(token)["bundles"],before)
+        with self.assertRaises(ValueError):
+            self.call("router-policy", "on:"+"a"*20)
+        self.apply("router-policy", "on:"+choice)
+        one, = [b for b in self.page(token)["bundles"] if b["format"]=="keenetic"]
+        self.assertTrue(self.get(one["keenetic"]))
+        self.apply("router-policy", "off")
+        self.assertIsNone(self.get(one["keenetic"]))
+        self.apply("router-policy", "on")
+        self.assertEqual(self.page(token)["bundles"],before)
 
     def test_router_admin_document_and_caption(self):
         from types import SimpleNamespace

@@ -344,6 +344,11 @@ class Hub:
                 log(f"Недоступных привязок в закрытой карточке {len(missing)}. По имени не объединяю.")
             grant = group.get("share")
             if grant:
+                # Withdrawing the last dedicated router key leaves a dormant
+                # address. Nothing can be resolved until a new explicit grant.
+                if (grant.get("items") == [] and "router_policy" in group
+                        and not group["router_policy"]["devices"]):
+                    continue
                 # A paused VLESS account has no published feed. Its immutable
                 # reference and page digest are checked again on every request.
                 # Still validate every available file against its original grant.

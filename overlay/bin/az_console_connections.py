@@ -17,7 +17,7 @@ def summary(rows: list[Record]) -> list[str]:
     labels = [ui.clean(row["label"]) for row in rows]
     width = max(map(len, labels))
     narrow = width + 28 > shutil.get_terminal_size((80, 24)).columns
-    names = ("АЗ", "VPN") if narrow else MODES.values()
+    names = ("AZ", "VPN") if narrow else MODES.values()
     lines = [" " * width + "   " + "   ".join(names)]
     marks = {None: "—", True: "✓", False: "×"} if narrow else {None: "—", True: "вкл.", False: "выкл."}
     for row, label in zip(rows, labels):
@@ -36,6 +36,8 @@ def preview(root: Path, card: Record, changes: dict[Cell, bool]) -> bool:
     lines = [ui.clean(line) for line in plan["changes"]]
     lines += ["Права действуют на всех устройствах клиента.",
               "Ключи, ссылки, сроки и квоты сохранятся."]
+    if card.get("follows_card"):
+        lines.append("Права изменятся и на странице подключения у всех, у кого есть ссылка.")
     if not all(changes.values()):
         lines.append("Старые конфиги отключённых подключений перестанут передавать трафик.")
     if any(p == "vless" and not on for (p, _), on in changes.items()):

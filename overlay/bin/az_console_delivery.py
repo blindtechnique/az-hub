@@ -62,7 +62,7 @@ def grants(data):
     return [k for k in data.get("selected", []) if k in data["options"]] if data["shared"] else []
 
 
-def page_summary(data):
+def page_summary(data, *, card_apps=False):
     if not data["shared"]:
         return "Страница ещё не создана."
     rows = data.get("summary")
@@ -73,7 +73,18 @@ def page_summary(data):
     lines = [ui.clean(label) for label in rows] or ["Сейчас на странице нет доступных подключений."]
     if data.get("incy_hint"):
         lines.append(ui.clean(data["incy_hint"]))
-    if data.get("sync_apps") and not data.get("enable_incy"):
+    if data.get("card_page"):
+        if data.get("needs_sync"):
+            lines.append("У этой ссылки свои права. Проверьте изменения перед синхронизацией.")
+        elif data.get("follows_card"):
+            lines.append("Страница обновляется вместе с карточкой клиента.")
+        if data.get("enable_incy"):
+            lines.append("Подключить INCY можно в карточке клиента → «Приложения».")
+    elif card_apps and (data.get("enable_incy") or data.get("sync_apps") or data.get("restrict_apps")):
+        if data["options"]:
+            action = "Подключить INCY" if data.get("enable_incy") else "Изменить права ссылки"
+            lines.append(action + " можно в карточке клиента → «Приложения».")
+    elif data.get("sync_apps") and not data.get("enable_incy"):
         lines.append("На странице доступны не все приложения профилей. Права можно обновить в «Приложениях».")
     return "\n".join(lines)
 
@@ -82,7 +93,8 @@ def applications(root, card):
     # Never skip the actions for a previously issued link.
     data = hub.request(root, "options", card["id"]) if card.get("shared") else {}
     rows = [r for r in card["profiles"] if configurable(r)]
-    if len(rows) == 1 and not any(data.get(k) for k in ("enable_incy", "sync_apps", "restrict_apps")):
+    actions = ("enable_incy",) if data.get("card_page") else ("enable_incy", "sync_apps", "restrict_apps")
+    if len(rows) == 1 and not card.get("router_capable") and not any(data.get(k) for k in actions):
         fresh(root, card)
         return policy(root, card, rows[0])
     application_list(root, card, data, from_card=True)
@@ -96,27 +108,33 @@ def application_list(root, card, data, *, from_card=False):
         # A profile with every app disabled has no page options but must stay editable here.
         rows = [r for r in card.get("profiles", []) if configurable(r)]
         choices = [profile_label(card, r) for r in rows]
-        hint = ["Выберите профиль. Запреты действуют и на старые ссылки." if rows
-                else "Нет профилей с настройками приложений."]
+        router = from_card and card.get("router_capable")
+        hint = ["Запреты действуют и на старые ссылки." if rows or router else "Нет профилей с настройками приложений."]
         current = grants(data) if data else []
         selected = data.get("sync_selection") or current
         actions = []
         if from_card and data.get("enable_incy") and current:
             choices.append("Подключить INCY")
             actions.append(":incy")
-        if data.get("sync_apps") and selected:
-            choices.append("Обновить права ссылки")
-            actions.append(":both")
-            hint.append("Обновление прав откроет по ссылке все разрешённые приложения.")
-        for app in data.get("restrict_apps", ()):
-            choices.append("AWG по ссылке · только " + APPS[app])
-            actions.append(":only-" + app)
+        if not data.get("card_page"):
+            if data.get("sync_apps") and selected:
+                choices.append("Обновить права ссылки")
+                actions.append(":both")
+                hint.append("Обновление прав откроет по ссылке все разрешённые приложения.")
+            for app in data.get("restrict_apps", ()):
+                choices.append("AWG по ссылке · только " + APPS[app])
+                actions.append(":only-" + app)
+        if router:
+            choices.append("Роутер")
+            hint.append("Файлы для роутеров · " + ("разрешены" if card.get("router_files", True) else "запрещены"))
         if note:
             hint.append(note)
         pos = ui.choose("Приложения · " + card["name"], choices, "\n".join(hint), back)
         if not pos:
             return card, data
-        if pos > len(rows):
+        if router and pos == len(choices):
+            note = router_policy(root, card)
+        elif pos > len(rows):
             suffix = actions[pos-len(rows)-1]
             targets = selected if suffix == ":both" else current
             note = publish(root, card, data, targets, ",".join(targets) + suffix, sync=True)
@@ -129,36 +147,106 @@ def application_list(root, card, data, *, from_card=False):
                 data = hub.request(root, "options", card["id"])
 
 
+def router_policy(root, card):
+    title = "Роутер · " + card["name"]
+    state = hub.request(root, "router-policy", card["id"])
+    options = state["router_options"]
+    allowed = state["router_files"]
+    draft = set(state["router_selected"])
+    pos = 1
+    while True:
+        rows = [("✓  " if allowed else "·  ") + "Файлы для роутеров"]
+        hint = ["Обычные .conf и .ovpn настраиваются отдельно."]
+        if allowed:
+            rows.extend(("✓  " if key in draft else "·  ") + ui.clean(label) for key, label in options.items())
+            hint.append("Совместимые профили появятся в «Платформа → Роутер».")
+            if options:
+                hint.append("Отметьте отдельные ключи устройств, которые можно выдать по ссылке.")
+        elif draft:
+            hint.append("Сохранение запрета снимет отметки с отдельных ключей.")
+        rows.append("Сохранить")
+        pos = ui.choose(title, rows, "\n".join(hint), "К приложениям", default=pos)
+        if not pos:
+            return ""
+        if pos == len(rows):
+            break
+        if pos == 1:
+            allowed = not allowed
+        else:
+            draft.symmetric_difference_update([list(options)[pos-2]])
+    selected = [k for k in options if k in draft] if allowed else []
+    if allowed == state["router_files"] and set(selected) == set(state["router_selected"]):
+        return "Без изменений."
+    arg = ("on" if allowed else "off") + (":" + ",".join(selected) if selected else "")
+    plan = hub.request(root, "router-policy", card["id"], arg)
+    lines = ["Файлы для роутеров · " + ("разрешены" if plan["router_files"] else "запрещены"),
+             "Отдельные ключи · " + (", ".join(ui.clean(label) for label in plan["labels"]) or "нет"),
+             "Обычные .conf и .ovpn сохранят свои права."]
+    if plan["shared"]:
+        lines.append("Изменения увидят все, у кого есть ссылка на страницу подключения." if plan["follows_card"] else
+                     "Запреты вступят в силу сразу. Для новых ключей синхронизируйте страницу с карточкой.")
+    saved = apply(root, card, "router-policy", arg, title, lines, plan)
+    return "Права роутеров сохранены." if saved else ""
+
+
+def card_page_menu(data):
+    choices = {}
+    preview = page_summary(data)
+    if data["shared"] and data.get("summary", True):
+        choices["link"] = "Ссылка и QR"
+    if not data["shared"] and data["card_ready"]:
+        choices["create"] = "Создать страницу"
+    if data["shared"] and data["needs_sync"] and data["card_ready"]:
+        choices["sync"] = "Синхронизировать с карточкой"
+    if data["shared"]:
+        if data["card_ready"]:
+            choices["replace"] = "Заменить ссылку"
+        choices["revoke"] = "Отозвать ссылку"
+    if not data["card_ready"]:
+        preview += "\nПроверьте доступ, сроки и раздел «Приложения» в карточке клиента."
+    elif not data["shared"]:
+        preview += "\nСтраница получит подключения и приложения из карточки клиента."
+    return choices, preview
+
+
+def legacy_page_menu(card, data):
+    choices = {}
+    if data["shared"] and data.get("summary", True):
+        choices["link"] = "Ссылка и QR"
+    if data["options"]:
+        choices["edit"] = "Изменить подключения" if data["shared"] else "Создать страницу"
+    if data["shared"]:
+        choices["revoke"] = "Отозвать ссылку"
+    card_apps = card.get("router_capable") or ("connections" in card and any(configurable(row) for row in card.get("profiles", ())))
+    if not card_apps:
+        if data.get("configurable", True) or data.get("sync_apps") or data.get("restrict_apps"):
+            choices["apps"] = "Приложения"
+        if data.get("enable_incy") and grants(data):
+            choices["incy"] = "Подключить INCY"
+    preview = page_summary(data, card_apps=card_apps)
+    if not data["options"]:
+        preview += ("\nПроверьте доступ, сроки и раздел «Приложения» в карточке клиента." if card_apps
+                    else "\nПроверьте доступ, сроки и права приложений в профилях.")
+    return choices, preview
+
+
 def page(root, card, *, back="К карточке"):
     from az_console_files import link
     key, name = card["id"], card["name"]
     data = hub.request(root, "options", key)
-    if not data.get("retain_grants") and not data["shared"] and data["options"]:
+    if not data.get("card_page") and not data.get("retain_grants") and not data["shared"] and data["options"]:
         return edit_page(root, card, data)
     while True:
-        choices = {}
-        if data["shared"] and data.get("summary", True):
-            choices["link"] = "Ссылка и QR"
-        if data["options"]:
-            choices["edit"] = "Изменить подключения" if data["shared"] else "Создать страницу"
-        if data["shared"]:
-            choices["revoke"] = "Отозвать ссылку"
-        if data.get("configurable", True) or data.get("sync_apps") or data.get("restrict_apps"):
-            choices["apps"] = "Приложения"
-        selected = grants(data)
-        if data.get("enable_incy") and selected:
-            choices["incy"] = "Подключить INCY"
-        preview = page_summary(data)
-        if not data["options"]:
-            preview += "\nПроверьте доступ, сроки и права приложений в профилях."
+        choices, preview = card_page_menu(data) if data.get("card_page") else legacy_page_menu(card, data)
         pos = ui.choose("Страница подключения · " + name, list(choices.values()), preview, back,
-                        default=0 if next(iter(choices), None) == "revoke" else 1)
+                        default=0 if next(iter(choices), None) in ("replace", "revoke") else 1)
         if not pos:
             return ""
         action = list(choices)[pos-1]
         if action == "apps":
             card, data = application_list(root, card, data)
         elif action == "incy":
+            selected = grants(data)
             result = publish(root, card, data, selected, ",".join(selected) + ":incy", sync=True)
             if result:
                 return result
@@ -171,6 +259,10 @@ def page(root, card, *, back="К карточке"):
                      "Выданные ключи и подписки сохранятся."]
             if apply(root, card, "unshare", "", name, lines):
                 return "Ссылка отозвана."
+        elif data.get("card_page"):
+            result = publish_card(root, card, data, action)
+            if result:
+                return result
         else:
             result = edit_page(root, card, data)
             if result or not data.get("retain_grants"):
@@ -234,12 +326,53 @@ def confirm_incy(root, card, arg, plan):
     lines = ["В INCY появится единая подписка VLESS и AWG.",
              "В профилях и по прежней ссылке откроются AmneziaWG, скачивание .conf и QR."]
     lines.extend("  • " + ui.clean(label) for label in changes)
-    lines.extend(["Доступ получат все, у кого есть ссылка, включая совместимые файлы для роутеров.",
+    routers = "Включены совместимые файлы для роутеров." if card.get("router_files", True) else "Файлы для роутеров останутся запрещены."
+    lines.extend(["Доступ получат все, у кого есть ссылка. " + routers,
                   "Если скачивание в /my уже разрешено, клиент сможет получить файлы и там.",
                   "Ключи и адрес страницы останутся прежними."])
     saved = apply(root, card, "share-keep", arg, "Подключить INCY · " + card["name"], lines,
                   dict(plan, confirm=plan["keep_confirm"]))
     return "INCY подключён. Адрес страницы сохранён." if saved else ""
+
+
+def plan_lines(data, selected, plan):
+    if "summary" in plan:
+        lines = [ui.clean(label) for label in plan["summary"]]
+        if plan.get("incy_hint"):
+            lines.append(ui.clean(plan["incy_hint"]))
+    else:
+        lines = legacy_summary(data, selected, plan)
+    if plan.get("description"):
+        lines.append("Видимое описание · " + ui.clean(plan["description"]))
+    return lines
+
+
+def publish_card(root, card, data, action):
+    from az_console_files import link
+    name = card["name"]
+    plan = hub.request(root, "share", card["id"], "card")
+    if plan["replacing"] != data["shared"] or "summary" not in plan:
+        raise ValueError("Страница изменилась. Откройте её заново.")
+    lines = plan_lines(data, [], plan)
+    lines.append("Страница будет обновляться вместе с подключениями и приложениями карточки.")
+    keep = action == "sync"
+    if keep:
+        if not plan.get("keep_confirm"):
+            raise ValueError("Не удалось сохранить адрес страницы. Проверьте её заново.")
+        plan = dict(plan, confirm=plan["keep_confirm"])
+        lines.append("Адрес сохранится. Все, у кого есть ссылка, получат указанные права.")
+        lines.append("Ссылки на исключённые файлы перестанут работать.")
+    elif action == "replace":
+        lines.append("Прежняя ссылка и ссылки на её файлы перестанут работать. Передайте клиенту новый адрес.")
+    else:
+        lines.append("Создать страницу с этими правами?")
+    saved = apply(root, card, "share-keep" if keep else "share", "card", name, lines, plan)
+    if not saved:
+        return ""
+    if keep:
+        return "Страница синхронизирована. Адрес сохранён."
+    link(root, name, saved["url"])
+    return "Ссылка заменена." if action == "replace" else "Страница сохранена."
 
 
 def publish(root, card, data, selected, arg, *, sync=False):
@@ -251,14 +384,7 @@ def publish(root, card, data, selected, arg, *, sync=False):
     if sync and arg.endswith(":incy"):
         return confirm_incy(root, card, arg, plan)
     op = "share"
-    if "summary" in plan:
-        lines = [ui.clean(label) for label in plan["summary"]]
-        if plan.get("incy_hint"):
-            lines.append(ui.clean(plan["incy_hint"]))
-    else:
-        lines = legacy_summary(data, selected, plan)
-    if plan.get("description"):
-        lines.append("Видимое описание · " + ui.clean(plan["description"]))
+    lines = plan_lines(data, selected, plan)
     if sync:
         op = "share-keep"
         if ":only-" in arg:
@@ -371,6 +497,8 @@ def policy(root, card, row):
     arg = ",".join(base_apps) + (":on" if download else ":off")
     lines = ["Приложения · " + (", ".join(entries[k] for k in apps) or "нет"),
              label + (" разрешено" if download else " запрещено")]
+    if card.get("follows_card"):
+        lines.append("Изменения увидят все, у кого есть ссылка на страницу подключения.")
     if vl:
         if not apps or (state["hwid"] and "happ" not in apps):
             raise ValueError("Оставьте Happ для HWID." if state["hwid"] else "Оставьте хотя бы одно приложение.")

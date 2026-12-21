@@ -200,6 +200,7 @@ class Downloads:
                     + "\n\nПриложения · " + selected_labels(mask)
                     + "\nСкачивание JSON: " + ("разрешено" if mask & JSON_BIT else "запрещено")
                     + amnezia_status(mask)
+                    + "\nИзменения затронут все действующие страницы этого профиля и /my."
                     + "\nПрежние ссылки на исключённые форматы перестанут работать.")
             return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], nav]))
         rows = []

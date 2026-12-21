@@ -130,6 +130,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         downloads = (await self.click(give))["📥 Скачать из профиля"]
         for path, parent in ((downloads, give), (card["📁 Профили и файлы"], self.card)):
             profiles = await self.click(path)
+            self.assertNotIn("➕ Добавить протокол", profiles)
             for label in ("AWG", "VLESS"):
                 opened = next(value for text, value in profiles.items() if label in text or
                               label == "AWG" and "AmneziaWG" in text)
@@ -204,7 +205,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         before = (self.conf.read_bytes(), self.vless.read_bytes())
         revision = self.read("show", self.key)["connections"]["revision"]
         buttons = await self.click(self.matrix)
-        buttons = await self.click(buttons["✅ VLESS · АЗ"])
+        buttons = await self.click(buttons["✅ VLESS · AZ"])
         buttons = await self.click(buttons["✅ AWG 2.0 · VPN"])
         self.assertFalse(self.calls)
         plan = await self.click(buttons["Проверить изменения · 2"])
@@ -212,18 +213,18 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Отключить AWG 2.0 · Полный VPN", self.text)
         self.assertEqual(self.calls[0][3:], (f"matrix:{revision}:awg2.vpn.off,vless.az.off", ""))
         draft = await self.click(plan[BACK])
-        self.assertIn("⏸ VLESS · АЗ", draft)
+        self.assertIn("⏸ VLESS · AZ", draft)
         self.assertNotIn("hub_pending", self.data)
-        self.assertIn("✅ VLESS · АЗ", await self.click(draft["Отменить изменения"]))
+        self.assertIn("✅ VLESS · AZ", await self.click(draft["Отменить изменения"]))
         await self.click(plan[APPLY])
         self.assertIn("устарело", self.text)
         self.assertEqual(self.read("show", self.key)["connections"]["revision"], revision)
         buttons = await self.click(self.matrix)
-        buttons = await self.click(buttons["✅ VLESS · АЗ"])
+        buttons = await self.click(buttons["✅ VLESS · AZ"])
         plan = await self.click(buttons["Проверить изменения · 1"])
         saved = await self.click(plan[APPLY])
         self.assertEqual(saved[BACK], self.card)
-        self.assertIn("⏸ VLESS · АЗ", saved)
+        self.assertIn("⏸ VLESS · AZ", saved)
         self.assertIn("✅ VLESS · VPN", saved)
         self.assertIn("✅ AWG 2.0 · VPN", saved)
         await self.click(plan[APPLY])
@@ -259,20 +260,20 @@ class Connections(unittest.IsolatedAsyncioTestCase):
 
     async def test_column_excludes_missing_profiles_and_controls_do_not_overlap(self):
         buttons = await self.click(self.matrix)
-        old = buttons["✅ VLESS · АЗ"]
+        old = buttons["✅ VLESS · AZ"]
         buttons = await self.click(buttons["Откл. все · VPN"])
         self.assertEqual(self.data["matrix"]["changed"], ["awg2.vpn", "vless.vpn"])
         await self.click(old)
         self.assertIn("устарел", self.text)
         self.assertEqual(self.data["matrix"]["changed"], ["awg2.vpn", "vless.vpn"])
-        buttons = await self.click(buttons["➕ AWG 2.0 · АЗ"])
+        buttons = await self.click(buttons["➕ AWG 2.0 · AZ"])
         self.assertIn("Сначала примените", self.text)
         buttons = await self.click(buttons["Вкл. все · VPN"])
         self.assertEqual(self.data["matrix"]["changed"], [])
         self.assertNotIn(APPLY, buttons)
         with patch.object(bot, "installed_profiles", return_value={"antizapret": "AWG 2.0 · AntiZapret"}), \
                 patch.object(bot.registry_reader, "change_profile") as create:
-            wizard = await self.click(buttons["➕ AWG 2.0 · АЗ"])
+            wizard = await self.click(buttons["➕ AWG 2.0 · AZ"])
             self.assertIn("Выберите маскировку", self.text)
             self.assertEqual(wizard[BACK], self.matrix)
             matrix = await self.click(wizard[BACK])
@@ -284,7 +285,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_revision_expired_draft_and_private_menu(self):
         buttons = await self.click(self.matrix)
-        changed = await self.click(buttons["✅ VLESS · АЗ"])
+        changed = await self.click(buttons["✅ VLESS · AZ"])
         self.apply("access", "pause")
         await self.click(changed["Проверить изменения · 1"])
         self.assertIn("устарел", self.text)
@@ -300,7 +301,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
 
     async def test_cross_actor_replay_and_simultaneous_confirmation(self):
         buttons = await self.click(self.matrix)
-        change = buttons["✅ VLESS · АЗ"]
+        change = buttons["✅ VLESS · AZ"]
         await self.click(change, 42)
         self.assertIn("устарел", self.text)
         buttons = await self.click(change)

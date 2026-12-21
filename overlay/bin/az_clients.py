@@ -167,6 +167,12 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             if key not in view:
                 raise ValueError("Карточка недоступна")
             view[key]["connections"] = connection_matrix(view[key])
+            if groups.get(key, {}).get("share", {}).get("follows_card") is True:
+                view[key]["follows_card"] = True
+            if any(r["source"] == "openvpn" or r["source"].startswith(("wg/", "awg"))
+                   for r in view[key]["profiles"]):
+                view[key]["router_capable"] = True
+                view[key]["router_files"] = groups.get(key, {}).get("router_policy", {}).get("files", True)
             for row in view[key]["profiles"]:
                 if "connection_rules" in view[key]:
                     row["disabled_modes"] = disabled_modes(view[key], row)
@@ -241,11 +247,15 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             result = attach(groups, view, key, arg, confirm)
             if confirm:
                 new_refs = set(groups[key]["refs"]) - {r["ref"] for r in view[key]["profiles"]}
-                set_initial_apps(root, groups[key], (r for r in inventory["records"] if r["ref"] in new_refs))
+                issued = [r for r in inventory["records"] if r["ref"] in new_refs]
+                set_initial_apps(root, groups[key], issued)
+                if groups[key].get("share", {}).get("follows_card"):
+                    import az_share
+                    az_share.extend_card(root, groups[key], issued)
                 sync_access = bool(groups[key].get("access") or groups[key].get("connections"))
                 save(path, groups)
             return result
-        if op in ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy", "wg-native-files"):
+        if op in ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy", "router-policy", "wg-native-files"):
             import sys
             here = str(Path(__file__).resolve().parent)
             if here not in sys.path:
@@ -275,7 +285,9 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
                 view[key] = dict(id=key, profiles=[], revision=fingerprint(groups[key]))
             if key not in view:
                 raise ValueError("Откройте карточку заново")
-            if op == "wg-policy":
+            if op == "router-policy":
+                plan = az_share.router_policy(root, groups, view[key], arg, confirm, inventory["issues"])
+            elif op == "wg-policy":
                 plan = az_share.wg_policy(root, groups, view[key], arg, confirm, inventory["issues"])
             else:
                 plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
@@ -342,7 +354,7 @@ def identities(root):
 def main():
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "router-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
     parser.add_argument("value", nargs="?", default="", help="speed: Мбит/с, например 20, 20/5 (скачивание/отдача), 0 (без лимита). budget: ГБ, +ГБ, reset, 0 (без лимита), period-day, period-week, period-month, period-off, slow-2, block. access: matrix:REV:vless.vpn.off (REV из show → connections.revision), mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")

@@ -210,6 +210,9 @@ def register(
             plan = access.change(root, groups, card, "temporary:" + term, "")
             access.change(root, groups, card, "temporary:" + term, plan["confirm"])
     hub.set_initial_apps(root, groups[key], issued)
+    if op == "profile-attach" and groups[key].get("share", {}).get("follows_card"):
+        import az_share
+        az_share.extend_card(root, groups[key], issued)
     hub.save(path, groups)
     return key, issued
 

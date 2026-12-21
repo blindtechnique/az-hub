@@ -281,7 +281,11 @@ def add_profile(root, card, did="", *, service_only=""):
             duration += "d"
     if card.get("delete_at"):
         lines.append("Автоудаление вместе с карточкой · " + ui.when(card["delete_at"]))
-    lines.append("Срок, квота и режимы карточки сохранятся.\nСостав ранее выданных ссылок не изменится.")
+    lines.append("Срок, квота и режимы карточки сохранятся.")
+    if card.get("follows_card") and not did:
+        lines.append("Новый профиль станет доступен всем, у кого есть действующая ссылка на страницу подключения.")
+    else:
+        lines.append("Состав ранее выданных ссылок не изменится.")
     if did:
         arg = f"{did} {service} {duration} {preset}"
         result = apply(root, card, "device-issue", arg, "Новый ключ устройства", lines)
@@ -326,6 +330,8 @@ def profiles(root, key, stats=False, *, back="К карточке", files_only=F
             if reason:
                 suffix += " · " + reason
             labels.append(dot + profile_label(card, row) + suffix)
+        can_add = (not stats and not files_only and not card.get("connections", {}).get("rows")
+                   and not card["missing"] and not hub.closed(card))
         if stats:
             counters = card["traffic"].values()
             hint = traffic_lines(counters) + addresses(counters, 3)
@@ -333,7 +339,7 @@ def profiles(root, key, stats=False, *, back="К карточке", files_only=F
             labels.append("Обновить")
         else:
             hint = ["Выберите профиль для просмотра." if rows else "Нет доступных профилей. Проверьте устройства."]
-            if not files_only and not card["missing"] and not hub.closed(card):
+            if can_add:
                 labels.append("Добавить протокол")
         if note:
             hint.append(note)
@@ -344,7 +350,7 @@ def profiles(root, key, stats=False, *, back="К карточке", files_only=F
         note = ""
         if pos <= len(rows):
             profile_info(root, card, rows[pos-1], recent)
-        elif not stats:
+        elif can_add:
             note = add_profile(root, card)
             pos = 1
 
@@ -365,7 +371,7 @@ def device_menu(root, key, did):
             if len(rows) < len(device["refs"]):
                 items.append(("Отвязать отсутствующие ключи", "device-clean", ""))
             elif not card["missing"] and not hub.closed(card):
-                items.append(("Добавить протокол", "add", ""))
+                items.append(("Добавить протокол устройству", "add", ""))
             for row in rows:
                 if row["service"] == "vless":
                     mode = row.get("hwid")
@@ -561,7 +567,7 @@ def issue(root, card):
             return ""
         hint = ["Доступ к странице и файлам в /my выдаётся отдельно в Telegram."]
         if card.get("shared"):
-            hint.insert(0, "У клиента есть страница. Можно показать прежнюю ссылку или изменить её состав.")
+            hint.insert(0, "У клиента уже есть страница подключения.")
         elif "page" not in options:
             hint.insert(0, "Выдача страниц на сервере отключена.")
         pos = ui.choose("Выдать доступ · " + card["name"], list(options.values()), "\n".join(hint), "К карточке")
@@ -585,7 +591,7 @@ def show(root, key):
         options = {}
         if card.get("connections", {}).get("rows"):
             options["connections"] = "Подключения"
-        if any(delivery.configurable(row) for row in card["profiles"]):
+        if card.get("router_capable") or any(delivery.configurable(row) for row in card["profiles"]):
             options["apps"] = "Приложения"
         if card["profiles"] or card.get("shared"):
             options["issue"] = "Выдать доступ"

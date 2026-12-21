@@ -91,7 +91,7 @@ def preview(data):
         lines += [escape(plan["title"]), "Будут отозваны · " + escape(", ".join(data["protocols"])),
                   "Ключи других устройств сохранятся. Новое устройство добавляется отдельно."]
     elif data["kind"] == "protocol":
-        lines.append("Прежние ссылки сохранят свой набор протоколов.")
+        lines.append("Если страница связана с карточкой, новый протокол получат все, у кого есть ссылка.")
     elif data["kind"] == "budget":
         lines.append("Новая квота · " + volume(plan["limit"]))
         lines.append("Уже использовано · " + volume(plan["used"]))

@@ -16,7 +16,7 @@ from message_format import heading
 
 Payload = dict[str, Any]
 Handler = Callable[..., Awaitable[Any]]
-MODES = {"az": "АЗ", "vpn": "VPN"}
+MODES = {"az": "AZ", "vpn": "VPN"}
 STALE = "Выбор устарел. Откройте подключения заново."
 _claim = asyncio.Lock()
 
@@ -62,6 +62,8 @@ def _review(card: Payload, plan: Payload, changes: list[str]) -> str:
         raise ValueError(STALE)
     lines = [heading("🔌", "Изменить подключения?", card["name"][:120]), ""]
     lines.extend("• " + escape(label) for label in plan["changes"])
+    if card.get("follows_card"):
+        lines.append("Состав страницы обновится по прежней ссылке для всех её получателей.")
     lines += ["", "Изменения затронут все устройства клиента с этими подключениями.",
               "Ключи и ссылки сохранятся. Сроки, квоты и общая пауза продолжат действовать."]
     if any(v.endswith(".off") for v in changes):
@@ -136,7 +138,7 @@ async def menu(c: Any, state: Any, key: str, arg: str, card: Payload, draft: Pay
 
     missing = "➕ Добавить профиль" if can_add else "— Нет профиля"
     lines = [heading("🔌", "Подключения", card["name"][:120]), "",
-             "Слева — AntiZapret (АЗ), справа — полный VPN.",
+             "Слева — AntiZapret (AZ), справа — полный VPN.",
              "✅ Разрешено · ⏸ Выключено" + (" · " + missing if None in values.values() else ""),
              "Выбор действует на всех устройствах клиента."]
     if saved:

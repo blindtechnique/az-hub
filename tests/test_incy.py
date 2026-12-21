@@ -77,6 +77,83 @@ class Incy(unittest.TestCase):
             self.assertEqual(mode, "az")
             self.assertTrue(url.startswith(self.cfg["base"] + "/"))
 
+    def test_card_sync_preserves_url_and_follows_matrix_and_app_rights(self):
+        self.page = self.lab.issue(self.awg + "," + self.az)
+        self.key = self.lab.page(self.page)["incy"]
+        old = self.lab.page(self.page)
+        old_profiles = self.profiles()
+        self.assertEqual(len(old_profiles), 4)
+        self.assertTrue(self.call("options")["needs_sync"])
+        plan = self.call("share", "card")
+        self.assertEqual(len(plan["summary"]), 2)
+        self.assertTrue(any("полный VPN" in row for row in plan["summary"]))
+        self.assertEqual(self.lab.page(self.page), old)
+        self.assertEqual(self.profiles(), old_profiles)
+        self.call("share-keep", "card", plan["keep_confirm"])
+        with self.assertRaises(ValueError):
+            self.call("share-keep", "card", plan["keep_confirm"])
+        self.assertTrue(self.call("show")["follows_card"])
+        self.assertFalse(self.call("options")["needs_sync"])
+        self.assertEqual(len(self.profiles()), 7)
+        self.assertEqual(self.lab.page(self.page)["incy"], self.key)
+        for state, count in (("off", 4), ("on", 7)):
+            revision = self.call("show")["connections"]["revision"]
+            self.apply("access", f"matrix:{revision}:vless.vpn.{state}")
+            m.project_access(self.cfg, self.root / hub.STORE)
+            self.build()
+            self.assertEqual(len(self.profiles()), count)
+            self.assertFalse(self.call("options")["needs_sync"])
+        ref = next(r["ref"] for r in self.call("show")["profiles"] if r.get("wg_delivery"))
+        self.apply("wg-policy",ref + "::off")
+        self.assertNotIn("incy", self.lab.page(self.page))
+        self.apply("wg-policy",ref + ":awg:on")
+        self.assertEqual(len(self.profiles()), 7)
+        self.assertTrue(self.call("link")["url"].endswith(self.page))
+
+    def test_card_created_with_one_mode_keeps_disabled_mode_private(self):
+        self.apply("access", "mode-vpn-off")
+        before = (self.root / hub.STORE).read_bytes()
+        with self.assertRaisesRegex(ValueError, "VLESS ещё применяет"):
+            self.call("share", "card")
+        self.assertEqual((self.root / hub.STORE).read_bytes(), before)
+        m.project_access(self.cfg, self.root / hub.STORE)
+        self.build()
+        self.page = self.lab.issue("card")
+        self.key = self.lab.page(self.page)["incy"]
+        self.assertNotIn(self.user["vpn"], str(self.profiles()))
+        self.assertEqual(len(self.profiles()), 4)
+        self.apply("access", "mode-vpn-on")
+        m.project_access(self.cfg, self.root / hub.STORE)
+        self.build()
+        self.assertEqual(len(self.profiles()), 7)
+
+    def test_confirmed_attach_extends_only_following_pages_in_cli_and_worker(self):
+        import az_bot_profiles
+        for through_worker in (True, False):
+            with self.subTest(worker=through_worker):
+                client = lab.Grants()
+                self.addCleanup(client.doCleanups)
+                client.setUp()
+                token = client.issue("card")
+                original, = client.page(token)["bundles"]
+                arg = json.dumps(["alex","vless"])
+                digest = client.call("attach",arg)["confirm"]
+                client.put("etc/antizapret-vless/state.json",json.dumps(self.cfg))
+                client.put("etc/antizapret-vless/feed.json",self.file.read_text())
+                owner, = [c for c in client.cards() if c["id"] != client.id]
+                self.assertEqual(client.page(token)["bundles"], [original])
+                if through_worker:
+                    az_bot_profiles.register(client.root, "profile-attach", client.id,
+                                             ["alex", "vless", "0", "default", ""], digest,
+                                             owner["profiles"][0]["ref"])
+                else:
+                    client.call("attach", arg, digest)
+                bundles = client.page(token)["bundles"]
+                self.assertIn(original, bundles)
+                self.assertEqual(len(bundles), 2)
+                self.assertTrue(any("combined" in row for row in bundles))
+                self.assertFalse(client.call("options")["needs_sync"])
+
     def test_exact_profiles_refresh_and_rotation(self):
         self.assertNotIn("PrivateKey", json.dumps(self.lab.page(self.page)))
         self.assertNotEqual(self.page,self.key)

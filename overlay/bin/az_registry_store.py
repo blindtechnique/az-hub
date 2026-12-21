@@ -104,6 +104,8 @@ def load(path: Path) -> dict[str, Record]:
                     or not isinstance(rule.get("apps"), list)
                     or not all(app in ("wg", "awg", "amnezia") for app in rule["apps"])):
                 raise ValueError("Повреждены правила выдачи WG/AWG")
+        import az_registry_page
+        az_registry_page.validate(group)
         validate_devices(group)
         seen.update(refs)
     az_identity.prepare(data["groups"])
@@ -114,6 +116,8 @@ def save(path: Path, groups: dict[str, Record]) -> None:
     import os
     import tempfile
     for group in groups.values():
+        import az_registry_page
+        az_registry_page.validate(group)
         if "connections" in group:
             az_connections.validate(group["connections"])
     az_identity.prepare(groups)

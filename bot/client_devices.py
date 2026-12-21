@@ -111,7 +111,7 @@ async def device_card(card, did, device, presence):
         lines.append("⚠️ Выпуск был прерван. Проверьте результат перед продолжением.")
         rows.append([("Проверить выпуск",f"hub:drecover:{key}:{did}")])
     rows.extend([
-        [("➕ Добавить протокол", f"hub:dissue:{key}:{did}")],
+        [("➕ Добавить протокол устройству", f"hub:dissue:{key}:{did}")],
         [("Переименовать", f"hub:drename:{key}:{did}"), ("Отозвать", f"hub:drevoke:{key}:{did}")],
         back("hub:devices:" + key),
     ])

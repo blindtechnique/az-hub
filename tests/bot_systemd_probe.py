@@ -484,10 +484,7 @@ class Walk:
                 assert ("sendPhoto", 42) in self.session.files
             print("PASS verified delivery", svc, flush=True)
         await self.visit("hub:sharing:" + client)
-        await hit("hub:choose:")
-        await hit("hub:toggle:")
-        await hit("hub:issue:")
-        await hit("hub:address:")
+        await hit("hub:preplace:")
         assert "hub:apply:" in " ".join(self.buttons)
         await self.visit(card)
         print("PASS preview without changing existing grants", self.seq, flush=True)

@@ -13,12 +13,12 @@
 html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
 main{max-width:660px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
-header,footer{padding:0 5px}
+header{padding:0 5px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
 .mark{flex:none;display:flex}
 .page-icon{flex:none;border-radius:30%;object-fit:cover}
 h1{font-size:clamp(21px,5.6vw,28px);line-height:1.2;overflow-wrap:anywhere;margin:3px 0}
-small,footer,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
+small,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
 small{font-weight:600}
 section{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:clamp(15px,4vw,25px)}
 dl{margin:0 0 20px;padding-bottom:18px;border-bottom:1px solid var(--line);font-size:14px}
@@ -59,7 +59,18 @@ summary{cursor:pointer;font-weight:600;padding:12px 0}
 #qr,#incyQR,#mtQR{text-align:center;margin-top:16px}
 #code,#incyCode,#mtCode{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
 p{margin:10px 0 0}
-footer{margin-top:16px}
+#privacyNotice{width:min(390px,calc(100% - 32px));max-height:calc(100% - 40px);max-height:calc(100dvh - 40px);
+ margin:auto;padding:clamp(18px,5vw,26px);border:1px solid var(--line);border-radius:20px;
+ color:var(--fg);background:var(--paper);box-shadow:0 18px 70px #080c2638;overflow:auto;overscroll-behavior:contain}
+#privacyNotice::backdrop{background:#0b0f23a3}
+html:has(#privacyNotice[open]){overflow:hidden}
+main>#privacyText{margin:18px 4px}
+#privacyText h2{display:flex;align-items:center;gap:12px;margin:0;font-size:20px;line-height:1.25;overflow-wrap:anywhere}
+#privacyText svg{flex:none;padding:9px;color:var(--brand);background:var(--soft);border-radius:13px}
+#privacyMessage{font-size:16px;margin:14px 0}
+#privacyNotice label{display:flex;align-items:center;gap:10px;min-height:44px;margin:0;font-weight:500;cursor:pointer}
+#privacySkip{appearance:auto;accent-color:var(--button);width:20px;height:20px;min-height:0;flex:none;margin:0;padding:0;cursor:pointer}
+#privacyAccept{margin:14px 0 0}
 #status,#incyStatus,#mtStatus{color:var(--green)}
 #description{white-space:pre-wrap}
 #manual input{font-size:16px}
@@ -285,7 +296,14 @@ header h1{min-width:0}
 </section>
 <section id="empty" role="status" hidden></section>
 </section>
-<footer data-en="Keep this link private. Anyone who has it can use your access.">Это личная ссылка. Каждый, у кого она есть, может пользоваться вашим доступом.</footer>
+<div id="privacyText">
+<h2><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></svg><span id="privacyTitle" data-en="Keep this link private">Это личная ссылка</span></h2>
+<p id="privacyMessage" data-en="Anyone who has it can use your access.">Каждый, у кого она есть, может пользоваться вашим доступом.</p>
+</div>
+<dialog id="privacyNotice" hidden aria-labelledby="privacyTitle" aria-describedby="privacyMessage">
+<label><input id="privacySkip" type="checkbox" autocomplete="off"><span data-en="Don’t show again">Не показывать больше</span></label>
+<button id="privacyAccept" type="button" class="open" autofocus data-en="Got it">Понятно</button>
+</dialog>
 </main>
 <script>
 const qrLibrary=(()=>{
@@ -391,6 +409,11 @@ SOFTWARE.
  }
  if(vpn&&catalogue)bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
     routers:{mikrotik:ticket(30),openwrt:ticket(31),tplink:ticket(32)},file:base+'full.ovpn'})
+ if(input.get('router')==='0')for(const bundle of bundles){
+   delete bundle.routerWG
+   delete bundle.keenetic
+   delete bundle.routers
+ }
  const incy=bundles.some(bundle=>['awg','am'].includes(bundle.format)&&bundle.file)
  return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
@@ -464,6 +487,27 @@ SOFTWARE.
  const tr=(ru,en)=>lang==='en'?en:ru
  let lastApp=preference('app')
  function remember(key,value){try{localStorage.setItem('az-demo-'+key,value)}catch{}}
+ function privacyNotice(){
+  const note=el('privacyText'),dialog=el('privacyNotice')
+  if(!el('empty').hidden||(displayedUntil&&displayedUntil<=Date.now()/1000)||preference('privacy')==='1'){
+   note.hidden=true
+   return
+  }
+  // Without modal support the original warning remains readable in the page.
+  if(typeof dialog.showModal!=='function')return
+  const skip=el('privacySkip')
+  skip.checked=false
+  el('privacyAccept').onclick=()=>{
+   if(skip.checked)remember('privacy','1')
+   dialog.close()
+  }
+  dialog.prepend(note)
+  dialog.hidden=false
+  try{dialog.showModal()}catch{
+   dialog.hidden=true
+   dialog.before(note)
+  }
+ }
  function tap(){
   if(!globalThis.matchMedia?.('(any-pointer: coarse)').matches||
      globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches)return
@@ -526,28 +570,40 @@ SOFTWARE.
   incy:{
    Android:[['Google Play',play('llc.itdev.incy')],['APK',incyAssets+'Incy.apk']],
    iOS:[['App Store','https://apps.apple.com/ru/app/incy/id6756943388']],
-   Windows:[['EXE · x64',incyAssets+'incy-windows-setup.exe'],['EXE · ARM64',incyAssets+'incy-windows-arm64-setup.exe']],
-   macOS:[['DMG · Apple Silicon',incyAssets+'incy-macos-arm64.dmg'],['DMG · Intel',incyAssets+'incy-macos-intel.dmg']],
+   Windows:[['x64',incyAssets+'incy-windows-setup.exe'],['ARM64',incyAssets+'incy-windows-arm64-setup.exe']],
+   macOS:[['Apple Silicon',incyAssets+'incy-macos-arm64.dmg'],['Intel',incyAssets+'incy-macos-intel.dmg']],
    Linux:[['DEB · x64',incyAssets+'incy-linux-x64.deb'],['RPM · x64',incyAssets+'incy-linux-x64.rpm'],['DEB · ARM64',incyAssets+'incy-linux-arm64.deb'],['RPM · ARM64',incyAssets+'incy-linux-arm64.rpm']]},
   happ:{
    iOS:[['App Store · RU (NetTrace Pro)','https://apps.apple.com/ru/app/nettrace-pro/id6836293671'],['App Store · Global','https://apps.apple.com/us/app/happ-proxy-utility/id6504287215']],
    Android:[['APK','https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk']],
-   Windows:[['EXE · x64',happAssets+'setup-Happ.x64.exe'],['EXE · ARM64',happAssets+'setup-Happ.arm64.exe']],
+   Windows:[['x64',happAssets+'setup-Happ.x64.exe'],['ARM64',happAssets+'setup-Happ.arm64.exe']],
    Linux:[['DEB · x64',happAssets+'Happ.linux.x64.deb'],['RPM · x64',happAssets+'Happ.linux.x64.rpm'],['DEB · ARM64',happAssets+'Happ.linux.arm64.deb'],['RPM · ARM64',happAssets+'Happ.linux.arm64.rpm']]},
-  v2rayng:{Android:[['APK · Universal','https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_universal.apk'],['GitHub Releases',installers.v2rayng.Android]]},
-  singbox:{Android:[['Google Play',play('io.nekohasekai.sfa')],['APK · Universal',sbAssets+'SFA-1.14.9-universal.apk']],
+  v2rayng:{Android:[['APK','https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_universal.apk'],['GitHub',installers.v2rayng.Android]]},
+  singbox:{Android:[['Google Play',play('io.nekohasekai.sfa')],['APK',sbAssets+'SFA-1.14.9-universal.apk']],
    iOS:[['App Store','https://apps.apple.com/app/sing-box-mt/id6785326793']],
-   Windows:[['EXE · x64',sbAssets+'SFW-1.14.9-x64.exe'],['EXE · ARM64',sbAssets+'SFW-1.14.9-arm64.exe']]},
-  AmneziaVPN:{Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],Windows:[['EXE · x64',amAssets+'windows_x64.exe']]},
+   Windows:[['x64',sbAssets+'SFW-1.14.9-x64.exe'],['ARM64',sbAssets+'SFW-1.14.9-arm64.exe']]},
+  AmneziaVPN:{Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],Windows:[['x64',amAssets+'windows_x64.exe']]},
   AmneziaWG:{Android:[['Google Play',play('org.amnezia.awg')],['APK','https://github.com/amnezia-vpn/amneziawg-android/releases/download/v3.1.20260814/AmneziaWG-3.1.202060814.apk']],iOS:[['App Store','https://apps.apple.com/app/id6478942365']]},
-  WireGuard:{Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],Windows:[['EXE','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
-  'OpenVPN Connect':{Android:[['Google Play',play('net.openvpn.openvpn')]],Windows:[['MSI','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
+  WireGuard:{Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],Windows:[['','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
+  'OpenVPN Connect':{Android:[['Google Play',play('net.openvpn.openvpn')]],Windows:[['','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
+ }
+ function installLabel(app,platform,variant,links){
+  if(!links){
+   if(app==='AmneziaWG')return tr('Версия для ','Version for ')+platform+tr(' на GitHub',' on GitHub')
+   if(['OpenVPN','WireGuard','singbox'].includes(app))return tr('Установка для ','Install on ')+platform
+  }
+  if(variant==='GitHub')return tr('Другие версии на GitHub','Other versions on GitHub')
+  if(variant==='Google Play'||variant.startsWith('App Store'))return variant
+  if(variant&&(platform==='Linux'||platform==='Android'))return tr('Скачать ','Download ')+variant
+  return tr('Скачать для ','Download for ')+platform+(links?.length>1?' · '+variant:'')
  }
  function showInstall(id,app,fallback){
-  const links=packages[app]?.[device.value]||[[tr('Скачать ','Download ')+(appNames[app]||app)+tr(' для ',' for ')+device.value,fallback]]
-  el(id).replaceChildren(...links.map(([label,href])=>{
+  const platform=device.value,links=packages[app]?.[platform]
+  el(id).replaceChildren(...(links||[['',fallback]]).map(([variant,href])=>{
    const a=document.createElement('a')
-   a.className='install';a.textContent=label;a.href=href;a.target='_blank';a.rel='noopener noreferrer'
+   a.className='install';a.textContent=installLabel(app,platform,variant,links)
+   a.title=(appNames[app]||app)+' · '+a.textContent+(links?.length===1&&variant==='x64'?' · x64':'')
+   a.href=href;a.target='_blank';a.rel='noopener noreferrer'
    return a
   }))
  }
@@ -1158,5 +1214,6 @@ SOFTWARE.
   el('panel').hidden=false
  }
  init()
+ privacyNotice()
 })()
 </script>

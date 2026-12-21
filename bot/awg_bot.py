@@ -1125,6 +1125,8 @@ async def hub_menu(c, state, action):
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
     if op == "apply" and pending[2] == "access" and pending[4].startswith("matrix:"):
         await client_connections.claim_confirmation(c.from_user.id, state, pending)
+    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy"):
+        await client_sharing.claim_confirmation(state, pending)
     else:
         await state.clear()
     if op in ("page", "search", "pick"):
@@ -1152,10 +1154,13 @@ async def hub_menu(c, state, action):
             import client_downloads
             await client_downloads.check_offer(c, admin_panel(), offer, pending[3])
         saved = await hub_call(*pending[2:])
+        if pending[2] == "router-policy" and data.get("router_apps", "").partition(":")[0] == pending[3]:
+            return await sharing_panel().applications(c, data["router_apps"], "✅ Настройки роутера сохранены.")
         if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["page_wg"], "✅ Изменения сохранены.")
         if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
-            return await sharing_panel().menu(c, state, {}, "sharing", pending[3], "")
+            origin = "give" if data.get("page_from_give") else "card" if data.get("page_from_apps") else ""
+            return await sharing_panel().menu(c, state, {}, "sharing", pending[3], origin)
         if saved.get("url"):
             if offer and pending[2] in ("share", "share-keep"):
                 return await client_downloads.finish_page(c, admin_panel(), offer)

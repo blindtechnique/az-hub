@@ -33,6 +33,7 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 #reset{color:#93edcf;border:1px solid #3c6062;border-radius:22px;padding:8px 16px;margin:18px 0}
 @media(max-width:540px){#terminal{font-size:14px}.bar,footer{padding:12px;font-size:13px;gap:7px}h2{font-size:18px}#items button{grid-template-columns:15px 25px 1fr;padding:9px 5px}header{font-size:14px;gap:10px}.dots{display:none}}
 #items button[aria-disabled]{color:#8aa2aa;cursor:default}
+@media (min-width:640px){#items.matrix{display:grid;grid-template-columns:repeat(2,1fr)}#items.matrix button:nth-child(n+13){grid-column:1/-1}}
 #items button[aria-disabled]:hover{box-shadow:none}
 #items button[aria-disabled][aria-current]{background:#223c41}
 #hint[data-flag=ok]::first-line{color:#a7e4c4}
@@ -46,7 +47,7 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 <body>
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" alt="">AZ Hub</a><a href="demo.html">Бот</a><a href="connect.html">Подключение</a></header>
 <h1>Консоль az-hub</h1>
-<p>В «Компонентах» включите клиентское меню или откройте «Клиенты → Anna → Страница подключения» и подключите INCY. Выбирайте строки стрелками или нажатием. Серые пункты недоступны в демо. Все данные вымышлены, изменения остаются в этой вкладке.</p>
+<p>В «Компонентах» включите клиентское меню или откройте «Клиенты → Anna → Приложения» и подключите INCY. Выбирайте строки стрелками или нажатием. Серые пункты недоступны в демо. Все данные вымышлены, изменения остаются в этой вкладке.</p>
 <main id="terminal" tabindex="-1">
 <div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.6.0 alpha</strong></div>
 <section>
@@ -74,9 +75,9 @@ const expiry=(days=account.days)=>days?new Date(account.start+days*86400000).toL
   {timeZone:'UTC',dateStyle:'short',timeStyle:'short'}).replace(',','')+' UTC':'без срока';
 const exhausted=()=>account.quota>0&&account.used>=account.quota;
 const stopped=()=>account.paused||(exhausted()&&!account.slow);
-const online=()=>!stopped()&&(account.az||account.vpn);
+const online=()=>!stopped()&&(account.access.az||account.access.vpn);
 const status=()=>account.paused?'Пауза':stopped()?'Квота исчерпана':exhausted()?'Снижение скорости по квоте':
-  !account.az&&!account.vpn?'Оба режима отключены':!account.az||!account.vpn?'Доступ открыт частично':'Без общей блокировки';
+  !Object.values(account.access).some(Boolean)?'Подключения выключены':!Object.values(account.access).every(Boolean)?'Доступ открыт частично':'Без общей блокировки';
 function volume(gb){
   let value=Math.floor(gb*1024**3);
   for(const unit of ['Б','КБ','МБ','ГБ','ТБ','ПБ']){
@@ -90,7 +91,8 @@ const quota=(q=account)=>q.quota?volume(q.used)+' из '+volume(q.quota)+' · о
 function show(title,hint,rows,parent,selected=1,exit='Назад'){
   $('name').textContent='AZ Hub  /  '+title;
   $('hint').textContent=hint;
-  $('hint').dataset.flag=hint.startsWith(status())?(stopped()?'stop':exhausted()||!account.az||!account.vpn?'warn':'ok'):'';
+  $('items').classList.remove('matrix');
+  $('hint').dataset.flag=hint.startsWith(status())?(stopped()?'stop':exhausted()||!Object.values(account.access).every(Boolean)?'warn':'ok'):'';
   back=parent;
   digits='';
   actions=[...rows,[exit,parent]];
@@ -196,17 +198,17 @@ function clients(){show('Клиенты · 1 · стр. 1','',[['Anna  ·  '+sta
 const saved='Сохранено. Проверьте применение после синхронизации.';
 function change(lines,patch,index){
   confirmPlan('Anna',['Профилей в карточке · '+protocols.length,...lines],()=>{
-    Object.assign(account,patch);card(index,index===6?'Скорость изменена.':saved);
+    Object.assign(account,patch);card(index,index===9?'Скорость изменена.':saved);
   },()=>card(index));
 }
 function access(){
   const set=(days,paused)=>change(['Новый срок · '+expiry(days),'Пауза · '+(paused?'да':'нет'),
-    'Личные ограничения профилей и сроки сертификатов сохраняются.'],{days,paused},4);
+    'Личные ограничения профилей и сроки сертификатов сохраняются.'],{days,paused},6);
   const pause=account.paused?'Снять паузу':'Приостановить';
   show('Anna','Дни добавляются к оставшемуся сроку. Дата включительно, по UTC.',[
     ...[7,30,90].map(n=>['+'+n+' дней',()=>set(account.days+n,account.paused)]),['Свой срок или дата'],
     ['Убрать общий срок',()=>set(0,account.paused)],[pause,()=>set(account.days,!account.paused)]
-  ],()=>card(4));
+  ],()=>card(6));
 }
 function enterValue(title,previous,validate,apply){
   info(title,'',previous);
@@ -229,71 +231,90 @@ function budgetPlan(patch){
   const next={...account,...patch},lines=['Новая общая квота · '+quota(next)];
   if(patch.used===0)lines.push('Расход квоты обнулится. История трафика сохранится.');
   if(next.quota&&next.quota<=next.used&&!next.slow)lines.push('Квота исчерпана. Общий доступ закроется.');
-  change(lines,patch,5);
+  change(lines,patch,8);
 }
 function budget(){
   const set=n=>budgetPlan({quota:n});
-  const inputVolume=add=>enterValue('Объём в ГБ',()=>card(5),s=>/^\d{1,10}(\.\d{1,9})?$/.test(s)&&Number(s)>0&&Number(s)+(add?account.quota:0)<2**33,
+  const inputVolume=add=>enterValue('Объём в ГБ',()=>card(8),s=>/^\d{1,10}(\.\d{1,9})?$/.test(s)&&Number(s)>0&&Number(s)+(add?account.quota:0)<2**33,
     s=>set((add?account.quota:0)+Number(s)));
   const rows=[...[10,50,100].map(n=>[n+' ГБ',()=>set(n)]),['Свой объём',()=>inputVolume(false)]];
   if(account.quota)rows.push(['Пополнить',()=>inputVolume(true)],['Без лимита',()=>budgetPlan({quota:0,slow:0})]);
   if(account.quota||account.used)rows.push(['Обнулить расход квоты',()=>budgetPlan({used:0})]);
   if(account.quota)rows.push(['Период квоты'],['После исчерпания',afterQuota]);
-  show('Anna','Одна квота на все протоколы и устройства. '+quota(),rows,()=>card(5));
+  show('Anna','Одна квота на все протоколы и устройства. '+quota(),rows,()=>card(8));
 }
 function afterQuota(){
   show('После исчерпания квоты','Общее правило для всех устройств',[
     ['Закрыть доступ',()=>budgetPlan({slow:0})],
-    ['Снизить скорость',()=>enterValue('Мбит/с в обоих направлениях',()=>card(5),s=>/^[1-9]\d*$/.test(s)&&+s<=10000,
+    ['Снизить скорость',()=>enterValue('Мбит/с в обоих направлениях',()=>card(8),s=>/^[1-9]\d*$/.test(s)&&+s<=10000,
       s=>budgetPlan({slow:Number(s)}))]
-  ],()=>card(5));
+  ],()=>card(8));
 }
 function rates(){
-  const set=n=>change(['Общая скорость · '+speed(n),'Переход займёт несколько секунд.'],{speed:n},6);
+  const set=n=>change(['Общая скорость · '+speed(n),'Переход займёт несколько секунд.'],{speed:n},9);
   show('Anna','Обычная скорость всех устройств · '+speed(),[
     ...presets.map(n=>[n+' Мбит/с',()=>set(n)]),
-    ['Своя скорость',()=>enterValue('Мбит/с · 20 или 20/5 (скачивание/отдача)',()=>card(6),
+    ['Своя скорость',()=>enterValue('Мбит/с · 20 или 20/5 (скачивание/отдача)',()=>card(9),
       s=>s==='0'||/^[1-9]\d*(\/[1-9]\d*)?$/.test(s)&&s.split('/').every(n=>+n<=10000),s=>set(s==='0'?0:s))],
     ['Без ограничений',()=>set(0)]
-  ],()=>card(6));
+  ],()=>card(9));
 }
-function modes(){
-  const names=[['az','AntiZapret'],['vpn','Полный VPN']];
-  const hint=names.map(([m,label])=>label+(account[m]?' · включён':' · выключен')).join('\n')+
-    '\nДля всех протоколов и устройств. Ссылка сохранится.'+(stopped()?'\nДействует общая блокировка.':'');
-  const rows=names.map(([m,label])=>{
-    const action=(account[m]?'Отключить ':'Включить ')+label;
-    return [action,()=>confirmPlan('Anna',[action+' для всех устройств клиента.','Второй режим и ссылка останутся прежними.',
-      account[m]?'После применения старые конфиги режима перестанут работать.\nПри обновлении режим исчезнет из подписки.':
-      'Обновите подписку, чтобы вернуть режим.'],()=>{account[m]=!account[m];card(3,saved)},modes)];
-  });
-  show('Режимы доступа · Anna',hint,rows,()=>card(3));
-}
-// Same three distinct decisions as az_console_delivery: profile apps, page grants and URL.
 const offers={
-  router:'Anna · Роутер · AWG 2.0 · AntiZapret',awg:'Anna · AWG 3.1 · AntiZapret',
-  openAz:'Anna · OpenVPN · AntiZapret',openVpn:'Anna · OpenVPN · Полный VPN',
-  vlAz:'Anna · VLESS · AntiZapret',vlVpn:'Anna · VLESS · Полный VPN',vlBoth:'Anna · VLESS · AntiZapret + полный VPN'
+  wg:'Anna · Ноутбук · WireGuard / AWG 1.5 · AntiZapret',router:'Anna · Роутер · AWG 2.0 · AntiZapret',
+  awg:'Anna · AWG 3.1 · AntiZapret',openAz:'Anna · OpenVPN · AntiZapret',openVpn:'Anna · OpenVPN · Полный VPN',
+  az:'Anna · VLESS · AntiZapret',vpn:'Anna · VLESS · Полный VPN',vlBoth:'Anna · VLESS · AntiZapret + полный VPN'
 };
-const isVless=id=>id.startsWith('vl');
-function options(){
-  if(stopped())return [];
-  return Object.keys(offers).filter(id=>id==='vlBoth'?account.az&&account.vpn:id.endsWith('Vpn')?account.vpn:account.az);
+const protocolsByCell=[['wg'],['router'],['awg'],['openAz','openVpn'],['az','vpn']];
+const isVless=id=>['az','vpn','vlBoth'].includes(id);
+function modes(draft={...account.access},pos=1){
+  const changed=Object.keys(draft).filter(id=>draft[id]!==account.access[id]);
+  const hint=['✓ разрешено   × выключено   + добавить профиль'];
+  const rows=[];
+  for(const [i,ids] of protocolsByCell.entries()){
+    const name=['WG / 1.5','AWG 2.0','AWG 3.1','OpenVPN','VLESS'][i];
+    for(const [col,mode] of ['AZ','VPN'].entries()){
+      const id=ids[col],next=rows.length+1;
+      rows.push([(id?(draft[id]?'✓ ':'× '):'+ ')+name+' · '+mode+(changed.includes(id)?' *':''),
+        id?()=>{draft[id]=!draft[id];modes(draft,next)}:null]);
+    }
+  }
+  for(const [col,label] of ['AZ','VPN'].entries()){
+    const group=protocolsByCell.map(ids=>ids[col]).filter(Boolean),on=group.every(id=>draft[id]);
+    rows.push([(on?'Отключить все · ':'Включить все · ')+label,()=>{
+      for(const id of group)draft[id]=!on;
+      modes(draft,11+col);
+    }]);
+  }
+  if(changed.length){
+    hint.push('* Черновик. Изменения вступят в силу после подтверждения.');
+    rows.push(['Проверить изменения · '+changed.length,()=>confirmPlan('Подключения · Anna',[
+      ...changed.map(id=>(draft[id]?'Включить · ':'Отключить · ')+offers[id]),
+      'Отключённые конфиги перестанут передавать трафик. Срок и квота сохранятся.',
+      account.page==='linked'?'Права изменятся и на странице у всех, у кого есть ссылка.':'После применения обновите подписку.'
+    ],()=>{account.access=draft;card(1,saved)},()=>modes(draft))],['Отменить изменения',modes]);
+  }else{
+    rows.push(['Профили и файлы',()=>profiles(false,false,modes)]);
+    if(!stopped())rows.push(['Добавить протокол']);
+  }
+  show('Подключения · Anna',hint.join('\n'),rows,()=>card(1),pos,changed.length?'Отмена · к карточке':'К карточке');
+  $('items').classList.add('matrix');
 }
-function grants(){
-  const allowed=options();
-  return account.page.map(id=>id!=='vlBoth'||allowed.includes(id)?id:account.az?'vlAz':'vlVpn')
-    .filter(id=>allowed.includes(id));
+function grants(page=account.page){
+  if(!page||stopped())return [];
+  const allowed=account.access;
+  // The laptop's private WG profile is never published. The router has its own opt-in below.
+  const ids=(page==='linked'?['awg','openAz','openVpn']:['awg']).filter(id=>allowed[id]);
+  const vpn=page==='linked'&&allowed.vpn;
+  if(allowed.az||vpn)ids.push(allowed.az&&vpn?'vlBoth':vpn?'vpn':'az');
+  if(page==='linked'&&account.routers&&account.routerKey&&allowed.router)ids.push('router');
+  return ids;
 }
-function pick(title,items,selected,submit,hint,apply,previous,group=()=>false){
+function pick(title,items,selected,submit,hint,apply,previous){
   const draft=new Set(selected);
   function draw(pos=1){
     const rows=items.map(([id,text],index)=>[(draft.has(id)?'✓  ':'·  ')+text,()=>{
       if(draft.has(id))draft.delete(id);
-      else{
-        if(group(id))for(const old of draft)if(group(old))draft.delete(old);
-        draft.add(id);
-      }
+      else draft.add(id);
       draw(index+1);
     }]);
     rows.push([submit,()=>apply(items.map(([id])=>id).filter(id=>draft.has(id)))]);
@@ -301,9 +322,10 @@ function pick(title,items,selected,submit,hint,apply,previous,group=()=>false){
   }
   draw();
 }
-const awgApps={amnezia:'AmneziaVPN',awg:'AmneziaWG',both:'AmneziaWG, AmneziaVPN'};
+const awgApps={amnezia:'AmneziaVPN',both:'AmneziaWG, AmneziaVPN'};
 const vlApps={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN'};
-function summary(ids,grant){
+function summary(ids){
+  const grant=account.grant;
   const vl=ids.some(isVless)&&account.apps.includes('happ');
   const awg=ids.includes('awg');
   const lines=ids.map(id=>{
@@ -312,15 +334,14 @@ function summary(ids,grant){
     const apps=account.apps.map(key=>vlApps[key]).filter(Boolean);
     return offers[id]+' · '+apps.join(', ');
   });
-  const enable=vl&&awg&&grant==='amnezia'&&ids.length===account.page.length&&ids.every(id=>account.page.includes(id));
+  const enable=vl&&awg&&grant==='amnezia';
   if(awg&&grant!=='amnezia')lines.push('INCY · '+(vl?'VLESS и AWG в одной подписке':'подписка AWG'));
   else if(enable)lines.push('INCY · пока только VLESS. Можно добавить AWG в ту же подписку.');
-  else if(awg)lines.push('INCY · '+(vl?'только VLESS. ':'')+(account.awgBoth?
-    'Для AWG обновите права ссылки в разделе «Приложения».':'Для AWG нужны AmneziaWG и выдача .conf.'));
+  else if(awg)lines.push('INCY · для AWG нужны AmneziaWG и выдача .conf.');
   else if(vl)lines.push('INCY · подписка VLESS');
   return {lines,enable};
 }
-const cardPage=()=>card(9);
+const cardPage=()=>card(3);
 function vlessPolicy(previous){
   pick('Anna',[['happ','Happ и INCY'],['v2rayng','v2rayNG'],['singbox','sing-box'],['amnezia','AmneziaVPN'],['files','Скачивание JSON']],
     account.apps,'Сохранить','Права клиента по ссылке. Администратор сможет сохранить файлы отдельно.\nAmneziaVPN · отдельный ключ для импорта. Happ и скачивание JSON не требуются.',ids=>{
@@ -335,49 +356,44 @@ function vlessPolicy(previous){
       ],()=>{account.apps=ids;previous('Права выдачи сохранены.')},previous);
     },previous);
 }
-function applications(note='',fromCard=false){
-  const reopen=message=>applications(message,fromCard);
-  const rows=[[protocols[2]],['VLESS',()=>vlessPolicy(reopen)]];
+function applications(note=''){
+  const rows=[[protocols[2]],['VLESS',()=>vlessPolicy(applications)]];
   const lines=['Выберите профиль. Запреты действуют и на старые ссылки.'];
   const ids=grants();
-  if(ids.includes('awg')&&ids.length===account.page.length&&account.awgBoth&&ids.every(id=>account.page.includes(id))){
-    const updates=account.grant==='both'?['amnezia','awg']:['both'];
-    for(const grant of updates){
-      const sync=grant==='both';
-      if(sync&&!summary(ids,account.grant).enable)lines.push('Обновление откроет по ссылке все разрешённые приложения.');
-      rows.push([sync?'Обновить права ссылки':'AWG по ссылке · только '+awgApps[grant],()=>confirmPlan('Anna',[
-        ...summary(ids,grant).lines,
-        sync?'Адрес сохранится. Права ссылки расширятся до прав профилей.':
-          'Изменится только выдача AWG по этой ссылке. Права профилей и адрес сохранятся.',
-        'Прежние ссылки на изменённые файлы могут перестать работать.',
-        'Все, у кого есть ссылка, получат выбранные профили.'
-      ],()=>{account.grant=grant;reopen('Права ссылки обновлены.')},reopen)]);
-    }
-  }
+  const {enable,lines:details}=summary(ids);
+  lines.push(...details.filter(line=>line.startsWith('INCY · ')));
+  if(enable)rows.push(['Подключить INCY',()=>confirmPlan('Подключить INCY · Anna',[
+    'В INCY появится единая подписка VLESS и AWG.',
+    'В профилях и по прежней ссылке откроются AmneziaWG, скачивание .conf и QR.',
+    '  • '+offers.awg,
+    'Доступ получат все, у кого есть ссылка. '+(account.routers?'Включены совместимые файлы для роутеров.':'Файлы для роутеров останутся запрещены.'),
+    'Если скачивание в /my уже разрешено, клиент сможет получить файлы и там.',
+    'Ключи и адрес страницы останутся прежними.'
+  ],()=>{account.grant='both';applications('INCY подключён. Адрес страницы сохранён.')},applications)]);
+  rows.push(['Роутер',routerKeys]);
   if(note)lines.push(note);
-  show('Приложения · Anna',lines.join('\n'),rows,fromCard?()=>card(10):connectionPage,1,fromCard?'К карточке':'К странице');
+  show('Приложения · Anna',lines.join('\n'),rows,()=>card(2),1,'К карточке');
 }
-function editPage(){
-  const allowed=options(),selected=grants();
-  const hints=['Отметьте, что получит клиент.'];
-  if(allowed.filter(isVless).length>1)hints.push('VLESS · один вариант на профиль.');
-  if(account.page.length>selected.length)hints.push('Недоступные подключения не отмечены и будут исключены при сохранении.');
-  pick('Подключения · Anna',allowed.map(id=>[id,offers[id]]),selected,'Проверить выбор',hints.join('\n'),ids=>{
-    if(!ids.length)return card(9,'Выберите хотя бы один профиль.');
-    const grant=account.page.includes('awg')?account.grant:account.awgBoth?'both':'amnezia';
-    function save(message){
-      confirmPlan('Anna',[...summary(ids,grant).lines,message],()=>{
-        account.page=ids;account.grant=grant;
-        // Real CLI offers the new URL and QR here. No credentials in the demo.
-        linkMenu(()=>card(9,'Страница сохранена.'));
-      },connectionPage);
-    }
-    if(!account.page.length)return save('Создать страницу с выбранными профилями?');
-    show('Адрес страницы','При сохранении адреса изменения увидят все, у кого есть ссылка.',[
-      ['Сохранить прежнюю ссылку',()=>save('Все, у кого есть ссылка, получат выбранные профили.')],
-      ['Создать новую ссылку',()=>save('Прежняя ссылка перестанет работать.')]
-    ],connectionPage,0);
-  },connectionPage,isVless);
+function routerKeys(){
+  let enabled=account.routers,selected=account.routerKey;
+  function save(){
+    const key=enabled&&selected;
+    if(enabled===account.routers&&key===account.routerKey)return applications('Без изменений.');
+    confirmPlan('Роутер · Anna',[
+      enabled?'Файлы для роутеров разрешены.':'На странице исчезнет платформа «Роутер». Обычные .conf и .ovpn останутся доступны.',
+      key?'Отдельный ключ · '+offers.router:'Отдельные ключи не выдаются.',
+      account.page==='linked'?'Изменения увидят все, у кого есть ссылка.':'Чтобы расширить прежнюю ссылку, синхронизируйте её с карточкой.'
+    ],()=>{account.routers=enabled;account.routerKey=key;applications('Права роутеров сохранены.')},applications);
+  }
+  function draw(pos=1){
+    const rows=[[(enabled?'✓  ':'·  ')+'Файлы для роутеров',()=>{enabled=!enabled;draw()}]];
+    if(enabled)rows.push([(selected?'✓  ':'·  ')+offers.router,()=>{selected=!selected;draw(2)}]);
+    rows.push(['Сохранить',save]);
+    show('Роутер · Anna','Обычные .conf и .ovpn настраиваются отдельно.'+
+      (enabled?'\nОтметьте отдельные ключи устройств, которые можно выдать по ссылке.':
+        selected?'\nСохранение запрета снимет отметки с отдельных ключей.':''),rows,applications,pos,'К приложениям');
+  }
+  draw();
 }
 function linkMenu(previous){
   show('Anna','Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале.\nДемо · ссылки и QR не выдаются.',
@@ -388,64 +404,77 @@ function issue(){
     ['Страница подключения',connectionPage],['Конфиги и QR для администратора',()=>profiles(false,true)]
   ],cardPage,1,'К карточке');
 }
-function connectionPage(){
-  const shared=account.page.length>0;
-  const {lines,enable}=summary(grants(),account.grant);
-  if(!lines.length)lines.push(shared?'Сейчас на странице нет доступных подключений.':'Страница ещё не создана.');
+function connectionPage(note=''){
+  const current=grants(),linked=grants('linked');
+  const {lines}=summary(current);
+  if(!lines.length)lines.push(account.page?'Сейчас на странице нет доступных подключений.':'Страница ещё не создана.');
   const rows=[];
-  if(shared)rows.push(['Ссылка и QR',()=>linkMenu(connectionPage)]);
-  if(!options().length)lines.push('Сначала разрешите приложения в профилях и проверьте доступ.');
-  rows.push([shared?'Изменить подключения':'Создать страницу',options().length?editPage:applications]);
-  if(shared)rows.push(['Отозвать ссылку',()=>confirmPlan('Anna',[
+  if(current.length)rows.push(['Ссылка и QR',()=>linkMenu(connectionPage)]);
+  function publish(action,replace){
+    const warning=!account.page?'Ссылку и QR передайте клиенту лично.':replace?
+      'Прежняя ссылка и ссылки на файлы этой страницы перестанут работать. Отправьте новый адрес клиенту.':
+      'Адрес сохранится. Все, у кого есть ссылка, получат перечисленные подключения.';
+    rows.push([action,()=>confirmPlan(action+' · Anna',[
+      ...summary(linked).lines,warning,'Страница будет следовать изменениям в «Подключениях» и «Приложениях».'
+    ],()=>{
+      account.page='linked';
+      if(replace)linkMenu(()=>card(3,'Страница сохранена.'));
+      else card(3,'Страница синхронизирована. Адрес сохранён.');
+    },connectionPage)]);
+  }
+  if(!linked.length)lines.push('Проверьте доступ и приложения в карточке.');
+  else if(!account.page)publish('Создать страницу',true);
+  else{
+    if(current.join()!==linked.join()){
+      lines.push('По прежней ссылке доступно меньше, чем в карточке.');
+      publish('Синхронизировать с карточкой',false);
+    }else if(account.page==='linked')lines.push('Страница повторяет настройки карточки.');
+    publish('Заменить ссылку',true);
+  }
+  if(current.length)lines.push('Платформа «Роутер» · '+(account.routers&&current.some(id=>!isVless(id)&&(id!=='awg'||account.grant==='both'))?'доступна':'скрыта'));
+  if(account.page)rows.push(['Отозвать ссылку',()=>confirmPlan('Anna',[
     'Старая страница и ссылки на её файлы перестанут работать.','Выданные ключи и подписки сохранятся.'
-  ],()=>{account.page=[];card(9,'Ссылка отозвана.')},connectionPage)]);
-  rows.push(['Приложения',applications]);
-  if(enable)rows.push(['Подключить INCY',()=>confirmPlan('Подключить INCY · Anna',[
-    'В INCY появится единая подписка VLESS и AWG.',
-    'В профилях и по прежней ссылке откроются AmneziaWG, скачивание .conf и QR.',
-    '  • '+offers.awg,
-    'Доступ получат все, у кого есть ссылка, включая совместимые файлы для роутеров.',
-    'Если скачивание в /my уже разрешено, клиент сможет получить файлы и там.',
-    'Ключи и адрес страницы останутся прежними.'
-  ],()=>{account.awgBoth=true;account.grant='both';card(9,'INCY подключён. Адрес страницы сохранён.')},connectionPage)]);
+  ],()=>{account.page=null;card(3,'Ссылка отозвана.')},connectionPage)]);
+  if(note)lines.push(note);
   show('Страница подключения · Anna',lines.join('\n'),rows,issue,1,'К выдаче');
 }
 const traffic='Всего   ↓ 35 ГБ    ↑ 3 ГБ\nСегодня   ↓ 1,4 ГБ   ↑ 92 МБ';
 const address=()=>'192.0.2.24 · Москва · '+(online()?'сейчас':'2 мин назад');
-function profiles(stats=false,files=false){
+function profiles(stats=false,files=false,previous=null){
   const totals=['1 ГБ','0 Б','10 ГБ','4 ГБ','23 ГБ'];
   const rows=protocols.map((title,i)=>{
-    const dot=stopped()||!(account.az||i>=3&&account.vpn)?'Пауза · ':i===4?'● ':'○ ';
+    const dot=stopped()||!protocolsByCell[i].some(id=>account.access[id])?'Пауза · ':i===4?'● ':'○ ';
     return [dot+title+(stats?' · '+totals[i]:'')];
   });
   const hint=stats?traffic+'\n'+address()+'\nСегодня по UTC · ↓ скачано   ↑ отправлено':'Выберите профиль для просмотра.';
   if(stats)rows.push(['Обновить',()=>profiles(true)]);
-  else if(!files&&!stopped())rows.push(['Добавить протокол']);
-  show((stats?'Статистика':'Профили и файлы')+' · Anna',hint,rows,files?issue:()=>card(stats?7:1),1,files?'К выдаче':'К карточке');
+  show((stats?'Статистика':'Профили и файлы')+' · Anna',hint,rows,previous||(files?issue:()=>card(stats?7:4)),1,previous?'К подключениям':files?'К выдаче':'К карточке');
 }
 function devices(){
   const device=(index,title)=>[title,()=>{
     const rows=[[protocols[index]]];
-    if(!stopped())rows.push(['Добавить протокол']);
+    if(!stopped())rows.push(['Добавить протокол устройству']);
     rows.push(['Переименовать'],['Отозвать устройство']);
     show(title,'Anna',rows,devices,1,'К устройствам');
   }];
   show('Устройства · Anna','Устройств · 2    Лимит · без ограничений',[
     device(0,'Ноутбук'),device(1,'Роутер'),['Добавить устройство'],['Лимит устройств']
-  ],()=>card(2),1,'К карточке');
+  ],()=>card(5),1,'К карточке');
 }
 function card(index=1,note=''){
-  const disabled=[!account.az&&'AntiZapret',!account.vpn&&'Полный VPN'].filter(Boolean);
+  const disabled=Object.keys(account.access).filter(id=>!account.access[id]).map(id=>offers[id].replace('Anna · ',''));
   const limit=account.slow&&exhausted()?String(account.speed).split('/').map(n=>Math.min(+n||account.slow,account.slow)).join('/'):account.speed;
   const lines=[status()+(online()?'   ● Онлайн':'   ○ Офлайн'),'Срок   '+expiry(),'Квота   '+quota()];
   if(disabled.length)lines.push('Отключено   '+disabled.join(', '));
   lines.push('Скорость   '+speed(limit),'Описание   Анна · ноутбук и роутер',traffic,'IP   '+address());
   if(note)lines.push(note);
   show('Anna',lines.join('\n'),[
+    ['Подключения',modes],['Приложения',applications],['Выдать доступ',issue],
     ['Профили и файлы · '+protocols.length,profiles],['Устройства · 2',devices],
-    ['Режимы доступа',modes],['Доступ и срок',access],['Общая квота',budget],['Скорость',rates],
-    ['Статистика',()=>profiles(true)],['Описание'],['Выдать доступ',issue],['Приложения',()=>applications('',true)],
-    ['Объединить'],['Отделить профиль'],['Обновить',()=>card(13)]
+    ['Доступ и срок',access],['Статистика',()=>profiles(true)],['Общая квота',budget],['Скорость',rates],
+    ['Дополнительно',()=>show('Дополнительно · Anna','Анна · ноутбук и роутер',[
+      ['Описание'],['Объединить'],['Отделить профиль']
+    ],()=>card(10),1,'К карточке')],['Обновить',()=>card(11)]
   ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{
@@ -468,8 +497,9 @@ document.addEventListener('keydown',e=>{
   e.preventDefault();
 });
 function reset(){
-  account={quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,az:true,vpn:true,
-    enabled:false,intake:false,page:['awg','vlAz'],grant:'amnezia',awgBoth:false,apps:['happ']};
+  account={quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
+    access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
+    enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,grant:'amnezia',apps:['happ']};
   home();
 }
 $('reset').onclick=()=>{reset();$('items').firstElementChild.focus()};

@@ -402,7 +402,7 @@ def vless_mode(page, issued, disabled):
     return "both" if len(modes) == 2 else next(iter(modes))
 
 
-def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=None, vl_apps=None):
+def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=None, vl_apps=None, catalog=None):
     result = {}
     for row in card["profiles"]:
         if not allowed(row, issues):
@@ -423,16 +423,16 @@ def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=N
         for fmt in formats_here:
             for mode in modes:
                 # Keep resolving old grants, but don't grant a disabled mode on a new URL.
-                if mode in disabled:
+                if mode in disabled and (catalog is None or row.get("device")):
                     continue
                 try:
                     digest, content, _ = source(root, row, fmt, mode, pages)
                     actual = vless_mode(content, mode, disabled) if fmt == "vless" else mode
                 except ERRORS:
                     continue
-                if live is not None and actual:
+                if live is not None and actual and mode not in disabled:
                     live[row["ref"], fmt, mode, digest] = actual
-                if actual != mode:
+                if actual != mode and catalog is None:
                     continue
                 label = {"wg":"WireGuard", "am":"AmneziaWG 1.5", "ovpn":"OpenVPN",
                          "vless":"VLESS"}.get(fmt, row["label"].split(" · ")[0])
@@ -442,7 +442,12 @@ def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=N
                     device = card["devices"][row["device"]]["label"]
                     proto = "OpenVPN UDP" if row["source"] == "openvpn" else ROUTER_VERSION[row["version"]]
                     caption = f'{card["name"]} · {device} · {proto} · {MODES[mode]}'
-                result[key] = dict(ref=row["ref"], fmt=fmt, mode=mode, digest=digest, label=caption)
+                item = dict(ref=row["ref"], fmt=fmt, mode=mode, digest=digest, label=caption)
+                if catalog is not None:
+                    catalog[key] = item
+                if mode in disabled or actual != mode:
+                    continue
+                result[key] = item
                 if fmt == "vless" and vl_apps is not None:
                     enabled = {r[0] for field in ("choices", "combined") for r in content.get(field, [])}
                     labels = [title for app, title in (("happ", "Happ"), ("v2rayng", "v2rayNG"),
@@ -509,12 +514,92 @@ def wg_policy(root, groups, card, arg, confirm, issues):
     policy = dict(apps=apps, conf=change[1] == "on")
     token = registry.fingerprint("wg-policy", card["revision"], ref, old, policy, supported)[:24]
     if not confirm:
-        return dict(confirm=token, before=published(old), after=published(policy))
+        return dict(confirm=token, before=published(old), after=published(policy),
+                    follows_card=grant.get("follows_card") is True)
     require(token == confirm, "План изменился. Откройте настройки профиля заново")
     group = groups.setdefault(card["id"], dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
     group.setdefault("wg_delivery", {})[ref] = policy
     group["generation"] = secrets.token_hex(12)
     return dict(saved=True, id=card["id"], wg_ref=ref)
+
+
+def router_policy(root, groups, card, arg, confirm, issues):
+    """Keep router downloads separate from generic files and personal device keys."""
+    import az_registry_page as card_page
+    key = card["id"]
+    group = groups.get(key, {})
+    grant = group.get("share") or {}
+    rules = group.get("router_policy", {})
+    rows = [r for r in card["profiles"] if r.get("device")]
+    available = choices(root, dict(card, profiles=rows), {}, issues)
+    options = {k: v["label"] for k, v in available.items() if v["fmt"] == KEENETIC}
+    old = card_page.approved_keys(group, available, set(options))
+    follows = grant.get("follows_card") is True
+    info = dict(shared=bool(grant), follows_card=follows)
+    if not arg:
+        require(not confirm)
+        return dict(**info, router_files=rules.get("files", True), router_options=options, router_selected=old)
+    flag, _, values = arg.partition(":")
+    keys = values.split(",") if values else []
+    require((arg == "off" or flag == "on" and not arg.endswith(":"))
+            and len(keys) <= 32 and len(keys) == len(set(keys)) and set(keys) <= set(options),
+            "Проверьте выбранные ключи роутеров.")
+    policy = dict(files=flag == "on", devices=sorted(keys))
+    token = registry.fingerprint("router-policy", key, card["revision"], rules, grant, options, policy)[:24]
+    if not confirm:
+        return dict(**info, confirm=token, router_files=policy["files"], labels=[options[k] for k in keys])
+    require(token == confirm, "Список ключей изменился. Откройте настройки заново.")
+    group = groups.setdefault(key, dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    if grant:
+        items = [i for i in grant["items"] if i["fmt"] != KEENETIC]
+        previous = {device_token(i): i for i in grant["items"] if i["fmt"] == KEENETIC}
+        for k in keys:
+            if k in previous:
+                items.append(previous[k])
+            elif follows:
+                items.append(dict(available[k], file=secrets.token_hex(32)))
+        require(len(items) <= 32, "Слишком много подключений для одной страницы.")
+        grant["items"] = items
+    group.update(router_policy=policy, generation=secrets.token_hex(12))
+    return dict(saved=True, id=key)
+
+
+def device_token(item):
+    return registry.fingerprint(item["ref"], item["fmt"], item["mode"], item["digest"])[:20]
+
+
+def extend_card(root, group, issued):
+    """Pin only the newly confirmed main credentials in the same registry transaction."""
+    import az_registry_page as card_page
+    grant = group.get("share")
+    if not grant or not grant.get("follows_card"):
+        return
+    bound = {item["ref"] for item in grant["items"]}
+    profiles = [dict(row, service=registry.service(row), label=registry.label(row)) for row in issued
+                if row["ref"] in group["refs"] and row["ref"] not in bound and not row.get("device")]
+    if not profiles:
+        return
+    try:
+        pages = settings(root, bool(grant.get("standalone")))[2] if any(
+            row["source"] == "vless" for row in profiles) else {}
+        catalog = {}
+        active = choices(root, dict(profiles=profiles), pages, [], catalog=catalog)
+        items = card_page.bound_items(catalog, list(active.values()), set())
+        require(len(grant["items"]) + len(items) <= 32)
+        for item in items:
+            if item["fmt"] != "vless":
+                item["file"] = secrets.token_hex(32)
+            if item["fmt"] == "awg":
+                row = next(r for r in profiles if r["ref"] == item["ref"])
+                if row.get("version") == "3.1":
+                    digest, raw, _ = source(root, row, "awg", item["mode"], {})
+                    require(digest == item["digest"])
+                    item["variants"] = alternatives(root, row, raw)
+    except ERRORS:
+        # A temporarily unavailable file/feed must never abort registration of
+        # a freshly issued key. Once ready, offer an explicit preview to sync.
+        return
+    grant["items"].extend(items)
 
 
 def repair_quic(root, groups, inventory):
@@ -670,7 +755,7 @@ def preview(ids, items, standalone, policies, vl_apps, incy_vless):
     if awg:
         hint = "INCY · " + ("VLESS и AWG в одной подписке" if vless else "подписка AWG")
     elif has_awg:
-        reason = ("Для AWG обновите права ссылки в разделе «Приложения»." if can_export else
+        reason = ("Для AWG выберите «Синхронизировать с карточкой» на странице подключения." if can_export else
                   "Для AWG нужны AmneziaWG и выдача .conf.")
         hint = "INCY · " + ("только VLESS. " if vless else "") + reason
     elif vless:
@@ -703,10 +788,13 @@ def incy_targets(old, ids, available, policies, standalone, incy_vless):
 
 
 def issue(root, groups, card, op, arg, confirm, issues):
+    import az_registry_page as card_page
     key = card["id"]
     group = groups.get(key, {})
     old = group.get("share")
     keep = op == "share-keep"
+    follow = op in ("share", "share-keep") and arg == "card"
+    catalog = {} if follow else None
     targets = []
     if op == "unshare":
         require(old, "Общая ссылка уже отключена")
@@ -732,8 +820,13 @@ def issue(root, groups, card, op, arg, confirm, issues):
         live = {} if op == "options" else None
         incy_vless, vl_apps = [], {}
         available = {} if registry.closed(group) else choices(
-            root, card, pages, issues, live=live, snapshot=snapshot, incy_vless=incy_vless, vl_apps=vl_apps)
+            root, card, pages, issues, live=live, snapshot=snapshot, incy_vless=incy_vless, vl_apps=vl_apps,
+            catalog=catalog)
         policies = group.get("wg_delivery", {})
+        devices = {k for k, item in available.items() if item["fmt"] == KEENETIC}
+        approved = card_page.approved_keys(group, available, devices)
+        if follow or "router_policy" in group:
+            available = {k: v for k, v in available.items() if k not in devices or k in approved}
         available = {k:v for k,v in available.items() if v["fmt"] not in WG_FORMATS
                      or delivery_apps(v, standalone, policies.get(v["ref"]))}
         prior = {(v["ref"], v["fmt"], v["mode"]): v for v in (old or {}).get("items", [])}
@@ -772,7 +865,12 @@ def issue(root, groups, card, op, arg, confirm, issues):
             if enable:
                 details["incy_hint"] = "INCY · пока только VLESS. Можно добавить AWG в ту же подписку."
             incy_awg = [k for k,apps in grants.items() if "awg" in apps]
-            return dict(options={k:v["label"] for k,v in available.items()}, shared=bool(old),
+            narrower = any(k in grants and grants[k] < delivery_apps(
+                available[k], standalone, policies.get(available[k]["ref"])) for k in selected)
+            controls = card_page.menus(available, devices, selected, old, narrower, standalone,
+                                       approved, group.get("router_policy", {}).get("files", True))
+            return dict(options={k:v["label"] for k,v in available.items()}, shared=bool(old), **controls,
+                        device_options=sorted(devices.intersection(available)),
                         client=card["name"], retain_grants=True, sync_apps=sync, enable_incy=enable, **details,
                         sync_selection=issued_ids if sync else [], restrict_apps=restrictions,
                         hidden=len(old_items)-len(visible),
@@ -792,6 +890,9 @@ def issue(root, groups, card, op, arg, confirm, issues):
         ids, sep, apps = arg.partition(":")
         apps = apps if sep else "both"
         ids = list(dict.fromkeys(ids.split(",")))
+        if follow:
+            ids = card_page.regular(available)
+            apps = "both"
         require(1 <= len(ids) <= 32 and all(i in available for i in ids),
                 "Выберите доступные профили заново")
         if apps == "incy":
@@ -799,7 +900,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
             require(targets and (keep or not confirm), "Откройте страницу заново и проверьте доступность INCY.")
         limit = apps in ("only-awg", "only-amnezia")
         retain = apps in ("retain", "incy") or limit
-        selected = [retain_policy(available[i], prior if retain else {}, policies) for i in ids]
+        selected = ([dict(available[i]) for i in ids] if follow else
+                    [retain_policy(available[i], prior if retain else {}, policies) for i in ids])
         if targets:
             policies = policies.copy()
             for item in selected:
@@ -838,6 +940,20 @@ def issue(root, groups, card, op, arg, confirm, issues):
     details = {} if op == "unshare" else preview(ids, selected, standalone, policies, vl_apps, incy_vless)
     if targets:
         details["enable_incy"] = [v["label"] for v in selected if v["ref"] in targets]
+    visible_labels = [v["label"] for v in selected]
+    if follow:
+        details["follows_card"] = True
+        selected = card_page.bound_items(catalog, selected, devices)
+        # A combined address must currently resolve to exactly the previewed
+        # scope. During access reconciliation only the single-mode feed may
+        # already be usable. Never silently publish a page missing VLESS.
+        scopes = {available[k]["ref"]: available[k]["mode"] for k in ids if available[k]["fmt"] == "vless"}
+        for item in selected:
+            if item["fmt"] == "vless" and item["ref"] in scopes:
+                row = next(r for r in card["profiles"] if r["ref"] == item["ref"])
+                _, page, _ = source(root, row, "vless", item["mode"], pages)
+                require(vless_mode(page, item["mode"], registry.disabled_modes(card, row)) == scopes[item["ref"]],
+                        "VLESS ещё применяет режимы доступа. Откройте страницу через несколько секунд.")
     keep_token = (registry.fingerprint("share-keep", key, card["revision"], base, old["token"], selected, details)[:24]
                   if can_keep else None)
     token = keep_token if keep else registry.fingerprint(op, key, card["revision"], base, selected, details)[:24]
@@ -845,7 +961,7 @@ def issue(root, groups, card, op, arg, confirm, issues):
         return dict(action=op, confirm=token, replacing=bool(old), keep_confirm=keep_token, **details,
                     profile_rules=op != "unshare" and any("issued_policy" in v for v in selected),
                     awg_apps=apps if op != "unshare" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
-                    labels=[v["label"] for v in selected],
+                    labels=visible_labels,
                     description=card["description"] if op != "unshare" and card["public"] else "")
     require(confirm == token, "План изменился. Проверьте его заново")
     if not group:
@@ -882,6 +998,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 item["variants"] = alternatives(root, row, raw)
     group["share"] = dict(token=old["token"] if keep else secrets.token_hex(32),
                           items=selected, standalone=standalone)
+    if follow or (targets and old.get("follows_card")):
+        group["share"]["follows_card"] = True
     return dict(saved=True, id=key, name=card["name"], url=base + "/" + group["share"]["token"])
 
 
@@ -981,6 +1099,11 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
         for item in items:
             try:
                 ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
+                router = group.get("router_policy")
+                router_enabled = router is None or router.get("files") is True
+                if fmt == KEENETIC and router is not None and (
+                        not router_enabled or device_token(item) not in router["devices"]):
+                    continue
                 require(ref in group["refs"])
                 row = current[ref]
                 disabled = registry.disabled_modes(group, row)
@@ -991,6 +1114,8 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 rule = policies.get(ref)
                 if not landing:
                     preset, app = downloads(item, standalone, rule)[token]
+                    if not router_enabled and preset in (*az_router.VENDORS, az_router.MIKROTIK_ROUTES, KEENETIC):
+                        continue
                     if preset == az_router.MIKROTIK_ROUTES:
                         conf = router_wg(row, fmt, mode, content)[1]
                         routes = az_router.mikrotik_routes(root, read, conf)
@@ -1057,11 +1182,11 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 else:
                     bundle = dict(expires=expiry, file=item["file"], format=fmt, mode=mode,
                                   variants={k:v["token"] for k,v in item.get("variants",{}).items()})
-                    if fmt == "ovpn" or (fmt in WG_FORMATS and item["file"] in downloads(item, standalone, rule)):
+                    if router_enabled and (fmt == "ovpn" or (fmt in WG_FORMATS and item["file"] in downloads(item, standalone, rule))):
                         routers = router_tokens(item, row, root, content)
                         if routers:
                             bundle["routers"] = routers
-                    if fmt == "ovpn" and mode == "az":
+                    if router_enabled and fmt == "ovpn" and mode == "az":
                         try:
                             keenetic_copy(root, row, content)
                         except ERRORS:
@@ -1081,7 +1206,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                         keys = {preset:key for key,(preset,app) in permitted.items() if app}
                         if keys:
                             bundle["amnezia"] = keys
-                        if item["file"] in permitted:
+                        if router_enabled and item["file"] in permitted:
                             try:
                                 version, _ = router_wg(row, fmt, mode, content)
                             except ERRORS:

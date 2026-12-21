@@ -208,7 +208,8 @@ def render_protocols(card, presence, now, hold, *, from_give=False):
                 lines.append("Остальные ограничения смотрите в профилях.")
                 break
             lines.append(item)
-    if not from_give and (not card.get("connections") or can_add_profile(card, hold)):
+    matrix = card.get("connections")
+    if not from_give and (not matrix or (not matrix.get("rows") and can_add_profile(card, hold))):
         rows.append([("➕ Добавить протокол", "hub:new:" + key)])
     rows.append(nav)
     return "\n".join(lines), rows
@@ -338,7 +339,7 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
         if card["connections"]["rows"]:
             rows.append([("🔌 Подключения", "hub:matrix:" + key)])
         delivery = [("🔗 Выдать доступ", "hub:give:" + key)]
-        if configurable_profiles(card):
+        if configurable_profiles(card) or card.get("router_capable"):
             delivery.insert(0, ("📱 Приложения", "hub:apps:" + key + ":card"))
         if card["profiles"] or card.get("shared"):
             rows.append(delivery)

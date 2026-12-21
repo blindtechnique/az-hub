@@ -103,6 +103,11 @@ fixture = r"""
  }
  if(vpn&&catalogue)bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
     routers:{mikrotik:ticket(30),openwrt:ticket(31),tplink:ticket(32)},file:base+'full.ovpn'})
+ if(input.get('router')==='0')for(const bundle of bundles){
+   delete bundle.routerWG
+   delete bundle.keenetic
+   delete bundle.routers
+ }
  const incy=bundles.some(bundle=>['awg','am'].includes(bundle.format)&&bundle.file)
  return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),

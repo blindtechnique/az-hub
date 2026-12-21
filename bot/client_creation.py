@@ -312,6 +312,8 @@ class CreationFlow:
                     text += presets[preset] + "\n"
                 text += durations[duration] + "\n\nДобавить подключение в эту карточку?"
                 text += "\nОбщий срок и пауза действуют на новый профиль. Ранее выданные ссылки сохранятся."
+                if card.get("follows_card"):
+                    text += "\nНовый профиль получат все, у кого есть ссылка на страницу этой карточки."
                 if card.get("delete_at"):
                     text += "\n⚠️ Без продления новый профиль также будет удалён " + deletion_date(card["delete_at"])
                 option("✅ Добавить", confirm=plan["confirm"])

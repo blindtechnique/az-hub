@@ -1,4 +1,5 @@
 """Telegram application presets, including the original Back path and link controls."""
+import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,8 @@ bot = harness.bot
 BACK = harness.BACK
 HAPP = "Рекомендуемые · Happ и INCY"
 AMNEZIA = "Рекомендуемые · AmneziaVPN"
+APPLY = harness.APPLY
+SYNC = "Синхронизировать с карточкой"
 
 
 class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
@@ -33,6 +36,26 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         if op == "unshare":
             self.assertFalse(confirm)
             return dict(replacing=True, confirm="preview", labels=["AWG"])
+        if op == "router-policy":
+            if not arg:
+                return self.router.copy()
+            if confirm:
+                self.writes.append((op, arg, confirm))
+                return dict(id=key)
+            self.plans.append(arg)
+            enabled, _, selected = arg.partition(":")
+            return dict(confirm="routers", router_files=enabled == "on", shared=self.router["shared"],
+                        follows_card=self.router["follows_card"],
+                        labels=[self.router["router_options"][token] for token in selected.split(",") if token])
+        if op in ("share", "share-keep") and arg == "card":
+            if not confirm:
+                self.assertEqual(op, "share")
+                self.plans.append(arg)
+                return dict(replacing=self.options["shared"], confirm="replace",
+                            keep_confirm="keep" if self.options["shared"] else None,
+                            summary=["alex · AWG", "alex · VLESS · AntiZapret"], description="")
+            self.writes.append((op, arg, confirm))
+            return dict(id=key)
         if op == "share":
             self.assertFalse(confirm)
             self.plans.append(arg)
@@ -42,7 +65,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
             return self.wg.copy()
         if not confirm:
             self.plans.append(arg)
-            return dict(confirm="abc", before=["awg"], after=[])
+            return dict(confirm="abc", before=["awg"], after=[], follows_card=self.options.get("follows_card"))
         self.writes.append((arg, confirm))
         return dict(id=key)
 
@@ -58,8 +81,198 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
 
     def single(self, service):
         row, = [r for r in self.card["profiles"] if r["service"] == service]
-        self.card.update(profiles=[row], shared=False)
+        # A legacy single-profile card has no router selector. The new path
+        # sets its capability explicitly via router_policy().
+        self.card.update(profiles=[row], shared=False, router_capable=False)
         return row
+
+    def card_page(self, **changes):
+        self.options = dict(card_page=True, client="alex", shared=True, card_ready=True, follows_card=False,
+                            needs_sync=True, router_options={}, router_selected=[], summary=["alex · AWG"],
+                            options={"one": "alex · AWG", "two": "alex · VLESS"}, retain_grants=True,
+                            selected=["one"], sync_apps=True, restrict_apps=["amnezia"], enable_incy=True,
+                            selection_revision="a" * 20)
+        self.options.update(changes)
+        self.card["shared"] = self.options["shared"]
+        return "hub:sharing:" + self.lab.key + ":give"
+
+    async def test_card_page_sync_preview_cancel_replay_and_navigation(self):
+        start = self.card_page()
+        menu = await self.click(start)
+        self.assertEqual(set(menu), {"Отправить ссылку и QR", SYNC, "Заменить ссылку", "Отозвать общую ссылку", BACK})
+        self.assertEqual(menu[BACK], "hub:give:" + self.lab.key)
+        self.assertIn("Права ссылки отличаются", self.lab.text)
+        for action in ("choose", "toggle", "onlyamnezia", "syncapps"):
+            previous = await self.click(f"hub:{action}:{self.lab.key}")
+            self.assertIn(SYNC, previous)
+        self.assertFalse(self.writes or self.plans)
+        apps = await self.click(self.open)
+        self.assertIn("Подключить INCY", apps)
+        self.assertFalse(any("AWG по ссылке" in s or "Обновить права" in s for s in apps))
+        preview = await self.click(apps["Подключить INCY"])
+        self.assertEqual(preview[BACK], self.open)
+        self.assertEqual(self.plans, ["one:incy"])
+        preview = await self.click(menu["Заменить ссылку"])
+        self.assertIn("Прежняя общая страница", self.lab.text)
+        self.assertIn("больше подключений", self.lab.text)
+        self.assertIn("VLESS · AntiZapret", self.lab.text)
+        self.assertEqual(self.lab.data["hub_pending"][2:], ("share", self.lab.key, "card", "replace"))
+        self.assertEqual(preview[BACK], start)
+        await self.click(preview[BACK])
+        await self.click(preview[APPLY])
+        self.assertFalse(self.writes)
+        preview = await self.click(menu[SYNC])
+        self.assertIn("Адрес сохранится", self.lab.text)
+        self.assertIn("доступ может расшириться", self.lab.text)
+        self.assertNotIn("share_address", self.lab.data)
+        self.options.update(needs_sync=False, follows_card=True)
+        synced = await self.click(preview[APPLY])
+        self.assertNotIn(SYNC, synced)
+        self.assertEqual(synced[BACK], menu[BACK])
+        await self.click(preview[APPLY])
+        self.assertEqual(self.writes, [("share-keep", "card", "keep")])
+
+    async def test_concurrent_confirmation_has_one_claim(self):
+        start = self.card_page()
+        menu = await self.click(start)
+        await self.click(menu[SYNC])
+        pending = self.lab.data["hub_pending"]
+        calls = [bot.client_sharing.claim_confirmation(self.lab.state, pending) for _ in range(2)]
+        results = await asyncio.gather(*calls, return_exceptions=True)
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual(sum(isinstance(r, ValueError) for r in results), 1)
+        self.assertNotIn("hub_pending", self.lab.data)
+
+    async def test_card_page_creation_and_stale_shortcuts(self):
+        start = self.card_page(shared=False, summary=[], needs_sync=False)
+        menu = await self.click(start)
+        self.assertEqual(set(menu), {"Создать страницу", BACK})
+        preview = await self.click(menu["Создать страницу"])
+        self.assertIn("VLESS · AntiZapret", self.lab.text)
+        self.assertEqual(preview[BACK], start)
+        self.assertEqual(self.plans, ["card"])
+        self.assertFalse(self.writes)
+        self.options.update(card_ready=False, selection_revision="f"*20)
+        self.assertEqual(set(await self.click(start)), {BACK})
+        await self.click(menu["Создать страницу"])
+        self.assertNotIn("hub_pending", self.lab.data)
+        self.assertEqual(self.plans, ["card"])
+
+    def router_policy(self, **changes):
+        self.card.update(router_capable=True, router_files=True)
+        self.router = dict(router_files=True, router_options={}, router_selected=[], shared=self.card["shared"],
+                           follows_card=False)
+        self.router.update(changes)
+
+    async def test_router_keys_are_explicit_and_never_edited_on_the_page(self):
+        items = {f"{i:020x}": f"Роутер · {i}" for i in range(11)}
+        first, last = list(items)[0], list(items)[-1]
+        start = self.card_page(router_options=items, router_selected=[first])
+        self.router_policy(router_options=items, router_selected=[first])
+        menu = await self.click(start)
+        self.assertNotIn("Ключи роутеров", menu)
+        self.assertNotIn("Роутер", menu)
+        apps = await self.click(self.open)
+        picker = await self.click(apps["Роутер"])
+        self.assertIn("Платформа → Роутер", self.lab.text)
+        self.assertEqual(picker[BACK], self.open)
+        self.assertIn("☑ Роутер · 0", picker)
+        self.assertNotIn("Сохранить", picker)
+        picker = await self.click(picker["☑ Роутер · 0"])
+        preview = await self.click(picker["Сохранить"])
+        self.assertIn("Отдельные ключи устройств не выдаются", self.lab.text)
+        self.assertEqual(self.plans, ["on"])
+        picker = await self.click(preview[BACK])
+        self.assertNotIn("hub_pending", self.lab.data)
+        self.assertIn("☐ Роутер · 0", picker)
+        picker = await self.click(picker["➡️"])
+        picker = await self.click(picker["☐ Роутер · 10"])
+        preview = await self.click(picker["Сохранить"])
+        self.assertIn("после синхронизации страницы с карточкой", self.lab.text)
+        self.assertIn("Роутер · 10", self.lab.text)
+        self.assertFalse(self.writes)
+        saved = await self.click(preview["Подтвердить"])
+        self.assertEqual(saved[BACK], self.lab.card)
+        self.assertIn("Роутер", saved)
+        self.assertEqual(self.writes, [("router-policy", "on:" + last, "routers")])
+        await self.click(preview["Подтвердить"])
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_single_profile_router_permissions_without_devices(self):
+        self.single("vpn")
+        self.router_policy()
+        menu = await self.click(self.open)
+        self.assertIn("Роутер", menu)
+        picker = await self.click(menu["Роутер"])
+        self.assertNotIn("Сохранить", picker)
+        draft = await self.click(picker["✅ Файлы для роутеров"])
+        preview = await self.click(draft["Сохранить"])
+        self.assertIn(".conf и .ovpn останутся доступны", self.lab.text)
+        self.assertEqual(self.plans, ["off"])
+        picker = await self.click(preview[BACK])
+        self.assertIn("▫️ Файлы для роутеров", picker)
+        self.assertEqual(picker[BACK], self.open)
+        await self.click(picker[BACK])
+        await self.click(preview["Подтвердить"])
+        self.assertFalse(self.writes)
+
+    async def test_router_drafts_reject_stale_device_and_other_card(self):
+        item = "c"*20
+        self.card_page(follows_card=True, needs_sync=False)
+        self.router_policy(router_files=False, follows_card=True, router_options={item: "Keenetic <test>"})
+        apps = await self.click(self.open)
+        picker = await self.click(apps["Роутер"])
+        self.assertNotIn("☐ Keenetic <test>", picker)
+        picker = await self.click(picker["▫️ Файлы для роутеров"])
+        picker = await self.click(picker["☐ Keenetic <test>"])
+        preview = await self.click(picker["Сохранить"])
+        self.assertIn("все, у кого есть ссылка", self.lab.text)
+        self.assertIn("Keenetic &lt;test&gt;", self.lab.text)
+        self.assertEqual(self.lab.data["hub_pending"][2:], ("router-policy", self.lab.key, "on:" + item, "routers"))
+        picker = await self.click(preview[BACK])
+        self.router.update(router_options={})
+        await self.click(picker["Сохранить"])
+        self.assertNotIn("hub_pending", self.lab.data)
+        self.router.update(router_options={item: "Keenetic"})
+        picker = await self.click(apps["Роутер"])
+        picker = await self.click(picker["▫️ Файлы для роутеров"])
+        await self.click(picker["☐ Keenetic"].replace(item, "d"*20))
+        self.assertNotIn("hub_pending", self.lab.data)
+        self.assertEqual(self.plans, ["on:" + item])
+        self.assertFalse(self.writes)
+
+    async def test_card_page_keeps_first_access_offer_narrow(self):
+        import client_portal
+        device = "d"*20
+        self.card_page(shared=False, selected=[], summary=[], needs_sync=False, device_options=[device])
+        self.options["options"][device] = "alex · Отдельный ключ"
+        key, rid = self.lab.key, "d"*20
+        self.lab.data["offer"] = dict(key=key, rid=rid, actor=43, uid=71, issued=["alex", "vless"])
+        item = dict(state="done", kind="new", name="alex", uid=71, card=key)
+        info = dict(name="alex", uid=71, defaults={"two":["alex", "vless"], device:["alex", "vless"]})
+        with patch.object(client_portal, "_admin", side_effect=[item, info]):
+            picker = await self.click("give:page:" + rid)
+        self.assertIn("☑ VLESS", picker)
+        self.assertIn("☐ AWG", picker)
+        self.assertFalse(any(device in value for value in picker.values()))
+        self.assertEqual(self.lab.data["share_selection"][1], ["two"])
+        picker = await self.click(picker["☐ AWG"])
+        picker = await self.click(picker["☑ AWG"])
+        self.assertFalse(any(device in value for value in picker.values()))
+        await self.click(picker["Проверить выбор · 1"])
+        self.assertEqual(self.plans, ["two:retain"])
+        self.assertEqual(self.lab.data["page_offer"]["rid"], rid)
+        self.assertFalse(self.writes)
+        self.assertIn(device, self.options["options"])
+
+    async def test_card_page_single_app_shows_notice_for_recipients(self):
+        self.single("vpn")
+        self.card_page(enable_incy=False, follows_card=True, needs_sync=False)
+        editor = await self.click(self.open)
+        draft = await self.click(editor[AMNEZIA])
+        await self.click(draft["Сохранить"])
+        self.assertIn("все, у кого есть ссылка", self.lab.text)
+        self.assertFalse(self.writes)
 
     async def test_no_new_file_after_approval_can_open_apps_without_granting(self):
         import client_portal
@@ -273,8 +486,14 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(label, restored)
                 self.assertNotIn("hub_pending", self.lab.data)
                 await self.click(cancelled)
-        for start in ("hub:sharing:" + key, "hub:sharing:" + key + ":give"):
+        for start in ("hub:sharing:" + key, "hub:sharing:" + key + ":give", "hub:sharing:" + key + ":card"):
             menu = await self.click(start)
+            if start.endswith((":give", ":card")):
+                self.assertNotIn("📱 Приложения", menu)
+                self.assertNotIn("Подключить INCY", menu)
+                self.assertIn("Изменить подключения", menu)
+                continue
+            self.assertIn("📱 Приложения", menu)
             preview = await self.click(menu["Подключить INCY"])
             self.assertEqual(preview[BACK], start)
         self.assertFalse(self.writes)
@@ -311,10 +530,13 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         menu = await self.click(start)
         self.assertEqual(menu[BACK], give)
         self.assertEqual((await self.click(menu["Отозвать общую ссылку"]))[BACK], start)
-        apps = await self.click(menu["📱 Приложения"])
+        self.assertNotIn("📱 Приложения", menu)
+        # A previously delivered button must still preserve its old return path.
+        old_apps = "hub:apps:" + key + ":give"
+        apps = await self.click(old_apps)
         self.assertEqual(apps[BACK], start)
         action = apps["AWG по ссылке · только AmneziaVPN"]
-        self.assertEqual((await self.click(action))[BACK], menu["📱 Приложения"])
+        self.assertEqual((await self.click(action))[BACK], old_apps)
         picker = await self.click(menu["Изменить подключения"])
         self.assertEqual(picker[BACK], start)
         picked = await self.click(picker["☐ VLESS"])
