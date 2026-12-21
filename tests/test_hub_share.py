@@ -448,6 +448,34 @@ class Grants(unittest.TestCase):
             self.assertEqual(digest, hub.fingerprint(scope))
             self.assertEqual(content, pages[scope])
 
+    def test_wg_sibling_is_never_an_incy_profile(self):
+        ref = self.call("show")["profiles"][0]["ref"]
+        with self.assertRaises(ValueError):
+            self.call("wg-policy", ref + ":incy:off:v2")
+        self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
+        token = self.issue("card")
+        initial = self.page(token)
+        first = {b["format"]: b["file"] for b in initial["bundles"]}
+        self.assertEqual(self.call("wg-policy", ref)["supported"], ["awg", "incy", "wg"])
+        self.apply("wg-policy", ref + ":incy:off:v2")
+        page = self.page(token)
+        self.assertEqual(page["incy"], initial["incy"])
+        awg, = page["bundles"]
+        self.assertEqual(awg["format"], "am")
+        self.assertTrue(awg["incyOnly"])
+        self.assertFalse(awg.get("qr"))
+        self.assertFalse(awg.get("file") or awg.get("routers") or awg.get("amnezia"))
+        for key in first.values():
+            self.assertIsNone(self.get(key))
+        conf, = json.loads(self.get(page["incy"])[1])["profiles"]
+        self.assertEqual(conf["type"], "amneziawg")
+        self.apply("wg-policy", ref + ":wg:on:v2")
+        restored, = self.page(token)["bundles"]
+        self.assertEqual(restored["file"], first["wg"])
+        self.assertIsNone(self.get(first["am"]))
+        self.assertIsNone(self.get(page["incy"]))
+        self.assertNotIn("incy", self.page(token))
+
     def test_keep_url_with_explicit_grant_and_revoke_excluded_files(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
         opts = self.call("options")["options"]
@@ -717,7 +745,7 @@ class Grants(unittest.TestCase):
         with patch("client_testa.new_initial",return_value=b"old"):
             token = self.issue()
         # Even if the current policy is later relaxed, this URL remains capped.
-        self.apply("wg-policy",ref+":awg,amnezia:on")
+        self.apply("wg-policy",ref+":awg,amnezia,incy:on:v2")
         path = self.root/hub.STORE
         groups = hub.load(path)
         item, = groups[self.id]["share"]["items"]

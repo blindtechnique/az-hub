@@ -106,7 +106,7 @@ class Incy(unittest.TestCase):
         ref = next(r["ref"] for r in self.call("show")["profiles"] if r.get("wg_delivery"))
         self.apply("wg-policy",ref + "::off")
         self.assertNotIn("incy", self.lab.page(self.page))
-        self.apply("wg-policy",ref + ":awg:on")
+        self.apply("wg-policy",ref + ":awg,incy:on:v2")
         self.assertEqual(len(self.profiles()), 7)
         self.assertTrue(self.call("link")["url"].endswith(self.page))
 
@@ -245,6 +245,74 @@ class Incy(unittest.TestCase):
         self.assertIsNone(self.lab.get(self.key))
         self.assertNotIn("incy",self.lab.page(self.page))
 
+    def test_incy_without_awg_downloads_and_explicit_revoke_survive_legacy_cli(self):
+        ref = next(r["ref"] for r in self.call("show")["profiles"] if r.get("wg_delivery"))
+        before = self.lab.page(self.page)
+        item = next(b for b in before["bundles"] if b.get("format") == "awg")
+        original = self.conf.read_bytes()
+        self.assertIn("incy", self.call("wg-policy", ref)["published"])
+        plan = self.call("wg-policy", ref + ":incy:off:v2")
+        self.assertEqual(plan["after"], ["incy"])
+        self.assertEqual(self.lab.page(self.page), before)
+        self.call("wg-policy", ref + ":incy:off:v2", plan["confirm"])
+        page = self.lab.page(self.page)
+        stored = hub.load(self.root / hub.STORE)[self.lab.id]["wg_delivery"][ref]
+        self.assertEqual(stored, dict(apps=[], conf=False, incy=True))
+        # Older deployments ignore unknown policy fields and derive INCY from AWG files.
+        legacy = {key: stored[key] for key in ("apps", "conf")}
+        self.assertFalse(share.downloads(dict(fmt="awg", file=item["file"]), True, legacy))
+        self.assertEqual(page["incy"], self.key)
+        restricted = next(b for b in page["bundles"] if b.get("format") == "awg")
+        self.assertTrue(restricted["incyOnly"])
+        self.assertIs(restricted["qr"], False)
+        for field in ("file", "amnezia", "variants", "keenetic", "routers", "issued"):
+            self.assertFalse(restricted.get(field), field)
+        for key in [item["file"], *item["variants"].values(),
+                    hub.fingerprint("keenetic", item["file"]), hub.fingerprint("amnezia", item["file"])]:
+            self.assertIsNone(self.lab.get(key))
+        opts = self.call("options")
+        self.assertIn(self.awg, opts["selected"])
+        self.assertIn(self.awg, opts["incy_awg"])
+        self.assertTrue(opts["shared_incy_awg"])
+        self.assertTrue(any("AWG" in row and "INCY" in row for row in opts["summary"]))
+        self.assertEqual(base64.urlsafe_b64decode(self.profiles()[-1]["servers"][0]["config"]+"==="), original)
+        # A legacy edit cannot silently toggle the independent choice either way.
+        self.apply("wg-policy", ref + ":awg:on")
+        self.assertEqual(self.lab.page(self.page), before)
+        self.apply("wg-policy", ref + ":awg:on:v2")
+        self.assertEqual(self.call("wg-policy", ref)["apps"], ["awg"])
+        self.apply("wg-policy", ref + ":awg:on")
+        self.assertEqual(self.call("wg-policy", ref)["published"], ["awg"])
+        self.assertNotIn("incy", self.lab.page(self.page))
+        self.assertEqual(self.lab.get(item["file"])[1], original)
+        self.assertFalse(any(p.get("type") == "amneziawg" for p in self.profiles()))
+        self.assertTrue(self.call("link")["url"].endswith(self.page))
+        self.assertEqual(self.conf.read_bytes(), original)
+
+    def test_legacy_conf_off_and_old_issued_ceiling_do_not_grant_incy(self):
+        ref = next(r["ref"] for r in self.call("show")["profiles"] if r.get("wg_delivery"))
+        self.apply("wg-policy", ref + ":awg:off")
+        before = (self.root / hub.STORE).read_bytes()
+        legacy = hub.load(self.root / hub.STORE)[self.lab.id]["wg_delivery"][ref]
+        self.assertEqual(legacy, dict(apps=["awg"], conf=False))
+        self.assertNotIn("incy", self.call("wg-policy", ref)["apps"])
+        self.assertNotIn("incy", self.lab.page(self.page))
+        self.assertFalse(self.call("options")["shared_incy_awg"])
+        self.assertEqual((self.root / hub.STORE).read_bytes(), before)
+        self.apply("wg-policy", ref + ":awg:on")
+        self.assertNotIn("incy", self.call("wg-policy", ref)["apps"])
+        self.assertNotIn("incy", self.lab.page(self.page))
+        groups = hub.load(self.root / hub.STORE)
+        item = next(i for i in groups[self.lab.id]["share"]["items"] if i["fmt"] == "awg")
+        item["issued_policy"] = legacy
+        hub.save(self.root / hub.STORE, groups)
+        self.apply("wg-policy", ref + ":awg,incy:on:v2")
+        self.assertNotIn("incy", self.lab.page(self.page))
+        self.assertFalse(self.call("wg-policy", ref)["published"])
+        self.apply("share-keep", "card")
+        self.assertEqual(self.lab.page(self.page)["incy"], self.key)
+        self.assertIn("incy", self.call("wg-policy", ref)["published"])
+
     def test_recommended_apps_need_explicit_awg_expansion(self):
         self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True,base="https://elsewhere.example/connect")))
         self.put("etc/antizapret-vless/active.json",json.dumps({"boot":feed.boot_id()}))
@@ -268,9 +336,15 @@ class Incy(unittest.TestCase):
         self.assertEqual(options["selected"], [self.awg, self.az])
         self.assertTrue(any("Happ" in line and "INCY" in line for line in options["summary"]))
         plan = self.call("share", selection+":incy")
+        self.assertTrue(plan["incy_independent"])
         self.assertEqual(landing(), initial)
         self.call("share-keep", selection+":incy", plan["keep_confirm"])
         self.assertTrue(landing()["incyVless"])
+        self.assertEqual(landing()["bundles"], initial["bundles"])
+        rule = self.call("wg-policy", ref)
+        self.assertEqual(rule["apps"], ["amnezia", "incy"])
+        self.assertFalse(rule["conf"])
+        self.assertEqual(rule["published"], ["amnezia", "incy"])
         self.assertEqual(len(json.loads(share.resolve(self.root, landing()["incy"], standalone=True)[1])["profiles"]), 4)
 
     def test_standalone_readiness_cross_origin_and_file_policy(self):
@@ -344,12 +418,12 @@ class Incy(unittest.TestCase):
             self.assertTrue(opts["enable_incy"])
             self.assertIn("добавить AWG", opts["incy_hint"])
             self.assertNotIn("incy", json.loads(share.resolve(self.root, token, standalone=True)[1]))
-        self.apply("wg-policy",ref+":amnezia,awg:on")
+        self.apply("wg-policy",ref+":amnezia,awg,incy:on:v2")
         self.assertTrue(self.call("options")["sync_apps"])
         plan = self.call("share", selection+":both")
         self.assertIn("VLESS и AWG", plan["incy_hint"])
         self.assertNotIn("incy", json.loads(share.resolve(self.root, token, standalone=True)[1]))
-        self.apply("wg-policy",ref+":amnezia:on")
+        self.apply("wg-policy",ref+":amnezia:on:v2")
         with self.assertRaises(ValueError):
             self.call("share-keep", selection+":both", plan["keep_confirm"])
         self.assertTrue(self.call("link")["url"].endswith(token))

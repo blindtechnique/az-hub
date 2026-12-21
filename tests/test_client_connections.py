@@ -165,7 +165,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         def delivery(actor, op, key, arg, confirm):
             self.assertEqual((actor, key, confirm), (43, self.key, ""))
             if op == "options":
-                return dict(enable_incy=True, selection_revision="a" * 20)
+                return dict(enable_incy=True, incy_independent=True, selection_revision="a" * 20)
             self.assertEqual(op, "wg-policy")
             return dict(apps=["awg"], conf=True, supported=["awg"], published=["awg"])
 

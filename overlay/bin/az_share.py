@@ -471,20 +471,28 @@ AWG_APPS = ("both", "awg", "amnezia")
 WG_FORMATS = ("wg", *AWG_FORMATS)
 
 
+def policy_apps(policy):
+    """A legacy INCY grant existed only when the AWG file itself was allowed."""
+    apps = set(policy["apps"])
+    if policy.get("incy", "awg" in apps and policy["conf"]) is True:
+        apps.add("incy")
+    return apps
+
+
 def delivery_apps(item, standalone, rule):
     """Intersect the profile policy with the representations granted by this URL."""
     fmt = item["fmt"]
-    apps = {"wg"} if fmt == "wg" else {"awg", "amnezia"}
+    apps = {"wg"} if fmt == "wg" else {"awg", "amnezia", "incy"}
     grant = item.get("awg_apps", "both")
     if fmt in AWG_FORMATS and grant != "both":
-        apps.intersection_update({grant})
+        apps.intersection_update({"awg", "incy"} if grant == "awg" else {grant})
     if not standalone:
         apps.discard("amnezia")
     for policy in (item.get("issued_policy"), rule):
         if policy is not None:
-            apps.intersection_update(policy["apps"])
+            apps.intersection_update(policy_apps(policy))
             if not policy["conf"]:
-                apps.intersection_update({"amnezia"})
+                apps.intersection_update({"amnezia", "incy"})
     return apps
 
 
@@ -506,12 +514,22 @@ def wg_policy(root, groups, card, arg, confirm, issues):
                        and (item["fmt"], item["mode"], item["digest"]) in available
                        for app in delivery_apps(item, grant.get("standalone", False), rule) if app in supported})
     if not change:
-        return dict(supported=supported, apps=old["apps"] if old is not None else supported,
+        return dict(supported=supported, apps=sorted(policy_apps(old)) if old is not None else supported,
                     conf=old["conf"] if old is not None else True, published=published(old))
-    require(len(change) == 2 and change[1] in ("on", "off"), "Проверьте параметры выдачи")
+    require(len(change) >= 2 and change[2:] in ([], ["v2"]) and change[1] in ("on", "off"),
+            "Проверьте параметры выдачи")
     apps = sorted(change[0].split(",")) if change[0] else []
     require(len(set(apps)) == len(apps) and set(apps) <= set(supported), "Доступные приложения изменились")
-    policy = dict(apps=apps, conf=change[1] == "on")
+    # Store the switch separately. Older releases validate the app names
+    # strictly, and must not mistake an INCY-only grant for an AWG download.
+    policy = dict(apps=[a for a in apps if a != "incy"], conf=change[1] == "on")
+    if len(change) == 3 or "incy" in apps:
+        policy["incy"] = "incy" in apps
+    elif old and "incy" in old:
+        policy["incy"] = old["incy"]
+    elif old and "incy" in policy_apps(policy) - policy_apps(old):
+        # A legacy edit cannot opt a previously excluded profile into INCY.
+        policy["incy"] = False
     token = registry.fingerprint("wg-policy", card["revision"], ref, old, policy, supported)[:24]
     if not confirm:
         return dict(confirm=token, before=published(old), after=published(policy),
@@ -700,16 +718,24 @@ def published_selection(grant, live, policies, available):
     for item in grant.get("items", []):
         ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
         actual = live.get((ref, fmt, mode, item["digest"]))
-        if not actual or (fmt != "vless" and not downloads(
-                item, grant.get("standalone", False), policies.get(ref))):
+        if not actual:
+            continue
+        standalone = grant.get("standalone", False)
+        if fmt in AWG_FORMATS:
+            apps = delivery_apps(item, standalone, policies.get(ref))
+            if not apps or not item.get("file"):
+                continue
+        elif fmt != "vless" and not downloads(item, standalone, policies.get(ref)):
             continue
         label = item["label"]
         if actual != mode:
             label = label.rsplit(" · ", 1)[0] + " · " + MODES[actual]
         if fmt in AWG_FORMATS:
-            apps = delivery_apps(item, grant.get("standalone", False), policies.get(ref))
-            if len(apps) == 1:
-                label += " · " + ("AmneziaVPN" if "amnezia" in apps else "AmneziaWG")
+            native = apps - {"incy"}
+            if len(native) == 1:
+                label += " · " + ("AmneziaVPN" if "amnezia" in native else "AmneziaWG")
+            elif not native:
+                label += " · INCY"
             current_apps.update(apps)
         labels.append(label)
         # live checked the original digest. A broad VLESS URL can currently
@@ -747,16 +773,17 @@ def preview(ids, items, standalone, policies, vl_apps, incy_vless):
             has_awg = True
             rule = policies.get(item["ref"])
             allowed = delivery_apps(item, standalone, rule)
-            awg |= "awg" in allowed
-            can_export |= "awg" in delivery_apps(dict(fmt=item["fmt"]), standalone, rule)
-            labels = [name for app, name in (("awg", "AmneziaWG"), ("amnezia", "AmneziaVPN")) if app in allowed]
+            awg |= "incy" in allowed
+            can_export |= "incy" in delivery_apps(dict(fmt=item["fmt"]), standalone, rule)
+            labels = [name for app, name in (("awg", "AmneziaWG"), ("amnezia", "AmneziaVPN"), ("incy", "INCY"))
+                      if app in allowed]
         lines.append(item["label"] + (" · " + ", ".join(labels) if labels else ""))
     hint = ""
     if awg:
         hint = "INCY · " + ("VLESS и AWG в одной подписке" if vless else "подписка AWG")
     elif has_awg:
         reason = ("Для AWG выберите «Синхронизировать с карточкой» на странице подключения." if can_export else
-                  "Для AWG нужны AmneziaWG и выдача .conf.")
+                  "Включите INCY в приложениях профиля AWG.")
         hint = "INCY · " + ("только VLESS. " if vless else "") + reason
     elif vless:
         hint = "INCY · подписка VLESS"
@@ -780,9 +807,9 @@ def incy_targets(old, ids, available, policies, standalone, incy_vless):
         apps = delivery_apps(item, True, policies.get(item["ref"])) if item["fmt"] in WG_FORMATS else set()
         if item["fmt"] != "vless" and (not item.get("file") or item["fmt"] in WG_FORMATS and not apps):
             return []
-        if item["fmt"] in AWG_FORMATS and "awg" in apps:
+        if item["fmt"] in AWG_FORMATS and "incy" in apps:
             return []  # Already mixed, no implicit expansion to another profile.
-        if item["fmt"] == "awg" and apps == {"amnezia"}:
+        if item["fmt"] == "awg" and apps:
             targets.append(item["ref"])
     return targets
 
@@ -838,7 +865,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
             visible, selected, current_apps = published_selection(old or {}, live, policies, available)
             # A grant can be narrower than today's profile defaults even if it
             # was issued with "both". Reopening must keep that narrower choice.
-            current_app = next(iter(current_apps)) if len(current_apps) == 1 else "both"
+            native = current_apps - {"incy"}
+            current_app = next(iter(native)) if len(native) == 1 else "both"
             retained = {k:retain_policy(item, prior, policies) for k,item in available.items()}
             issued = bool((old or {}).get("standalone"))
             details = preview(selected, [retained[k] for k in selected], issued, policies, vl_apps, incy_vless)
@@ -858,13 +886,13 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 available[k], standalone, policies.get(available[k]["ref"])) for k in issued_ids)
             restrictions = []
             if exact and selected == issued_ids and standalone:
-                active = [grants[k] for k in selected if available[k]["fmt"] in AWG_FORMATS]
+                active = [grants[k] - {"incy"} for k in selected if available[k]["fmt"] in AWG_FORMATS]
                 if any(len(apps) > 1 for apps in active):
                     restrictions = sorted(set.intersection(*active))
             enable = bool(incy_targets(old, selected, available, policies, standalone, incy_vless))
             if enable:
                 details["incy_hint"] = "INCY · пока только VLESS. Можно добавить AWG в ту же подписку."
-            incy_awg = [k for k,apps in grants.items() if "awg" in apps]
+            incy_awg = [k for k,apps in grants.items() if "incy" in apps]
             narrower = any(k in grants and grants[k] < delivery_apps(
                 available[k], standalone, policies.get(available[k]["ref"])) for k in selected)
             controls = card_page.menus(available, devices, selected, old, narrower, standalone,
@@ -877,13 +905,13 @@ def issue(root, groups, card, op, arg, confirm, issues):
                         configurable=any(not r.get("device") and (r.get("wg_delivery") or r["service"] == "vless")
                                          for r in card["profiles"]),
                         selected=selected, incy_vless=incy_vless, incy_awg=incy_awg,
-                        shared_incy_awg="awg" in current_apps,
+                        shared_incy_awg="incy" in current_apps, incy_independent=True,
                         selection_revision=registry.fingerprint("page-selection", card["revision"], selected,
                                                                 current_app, standalone, old, {k:sorted(v) for k,v in grants.items()},
                                                                 vl_apps, incy_vless)[:20],
                         vless_groups=[ids for ids in scopes_by_ref.values() if len(ids) > 1],
                         awg_options=[k for k,v in available.items() if standalone and v["fmt"] in AWG_FORMATS],
-                        awg_allowed={k:sorted(grants[k]) for k,v in available.items() if v["fmt"] in AWG_FORMATS},
+                        awg_allowed={k:sorted(grants[k] - {"incy"}) for k,v in available.items() if v["fmt"] in AWG_FORMATS},
                         awg_apps=current_app,
                         visible=visible,
                         current=[v["label"] for v in old["items"]] if old else [])
@@ -909,10 +937,14 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 if item["fmt"] != "awg" or ref not in targets:
                     continue
                 if ref in policies:
-                    policies[ref] = dict(apps=sorted(set(policies[ref]["apps"]) | {"awg"}), conf=True)
-                item.pop("awg_apps", None)
-                if "issued_policy" in item:
-                    item["issued_policy"] = dict(apps=["amnezia", "awg"], conf=True)
+                    policies[ref] = dict(policies[ref], incy=True)
+                if "issued_policy" in item or "awg_apps" in item:
+                    # Preserve the URL's own ceiling even when the profile
+                    # permits more, including the original QR restriction.
+                    ceiling = delivery_apps(item, standalone, None)
+                    item.pop("awg_apps", None)
+                    item["issued_policy"] = dict(apps=sorted(ceiling - {"incy"}), incy=True,
+                                                 conf=item.get("issued_policy", {}).get("conf", True))
         if retain:
             apps = apps.removeprefix("only-") if limit else "both"
             require(all(delivery_apps(item, standalone, policies.get(item["ref"]))
@@ -958,7 +990,7 @@ def issue(root, groups, card, op, arg, confirm, issues):
                   if can_keep else None)
     token = keep_token if keep else registry.fingerprint(op, key, card["revision"], base, selected, details)[:24]
     if not confirm:
-        return dict(action=op, confirm=token, replacing=bool(old), keep_confirm=keep_token, **details,
+        return dict(action=op, confirm=token, replacing=bool(old), keep_confirm=keep_token, incy_independent=True, **details,
                     profile_rules=op != "unshare" and any("issued_policy" in v for v in selected),
                     awg_apps=apps if op != "unshare" and standalone and any(v["fmt"] in AWG_FORMATS for v in selected) else None,
                     labels=visible_labels,
@@ -1112,6 +1144,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 digest, content, expiry = source(root, row, fmt, mode, pages)
                 require(digest == item["digest"])
                 rule = policies.get(ref)
+                allow_incy = fmt in AWG_FORMATS and "incy" in delivery_apps(item, standalone, rule)
                 if not landing:
                     preset, app = downloads(item, standalone, rule)[token]
                     if not router_enabled and preset in (*az_router.VENDORS, az_router.MIKROTIK_ROUTES, KEENETIC):
@@ -1200,7 +1233,10 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                     if fmt in WG_FORMATS:
                         permitted = downloads(item, standalone, rule)
                         if not permitted:
-                            continue
+                            if not allow_incy:
+                                continue
+                            bundle.update(incyOnly=True, qr=False)
+                            bundle.pop("issued", None)
                         if not (rule or {}).get("conf", True) or not item.get("issued_policy", {}).get("conf", True):
                             bundle["qr"] = False
                         keys = {preset:key for key,(preset,app) in permitted.items() if app}
@@ -1227,7 +1263,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                     bundle["expires"] = min(bundle.get("expires") or end, end)
                 bundles.append(bundle)
                 names.append(row["name"])
-                incy.add(snapshot, row, bundle, mode, content)
+                incy.add(snapshot, row, bundle, mode, content, allow_awg=allow_incy)
             except ERRORS:
                 continue
         if landing and bundles:

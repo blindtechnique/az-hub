@@ -99,7 +99,7 @@ main>#privacyText{margin:18px 4px}
 .quick .guide,#mtActions{margin:0;padding:14px;border-top:1px solid var(--line);background:var(--paper);border-radius:0 0 14px 14px}
 #incy .open{margin-top:10px}
 #mtOpen{margin-top:0}
-#mtproxy svg{flex:none;padding:5px;border-radius:50%;background:#168ace;color:white}
+#mtproxy svg{flex:none}
 .guide{margin:20px 0 0;padding:0;counter-reset:guide;list-style:none}
 .guide>li{position:relative;counter-increment:guide;padding:0 0 23px 42px}
 .guide>li:last-child{padding-bottom:0}
@@ -219,7 +219,20 @@ header h1{min-width:0}
 <p data-en="Keep the DNS and routes supplied by the profile. Refresh this subscription in INCY after changes.">Оставьте DNS и маршруты из профиля. После изменений обновите эту же подписку в INCY.</p>
 </li></ol></details>
 <details id="mtproxy" class="quick" hidden>
-<summary><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 10 22 2 14 22 10 14 2 10ZM10 14 22 2"/></svg>
+<summary>
+<!-- Telegram Logo.svg from https://telegram.org/tour/screenshots -->
+<svg width="30" height="30" viewBox="0 0 1000 1000" aria-hidden="true">
+<defs>
+<linearGradient x1="50%" y1="0%" x2="50%" y2="99.2583404%" id="mtTelegramBlue">
+<stop stop-color="#2AABEE" offset="0%"></stop>
+<stop stop-color="#229ED9" offset="100%"></stop>
+</linearGradient>
+</defs>
+<g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+<circle fill="url(#mtTelegramBlue)" cx="500" cy="500" r="500"></circle>
+<path d="M226.328419,494.722069 C372.088573,431.216685 469.284839,389.350049 517.917216,369.122161 C656.772535,311.36743 685.625481,301.334815 704.431427,301.003532 C708.567621,300.93067 717.815839,301.955743 723.806446,306.816707 C728.864797,310.92121 730.256552,316.46581 730.922551,320.357329 C731.588551,324.248848 732.417879,333.113828 731.758626,340.040666 C724.234007,419.102486 691.675104,610.964674 675.110982,699.515267 C668.10208,736.984342 654.301336,749.547532 640.940618,750.777006 C611.904684,753.448938 589.856115,731.588035 561.733393,713.153237 C517.726886,684.306416 492.866009,666.349181 450.150074,638.200013 C400.78442,605.66878 432.786119,587.789048 460.919462,558.568563 C468.282091,550.921423 596.21508,434.556479 598.691227,424.000355 C599.00091,422.680135 599.288312,417.758981 596.36474,415.160431 C593.441168,412.561881 589.126229,413.450484 586.012448,414.157198 C581.598758,415.158943 511.297793,461.625274 375.109553,553.556189 C355.154858,567.258623 337.080515,573.934908 320.886524,573.585046 C303.033948,573.199351 268.692754,563.490928 243.163606,555.192408 C211.851067,545.013936 186.964484,539.632504 189.131547,522.346309 C190.260287,513.342589 202.659244,504.134509 226.328419,494.722069 Z" fill="#FFFFFF"></path>
+</g>
+</svg>
 <span><span data-en="Telegram proxy">Прокси для Telegram</span>
 <small data-en="Works independently of your VPN">Работает независимо от VPN</small></span></summary>
 <div id="mtActions">
@@ -321,13 +334,16 @@ const qrLibrary=(()=>{
   el('client').hidden=false
  }
  const allBundles=page.bundles||[page]
- const bundles=allBundles.filter(b=>b.format!=='keenetic')
+ const grants=allBundles.filter(b=>b.format!=='keenetic')
+ // Subscription-only profiles belong in the INCY section, not in the individual app picker.
+ const bundles=grants.filter(b=>!b.incyOnly)
  // Derive the catalogue exclusively from downloads granted to this page.
  const routerLevels=new Map([['wg',0],['1.5',1],['2.0',1],['3.1',2]])
  const vendors=[['keenetic','Keenetic / Netcraze'],['mikrotik','MikroTik / RouterOS'],
   ['openwrt','OpenWrt'],['tplink','TP-Link']].map(([id,name])=>{
    const profiles=[]
    for(const b of allBundles){
+    if(b.incyOnly)continue
     const token=id==='keenetic'?b.keenetic:b.routers?.[id]
     if(!/^[a-f0-9]{64}$/.test(token)||!['az','vpn'].includes(b.mode))continue
     if(b.routerWG){
@@ -344,7 +360,7 @@ const qrLibrary=(()=>{
    return {id,name,profiles}
  }).filter(v=>v.profiles.length)
  const accountInfo=page.account
- const displayedUntil=accountInfo?.until??(bundles.length===1&&bundles[0].format!=='ovpn'?bundles[0].expires:null)
+ const displayedUntil=accountInfo?.until??(grants.length===1&&grants[0].format!=='ovpn'?grants[0].expires:null)
  const picker=el('bundle')
  const device=el('device')
  const systems=['Android','iOS','Windows','macOS','Linux']
@@ -399,7 +415,7 @@ const qrLibrary=(()=>{
  }
  const deadline=n=>n?tr('До ','Until ')+new Date(n*1000).toLocaleString((lang==='en'?'en-US':'ru-RU'),{dateStyle:'medium',timeStyle:'short'}):tr('Бессрочно','No expiry')
  function showAccount(){
-  const individual=!page.account&&bundles.length===1
+  const individual=!page.account&&grants.length===1
   const q=allBundles[0]?.usage
   const account=page.account||(individual?{until:displayedUntil,limit:q?.limit,used:q?q.up+q.down:null}:{})
   const {until,limit,used}=account
@@ -499,11 +515,11 @@ const qrLibrary=(()=>{
   el('nativeCode').alt=tr('QR-код конфигурации','Configuration QR code')
  }
  function platformOptions(value){
-  const options=bundles.length?systems.map(s=>new Option(s,s)):[]
+  const options=grants.length?systems.map(s=>new Option(s,s)):[]
   if(vendors.length)options.push(new Option(vendors.length===1?vendors[0].name:tr('Роутер','Router'),'router'))
   device.replaceChildren(...options)
-  device.value=bundles.length?value:'router'
-  el('platformRow').hidden=!bundles.length
+  device.value=grants.length?value:'router'
+  el('platformRow').hidden=!grants.length
  }
  function showRouter(){
   const vendor=vendors.find(v=>v.name===el('vendor').value)||vendors[0]
@@ -782,6 +798,7 @@ const qrLibrary=(()=>{
   const link=new URL(page.incy,location.href)
   if(link.protocol!=='https:')return
   el('incy').hidden=false
+  if(!bundles.length)el('incy').open=true
   el('incySummary').textContent=page.incyVless?tr('VLESS и AmneziaWG по одной ссылке','VLESS and AmneziaWG in one link'):tr('Профили AmneziaWG','AmneziaWG profiles')
   el('incyDesktop').hidden=['Android','iOS'].includes(device.value)
   showInstall('incyInstall','incy',installers.incy[device.value])
@@ -873,6 +890,7 @@ const qrLibrary=(()=>{
   showPicker(page)
   if(device.value==='router'&&vendors.length)return showRouter()
   if(!page){
+   if(!el('incy').hidden)return
    el('empty').textContent=tr('Нет доступных подключений. Обновите страницу.','No connections available. Refresh the page.')
    el('empty').hidden=false
    return
@@ -1001,7 +1019,7 @@ const qrLibrary=(()=>{
   const rules=[]
   if(page.hwid)rules.push(tr('включена привязка устройства (HWID)','device binding (HWID) enabled'))
   if(page.expires&&(!displayedUntil||page.expires<displayedUntil))rules.push(deadline(page.expires))
-  if(page.usage?.limit&&(bundles.length>1||accountInfo))rules.push(tr('остаток ','remaining data: ')+size(Math.max(0,page.usage.limit-page.usage.up-page.usage.down)))
+  if(page.usage?.limit&&(grants.length>1||accountInfo))rules.push(tr('остаток ','remaining data: ')+size(Math.max(0,page.usage.limit-page.usage.up-page.usage.down)))
   el('profileRule').textContent=tr('Для этого подключения · ','For this connection · ')+rules.join(' · ')
   el('profileRule').hidden=!rules.length
   function options(select,values,names,preferred){

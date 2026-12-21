@@ -552,11 +552,31 @@ class ClientPortal(unittest.TestCase):
         fid, = self.tg(72, "files", handle)["files"]
         self.assertEqual(b64decode(self.tg(72, "file", handle, fid)["content"]), fixture.raw.encode())
         ref = fixture.call("show")["profiles"][0]["ref"]
-        for policy in (":amnezia:on", ":awg,amnezia:off"):
+        token = fixture.issue("card")
+        self.act("allow", key)
+
+        def page():
+            return json.loads(test_hub_share.share.resolve(self.root, token, standalone=True)[1])
+
+        original = page()
+        direct = original["bundles"][0]["file"]
+        for policy in (":amnezia:on", ":awg,amnezia:off", ":incy:off:v2", ":awg,incy:off:v2"):
             fixture.apply("wg-policy", ref + policy)
             self.assertFalse(self.tg(43, "grants", key)["options"])
+            self.assertFalse(self.tg(72, "card", handle).get("downloads"))
             with self.assertRaises(PermissionError):
                 self.tg(72, "file", handle, fid)
+            self.assertIsNone(test_hub_share.share.resolve(self.root, direct, standalone=True))
+            if "incy" in policy:
+                self.assertTrue(self.tg(72, "page", handle)["url"].endswith("/" + token))
+                with self.assertRaises(PermissionError):
+                    self.tg(71, "page", handle)
+                self.assertEqual(page()["incy"], original["incy"])
+                self.assertTrue(page()["bundles"][0]["incyOnly"])
+                kind, raw = test_hub_share.share.resolve(self.root, original["incy"], standalone=True)
+                self.assertEqual(kind, "incy")
+                profile, = json.loads(raw)["profiles"]
+                self.assertEqual(profile["type"], "amneziawg")
 
     def test_direct_json_files_follow_app_mode_and_hwid_without_sharing(self):
         user, renderer = vless_fixture(self.root, "alice")

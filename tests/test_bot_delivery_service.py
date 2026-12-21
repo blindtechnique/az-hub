@@ -539,8 +539,10 @@ class Delivery(unittest.TestCase):
         self.apply("wg-policy",ref+":amnezia:off")
         options = self.rpc("options")
         self.assertTrue(options["enable_incy"])
+        self.assertTrue(options["incy_independent"])
         arg = ",".join(options["selected"])+":incy"
         plan = self.rpc("share",arg)
+        self.assertTrue(plan["incy_independent"])
         self.assertNotIn(key, json.dumps([options,plan]))
         for op, token, actor in (("share-keep","keep_confirm",42), ("share","confirm",43)):
             with self.assertRaises(FileNotFoundError if actor == 42 else ValueError):
@@ -551,7 +553,31 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.rpc("share-keep",arg,plan["keep_confirm"])
         self.assertFalse(self.rpc("options")["enable_incy"])
-        self.assertTrue(json.loads(fixture.share.resolve(self.root,key,standalone=True)[1])["incyVless"])
+        policy = self.rpc("wg-policy", ref[:20])
+        self.assertEqual(set(policy["apps"]), {"amnezia", "incy"})
+        self.assertFalse(policy["conf"])
+
+        def landing():
+            return json.loads(fixture.share.resolve(self.root, key, standalone=True)[1])
+
+        before = landing()
+        self.assertTrue(before["incyVless"])
+        subscription = before["incy"]
+        for bundle in before["bundles"]:
+            self.assertFalse(bundle.get("file") or bundle.get("routers"))
+        arg = ref[:20] + ":incy:off:v2"
+        ticket = self.rpc("wg-policy", arg)["confirm"]
+        self.assertEqual(landing(), before)
+        self.rpc("wg-policy", arg, ticket)
+        self.assertEqual(landing()["incy"], subscription)
+        self.assertEqual(self.rpc("wg-policy", ref[:20])["apps"], ["incy"])
+        arg = ref[:20] + ":amnezia:off:v2"
+        self.rpc("wg-policy", arg, self.rpc("wg-policy", arg)["confirm"])
+        self.assertNotIn("incy", landing())
+        # A saved subscription still serves VLESS. Only the AWG grant was revoked.
+        remaining = json.loads(fixture.share.resolve(self.root, subscription, standalone=True)[1])["profiles"]
+        self.assertTrue(remaining)
+        self.assertTrue(all("outbounds" in item and item.get("type") != "amneziawg" for item in remaining))
 
     def test_existing_link_and_mutually_exclusive_tickets(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)

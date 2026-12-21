@@ -102,6 +102,7 @@ def load(path: Path) -> dict[str, Record]:
         for rule in rules.values():
             if (not isinstance(rule, dict) or type(rule.get("conf")) is not bool
                     or not isinstance(rule.get("apps"), list)
+                    or type(rule.get("incy", False)) is not bool
                     or not all(app in ("wg", "awg", "amnezia") for app in rule["apps"])):
                 raise ValueError("Повреждены правила выдачи WG/AWG")
         import az_registry_page

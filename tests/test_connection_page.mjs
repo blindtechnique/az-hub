@@ -313,7 +313,65 @@ for(const invalid of [appCard,{...mtPage,bundles:[]},{...mtPage,client:'bob'},
 }
 const appButton=(page,value)=>page.apps.children.find(button=>button.value===value)
 const settle=()=>new Promise(resolve=>setImmediate(resolve))
-// An AWG key-only grant cannot join INCY. The VLESS subscription remains
+// INCY can be the only app allowed for an AWG profile. It uses the subscription
+// endpoint without exposing a standalone file, AmneziaVPN key or router.
+const awgIncy={label:'AWG 3.1 · AntiZapret',format:'awg',mode:'az',incyOnly:true}
+const incyRequests=[]
+const incyOnly=render({incy:hex(70),bundles:[awgIncy]},url=>incyRequests.push(url))
+function checkSubscriptionOnly(page){
+  assert.equal(page.incy.hidden,false)
+  assert.equal(page.incyOpen.href,'incy://add/'+base+hex(70))
+  assert.equal(page.incyUrl.value,base+hex(70))
+  assert.equal(page.empty.hidden,true)
+  assert.equal(page.picker.hidden,true)
+  assert.equal(page.native.hidden,true)
+  assert.equal(page.nativeOpen.href,undefined)
+  assert.equal(page.nativeFiles.children.length,0)
+  assert.equal(page.nativeChoices.children.length,0)
+  assert.equal(page.device.children.some(o=>o.value==='router'),false)
+}
+assert.equal(incyOnly.incy.open,true)
+assert.equal(incyOnly.platformRow.hidden,false)
+for(const os of ['Android','iOS','Windows','macOS','Linux']){
+  incyOnly.device.value=os
+  incyOnly.device.onchange()
+  checkSubscriptionOnly(incyOnly)
+  assert.equal(incyOnly.panel.hidden,true)
+  assert.ok(incyOnly.incyInstall.children.length)
+  incyOnly.incyToggle.onclick()
+  assert.equal(incyOnly.observed.at(-1),base+hex(70))
+}
+incyOnly.language.onclick()
+checkSubscriptionOnly(incyOnly)
+const oldAwg={format:'am',mode:'vpn',label:'AWG 1.5 · VPN',incyOnly:true}
+checkSubscriptionOnly(render({incy:hex(70),bundles:[awgIncy,oldAwg]}))
+const unavailableIncy=render({incy:'bad-token',bundles:[awgIncy]})
+assert.equal(unavailableIncy.incy.hidden,true)
+assert.equal(unavailableIncy.incyOpen.href,undefined)
+assert.equal(unavailableIncy.empty.hidden,false)
+// A mixed subscription retains its VLESS importer, in either profile order.
+const incyVless={label:'VLESS · AntiZapret',combined:[['happ','all','az',base+hex(71),[]]]}
+for(const bundles of [[awgIncy,incyVless],[incyVless,awgIncy]]){
+  const pair=render({incy:hex(70),incyVless:true,bundles},url=>incyRequests.push(url))
+  checkSubscriptionOnly(pair)
+  assert.match(pair.incySummary.textContent,/VLESS/)
+  assert.equal(pair.panel.hidden,false)
+  appButton(pair,'incy').onclick()
+  assert.equal(pair.open.href,'incy://add/'+base+hex(71))
+  assert.equal(pair.files.children.length,0)
+  assert.equal(pair.download.hidden,true)
+  assert.equal(appButton(pair,'amnezia'),undefined)
+}
+assert.deepEqual(incyRequests,[])
+const withKey=render({incy:hex(70),bundles:[{format:'awg',mode:'az',amnezia:{'':hex(72)},qr:false}]},
+  async()=>({ok:true,text:async()=>'vpn://test'}))
+await settle()
+assert.equal(withKey.incy.hidden,false)
+assert.equal(withKey.nativeSingle.textContent,'AmneziaVPN')
+assert.equal(withKey.nativeOpen.href,'vpn://test')
+assert.equal(withKey.nativeFiles.children.length,0)
+assert.equal(withKey.device.children.some(o=>o.value==='router'),false)
+// An AWG key alone does not grant INCY. The VLESS subscription remains
 // selectable when Happ is enabled, even if raw JSON downloads are forbidden.
 const restrictedCard=render({bundles:[
   {label:'AWG 3.1 · AntiZapret',format:'awg',mode:'az',amnezia:{'':hex(75)},qr:false},
@@ -688,6 +746,10 @@ console.log('Router platform, firmware, authorization and download routing OK')
 const demoHTML=readFileSync(new URL('../docs/connect.html',import.meta.url),'utf8')
 const demo=render(null,null,'Windows',undefined,{},demoHTML)
 assert.equal(demo.incy.hidden,false)
+assert.equal(demo.mtproxy.hidden,false)
+demo.mtToggle.onclick()
+assert.equal(demo.observed.at(-1),'https://demo.invalid/az-hub/telegram')
+assert.equal(demo.mtOpen.href,demo.observed.at(-1))
 assert.match(demo.incyUrl.value,/^https:\/\/demo\.invalid\/az-hub\/[a-f0-9]{64}$/)
 demo.incyToggle.onclick()
 assert.equal(demo.observed.at(-1),demo.incyUrl.value)
@@ -751,6 +813,22 @@ for(const vless of [0,1]){
   }
 }
 console.log('Bot snapshots keep AWG keys, downloads and INCY grants separate from VLESS modes')
+// The three AWG representations can be enabled in any non-empty combination.
+for(const grant of ['incy','amnezia','awg','amnezia,incy','awg,incy','awg,amnezia','awg,amnezia,incy']){
+  const allowed=grant.split(',')
+  const shared=render(null,null,'Android',undefined,{},demoHTML,'#vless=0&awg31='+encodeURIComponent(grant))
+  await settle()
+  const file=allowed.includes('awg'),key=allowed.includes('amnezia')
+  assert.equal(shared.mtproxy.hidden,true)
+  assert.equal(shared.empty.hidden,true)
+  assert.equal(shared.incy.hidden,!allowed.includes('incy'))
+  assert.equal(shared.native.hidden,!file&&!key)
+  assert.equal(shared.nativeFiles.children.length,file?1:0)
+  assert.equal(shared.nativeToggle.hidden,!file)
+  assert.equal(shared.nativeOpen.href,key?'vpn://DEMO_ONLY_awg31_default':undefined)
+  assert.equal(shared.device.children.some(o=>o.value==='router'),file)
+  if(!file&&!key)assert.equal(shared.incy.open,true)
+}
 for(const version of ['3.1','2.0','1.5','3.1']){
   demo.bundle.value=demo.bundle.children.find(o=>o.text==='AmneziaWG '+version+' · AntiZapret').value
   demo.bundle.onchange()

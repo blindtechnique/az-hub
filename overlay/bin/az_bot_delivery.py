@@ -32,7 +32,7 @@ PAGE_ARGS = {
     "share": (KEY + "(?:," + KEY + "){0,31}(?::(?:both|(?:only-)?(?:awg|amnezia)|retain|incy))?"
               "|card"),
     "router-policy": "(?:off|on(?::" + KEY + "(?:," + KEY + "){0,31})?)?",
-    "wg-policy": KEY + "(?::(?:(?:wg|awg|amnezia)(?:,(?:wg|awg|amnezia)){0,2})?:(?:on|off))?",
+    "wg-policy": KEY + "(?::(?:(?:wg|awg|amnezia|incy)(?:,(?:wg|awg|amnezia|incy)){0,3})?:(?:on|off)(?::v2)?)?",
 }
 PAGE_ARGS["share-keep"] = PAGE_ARGS["share"]
 APPS = ("happ", "v2rayng", "singbox")

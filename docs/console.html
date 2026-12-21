@@ -303,13 +303,13 @@ function grants(page=account.page){
   if(!page||stopped())return [];
   const allowed=account.access;
   // The laptop's private WG profile is never published. The router has its own opt-in below.
-  const ids=(page==='linked'?['awg','openAz','openVpn']:['awg']).filter(id=>allowed[id]);
+  const ids=(page==='linked'?['awg','openAz','openVpn']:['awg']).filter(id=>allowed[id]&&(id!=='awg'||awgGrants(account.awgApps,page).length));
   const vpn=page==='linked'&&allowed.vpn;
   if(allowed.az||vpn)ids.push(allowed.az&&vpn?'vlBoth':vpn?'vpn':'az');
   if(page==='linked'&&account.routers&&account.routerKey&&allowed.router)ids.push('router');
   return ids;
 }
-function pick(title,items,selected,submit,hint,apply,previous){
+function pick(title,items,selected,submit,hint,apply,previous,recommended){
   const draft=new Set(selected);
   function draw(pos=1){
     const rows=items.map(([id,text],index)=>[(draft.has(id)?'✓  ':'·  ')+text,()=>{
@@ -318,30 +318,62 @@ function pick(title,items,selected,submit,hint,apply,previous){
       draw(index+1);
     }]);
     rows.push([submit,()=>apply(items.map(([id])=>id).filter(id=>draft.has(id)))]);
-    show(title,hint,rows,previous,pos);
+    let details=hint;
+    if(recommended&&!(draft.size===1&&draft.has(recommended))){
+      rows.push(['Рекомендуемые · '+awgApps[recommended],()=>{draft.clear();draft.add(recommended);draw(items.length+1)}]);
+      details+='\nНабор «Рекомендуемые» снимет в черновике остальные отметки, включая скачивание.';
+    }
+    show(title,details,rows,previous,pos);
   }
   draw();
 }
-const awgApps={amnezia:'AmneziaVPN',both:'AmneziaWG, AmneziaVPN'};
+const awgApps={awg:'AmneziaWG',amnezia:'AmneziaVPN',incy:'INCY',files:'Скачивание .conf и QR'};
+const awgNames=ids=>ids.filter(id=>id!=='files').map(id=>awgApps[id]).join(', ')||'нет';
+function awgGrants(ids=account.awgApps,page=account.page){
+  return Object.keys(awgApps).filter(id=>id!=='files'&&ids.includes(id)&&(id!=='awg'||ids.includes('files'))&&
+    (page==='linked'||account.issued.includes(id)));
+}
 const vlApps={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN'};
-function summary(ids){
-  const grant=account.grant;
+function summary(ids,page=account.page){
+  const grant=awgGrants(account.awgApps,page);
   const vl=ids.some(isVless)&&account.apps.includes('happ');
   const awg=ids.includes('awg');
   const lines=ids.map(id=>{
-    if(id==='awg')return offers[id]+' · '+awgApps[grant];
+    if(id==='awg')return offers[id]+' · '+awgNames(grant);
     if(!isVless(id))return offers[id];
     const apps=account.apps.map(key=>vlApps[key]).filter(Boolean);
     return offers[id]+' · '+apps.join(', ');
   });
-  const enable=vl&&awg&&grant==='amnezia';
-  if(awg&&grant!=='amnezia')lines.push('INCY · '+(vl?'VLESS и AWG в одной подписке':'подписка AWG'));
+  const enable=vl&&awg&&!grant.includes('incy');
+  if(awg&&grant.includes('incy'))lines.push('INCY · '+(vl?'VLESS и AWG в одной подписке':'подписка AWG'));
   else if(enable)lines.push('INCY · пока только VLESS. Можно добавить AWG в ту же подписку.');
-  else if(awg)lines.push('INCY · для AWG нужны AmneziaWG и выдача .conf.');
+  else if(awg)lines.push('INCY · включите INCY в приложениях профиля AWG.');
   else if(vl)lines.push('INCY · подписка VLESS');
   return {lines,enable};
 }
 const cardPage=()=>card(3);
+function awgPolicy(){
+  const current=account.awgApps;
+  const published=ids=>account.page&&!stopped()&&account.access.awg?awgGrants(ids):[];
+  const title='Anna · '+protocols[2];
+  const details=['Права клиента по ссылке и в /my. Администратор может сохранить файлы отдельно.',
+    'INCY получает ключ по подписке даже без .conf. Для AmneziaWG нужен файл .conf.',
+    'Сохранено · '+awgNames(current)+' · '+awgApps.files+(current.includes('files')?' разрешено':' запрещено'),
+    'По действующей ссылке · '+awgNames(published(current))];
+  pick(title,Object.entries(awgApps),current,'Сохранить',details.join('\n'),ids=>{
+    if(Object.keys(awgApps).every(id=>ids.includes(id)===current.includes(id)))return applications('Без изменений.');
+    const after=published(ids);
+    const lines=['Приложения · '+awgNames(ids),awgApps.files+(ids.includes('files')?' разрешено':' запрещено'),
+      'На текущей странице · '+awgNames(published(current)),'После изменения · '+awgNames(after)];
+    if(ids.includes('incy')&&!current.includes('incy'))lines.push('Подписка INCY содержит ключ подключения.');
+    if(account.page){
+      lines.push('Адрес страницы и ранее выданные ключи сохранятся.');
+      if(account.page==='linked')lines.push('Изменения увидят все, у кого есть ссылка на страницу подключения.');
+      else if(awgGrants(ids,'linked').some(id=>!after.includes(id)))lines.push('Чтобы расширить прежнюю ссылку, синхронизируйте её с карточкой.');
+    }
+    confirmPlan(title,lines,()=>{account.awgApps=ids;applications('Права выдачи сохранены.')},applications);
+  },applications,'amnezia');
+}
 function vlessPolicy(previous){
   pick('Anna',[['happ','Happ и INCY'],['v2rayng','v2rayNG'],['singbox','sing-box'],['amnezia','AmneziaVPN'],['files','Скачивание JSON']],
     account.apps,'Сохранить','Права клиента по ссылке. Администратор сможет сохранить файлы отдельно.\nAmneziaVPN · отдельный ключ для импорта. Happ и скачивание JSON не требуются.',ids=>{
@@ -357,19 +389,23 @@ function vlessPolicy(previous){
     },previous);
 }
 function applications(note=''){
-  const rows=[[protocols[2]],['VLESS',()=>vlessPolicy(applications)]];
+  const rows=[[protocols[2],awgPolicy],['VLESS',()=>vlessPolicy(applications)]];
   const lines=['Выберите профиль. Запреты действуют и на старые ссылки.'];
   const ids=grants();
   const {enable,lines:details}=summary(ids);
   lines.push(...details.filter(line=>line.startsWith('INCY · ')));
   if(enable)rows.push(['Подключить INCY',()=>confirmPlan('Подключить INCY · Anna',[
     'В INCY появится единая подписка VLESS и AWG.',
-    'В профилях и по прежней ссылке откроются AmneziaWG, скачивание .conf и QR.',
+    'В подписку INCY войдут профили AWG',
     '  • '+offers.awg,
-    'Доступ получат все, у кого есть ссылка. '+(account.routers?'Включены совместимые файлы для роутеров.':'Файлы для роутеров останутся запрещены.'),
-    'Если скачивание в /my уже разрешено, клиент сможет получить файлы и там.',
+    'Подписка содержит ключи подключения. Права на AmneziaWG, .conf, QR и файлы для роутеров на странице и в /my не изменятся.',
+    'Доступ получат все, у кого есть ссылка.',
     'Ключи и адрес страницы останутся прежними.'
-  ],()=>{account.grant='both';applications('INCY подключён. Адрес страницы сохранён.')},applications)]);
+  ],()=>{
+    if(!account.awgApps.includes('incy'))account.awgApps.push('incy');
+    if(!account.issued.includes('incy'))account.issued.push('incy');
+    applications('INCY подключён. Адрес страницы сохранён.');
+  },applications)]);
   rows.push(['Роутер',routerKeys]);
   if(note)lines.push(note);
   show('Приложения · Anna',lines.join('\n'),rows,()=>card(2),1,'К карточке');
@@ -415,7 +451,7 @@ function connectionPage(note=''){
       'Прежняя ссылка и ссылки на файлы этой страницы перестанут работать. Отправьте новый адрес клиенту.':
       'Адрес сохранится. Все, у кого есть ссылка, получат перечисленные подключения.';
     rows.push([action,()=>confirmPlan(action+' · Anna',[
-      ...summary(linked).lines,warning,'Страница будет следовать изменениям в «Подключениях» и «Приложениях».'
+      ...summary(linked,'linked').lines,warning,'Страница будет следовать изменениям в «Подключениях» и «Приложениях».'
     ],()=>{
       account.page='linked';
       if(replace)linkMenu(()=>card(3,'Страница сохранена.'));
@@ -425,13 +461,13 @@ function connectionPage(note=''){
   if(!linked.length)lines.push('Проверьте доступ и приложения в карточке.');
   else if(!account.page)publish('Создать страницу',true);
   else{
-    if(current.join()!==linked.join()){
+    if(current.join()!==linked.join()||(current.includes('awg')&&awgGrants().join()!==awgGrants(account.awgApps,'linked').join())){
       lines.push('По прежней ссылке доступно меньше, чем в карточке.');
       publish('Синхронизировать с карточкой',false);
     }else if(account.page==='linked')lines.push('Страница повторяет настройки карточки.');
     publish('Заменить ссылку',true);
   }
-  if(current.length)lines.push('Платформа «Роутер» · '+(account.routers&&current.some(id=>!isVless(id)&&(id!=='awg'||account.grant==='both'))?'доступна':'скрыта'));
+  if(current.length)lines.push('Платформа «Роутер» · '+(account.routers&&current.some(id=>!isVless(id)&&(id!=='awg'||awgGrants().includes('awg')))?'доступна':'скрыта'));
   if(account.page)rows.push(['Отозвать ссылку',()=>confirmPlan('Anna',[
     'Старая страница и ссылки на её файлы перестанут работать.','Выданные ключи и подписки сохранятся.'
   ],()=>{account.page=null;card(3,'Ссылка отозвана.')},connectionPage)]);
@@ -499,7 +535,7 @@ document.addEventListener('keydown',e=>{
 function reset(){
   account={quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
     access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
-    enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,grant:'amnezia',apps:['happ']};
+    enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,awgApps:['amnezia'],issued:['amnezia'],apps:['happ']};
   home();
 }
 $('reset').onclick=()=>{reset();$('items').firstElementChild.focus()};

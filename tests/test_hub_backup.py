@@ -1078,6 +1078,35 @@ for name in backup.page_style.SITES:
         self.assertEqual(token, g.call("link")["url"].split("/")[-1])
         self.assertEqual(original, g.get(file))
 
+    def test_independent_incy_right_survives_encrypted_restore(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = self.b = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        g.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", g.raw)
+        ref = g.call("show")["profiles"][0]["ref"]
+        g.apply("wg-policy", ref + ":incy:off:v2")
+        token = g.issue()
+        page = g.page(token)
+        profiles = g.get(page["incy"])
+        group = backup.registry.load(h.reg)[g.id]
+        self.assertEqual(group["wg_delivery"][ref], dict(apps=[], conf=False, incy=True))
+        item, = group["share"]["items"]
+        self.assertEqual(item["issued_policy"], group["wg_delivery"][ref])
+        os.environ["BACKUP_PASS"] = "offline-test-archive"
+        self.file = self.cli(h, "backup", self.file, "--encrypt")
+        h.reg.unlink()
+        os.environ["BACKUP_PASS"] = "offline-test-archive"
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        restored = backup.registry.load(h.reg)[g.id]
+        self.assertEqual(restored["wg_delivery"], group["wg_delivery"])
+        self.assertEqual(restored["share"], group["share"])
+        self.assertEqual(g.page(token), page)
+        self.assertEqual(g.get(page["incy"]), profiles)
+        self.assertIsNone(g.get(item["file"]))
+
     def test_disabled_conf_stays_disabled_after_restore(self):
         g = test_hub_share.Grants()
         g.setUp()

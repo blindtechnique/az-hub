@@ -62,6 +62,11 @@ def grants(data):
     return [k for k in data.get("selected", []) if k in data["options"]] if data["shared"] else []
 
 
+def can_enable_incy(data) -> bool:
+    # Older plans would also enable AmneziaWG and file downloads.
+    return data.get("incy_independent") is True and bool(data.get("enable_incy"))
+
+
 def page_summary(data, *, card_apps=False):
     if not data["shared"]:
         return "Страница ещё не создана."
@@ -78,13 +83,13 @@ def page_summary(data, *, card_apps=False):
             lines.append("У этой ссылки свои права. Проверьте изменения перед синхронизацией.")
         elif data.get("follows_card"):
             lines.append("Страница обновляется вместе с карточкой клиента.")
-        if data.get("enable_incy"):
+        if can_enable_incy(data):
             lines.append("Подключить INCY можно в карточке клиента → «Приложения».")
-    elif card_apps and (data.get("enable_incy") or data.get("sync_apps") or data.get("restrict_apps")):
+    elif card_apps and (can_enable_incy(data) or data.get("sync_apps") or data.get("restrict_apps")):
         if data["options"]:
-            action = "Подключить INCY" if data.get("enable_incy") else "Изменить права ссылки"
+            action = "Подключить INCY" if can_enable_incy(data) else "Изменить права ссылки"
             lines.append(action + " можно в карточке клиента → «Приложения».")
-    elif data.get("sync_apps") and not data.get("enable_incy"):
+    elif data.get("sync_apps") and not can_enable_incy(data):
         lines.append("На странице доступны не все приложения профилей. Права можно обновить в «Приложениях».")
     return "\n".join(lines)
 
@@ -93,8 +98,8 @@ def applications(root, card):
     # Never skip the actions for a previously issued link.
     data = hub.request(root, "options", card["id"]) if card.get("shared") else {}
     rows = [r for r in card["profiles"] if configurable(r)]
-    actions = ("enable_incy",) if data.get("card_page") else ("enable_incy", "sync_apps", "restrict_apps")
-    if len(rows) == 1 and not card.get("router_capable") and not any(data.get(k) for k in actions):
+    separate_rules = not data.get("card_page") and (data.get("sync_apps") or data.get("restrict_apps"))
+    if len(rows) == 1 and not card.get("router_capable") and not can_enable_incy(data) and not separate_rules:
         fresh(root, card)
         return policy(root, card, rows[0])
     application_list(root, card, data, from_card=True)
@@ -113,7 +118,7 @@ def application_list(root, card, data, *, from_card=False):
         current = grants(data) if data else []
         selected = data.get("sync_selection") or current
         actions = []
-        if from_card and data.get("enable_incy") and current:
+        if from_card and can_enable_incy(data) and current:
             choices.append("Подключить INCY")
             actions.append(":incy")
         if not data.get("card_page"):
@@ -221,7 +226,7 @@ def legacy_page_menu(card, data):
     if not card_apps:
         if data.get("configurable", True) or data.get("sync_apps") or data.get("restrict_apps"):
             choices["apps"] = "Приложения"
-        if data.get("enable_incy") and grants(data):
+        if can_enable_incy(data) and grants(data):
             choices["incy"] = "Подключить INCY"
     preview = page_summary(data, card_apps=card_apps)
     if not data["options"]:
@@ -321,14 +326,12 @@ def legacy_summary(data, selected, plan):
 
 def confirm_incy(root, card, arg, plan):
     changes = plan.get("enable_incy")
-    if not isinstance(changes, list) or not changes:
+    if not isinstance(changes, list) or not can_enable_incy(plan):
         raise ValueError("Состав подписки изменился. Откройте страницу заново.")
-    lines = ["В INCY появится единая подписка VLESS и AWG.",
-             "В профилях и по прежней ссылке откроются AmneziaWG, скачивание .conf и QR."]
+    lines = ["В подписку INCY войдут профили AWG"]
     lines.extend("  • " + ui.clean(label) for label in changes)
-    routers = "Включены совместимые файлы для роутеров." if card.get("router_files", True) else "Файлы для роутеров останутся запрещены."
-    lines.extend(["Доступ получат все, у кого есть ссылка. " + routers,
-                  "Если скачивание в /my уже разрешено, клиент сможет получить файлы и там.",
+    lines.extend(["Подписка содержит ключи подключения. Доступ получат все, у кого есть ссылка.",
+                  "Права на AmneziaWG, .conf, QR и файлы для роутеров на странице и в /my не изменятся.",
                   "Ключи и адрес страницы останутся прежними."])
     saved = apply(root, card, "share-keep", arg, "Подключить INCY · " + card["name"], lines,
                   dict(plan, confirm=plan["keep_confirm"]))
@@ -476,8 +479,8 @@ def policy(root, card, row):
             missing = [key for key, ok in (("Happ", "happ" in current), ("«Скачивание JSON»", files)) if not ok]
             hint += ("\nСейчас AmneziaVPN скрыт. Включите " + " и ".join(missing) + "." if missing else
                      "\nСейчас AmneziaVPN доступен, пока включены Happ и скачивание JSON.")
-    elif "awg" in supported:
-        hint += "\nДля INCY нужны AmneziaWG и скачивание .conf."
+    elif "incy" in supported:
+        hint += "\nINCY получает ключ по подписке даже без .conf. Для AmneziaWG нужен файл .conf."
     if row["source"].partition("/")[0] in ("awg2", "awg3", "awg31") and "amnezia" in supported:
         recommended = "amnezia"
     saved = current + (["files"] if files else [])
@@ -520,14 +523,16 @@ def policy(root, card, row):
             return ""
         vless(root, "confirm", nonce, "0")
     else:
-        arg = ref + ":" + arg
+        arg = ref + ":" + arg + (":v2" if "incy" in supported else "")
         plan = hub.request(root, "wg-policy", key, arg)
-        if not download:
-            lines.append("Без .conf и QR возможен только импорт в AmneziaVPN.")
         lines.extend(["На текущей странице · " + names(plan["before"]), "После изменения · " + names(plan["after"])])
+        if "incy" in apps and "incy" not in current:
+            lines.append("Подписка INCY содержит ключ подключения.")
         if card.get("shared"):
             lines.append("Адрес страницы и ранее выданные ключи сохранятся.")
-        if not apps or (not download and "amnezia" not in apps):
+            if not plan.get("follows_card") and "incy" in apps and "incy" not in plan["after"]:
+                lines.append("Для INCY по прежней ссылке выберите «Страница подключения → Синхронизировать с карточкой».")
+        if not apps or (not download and not {"amnezia", "incy"}.intersection(apps)):
             lines.append("Этот профиль станет недоступен на странице.")
         if not apply(root, card, "wg-policy", arg, title, lines, plan):
             return ""

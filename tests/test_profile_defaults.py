@@ -36,7 +36,7 @@ class ProfileDefaults(unittest.TestCase):
         lab.id = card["id"]
         ref = card["profiles"][0]["ref"]
         # Mere discovery must not migrate an unregistered, possibly old, profile.
-        self.assertEqual(lab.call("wg-policy", ref)["apps"], ["amnezia", "awg"])
+        self.assertEqual(lab.call("wg-policy", ref)["apps"], ["amnezia", "awg", "incy"])
         hub.register_issued(self.root, card)
         self.assertNotIn("share", hub.load(self.root / hub.STORE)[lab.id])
         policy = lab.call("wg-policy", ref)

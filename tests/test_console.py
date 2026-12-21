@@ -213,8 +213,8 @@ class Console(unittest.TestCase):
         card.pop("connections")
         data = dict(shared=True, retain_grants=True, selected=["v", "a", "removed"],
                     options={"v": "VLESS", "a": "AWG", "extra": "AWG"}, incy_vless=["v"],
-                    sync_apps=True, enable_incy=True, summary=["VLESS · Happ", "AWG · AmneziaVPN"])
-        plan = dict(confirm="rotate", keep_confirm="keep", enable_incy=["Ноутбук", "Телефон"])
+                    sync_apps=True, enable_incy=True, incy_independent=True, summary=["VLESS · Happ", "AWG · AmneziaVPN"])
+        plan = dict(confirm="rotate", keep_confirm="keep", incy_independent=True, enable_incy=["Ноутбук", "Телефон"])
         for accepted in (False, True):
             with (self.subTest(accepted=accepted),
                   patch.object(hub, "request", side_effect=[data, plan]) as request,
@@ -232,16 +232,17 @@ class Console(unittest.TestCase):
                 self.assertEqual(plan["confirm"], "rotate")
                 preview = "\n".join(save.call_args.args[5])
                 for text in (*plan["enable_incy"], "AmneziaWG", ".conf", "QR", "у кого есть ссылка",
-                             "/my", "Ключи и адрес страницы останутся прежними"):
+                             "в /my не изменятся", "Ключи и адрес страницы останутся прежними"):
                     self.assertIn(text, preview)
                 link.assert_not_called()
-        for invalid in (dict(plan, keep_confirm=None), dict(plan, enable_incy=[])):
+        for invalid in (dict(plan, keep_confirm=None), dict(plan, enable_incy=[]), dict(plan, incy_independent=False)):
             with (self.subTest(invalid=invalid), patch.object(hub, "request", side_effect=[data, invalid]),
                   patch.object(ui, "choose", return_value=5), patch.object(delivery, "apply") as save):
                 with self.assertRaises(ValueError):
                     delivery.page(self.root, card)
                 save.assert_not_called()
-        for unavailable in (dict(data, shared=False), dict(data, enable_incy=False, selected=["a"], incy_vless=[])):
+        for unavailable in (dict(data, shared=False), dict(data, enable_incy=False, selected=["a"], incy_vless=[]),
+                            dict(data, incy_independent=False)):
             with (self.subTest(shared=unavailable["shared"]), patch.object(hub, "request", return_value=unavailable),
                   patch.object(ui, "choose", return_value=0) as choose):
                 self.assertEqual(delivery.page(self.root, card), "")
@@ -251,7 +252,7 @@ class Console(unittest.TestCase):
         import az_console_delivery as delivery
         card = dict(self.card(), shared=True)
         data = dict(shared=True, retain_grants=True, selected=["a"], options={"a": "AWG"},
-                    enable_incy=True, sync_apps=True, summary=["AWG · AmneziaVPN"])
+                    enable_incy=True, incy_independent=True, sync_apps=True, summary=["AWG · AmneziaVPN"])
         for has_editor in (True, False):
             with (self.subTest(has_editor=has_editor), patch.object(hub, "request", return_value=data),
                   patch.object(ui, "choose", return_value=0) as choose):
@@ -494,11 +495,12 @@ class Console(unittest.TestCase):
         before = lab.call("wg-policy", ref)
         for accepted in (False, True):
             with (self.subTest(accepted=accepted),
-                  patch.object(ui, "choose", side_effect=[1, 5, 4, int(accepted), 0]) as choose):
+                  patch.object(ui, "choose", side_effect=[1, 6, 5, int(accepted), 0]) as choose):
                 delivery.applications(lab.root, card)
                 self.assertNotIn("Обновить права ссылки", choose.call_args_list[0].args[1])
                 self.assertEqual(choose.call_args_list[0].args[1][-1], "Роутер")
                 self.assertIn("Рекомендуемые · AmneziaVPN", choose.call_args_list[1].args[1])
+                self.assertIn("·  INCY", choose.call_args_list[2].args[1])
                 self.assertIn("Скачивание .conf и QR запрещено", choose.call_args_list[3].args[2])
                 self.assertEqual(choose.call_args_list[3].args[1], ["Подтвердить"])
                 self.assertEqual(lab.call("wg-policy", ref),
@@ -506,12 +508,58 @@ class Console(unittest.TestCase):
                 self.assertEqual(lab.call("link")["url"].rsplit("/", 1)[-1], token)
                 self.assertEqual(path.read_bytes(), config)
 
+    def test_awg_incy_separate_from_downloads_and_capped_by_old_link(self):
+        import az_console_delivery as delivery
+        from test_hub_share import Grants
+        lab = Grants()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        token, _, path = lab.legacy_awg_page()
+        config = path.read_bytes()
+        row, = lab.call("show")["profiles"]
+        ref = row["ref"]
+        lab.apply("wg-policy", ref + ":amnezia:off:v2")
+        before = lab.call("wg-policy", ref)
+        self.assertEqual(before["published"], ["amnezia"])
+        for accepted in (False, True):
+            with (self.subTest(accepted=accepted),
+                  patch.object(ui, "choose", side_effect=[3, 5, int(accepted)]) as choose):
+                result = delivery.policy(lab.root, lab.call("show"), row)
+                self.assertEqual(bool(result), accepted)
+                self.assertIn("INCY получает ключ по подписке", choose.call_args_list[0].args[2])
+                self.assertIn("✓  INCY", choose.call_args_list[1].args[1])
+                self.assertIn("·  AmneziaWG", choose.call_args_list[1].args[1])
+                self.assertIn("·  Скачивание .conf и QR", choose.call_args_list[1].args[1])
+                preview = choose.call_args_list[2].args[2]
+                self.assertIn("После изменения · AmneziaVPN", preview)
+                self.assertIn("Синхронизировать с карточкой", preview)
+                self.assertIn("Подписка INCY содержит ключ", preview)
+                self.assertEqual(lab.call("wg-policy", ref),
+                                 dict(before, apps=["amnezia", "incy"]) if accepted else before)
+        self.assertTrue(lab.call("link")["url"].endswith(token))
+        self.assertEqual(path.read_bytes(), config)
+
+    def test_awg_incy_switch_does_not_depend_on_file_or_other_app(self):
+        import az_console_delivery as delivery
+        card = self.card()
+        row = dict(name="one", source="awg2/vpn", ref="a")
+        for current, files, args, after in (([], False, "a:incy:off:v2", ["incy"]),
+                                            (["awg", "incy"], True, "a:awg:on:v2", ["awg"])):
+            state = dict(supported=["amnezia", "awg", "incy"], apps=current, conf=files)
+            plan = dict(confirm="keep", before=current, after=after, follows_card=True)
+            with (self.subTest(args=args), patch.object(hub, "request", side_effect=[state, plan]) as request,
+                  patch.object(ui, "choose", side_effect=[3, 5]), patch.object(delivery, "apply") as save):
+                delivery.policy(self.root, card, row)
+                request.assert_called_with(self.root, "wg-policy", card["id"], args)
+                self.assertEqual(save.call_args.args[2:4], ("wg-policy", args))
+                self.assertNotIn("недоступен", "\n".join(save.call_args.args[5]))
+
     def test_application_card_incy_preview_uses_only_selected_options(self):
         import az_console_delivery as delivery
         card = dict(self.card(), shared=True)
-        data = dict(shared=True, enable_incy=True, sync_apps=True, selected=["a", "removed", "v"],
+        data = dict(shared=True, enable_incy=True, incy_independent=True, sync_apps=True, selected=["a", "removed", "v"],
                     sync_selection=["a", "v", "other"], options={"a": "AWG", "v": "VLESS", "other": "WG"})
-        plan = dict(keep_confirm="keep", enable_incy=["AWG"])
+        plan = dict(keep_confirm="keep", incy_independent=True, enable_incy=["AWG"])
         with (patch.object(hub, "request", side_effect=[data, plan]) as request,
               patch.object(ui, "choose", side_effect=[2, 0]) as choose,
               patch.object(delivery, "apply", return_value=None) as save):

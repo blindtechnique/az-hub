@@ -46,7 +46,7 @@ def vless(snapshot, row, page, mode):
 
 
 class Subscription:
-    """Collect only rows that already passed the ordinary page and file checks."""
+    """Collect only rows admitted by the page and subscription policies."""
 
     def __init__(self):
         self.vless = []
@@ -55,9 +55,9 @@ class Subscription:
         self.client = ""
         self.modes = set()
 
-    def add(self, snapshot, row, bundle, mode, content):
+    def add(self, snapshot, row, bundle, mode, content, *, allow_awg=False):
         fmt = bundle.get("format")
-        if fmt in ("awg", "am") and bundle.get("file"):
+        if fmt in ("awg", "am") and allow_awg:
             self.awg.append((bundle["label"], content))
         elif not fmt:
             group = vless(snapshot, row, content, mode)

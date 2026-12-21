@@ -214,6 +214,19 @@ class MixedCard(unittest.TestCase):
         hub.save(self.b / hub.STORE, groups)
         self.assertEqual(self.call()["status"], "plan")
 
+    def test_incy_only_grant_and_file_veto_survive_roundtrip(self):
+        groups = hub.load(self.a / hub.STORE)
+        group = groups[self.key]
+        rule = dict(apps=[], conf=False, incy=True)
+        group["wg_delivery"][self.awg] = rule
+        hub.save(self.a / hub.STORE, groups)
+        self.card.original = agent.capture(self.a, self.card.client)
+        self.conf = None
+        for reverse, active, empty in ((False, self.b, self.a), (True, self.a, self.b)):
+            self.call(self.call(reverse=reverse)["confirm"], reverse=reverse)
+            self.only(active, empty)
+            self.assertEqual(hub.load(active / hub.STORE)[self.key]["wg_delivery"][self.awg], rule)
+
     def test_roundtrip_preserves_page_subscription_hwid_and_new_usage(self):
         plan = self.call()
         self.assertEqual((plan["profiles"], plan["devices"], plan["used"]), (8, 1, 1215))

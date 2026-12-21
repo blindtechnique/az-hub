@@ -400,7 +400,7 @@ def card_section(card, section, *, page_available, mtproxyl):
         lines = [heading("🔗", "Выдать доступ", card["name"][:120]), ""]
         rows = []
         if page_available or card.get("shared"):
-            lines.append("Страница подключения · выберите, что доступно по общей ссылке.")
+            lines.append("Страница подключения · проверьте, что увидит клиент. Права меняются в «Подключениях» и «Приложениях».")
             rows.append([("🔗 Страница подключения", "hub:sharing:" + key + ":give")])
         if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
             from client_portal import menu_enabled

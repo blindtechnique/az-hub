@@ -103,9 +103,10 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 <script>
 const screenEl=document.querySelector('#screen');
 const vlApps={happ:'Happ и INCY',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN',files:'Скачивание JSON'};
+const awgApps={awg:'AmneziaWG',amnezia:'AmneziaVPN',incy:'INCY',files:'Скачивание .conf и QR'};
 let appDraft,routerDraft;
 const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
-  routers:true,linked:false,awg:true,incy:false,revoked:false,serial:1,period:0,critical:true,
+  routers:true,linked:false,awg:true,awgApps:['amnezia'],issued:['amnezia'],revoked:false,serial:1,period:0,critical:true,
   portal:true,intake:false,pageGrant:true,requests:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
 let state=initial();
@@ -135,14 +136,19 @@ const pending=()=>state.requests.filter(item=>item.status==='pending');
 const deviceNames={phone:'Телефон',laptop:'Ноутбук'};
 const online=()=>state.devices.has('phone')&&!state.paused&&(state.az||state.vpn);
 const demoID='000001';
+const awgNames=ids=>ids.filter(id=>id!=='files').map(id=>awgApps[id]).join(', ')||'нет';
+function awgGrants(ids=state.awgApps,linked=state.linked){
+  return Object.keys(awgApps).filter(id=>id!=='files'&&ids.includes(id)&&(id!=='awg'||ids.includes('files'))&&
+    (linked||state.issued.includes(id)));
+}
 function syncPageLink(personal){
   const link=document.querySelector('#sampleLink');
-  const shared=available(),awg=!state.revoked&&allowed('awg');
+  const shared=available(),issued=awgGrants(),awg=!state.revoked&&allowed('awg')&&issued.length>0;
   const hasPage=!!(shared.length||awg);
   const selectedMode=modeName(shared);
   link.hidden=!hasPage||(personal&&!state.pageGrant);
   if(!link.hidden)link.href='connect.html#'+new URLSearchParams({vless:+!!shared.length,ref:state.serial,days:state.days,quota:state.quota,
-    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),router:+state.routers,apps:state.apps.join(','),...(awg?{awg31:state.incy?'full':'limited'}:{})});
+    az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),router:+state.routers,apps:state.apps.join(','),...(awg?{awg31:issued.join(',')}:{})});
   else link.removeAttribute('href');
   document.querySelector('#sampleNote').textContent=hasPage?'На момент открытия · '+[shared.length?'VLESS · '+pageModes[selectedMode]:'',awg?awgLabel:''].filter(Boolean).join(', '):state.revoked?'Общая ссылка отозвана.':'Нет доступных профилей для этой ссылки.';
   if(personal&&!state.pageGrant)document.querySelector('#sampleNote').textContent='Выдача ссылки в /my не разрешена.';
@@ -152,11 +158,13 @@ function render(page='home',announce=true,fromRequest=null){
   const personal=page.startsWith('my')||page==='mine';
   const {link,shared,awg,hasPage,selectedMode}=syncPageLink(personal);
   const incyVless=shared.length&&state.apps.includes('happ');
-  const canCombine=awg&&incyVless&&!state.incy;
-  const incyHint=awg?(incyVless?(state.incy?'INCY · VLESS и AWG в одной подписке':'INCY · пока только VLESS. Можно добавить AWG в ту же подписку.'):
-    state.incy?'INCY · подписка AWG':'INCY · Для AWG нужны AmneziaWG и выдача .conf.'):incyVless?'INCY · подписка VLESS':'';
-  const pageSummary=(mode,showAWG,full)=>[
-    showAWG?awgLabel+' · '+(full?'AmneziaWG, ':'')+'AmneziaVPN':'',
+  const published=awg?awgGrants():[],incy=published.includes('incy');
+  const canCombine=awg&&incyVless&&!incy;
+  const incyHint=canCombine?'INCY · пока только VLESS. Можно добавить AWG в ту же подписку.':
+    incy?'INCY · '+(incyVless?'VLESS и AWG в одной подписке':'подписка AWG'):
+    incyVless?'INCY · подписка VLESS':awg?'Включите INCY в приложениях профиля AWG.':'';
+  const pageSummary=(mode,grants)=>[
+    grants.length?awgLabel+' · '+awgNames(grants):'',
     mode?'VLESS · '+pageModes[mode]+' · '+state.apps.filter(a=>a!=='files'&&(a!=='singbox'||mode!=='vpn')).map(a=>a==='happ'?'Happ':vlApps[a]).join(', '):''
   ].filter(Boolean).join('\n');
   document.querySelector('#account').textContent=personal?'бот · чат Анны':'бот · чат владельца';
@@ -280,7 +288,7 @@ function render(page='home',announce=true,fromRequest=null){
     const until=Date.now()+120000;
     draw(title+'\n\n'+info,[[button('Подтвердить в течение 2 минут',()=>{if(Date.now()<until)change();else return draw('Подтверждение устарело.',[[go('⬅️ Назад',target)]],true);render(target)})],[go('⬅️ Назад',target)]],true);
   }
-  const section={quota:'term',period:'term',draft:'modes',apps:'home',vlessApps:'home',server:'alerts',threshold:'alerts',action:'term',stats:'home',profiles:'home',devices:'home'}[page]||page;
+  const section={quota:'term',period:'term',draft:'modes',apps:'home',vlessApps:'home',awgApps:'home',server:'alerts',threshold:'alerts',action:'term',stats:'home',profiles:'home',devices:'home'}[page]||page;
   document.querySelectorAll('nav button').forEach(el=>{
     if(el.dataset.go===section)el.setAttribute('aria-current','step');
     else el.removeAttribute('aria-current');
@@ -531,14 +539,14 @@ function render(page='home',announce=true,fromRequest=null){
       row(button('Своя скорость'));
       back('quota');break;
     case 'page':{
-      const card=pageSummary(modeName(Object.keys(modes).filter(allowed)),allowed('awg'),state.incy);
-      const current=pageSummary(selectedMode,awg,state.incy);
+      const card=pageSummary(modeName(Object.keys(modes).filter(allowed)),allowed('awg')?awgGrants(state.awgApps,true):[]);
+      const current=pageSummary(selectedMode,published);
       const sync=!state.revoked&&card&&current!==card;
       text='🔗 <b>Страница подключения</b> · Anna\n\n';
       text+=state.revoked?'Страница ещё не создана.':hasPage?
         '<b>Что видит клиент</b>\n'+current+(incyHint?'\n\n'+incyHint:''):
         'На странице пока нет доступных подключений.';
-      if(awg&&state.incy)text+='\nПлатформа «Роутер» · '+(state.routers?'доступна':'скрыта');
+      if(awg)text+='\nПлатформа «Роутер» · '+(state.routers&&published.includes('awg')?'доступна':'скрыта');
       if(sync)text+='\n\nПо прежней ссылке доступно меньше, чем в карточке.';
       if(state.linked&&!state.revoked)text+='\n\nСтраница повторяет настройки карточки.';
       if(hasPage)row(button('Отправить ссылку и QR',showLink));
@@ -566,17 +574,45 @@ function render(page='home',announce=true,fromRequest=null){
     }
     case 'apps':
       text='📱 <b>Приложения</b> · Anna\n\nВыберите профиль. Запрет сразу ограничит выдачу по прежней ссылке.';
-      row(button(profileNames[0]+' · AntiZapret'));
+      row(button(profileNames[0]+' · AntiZapret',()=>{appDraft=new Set(state.awgApps);render('awgApps')}));
       row(button('VLESS',()=>{appDraft=new Set(state.apps);render('vlessApps')}));
       row(button('Роутер',()=>{routerDraft=state.routers;render('router')}));
       if(incyHint)text+='\n\n'+incyHint;
       if(canCombine)row(button('Подключить INCY',()=>confirm('<b>Подключить INCY?</b>',
-        pageSummary(selectedMode,true,true)+'\n\nINCY · VLESS и AWG в одной подписке\n\nAmneziaWG, скачивание .conf и QR откроются для профилей\nAnna · '+awgLabel+
-        (state.routers?'\nЭто включает совместимые файлы для роутеров.':'')+'\nВ /my файл появится, если его выдача там уже разрешена.'+
+        pageSummary(selectedMode,[...published,'incy'])+'\n\nINCY · VLESS и AWG в одной подписке\n\nПодписка содержит ключи подключения. '+
+        'Права на AmneziaWG, .conf, QR и файлы для роутеров на странице и в /my не изменятся.'+
         '\n\n⚠️ Адрес сохранится. Расширенный доступ получат все, у кого есть ссылка.',()=>{
-          state.incy=true;state.pageGrant=false;
+          if(!state.awgApps.includes('incy'))state.awgApps.push('incy');
+          if(!state.issued.includes('incy'))state.issued.push('incy');
+          state.pageGrant=false;
         },'apps')));
       back();break;
+    case 'awgApps':{
+      const ids=Object.keys(awgApps).filter(id=>appDraft.has(id));
+      const after=!state.revoked&&allowed('awg')?awgGrants(ids):[];
+      text='📱 <b>Выбор приложений для клиента</b> · Anna\n\n'+awgLabel+
+        '\nСохранено · '+awgNames(state.awgApps)+' · .conf и QR '+(state.awgApps.includes('files')?'разрешены':'запрещены')+
+        '\nПо действующей ссылке · '+awgNames(published)+'.\nОграничения действуют на странице и в /my.'+
+        '\nINCY получает ключ по подписке даже без .conf. Для AmneziaWG нужен файл .conf.';
+      if(ids.join()!=='amnezia')row(button('Рекомендуемые · AmneziaVPN',()=>{appDraft=new Set(['amnezia']);render('awgApps')}));
+      for(const [id,label] of Object.entries(awgApps))row(button((appDraft.has(id)?'✅ ':'▫️ ')+label,()=>{
+        if(appDraft.has(id))appDraft.delete(id);else appDraft.add(id);
+        render('awgApps');
+      }));
+      if(!awgGrants(ids,true).length)text+='\nПолучение этого профиля со страницы закрыто.';
+      if(Object.keys(awgApps).some(id=>state.awgApps.includes(id)!==appDraft.has(id))){
+        const summary='Приложения · '+awgNames(ids)+'\n.conf и QR '+(ids.includes('files')?'разрешены':'запрещены')+
+          '\nПо действующей странице · '+awgNames(published)+' → '+awgNames(after)+'.'+
+          '\nАдрес страницы сохраняется. Ранее скачанные ключи продолжают работать.'+
+          (ids.includes('incy')&&!state.awgApps.includes('incy')?'\nПодписка INCY содержит ключ подключения.':'')+
+          (state.linked&&!state.revoked?'\nИзменения увидят все, у кого есть ссылка.':
+            !state.revoked&&awgGrants(ids,true).some(a=>!after.includes(a))?'\nЧтобы расширить прежнюю ссылку, выберите «Страница подключения → Синхронизировать с карточкой».':'');
+        row(button('Сохранить',()=>draw('<b>Применить настройки выдачи?</b>\n\n'+summary,[
+          [button('Подтвердить',()=>{state.awgApps=ids;render('apps')})],[go('⬅️ Назад','awgApps')]
+        ],true)));
+      }
+      back('apps');break;
+    }
     case 'router':
       text='<b>Роутер</b>\n\nРазрешить выдачу совместимых профилей через «Платформа → Роутер»? Обычные .conf и .ovpn настраиваются отдельно.';
       row(button((routerDraft?'✅ ':'▫️ ')+'Файлы для роутеров',()=>{routerDraft=!routerDraft;render('router')}));

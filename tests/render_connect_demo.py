@@ -70,30 +70,38 @@ fixture = r"""
  // The bot passes a snapshot of the granted modes, never a secret or a real URL.
  // An unqualified visit to connect.html shows the full sample catalogue.
  const catalogue=!input.has('vless')
- const awg31=input.get('awg31')
- const vless=input.get('vless')!=='0'||!['limited','full'].includes(awg31)
+ const awg31=input.get('awg31')||''
+ // Old snapshots used limited (key only) or full (all three grants).
+ // New snapshots list only the representations actually available by this URL.
+ const grants=new Set(catalogue||awg31==='full'?['amnezia','awg','incy']:
+   awg31==='limited'?['amnezia']:awg31.split(',').filter(id=>['amnezia','awg','incy'].includes(id)))
+ const vless=input.get('vless')!=='0'||!grants.size
  const bundles=vless?[{label:'VLESS',choices,combined,files,amneziaFiles,amneziaKeys}]:[]
  // Mirror the production grants. Router files need their own download tokens.
  const standard={mikrotik:ticket(2),'mikrotik-routes':ticket(3),openwrt:ticket(4),tplink:ticket(5)}
- const versions=catalogue?(az?['3.1','2.0','1.5']:[]):['limited','full'].includes(awg31)?['3.1']:[]
+ const versions=catalogue?(az?['3.1','2.0','1.5']:[]):grants.size?['3.1']:[]
  for(const [i,version] of versions.entries()){
      const prefix=base+'awg-'+version
-     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',
-        mode:'az',amnezia:{},variants:{}}
-     const limited=!catalogue&&awg31==='limited'
-     if(limited)bundle.qr=false
-     else Object.assign(bundle,{routerWG:version,keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},file:prefix+'.conf'})
+     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',mode:'az'}
+     bundles.push(bundle)
+     if(!grants.has('awg')&&!grants.has('amnezia')){
+       bundle.incyOnly=true
+       continue
+     }
+     if(grants.has('awg'))Object.assign(bundle,{routerWG:version,keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},file:prefix+'.conf'})
+     else bundle.qr=false
      if(version==='3.1'){
        bundle.issued='default'
        bundle.variants={testa:prefix+'-quic.conf',testb:prefix+'-dns.conf',testc:prefix+'-random.conf'}
      }
-     for(const [j,preset] of ['',...Object.keys(bundle.variants)].entries()){
+     if(!grants.has('amnezia'))continue
+     bundle.amnezia={}
+     for(const [j,preset] of ['',...Object.keys(bundle.variants||{})].entries()){
        const key=ticket(40+i*10+j)
        demoKeys.set(base+key,'vpn://DEMO_ONLY_awg'+version.replace('.','')+'_'+(preset||'default'))
        bundle.amnezia[preset]=key
-       if(limited&&preset)bundle.variants[preset]=key
+       if(!bundle.file&&preset)bundle.variants[preset]=key
      }
-     bundles.push(bundle)
  }
  if(az&&catalogue){
    bundles.push({label:'WireGuard · AntiZapret',format:'wg',routerWG:'wg',keenetic:ticket(1),
@@ -108,9 +116,10 @@ fixture = r"""
    delete bundle.keenetic
    delete bundle.routers
  }
- const incy=bundles.some(bundle=>['awg','am'].includes(bundle.format)&&bundle.file)
+ const incy=versions.length&&grants.has('incy')
  return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
+  mtproxy:input.size?null:{name:'Anna',link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
   account:{limit:input.get('quota')==='0'?0:num('quota',38,10000,100)*1024**3,used:38*1024**3,
     until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*num('days',1,36500,30)}}
  })()
@@ -150,6 +159,12 @@ html = html.replace(' nonce="@NONCE@"', '').replace('<title>Подключени
 html = html.replace('</style>',css+'</style>').replace('<main>',banner)
 # Relative file URLs must never point to a real Pages path or to a reader's local filesystem.
 html = html.replace("location.href", "'https://demo.invalid/az-hub/'")
+# Keep the production grant validation, but even a scanned or copied QR must not open Telegram.
+html = html.replace('data-en="Telegram proxy">Прокси для Telegram',
+                    'data-en="Demo · Telegram proxy">Демо · Прокси для Telegram')
+html = html.replace('proxy.show(grant.link,grant.link)',
+                    "proxy.show('https://demo.invalid/az-hub/telegram','https://demo.invalid/az-hub/telegram')")
+assert 'Демо · Прокси для Telegram' in html and "proxy.show('https://demo.invalid/" in html
 html = html.replace('/*@QR@*/',(src / "lean-qr.js").read_text(encoding="utf-8"))
 html = html.replace(' const page=/*@PAGE@*/null',fixture).replace('az-page-', 'az-demo-')
 html = html.replace('/*@CATALOGUE@*/', vless_catalogue())
