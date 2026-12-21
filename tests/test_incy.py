@@ -345,7 +345,27 @@ class Incy(unittest.TestCase):
         self.assertEqual(rule["apps"], ["amnezia", "incy"])
         self.assertFalse(rule["conf"])
         self.assertEqual(rule["published"], ["amnezia", "incy"])
-        self.assertEqual(len(json.loads(share.resolve(self.root, landing()["incy"], standalone=True)[1])["profiles"]), 4)
+        feed_key = landing()["incy"]
+
+        def subscription():
+            return json.loads(share.resolve(self.root, feed_key, standalone=True)[1])
+
+        narrow = subscription()
+        self.assertEqual((narrow["scope"], len(narrow["profiles"])), ("az", 4))
+        # Adding AWG to INCY is not consent to publish the card's full VPN.
+        options = self.call("options")
+        self.assertFalse(options["enable_incy"])
+        self.assertTrue(options["needs_sync"])
+        sync = self.call("share", "card")
+        self.assertTrue(any("полный VPN" in row for row in sync["summary"]))
+        self.assertEqual(subscription(), narrow)
+        saved = self.call("share-keep", "card", sync["keep_confirm"])
+        self.assertTrue(saved["url"].endswith("/" + token))
+        self.assertEqual(landing()["incy"], feed_key)
+        self.assertFalse(self.call("options")["needs_sync"])
+        self.assertFalse(self.call("wg-policy", ref)["conf"])
+        self.assertEqual(subscription()["scope"], "both")
+        self.assertEqual(len(subscription()["profiles"]), 7)
 
     def test_standalone_readiness_cross_origin_and_file_policy(self):
         self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True,base="https://elsewhere.example/connect")))

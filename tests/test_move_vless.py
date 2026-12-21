@@ -150,9 +150,12 @@ class MoveVless(unittest.TestCase):
     def test_sync_timer_releases_lock_before_deadline(self):
         with (self.a / "run/az-vless.lock").open("a") as owner:
             fcntl.flock(owner, fcntl.LOCK_EX)
-            with patch.object(m.time, "sleep", side_effect=lambda _: fcntl.flock(owner, fcntl.LOCK_UN)) as wait:
+            # Only the lock retry may release the owner. OpenSSL validation can
+            # also sleep in subprocess.wait(), through the shared time module.
+            with patch.object(m.speed, "time", wraps=m.speed.time) as clock:
+                clock.sleep.side_effect = lambda _: fcntl.flock(owner, fcntl.LOCK_UN)
                 self.assertEqual(move.export(self.a, self.names), self.payload)
-            wait.assert_called_once()
+            clock.sleep.assert_called_once_with(0.1)
 
     def test_retry_after_interrupted_install_and_hwid_replay(self):
         with patch.object(m, "write", side_effect=OSError("interrupted")):
