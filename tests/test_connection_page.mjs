@@ -62,6 +62,13 @@ for(const [format,installer] of [['wg',/\.exe$/],['ovpn',/\.msi$/]]){
   assert.deepEqual(installLabels(native.nativeInstall),['Download for Windows'])
   assert.equal(native.nativeInstall.children[0].href,href)
 }
+for(const [format,id] of [['wg','1441195209'],['ovpn','590379981'],['awg','6478942365']]){
+  const native=render({bundles:[{format,mode:'az',file:'example'}]},null,'iPhone')
+  assert.deepEqual(installLabels(native.nativeInstall),['App Store'])
+  const url=new URL(native.nativeInstall.children[0].href)
+  assert.equal(url.origin,'https://apps.apple.com')
+  assert(url.pathname.endsWith('/id'+id))
+}
 const branded=render({...vless,title:'Заголовок',support:'https://t.me/example_bot'},null,'iPhone')
 assert.equal(branded.support.href,'https://t.me/example_bot')
 assert.equal(branded.support.hidden,false)
@@ -467,7 +474,11 @@ for(const name of ['Android','iOS','Windows','macOS','Linux']){
     macOS:['Download for macOS · Apple Silicon','Download for macOS · Intel'],
     Linux:['Download DEB · x64','Download RPM · x64','Download DEB · ARM64','Download RPM · ARM64']
   }[name])
-  if(name!=='Android')assert.deepEqual(installLabels(appsPage.install),['Download for '+name])
+  if(name==='iOS'){
+    assert.deepEqual(installLabels(appsPage.install),['App Store','Install in Russia (RU)'])
+    assert(appsPage.install.children[0].href.endsWith('/id1600529900'))
+    assert(appsPage.install.children[1].href.startsWith('https://docs.amnezia.org/ru/'))
+  }else if(name!=='Android')assert.deepEqual(installLabels(appsPage.install),['Download for '+name])
   assert.equal(appsPage.open.href,'vpn://test_b')
   assert.equal(appsPage.incyUrl.value,base+hex(10))
 }

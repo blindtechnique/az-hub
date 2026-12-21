@@ -582,10 +582,19 @@ SOFTWARE.
   singbox:{Android:[['Google Play',play('io.nekohasekai.sfa')],['APK',sbAssets+'SFA-1.14.9-universal.apk']],
    iOS:[['App Store','https://apps.apple.com/app/sing-box-mt/id6785326793']],
    Windows:[['x64',sbAssets+'SFW-1.14.9-x64.exe'],['ARM64',sbAssets+'SFW-1.14.9-arm64.exe']]},
-  AmneziaVPN:{Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],Windows:[['x64',amAssets+'windows_x64.exe']]},
+  AmneziaVPN:{
+   iOS:[['App Store','https://apps.apple.com/app/amneziavpn/id1600529900'],['ruGuide','https://docs.amnezia.org/ru/documentation/instructions/installing-amneziavpn-on-ios/']],
+   Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],
+   Windows:[['x64',amAssets+'windows_x64.exe']]},
   AmneziaWG:{Android:[['Google Play',play('org.amnezia.awg')],['APK','https://github.com/amnezia-vpn/amneziawg-android/releases/download/v3.1.20260814/AmneziaWG-3.1.202060814.apk']],iOS:[['App Store','https://apps.apple.com/app/id6478942365']]},
-  WireGuard:{Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],Windows:[['','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
-  'OpenVPN Connect':{Android:[['Google Play',play('net.openvpn.openvpn')]],Windows:[['','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
+  WireGuard:{
+   iOS:[['App Store','https://apps.apple.com/app/wireguard/id1441195209']],
+   Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],
+   Windows:[['','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
+  'OpenVPN Connect':{
+   iOS:[['App Store','https://apps.apple.com/app/openvpn-connect/id590379981']],
+   Android:[['Google Play',play('net.openvpn.openvpn')]],
+   Windows:[['','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
  }
  function installLabel(app,platform,variant,links){
   if(!links){
@@ -593,6 +602,7 @@ SOFTWARE.
    if(['OpenVPN','WireGuard','singbox'].includes(app))return tr('Установка для ','Install on ')+platform
   }
   if(variant==='GitHub')return tr('Другие версии на GitHub','Other versions on GitHub')
+  if(variant==='ruGuide')return tr('Установка в России','Install in Russia (RU)')
   if(variant==='Google Play'||variant.startsWith('App Store'))return variant
   if(variant&&(platform==='Linux'||platform==='Android'))return tr('Скачать ','Download ')+variant
   return tr('Скачать для ','Download for ')+platform+(links?.length>1?' · '+variant:'')
