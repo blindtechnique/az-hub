@@ -33,7 +33,7 @@ class IntegrationSplit(unittest.TestCase):
         helpers = [self.modules / f"az_awg_{name}.sh" for name in ("kernel", "interfaces", "migration")]
         self.payload = [self.modules / name for name in (
             *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-            "az_clients.py", "awg_stats.py", "awg-doctor.sh", "az_mtproxyl.py")]
+            "az_clients.py", "awg_stats.py", "awg-doctor.sh", *az_paths.MTPROXYL_MODULES)]
         with zipfile.ZipFile(io.BytesIO(self.bundle)) as archive:
             for path in [self.entry, *helpers, *self.payload]:
                 name = path.relative_to(repo).as_posix()

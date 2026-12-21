@@ -178,6 +178,7 @@ def features(root: Path) -> Payload:
                 existing_https=bool(page.get("base") or (etc/"az-subscription/base").is_file()),
                 home=bool(style.get("site") or style.get("public")),
                 mtproxyl=az_mtproxyl.present(root),
+                mtproxyl_managed=(root/az_mtproxyl.MARKER).is_file(),
                 standalone=(base/".vless-tools").is_file() and not (base/".layer-branch").exists() and not layer,
                 awg2=bool(layer and layer.get("LAYER2", "1")=="1"),
                 third_version=("3.1" if third.get("AWG_RandomTrailers")=="on" else "3.0")

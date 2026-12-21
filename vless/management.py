@@ -29,7 +29,7 @@ BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
 SCRIPTS = (
-    "az_mtproxyl.py",
+    *az_paths.MTPROXYL_MODULES,
     "az_paths.py", "az_state_readers.py", "az_setup_runner.py", "az_base_update.py", "awg_state.py", "awg_archive.py",
     *az_paths.STATS_MODULES, "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py",
     "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py",

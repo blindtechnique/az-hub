@@ -28,7 +28,7 @@ def requires_manager(data: str) -> bool:
         return data.split(":", 2)[1] in vless_settings.ACTIONS
     if data.startswith("component:"):
         return data != "component:list"
-    return data.startswith(("upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
+    return data.startswith(("hub:mtp:", "upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
                             "reconf3:", "parallel31:", "restore:", "schedule:vps", "schedule:report"))
 
 

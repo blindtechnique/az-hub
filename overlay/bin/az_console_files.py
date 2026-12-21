@@ -81,13 +81,14 @@ def qr(payload):
     return list(symbol.matrix_iter(border=4)), buf.getvalue()
 
 
-def display(matrix):
+def display(matrix, *, allow_save=True):
     width, height = shutil.get_terminal_size((80, 24))
     n = len(matrix)
     rows = (n+1)//2
     if width <= n or height < rows+1:
+        tip = "Уменьшите шрифт терминала и повторите показ"
         return (f"Окно {width} × {height}. Для QR нужно {n+1} × {rows+1}.\n"
-                "Уменьшите шрифт терминала и повторите показ или сохраните PNG.")
+                + tip + (" или сохраните PNG." if allow_save else "."))
     blank = [0]*n
     lines = []
     for i in range(0, n, 2):

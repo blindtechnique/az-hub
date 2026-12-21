@@ -384,13 +384,13 @@ async def component_call(op, **params):
         actor = bot_admins.request_actor()
         if not actor or not manager(actor):
             raise registry_reader.Restricted()
-        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl")
+        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_user")
                 or (op == "appearance" and params.get("key") == "public")):
             result = await asyncio.to_thread(registry_reader.component, actor, op, **params)
             if bot_admins.request_actor() != actor or not manager(actor):
                 raise registry_reader.Restricted()
             if (op == "start" or (op == "status" and result["state"] in ("ok", "error"))
-                    or (op == "adopt_mtproxyl" and params.get("confirm"))):
+                    or (op in ("adopt_mtproxyl", "mt_user") and params.get("confirm"))):
                 bot_jobs.invalidate_reads()
             return result
         if op not in ("appearance", "icon"):
@@ -402,7 +402,7 @@ async def component_call(op, **params):
         if not manager(actor):
             raise registry_reader.Restricted()
         return result
-    if op in ("mtproxyl", "adopt_mtproxyl"):
+    if op in ("mtproxyl", "adopt_mtproxyl", "mt_user"):
         raise registry_reader.Restricted()
     return await bot_components.call_installer(component_bundle(), op, **params)
 
@@ -856,12 +856,19 @@ async def card_presence(row, info):
 CARD_PRESENCE_TIMEOUT = 1.5
 
 
+def mt_card_available():
+    if not registry_reader.isolated() or registry_reader.features().get("mtproxyl_managed") is not True:
+        return False
+    actor = bot_admins.request_actor()
+    return bool(actor and manager(actor))
+
+
 async def hub_card(card, *, view="card"):
     if registry_reader.isolated():
         statuses = [registry_reader.status(p, {}, card["traffic"]) for p in card["profiles"]]
     else:
         statuses = await profile_status.card_statuses(card, card_presence, CARD_PRESENCE_TIMEOUT)
-    text, rows = render_card(card, statuses, page_available=page_enabled(), view=view,
+    text, rows = render_card(card, statuses, page_available=page_enabled(), view=view, mtproxyl=mt_card_available(),
                              checking=bot_jobs.checking_activity())
     return text, kb(rows)
 
@@ -869,7 +876,7 @@ async def hub_card(card, *, view="card"):
 async def show_client_card(c, key, *, card=None, prefix="", request_id=""):
     async def read():
         if registry_reader.enabled():
-            text, rows = await registry_reader.card(key, page_available=page_enabled())
+            text, rows = await registry_reader.card(key, page_available=page_enabled(), mtproxyl=mt_card_available())
             if request_id:
                 rows = [[("📨 К заявке", "rq:view:" + request_id)], *rows]
             return prefix + text, kb(rows)
@@ -1084,6 +1091,15 @@ async def registry_screen(c, state, action):
 async def hub_menu(c, state, action):
     op, _, rest = action.partition(":")
     key, _, arg = rest.partition(":")
+    if op == "mtp":
+        if (not private_admin(c) or not registry_reader.isolated() or not manager(c.from_user.id)
+                or bot_admins.request_actor() != c.from_user.id):
+            return
+        if not mt_card_available():
+            await state.clear()
+            return await show(c, "MTProxyL недоступен.", kb([back("clients:menu")]))
+        import mt_card
+        return await mt_card.menu(c, state, key, arg, call=component_call, show=show, manager=manager)
     data = await state.get_data()
     if op == "address":
         return await sharing_panel().address(c, state, data.get("share_address"), key, arg, data.get("page_offer"))

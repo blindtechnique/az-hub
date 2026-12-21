@@ -202,7 +202,7 @@ def render_stats(card, profiles, addresses, now):
     return "\n".join(lines).rstrip(), [[("🔄 Обновить", "hub:stats:" + key)], [("⬅️ Назад", "hub:card:" + key)]]
 
 
-def render_card(card, presence, *, page_available, view="card", checking=False):
+def render_card(card, presence, *, page_available, view="card", checking=False, mtproxyl=False):
     now = int(time.time())
     rule = card.get("access", {})
     budget = card.get("budget", {})
@@ -294,11 +294,11 @@ def render_card(card, presence, *, page_available, view="card", checking=False):
                          f"⚠️ Отсутствуют профили · {unknown}")
     lines.extend(card_traffic(profiles, traffic, compact=True))
     append_addresses(lines, addresses, now, compact=True)
-    return "\n".join(lines).rstrip(), card_actions(card, page_available=page_available,
+    return "\n".join(lines).rstrip(), card_actions(card, page_available=page_available, mtproxyl=mtproxyl,
         speed_action="hub:speed:" + card["id"] if speed or card.get("speed_unavailable") else None)
 
 
-def card_actions(card, *, page_available, speed_action=None):
+def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
     """Only show a speed control when the caller provides a working action."""
     key = card["id"]
     devices = ("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)
@@ -312,10 +312,15 @@ def card_actions(card, *, page_available, speed_action=None):
         limits.append(("🚦 Скорость", speed_action))
     rows.append(limits)
     rows.append([("📊 Статистика", "hub:stats:" + key), ("📝 Описание", "hub:edit:" + key)])
+    telegram = []
     if os.environ.get("AZ_HUB_BOT_ISOLATED") == "1":
         from client_portal import menu_enabled
         if menu_enabled():
-            rows.append([("💬 Telegram", "hub:tg:" + key)])
+            telegram.append(("💬 Telegram", "hub:tg:" + key))
+        if mtproxyl:
+            telegram.append(("✈️ MTProxyL", "hub:mtp:" + key))
+    if telegram:
+        rows.append(telegram)
     if page_available or card.get("shared"):
         rows.append([("🔗 Страница подключения", "hub:sharing:" + key)])
     if card["public"] or card["description"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):

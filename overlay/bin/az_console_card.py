@@ -429,8 +429,92 @@ def devices(root, key):
             note = ui.paint(ui.message(exc), "31")
 
 
+def mt_delivery(link, *, qr):
+    """Only show the selected credential in the terminal, without saving it."""
+    match = isinstance(link, str) and re.fullmatch(
+        r"https://t\.me/proxy\?server=[A-Za-z0-9.:-]{1,253}&port=([0-9]{1,5})&secret=[a-fA-F0-9]{32,540}", link)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise ValueError("Нет действующей ссылки MTProxyL.")
+    if not qr:
+        print("\n" + link + "\n", flush=True)
+        input("  Enter · Назад ")
+        return ""
+    import az_console_files as files
+    try:
+        encoded = files.qr(link)
+    except ui.ERRORS:
+        raise ValueError("Не удалось создать QR. Проверьте установку python3-segno.") from None
+    if not encoded:
+        raise ValueError("Ссылка слишком длинная для QR.")
+    return files.display(encoded[0], allow_save=False)
+
+
+def mtproxyl(root, card):
+    import az_mt_users as mt
+
+    def request(command, user="", confirm=""):
+        if fresh(root, card).get("client_id") != card.get("client_id"):
+            raise ValueError("Карточка изменилась. Проверьте её заново.")
+        try:
+            return mt.console(root, card["id"], command, user, confirm)
+        except mt.Refused as exc:
+            raise ValueError(ui.clean(exc)) from None
+        except Exception:
+            # Low-level errors can contain the API response or generated link.
+            raise ValueError("Проверьте доступ и состояние MTProxyL.") from None
+
+    labels = {"create": "Создать пользователя", "bind": "Привязать существующего",
+              "link": "Показать ссылку", "qr": "Показать QR",
+              "enable": "Возобновить доступ", "disable": "Приостановить доступ",
+              "unbind": "Отвязать от карточки", "delete": "Удалить пользователя"}
+    name = ui.clean(card["name"])
+    view = request("view")
+    note = ""
+    while True:
+        options = [op for op in labels if ("link" if op == "qr" else op) in view["actions"]
+                   and (op != "bind" or view["choices"])]
+        hint = [ui.clean(line) for line in view["text"].splitlines()]
+        if "link" in options:
+            hint.append("Ссылка и QR дают доступ к прокси. Показывайте их только в личном терминале.")
+        if note:
+            hint.append(note)
+        rows = [labels[op] for op in options] + ["Обновить"]
+        pos = ui.choose("MTProxyL · " + name, rows, "\n".join(hint), "К карточке", default=0,
+                        colors={i: "31" for i, op in enumerate(options, 1) if op == "delete"})
+        if not pos:
+            return
+        note = ""
+        if pos == len(rows):
+            view = request("view")
+            continue
+        op = options[pos-1]
+        user = view["binding"]
+        if op == "bind":
+            choices = view["choices"]
+            n = ui.choose("Привязать · " + name, [ui.clean(c["name"]) for c in choices],
+                          "Выберите свободного пользователя MTProxyL.", "К MTProxyL")
+            if not n:
+                continue
+            user = choices[n-1]["id"]
+        if op in ("link", "qr"):
+            note = mt_delivery(request("link", user).get("link"), qr=op == "qr")
+            continue
+        plan = request(op, user)
+        ticket = plan.get("confirm")
+        if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{64}", ticket):
+            raise ValueError("План недоступен. Откройте карточку заново.")
+        lines = [ui.clean(line) for line in plan["text"].splitlines()]
+        lines += ["", "Подтверждение действует 2 минуты."]
+        try:
+            if ui.approve(labels[op] + " · " + name, lines):
+                view = request(op, user, ticket)
+        finally:
+            mt.discard_plan(root)
+
+
 def show(root, key):
     import az_console_delivery as delivery
+    import az_mt_users as mt
     note, previous = "", ""
     while True:
         card = hub.request(root, "show", key)
@@ -444,6 +528,8 @@ def show(root, key):
         options.update(stats="Статистика", describe="Описание")
         if card.get("shared") or delivery.enabled(root):
             options["page"] = "Страница подключения"
+        if mt.available(root):
+            options["mtproxyl"] = "MTProxyL"
         if card["missing"]:
             options["forget"] = "Отвязать отсутствующие профили"
         else:
@@ -463,6 +549,8 @@ def show(root, key):
                 note = ui.policy(root, card, op)
             elif op == "page":
                 note = delivery.page(root, card)
+            elif op == "mtproxyl":
+                mtproxyl(root, card)
             elif op == "describe":
                 if card["description"]:
                     print("  " + ui.clean(card["description"]))

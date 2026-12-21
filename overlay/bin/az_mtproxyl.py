@@ -161,7 +161,7 @@ class Snapshot:
     invocation: str = ""
 
 
-def _inspect(root: Path) -> Snapshot:
+def _inspect(root: Path, *, replacement: bytes | None = None) -> Snapshot:
     if root == Path("/") and os.geteuid():
         raise Refused("Для проверки MTProxyL требуются права администратора сервера.")
     for path in ("opt", BASE):
@@ -181,7 +181,7 @@ def _inspect(root: Path) -> Snapshot:
     settings.update(_settings(mask, override=True))
     if settings.get("SELFMASK_ENABLED", "false") not in ("true", "false"):
         raise Refused(INCOMPLETE)
-    config = _read(root / CONFIG)
+    config = _read(root / CONFIG) if replacement is None else replacement
     count, tls = _config(config, port)
     version = _version(_read(base / "version", 80))
     engine = _version(_read(base / "engine/.version", 80))
@@ -236,7 +236,7 @@ def _check(root: Path, *, confirming: bool = False) -> tuple[Snapshot, str]:
 
 def _view(info: Snapshot, previous: str) -> dict[str, Any]:
     if previous == info.revision:
-        state, note = "managed", "Подключён к AZ Hub · контроль состояния"
+        state, note = "managed", "Подключён к AZ Hub · управление пользователями в карточках клиентов"
     elif previous:
         state, note = "changed", "Установка изменилась. Для подключения нужен новый план."
     else:
@@ -245,6 +245,8 @@ def _view(info: Snapshot, previous: str) -> dict[str, Any]:
 
 
 def status(root: Path) -> dict[str, Any]:
+    if os.path.lexists(root / MARKER.with_name("mt-users.pending")):
+        return dict(state="blocked", text="Завершите az-hub --mtproxyl recover в консоли.", can_adopt=False)
     if not present(root):
         return dict(state="absent", text="MTProxyL не обнаружен.", can_adopt=False)
     try:
@@ -259,13 +261,15 @@ def _stamp(info: Snapshot, previous: str) -> str:
 
 
 def plan(root: Path) -> tuple[dict[str, Any], str]:
+    if os.path.lexists(root / MARKER.with_name("mt-users.pending")):
+        raise Refused("Сначала завершите az-hub --mtproxyl recover в консоли.")
     info, previous = _check(root)
     view = _view(info, previous)
     if not view["can_adopt"]:
         raise Refused("MTProxyL уже подключён к AZ Hub.")
     text = (view["text"] + "\n\nAZ Hub запомнит установку и будет проверять её состояние. "
             "Настройки, пользователи и ссылки сохранятся. Перезапуска не будет. "
-            "Управление доступом остаётся в MTProxyL.")
+            "Прежние записи останутся в MTProxyL. В карточке клиента их можно привязать отдельно.")
     return dict(text=text), _stamp(info, previous)
 
 
@@ -281,7 +285,8 @@ def adopt(root: Path, stamp: str, authorize: Callable[[], None] | None = None) -
         except BlockingIOError:
             raise Refused("Дождитесь завершения операции с компонентами.") from None
         if any((root / pending).exists() for pending in
-               ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json")):
+               ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
+                MARKER.with_name("mt-users.pending"))):
             raise Refused("Сначала завершите восстановление AZ Hub или AntiZapret.")
         info, previous = _check(root, confirming=True)
         if previous == info.revision or _stamp(info, previous) != stamp:
@@ -296,6 +301,14 @@ def adopt(root: Path, stamp: str, authorize: Callable[[], None] | None = None) -
 
 
 def cli(root: Path, action: str) -> None:
+    if action == "detach":
+        from az_mt_users import detach
+        detach(root)
+        return
+    if action == "recover":
+        from az_mt_store import recover
+        recover(root)
+        return
     if action == "status":
         print(status(root)["text"])
         return

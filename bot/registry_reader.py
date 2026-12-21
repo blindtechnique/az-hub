@@ -184,6 +184,9 @@ def component(actor: int, op: str, **params: Any) -> Payload:
         request = dict(op=op, kind=params["kind"])
     elif op in ("status", "mtproxyl"):
         request = dict(op=op)
+    elif op == "mt_user":
+        request = dict(op=op, key=params["key"], command=params["command"],
+                       user=params["user"], confirm=params["confirm"])
     elif op == "appearance" and params.get("key") == "public":
         request = dict(op="home", enabled=params["value"],
                        confirm=params["revision"] if params.get("apply") else "")
@@ -399,8 +402,9 @@ async def device_presence(row: Payload, info: Payload) -> Presence:
     return info.get("online"), info.get("recent", [])
 
 
-async def card(key: str, *, page_available: bool = False, view: str = "card") -> tuple[str, Buttons]:
+async def card(key: str, *, page_available: bool = False, view: str = "card",
+               mtproxyl: bool = False) -> tuple[str, Buttons]:
     data = await snapshot("show", key)
     statuses = [status(p, {}, data["traffic"]) for p in data["profiles"]]
-    return render_card(data, statuses, page_available=page_available, view=view,
+    return render_card(data, statuses, page_available=page_available, view=view, mtproxyl=mtproxyl,
                        checking=bot_jobs.checking_activity())

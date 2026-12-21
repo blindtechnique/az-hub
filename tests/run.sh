@@ -105,6 +105,10 @@ run "AZ Hub: возврат клиентского меню после отка�
 run "AZ Hub: геолокация через отдельную службу" "$PY" tests/test_bot_geo_service.py
 run "AZ Hub: привилегированная служба компонентов" "$PY" tests/test_bot_component_service.py
 run "AZ Hub: обнаружение и принятие MTProxyL" "$PY" tests/test_mtproxyl.py
+run "AZ Hub: проверка Telemt и ссылок" "$PY" tests/test_mt_telemt.py
+run "AZ Hub: пользователи MTProxyL и откат" "$PY" tests/test_mt_users.py
+run "AZ Hub: MTProxyL в карточке Telegram" "$PY" tests/test_mt_bot_card.py
+run "AZ Hub: MTProxyL в консоли" "$PY" tests/test_mt_cli_card.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
 run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
 run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py

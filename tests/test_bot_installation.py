@@ -53,6 +53,7 @@ class IsolatedInstall(unittest.TestCase):
         self.install_bot()
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         self.assertEqual((folder / "awg_bot.py").read_bytes(), (ROOT / "bot/awg_bot.py").read_bytes())
+        self.assertEqual((folder / "mt_card.py").read_bytes(), (ROOT / "bot/mt_card.py").read_bytes())
 
     def test_first_bot_preserves_existing_directory_and_rejects_symlink(self):
         folder = self.dest / "bot"
@@ -97,6 +98,8 @@ assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change)
 import az_access, awg_stats
 import az_bot_components, az_mtproxyl
 assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
+import az_mt_users
+assert callable(az_mt_users.console)
 assert az_bot_delivery.az_router.VENDORS
 assert callable(az_bot_delivery.az_share.router_files)
 assert callable(az_bot_presence.az_clients.stats_reader)
@@ -127,7 +130,7 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         self.assertIn(self.dest / "az_bot_files.py", deployed)
         for script in ("az_bot_requests.py", "az_bot_decisions.py", "az_bot_hwid.py"):
             self.assertIn(self.dest / script, deployed)
-        for script in ("client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py"):
+        for script in ("client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py", "mt_card.py"):
             self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
         self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()
@@ -152,6 +155,13 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         with patch.object(awg_rollback, "SYSTEM", self.units):
             targets = set(awg_rollback.targets(self.dest))
             self.assertFalse(set(deployed) - targets)
+            self.assertIn(self.dest / "bot/mt_card.py", targets)
+            frontend = runtime.frontend_files(self.dest, self.edits)
+            self.assertIn(Path("bot/mt_card.py"), frontend)
+            for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_users.py"):
+                self.assertIn(self.dest / name, targets)
+                self.assertIn((self.dest / name, (ROOT / "overlay/bin" / name).read_bytes(), 0o755), self.edits)
+                self.assertNotIn(name, {path.name for path in frontend})
             for part in ("postinst.d", "header_postinst.d"):
                 self.assertIn(self.units.parent.parent / "kernel" / part / "zz-az-hub-awg", targets)
         doctor = deployed[self.units / "az-hub-doctor@.service"].decode()

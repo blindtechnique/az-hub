@@ -182,6 +182,8 @@ def ensure_client_dependencies(dest):
 
 
 def deploy(stack, dest, bindir):
+    from az_install_manifest import checkout_paths
+    modules = checkout_paths(ROOT.parent)
     ensure_client_dependencies(dest)
     deploy_updater(stack, dest, bindir)
     for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
@@ -192,12 +194,11 @@ def deploy(stack, dest, bindir):
     # or replacement of the running Go executable.
     names = [
         "az_paths.py", "az_state_readers.py", "awg_archive.py", "awg_rollback.py", "az_kmod.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
-        *az_paths.DOCTOR_MODULES, "awg-doctor.sh",
+        *modules.DOCTOR_MODULES, "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES,
-        "az_mtproxyl.py",
+        *modules.REGISTRY_MODULES, *modules.STATS_MODULES, *modules.MTPROXYL_MODULES,
         "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py", "az_clients.py", "az_share.py", "az_incy.py", "az_router.py",
         "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",

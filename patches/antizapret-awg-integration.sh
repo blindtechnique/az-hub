@@ -280,7 +280,7 @@ for rel in json.load(sys.stdin):
 # При ошибке на одном источнике cp продолжает копировать остальные файлы.
 # Проверяем модули до замены прежних точек входа и до установки пакетов.
 OVERLAY_MODULES=(
-    "$OVERLAY/bin/az_mtproxyl.py"
+    "$OVERLAY/bin/az_mtproxyl.py" "$OVERLAY/bin/az_mt_telemt.py" "$OVERLAY/bin/az_mt_store.py" "$OVERLAY/bin/az_mt_users.py"
     "$OVERLAY/bin/az_registry_store.py" "$OVERLAY/bin/az_registry_inventory.py" "$OVERLAY/bin/az_registry_cards.py"
     "$OVERLAY/bin/az_registry_devices.py" "$OVERLAY/bin/az_registry_traffic.py"
     "$OVERLAY/bin/awg_stats_wg.py" "$OVERLAY/bin/awg_stats_ovpn.py" "$OVERLAY/bin/awg_stats_vless.py" "$OVERLAY/bin/awg_stats_views.py"

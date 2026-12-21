@@ -156,11 +156,23 @@ class InstallerModules(unittest.TestCase):
             self.assertEqual((self.lib / name).read_bytes(), (BIN / name).read_bytes())
             self.assertLess(order.index(name), order.index(doctor.name))
 
+    def test_mtproxyl_helpers_precede_installed_entry_points_on_legacy_upgrade(self):
+        self.host.mkdir()
+        names = set(az_paths.MTPROXYL_MODULES)
+        self.assertEqual(names, {"az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_users.py"})
+        self.assertTrue(names.isdisjoint(p.name for p in az_paths._state_consumers(self.lib, self.host)))
+        for entry in ("az_console_card.py", "az_bot_components.py"):
+            (self.host / entry).touch()
+            order = [p.name for p in az_paths._state_consumers(self.lib, self.host)]
+            self.assertTrue(names.issubset(order[:order.index(entry)]))
+            self.assertEqual(len(order), len(set(order)))
+            (self.host / entry).unlink()
+
     def test_incomplete_installer_cannot_replace_the_component_bundle(self):
         paths = [self.modules[0]]
         paths.extend(self.lib / name for name in (
             *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-            "az_clients.py", "awg_stats.py", "az_install_manifest.py", "az_paths.py", "az_mtproxyl.py"))
+            "az_clients.py", "awg_stats.py", "az_install_manifest.py", "az_paths.py", *az_paths.MTPROXYL_MODULES))
         paths.extend(self.repo / "vless" / name for name in (
             "management.py", "management_confirm.py", "profile_delivery.py", "speed_routes.py", "xray_runtime.py"))
         for path in paths:

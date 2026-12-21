@@ -28,6 +28,9 @@ STATS_MODULES = (
 DOCTOR_MODULES = (
     "awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
 )
+MTPROXYL_MODULES = (
+    "az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_users.py",
+)
 FILES = {
     "clients", "client-registry.json", "client-registry.lock", "client-registry.actions.lock",
     "client-registry.access.lock", "access-status.json", "install-state.env", "bot.env", "expiry.tsv",
@@ -293,10 +296,14 @@ def upgrade(base: Path, *, undo=None):
 def _state_consumers(directory: Path, base: Path) -> list[Path]:
     """Include new dependencies of existing helpers on pre-state-layout hosts."""
     required = ["az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py"]
-    if (base / "az_console_components.py").is_file() or (base / "az_bot_reader.py").is_file():
-        required.append("az_mtproxyl.py")
-    if (base / "az_clients.py").is_file():
+    proxy = any((base / name).is_file() for name in (
+        "az_console_components.py", "az_console_card.py", "az_bot_reader.py",
+        "az_bot_components.py", "az_schedule.py", "az_mtproxyl.py",
+    ))
+    if proxy or (base / "az_clients.py").is_file():
         required.extend(REGISTRY_MODULES)
+    if proxy:
+        required.extend(("az_approval.py", "az_audit.py", *MTPROXYL_MODULES))
     if (base / "awg_stats.py").is_file():
         required.extend(STATS_MODULES)
     if (base / "awg-doctor.sh").is_file():

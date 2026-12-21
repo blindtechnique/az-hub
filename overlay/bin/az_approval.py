@@ -123,6 +123,8 @@ def summary(actor: int, record: dict, scope: str) -> str:
         text = f'обновить код AntiZapret · ревизия {saved["revision"]}\nПлан SHA-256 {saved["stamp"]}'
     elif scope == "components" and request.get("action") == "adopt_mtproxyl":
         text = f'подключить MTProxyL к AZ Hub\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
+    elif scope == "components" and str(request.get("action", "")).startswith("mt-"):
+        text = f'MTProxyL · карточка {request["key"]}\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
     elif scope == "components":
         text = (f'установить компонент {saved["kind"]} · параметры {ascii(saved["value"])}'
                 f'\nПлан SHA-256 {saved["digest"]}')

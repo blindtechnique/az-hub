@@ -168,7 +168,7 @@ remove_bot_only() {
     fi
     log "Удаляю Telegram-бот (слой AmneziaWG и клиенты остаются)…"
     python3 -IB "$REPO_DIR/overlay/bin/bot_upgrade.py" --remove || return 1
-    rm -f "$DEST/bot/"{archive_core,archive_bridge,backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_routes,message_format,bot_info,profile_actions,legacy_clients,client_groups,registry_reader,client_sharing,page_appearance,antizapret_settings,protocol_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py
+    rm -f "$DEST/bot/"{archive_core,archive_bridge,backup_restore,bot_schedule,bot_notifications,notify_sources,telegram_store,bot_admins,bot_components,bot_doctor,bot_jobs,bot_keyboard,client_card,mt_card,client_creation,client_devices,client_list,client_limits,profile_files,profile_status,client_routes,message_format,bot_info,profile_actions,legacy_clients,client_groups,registry_reader,client_sharing,page_appearance,antizapret_settings,protocol_settings,awg_settings,vless_settings,vless_clients,bot_updates,hub_update,update_install,update_recovery,vless_delivery,awg_bot}.py
     [ -f "$STATE" ] && sed -i "s#^AWG_BOT_INSTALL=.*#AWG_BOT_INSTALL='0'#" "$STATE" 2>/dev/null || true
     log "✅ Бот удалён. Вернуть: bash install.sh --install-bot"
 }

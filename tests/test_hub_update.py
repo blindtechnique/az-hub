@@ -97,7 +97,7 @@ sys.path.insert(0, str(repo / "vless"))
 import manage, page_setup, management, bot_upgrade
 paths = management.az_paths
 helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
-helpers.add("az_mtproxyl.py")
+helpers.update(paths.MTPROXYL_MODULES)
 assert helpers <= set(management.SCRIPTS)
 page_setup.APP = Path.cwd() / "page"
 page_setup.TOOLS = Path.cwd() / "tools"
@@ -106,6 +106,7 @@ for name in paths.REGISTRY_MODULES:
     assert page_setup.APP / name in page and page_setup.TOOLS / name in page
 edits = bot_upgrade.bot_files(repo, page_setup.TOOLS)
 assert helpers <= {path.name for path, _, _ in edits}
+assert page_setup.TOOLS / "bot/mt_card.py" in {path for path, _, _ in edits}
 assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
 """
         result = subprocess.run([sys.executable, "-IB", "-c", probe, ROOT], cwd=self.root,

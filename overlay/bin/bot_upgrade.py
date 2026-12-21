@@ -79,15 +79,15 @@ WORKER_LIBRARIES = (
     "az_identity.py", "az_clients.py", "az_access.py", "az_quota.py", "az_ovpn_speed.py", "az_vless_speed.py",
     "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py", "awg-doctor.sh",
     "az_share.py", "az_incy.py", "az_router.py", "az_geo.py", "awg_stats.py", "awg_archive.py",
-    "az_mtproxyl.py",
 )
 
 
 def bot_files(repo, dest):
     from az_install_manifest import checkout_paths
     az_paths = checkout_paths(repo)
-    helpers = (*az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES, *WORKER_LIBRARIES)
-    names = ("archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "client_portal.py", "client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py", "awg_bot.py")
+    helpers = (*az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
+               *az_paths.MTPROXYL_MODULES, *WORKER_LIBRARIES)
+    names = ("archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "bot_keyboard.py", "client_card.py", "mt_card.py", "client_portal.py", "client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py", "client_creation.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py", "awg_bot.py")
     return [(dest / "bot" / name, (repo / "bot" / name).read_bytes(),
              0o755 if name == "awg_bot.py" else 0o644) for name in names] + [
         (dest / name, (repo / "overlay/bin" / name).read_bytes(), 0o755)
