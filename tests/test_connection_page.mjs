@@ -300,7 +300,22 @@ for(const link of ['https://t.me/proxy?server=2001:db8::1&port=443&secret=dd'+mt
   assert.equal(manual.observed.at(-1),link)
 }
 assert.equal(legacy.mtproxy.hidden,true)
+const proxyAlone={client:'alex',bundles:[],mtproxy:{name:'alex',link:mtLink,only:true}}
+const solitary=render(proxyAlone)
+assert.equal(solitary.mtproxy.hidden,false)
+assert.equal(solitary.mtproxy.open,true)
+assert.equal(solitary.mtOpen.href,mtLink)
+for(const id of ['empty','panel','picker','native','incy','platformRow','routerPage']){
+  assert.equal(solitary[id].hidden,true,id)
+}
+solitary.mtToggle.onclick()
+assert.equal(solitary.observed.at(-1),mtLink)
+solitary.language.onclick()
+assert.equal(solitary.mtOpen.href,mtLink)
+assert.equal(solitary.empty.hidden,true)
 for(const invalid of [appCard,{...mtPage,bundles:[]},{...mtPage,client:'bob'},
+      {...proxyAlone,account:{until:1}},{...proxyAlone,client:'bob'},{...proxyAlone,incy:hex(9)},
+      {...proxyAlone,mtproxy:{name:'alex',link:'javascript:alert(1)',only:true}},
       {...mtPage,account:{until:1}},{...vless,client:'alex',mtproxy:mtPage.mtproxy},
       ...[null,{},'javascript:alert(1)',mtLink.replace('t.me','t.me.evil.test'),mtLink+'&server=evil.test',
           mtLink.replace('4443','0'),mtLink.replace('4443','65536'),mtLink.replace('proxy.example.test','bad::ip'),

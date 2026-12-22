@@ -900,7 +900,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
             details = preview(selected, [retained[k] for k in selected], issued, policies, vl_apps, incy_vless)
             if len(selected) != len(visible):
                 details["summary"] = visible
-            if proxy_visible and details["summary"]:
+            if proxy_visible and (details["summary"] or (
+                    proxy_enabled and old and old.get("follows_card") and _page_proxy(root, key, old["token"], None))):
                 details["summary"] = [*details["summary"], PROXY_LABEL]
             if proxy_unavailable:
                 details["proxy_unavailable"] = True
@@ -1305,6 +1306,14 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 incy.add(snapshot, row, bundle, mode, content, allow_awg=allow_incy)
             except ERRORS:
                 continue
+        if landing and not bundles and not subscription and grant.get("follows_card") is True:
+            # The proxy is a separate card grant. Never return it on a download
+            # or subscription URL, even when the last VPN mode was turned off.
+            proxy = _page_proxy(root, key, token, None)
+            if proxy and proxy.get("name"):
+                page = dict(title=title, client=proxy["name"], bundles=[], mtproxy=dict(proxy, only=True),
+                            account=account_summary(root, group, inventory))
+                return "", json.dumps(page).encode()
         if landing and bundles:
             if subscription:
                 if not incy:
@@ -1325,7 +1334,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
     return None
 
 
-def _page_proxy(root: Path, key: str, token: str, name: str) -> dict[str, str] | None:
+def _page_proxy(root: Path, key: str, token: str, name: str | None) -> dict[str, str] | None:
     # The public template and optional helpers may be upgraded separately.
     try:
         if (root / "var/lib/az-hub/components/mt-users.json").is_file():

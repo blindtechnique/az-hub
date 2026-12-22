@@ -573,6 +573,63 @@ class ClientPortal(unittest.TestCase):
         self.assertNotIn("mtproxy", grant.page(url))
         self.assertNotIn("mtproxy", self.tg(71, "card", handle))
 
+    def test_synchronised_page_and_menu_keep_proxy_when_all_vpn_modes_are_off(self):
+        import az_incy
+        import az_share
+        import test_mt_users
+        fixture = test_mt_users.Users()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.root = fixture.root
+        grant = fixture.page_fixture(standalone=True)
+        key = fixture.key
+        env = self.root / worker.BASE / "bot.env"
+        env.write_text(env.read_text() + "AWG_BOT_TOKEN=123456:offline\n")
+        self.toggle()
+        handle = self.bind(key)
+        token = grant.issue("card")
+        self.act("follow", key, issuer=42)
+        binding = fixture.apply("create")["binding"]
+        link = fixture.cli("link", binding)
+
+        def mode(value):
+            revision = grant.call("show")["connections"]["revision"]
+            grant.apply("access", f"matrix:{revision}:wg.az.{value}")
+
+        def resolve(path=token):
+            return az_share.resolve(self.root, path, standalone=True)
+
+        original = json.loads(resolve()[1])
+        self.assertEqual(original["mtproxy"], link)
+        issued = hub.load(self.root / hub.STORE)[key]["share"]
+        mode("off")
+        card = self.tg(71, "card", handle)
+        self.assertTrue(card["page"] and card["mtproxy"])
+        self.assertFalse(card["downloads"])
+        self.assertEqual(self.tg(71, "mt", handle, card["mtproxy"])["link"], link["link"])
+        self.assertTrue(self.tg(71, "page", handle)["url"].endswith("/" + token))
+        page = json.loads(resolve()[1])
+        self.assertEqual(page["client"], link["name"])
+        self.assertEqual(page["mtproxy"], dict(link, only=True))
+        self.assertEqual(page["bundles"], [])
+        self.assertNotIn("incy", page)
+        self.assertIsNone(resolve(az_incy.token(issued)))
+        self.assertIsNone(resolve(issued["items"][0]["file"]))
+        self.assertEqual(grant.call("options")["summary"], [az_share.PROXY_LABEL])
+        for hide, restore in (("disable", "enable"), ("card-off", "card-on")):
+            fixture.apply(hide, binding)
+            self.assertIsNone(resolve())
+            card = self.tg(71, "card", handle)
+            self.assertFalse(card["page"] or card.get("mtproxy"))
+            fixture.apply(restore, binding)
+            self.assertEqual(json.loads(resolve()[1]), page)
+        grant.apply("access", "pause")
+        with self.assertRaises(ValueError):
+            resolve()
+        grant.apply("access", "resume")
+        mode("on")
+        self.assertEqual(json.loads(resolve()[1]), original)
+
     def test_proxy_requires_current_account_menu_and_proxy_binding(self):
         fixture, key, handle = self.file_fixture()
         token = "f" * 16

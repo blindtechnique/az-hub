@@ -8,6 +8,7 @@ import secrets
 import tomllib
 from typing import Any
 
+import az_connections
 import az_mt_store as store
 import az_mt_telemt as engine
 import az_mtproxyl as proxy
@@ -151,7 +152,8 @@ def menu_access(root: Path, client_id: str, handle: str) -> bool:
     return _preview(root, client_id, "menu", handle)[0]
 
 
-def _read(root: Path, key: str, channel: str, anchor: str, follows_card: bool = False) -> tuple[str, str, str]:
+def _read(root: Path, key: str, channel: str, anchor: str, follows_card: bool = False,
+          *, proxy_only: bool = False) -> tuple[str, str, str]:
     # The HTTP worker has a read-only filesystem. The client worker cannot open
     # internet sockets. Neither needs to run systemctl, query Telemt or write a lock.
     if channel not in CHANNELS or not anchor or not (root / store.BINDINGS).is_file():
@@ -185,6 +187,14 @@ def _read(root: Path, key: str, channel: str, anchor: str, follows_card: bool = 
             raise Refused(UNAVAILABLE)
         info, db, active, link = _verified(root, name, binding, grant)
         allowed = follows_card is True and enabled(binding, link)
+        if proxy_only:
+            # Only an explicit shutdown of all VPN modes on a synchronised card
+            # can leave a proxy-only page. A failed export must still fail closed.
+            if channel != "page" or not allowed or any(
+                set(az_connections.profile_modes(row)).difference(az_connections.disabled_modes(group, row))
+                for row in card["profiles"]
+            ):
+                raise Refused(UNAVAILABLE)
         if (channel == "page" or follows_card is False) and not allowed:
             allowed = authorized(binding, channel, anchor, link)
         if (not active or not allowed
@@ -214,11 +224,11 @@ def deliver(root: Path, key: str, channel: str, token: str, *, anchor: str,
     raise Refused(UNAVAILABLE)
 
 
-def page(root: Path, key: str, anchor: str, client: str) -> dict[str, str] | None:
-    # Publish only on the already resolved, nonempty landing page. Never add
-    # profile names that were excluded from the recipient's original grant.
+def page(root: Path, key: str, anchor: str, client: str | None) -> dict[str, str] | None:
+    # Keep the existing landing page's public name for scoped grants. Only a
+    # verified card-wide grant may use the same name as /my without VPN rows.
     try:
-        link = _read(root, key, "page", anchor)[2]
-        return dict(name=client, link=link)
+        _, name, link = _read(root, key, "page", anchor, proxy_only=client is None)
+        return dict(name=name if client is None else client, link=link)
     except _ERRORS:
         return None

@@ -476,6 +476,7 @@ SOFTWARE.
   el('client').hidden=false
  }
  const allBundles=page.bundles||[page]
+ const proxyOnly=page.mtproxy?.only===true&&Array.isArray(page.bundles)&&!page.bundles.length&&!page.incy
  const grants=allBundles.filter(b=>b.format!=='keenetic')
  // Subscription-only profiles belong in the INCY section, not in the individual app picker.
  const bundles=grants.filter(b=>!b.incyOnly)
@@ -917,7 +918,7 @@ SOFTWARE.
   const panel=el('mtproxy'), grant=page.mtproxy
   proxy.clear()
   panel.hidden=true
-  if(!systems.includes(device.value)||!page.bundles?.length||!page.client||grant?.name!==page.client||
+  if((!proxyOnly&&(!systems.includes(device.value)||!page.bundles?.length))||!page.client||grant?.name!==page.client||
      typeof grant.link!=='string'||(page.account?.until&&page.account.until<=Date.now()/1000)){
    panel.open=false
    return
@@ -931,6 +932,7 @@ SOFTWARE.
   }else if(!host.includes('.')||!host.split('.').every(part=>/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(part)))return
   proxy.show('https://demo.invalid/az-hub/telegram','https://demo.invalid/az-hub/telegram')
   panel.hidden=false
+  if(proxyOnly)panel.open=true
  }
  const isToken=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)
  function showUnified(){
@@ -1032,7 +1034,7 @@ SOFTWARE.
   showPicker(page)
   if(device.value==='router'&&vendors.length)return showRouter()
   if(!page){
-   if(!el('incy').hidden)return
+   if(!el('incy').hidden||!el('mtproxy').hidden)return
    el('empty').textContent=tr('Нет доступных подключений. Обновите страницу.','No connections available. Refresh the page.')
    el('empty').hidden=false
    return

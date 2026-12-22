@@ -352,6 +352,19 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved[BACK], self.card)
             self.assertEqual(self.calls[-1][3], "mode-vpn-off")
 
+    def test_my_distinguishes_proxy_only_access_from_a_paused_card(self):
+        data = dict(name="alex", budget={}, handle="1" * 20, disabled=[], until=0, paused=False,
+                    speed=dict(down=0, up=0), devices=[], device_limit=0, traffic={}, page=True, mtproxy="a" * 20,
+                    profiles=[dict(label="VLESS", service="vless", modes=["az", "vpn"],
+                                   disabled_modes=["az", "vpn"])])
+        text, rows = client_portal._card(data, "card", 0)
+        self.assertIn("Доступен только прокси для Telegram", text)
+        self.assertNotIn("приостановлен", text)
+        actions = {action.split(":")[1] for row in rows for _, action in row if action.startswith("mine:")}
+        self.assertTrue({"mt", "page"} <= actions)
+        self.assertNotIn("files", actions)
+        self.assertIn("Доступ приостановлен", client_portal._card(dict(data, mtproxy=""), "card", 0)[0])
+
     def test_my_shows_profile_grants_instead_of_the_previous_global_rule(self):
         profile = dict(label="VLESS", service="vless", modes=["az", "vpn"], disabled_modes=["az"])
         text, rows = client_portal._card(dict(name="alex", budget={}, handle="1" * 20,

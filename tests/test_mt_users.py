@@ -89,7 +89,8 @@ class Users(unittest.TestCase):
         self.addCleanup(grant.doCleanups)
         grant.setUp()
         self.fx.put(self.wg, grant.server.read_text())
-        self.fx.put(self.root / grant.wg.relative_to(grant.root), grant.raw)
+        grant.wg = self.root / grant.wg.relative_to(grant.root)
+        self.fx.put(grant.wg, grant.raw)
         for name in ("state.json", "feed.json"):
             path = Path("etc/antizapret-vless") / name
             self.fx.put(self.root / path, (grant.root / path).read_text())
@@ -184,6 +185,24 @@ class Users(unittest.TestCase):
         self.apply("bind", self.cli()["choices"][0]["id"])
         self.assertNotIn("mtproxy", grant.page(new))
         self.assertEqual(self.files()[:2], self.baseline[:2])
+
+    def test_proxy_does_not_revive_a_legacy_or_broken_page(self):
+        grant = self.page_fixture()
+        token = grant.issue()
+        self.apply("create")
+        self.legacy("page-on", token)
+        self.assertIn("mtproxy", grant.page(token))
+        grant.apply("access", "matrix:" + grant.call("show")["connections"]["revision"] + ":wg.az.off")
+        self.assertIsNone(grant.get(token))
+        grant.apply("access", "matrix:" + grant.call("show")["connections"]["revision"] + ":wg.az.on")
+        self.apply("card-on", self.cli()["binding"])
+        token = grant.issue("card")
+        self.assertIn("mtproxy", grant.page(token))
+        grant.wg.unlink()
+        self.assertIsNone(grant.get(token))
+        grant.apply("access", "matrix:" + grant.call("show")["connections"]["revision"] + ":wg.az.off")
+        self.wg.write_text("")
+        self.assertIsNone(grant.get(token))
 
     def test_create_before_first_page_and_revoke_while_preview_is_open(self):
         grant = self.page_fixture()

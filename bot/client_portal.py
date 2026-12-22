@@ -149,6 +149,7 @@ def _card(data, view, index):
         return "\n\n".join([title, *shown]), rows + [back("mine:card:" + handle)]
     status = ("⏸ Доступ приостановлен · " + hold if hold else
               "❔ Статус части подключений неизвестен" if "статус неизвестен" in states else
+              "🟢 Доступен только прокси для Telegram" if all(states) and data.get("mtproxy") else
               "⏸ Доступ приостановлен" if all(states) else
               "🟡 Доступ открыт частично" if any(states) else "🟢 Доступ открыт")
     count, maximum = len(data["devices"]), data["device_limit"]
