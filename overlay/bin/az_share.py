@@ -1,6 +1,7 @@
 """Explicit, revocable grants for the combined connection page. No key copies."""
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import re
@@ -403,23 +404,58 @@ def vless_mode(page, issued, disabled):
     return "both" if len(modes) == 2 else next(iter(modes))
 
 
+def _vless_resuming(root, group, row, item):
+    """A fully disabled user has no page in the last published VLESS feed."""
+    directory = Path("etc/antizapret-vless")
+    state_bytes = read(root, directory / "state.json", 32*LIMIT)
+    state = json.loads(state_bytes)
+    user = state["users"][row["name"]]
+    rule = user.get("hub_access", {})
+    quota = user.get("quota", {})
+    if (registry.fingerprint("vless", [user["az"], user["vpn"]]) != row["ref"]
+            or rule.get("paused") or any(t and t <= time.time() for t in (user["expires"], rule.get("until")))
+            or (quota.get("limit") and quota["up"] + quota["down"] >= quota["limit"])):
+        return False
+    if rule.get("disabled_modes") != ["az", "vpn"]:
+        # publish_users writes the same generation to pending and state
+        # before replacing the feed. A pending marker alone proves nothing.
+        pending = directory / "pending.json"
+        if (not (root / pending).is_file() or read(root, pending, 32*LIMIT) != state_bytes
+                or user.get("hub_access") != registry.profile_access(group, row)):
+            return False
+    # Verify the original page-both identity even while it has no published
+    # URL. Match subscription_links.mobile_path, including imported links.
+    token = user.get("legacy_links", {}).get("page-both")
+    if not token:
+        message = "\0".join(("az-mobile-v1", "page-both", user["token"], user["az"], user["vpn"]))
+        secret = state.get("subscription_key", state["private"])
+        token = hmac.digest(secret.encode(), message.encode(), "sha256").hex()
+    return registry.fingerprint("/" + token) == item["digest"]
+
+
 def proxy_only_ready(root, group, profiles, issues):
-    """Under the registry lock, distinguish a narrowed VLESS feed from a broken export."""
+    """Under the registry lock, distinguish a VLESS mode change from a broken export."""
     grant = group["share"]
     pages = None
     for row in profiles:
         disabled = registry.disabled_modes(group, row)
         if set(registry.profile_modes(row)).issubset(disabled):
             continue
-        if row["source"] != "vless" or not disabled or not allowed(row, issues):
+        if row["source"] != "vless" or not allowed(row, issues):
             return False
-        # A combined grant may still advertise the mode just turned off.
-        # Verify the original scope and digest, but never export that bundle.
+        # Check the combined grant's identity without exporting stale modes.
         item, = (i for i in grant["items"] if i["ref"] == row["ref"] and i["fmt"] == "vless")
         if item["mode"] != "both":
             return False
         if pages is None:
-            _, _, pages = settings(root, bool(grant.get("standalone")))
+            feed = json.loads(read(root, "etc/antizapret-vless/feed.json", 128*LIMIT))
+            pages = feed.get("pages", {})
+        if not any(p.get("_ref") == row["ref"] for p in pages.values()):
+            if not _vless_resuming(root, group, row, item):
+                return False
+            continue
+        if not disabled:
+            return False
         digest, page, _ = source(root, row, "vless", "both", pages)
         if digest != item["digest"] or vless_mode(page, "both", ()) not in ("both", *disabled):
             return False

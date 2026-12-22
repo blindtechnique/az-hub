@@ -669,6 +669,76 @@ class ClientPortal(unittest.TestCase):
         bundle, = result["bundles"]
         self.assertEqual({row[2] for row in bundle["choices"]+bundle["combined"]}, {"az"})
 
+    def test_proxy_remains_when_vless_resumes_from_no_published_modes(self):
+        import az_incy
+        import az_share
+        fixture, grant, handle, token, binding, link = self.proxy_fixture(mixed=True)
+        import manage
+        directory = self.root / "etc/antizapret-vless"
+        state, feed, pending = (directory / name for name in ("state.json", "feed.json", "pending.json"))
+        path = self.root / hub.STORE
+        issued = hub.load(path)[fixture.key]["share"]
+
+        def change(action):
+            revision = grant.call("show")["connections"]["revision"]
+            grant.apply("access", f"matrix:{revision}:{action}")
+
+        def page():
+            return az_share.resolve(self.root, token, standalone=True)
+
+        def proxy_only():
+            result = json.loads(page()[1])
+            self.assertEqual(result["bundles"], [])
+            self.assertEqual(result["mtproxy"], dict(link, only=True))
+            self.assertNotIn("incy", result)
+            self.assertNotIn("vless", json.dumps(result).lower())
+            self.assertTrue(self.tg(71, "card", handle)["page"])
+            self.assertTrue(self.tg(71, "page", handle)["url"].endswith("/" + token))
+            self.assertEqual(grant.call("options")["summary"], [az_share.PROXY_LABEL])
+            self.assertIn(az_share.resolve(self.root, az_incy.token(issued), standalone=True),
+                          (None, ("retry", b"")))
+
+        change("wg.az.off,vless.az.off,vless.vpn.off")
+        config = json.loads(state.read_bytes())
+        manage.project_access(config, path)
+        state.write_text(json.dumps(config))
+        feed.write_bytes(manage.build(config, [config["fake"]], None, verify=False)[manage.FEED])
+        self.assertNotIn("pages", json.loads(feed.read_bytes()))
+        proxy_only()
+        change("vless.az.on")
+        proxy_only()
+        change("vless.vpn.on")
+        proxy_only()
+        fixture.apply("card-off", binding)
+        self.assertIsNone(page())
+        fixture.apply("card-on", binding)
+        proxy_only()
+        # A rotated VLESS page or an unreadable export is not a transition.
+        original = state.read_bytes()
+        rotated = json.loads(original)
+        rotated["users"]["second"]["token"] = "e" * 64
+        state.write_text(json.dumps(rotated))
+        self.assertIsNone(page())
+        state.write_bytes(original)
+        inactive = feed.read_bytes()
+        feed.write_text("{")
+        self.assertIsNone(page())
+        feed.write_bytes(inactive)
+        # publish_users writes intent, state, then feed before clearing the journal.
+        manage.project_access(config, path)
+        pending.write_text(json.dumps(config))
+        proxy_only()
+        state.write_bytes(pending.read_bytes())
+        proxy_only()
+        pending.write_bytes(original)
+        self.assertIsNone(page())
+        pending.unlink()
+        self.assertIsNone(page())
+        feed.write_bytes(manage.build(config, [config["fake"]], None, verify=False)[manage.FEED])
+        final = json.loads(page()[1])
+        self.assertEqual(final["mtproxy"]["link"], link["link"])
+        self.assertEqual(len(final["bundles"]), 1)
+
     def test_synchronised_page_and_menu_keep_proxy_when_all_vpn_modes_are_off(self):
         import az_incy
         import az_share
