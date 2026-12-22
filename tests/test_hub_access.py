@@ -1,4 +1,6 @@
 import datetime
+import hashlib
+import json
 import subprocess
 from pathlib import Path
 import sys
@@ -62,7 +64,6 @@ class Access(unittest.TestCase):
         self.assertTrue(access.doctor(self.root, now+41, system)[0])
 
     def test_wait_for_xray_is_bounded_and_never_confirms_early(self):
-        import json
         self.apply("pause")
         report = self.path.parent/"access-status.json"
         report.write_text(json.dumps(dict(managed=["vless"], cards={}, errors=[])))
@@ -79,8 +80,83 @@ class Access(unittest.TestCase):
                 self.assertNotIn("waiting_since", result)
                 self.assertIn("access_checked", hub.request(self.root,"show",self.a))
 
+    def vless_runtime(self):
+        state = self.put("etc/antizapret-vless/state.json", json.dumps({
+            "users": {"test": dict(az="first", vpn="second", expires=0, hub_access=dict(paused=True, until=0))}
+        }))
+        key = hub.fingerprint("vless", ["first", "second"])[:20]
+        self.apply("pause", key=key)
+        server = self.put("etc/antizapret-vless/server.json", '{"inbounds":[{"settings":{"clients":[]}}]}')
+        self.put("etc/antizapret-vless/active.json",
+                 json.dumps({"config": hashlib.sha256(server.read_bytes()).hexdigest()}))
+        # Exercise the installed-system checks against the disposable root only.
+        self.enterContext(patch.object(access, "Path", return_value=self.root))
+        ctl = self.enterContext(patch.object(access, "run", return_value="active"))
+        return state.with_name("pending.json"), key, ctl
+
+    def test_planned_xray_restart_keeps_last_success_and_rechecks_after_commit(self):
+        pending, key, ctl = self.vless_runtime()
+        now = 1800000000
+        with patch("time.time", return_value=now):
+            self.assertFalse(access.sync(self.root)["errors"])
+        pending.touch()
+        ctl.side_effect = ValueError("service stopped")
+        with patch("time.time", return_value=now+10):
+            result = access.sync(self.root)
+            self.assertFalse(result["errors"])
+            self.assertEqual(result["last_success"], now)
+            self.assertEqual(result["waiting_since"], now+10)
+            self.assertIn("access_warning", access.status(self.path, key))
+        with patch("time.time", return_value=now+55):
+            stalled = access.sync(self.root)
+            self.assertTrue(stalled["errors"])
+            self.assertEqual(stalled["last_success"], now)
+        pending.unlink()
+        ctl.side_effect = None
+        ctl.reset_mock()
+        with patch("time.time", return_value=now+60):
+            result = access.sync(self.root)
+            self.assertFalse(result["errors"])
+            self.assertNotIn("waiting_since", result)
+            self.assertEqual(access.status(self.path, key), dict(access_checked=now+60))
+        ctl.assert_any_call("systemctl", "is-active", "az-vless.service")
+
+    def test_xray_restart_during_active_probe_and_unplanned_stop(self):
+        pending, key, ctl = self.vless_runtime()
+
+        def stop(*args):
+            if args[-1] == "az-vless.service":
+                pending.touch()
+                raise ValueError("service stopped")
+
+        ctl.side_effect = stop
+        result = access.sync(self.root)
+        self.assertFalse(result["errors"])
+        self.assertIn("waiting_since", result)
+        pending.unlink()
+        ctl.side_effect = ValueError("service stopped")
+        result = access.sync(self.root)
+        self.assertTrue(result["errors"])
+        self.assertNotIn("access_checked", access.status(self.path, key))
+
+    def test_vless_wait_preserves_quota_and_firewall_failures(self):
+        self.apply("pause")
+        pending, _, ctl = self.vless_runtime()
+        groups = hub.load(self.path)
+        groups[self.a]["budget"] = dict(limit=1024, used=80, marks={}, vless={})
+        hub.save(self.path, groups)
+        pending.touch()
+        with patch.object(hub.quota_module(), "refresh", return_value=["quota unavailable"]) as meter, \
+                patch.object(access, "firewall", side_effect=ValueError("firewall unavailable")) as firewall:
+            result = access.sync(self.root)
+        meter.assert_called_once_with(self.root, self.path)
+        firewall.assert_called_once()
+        ctl.assert_not_called()
+        self.assertIn("waiting_since", result)
+        self.assertEqual(result["errors"], ["quota unavailable", "wg — firewall unavailable"])
+        self.assertEqual(hub.load(self.path)[self.a]["budget"]["used"], 80)
+
     def test_disconnect_marker_follows_binary(self):
-        import hashlib
         base = "opt/antizapret-vless/current/"
         binary = self.put(base+"xray", "verified")
         self.assertFalse(access.selective_disconnect(self.root))
@@ -192,7 +268,6 @@ class Access(unittest.TestCase):
             queues.boot_targets(groups, interfaces)
 
     def test_boot_release_is_scoped_retryable_and_respects_address_reuse(self):
-        import json
         import az_queues as q
         import az_speed
         d = self.root / "run/az-hub/speed"
@@ -241,7 +316,6 @@ class Access(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access.install_timer(self.root)
             self.assertEqual(unit.read_text(),"foreign")
-        import json
         args = [sys.executable,"-IB",hub.__file__,"--root",str(self.root),"access",self.a,"pause"]
         token = json.loads(subprocess.check_output(args))["confirm"]
         result = json.loads(subprocess.check_output(args+["--confirm",token]))

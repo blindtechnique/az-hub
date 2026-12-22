@@ -486,14 +486,25 @@ class AwaitingXray(ValueError):
 
 def check_vless(root, policies):
     directory = root / "etc/antizapret-vless"
+    pending = directory / "pending.json"
+    # VLESS journals intent before stopping Xray and clears it only after
+    # activation or rollback. Use the same bounded wait as an unapplied ACL.
+    if pending.exists():
+        raise AwaitingXray("Ожидается завершение применения VLESS")
     state = json.loads((directory/"state.json").read_bytes())
     raw = (directory/"server.json").read_bytes()
     server = json.loads(raw)
     if root == Path("/"):
-        run("systemctl", "is-active", "az-vless-sync.timer")
-        run("systemctl", "is-active", "az-vless.service")
+        try:
+            run("systemctl", "is-active", "az-vless-sync.timer")
+            run("systemctl", "is-active", "az-vless.service")
+        except ValueError:
+            # A restart may have begun during either systemctl call.
+            if pending.exists():
+                raise AwaitingXray("Ожидается завершение применения VLESS") from None
+            raise
         marker = json.loads((directory/"active.json").read_bytes())
-        if marker.get("config") != hashlib.sha256(raw).hexdigest() or (directory/"pending.json").exists():
+        if marker.get("config") != hashlib.sha256(raw).hexdigest() or pending.exists():
             raise AwaitingXray("Xray ещё не подтвердил применение")
     live = [{client.get("id") for client in inbound.get("settings", {}).get("clients", [])}
             for inbound in server["inbounds"]]

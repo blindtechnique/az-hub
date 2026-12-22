@@ -5,10 +5,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 import tomllib
 from typing import Any
 
-import az_connections
 import az_mt_store as store
 import az_mt_telemt as engine
 import az_mtproxyl as proxy
@@ -152,6 +152,22 @@ def menu_access(root: Path, client_id: str, handle: str) -> bool:
     return _preview(root, client_id, "menu", handle)[0]
 
 
+def wait_registry(root: Path) -> bool:
+    """Wait for a short card edit with no component lock or credentials held."""
+    path = (root / registry.STORE).with_suffix(".lock")
+    proxy._trusted(path)
+    deadline = time.monotonic() + 0.4
+    with path.open("rb") as stream:
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.025)
+
+
 def _read(root: Path, key: str, channel: str, anchor: str, follows_card: bool = False,
           *, proxy_only: bool = False) -> tuple[str, str, str]:
     # The HTTP worker has a read-only filesystem. The client worker cannot open
@@ -159,12 +175,18 @@ def _read(root: Path, key: str, channel: str, anchor: str, follows_card: bool = 
     if channel not in CHANNELS or not anchor or not (root / store.BINDINGS).is_file():
         raise Refused(UNAVAILABLE)
     with ExitStack() as stack:
-        for path in (root / "run/az-hub-components.lock", (root / registry.STORE).with_suffix(".lock")):
+        component = root / "run/az-hub-components.lock"
+        for path in (component, (root / registry.STORE).with_suffix(".lock")):
             if os.path.lexists(path):
                 proxy._trusted(path)
                 fd = stack.enter_context(path.open("rb"))
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        busy = (store.PENDING, "run/mtproxyl.lock", *store.UPDATES)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if path == component:
+                        raise Refused(store.BUSY) from None
+                    raise
+        busy = (store.PENDING, "run/mtproxyl.lock", *store.SHARED_UPDATES)
         if any(os.path.lexists(root / p) for p in busy):
             raise Refused(UNAVAILABLE)
         groups = registry.load(root / registry.STORE)
@@ -182,18 +204,17 @@ def _read(root: Path, key: str, channel: str, anchor: str, follows_card: bool = 
             # Never accept a caller's assertion about rights on a public URL.
             follows_card = group["share"].get("follows_card") is True
         grant = binding["grants"]["page" if follows_card is True else channel]
-        card = cards.cards(inventory.inspect(root), groups, only=key)[key]
+        current = inventory.inspect(root)
+        card = cards.cards(current, groups, only=key)[key]
         if not card["profiles"] or card["missing"] or card["client_id"] != binding["client"]:
             raise Refused(UNAVAILABLE)
         info, db, active, link = _verified(root, name, binding, grant)
         allowed = follows_card is True and enabled(binding, link)
         if proxy_only:
-            # Only an explicit shutdown of all VPN modes on a synchronised card
-            # can leave a proxy-only page. A failed export must still fail closed.
-            if channel != "page" or not allowed or any(
-                set(az_connections.profile_modes(row)).difference(az_connections.disabled_modes(group, row))
-                for row in card["profiles"]
-            ):
+            import az_share
+            # Never revive a scoped link or a failed export as a proxy page.
+            if (channel != "page" or not allowed
+                    or not az_share.proxy_only_ready(root, group, card["profiles"], current["issues"])):
                 raise Refused(UNAVAILABLE)
         if (channel == "page" or follows_card is False) and not allowed:
             allowed = authorized(binding, channel, anchor, link)
@@ -230,5 +251,7 @@ def page(root: Path, key: str, anchor: str, client: str | None) -> dict[str, str
     try:
         _, name, link = _read(root, key, "page", anchor, proxy_only=client is None)
         return dict(name=name if client is None else client, link=link)
+    except BlockingIOError:
+        raise  # The public reader can rebuild the entire page after a short edit.
     except _ERRORS:
         return None

@@ -91,7 +91,8 @@ def _guard(root: Path, command: str, write: bool) -> Iterator[None]:
         if not available(root):
             raise Refused(NEED)
         vendor = write and command in {"create", "enable", "disable", "delete"}
-        with store.locked(root, vendor=vendor), ExitStack() as stack:
+        read_only = not write and command in ("view", "link")
+        with store.locked(root, vendor=vendor, read_only=read_only), ExitStack() as stack:
             # Never create or rewrite the VPN registry. Serialize with its writers.
             if write or command == "link":
                 for suffix in (".actions.lock", ".lock"):

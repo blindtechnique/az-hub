@@ -23,9 +23,12 @@ DB = proxy.BASE / "secrets.conf"
 BINDINGS = proxy.MARKER.with_name("mt-users.json")
 PENDING = BINDINGS.with_suffix(".pending")
 FILES = (DB, proxy.CONFIG, BINDINGS, proxy.MARKER)
-UPDATES = ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
-           "var/lib/az-awg2-update/pending.json", "etc/antizapret-vless/pending.json",
-           "var/lib/az-hub/recovery/state.json", "etc/amnezia/amneziawg/.restore-in-progress")
+# VLESS also journals ordinary ACL changes. They block MTProxyL writes,
+# but cannot change a verified proxy grant on their own.
+SHARED_UPDATES = ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
+                  "var/lib/az-awg2-update/pending.json", "var/lib/az-hub/recovery/state.json",
+                  "etc/amnezia/amneziawg/.restore-in-progress")
+UPDATES = (*SHARED_UPDATES, "etc/antizapret-vless/pending.json")
 BUSY = "MTProxyL занят. Повторите после завершения операции."
 ACTIVE = "Есть активные подключения. Повторите после отключения пользователя."
 RECOVER = "Изменение не завершено. Проверьте az-hub --mtproxyl recover в консоли."
@@ -69,8 +72,9 @@ def _unlock(path: Path, owner: os.stat_result, *, stale: bool = False) -> None:
 
 
 @contextmanager
-def locked(root: Path, *, vendor: bool, recovering: bool = False) -> Iterator[None]:
+def locked(root: Path, *, vendor: bool, recovering: bool = False, read_only: bool = False) -> Iterator[None]:
     # The upstream CLI serializes writes via mkdir + a PID, not flock.
+    updates = SHARED_UPDATES if read_only and not (vendor or recovering) else UPDATES
     path = root / "run/mtproxyl.lock"
     with (root / "run/az-hub-components.lock").open("a") as lock:
         try:
@@ -99,7 +103,7 @@ def locked(root: Path, *, vendor: bool, recovering: bool = False) -> Iterator[No
                     path.rmdir()
                 raise
         try:
-            if any(os.path.lexists(root / p) for p in UPDATES):
+            if any(os.path.lexists(root / p) for p in updates):
                 raise Refused(BUSY)
             yield
         finally:

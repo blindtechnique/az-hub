@@ -299,7 +299,7 @@ class Users(unittest.TestCase):
         import sys
         with patch.dict(sys.modules, {"az_mt_delivery": None}):
             self.assertEqual(page(), original)
-        for path in store.UPDATES:
+        for path in store.SHARED_UPDATES:
             self.fx.put(self.root / path, "{}")
             self.assertEqual(page(), original)
             (self.root / path).unlink()
@@ -327,6 +327,74 @@ class Users(unittest.TestCase):
         self.assertEqual(page(), original)
         path.write_text("invalid")
         self.assertEqual(page(), original)
+
+    def test_vless_publish_leaves_delivery_live_but_excludes_mt_writes(self):
+        grant = self.page_fixture()
+        token = grant.issue("card")
+        binding = self.apply("create")["binding"]
+        link = self.cli("link", binding)
+        plan = self.cli("disable", binding)
+        original = self.files()
+        self.fx.put(self.root / "etc/antizapret-vless/pending.json", "{}")
+        with self.assertRaisesRegex(proxy.Refused, store.BUSY):
+            self.cli("disable", binding, plan["confirm"])
+        self.assertEqual(self.files(), original)
+        self.assertEqual(grant.page(token)["mtproxy"], link)
+        self.assertIn("link", self.cli()["actions"])
+        self.assertEqual(self.cli("link", binding), link)
+        self.assertEqual(self.bot("link", binding), link)
+        with self.assertRaises(PermissionError):
+            self.bot("link", binding, actor=43)
+        with self.assertRaises(proxy.Refused):
+            users.console(self.root, self.other, "link", binding)
+        self.fx.put(self.root / "var/lib/az-hub/update/pending.json", "{}")
+        self.assertNotIn("mtproxy", grant.page(token))
+        with self.assertRaisesRegex(proxy.Refused, store.BUSY):
+            self.cli("link", binding)
+        self.assertEqual(self.files(), original)
+
+    def test_proxy_page_waits_for_registry_writer_then_rechecks_access(self):
+        import fcntl
+        grant = self.page_fixture()
+        token = grant.issue("card")
+        binding = self.apply("create")["binding"]
+        link = self.cli("link", binding)
+        registry = (self.root / users.registry.STORE).with_suffix(".lock")
+        with registry.open("a") as busy:
+            def finish(_):
+                with (self.root / "run/az-hub-components.lock").open("a") as other:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(busy, fcntl.LOCK_UN)
+
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with patch("time.sleep", side_effect=finish) as wait:
+                self.assertEqual(grant.page(token)["mtproxy"], link)
+                wait.assert_called_once()
+
+            def pause(delay):
+                finish(delay)
+                grant.apply("access", "pause")
+
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with patch("time.sleep", side_effect=pause):
+                with self.assertRaises(ValueError):
+                    grant.get(token)
+
+    def test_proxy_page_never_waits_for_a_component_or_an_unbounded_edit(self):
+        import fcntl
+        grant = self.page_fixture()
+        token = grant.issue("card")
+        original = grant.page(token)
+        self.apply("create")
+        with (self.root / "run/az-hub-components.lock").open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with patch("time.sleep", side_effect=AssertionError):
+                self.assertEqual(grant.page(token), original)
+        with (self.root / users.registry.STORE).with_suffix(".lock").open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with patch("time.monotonic", side_effect=[10, 10.1, 10.5]), patch("time.sleep") as wait:
+                self.assertEqual(grant.page(token), original)
+                wait.assert_called_once()
 
     def test_name_collision_cannot_claim_existing_user_or_replace_keys(self):
         self.wg.write_text(self.wg.read_text().replace("alice", LEGACY))

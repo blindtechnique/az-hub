@@ -573,9 +573,7 @@ class ClientPortal(unittest.TestCase):
         self.assertNotIn("mtproxy", grant.page(url))
         self.assertNotIn("mtproxy", self.tg(71, "card", handle))
 
-    def test_synchronised_page_and_menu_keep_proxy_when_all_vpn_modes_are_off(self):
-        import az_incy
-        import az_share
+    def proxy_fixture(self, *, mixed=False):
         import test_mt_users
         fixture = test_mt_users.Users()
         self.addCleanup(fixture.doCleanups)
@@ -583,6 +581,11 @@ class ClientPortal(unittest.TestCase):
         self.root = fixture.root
         grant = fixture.page_fixture(standalone=True)
         key = fixture.key
+        if mixed:
+            _, renderer = vless_fixture(self.root, "second")
+            self.enterContext(patch.object(az_bot_files, "renderer", return_value=renderer))
+            other = next(c["id"] for c in grant.cards() if c["name"] == "second")
+            grant.apply("merge", other)
         env = self.root / worker.BASE / "bot.env"
         env.write_text(env.read_text() + "AWG_BOT_TOKEN=123456:offline\n")
         self.toggle()
@@ -591,6 +594,86 @@ class ClientPortal(unittest.TestCase):
         self.act("follow", key, issuer=42)
         binding = fixture.apply("create")["binding"]
         link = fixture.cli("link", binding)
+        return fixture, grant, handle, token, binding, link
+
+    def test_proxy_survives_vless_publish_without_bypassing_other_grants(self):
+        import az_incy
+        import az_share
+        fixture, grant, handle, token, binding, link = self.proxy_fixture(mixed=True)
+        issued = hub.load(self.root / hub.STORE)[fixture.key]["share"]
+        self.assertIn("vless", {item["fmt"] for item in issued["items"]})
+        button = self.tg(71, "card", handle)["mtproxy"]
+        revision = grant.call("show")["connections"]["revision"]
+        grant.apply("access", f"matrix:{revision}:vless.vpn.off")
+        pending = self.root / "etc/antizapret-vless/pending.json"
+        pending.write_bytes(pending.with_name("state.json").read_bytes())
+        page = json.loads(az_share.resolve(self.root, token, standalone=True)[1])
+        # The old, broader VLESS bundle must not leak its name or credentials.
+        self.assertEqual(page["mtproxy"], dict(name="alex", link=link["link"]))
+        self.assertNotIn("second", json.dumps(page))
+        card = self.tg(71, "card", handle)
+        self.assertTrue(card["page"])
+        self.assertEqual(card["mtproxy"], button)
+        self.assertEqual(self.tg(71, "mt", handle, button)["link"], link["link"])
+        self.assertEqual(az_share.resolve(self.root, az_incy.token(issued), standalone=True), ("retry", b""))
+        with self.assertRaises(PermissionError):
+            az_bot_files.vless_data(self.root)
+        grant.apply("access", "pause")
+        self.assertNotIn("mtproxy", self.tg(71, "card", handle))
+        with self.assertRaises(PermissionError):
+            self.tg(71, "mt", handle, button)
+        with self.assertRaises(ValueError):
+            az_share.resolve(self.root, token, standalone=True)
+        pending.unlink()
+        grant.apply("access", "resume")
+        self.assertEqual(fixture.cli("link", binding), link)
+
+    def test_proxy_remains_while_last_vless_bundle_is_being_narrowed(self):
+        import az_share
+        _, grant, handle, token, _, link = self.proxy_fixture(mixed=True)
+
+        def change(action):
+            revision = grant.call("show")["connections"]["revision"]
+            grant.apply("access", f"matrix:{revision}:{action}")
+
+        def page():
+            return json.loads(az_share.resolve(self.root, token, standalone=True)[1])
+
+        change("wg.az.off")
+        self.assertEqual(len(page()["bundles"]), 1)
+        change("vless.vpn.off")
+        directory = self.root / "etc/antizapret-vless"
+        pending = directory / "pending.json"
+        feed = directory / "feed.json"
+        original = feed.read_bytes()
+        for publishing in (False, True):
+            if publishing:
+                pending.touch()
+            result = page()
+            self.assertEqual(result["bundles"], [])
+            self.assertNotIn("incy", result)
+            self.assertEqual(result["mtproxy"], dict(link, only=True))
+            self.assertTrue(self.tg(71, "card", handle)["page"])
+            self.assertEqual(grant.call("options")["summary"], [az_share.PROXY_LABEL])
+        feed.write_text("{}")
+        self.assertIsNone(az_share.resolve(self.root, token, standalone=True))
+        feed.write_bytes(original)
+        import manage
+        config = json.loads((directory / "state.json").read_bytes())
+        manage.project_access(config, self.root / hub.STORE)
+        (directory / "state.json").write_text(json.dumps(config))
+        feed.write_bytes(manage.build(config, [config["fake"]], None, verify=False)[manage.FEED])
+        pending.unlink()
+        result = page()
+        self.assertEqual(result["mtproxy"]["link"], link["link"])
+        bundle, = result["bundles"]
+        self.assertEqual({row[2] for row in bundle["choices"]+bundle["combined"]}, {"az"})
+
+    def test_synchronised_page_and_menu_keep_proxy_when_all_vpn_modes_are_off(self):
+        import az_incy
+        import az_share
+        fixture, grant, handle, token, binding, link = self.proxy_fixture()
+        key = fixture.key
 
         def mode(value):
             revision = grant.call("show")["connections"]["revision"]
@@ -616,6 +699,11 @@ class ClientPortal(unittest.TestCase):
         self.assertIsNone(resolve(az_incy.token(issued)))
         self.assertIsNone(resolve(issued["items"][0]["file"]))
         self.assertEqual(grant.call("options")["summary"], [az_share.PROXY_LABEL])
+        pending = self.root / "etc/antizapret-vless/pending.json"
+        pending.touch()
+        self.assertEqual(json.loads(resolve()[1]), page)
+        self.assertEqual(self.tg(71, "card", handle)["mtproxy"], card["mtproxy"])
+        pending.unlink()
         for hide, restore in (("disable", "enable"), ("card-off", "card-on")):
             fixture.apply(hide, binding)
             self.assertIsNone(resolve())

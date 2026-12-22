@@ -403,6 +403,29 @@ def vless_mode(page, issued, disabled):
     return "both" if len(modes) == 2 else next(iter(modes))
 
 
+def proxy_only_ready(root, group, profiles, issues):
+    """Under the registry lock, distinguish a narrowed VLESS feed from a broken export."""
+    grant = group["share"]
+    pages = None
+    for row in profiles:
+        disabled = registry.disabled_modes(group, row)
+        if set(registry.profile_modes(row)).issubset(disabled):
+            continue
+        if row["source"] != "vless" or not disabled or not allowed(row, issues):
+            return False
+        # A combined grant may still advertise the mode just turned off.
+        # Verify the original scope and digest, but never export that bundle.
+        item, = (i for i in grant["items"] if i["ref"] == row["ref"] and i["fmt"] == "vless")
+        if item["mode"] != "both":
+            return False
+        if pages is None:
+            _, _, pages = settings(root, bool(grant.get("standalone")))
+        digest, page, _ = source(root, row, "vless", "both", pages)
+        if digest != item["digest"] or vless_mode(page, "both", ()) not in ("both", *disabled):
+            return False
+    return True
+
+
 def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=None, vl_apps=None, catalog=None):
     result = {}
     for row in card["profiles"]:
@@ -1142,6 +1165,7 @@ def account_summary(root, group, inventory=None):
 def resolve(root, token, standalone=False, *, groups=None, inventory=None):
     """Only an exact random capability can select a grant. Never accept a path."""
     require(re.fullmatch("[0-9a-f]{64}", token))
+    retry = groups is None and inventory is None
     if groups is None:
         groups = registry.load(root / registry.STORE)
     for key, group in groups.items():
@@ -1306,11 +1330,15 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 incy.add(snapshot, row, bundle, mode, content, allow_awg=allow_incy)
             except ERRORS:
                 continue
-        if landing and not bundles and not subscription and grant.get("follows_card") is True:
-            # The proxy is a separate card grant. Never return it on a download
-            # or subscription URL, even when the last VPN mode was turned off.
-            proxy = _page_proxy(root, key, token, None)
-            if proxy and proxy.get("name"):
+        proxy = None
+        client = " / ".join(dict.fromkeys(names)) if bundles else None
+        if landing and not subscription and (bundles or grant.get("follows_card") is True):
+            try:
+                proxy = _page_proxy(root, key, token, client, retry=retry)
+            except _RefreshPage:
+                # Discard all pre-edit bundles, including files and newly revoked modes.
+                return resolve(root, token, standalone, groups=registry.load(root / registry.STORE))
+            if not bundles and proxy and proxy.get("name"):
                 page = dict(title=title, client=proxy["name"], bundles=[], mtproxy=dict(proxy, only=True),
                             account=account_summary(root, group, inventory))
                 return "", json.dumps(page).encode()
@@ -1320,9 +1348,9 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                     return None
                 account = account_summary(root, group, inventory)
                 return "incy", json.dumps(incy.response(snapshot, account)).encode()
-            page = dict(title=title, client=" / ".join(dict.fromkeys(names)), bundles=bundles,
+            page = dict(title=title, client=client, bundles=bundles,
                         account=account_summary(root, group, inventory))
-            if proxy := _page_proxy(root, key, token, page["client"]):
+            if proxy:
                 page["mtproxy"] = proxy
             if incy and incy.awg:
                 page["incy"] = az_incy.token(grant)
@@ -1334,12 +1362,20 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
     return None
 
 
-def _page_proxy(root: Path, key: str, token: str, name: str | None) -> dict[str, str] | None:
+class _RefreshPage(Exception):
+    """The registry writer finished. Re-read the grant once before responding."""
+
+
+def _page_proxy(root: Path, key: str, token: str, name: str | None, *, retry: bool = False) -> dict[str, str] | None:
     # The public template and optional helpers may be upgraded separately.
     try:
         if (root / "var/lib/az-hub/components/mt-users.json").is_file():
             import az_mt_delivery
-            return az_mt_delivery.page(root, key, token, name)
-    except (ImportError, OSError, AttributeError):
+            try:
+                return az_mt_delivery.page(root, key, token, name)
+            except BlockingIOError:
+                if retry and az_mt_delivery.wait_registry(root):
+                    raise _RefreshPage from None
+    except (ImportError, OSError, AttributeError, ValueError):
         return None
     return None
