@@ -28,11 +28,15 @@ from az_registry_inventory import fingerprint
 
 Payload = dict[str, Any]
 Permit = Callable[[], None]
-COMMANDS = {"create", "bind", "unbind", "enable", "disable", "delete"} | delivery.COMMANDS
+POLICY = {"policy-on", "policy-off"}
+COMMANDS = {"create", "bind", "unbind", "enable", "disable", "delete"} | delivery.COMMANDS | POLICY
 NEED = "Сначала подключите MTProxyL в разделе «Компоненты»."
 REOPEN = "Карточка или привязка изменились. Откройте MTProxyL заново."
 EXTERNAL = "Существующий пользователь. Управление доступом остаётся в MTProxyL."
 SEPARATE = "Срок и квота VPN не ограничивают работу уже выданной ссылки на прокси."
+FOLLOWS = ("Пауза карточки, истечение срока или блокировка по квоте приостановят прокси после "
+           "отключения клиента. Когда доступ вернётся, автоматически снимется только эта пауза. "
+           "Трафик прокси не входит в квоту VPN.")
 
 
 def available(root: Path) -> bool:
@@ -79,6 +83,7 @@ def _unbind(bindings: store.Rows, name: str) -> None:
     if bindings[name]["owned"]:
         bindings[name]["client"] = ""
         bindings[name].pop("grants", None)
+        bindings[name].pop("policy", None)
     else:
         del bindings[name]
 
@@ -118,6 +123,7 @@ class State:
     rows: dict[str, store.Record]
     bindings: store.Rows
     online: store.Rows
+    hints: frozenset[str] = frozenset()
 
     @property
     def name(self) -> str:
@@ -153,7 +159,9 @@ class State:
             lines.append("Пользователь MTProxyL не привязан.")
             if allowed:
                 actions.append("create")
-                choices = [dict(id=i, name=n) for i, n in self.options().items()]
+                for i, n in self.options().items():
+                    match = store.reference(self.card["client_id"], n, self.rows[n].identity) in self.hints
+                    choices.append(dict(id=i, name=n + (" · совпадает с архивом" if match else "")))
                 if choices:
                     actions.append("bind")
         elif not row or current["identity"] != row.identity:
@@ -189,6 +197,16 @@ class State:
                 if allowed and row.enabled:
                     actions.append("card-on")
             actions.append("unbind")
+            if current.get("policy"):
+                actions.append("policy-off")
+                if current["policy"]["state"] == "held":
+                    lines.append("Пауза по правилам карточки.")
+                elif not row.enabled:
+                    lines.append("Ручная пауза. Автоматического возобновления не будет.")
+                elif cards.closed(self.card):
+                    lines.append("Пауза ожидает сверки. Пока ссылка работает.")
+            elif current["owned"] and row.plain() and row.enabled and allowed and len(self.online) > 1:
+                actions.append("policy-on")
             if not current["owned"] or not row.plain():
                 lines.append(EXTERNAL)
             elif connections:
@@ -203,7 +221,7 @@ class State:
                 actions.append("delete")
         if not allowed:
             lines.append("Выдача закрыта. Проверьте доступ и профили карточки.")
-        lines.extend(("", SEPARATE))
+        lines.extend(("", FOLLOWS if current.get("policy") else SEPARATE))
         if note:
             lines.extend(("", note))
         return dict(text="\n".join(lines), binding=current.get("id", ""), actions=actions,
@@ -230,7 +248,9 @@ class State:
         text = {
             "create": "Создать отдельного пользователя со своим ключом и привязать к карточке?",
             "bind": f"Привязать {name}? {access}",
-            "unbind": f"Отвязать {name}? Доступ к прокси и прежняя ссылка сохранятся.",
+            "unbind": f"Отвязать {name}? Состояние прокси сохранится. Автоматическое управление прекратится.",
+            "policy-on": f"Применять правила карточки к прокси {name}?",
+            "policy-off": f"Отключить правила карточки для {name}? Текущее состояние прокси сохранится.",
             "enable": f"Возобновить доступ {name} по прежней ссылке?",
             "disable": f"Приостановить доступ {name}? Для возобновления сохранится тот же ключ.",
             "delete": f"Удалить {name} из MTProxyL? Ссылка этого пользователя перестанет работать. Отменить удаление нельзя.",
@@ -254,7 +274,9 @@ class State:
         digest = fingerprint("mt-card-v1", command, user, self.card["id"], self.card["client_id"],
                              self.card["revision"], self.info.invocation, self.files, self.card["_targets"],
                              self.card["_follows"], host, self.online.get(name, {}).get("link", ""))
-        return dict(text=self.card["name"] + "\n" + text + "\n" + SEPARATE, digest=digest)
+        follows = (command == "policy-on" or (bool(self.bindings.get(name, {}).get("policy"))
+                   and command not in ("policy-off", "unbind", "delete")))
+        return dict(text=self.card["name"] + "\n" + text + "\n" + (FOLLOWS if follows else SEPARATE), digest=digest)
 
     def recheck(self, root: Path, authorize: Permit) -> None:
         card = _card(root, self.card["id"])
@@ -262,7 +284,8 @@ class State:
             raise Refused(REOPEN)
         authorize()
 
-    def apply(self, root: Path, command: str, user: str, digest: str, authorize: Permit) -> Payload:
+    def apply(self, root: Path, command: str, user: str, digest: str, authorize: Permit,
+              *, automatic: bool = False) -> Payload:
         if self.preview(command, user)["digest"] != digest:
             raise Refused(REOPEN)
         name = self.select(command, user)
@@ -275,8 +298,12 @@ class State:
             name, named = label or "az_" + secrets.token_hex(8), bool(label)
             if name in self.bindings or name in self.rows:
                 raise Refused(REOPEN)
-        if command in ("bind", "unbind") or command in delivery.COMMANDS:
-            if command in delivery.COMMANDS:
+        if command in ("bind", "unbind") or command in delivery.COMMANDS | POLICY:
+            if command == "policy-on":
+                self.bindings[name]["policy"] = dict(card=self.card["id"], state="follow")
+            elif command == "policy-off":
+                self.bindings[name].pop("policy")
+            elif command in delivery.COMMANDS:
                 delivery.change(self.bindings[name], command, self.card["_targets"],
                                 self.online.get(name, {}).get("link", ""))
             elif command == "bind":
@@ -294,13 +321,23 @@ class State:
             self.recheck(root, authorize)
             check_files(root, self.info, self.files)
             authorize()
-            store.replace(root / store.BINDINGS, json.dumps(self.bindings, sort_keys=True))
+            saved, policies = store.serialize(self.bindings)
+            if command in POLICY:
+                store.replace(root / store.POLICIES, policies)
+            else:
+                # Unbind invalidates the consent pin. Never change two files without the vendor journal.
+                store.replace(root / store.BINDINGS, saved)
         else:
             expected = None
             db, raw = store.edit(db, raw, name, command, named=named)
             self.rows = store.parse(db, tomllib.loads(raw))
             if command == "delete":
                 del self.bindings[name]
+            elif command in ("disable", "enable") and "policy" in self.bindings[name]:
+                # Persist the reason in the same journal as the user switch.
+                # Never release a manual pause on the next timer tick.
+                self.bindings[name]["policy"]["state"] = ("follow" if command == "enable" else
+                                                          "held" if automatic else "manual")
             elif command == "create":
                 self.bindings[name] = dict(client=self.card["client_id"], identity=self.rows[name].identity,
                                            owned=True, id=secrets.token_hex(8))
@@ -313,9 +350,11 @@ class State:
                     expected = name, link
             self.recheck(root, authorize)
             self.online = store.commit(root, self.info, self.files, db, raw, self.bindings, authorize,
-                                       lambda: self.recheck(root, authorize), expected_link=expected)
+                                       lambda: self.recheck(root, authorize), existing=self.online, expected_link=expected)
         if command in delivery.COMMANDS:
             return self.view("Прокси добавлен в доступ клиента." if command == "card-on" else "Прокси скрыт.")
+        if command in POLICY:
+            return self.view("Правила карточки включены." if command == "policy-on" else "Правила карточки отключены.")
         return self.view({"create":"Пользователь создан.", "bind":"Пользователь привязан.",
                           "unbind":"Привязка снята. Доступ не менялся.", "delete":"Пользователь удалён.",
                           "enable":"Ссылка снова действует.", "disable":"Доступ приостановлен."}[command])
@@ -323,7 +362,7 @@ class State:
 
 def check_files(root: Path, info: proxy.Snapshot, files: list[str | None]) -> None:
     if (proxy._check(root, confirming=True) != (info, info.revision)
-            or [store.read(root, p) for p in store.FILES] != files):
+            or [store.read(root, p) for p in store.paths_for(info)] != files):
         raise Refused(store.DRIFT)
 
 
@@ -332,15 +371,22 @@ def snapshot(root: Path, key: str) -> State:
     info, saved = proxy._check(root)
     if not saved or info.revision != saved:
         raise Refused(store.DRIFT)
-    files = [store.read(root, p) for p in store.FILES]
+    files = [store.read(root, p) for p in store.paths_for(info)]
     config = tomllib.loads(files[1] or "")
     rows = store.parse(files[0] or "", config)
-    links = store.bindings(files[2])
+    links = store.with_policy(files[2], files[4])
     if not engine.applied(root, info, config):
         raise Refused("Telemt ещё не применил настройки. Обновите статус.")
     online = engine.users(root, info, config)
     check_files(root, info, files)
-    return State(card, info, files, rows, links, online)
+    state = State(card, info, files, rows, links, online)
+    if not state.name:
+        try:
+            state.hints = store.references(root / store.HINTS)
+        except (OSError, ValueError, RecursionError):
+            # A damaged optional hint must not disable manual administration.
+            state.hints = frozenset()
+    return state
 
 
 def perform(root: Path, key: str, command: str, user: str, authorize: Permit,
@@ -419,7 +465,7 @@ def detach(root: Path) -> None:
         info, saved = proxy._check(root)
         if info.revision != saved:
             raise Refused(store.DRIFT)
-        files = [store.read(root, p) for p in store.FILES]
+        files = [store.read(root, p) for p in store.paths_for(info)]
         bindings = store.bindings(files[2])
         missing = _missing(root, bindings)
     if not missing:

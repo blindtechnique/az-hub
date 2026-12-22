@@ -760,6 +760,30 @@ class MTProxyL(unittest.IsolatedAsyncioTestCase):
     plan = target + ":plan"
     ticket = "ab" * 32
 
+    async def test_selfmask_theme_preview_apply_and_return(self):
+        site = self.target + ":site"
+        self.exchange.return_value = dict(text="Docker", state="managed", can_adopt=False)
+        self.assertIn(site, (await self.click(self.target)).values())
+        self.exchange.return_value = dict(text="Selfmask", choices=[dict(theme="home-stars", title="Звёзды", selected=True)])
+        buttons = await self.click(site)
+        self.assertEqual(buttons["⬅️ Назад"], self.target)
+        self.assertEqual(buttons["✓ Звёзды"], site + ":home-stars")
+        self.exchange.return_value = dict(text="Снимок", confirm=self.ticket)
+        plan = await self.click(buttons["✓ Звёзды"])
+        self.assertEqual(plan["Отмена"], site)
+        self.assertFalse(await self.click(plan["Подготовить"], 43))
+        self.assertLessEqual(len(plan["Подготовить"].encode()), 64)
+        self.exchange.return_value = dict(text="Файлы /test", path="/test")
+        done = await self.click(plan["Подготовить"])
+        self.assertIn("<code>/test</code>", self.text)
+        self.assertEqual(done["⬅️ Назад"], site)
+        self.assertEqual(self.exchange.call_args.args[1], dict(op="mt_selfmask", actor=42,
+                         theme="home-stars", confirm=self.ticket))
+        self.exchange.reset_mock()
+        await self.click(plan["Подготовить"])
+        self.exchange.assert_not_called()
+        self.assertIn("устарело", self.text)
+
     def setUp(self):
         self.features = dict(standalone=False, awg2=False, third_version="", parallel31=False, vless=False,
                              hub=True, page=False, page_configured=False, home=False, wireguard=False, openvpn=False,
@@ -824,7 +848,8 @@ class MTProxyL(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Прокси &amp; Telegram", self.text)
             self.assertEqual(self.plan in buttons.values(), allowed)
             self.assertEqual(buttons["⬅️ Назад"], "component:list")
-            self.assertEqual(buttons["🔄 Обновить"], self.target)
+            self.assertEqual(buttons["🔄 Обновить статус"], self.target)
+            self.assertFalse(any("Установить" in label for label in buttons))
         self.assertEqual(buttons["Подключить к AZ Hub"], self.plan)
         action = await self.preview()
         self.assertEqual(self.exchange.call_args.args[1], dict(actor=42, op="adopt_mtproxyl", confirm=""))
@@ -883,7 +908,7 @@ class MTProxyL(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Изменился &lt;порт&gt;", self.text)
         self.exchange.side_effect = OSError("private")
         with patch.object(bot.bot_components, "call_installer") as local:
-            self.assertEqual((await self.click(self.target))["🔄 Обновить"], self.target)
+            self.assertEqual((await self.click(self.target))["🔄 Обновить статус"], self.target)
             self.assertNotIn("private", self.text)
             local.assert_not_called()
 

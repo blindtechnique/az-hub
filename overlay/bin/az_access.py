@@ -560,6 +560,11 @@ def scheduled_sync(root, sync_speed):
         warnings = sync_speed(root)
         if warnings:
             result = dict(result, speed_warnings=warnings)
+        if (root / "var/lib/az-hub/components/mt-policies.json").is_file():
+            import az_mt_policy
+            notices = az_mt_policy.sync(root, allow_resume=not (result.get("errors") or result.get("pending") or warnings))
+            if notices:
+                result = dict(result, mt_warnings=notices)
         if not (result.get("errors") or warnings) or not os.getenv("INVOCATION_ID"):
             return result
         if attempt == 10 or time.monotonic() + 2 >= deadline:
@@ -839,6 +844,9 @@ def prune(root, remove=remove_one):
                 group = groups.get(key,{})
                 if not due(group,time.time()):
                     continue
+                from az_registry_store import check_proxy_detach
+                from az_identity import client_id
+                check_proxy_detach(root, key, client_id(key, group), pruning=True)
                 jobs = removal_jobs(group,registry.inspect(root))
                 if any(svc in ("vanilla","ovpn") for svc,_ in jobs):
                     lock(root/"run/antizapret-client.lock")

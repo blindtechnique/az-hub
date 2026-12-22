@@ -96,6 +96,14 @@ class ProxyCard(unittest.TestCase):
                                      PLAN["text"] + "\n\nПодтверждение действует 2 минуты.")
                     self.assertEqual(choose.call_args_list[step].kwargs["default"], 0)
 
+    def test_policy_switch_confirm_and_return(self):
+        self.backend.side_effect = [view("policy-on"), PLAN, view("policy-off")]
+        with patch.object(ui, "choose", side_effect=[1, 0]) as choose, patch.object(ui, "approve", return_value=True):
+            cards.mtproxyl(self.root, self.card)
+        self.assertEqual([c.args[1][0] for c in choose.call_args_list],
+                         ["Срок и блокировки карточки · выкл.", "Срок и блокировки карточки · вкл."])
+        self.assertEqual(self.backend.call_args.args[2:], ("policy-on", BINDING, TICKET))
+
     def test_sharing_switch_shows_current_state_and_confirms_target(self):
         self.backend.side_effect = [view("card-on"), PLAN, view("card-off"), PLAN, view("card-on")]
         with patch.object(ui, "choose", side_effect=[1, 1, 0]) as choose, \

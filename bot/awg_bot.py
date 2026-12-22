@@ -384,13 +384,13 @@ async def component_call(op, **params):
         actor = bot_admins.request_actor()
         if not actor or not manager(actor):
             raise registry_reader.Restricted()
-        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_user")
+        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user")
                 or (op == "appearance" and params.get("key") == "public")):
             result = await asyncio.to_thread(registry_reader.component, actor, op, **params)
             if bot_admins.request_actor() != actor or not manager(actor):
                 raise registry_reader.Restricted()
             if (op == "start" or (op == "status" and result["state"] in ("ok", "error"))
-                    or (op in ("adopt_mtproxyl", "mt_user") and params.get("confirm"))):
+                    or (op in ("adopt_mtproxyl", "mt_selfmask", "mt_user") and params.get("confirm"))):
                 bot_jobs.invalidate_reads()
             return result
         if op not in ("appearance", "icon"):
@@ -402,7 +402,7 @@ async def component_call(op, **params):
         if not manager(actor):
             raise registry_reader.Restricted()
         return result
-    if op in ("mtproxyl", "adopt_mtproxyl", "mt_user"):
+    if op in ("mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user"):
         raise registry_reader.Restricted()
     return await bot_components.call_installer(component_bundle(), op, **params)
 

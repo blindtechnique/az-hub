@@ -150,6 +150,9 @@ def check(root: Path, op: str, key: str, name: str, svc: str) -> tuple[str, list
         for owner, _ in rows:
             group = groups.get(owner, {})
             require(not group.get("deleting"))
+            if all(p["ref"] in removed for p in view[owner]["profiles"]):
+                from az_registry_store import check_proxy_detach
+                check_proxy_detach(root, owner, view[owner]["client_id"])
             if group.get("devices"):
                 # Always leave a non-device profile to anchor the card.
                 bound = {ref for dev in group["devices"].values() for ref in dev["refs"]}

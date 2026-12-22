@@ -129,6 +129,16 @@ class Card(unittest.IsolatedAsyncioTestCase):
         self.message.answer.assert_not_awaited()
         self.message.answer_photo.assert_not_awaited()
 
+    async def test_policy_switch_confirm_and_return(self):
+        self.exchange.return_value = view("link", "policy-on")
+        rows = await self.click(SCREEN)
+        apply = await self.preview(rows["⬜ Срок и блокировки карточки"], "policy-on")
+        self.exchange.return_value = view("link", "policy-off")
+        rows = await self.click(apply)
+        self.request("policy-on", USER, TICKET)
+        self.assertIn("✅ Срок и блокировки карточки", rows)
+        self.assertEqual(rows["⬅️ Назад"], "hub:card:" + KEY)
+
     async def test_shared_card_switch_cancel_and_return(self):
         self.exchange.return_value = view("link", "card-on")
         rows = await self.click(SCREEN)

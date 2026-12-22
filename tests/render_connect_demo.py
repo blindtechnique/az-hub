@@ -75,7 +75,7 @@ fixture = r"""
  // New snapshots list only the representations actually available by this URL.
  const grants=new Set(catalogue||awg31==='full'?['amnezia','awg','incy']:
    awg31==='limited'?['amnezia']:awg31.split(',').filter(id=>['amnezia','awg','incy'].includes(id)))
- const vless=input.get('vless')!=='0'||!grants.size
+ const vless=input.get('vless')!=='0'||(!grants.size&&input.get('mt')!=='1')
  const bundles=vless?[{label:'VLESS',choices,combined,files,amneziaFiles,amneziaKeys}]:[]
  // Mirror the production grants. Router files need their own download tokens.
  const standard={mikrotik:ticket(2),'mikrotik-routes':ticket(3),openwrt:ticket(4),tplink:ticket(5)}
@@ -119,7 +119,7 @@ fixture = r"""
  const incy=versions.length&&grants.has('incy')
  return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
-  mtproxy:input.size&&input.get('mt')!=='1'?null:{name:'Anna',link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
+  mtproxy:input.size&&input.get('mt')!=='1'?null:{name:'Anna',only:!bundles.length,link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
   account:{limit:input.get('quota')==='0'?0:num('quota',38,10000,100)*1024**3,used:38*1024**3,
     until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*num('days',1,36500,30)}}
  })()
@@ -140,7 +140,7 @@ fixture = r"""
  const fetch=async url=>({ok:true,text:async()=>demoKeys.get(url)||'AZ Hub · DEMO · '+el('bundle').value+' · '+el('variant').value})
 """
 banner = """<aside class="sample"><div><a href="index.html">← AZ Hub</a>
-<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.6.0 alpha</b></div>
+<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.7.0 alpha</b></div>
 Ссылки, ключи и QR учебные. Файлы и приложения не открываются.</aside>
 <div id="demoNotice" role="status" hidden></div>
 <main>"""

@@ -139,7 +139,13 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         self.assertTrue(runtime.matches(template, unit.replace(str(self.dest), "/opt/antizapret-awg")))
         isolated = "InaccessiblePaths=-/opt/mtproxyl\n"
         self.assertIn(isolated, unit)
-        old = unit.replace(str(self.dest), "/opt/antizapret-awg").replace(isolated, "")
+        socket_guard = "InaccessiblePaths=-/run/docker.sock\n"
+        self.assertIn(socket_guard, unit)
+        current = unit.replace(str(self.dest), "/opt/antizapret-awg")
+        self.assertFalse(runtime.matches(template, current.replace(isolated, "")))
+        previous = current.replace(socket_guard, "")
+        self.assertTrue(runtime.matches(template, previous))
+        old = previous.replace(isolated, "")
         self.assertTrue(runtime.matches(template, old))
         self.assertFalse(runtime.matches(template, old.replace("User=az-hub-bot", "User=root")))
         self.assertIn(b"touch /run/az-hub-components.lock", deployed[self.units / "az-hub-components.socket"])
@@ -163,7 +169,9 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             for name in ("az_connections.py", "az_console_connections.py"):
                 self.assertIn(self.dest / name, targets)
                 self.assertNotIn(name, {path.name for path in frontend})
-            for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py", "az_mt_users.py"):
+            for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
+                         "az_mt_users.py", "az_mt_policy.py", "az_mt_docker.py", "az_mt_selfmask.py",
+                         "az_mt_status.py"):
                 self.assertIn(self.dest / name, targets)
                 self.assertIn((self.dest / name, (ROOT / "overlay/bin" / name).read_bytes(), 0o755), self.edits)
                 self.assertNotIn(name, {path.name for path in frontend})

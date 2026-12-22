@@ -95,6 +95,8 @@ class Adoption(unittest.TestCase):
         self.assertEqual(root, self.root)
         if cmd == "/usr/bin/systemctl":
             self.assertEqual(args[0], "show")
+            if args[1] == "--property=Id,LoadState,ActiveState":
+                return "\n".join(f"Id={unit}\nLoadState=not-found\nActiveState=inactive\n" for unit in args[2:])
             self.assertEqual(args[-1], self.unit.name)
             return "".join(f"{key}={value}\n" for key, value in self.show.items())
         self.assertEqual((cmd, *args), ("/usr/bin/ss", "-Hltn", "--cgroup", "sport = :4443"))
@@ -172,6 +174,71 @@ class Adoption(unittest.TestCase):
             with patch("builtins.input", return_value="ПРИНЯТЬ"):
                 cli("adopt")
         self.assertEqual(proxy.status(self.root)["state"], "managed")
+
+    def test_random_service_and_missing_or_new_version_labels(self):
+        (self.base / "version").unlink()
+        (self.base / "engine/.version").unlink()
+        self.assertEqual(proxy.status(self.root)["state"], "external")
+        self.put(self.base / "version", "v2.10.0-rc.7")
+        self.put(self.base / "engine/.version", "build-" + SECRET)
+        data = self.call(42)
+        self.assertEqual(data["state"], "external")
+        self.assertIn("2.10.0-rc.7", data["text"])
+        self.assertIn("coreguardd", data["text"])
+        self.no_private(data)
+        proxy.adopt(self.root, proxy.plan(self.root)[1])
+        self.assertEqual(proxy.status(self.root)["state"], "managed")
+
+    def test_port_specific_addons_and_shared_component_view(self):
+        state = {"mtproxyl-zapret2.service":"active", "mtproxyl-syn-limit.service":"inactive"}
+        self.put(self.base / "nft-rules.conf",
+                 "ZAPRET2_PORT='8543'\nZAPRET2_PROFILE='v3.1'\nZAPRET2_SERVICE_ENABLED='true'\n"
+                 "NFT_MODE='smart'\nNFT_ENABLED='true'\nNFT_PORT='8543'\nNFT_EXTRA_COUNT='1'\n"
+                 "NFT_EXTRA_1_PORT='4443'\nIOS_FIX_ENABLED='true'\nMEKO_OPT_APPLIED='true'\n"
+                 "NFT_SERVER_IP='private.test'\n")
+        with patch("az_mt_status._units", return_value=state):
+            current = proxy.status(self.root)
+            self.assertIn("другого порта", current["text"])
+            self.assertNotIn("v3.1", current["text"])
+            self.assertIn("SYN-лимитер · включён в настройках · служба не работает · Smart", current["text"])
+            self.assertIn("iOS v1, MEKO", current["text"])
+            with (self.base / "nft-rules.conf").open("a") as out:
+                out.write("ZAPRET2_EXTRA_PORTS='4400-4450,8443'\n")
+            state["mtproxyl-syn-limit.service"] = "active"
+            current = proxy.status(self.root)
+            self.assertIn("Zapret2 · служба активна · v3.1", current["text"])
+            self.assertIn("SYN-лимитер · служба активна · Smart", current["text"])
+            self.assertEqual(self.call(42),current)
+            self.no_private(current)
+            self.put(self.root / "etc/mtproxyl-zapret2/instances/4443/profile","v6\n")
+            state["mtproxyl-zapret2@4443.service"] = "active"
+            self.assertIn("Zapret2 · служба активна · v6", self.call(42)["text"])
+            self.assertNotIn("v3.1", proxy.status(self.root)["text"])
+
+    def test_optional_details_are_read_only_and_isolated_from_admission(self):
+        proxy.adopt(self.root, proxy.plan(self.root)[1])
+        before = self.marker.read_bytes()
+        sentinel = self.root / "never"
+        nft = self.base / "nft-rules.conf"
+        self.put(nft, f"ZAPRET2_PROFILE='$(touch {sentinel})'\n")
+        self.assertIn("Zapret2 · не удалось проверить", self.call(42)["text"])
+        self.assertFalse(sentinel.exists())
+        nft.unlink()
+        nft.symlink_to(self.base / "settings.conf")
+        current = proxy.status(self.root)
+        self.assertEqual(current["state"], "managed")
+        self.no_private(current)
+        self.assertIn("не удалось проверить", current["text"])
+        self.assertEqual(self.marker.read_bytes(), before)
+
+    def test_selfmask_certificate_mode_is_a_setting_not_a_live_tls_verdict(self):
+        self.put(self.base / "selfmask-manager.conf", "SELFMASK_ENABLED='true'\n"
+                 "SELFMASK_CERT_MODE='selfsigned'\nSELFMASK_DOMAIN='private.test'\n")
+        data = self.call(42)
+        self.assertIn("Selfmask · включён", data["text"])
+        self.assertIn("самоподписанный", data["text"])
+        self.assertNotIn("PQ TLS", data["text"])
+        self.no_private(data)
 
     def test_no_write_on_pending_update_or_change_during_probe(self):
         stamp = proxy.plan(self.root)[1]

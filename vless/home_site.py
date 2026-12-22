@@ -186,6 +186,22 @@ def render(content):
 MARK = b"\n<!-- static-guide -->\n"
 
 
+def portable(content: bytes) -> dict[str, bytes]:
+    """Public files for a standalone site with no AZ Hub nginx routes."""
+    parts = render(content)
+    site = {"index.html": content, "404.html": parts.pop("public-404.html"),
+            "favicon.svg": parts.pop("public-icon.svg")}
+    for source, article in parts.items():
+        slug = source.removeprefix("public-").removesuffix(".html")
+        if slug not in STORIES:
+            raise ValueError("Проверьте статьи заглушки.")
+        site[f"read/{slug}.html"] = article
+    for name, body in site.items():
+        if name.endswith(".html"):
+            site[name] = re.sub(rb'href="/read/([a-z-]+)"', rb'href="/read/\1.html"', body)
+    return site
+
+
 def changes(home, content):
     """Prepare a bounded set of changes. Never expand a filename from a request."""
     pages = render(content) if content else {}

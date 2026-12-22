@@ -100,7 +100,7 @@ def _verified(root: Path, name: str, binding: Payload, grant: Payload) -> tuple[
     info = proxy._inspect(root)
     if info.revision != proxy._previous(root):
         raise Refused(store.DRIFT)
-    config = tomllib.loads(store.read(root, proxy.CONFIG) or "")
+    config = tomllib.loads(store.read(root, info.config) or "")
     db = store.read(root, store.DB) or ""
     row = store.parse(db, config)[name]
     if row.identity != binding["identity"]:

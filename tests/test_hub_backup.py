@@ -612,6 +612,34 @@ class Cases(unittest.TestCase):
         self.assertTrue(encrypted.read_bytes().startswith(backup.awg.MAGIC))
         self.assertFalse(self.file.exists())
 
+    def test_encrypted_proxy_hints_never_import_rights_keys_or_change_external_install(self):
+        import az_mt_store as mt
+        self.page(self.a)
+        self.page(self.b)
+        source = self.a.root / mt.BINDINGS
+        source.parent.mkdir(parents=True)
+        client = "017f5877-105f-4835-9773-f50eae704ac8"
+        row = dict(id="1"*16, client=client, identity="2"*64, owned=True, named=True)
+        mt.replace(source, json.dumps(dict(alice=row)))
+        vendor = self.b.root / mt.DB
+        vendor.parent.mkdir(parents=True)
+        vendor.write_text("external-only")
+        target = self.b.root / mt.HINTS
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.file = self.cli(self.a, "backup", self.file, "--encrypt")
+        self.assertTrue(self.file.read_bytes().startswith(backup.awg.MAGIC))
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.migrate()
+        self.assertFalse(target.exists())
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertEqual(mt.references(target), {mt.reference(client, "alice", row["identity"])})
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.b.root / mt.BINDINGS).exists())
+        self.assertFalse((self.b.root / mt.POLICIES).exists())
+        self.assertFalse((self.b.root / mt.proxy.MARKER).exists())
+        self.assertEqual(vendor.read_text(), "external-only")
+
     def test_encrypted_restore_across_layouts_preserves_ledger_key_and_version(self):
         f = self.awg()
         code = self.a.dest

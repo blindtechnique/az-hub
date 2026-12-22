@@ -307,8 +307,8 @@ def main(argv, root=Path("/")):
     options.add_argument("--base-update", choices=("adopt", "plan", "apply", "status", "recover"),
                          help="Обновление AntiZapret с резервной копией и восстановлением")
     options.add_argument("--check-base-update", action="store_true", help="Проверить код AntiZapret без установки")
-    options.add_argument("--mtproxyl", choices=("status", "plan", "adopt", "recover", "detach"),
-                         help="MTProxyL · состояние, подключение, откат или снятие потерянной привязки")
+    options.add_argument("--mtproxyl", choices=("status", "plan", "adopt", "recover", "detach", "selfmask"),
+                         help="MTProxyL · состояние, подключение, Selfmask, откат или снятие потерянной привязки")
     options.add_argument("--approval", help="Подтверждения Telegram · on | off | status | номер запроса | "
                          "категория:on или :off (roles, restore, hub, base, components)")
     options.add_argument("--audit", action="store_true", help="Журнал действий администраторов, UTC")

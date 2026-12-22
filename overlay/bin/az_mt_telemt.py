@@ -15,6 +15,7 @@ _API = "Не удалось проверить локальный API Telemt. П
 _STALE = "Список пользователей Telemt ещё не совпадает с настройками. Обновите карточку."
 _LINK = "Не удалось проверить ссылку Telemt. Проверьте публичный адрес, порт и домен."
 _LIMIT = 4 * 1024 * 1024
+_ACCESS = "/v1/config/state?sections=access"
 _ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,
            http.client.HTTPException, subprocess.SubprocessError)
 
@@ -30,6 +31,10 @@ def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+class _NoState(proxy.Refused):
+    """Only an explicit 404 for the access-state route allows the alternate checks."""
+
+
 def _request(root: Path, info: proxy.Snapshot, config: dict[str, Any], path: str) -> dict[str, Any]:
     # No credentials, environment proxies, DNS lookup of a supplied hostname or redirects.
     api = config["server"]["api"]
@@ -43,7 +48,7 @@ def _request(root: Path, info: proxy.Snapshot, config: dict[str, Any], path: str
     def check() -> None:
         _require(proxy._runtime(root, info.service, info.port) == info.invocation)
         sockets = proxy._query(root, "/usr/bin/ss", "-Hltn", "--cgroup", f"sport = :{port}").splitlines()
-        group = f"cgroup:/system.slice/{info.service}.service"
+        group = "cgroup:" + info.group
         _require(len(sockets) == 1 and sockets[0].split()[3:4] == [listen] and group in sockets[0].split())
 
     check()
@@ -52,6 +57,9 @@ def _request(root: Path, info: proxy.Snapshot, config: dict[str, Any], path: str
     try:
         conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
         with conn.getresponse() as response:
+            if path == _ACCESS and response.status == 404:
+                check()
+                raise _NoState(_API)
             _require(response.status == 200 and response.headers.get_content_type() == "application/json")
             raw = response.read(_LIMIT + 1)
             _require(len(raw) <= _LIMIT)
@@ -63,23 +71,43 @@ def _request(root: Path, info: proxy.Snapshot, config: dict[str, Any], path: str
     return result
 
 
+def _config_path(info: proxy.Snapshot) -> str:
+    return proxy.DOCKER_TARGET if info.service == proxy.DOCKER else "/" + str(info.config)
+
+
+def _manifest(info: proxy.Snapshot, raw: bytes) -> str:
+    digest = hashlib.sha256(b"telemt-config-manifest-v1\0")
+    for value in (_config_path(info).encode(), raw):
+        digest.update(len(value).to_bytes(8, "little"))
+        digest.update(value)
+    return digest.hexdigest()
+
+
 def applied(root: Path, info: proxy.Snapshot, config: dict[str, Any]) -> bool:
     """Wait for the access section to be published, including deletions absent from /v1/users."""
     try:
-        result = _request(root, info, config, "/v1/config/state?sections=access")
+        raw = proxy._read(root / info.config)
+        revision = _manifest(info, raw)
+        same_config = tomllib.loads(raw.decode()) == config
+        try:
+            result = _request(root, info, config, _ACCESS)
+        except _NoState:
+            # /users can reflect the file before a reload. Match the live
+            # count AND every runtime name, including on pause and deletion.
+            system = _request(root, info, config, "/v1/system/info")
+            runtime = _request(root, info, config, "/v1/stats/summary")
+            count = runtime["data"]["configured_users"]
+            return bool(same_config and system["data"]["config_path"] == _config_path(info)
+                        and system["data"]["config_hash"] == system["revision"] == runtime["revision"] == revision
+                        and type(count) is int and count == len(config["access"]["users"])
+                        and users(root, info, config, revision=revision)
+                        and proxy._read(root / info.config) == raw)
         data = result["data"]
-        # Telemt 3.5.17 config/observation.rs, source_revision for the manager's
-        # single-file config. A runtime_match token alone does not attest publication.
-        raw = proxy._read(root / proxy.CONFIG)
-        digest = hashlib.sha256(b"telemt-config-manifest-v1\0")
-        for value in (b"/" + bytes(proxy.CONFIG), raw):
-            digest.update(len(value).to_bytes(8, "little"))
-            digest.update(value)
-        return bool(data["sections"] == ["access"] and data["desired_status"] == "valid"
+        return bool(same_config and data["sections"] == ["access"] and data["desired_status"] == "valid"
                     and data["runtime_sample_current"] is True
                     and data["comparison"]["status"] == "published_match"
-                    and result["revision"] == data["desired_revision"] == digest.hexdigest()
-                    and tomllib.loads(raw.decode()) == config)
+                    and result["revision"] == data["desired_revision"] == revision
+                    and proxy._read(root / info.config) == raw)
     except proxy.Refused:
         raise
     except _ERRORS:
@@ -145,7 +173,8 @@ def _link(config: dict[str, Any], links: dict[str, Any], secret: str, port: int)
     raise proxy.Refused(_LINK)
 
 
-def users(root: Path, info: proxy.Snapshot, config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def users(root: Path, info: proxy.Snapshot, config: dict[str, Any], *,
+          revision: str = "") -> dict[str, dict[str, Any]]:
     """Return only verified links and active connection counts for the admitted users."""
     try:
         desired = config["access"]["users"]
@@ -153,7 +182,10 @@ def users(root: Path, info: proxy.Snapshot, config: dict[str, Any]) -> dict[str,
                  and len({key.lower() for key in desired.values()}) == len(desired), _STALE)
         port = config["general"].get("links", {}).get("public_port", info.port)
         _require(type(port) is int and 1 <= port <= 65535, _LINK)
-        rows = _request(root, info, config, "/v1/users")["data"]
+        response = _request(root, info, config, "/v1/users")
+        if revision:
+            _require(response["revision"] == revision, _STALE)
+        rows = response["data"]
         _require(isinstance(rows, list) and len(rows) == len(desired), _STALE)
         result: dict[str, dict[str, Any]] = {}
         for row in rows:

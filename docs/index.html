@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AZ Hub 1.5.1 · Управление VPN на AntiZapret и демо 1.6.0 alpha</title>
+<title>AZ Hub 1.5.1 · Управление VPN на AntiZapret и демо 1.7.0 alpha</title>
 <link rel="icon" href="assets/az-hub.svg">
-<meta name="description" content="Управляйте OpenVPN, WireGuard, AmneziaWG и VLESS на своём сервере AntiZapret через Telegram и SSH. Попробуйте заявки клиентов и подписку INCY в демо 1.6.0 alpha.">
+<meta name="description" content="Управляйте OpenVPN, WireGuard, AmneziaWG и VLESS на своём сервере AntiZapret через Telegram и SSH. Попробуйте заявки клиентов и подписку INCY в демо 1.7.0 alpha.">
 <style>
 :root{color-scheme:light dark;--bg:#fafbf8;--card:white;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9;--cta:#daf8ae;--night:#0d2525}
 *{box-sizing:border-box}
@@ -103,7 +103,7 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <p class="kicker"><span class="version">AZ Hub 1.5.1 · стабильная</span> Telegram · SSH</p>
 <h1>Все VPN-профили<br>в одной карточке</h1>
 <p class="lead">AZ Hub расширяет возможности вашего сервера AntiZapret. Добавьте к OpenVPN и WireGuard профили AmneziaWG и VLESS. Задайте <strong>общий срок, квоту и скорость</strong> для всех устройств клиента. DNS, списки сайтов и маршруты остаются у AntiZapret.</p>
-<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Демо 1.6.0 alpha →</a>
+<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Демо 1.7.0 alpha →</a>
 <p class="upgrade"><a href="#migration">Уже есть az-awg2? Переход с main или alpha ↓</a></p>
 </div>
 <figure>
@@ -115,12 +115,12 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <div class="switch" hidden role="group" aria-label="Примеры интерфейса">
 <button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
 </div>
-<figcaption aria-live="polite"><a href="connect.html">Открыть страницу клиента · 1.6.0 alpha ↗</a></figcaption>
+<figcaption aria-live="polite"><a href="connect.html">Открыть страницу клиента · 1.7.0 alpha ↗</a></figcaption>
 <nav class="demos" aria-label="Интерактивные примеры"><a href="connect.html">Страница клиента ↗</a><a href="demo.html">Бот ↗</a><a href="console.html">Консоль ↗</a></nav>
 </figure>
 </div>
 <section id="examples">
-<p class="kicker">Демо 1.6.0 alpha · без установки</p>
+<p class="kicker">Демо 1.7.0 alpha · без установки</p>
 <h2>Как это работает у Анны</h2>
 <p class="intro">У Анны два устройства и одна квота. В карточке <strong>Anna</strong> осталось 62 ГБ из 100. Запросите ещё 5 ГБ от имени Анны, проверьте права ссылки в консоли и посмотрите, как добавить оба протокола в одну подписку.</p>
 <div class="grid examples">
@@ -128,6 +128,7 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <a class="tile" href="console.html"><small>02 / Консоль</small><h3>Права прежней ссылки</h3><p>Откройте «Клиенты» → Anna → «Приложения» → «Добавить AWG в подписку INCY». Проверьте, какие профили добавятся в подписку без выдачи файлов.</p><span>Открыть меню az-hub →</span></a>
 <a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Два протокола в INCY</h3><p>Откройте «Единая подписка INCY» для VLESS и AWG. Для отдельных ключей выберите AmneziaVPN. В разделе «Роутер» сравните файлы для разных прошивок.</p><span>Открыть страницу →</span></a>
 </div>
+<p class="example-note"><strong>Прокси для Telegram.</strong> На демосервере MTProxyL уже работает в Docker. В карточке Anna откройте «MTProxyL», чтобы выдать ссылку и привязать паузу прокси к сроку карточки. В «Компоненты → MTProxyL» можно подготовить заглушку для Selfmask. Установку и настройку прокси выполняет владелец сервера.</p>
 <p class="example-note">В каждом демо своя копия данных. Ссылка из демо бота открывает страницу с выбранными правами. Реальных ключей нет, сервер и Telegram не используются.</p>
 </section>
 <section id="start">
@@ -209,7 +210,7 @@ gallery.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{
     link.hidden=i!==j
     if(!link.hidden)previewLink.href=link.href
   })
-  previewLink.textContent=['Открыть страницу клиента','Открыть демо бота','Открыть консоль'][i]+' · 1.6.0 alpha ↗'
+  previewLink.textContent=['Открыть страницу клиента','Открыть демо бота','Открыть консоль'][i]+' · 1.7.0 alpha ↗'
 })
 for(const box of document.querySelectorAll('.shell')){
  const btn=box.querySelector('button'),code=box.querySelector('code')

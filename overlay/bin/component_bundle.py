@@ -3,6 +3,7 @@
 import io
 import os
 import re
+import runpy
 import subprocess
 import time
 import sys
@@ -158,6 +159,11 @@ def build(root, installed=""):
         "vless/speed_routes.py",
         "vless/xray_runtime.py",
         "vless/page_setup.py",
+        "vless/home_site.py",
+        "vless/home.html",
+        "vless/home-stars.html",
+        "vless/home-clouds.html",
+        "vless/home-coffee.html",
         "overlay/bin/parallel31.py",
         "overlay/bin/az_install_manifest.py",
         "overlay/bin/az_mtproxyl.py",
@@ -165,6 +171,10 @@ def build(root, installed=""):
         "overlay/bin/az_mt_store.py",
         "overlay/bin/az_mt_delivery.py",
         "overlay/bin/az_mt_users.py",
+        "overlay/bin/az_mt_policy.py",
+        "overlay/bin/az_mt_docker.py",
+        "overlay/bin/az_mt_selfmask.py",
+        "overlay/bin/az_mt_status.py",
         "overlay/bin/az_paths.py",
         "overlay/bin/az_clients.py",
         "overlay/bin/az_registry_store.py",
@@ -196,6 +206,12 @@ def build(root, installed=""):
     ):
         if not files.get(name):
             raise ValueError(f"Неполная копия установщика AZ-Hub — {name}")
+    # Compile public-only exports once. The broker never executes a template,
+    # copies a live page directory or extracts an archive supplied by a user.
+    portable = runpy.run_path(str(root / "vless/home_site.py"))["portable"]
+    for theme in ("home", "home-stars", "home-clouds", "home-coffee"):
+        for item, data in portable(files[f"vless/{theme}.html"]).items():
+            files[f"selfmask/{theme}/{item}"] = data
     files["__main__.py"] = ENTRY.encode()
     label = revision(root)
     if label:

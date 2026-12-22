@@ -180,6 +180,8 @@ def component(actor: int, op: str, **params: Any) -> Payload:
         request = dict(op=op, kind=params["kind"], value=params["value"])
     elif op in ("start", "adopt_mtproxyl"):
         request = dict(op=op, confirm=params["confirm"])
+    elif op == "mt_selfmask":
+        request = dict(op=op, theme=params["theme"], confirm=params["confirm"])
     elif op == "view":
         request = dict(op=op, kind=params["kind"])
     elif op in ("status", "mtproxyl"):

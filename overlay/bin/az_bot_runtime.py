@@ -239,9 +239,11 @@ def frontend(dest: Path, edits: Iterable[Edit]) -> str:
 
 
 def matches(template: str, service: str) -> bool:
-    # Uninstall also recognizes the exact unit from before MTProxyL support.
-    if "InaccessiblePaths=-/opt/mtproxyl\n" not in service:
-        template = template.replace("InaccessiblePaths=-/opt/mtproxyl\n", "")
+    # Also recognize the two exact generations before Docker and MTProxyL.
+    if "InaccessiblePaths=-/run/docker.sock\n" not in service:
+        template = template.replace("InaccessiblePaths=-/run/docker.sock\n", "")
+        if "InaccessiblePaths=-/opt/mtproxyl\n" not in service:
+            template = template.replace("InaccessiblePaths=-/opt/mtproxyl\n", "")
     # Accept only the exact older EnvironmentFile when retiring an old unit.
     if "EnvironmentFile=/opt/antizapret-awg/bot.env\n" in service:
         template = template.replace("EnvironmentFile=/var/lib/az-hub/state/bot.env\n",

@@ -307,6 +307,9 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
                 if len(matches) != 1:
                     raise ValueError("Профиль изменился")
                 value = matches[0]
+            if op == "merge" and arg in view and arg != key:
+                from az_registry_store import check_proxy_detach
+                check_proxy_detach(root, arg, view[arg]["client_id"])
             plan = change(groups, view, op, key, value, confirm)
             if confirm and op in ("merge", "detach") and (
                     groups[key].get("connections") or view[key].get("connection_rules")):

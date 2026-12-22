@@ -175,6 +175,16 @@ class Hub:
         if self.awg:
             awg.snapshot(stage, self.etc, self.dest, hub_only=True, include=layout(self.etc)[0])
         registry.load(self.reg)
+        if (self.root / "var/lib/az-hub/components/mt-users.json").is_file():
+            import az_mt_store as mt
+            try:
+                hints = mt.export_references(self.root)
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                # The optional manager must never make the VPN backup unavailable.
+                log("Не удалось сверить привязки MTProxyL. Архив сохранится без подсказок прокси.")
+            else:
+                if hints:
+                    atomic(data / mt.REFERENCES, json.dumps(hints).encode())
         for path in (self.reg, self.v, self.page, self.style, self.page.with_name("no-geo"),
                      self.page.with_name("geo-mode"), self.page.with_name("geo-period"),
                      self.code / ".layer-rev", self.code / ".layer-branch"):
@@ -403,6 +413,12 @@ class Hub:
         require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
                 "Неподдерживаемый формат AZ-Hub")
         cards = self.cards_plan(data, args)
+        hints = frozenset()
+        if cards is not None and (data / "mt-references.json").is_file():
+            import az_mt_store as mt
+            hints = mt.references(data / mt.REFERENCES)
+            log(f"Подсказок о прежних привязках MTProxyL — {len(hints)}. "
+                "Ключи и права прокси не переносятся. Привязку подтвердите в карточке вручную.")
         stats = data / self.db.name
         require(not args.recover_stats or stats.exists(), "В копии нет статистики")
         transfer = (args.migrate or args.recover_stats) and stats.exists()
@@ -458,7 +474,7 @@ class Hub:
             log("Только план. При применении права страниц повторно проверяются по восстановленным профилям.")
             return
         require(not args.migrate or args.accept_clients, "Для переезда подтвердите --accept-clients")
-        if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode, saved_period)):
+        if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode, saved_period, hints)):
             log("Изменений нет.")
             return
         from az_job_limits import check_manager
@@ -530,6 +546,15 @@ class Hub:
                                     log(f"Расход квоты сохранён. Профилей с поправкой счётчика — {adjusted}.")
                         db_copy(stats, self.db)
                     check_manager()
+                    if hints:
+                        target = self.root / mt.HINTS
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        require(target.parent.resolve() == target.parent, "Проверьте каталог данных AZ Hub")
+                        if not os.path.lexists(target):
+                            atomic(target, json.dumps(sorted(hints)).encode())
+                            undo.callback(target.unlink, missing_ok=True)
+                        else:
+                            log("Сохранены прежние подсказки MTProxyL на сервере.")
                     if cards:
                         self.publish_cards(cards)
 

@@ -77,6 +77,8 @@ def _rows(data: Payload, key: str, nonce: str, *, page: int | None = None,
         legacy = data.get("legacy")
         for command, label in (("card-on", "Добавить в доступ клиента" if legacy else "⬜ В доступе клиента"),
                                ("card-off", "Скрыть прокси" if legacy else "✅ В доступе клиента"),
+                               ("policy-on", "⬜ Срок и блокировки карточки"),
+                               ("policy-off", "✅ Срок и блокировки карточки"),
                                ("disable", "⏸ Приостановить доступ"), ("enable", "▶️ Возобновить доступ"),
                                ("unbind", "Отвязать от карточки"), ("delete", "Удалить пользователя")):
             if command in actions:

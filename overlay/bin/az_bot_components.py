@@ -49,6 +49,11 @@ def decode(raw: bytes) -> tuple[int, Payload]:
         require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
+    elif op == "mt_selfmask":
+        from az_mt_selfmask import THEMES
+        require(data.keys() == {"op", "theme", "confirm"} and type(data["confirm"]) is str)
+        require(type(data["theme"]) is str and (data["theme"] in THEMES or not data["theme"] and not data["confirm"]))
+        require(not data["confirm"] or HEX.fullmatch(data["confirm"]))
     elif op == "adopt_mtproxyl":
         require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str)
         require(data["confirm"] == "" or HEX.fullmatch(data["confirm"]))
@@ -251,7 +256,7 @@ def _mt_apply(raw: bytes, actor: int, token: str) -> Payload:
         "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6", "RestrictNamespaces=yes",
         "IPAddressDeny=any", "IPAddressAllow=localhost", "LockPersonality=yes", "RestrictSUIDSGID=yes",
         "ReadWritePaths=/var/lib/az-hub/components /var/lib/az-hub-audit /opt/mtproxyl /run /run/az-hub/components",
-        "ReadOnlyPaths=/opt/antizapret-awg /opt/mtproxyl/engine -/opt/mtproxyl/lib "
+        "ReadOnlyPaths=/opt/antizapret-awg -/opt/mtproxyl/engine -/opt/mtproxyl/.telemt_version -/opt/mtproxyl/lib "
         "-/opt/mtproxyl/mtproxyl.sh /opt/mtproxyl/settings.conf -/opt/mtproxyl/selfmask-manager.conf "
         "/opt/mtproxyl/version /run/az-hub -/run/systemd -/run/dbus -/run/az-hub-bot-ipc",
         "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow",
@@ -298,6 +303,11 @@ def respond(root: Path, raw: bytes) -> Payload:
         result = az_mtproxyl.status(root)
         check()
         return result
+    if op == "mt_selfmask" and not data["theme"]:
+        import az_mt_selfmask as site
+        result = site.menu(root)
+        check()
+        return result
 
     if op == "view":
         result = view(root, data["kind"])
@@ -317,6 +327,8 @@ def respond(root: Path, raw: bytes) -> Payload:
         request["enabled"] = data["enabled"]
     elif op == "adopt_mtproxyl":
         request["action"] = op
+    elif op == "mt_selfmask":
+        request.update(action=op, theme=data["theme"])
 
     def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         def approve() -> None:
@@ -325,6 +337,13 @@ def respond(root: Path, raw: bytes) -> Payload:
             authorize()
             check()
 
+        if op == "mt_selfmask":
+            import az_mt_selfmask as site
+            if saved:
+                return site.export(root, data["theme"], saved["digest"], approve)
+            site_plan = site.preview(root, data["theme"])
+            check()
+            return dict(text=site_plan["text"]), site_plan
         if op == "adopt_mtproxyl":
             if saved:
                 return az_mtproxyl.adopt(root, saved["digest"], approve)

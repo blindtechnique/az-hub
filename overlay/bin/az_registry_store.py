@@ -113,6 +113,21 @@ def load(path: Path) -> dict[str, Record]:
     return data["groups"]
 
 
+def check_proxy_detach(root: Path, key: str, client: str, *, pruning: bool = False) -> None:
+    """Do not strand an active, policy-controlled credential on removal of its card."""
+    if not (root / "var/lib/az-hub/components/mt-policies.json").is_file():
+        return
+    import az_mt_store as mt
+    rows = mt.with_policy(mt.read(root, mt.BINDINGS), mt.read(root, mt.POLICIES))
+    for row in rows.values():
+        policy = row.get("policy", {})
+        if row["client"] == client and policy.get("card") == key:
+            if pruning and policy["state"] in ("held", "manual"):
+                return
+            raise ValueError("Сначала проверьте MTProxyL в удаляемой карточке. "
+                             "Приостановите прокси или отзовите ключ, затем отключите правила карточки.")
+
+
 def save(path: Path, groups: dict[str, Record]) -> None:
     import os
     import tempfile

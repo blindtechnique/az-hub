@@ -1,7 +1,7 @@
 """Read the installed MTProxyL manager without sourcing settings or running it.
 
-Adoption pins the verified installation in AZ Hub's own state. The original
-manager remains the only writer of proxy settings, credentials and units.
+Adoption pins the verified installation in AZ Hub's own state. The operator
+manages settings and units. Account actions are handled separately by az_mt_users.
 """
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -22,12 +22,16 @@ from typing import Any
 BASE = Path("opt/mtproxyl")
 MARKER = Path("var/lib/az-hub/components/mtproxyl.json")
 CONFIG = BASE / "mtproxy/telemt.toml"
+DOCKER = "docker:mtproxyl"
+DOCKER_CONFIG = BASE / "mtproxy/config.toml"
+DOCKER_VERSION = BASE / ".telemt_version"
+DOCKER_TARGET = "/etc/telemt.toml"
 UNSAFE = "Проверьте владельца, права и тип файлов MTProxyL."
 INCOMPLETE = "Не удалось проверить файлы MTProxyL. Проверьте установку и права."
 UNSUPPORTED = "Подключить можно штатную службу Telemt в режиме manager с прямым входом MTProxy."
 STALE = "Состояние MTProxyL изменилось. Проверьте новый план."
 UNIT = re.compile(r"[a-z][a-z0-9-]{2,31}")
-VERSION = re.compile(r"v?([0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-custom)?)")
+VERSION = re.compile(r"v?([0-9]{1,6}(?:\.[0-9]{1,6}){1,4}(?:[-+][A-Za-z0-9_.-]{1,48})?)")
 FIELDS = frozenset(("ENGINE_BACKEND", "ENGINE_KIND", "MTPROXYL_MODE", "ENGINE_SERVICE_NAMING",
                     "ENGINE_SERVICE_NAME", "PROXY_MODE", "WEB_ENABLED", "PROXY_PORT",
                     "SELFMASK_ENABLED", "SUPEREXPERT_ENABLED"))
@@ -82,9 +86,11 @@ def _settings(raw: bytes, *, override: bool = False) -> dict[str, str]:
 
 def _service(settings: dict[str, str]) -> str:
     if (settings.get("MTPROXYL_MODE") != "manager" or settings.get("ENGINE_KIND") != "telemt"
-            or settings.get("ENGINE_BACKEND") != "binary" or settings.get("PROXY_MODE", "mtproto") != "mtproto"
+            or settings.get("ENGINE_BACKEND") not in ("binary", "docker") or settings.get("PROXY_MODE", "mtproto") != "mtproto"
             or settings.get("WEB_ENABLED", "false") != "false" or settings.get("SUPEREXPERT_ENABLED", "false") != "false"):
         raise Refused(UNSUPPORTED)
+    if settings["ENGINE_BACKEND"] == "docker":
+        return DOCKER
     style = settings.get("ENGINE_SERVICE_NAMING", "")
     if style in ("standard", ""):
         return "mtproxyl-telemt"
@@ -94,11 +100,17 @@ def _service(settings: dict[str, str]) -> str:
     return name
 
 
-def _version(data: bytes) -> str:
-    match = VERSION.fullmatch(data.decode().strip())
-    if not match:
-        raise Refused("Не удалось определить версии MTProxyL и Telemt.")
-    return match[1]
+def _version(path: Path) -> str:
+    # Metadata is optional. Pin its contents without printing arbitrary text.
+    if not os.path.lexists(path):
+        return ""
+    raw = _read(path, 512)
+    match = VERSION.fullmatch(raw.decode(errors="replace").strip())
+    return match[1] if match else "#" + hashlib.sha256(raw).hexdigest()
+
+
+def _display(value: str) -> str:
+    return value if VERSION.fullmatch(value) else "· версия неизвестна"
 
 
 def _config(raw: bytes, port: int) -> tuple[int, bool]:
@@ -126,6 +138,9 @@ def _query(root: Path, *args: str) -> str:
 
 
 def _runtime(root: Path, name: str, port: int) -> str:
+    if name == DOCKER:
+        import az_mt_docker
+        return az_mt_docker.runtime(root, port)
     # No host probes for an offline root. A sandboxed worker cannot read
     # another service's /proc/PID/exe. Match systemd, argv and socket cgroup
     # without granting CAP_SYS_PTRACE or running any executable from MTProxyL.
@@ -160,6 +175,21 @@ class Snapshot:
     summary: str
     invocation: str = ""
 
+    @property
+    def config(self) -> Path:
+        return DOCKER_CONFIG if self.service == DOCKER else CONFIG
+
+    @property
+    def docker_version(self) -> str:
+        return self.invocation.rpartition(":")[2] if self.service == DOCKER else ""
+
+    @property
+    def group(self) -> str:
+        if self.service == DOCKER:
+            import az_mt_docker
+            return az_mt_docker.group(self.invocation)
+        return f"/system.slice/{self.service}.service"
+
 
 def _inspect(root: Path, *, replacement: bytes | None = None) -> Snapshot:
     if root == Path("/") and os.geteuid():
@@ -170,7 +200,8 @@ def _inspect(root: Path, *, replacement: bytes | None = None) -> Snapshot:
     raw = _read(base / "settings.conf")
     settings = _settings(raw)
     name = _service(settings)
-    for path in (BASE / "engine", CONFIG.parent, "etc/systemd/system"):
+    docker = name == DOCKER
+    for path in ((CONFIG.parent,) if docker else (BASE / "engine", CONFIG.parent, "etc/systemd/system")):
         _trusted(root / path, directory=True)
     proxy_port = settings["PROXY_PORT"]
     if not re.fullmatch("[0-9]{1,5}", proxy_port):
@@ -181,23 +212,31 @@ def _inspect(root: Path, *, replacement: bytes | None = None) -> Snapshot:
     settings.update(_settings(mask, override=True))
     if settings.get("SELFMASK_ENABLED", "false") not in ("true", "false"):
         raise Refused(INCOMPLETE)
-    config = _read(root / CONFIG) if replacement is None else replacement
+    config = _read(root / (DOCKER_CONFIG if docker else CONFIG)) if replacement is None else replacement
     count, tls = _config(config, port)
-    version = _version(_read(base / "version", 80))
-    engine = _version(_read(base / "engine/.version", 80))
-    binary = _trusted(base / "engine" / name)
-    unit = _read(root / f"etc/systemd/system/{name}.service")
-    starts = [row.strip() for row in unit.decode().splitlines() if row.lstrip().startswith("ExecStart=")]
-    if not binary.st_mode & 0o100 or not binary.st_size or starts != [f"ExecStart=/{BASE}/engine/{name} run /{CONFIG}"]:
-        raise Refused("Проверьте путь службы Telemt и её конфигурации.")
+    version = _version(base / "version")
+    if docker:
+        import az_mt_docker
+        engine = az_mt_docker.declared(root)
+        unit, identity = b"mtproxyl-docker-v1", DOCKER_TARGET.encode()
+        label = "Docker · mtproxyl"
+    else:
+        engine = _version(base / "engine/.version")
+        binary = _trusted(base / "engine" / name)
+        unit = _read(root / f"etc/systemd/system/{name}.service")
+        starts = [row.strip() for row in unit.decode().splitlines() if row.lstrip().startswith("ExecStart=")]
+        if not binary.st_mode & 0o100 or not binary.st_size or starts != [f"ExecStart=/{BASE}/engine/{name} run /{CONFIG}"]:
+            raise Refused("Проверьте путь службы Telemt и её конфигурации.")
+        identity = f"{binary.st_ino}:{binary.st_size}:{binary.st_ctime_ns}".encode()
+        label = f"Служба {name}"
     # Pin all settings, including private fields, without storing their values.
     digest = hashlib.sha256()
-    for data in (raw, mask, config, unit, version.encode(), engine.encode(),
-                 f"{binary.st_ino}:{binary.st_size}:{binary.st_ctime_ns}".encode()):
+    for data in (raw, mask, config, unit, version.encode(), engine.encode(), identity):
         digest.update(hashlib.sha256(data).digest())
     selfmask = "включён" if settings.get("SELFMASK_ENABLED") == "true" else "выключен"
-    summary = (f"MTProxyL {version} · Telemt {engine}\nСлужба {name} · работает · TCP {port}\n"
-               f"Записей доступа · {count}\nFakeTLS · {'включён' if tls else 'выключен'}\nSelfmask · {selfmask}")
+    engine_label = "{image_version}" if docker and not engine else _display(engine)
+    summary = (f"MTProxyL {_display(version)} · Telemt {engine_label}\n{label} · работает · TCP {port}\n"
+               f"Записей доступа · {count}\nFakeTLS · {'включён' if tls else 'выключен'}\nSelfmask · {selfmask}\n{{details}}")
     if (base / "settings.conf").stat().st_mode & 0o004:
         summary += "\n\nВнимание · settings.conf допускает чтение другими пользователями. Права сохранятся."
     return Snapshot(name, port, digest.hexdigest(), summary)
@@ -234,25 +273,59 @@ def _check(root: Path, *, confirming: bool = False) -> tuple[Snapshot, str]:
         raise Refused(INCOMPLETE) from None
 
 
-def _view(info: Snapshot, previous: str) -> dict[str, Any]:
-    if previous == info.revision:
+def _verify_manager_api(root: Path, info: Snapshot) -> None:
+    if info.service == DOCKER:
+        import az_mt_store as store
+        import az_mt_telemt as engine
+        try:
+            config = tomllib.loads(store.read(root, info.config) or "")
+            store.parse(store.read(root, store.DB) or "", config)
+            if not engine.applied(root, info, config):
+                raise Refused("Docker читает другую конфигурацию. Проверьте монтирование и версию Telemt.")
+            engine.users(root, info, config)
+            if _inspect(root) != replace(info, invocation=""):
+                raise Refused(STALE)
+        except Refused:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+            raise Refused(INCOMPLETE) from None
+
+
+def _verified_manager(root: Path) -> tuple[Snapshot, str]:
+    info, previous = _check(root, confirming=True)
+    _verify_manager_api(root, info)
+    return info, previous
+
+
+def _view(root: Path, info: Snapshot, previous: str, *, blocked: str = "") -> dict[str, Any]:
+    import az_mt_status
+    if blocked:
+        state, note = "blocked", "MTProxyL обнаружен. Управление недоступно.\n" + blocked
+    elif previous == info.revision:
         state, note = "managed", "Подключён к AZ Hub · управление пользователями в карточках клиентов"
     elif previous:
         state, note = "changed", "Установка изменилась. Для подключения нужен новый план."
     else:
         state, note = "external", "Установлен отдельно"
-    return dict(state=state, text=f"{note}\n\n{info.summary}", can_adopt=state != "managed")
+    summary = info.summary.format(image_version=_display(info.docker_version), details=az_mt_status.details(root, info))
+    return dict(state=state, text=f"{note}\n\n{summary}", can_adopt=state in ("external", "changed"))
 
 
 def status(root: Path) -> dict[str, Any]:
     if os.path.lexists(root / MARKER.with_name("mt-users.pending")):
         return dict(state="blocked", text="Завершите az-hub --mtproxyl recover в консоли.", can_adopt=False)
     if not present(root):
-        return dict(state="absent", text="MTProxyL не обнаружен.", can_adopt=False)
+        return dict(state="absent", text="MTProxyL не обнаружен. Установку и настройку выполняет владелец сервера.",
+                    can_adopt=False)
     try:
-        return _view(*_check(root))
+        info, previous = _check(root, confirming=True)
     except Refused as exc:
         return dict(state="blocked", text=f"Подключение MTProxyL недоступно.\n{exc}", can_adopt=False)
+    try:
+        _verify_manager_api(root, info)
+    except Refused as exc:
+        return _view(root, info, previous, blocked=str(exc) or INCOMPLETE)
+    return _view(root, info, previous)
 
 
 def _stamp(info: Snapshot, previous: str) -> str:
@@ -263,13 +336,16 @@ def _stamp(info: Snapshot, previous: str) -> str:
 def plan(root: Path) -> tuple[dict[str, Any], str]:
     if os.path.lexists(root / MARKER.with_name("mt-users.pending")):
         raise Refused("Сначала завершите az-hub --mtproxyl recover в консоли.")
-    info, previous = _check(root)
-    view = _view(info, previous)
+    info, previous = _verified_manager(root)
+    view = _view(root, info, previous)
     if not view["can_adopt"]:
         raise Refused("MTProxyL уже подключён к AZ Hub.")
-    text = (view["text"] + "\n\nAZ Hub запомнит установку и будет проверять её состояние. "
+    text = (view["text"] + "\n\nУстановку, обновления и настройки MTProxyL выполняет владелец сервера. "
+            "AZ Hub запомнит установку и будет проверять её состояние. "
             "Настройки, пользователи и ссылки сохранятся. Перезапуска не будет. "
             "Прежние записи останутся в MTProxyL. В карточке клиента их можно привязать отдельно.")
+    if previous:
+        text += "\nПосле подтверждения снова начнётся сверка ранее включённых правил карточек."
     return dict(text=text), _stamp(info, previous)
 
 
@@ -288,7 +364,7 @@ def adopt(root: Path, stamp: str, authorize: Callable[[], None] | None = None) -
                ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
                 MARKER.with_name("mt-users.pending"))):
             raise Refused("Сначала завершите восстановление AZ Hub или AntiZapret.")
-        info, previous = _check(root, confirming=True)
+        info, previous = _verified_manager(root)
         if previous == info.revision or _stamp(info, previous) != stamp:
             raise Refused(STALE)
         path = root / MARKER
@@ -297,10 +373,16 @@ def adopt(root: Path, stamp: str, authorize: Callable[[], None] | None = None) -
         if authorize is not None:
             authorize()
         az_approval.store(path, json.dumps(dict(format=1, revision=info.revision)))
-        return _view(info, info.revision)
+        return _view(root, info, info.revision)
 
 
 def cli(root: Path, action: str) -> None:
+    if action == "selfmask":
+        from az_mt_selfmask import console
+        if not sys.stdin.isatty():
+            raise Refused("Для выбора заглушки нужен интерактивный терминал.")
+        console(root)
+        return
     if action == "detach":
         from az_mt_users import detach
         detach(root)

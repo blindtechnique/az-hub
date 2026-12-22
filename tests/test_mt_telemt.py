@@ -183,6 +183,18 @@ class LocalTelemt(unittest.TestCase):
         self.cfg["censorship"]["tls_domain"] = "bad.domain&port=443"
         self.refused()
 
+    def test_only_missing_state_endpoint_selects_alternate_verification(self):
+        for code in (401, 403, 404, 500):
+            with self.subTest(code=code):
+                self.wire.status = code
+                with self.assertRaises(proxy.Refused) as exc:
+                    api._request(Path("/"), INFO, self.cfg, "/v1/config/state?sections=access")
+                self.assertEqual(isinstance(exc.exception, api._NoState), code == 404)
+        self.wire.status = 404
+        with self.assertRaises(proxy.Refused) as exc:
+            self.users()
+        self.assertNotIsInstance(exc.exception, api._NoState)
+
     def test_access_publication_matches_exact_file(self):
         raw_path = b"/opt/mtproxyl/mtproxy/telemt.toml"
         revision = hashlib.sha256(b"telemt-config-manifest-v1\0" + struct.pack("<Q", len(raw_path)) +

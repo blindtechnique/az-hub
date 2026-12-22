@@ -41,6 +41,7 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 InaccessiblePaths=-/opt/mtproxyl
+InaccessiblePaths=-/run/docker.sock
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

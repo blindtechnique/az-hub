@@ -14,12 +14,15 @@ MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "c
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "overlay/bin/az_mtproxyl.py",
            "overlay/bin/az_mt_telemt.py", "overlay/bin/az_mt_store.py", "overlay/bin/az_mt_delivery.py", "overlay/bin/az_mt_users.py",
+           "overlay/bin/az_mt_policy.py",
+           "overlay/bin/az_mt_docker.py", "overlay/bin/az_mt_selfmask.py",
+           "overlay/bin/az_mt_status.py",
            "overlay/bin/az_audit.py", "bot/registry_reader.py", "overlay/bin/az_approval.py",
            "overlay/bin/az_bot_runtime.py", "overlay/bin/az_bot_envs.py")
 # Real FSM coverage is collected by runtime122.py with the pinned aiogram.
 SUPPORT_CASES = {
     "mtproxyl": (),
-    "mt_telemt": (), "mt_users": (),
+    "mt_telemt": (), "mt_users": (), "mt_external": (),
     "registry_ipc": (), "message_format": (), "bot_envs": (),
     "bot_installation": ("bot_only", "running_frontend", "dedicated_account", "foreign_units"),
     "hub_backup": ("receipt_parts",),
@@ -86,7 +89,7 @@ def main() -> None:
             run("coverage", "run", "--branch", "--append", f"tests/test_{suite}.py")
         for suite, cases in SUPPORT_CASES.items():
             filters = [item for case in cases for item in ("-k", case)]
-            targets = (*SUPPORT, "overlay/bin/az_bot_components.py") if suite in ("mtproxyl", "mt_users") else SUPPORT
+            targets = (*SUPPORT, "overlay/bin/az_bot_components.py") if suite in ("mtproxyl", "mt_users", "mt_external") else SUPPORT
             run("coverage", "run", "--branch", "--append", "--include=" + ",".join(targets),
                 f"tests/test_{suite}.py", *filters)
         for module in SUPPORT:

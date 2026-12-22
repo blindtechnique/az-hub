@@ -573,13 +573,19 @@ class ClientPortal(unittest.TestCase):
         self.assertNotIn("mtproxy", grant.page(url))
         self.assertNotIn("mtproxy", self.tg(71, "card", handle))
 
-    def proxy_fixture(self, *, mixed=False):
+    def proxy_fixture(self, *, mixed=False, docker=False):
         import test_mt_users
-        fixture = test_mt_users.Users()
+        if docker:
+            import test_mt_external
+            fixture = test_mt_external.Docker()
+        else:
+            fixture = test_mt_users.Users()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+        if docker:
+            fixture.adopt()
         self.root = fixture.root
-        grant = fixture.page_fixture(standalone=True)
+        grant = test_mt_users.Users.page_fixture(fixture, standalone=True)
         key = fixture.key
         if mixed:
             _, renderer = vless_fixture(self.root, "second")
@@ -595,6 +601,28 @@ class ClientPortal(unittest.TestCase):
         binding = fixture.apply("create")["binding"]
         link = fixture.cli("link", binding)
         return fixture, grant, handle, token, binding, link
+
+    def test_docker_preserves_previous_page_and_menu_grants_without_docker_access(self):
+        import az_share
+        fixture, _, handle, token, binding, link = self.proxy_fixture(docker=True)
+        def page():
+            return json.loads(az_share.resolve(self.root, token, standalone=True)[1])
+        def verify_delivery():
+            with patch("az_mtproxyl._query", side_effect=AssertionError("unexpected runtime probe")):
+                self.assertEqual(page()["mtproxy"], link)
+                ticket = self.tg(71, "card", handle)["mtproxy"]
+                self.assertEqual(self.tg(71, "mt", handle, ticket)["link"], link["link"])
+                with self.assertRaises(PermissionError):
+                    self.tg(72, "mt", handle, ticket)
+        verify_delivery()
+        fixture.apply("disable", binding)
+        self.assertNotIn("mtproxy", page())
+        self.assertNotIn("mtproxy", self.tg(71, "card", handle))
+        fixture.apply("enable", binding)
+        verify_delivery()
+        fixture.apply("card-off", binding)
+        self.assertNotIn("mtproxy", page())
+        self.assertNotIn("mtproxy", self.tg(71, "card", handle))
 
     def test_proxy_survives_vless_publish_without_bypassing_other_grants(self):
         import az_incy
@@ -738,6 +766,36 @@ class ClientPortal(unittest.TestCase):
         final = json.loads(page()[1])
         self.assertEqual(final["mtproxy"]["link"], link["link"])
         self.assertEqual(len(final["bundles"]), 1)
+
+    def test_mt_policy_holds_and_returns_the_same_link_on_both_channels(self):
+        import az_mt_policy
+        import az_share
+        fixture, grant, handle, token, binding, link = self.proxy_fixture()
+        def published():
+            return json.loads(az_share.resolve(self.root, token, standalone=True)[1]).get("mtproxy")
+        def menu():
+            return self.tg(71, "card", handle).get("mtproxy")
+        fixture.apply("policy-on", binding)
+        button = menu()
+        self.assertTrue(button)
+        self.assertEqual(published(), link)
+        grant.apply("access", "pause")
+        self.assertFalse(menu())
+        with self.assertRaises(PermissionError):
+            self.tg(71, "mt", handle, button)
+        with self.assertRaises(ValueError):
+            published()
+        self.assertEqual(az_mt_policy.sync(self.root), [])
+        grant.apply("access", "resume")
+        self.assertFalse(menu())
+        self.assertIsNone(published())
+        self.assertEqual(az_mt_policy.sync(self.root), [])
+        self.assertEqual(self.tg(71, "mt", handle, menu())["link"], link["link"])
+        self.assertEqual(published(), link)
+        fixture.apply("disable", binding)
+        self.assertEqual(az_mt_policy.sync(self.root), [])
+        self.assertFalse(menu())
+        self.assertIsNone(published())
 
     def test_synchronised_page_and_menu_keep_proxy_when_all_vpn_modes_are_off(self):
         import az_incy

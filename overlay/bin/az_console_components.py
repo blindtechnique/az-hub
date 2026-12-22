@@ -247,9 +247,11 @@ def mtproxyl(root):
     current = request(proxy.status)
     note = ""
     while True:
-        rows = ["Обновить"]
+        rows = ["Обновить статус"]
         if current["can_adopt"]:
             rows.insert(0, "Подключить к AZ Hub")
+        elif current["state"] == "managed":
+            rows.insert(0, "Selfmask · заглушка AZ Hub")
         lines = [ui.clean(line) for line in current["text"].splitlines()]
         if note:
             lines.append(note)
@@ -257,7 +259,13 @@ def mtproxyl(root):
         if not pos:
             return
         note = ""
-        if pos == 1 and current["can_adopt"]:
+        if pos == 1 and current["state"] == "managed":
+            import az_mt_selfmask
+            try:
+                request(az_mt_selfmask.console)
+            except ValueError as exc:
+                note = ui.paint(ui.message(exc), "31")
+        elif pos == 1 and current["can_adopt"]:
             try:
                 preview, stamp = request(proxy.plan)
                 lines = [ui.clean(line) for line in preview["text"].splitlines()]

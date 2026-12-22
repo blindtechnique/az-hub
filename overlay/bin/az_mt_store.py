@@ -15,14 +15,18 @@ import tomllib
 from typing import Any
 
 import az_mt_telemt as engine
+import az_paths
 import az_mtproxyl as proxy
 from az_mtproxyl import Refused
 from az_registry_inventory import fingerprint
 
 DB = proxy.BASE / "secrets.conf"
 BINDINGS = proxy.MARKER.with_name("mt-users.json")
+REFERENCES = "mt-references.json"
+HINTS = az_paths.REL / REFERENCES
 PENDING = BINDINGS.with_suffix(".pending")
-FILES = (DB, proxy.CONFIG, BINDINGS, proxy.MARKER)
+POLICIES = BINDINGS.with_name("mt-policies.json")
+FILES = (DB, proxy.CONFIG, BINDINGS, proxy.MARKER, POLICIES)
 # VLESS also journals ordinary ACL changes. They block MTProxyL writes,
 # but cannot change a verified proxy grant on their own.
 SHARED_UPDATES = ("var/lib/az-hub/update/pending.json", "var/lib/az-hub-base-update/pending.json",
@@ -40,6 +44,10 @@ GENERATED = re.compile(r"az_[0-9a-f]{16}")
 NAMED = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}")
 HEX = re.compile(r"[0-9a-f]{16}")
 Rows = dict[str, dict[str, Any]]
+
+
+def paths_for(info: proxy.Snapshot) -> tuple[Path, ...]:
+    return (DB, info.config, *FILES[2:])
 
 
 def _unlock(path: Path, owner: os.stat_result, *, stale: bool = False) -> None:
@@ -176,6 +184,63 @@ def bindings(data: str | None) -> Rows:
     return result
 
 
+def _pin(name: str, row: dict[str, Any]) -> str:
+    # A new binding always has a new id, even for the same card and user.
+    return fingerprint("mt-policy-v1", name, row["id"], row["client"], row["identity"])
+
+
+def with_policy(data: str | None, raw: str | None) -> Rows:
+    rows = bindings(data)
+    if raw is None:
+        return rows
+    settings = json.loads(raw)
+    if not isinstance(settings, dict):
+        raise Refused(INVALID)
+    for pin, policy in settings.items():
+        if (not re.fullmatch("[0-9a-f]{64}", pin) or not isinstance(policy, dict)
+                or set(policy) != {"card", "state"} or policy["state"] not in ("follow", "held", "manual")
+                or not isinstance(policy["card"], str) or not re.fullmatch("[0-9a-f]{20}", policy["card"])):
+            raise Refused(INVALID)
+    for name, row in rows.items():
+        if row["owned"] and row["client"] and (match := settings.get(_pin(name, row))):
+            row["policy"] = match
+    return rows
+
+
+def serialize(rows: Rows) -> tuple[str, str | None]:
+    # Preserve the binding format for old builds, page readers and recovery.
+    data = {n: {k: v for k, v in row.items() if k != "policy"} for n, row in rows.items()}
+    settings = {_pin(n, row): row["policy"] for n, row in rows.items() if "policy" in row}
+    return json.dumps(data, sort_keys=True), json.dumps(settings, sort_keys=True) if settings else None
+
+
+def reference(client: str, name: str, identity: str) -> str:
+    """A recovery hint cannot act as a grant, ownership marker or Telemt credential."""
+    return fingerprint("mt-reference-v1", client, name, identity)
+
+
+def export_references(root: Path) -> list[str]:
+    if os.path.lexists(root / PENDING):
+        raise Refused(RECOVER)
+    data = read(root, BINDINGS)
+    result = [reference(row["client"], name, row["identity"])
+              for name, row in bindings(data).items() if row["client"]]
+    if os.path.lexists(root / PENDING) or data != read(root, BINDINGS):
+        raise Refused(BUSY)
+    return sorted(result)
+
+
+def references(path: Path) -> frozenset[str]:
+    if not os.path.lexists(path):
+        return frozenset()
+    values = json.loads(proxy._read(path))
+    if (not isinstance(values, list) or not values or len(values) > 10000
+            or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in values)
+            or values != sorted(set(values))):
+        raise Refused(INVALID)
+    return frozenset(values)
+
+
 def edit_toml(raw: str, config: dict[str, Any], name: str, secret: str | None, *, named: bool = False) -> str:
     """Restrict the TOML diff to one access key and the manager's display list."""
     if not (NAMED if named else GENERATED).fullmatch(name):
@@ -251,9 +316,9 @@ def edit(db: str, raw: str, name: str, op: str, *, named: bool = False) -> tuple
 
 def read(root: Path, path: Path) -> str | None:
     full = root / path
-    if path == BINDINGS and not os.path.lexists(full):
+    if path in (BINDINGS, POLICIES) and not os.path.lexists(full):
         return None
-    if path != proxy.CONFIG and proxy._trusted(full).st_mode & 0o077:
+    if path not in (proxy.CONFIG, proxy.DOCKER_CONFIG) and proxy._trusted(full).st_mode & 0o077:
         raise Refused(proxy.UNSAFE)
     return proxy._read(full, 6 << 20 if path == PENDING else 1 << 20).decode()
 
@@ -313,24 +378,43 @@ def rollback(root: Path) -> None:
     # Never overwrite concurrent out-of-band changes, even during recovery.
     data = json.loads(read(root, PENDING) or "")
     old, checks = data["old"], data["new"]
-    if len(old) != len(FILES) or len(checks) != len(FILES):
+    # An interrupted transaction from before optional card policies has four entries.
+    if len(old) not in (4, len(FILES)) or len(checks) != len(old):
         raise Refused(RECOVER)
     info = proxy._inspect(root, replacement=old[1].encode())
+    paths = paths_for(info)[:len(old)]
+    docker = data.get("docker")
+    if info.service == proxy.DOCKER:
+        import az_mt_docker
+        if not isinstance(docker, dict) or docker.get("file") != az_mt_docker.identity(root / info.config):
+            raise Refused(DRIFT)
+    elif docker is not None:
+        raise Refused(DRIFT)
     if info.revision != json.loads(old[3])["revision"]:
         raise Refused(DRIFT)
-    proxy._runtime(root, info.service, info.port)
-    current = [read(root, name) for name in FILES]
+    invocation = proxy._runtime(root, info.service, info.port)
+    current = [read(root, name) for name in paths]
     for i, current_value in enumerate(current):
+        if i == 1 and docker and fingerprint(current_value) == docker["padded"]:
+            continue
         if current_value != old[i] and fingerprint(current_value) != checks[i]:
             raise Refused(DRIFT)
-    for i, name in enumerate(FILES):
+    # Restore the mounted TOML before releasing the journal. A stale Docker
+    # mount or an unconfirmed reload must leave the undo record in place.
+    for i, name in enumerate(paths):
         if old[i] != current[i]:
             if read(root, name) != current[i]:
                 raise Refused(DRIFT)
-            replace(root / name, old[i])
+            if i == 1 and docker:
+                az_mt_docker.publish(root / name, current[i] or "", old[i], docker["file"])
+            else:
+                replace(root / name, old[i])
     checked, previous = proxy._check(root, confirming=True)
     if previous != info.revision or checked.revision != previous:
         raise Refused(DRIFT)
+    # Recovery may itself have stopped between restoring the file and HUP.
+    if docker and (current[1] != old[1] or not engine.applied(root, checked, tomllib.loads(old[1]))):
+        az_mt_docker.reload_config(root, info.port, invocation)
     wait(root, checked, old[1])
     finish(root)
 
@@ -355,31 +439,41 @@ def recover(root: Path) -> None:
 
 def commit(root: Path, info: proxy.Snapshot, old: list[str | None], db: str,
            config: str, links: Rows, authorize: Callable[[], None], verify: Callable[[], None],
-           *, expected_link: tuple[str, str] | None = None) -> Rows:
+           *, existing: Rows, expected_link: tuple[str, str] | None = None) -> Rows:
     import az_approval
     # Persist a bounded undo record, root-only and only for the transaction.
     planned = proxy._inspect(root, replacement=config.encode())
     previous = tomllib.loads(old[1] or "")
     removed = previous["access"]["users"].keys() - tomllib.loads(config)["access"]["users"].keys()
     receipt = json.dumps(dict(format=1, revision=planned.revision))
-    new = [db, config, json.dumps(links, sort_keys=True), receipt]
+    saved, policies = serialize(links)
+    new = [db, config, saved, receipt, policies]
+    paths = paths_for(info)
     if (proxy._check(root, confirming=True) != (info, info.revision)
-            or [read(root, f) for f in FILES] != old or os.path.lexists(root / PENDING)):
+            or [read(root, f) for f in paths] != old or os.path.lexists(root / PENDING)):
         raise Refused(proxy.STALE)
-    pending = json.dumps(dict(old=old, new=[fingerprint(x) for x in new]), ensure_ascii=False)
+    length = 4 if old[4] is None and policies is None else len(FILES)
+    undo: dict[str, Any] = dict(old=old[:length], new=[fingerprint(x) for x in new[:length]])
+    if info.service == proxy.DOCKER:
+        import az_mt_docker
+        undo["docker"] = az_mt_docker.journal(root / info.config, old[1] or "", config)
+    pending = json.dumps(undo, ensure_ascii=False)
     if len(pending.encode()) > 6 << 20:
         raise Refused(INVALID)
     authorize()
     az_approval.store(root / PENDING, pending)
     try:
-        for i, name in enumerate(FILES):
+        for i, name in enumerate(paths):
             if i == 2:
                 # The watcher must publish the new access table before we acknowledge it.
                 current = wait(root, info, config)
+                if any(current.get(name, {}).get("link") != item["link"]
+                       for name, item in existing.items() if name not in removed):
+                    raise Refused(DRIFT)
                 if expected_link and current.get(expected_link[0], {}).get("link") != expected_link[1]:
                     raise Refused(DRIFT)
             if new[i] != old[i]:
-                if name == proxy.CONFIG and removed:
+                if name == info.config and removed:
                     # Check after persisting the manager's DB, immediately before
                     # the only write that can withdraw a live Telemt credential.
                     online = engine.users(root, info, previous)
@@ -388,10 +482,18 @@ def commit(root: Path, info: proxy.Snapshot, old: list[str | None], db: str,
                 if read(root, name) != old[i]:
                     raise Refused(proxy.STALE)
                 authorize()
-                replace(root / name, new[i])
+                if name == proxy.DOCKER_CONFIG:
+                    if proxy._runtime(root, info.service, info.port) != info.invocation:
+                        raise Refused(proxy.STALE)
+                    authorize()
+                    az_mt_docker.publish(root / name, old[1] or "", config, undo["docker"]["file"])
+                    authorize()
+                    az_mt_docker.reload_config(root, info.port, info.invocation)
+                else:
+                    replace(root / name, new[i])
         now, pin = proxy._check(root, confirming=True)
         if (pin != planned.revision or now.revision != pin or now.invocation != info.invocation
-                or [read(root, f) for f in FILES] != new):
+                or [read(root, f) for f in paths] != new):
             raise Refused(proxy.STALE)
         verify()
     except Exception as exc:

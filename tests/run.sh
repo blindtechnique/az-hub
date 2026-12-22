@@ -107,6 +107,7 @@ run "AZ Hub: привилегированная служба компонент�
 run "AZ Hub: обнаружение и принятие MTProxyL" "$PY" tests/test_mtproxyl.py
 run "AZ Hub: проверка Telemt и ссылок" "$PY" tests/test_mt_telemt.py
 run "AZ Hub: пользователи MTProxyL и откат" "$PY" tests/test_mt_users.py
+run "AZ Hub: MTProxyL в Docker и темы Selfmask" "$PY" tests/test_mt_external.py
 run "AZ Hub: MTProxyL в карточке Telegram" "$PY" tests/test_mt_bot_card.py
 run "AZ Hub: MTProxyL в консоли" "$PY" tests/test_mt_cli_card.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py

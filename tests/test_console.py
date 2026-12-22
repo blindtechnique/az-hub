@@ -1139,6 +1139,8 @@ class Console(unittest.TestCase):
         for state in states:
             self.assertIn(state["text"], text)
         self.assertNotIn("Подключить к AZ Hub", text)
+        self.assertIn("Обновить статус", text)
+        self.assertNotIn("Установить MTProxyL", text)
 
     def test_mtproxyl_cancel_timeout_and_confirm_fresh_plan(self):
         import az_console_components as cm
@@ -1158,7 +1160,7 @@ class Console(unittest.TestCase):
         for call in approvals:
             self.assertEqual(call.args[2], plans[0][0]["text"])
             self.assertEqual(call.kwargs["default"], 0)
-        self.assertEqual(choose.call_args.args[1], ["Обновить"])
+        self.assertEqual(choose.call_args.args[1], ["Selfmask · заглушка AZ Hub", "Обновить статус"])
         text = sys.stdout.getvalue()
         self.assertIn("Подтверждение устарело", text)
         self.assertIn(managed["text"], text)

@@ -159,7 +159,9 @@ class InstallerModules(unittest.TestCase):
     def test_mtproxyl_helpers_precede_installed_entry_points_on_legacy_upgrade(self):
         self.host.mkdir()
         names = set(az_paths.MTPROXYL_MODULES)
-        self.assertEqual(names, {"az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py", "az_mt_users.py"})
+        self.assertEqual(names, {"az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
+                                 "az_mt_users.py", "az_mt_policy.py", "az_mt_docker.py", "az_mt_selfmask.py",
+                                 "az_mt_status.py"})
         self.assertTrue(names.isdisjoint(p.name for p in az_paths._state_consumers(self.lib, self.host)))
         for entry in ("az_console_card.py", "az_bot_components.py"):
             (self.host / entry).touch()

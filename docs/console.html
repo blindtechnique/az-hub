@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AZ Hub 1.6.0 alpha · Демо консоли</title>
+<title>AZ Hub 1.7.0 alpha · Демо консоли</title>
 <link rel="icon" href="assets/az-hub.svg">
 <style>
 *{box-sizing:border-box}
@@ -49,7 +49,7 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 <h1>Консоль az-hub</h1>
 <p>В «Компонентах» включите клиентское меню или откройте «Клиенты → Anna → Приложения» и подключите INCY. Выбирайте строки стрелками или нажатием. Серые пункты недоступны в демо. Все данные вымышлены, изменения остаются в этой вкладке.</p>
 <main id="terminal" tabindex="-1">
-<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.6.0 alpha</strong></div>
+<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.7.0 alpha</strong></div>
 <section>
 <div role="status"><h2 id="name">Главное меню</h2><div id="hint"></div></div>
 <div id="items"></div>
@@ -146,11 +146,27 @@ function components(selected=1,previous=()=>home(4)){
   show('Компоненты','Выберите компонент для настройки или просмотра служб.',[
     ...['AntiZapret','OpenVPN','WG / AWG 1.5','AWG 2.0','AWG 3.1'].map(name=>[name+' · работает']),
     ['VLESS · работает',open(6,vless)],
+    ['MTProxyL',open(7,proxyStatus)],
     ['Страница подключения · включена'],['Заглушка · включена'],
-    ['Клиентское меню',open(9,portal)],
+    ['Клиентское меню',open(10,portal)],
     ['Telegram-бот · работает'],['Сбор статистики · работает'],['Сверка доступа · работает'],
-    ['Результат установки'],['Состояние служб'],['Обновить',()=>components(15,previous)]
+    ['Результат установки'],['Состояние служб'],['Обновить',()=>components(16,previous)]
   ],previous,selected);
+}
+function proxyStatus(previous){
+  show('MTProxyL','Подключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · выключен\nУстановка, обновления и настройки прокси остаются у владельца сервера.',
+    [['Selfmask · заглушка AZ Hub',()=>proxyThemes(()=>proxyStatus(previous))],
+     ['Обновить статус',()=>proxyStatus(previous)]],previous,1);
+}
+function proxyThemes(previous){
+  const title='MTProxyL / Selfmask',again=()=>proxyThemes(previous);
+  const themes=['Деревья нашего города','Ночной атлас','Линия горизонта','Первая чашка'];
+  const ports='Вход MTProxyL · TCP 4443\nTCP 80 · есть слушатель · nginx\nTCP 443 · есть слушатель · Xray\nTCP 8444 · слушателей не найдено';
+  const notice='Не меняйте домен FakeTLS, адрес и порт старых ссылок. При применении MTProxyL может перезапустить прокси.';
+  show(title,'Заглушка AZ Hub · '+themes[0]+'\n'+ports+'\n\nВыберите тему для отдельной копии.\n'+notice,
+    themes.map((label,i)=>[label+(i?'':' · текущая'),()=>confirmPlan(title,
+      ['Подготовить «'+label+'» для Selfmask?',ports,'Только главная, три статьи, значок и страница 404.',notice],
+      ()=>show(title,'Готово · '+label+'\nВ MTProxyL укажите каталог темы как локальный сайт.\nДемо · файлы не создаются.',[],again,0,'К темам'),again)]),previous);
 }
 function vless(previous,selected=1){
   const feed=()=>show('Подписки и значки',
@@ -436,32 +452,35 @@ function linkMenu(previous){
     [['Показать ссылку'],['Показать QR'],['Сохранить QR в PNG']],previous,0);
 }
 function issue(){
-  show('Выдать доступ · Anna','Доступ к странице и файлам в /my выдаётся отдельно в Telegram.',[
+  show('Выдать доступ · Anna','После подтверждения выдачи по карточке страница и /my показывают одинаковые подключения.',[
     ['Страница подключения',connectionPage],['Конфиги и QR для администратора',()=>profiles(false,true)]
   ],cardPage,1,'К карточке');
 }
 function connectionPage(note=''){
   const current=grants(),linked=grants('linked');
   const {lines}=summary(current);
+  const proxy=account.proxy&&!account.proxyPaused&&!stopped();
+  const publishedProxy=proxy&&account.page==='linked';
+  if(publishedProxy)lines.push('Прокси для Telegram');
   if(!lines.length)lines.push(account.page?'Сейчас на странице нет доступных подключений.':'Страница ещё не создана.');
   const rows=[];
-  if(current.length)rows.push(['Ссылка и QR',()=>linkMenu(connectionPage)]);
+  if(current.length||publishedProxy)rows.push(['Ссылка и QR',()=>linkMenu(connectionPage)]);
   function publish(action,replace){
     const warning=!account.page?'Ссылку и QR передайте клиенту лично.':replace?
       'Прежняя ссылка и ссылки на файлы этой страницы перестанут работать. Отправьте новый адрес клиенту.':
       'Адрес сохранится. Все, у кого есть ссылка, получат перечисленные подключения.';
     rows.push([action,()=>confirmPlan(action+' · Anna',[
-      ...summary(linked,'linked').lines,warning,'Страница будет следовать изменениям в «Подключениях» и «Приложениях».'
+      ...summary(linked,'linked').lines,...(proxy?['Прокси для Telegram']:[]),warning,'Страница будет следовать изменениям в «Подключениях» и «Приложениях».'
     ],()=>{
       account.page='linked';
       if(replace)linkMenu(()=>card(3,'Страница сохранена.'));
       else card(3,'Страница синхронизирована. Адрес сохранён.');
     },connectionPage)]);
   }
-  if(!linked.length)lines.push('Проверьте доступ и приложения в карточке.');
+  if(!linked.length)lines.push(publishedProxy?'Страница повторяет настройки карточки. Для замены ссылки добавьте подключение.':'Проверьте доступ и приложения в карточке.');
   else if(!account.page)publish('Создать страницу',true);
   else{
-    if(current.join()!==linked.join()||(current.includes('awg')&&awgGrants().join()!==awgGrants(account.awgApps,'linked').join())){
+    if((proxy&&!publishedProxy)||current.join()!==linked.join()||(current.includes('awg')&&awgGrants().join()!==awgGrants(account.awgApps,'linked').join())){
       lines.push('По прежней ссылке доступно меньше, чем в карточке.');
       publish('Синхронизировать с карточкой',false);
     }else if(account.page==='linked')lines.push('Страница повторяет настройки карточки.');
@@ -497,6 +516,31 @@ function devices(){
     device(0,'Ноутбук'),device(1,'Роутер'),['Добавить устройство'],['Лимит устройств']
   ],()=>card(5),1,'К карточке');
 }
+function proxyCard(){
+  const blocked=account.proxyPaused||(account.proxyPolicy&&stopped());
+  const lines=[blocked?'Доступ приостановлен':'Доступ открыт · подключений 0',
+    account.proxyPolicy?'Пауза карточки, истечение срока или блокировка по квоте приостановят прокси после отключения клиента.':
+    'Срок и квота VPN не ограничивают работу уже выданной ссылки на прокси.'];
+  if(account.proxy&&account.page==='legacy')lines.push('Для прежней страницы нужна синхронизация с карточкой.');
+  const rows=[];
+  if(!blocked&&!stopped())rows.push(['Показать ссылку'],['Показать QR']);
+  function toggle(label,field,message){
+    rows.push([label,()=>confirmPlan('MTProxyL · Anna',[message],()=>{
+      if(field==='proxyPolicy'&&blocked)account.proxyPaused=true;
+      account[field]=!account[field];proxyCard();
+    },proxyCard)]);
+  }
+  if(account.proxy||(!blocked&&!stopped()))toggle('В доступе клиента · '+(account.proxy?'вкл.':'выкл.'),'proxy',
+    account.proxy?'Скрыть прокси на странице и в /my? Уже полученная ссылка продолжит работать.':
+    'Ссылка и QR-код появятся в /my и на странице, если выдача настроена по карточке.');
+  if(account.proxyPolicy||(!blocked&&!stopped()))toggle('Срок и блокировки карточки · '+(account.proxyPolicy?'вкл.':'выкл.'),'proxyPolicy',
+    account.proxyPolicy?'Отключить правила? Текущее состояние прокси сохранится.':
+    'Применять правила карточки к прокси Anna? Автоматически снимается только пауза по карточке. Трафик прокси не входит в квоту VPN.');
+  if(!blocked||!stopped())toggle(account.proxyPaused?'Возобновить доступ':'Приостановить доступ','proxyPaused',
+    account.proxyPaused?'Снова разрешить прежнюю ссылку?':'Приостановить доступ с сохранением ключа?');
+  rows.push(['Отвязать от карточки'],['Удалить пользователя'],['Обновить',proxyCard]);
+  show('MTProxyL · Anna',lines.join('\n'),rows,()=>card(10),1,'К карточке');
+}
 function card(index=1,note=''){
   const disabled=Object.keys(account.access).filter(id=>!account.access[id]).map(id=>offers[id].replace('Anna · ',''));
   const limit=account.slow&&exhausted()?String(account.speed).split('/').map(n=>Math.min(+n||account.slow,account.slow)).join('/'):account.speed;
@@ -508,9 +552,9 @@ function card(index=1,note=''){
     ['Подключения',modes],['Приложения',applications],['Выдать доступ',issue],
     ['Профили и файлы · '+protocols.length,profiles],['Устройства · 2',devices],
     ['Доступ и срок',access],['Статистика',()=>profiles(true)],['Общая квота',budget],['Скорость',rates],
-    ['Дополнительно',()=>show('Дополнительно · Anna','Анна · ноутбук и роутер',[
+    ['MTProxyL',proxyCard],['Дополнительно',()=>show('Дополнительно · Anna','Анна · ноутбук и роутер',[
       ['Описание'],['Объединить'],['Отделить профиль']
-    ],()=>card(10),1,'К карточке')],['Обновить',()=>card(11)]
+    ],()=>card(11),1,'К карточке')],['Обновить',()=>card(12)]
   ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{
@@ -535,6 +579,7 @@ document.addEventListener('keydown',e=>{
 function reset(){
   account={quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
     access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
+    proxy:false,proxyPaused:false,proxyPolicy:false,
     enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,awgApps:['amnezia'],issued:['amnezia'],apps:['happ']};
   home();
 }

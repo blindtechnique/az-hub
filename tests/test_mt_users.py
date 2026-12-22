@@ -12,6 +12,7 @@ import test_mtproxyl as fx
 import az_approval
 import az_bot_components as worker
 import az_mt_store as store
+import az_mt_policy as policy
 import az_mt_users as users
 import az_mtproxyl as proxy
 
@@ -531,6 +532,196 @@ class Users(unittest.TestCase):
         self.wg.unlink()
         with self.assertRaises(proxy.Refused):
             self.bot("link", binding)
+
+    def set_rule(self, **rule):
+        card = users._card(self.root, self.key)
+        path = self.root / users.registry.STORE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        users.registry.save(path, {self.key: dict(refs=[card["profiles"][0]["ref"]],
+                                                 description="", public=[], **rule)})
+
+    def test_follow_opt_in_expiry_pause_quota_throttle_and_same_link(self):
+        binding = self.apply("create")["binding"]
+        before = self.files()
+        link = self.cli("link", binding)
+        self.set_rule(access=dict(until=1, paused=False))
+        with patch.object(users, "snapshot", side_effect=AssertionError):
+            self.assertEqual(policy.sync(self.root), [])
+        self.assertEqual(before, self.files())
+        self.set_rule()
+        self.apply("policy-on", binding)
+        self.assertEqual(before[:2], self.files()[:2])
+        quota = dict(limit=5, used=5, marks={}, vless={})
+        for rule in (dict(access=dict(until=1, paused=False)), dict(access=dict(until=0, paused=True)),
+                     dict(budget=quota)):
+            self.set_rule(**rule)
+            self.assertEqual(policy.sync(self.root), [])
+            stopped = self.files()
+            self.assertNotIn("alice", tomllib.loads(stopped[1])["access"]["users"])
+            self.assertIn(RECORD, stopped[0])
+            self.assertNotIn("policy", store.bindings(stopped[2])["alice"])
+            self.assertEqual(store.with_policy(stopped[2], stopped[4])["alice"]["policy"]["state"], "held")
+            self.assertEqual(policy.sync(self.root), [])
+            self.set_rule(budget=dict(quota, throttle=1))
+            self.assertEqual(policy.sync(self.root, allow_resume=False), [])
+            self.assertEqual(self.files(), stopped)
+            self.assertEqual(policy.sync(self.root), [])
+            self.assertEqual(self.cli("link", binding), link)
+            self.assertEqual(self.files()[:2], before[:2])
+        self.apply("disable", binding)
+        self.set_rule()
+        self.assertEqual(policy.sync(self.root), [])
+        self.assertIn("enable", self.cli()["actions"])
+        self.apply("enable", binding)
+        self.assertEqual(self.cli("link", binding), link)
+
+    def test_follow_live_connections_stale_account_unbind_and_manual_override(self):
+        binding = self.apply("create")["binding"]
+        self.apply("policy-on", binding)
+        self.active["alice"] = 2
+        self.set_rule(access=dict(until=0, paused=True))
+        original = self.files()
+        self.assertEqual(policy.sync(self.root), [store.ACTIVE])
+        self.assertEqual(original, self.files())
+        self.active.clear()
+        self.assertEqual(policy.sync(self.root), [])
+        held = self.files()
+        self.set_rule()
+        self.wg.write_text(self.wg.read_text().replace("fixture1", "unrelated"))
+        self.assertEqual(policy.sync(self.root), [policy.CHECK])
+        self.assertEqual(self.files(), held)
+        self.wg.write_text(self.wg.read_text().replace("unrelated", "fixture1"))
+        self.apply("policy-off", binding)
+        self.assertEqual(policy.sync(self.root), [])
+        self.assertEqual(held[:2], self.files()[:2])
+        self.apply("enable", binding)
+        self.apply("policy-on", binding)
+        self.apply("unbind", binding)
+        self.assertNotIn("policy", store.with_policy(self.files()[2], self.files()[4])["alice"])
+        option = next(i["id"] for i in self.cli()["choices"] if i["name"] == "alice")
+        self.assertIn("policy-on", self.apply("bind", option)["actions"])
+
+    def test_follow_rejects_foreign_identity_and_stale_confirmation(self):
+        user = self.cli()["choices"][0]["id"]
+        foreign = self.apply("bind", user)["binding"]
+        with self.assertRaises(proxy.Refused):
+            self.cli("policy-on", foreign)
+        rows = store.bindings(self.files()[2])
+        rows[LEGACY]["policy"] = dict(card=self.key, state="held")
+        with self.assertRaises(proxy.Refused):
+            store.bindings(json.dumps(rows))
+        self.apply("unbind", foreign)
+        binding = self.apply("create")["binding"]
+        plan = self.bot("policy-on", binding)
+        self.set_rule(access=dict(until=1, paused=False))
+        with self.assertRaises(ValueError):
+            self.bot("policy-on", binding, plan["confirm"])
+        self.assertIsNone(self.files()[4])
+
+    def test_follow_invalid_policy_wrong_client_and_stale_snapshot_do_not_act(self):
+        import uuid
+        binding = self.apply("create")["binding"]
+        approval = self.bot("policy-on", binding)
+        self.assertIn("policy-off", self.bot("policy-on", binding, approval["confirm"])["actions"])
+        original = self.files()
+        self.assertEqual(policy.sync(self.root), [])  # No registry policy for a standalone profile.
+        self.set_rule(client_id=str(uuid.uuid4()), access=dict(until=1, paused=False))
+        self.assertEqual(policy.sync(self.root), [policy.CHECK])
+        self.set_rule(access=dict(until=1, paused=False))
+        with patch.object(policy.time, "monotonic", side_effect=[10, 20]):
+            self.assertEqual(policy.sync(self.root), [policy.CHECK])
+        snapshot = users.snapshot
+        def rotated(root, key):
+            state = snapshot(root, key)
+            state.bindings["alice"]["id"] = "0"*16
+            return state
+        with patch.object(users, "snapshot", side_effect=rotated):
+            self.assertEqual(policy.sync(self.root), [policy.CHECK])
+        self.assertEqual(self.files(), original)
+        store.replace(self.root / store.POLICIES, json.dumps({"alice": "follow"}))
+        self.assertEqual(policy.sync(self.root), [policy.CHECK])
+        self.assertEqual(self.files()[:4], original[:4])
+        store.replace(self.root / store.POLICIES, "{}")
+        self.assertEqual(policy.sync(self.root), [])
+        self.assertEqual(self.files()[:4], original[:4])
+
+    def test_follow_interrupted_after_account_and_policy_write_recovers_together(self):
+        binding = self.apply("create")["binding"]
+        self.apply("policy-on", binding)
+        old = self.files()
+        self.set_rule(access=dict(until=1, paused=False))
+        with patch.object(store, "finish", side_effect=SystemExit), self.assertRaises(SystemExit):
+            policy.sync(self.root)
+        self.assertTrue((self.root / store.PENDING).is_file())
+        self.assertNotEqual(old[4], self.files()[4])
+        with patch("builtins.print"):
+            store.recover(self.root)
+        self.assertEqual(self.files(), old)
+        self.assertEqual(policy.sync(self.root), [])
+        self.assertNotIn("alice", tomllib.loads(self.files()[1])["access"]["users"])
+
+    def test_follow_prune_waits_for_live_proxy_and_scheduled_warnings_are_isolated(self):
+        import az_access
+        binding = self.apply("create")["binding"]
+        self.apply("policy-on", binding)
+        self.set_rule(access=dict(until=1, paused=False), temporary=True)
+        self.active["alice"] = 1
+        self.assertEqual(policy.sync(self.root), [store.ACTIVE])
+        self.assertIn("MTProxyL", str(az_access.prune(self.root, lambda *args: self.fail())))
+        self.active.clear()
+        self.assertEqual(policy.sync(self.root), [])
+        users.registry.check_proxy_detach(self.root, self.key, users._card(self.root, self.key)["client_id"],
+                                          pruning=True)
+        with patch.object(az_access, "sync", return_value={"errors": []}), patch.object(Path, "is_file", return_value=True), \
+                patch.object(policy, "sync", return_value=[store.ACTIVE]) as sync:
+            result = az_access.scheduled_sync(Path("/"), lambda _: [])
+            sync.assert_called_once_with(Path("/"), allow_resume=True)
+            self.assertEqual(result, {"errors": [], "mt_warnings": [store.ACTIVE]})
+
+    def test_follow_merging_away_a_card_requires_release_including_after_preview(self):
+        import az_clients
+        import az_bot_profiles
+        binding = self.apply("create")["binding"]
+        def merge(token=""):
+            return az_clients.request(self.root, "merge", self.other, self.key, token)
+        plan = merge()
+        self.apply("policy-on", binding)
+        with self.assertRaisesRegex(ValueError, "MTProxyL"):
+            merge(plan["confirm"])
+        with self.assertRaisesRegex(ValueError, "MTProxyL"):
+            merge()
+        other_side = self.wg.with_name("vpn.conf")
+        self.fx.put(other_side, "# Client = alice\n[Peer]\nPublicKey = fixture3\n")
+        with patch("az_console.protocols", return_value={"vanilla"}):
+            with self.assertRaisesRegex(ValueError, "MTProxyL"):
+                az_bot_profiles.check(self.root, "profile-delete", self.key, "alice", "vanilla")
+        other_side.unlink()
+        self.apply("policy-off", binding)
+        before = self.files()[:2]
+        self.assertTrue(merge(merge()["confirm"])["saved"])
+        self.assertEqual(policy.sync(self.root), [])
+        self.assertFalse(users.console(self.root, self.other)["binding"])
+        self.assertEqual(before, self.files()[:2])
+
+    def test_backup_hint_requires_same_client_login_and_identity_and_new_consent(self):
+        binding = self.apply("bind", self.cli()["choices"][0]["id"])["binding"]
+        refs = store.export_references(self.root)
+        self.assertEqual(len(refs), 1)
+        self.apply("unbind", binding)
+        path = self.root / store.HINTS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.replace(path, json.dumps(refs))
+        choices = self.cli()["choices"]
+        self.assertIn("совпадает с архивом", choices[0]["name"])
+        self.assertNotIn("link", self.cli()["actions"])
+        self.assertNotIn("совпадает", str(users.console(self.root, self.other)))
+        self.db.write_text(self.db.read_text().replace("|123|", "|456|"))
+        self.assertNotIn("совпадает", str(self.cli()))
+        store.replace(path, json.dumps([dict(client="fake", owned=True)]))
+        with self.assertRaises(proxy.Refused):
+            store.references(path)
+        self.assertNotIn("совпадает", str(self.cli()))
+        self.assertEqual(store.bindings(self.files()[2]), {})
 
     def test_orphan_detach_requires_missing_card_exact_name_and_terminal(self):
         self.apply("create")

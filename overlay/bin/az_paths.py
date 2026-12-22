@@ -30,8 +30,10 @@ DOCTOR_MODULES = (
 )
 MT_DELIVERY_MODULES = (
     "az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
+    "az_mt_docker.py",
 )
-MTPROXYL_MODULES = (*MT_DELIVERY_MODULES, "az_mt_users.py")
+MTPROXYL_MODULES = (*MT_DELIVERY_MODULES, "az_mt_users.py", "az_mt_policy.py", "az_mt_selfmask.py",
+                    "az_mt_status.py")
 FILES = {
     "clients", "client-registry.json", "client-registry.lock", "client-registry.actions.lock",
     "client-registry.access.lock", "access-status.json", "install-state.env", "bot.env", "expiry.tsv",
