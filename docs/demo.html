@@ -78,7 +78,7 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 <section>
 <div class="kicker">Telegram · AZ Hub 1.7.0 alpha</div>
 <h1>Клиент и администратор</h1>
-<p>В демо два отдельных чата. В <strong>/my</strong> запросите для Анны ещё 5 ГБ. В <strong>/start</strong> откройте «Заявки» и проверьте новую квоту перед подтверждением.</p>
+<p>В <strong>/my → Anna</strong> задайте вопрос администратору или запросите ещё 5 ГБ. Переключитесь в <strong>/start → Заявки</strong>, чтобы ответить Анне или проверить новую квоту.</p>
 <nav aria-label="Сценарии">
 <button data-go="home"><b>01</b><span>Карточка<small>Профили, устройства и расход трафика</small></span></button>
 <button data-go="term"><b>02</b><span>Срок и квота<small>Продлите доступ или добавьте 10 ГБ</small></span></button>
@@ -108,7 +108,7 @@ let appDraft,routerDraft;
 const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
   routers:true,linked:false,awg:true,awgApps:['amnezia'],issued:['amnezia'],revoked:false,serial:1,period:0,critical:true,
   portal:true,intake:false,access:'legacy',proxy:false,proxyPolicy:false,proxyPaused:false,
-  requests:[],devices:new Set(['phone','laptop']),
+  requests:[],tickets:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
 let state=initial();
 const modes={az:'AntiZapret',vpn:'Полный VPN'};
@@ -249,6 +249,69 @@ function render(page='home',announce=true,fromRequest=null){
     };
   }
   const requestTitle='📝 <b>Заявки</b> · Anna\n\n';
+  function support(){
+    const list=()=>render(page);
+    const open=state.tickets.find(t=>!t.closed);
+    const status=t=>t.closed?'Закрыто':t.waiting?'⏳ Ожидает ответа':'✅ Есть ответ';
+    const title='💬 <b>'+(personal?'Связь с администратором · Anna':'Обращения клиентов')+'</b>';
+    // The sample installation has one owner. Use only prepared messages, with no free text or network.
+    function compose(ticket){
+      const follow=ticket&&ticket.messages.length>=2;
+      const body=personal
+        ?(follow?'А как запросить ещё трафик?':'Где посмотреть, сколько трафика осталось?')
+        :(follow?'В карточке выберите «Заявки» → «Увеличить квоту».':'В /my откройте Anna. Остаток указан под общим лимитом.');
+      draw('💬 <b>Сообщение по обращению</b>\n\n'+body,[
+        [button('Отправить пример',()=>{
+          if(!ticket){
+            ticket={number:String(state.tickets.length+1).padStart(6,'0'),messages:[]};
+            state.tickets.unshift(ticket);
+          }
+          ticket.messages.push({body,client:personal});
+          ticket.waiting=personal;
+          showTicket(ticket);
+        })],
+        [button('⬅️ Назад',()=>ticket?showTicket(ticket):list())]
+      ],true);
+      guide.textContent='В Telegram ответьте на подсказку бота своим текстом. В демо можно отправить только подготовленный пример.';
+    }
+    function showTicket(ticket){
+      const actions=[];
+      const action=(label,fn)=>actions.push([button(label,fn)]);
+      let note='💬 <b>Обращение №'+ticket.number+'</b> · Anna\n'+status(ticket);
+      if(!personal&&!ticket.taken){
+        note+='\n\nПосле принятия вам откроется переписка.';
+        action('Взять в работу',()=>{ticket.taken=true;showTicket(ticket)});
+      }else{
+        for(const m of ticket.messages){
+          const author=m.client?(personal?'Вы':'Клиент'):'Администратор';
+          note+='\n\n<b>'+author+'</b>\n'+m.body;
+        }
+        if(!ticket.closed){
+          if(personal!==ticket.waiting)action(personal?'✍️ Продолжить':'✍️ Ответить',()=>compose(ticket));
+          action('🔄 Обновить',()=>showTicket(ticket));
+          action('Закрыть обращение',()=>{ticket.closed=true;showTicket(ticket)});
+        }
+      }
+      action('⬅️ Назад',list);
+      draw(note,actions,true);
+      guide.textContent=ticket.closed?'Обращение закрыто. Анна может открыть историю в своей карточке.':
+        ticket.waiting?'В демо есть только владелец. Откройте /start → «Заявки» → «Обращения клиентов».':
+        'Ответ доступен в /my → Anna → «Написать администратору».';
+    }
+    let note=title;
+    if(personal&&!open){
+      if(state.tickets.length<3)row(button('✍️ Задать вопрос',()=>compose(null)));
+      else note+='\n\nМожно открыть до трёх обращений за 24 часа.';
+    }
+    if(!personal&&!open)note+='\n\nНет открытых обращений.';
+    for(const t of state.tickets.filter(t=>personal||!t.closed)){
+      const label=personal?status(t):(!t.taken?'🆕':t.waiting?'✍️':'✅')+' Anna';
+      row(button(label+' · №'+t.number,()=>showTicket(t)));
+    }
+    row(button('🔄 Обновить',list));
+    back(personal?'myCard':'inbox');
+    draw(note,rows,announce);
+  }
   function offer(request,previous){
     const lost=request.kind==='lost';
     const hint=lost?'\n\nПопросить администратора отозвать все ключи этого устройства и выдать замену? До отзыва старые ключи продолжают работать. Сброс HWID их не отключает.':
@@ -457,6 +520,7 @@ function render(page='home',announce=true,fromRequest=null){
       if(follows()&&clientFiles().length)row(go('📥 Скачать конфиги','myFiles'));
       if(follows()&&proxyEnabled())row(go('✈️ Прокси для Telegram','myProxy'));
       row(go('📝 Заявки','myRequests'));
+      row(go('💬 Написать администратору','myHelp'));
       row(go('🔄 Обновить','myCard'),go('👤 Мой доступ','mine'));break;
     case 'myFiles':
     case 'myMoreFiles':{
@@ -530,9 +594,12 @@ function render(page='home',announce=true,fromRequest=null){
       }
       if(state.requests.length)row(go('🔄 Обновить','myRequests'));
       back('myCard');break;
+    case 'myHelp':
+    case 'help':return support();
     case 'inbox':
       text='📨 <b>Заявки клиентов</b>';
-      if(!pending().length)text+='\n\nНет открытых заявок.';
+      row(go('💬 Обращения клиентов','help'));
+      if(!pending().length)text+='\n\nНет открытых заявок на изменение доступа.';
       for(const request of pending())row(button('⏳ '+demoID+' · '+request.title,()=>review(request)));
       row(go('🔄 Обновить','inbox'));back('main');break;
     case 'extra':

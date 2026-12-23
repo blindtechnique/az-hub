@@ -94,8 +94,8 @@ import inspect, sys
 sys.path.insert(0, sys.argv[1])
 import az_bot_delivery, az_bot_presence, az_bot_geo, az_bot_limits, az_bot_admin, az_bot_clients
 assert callable(az_bot_clients.respond) and callable(az_bot_admin.respond)
-import az_bot_requests, az_bot_decisions
-assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change)
+import az_bot_requests, az_bot_decisions, az_bot_support
+assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change) and callable(az_bot_support.respond)
 import az_access, awg_stats
 import az_bot_components, az_mtproxyl
 assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
@@ -129,9 +129,9 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         deployed = self.deploy()
         self.assertIn(self.dest / "az_bot_clients.py", deployed)
         self.assertIn(self.dest / "az_bot_files.py", deployed)
-        for script in ("az_bot_requests.py", "az_bot_decisions.py", "az_bot_hwid.py"):
+        for script in ("az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py", "az_bot_hwid.py"):
             self.assertIn(self.dest / script, deployed)
-        for script in ("client_requests.py", "request_review.py", "client_downloads.py", "client_hwid.py", "mt_card.py"):
+        for script in ("client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_hwid.py", "mt_card.py"):
             self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
         self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()

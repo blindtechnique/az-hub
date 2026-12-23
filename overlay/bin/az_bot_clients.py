@@ -530,19 +530,14 @@ def console_settings(root: Path, op: str, expected: str) -> Payload:
     return respond(root, owner, op, [bot, "", expected], console=True)
 
 
-def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False) -> Payload:
-    validate(op, value)
-    bot, key, expected = value
-    owner = identity(root, bot)
-    admin = op in ADMIN
-    acl = registry.fingerprint(grant(root, uid)) if admin else ""
+@contextmanager
+def registry_locks(root: Path, *, write: bool, wait: bool) -> Iterator[None]:
     path = root / registry.STORE
     # Match the registry lock order. Each socket worker serves a single request.
     with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
-        write = op in ("approve", "approve-follow")
         # A boot-time access reconciliation can briefly own either lock.
         # Wait only for reads, before touching the database or starting an action.
-        deadline = time.monotonic() + (0.4 if op in READS or op in ("status", "settings", "grants") else 0)
+        deadline = time.monotonic() + (0.4 if wait else 0)
         while True:
             try:
                 for stream in (actions, lock):
@@ -553,6 +548,18 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.025)
+        yield
+
+
+def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False) -> Payload:
+    validate(op, value)
+    bot, key, expected = value
+    owner = identity(root, bot)
+    admin = op in ADMIN
+    acl = registry.fingerprint(grant(root, uid)) if admin else ""
+    write = op in ("approve", "approve-follow")
+    wait = op in READS or op in ("status", "settings", "grants")
+    with registry_locks(root, write=write, wait=wait):
         audit: AbstractContextManager[object] = nullcontext()
         if admin and op not in ("status", "settings", "grants"):
             audit = (az_audit.console(root, "tg-" + op) if console

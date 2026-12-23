@@ -100,6 +100,7 @@ run "AZ Hub: Доктор и обновления без root у бота" "$PY"
 run "AZ Hub: администраторы и персональные уведомления через отдельную службу" "$PY" tests/test_bot_admin_service.py
 run "AZ Hub: Telegram ID, приглашения и доступ только к своим карточкам" "$PY" tests/test_client_portal.py
 run "AZ Hub: заявки клиентов и однократное подтверждение" "$PY" tests/test_client_requests.py
+run "AZ Hub: приватность обращений и однократный ответ" "$PY" tests/test_client_support.py
 run "AZ Hub: личные устройства, сброс HWID и потеря" "$PY" tests/test_client_hwid.py
 run "AZ Hub: возврат клиентского меню после отката и сохранность обеих баз" "$PY" tests/test_portal_rollback.py
 run "AZ Hub: геолокация через отдельную службу" "$PY" tests/test_bot_geo_service.py

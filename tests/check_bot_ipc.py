@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT/"overlay/bin"))
 from az_bot_runtime import WORKERS
 from az_paths import REGISTRY_MODULES, STATS_MODULES
 
-MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "decisions", "files", "hwid")]
+MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "support", "decisions", "files", "hwid")]
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "overlay/bin/az_mtproxyl.py",
            "overlay/bin/az_mt_telemt.py", "overlay/bin/az_mt_store.py", "overlay/bin/az_mt_delivery.py", "overlay/bin/az_mt_users.py",
@@ -19,7 +19,7 @@ SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "overlay/bin/az_mt_status.py",
            "overlay/bin/az_audit.py", "bot/registry_reader.py", "overlay/bin/az_approval.py",
            "overlay/bin/az_bot_runtime.py", "overlay/bin/az_bot_envs.py")
-# Real FSM coverage is collected by runtime122.py with the pinned aiogram.
+# Dispatcher and FSM coverage is collected by runtime122.py with the pinned aiogram.
 SUPPORT_CASES = {
     "mtproxyl": (),
     "mt_telemt": (), "mt_users": (), "mt_external": (),
@@ -31,7 +31,7 @@ CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/acces
              "vless/restore_policy.py", "vless/service_files.py", "bot/client_routes.py",
              "overlay/bin/az_connections.py", "overlay/bin/az_console_connections.py", "bot/client_connections.py",
              "overlay/bin/az_install_checks.py")
-SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_hwid", "bot_limits_service", "bot_profiles_service",
+SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_support", "client_hwid", "bot_limits_service", "bot_profiles_service",
           "bot_archive_service", "bot_delivery_service", "bot_component_service",
           "bot_settings_service", "bot_geo_service", "bot_maintenance", "registry_reader")
 
@@ -83,7 +83,8 @@ def main() -> None:
         if missing:
             sys.exit("Нет проверки типов и покрытия для " + ", ".join(sorted(missing)))
         os.environ["COVERAGE_FILE"] = str(Path(work)/".coverage-workers")
-        run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT, "bot/dialog_storage.py")
+        run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT,
+            "bot/dialog_storage.py", "bot/client_support.py")
         for suite in (("registry_reader", "bot_admin_service") if support_only else SUITES):
             # Separate processes keep the Telegram and installed-module stubs isolated.
             run("coverage", "run", "--branch", "--append", f"tests/test_{suite}.py")

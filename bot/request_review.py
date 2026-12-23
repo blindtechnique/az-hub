@@ -32,7 +32,7 @@ def summary(item):
 
 
 def listing(result, page):
-    rows = []
+    rows = [[("💬 Обращения клиентов", "rq:s:list:0")]]
     for row in result["items"]:
         mark = {"pending": "⏳", "review": "🔎", "running": "⚙️"}[row["state"]]
         rows.append([(f"{mark} {row['uid']} · " + row["title"], "rq:view:" + reference(row["id"], page))])
@@ -43,7 +43,7 @@ def listing(result, page):
         nav.append(("→", f"rq:list:{page+1}"))
     if nav:
         rows.append(nav)
-    text = "📨 <b>Заявки клиентов</b>" + ("" if result["items"] else "\n\nНет открытых заявок.")
+    text = "📨 <b>Заявки клиентов</b>" + ("" if result["items"] else "\n\nНет открытых заявок на изменение доступа.")
     return text, rows + [[("🔄 Обновить", f"rq:list:{page}")], back()]
 
 
@@ -221,6 +221,14 @@ async def check_status(c, panel, action, pending):
 async def menu(c, state, action, panel, *, show_card):
     if not panel.private_admin(c) or bot_admins.request_actor() != c.from_user.id:
         return
+    if action.startswith("rq:s:"):
+        import client_support
+        await state.clear()
+        # An edit inherits the original message's forwarding policy. Move from an
+        # ordinary admin menu to a protected message before showing a conversation.
+        protected = getattr(c.message, "has_protected_content", False)
+        target = c.message.message_id if protected or action.startswith("rq:s:list:") else None
+        return await client_support.menu(panel.bot, c.from_user.id, action, target, staff=True)
     pending = (await state.get_data()).get("client_decision")
     try:
         if match := re.fullmatch("rq:card:" + ROUTE, action):

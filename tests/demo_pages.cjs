@@ -1,4 +1,4 @@
-// Optional: node tests/demo_pages.cjs [--screenshots] [--menus-only] with Playwright and local Chrome.
+// Optional: node tests/demo_pages.cjs [--screenshots] [--menus-only] [--support-only] with Playwright and local Chrome.
 // --amnezia-only renders the server template locally with synthetic grants and no network.
 const {chromium}=require('playwright');
 const {pathToFileURL}=require('node:url');
@@ -120,6 +120,35 @@ async function check(browser){
   const myMenu=()=>el('.commands [data-go=mine]').click();
   const startMenu=()=>el('.commands [data-go=main]').click();
   const chat=()=>el('#screen').innerText();
+  await myMenu();await button('Anna');await button('💬 Написать администратору');
+  await button('✍️ Задать вопрос');await button('Отправить пример');
+  assert.match(await chat(),/Ожидает ответа/);
+  assert.doesNotMatch(await chat(),/Продолжить/);
+  await startMenu();await button('📨 Заявки');await button('💬 Обращения клиентов');
+  await button('🆕 Anna · №000001');
+  assert.doesNotMatch(await chat(),/сколько трафика/);
+  await button('Взять в работу');assert.match(await chat(),/сколько трафика/);
+  await button('✍️ Ответить');await button('Отправить пример');
+  assert.doesNotMatch(await chat(),/✍️ Ответить/);
+  await myMenu();await button('Anna');await button('💬 Написать администратору');
+  await button('✅ Есть ответ · №000001');
+  assert.match(await chat(),/Остаток указан/);
+  await button('✍️ Продолжить');await button('Отправить пример');
+  await startMenu();await button('📨 Заявки');await button('💬 Обращения клиентов');
+  await button('✍️ Anna · №000001');assert.match(await chat(),/запросить ещё трафик/);
+  await button('✍️ Ответить');await button('Отправить пример');await button('Закрыть обращение');
+  await button('⬅️ Назад');assert.match(await chat(),/Нет открытых обращений/);
+  await button('⬅️ Назад');assert.match(await chat(),/Нет открытых заявок/);
+  await myMenu();await button('Anna');assert.match(await chat(),/осталось 62 ГБ/);
+  await button('💬 Написать администратору');await button('Закрыто · №000001');
+  assert.match(await chat(),/Увеличить квоту/);
+  assert.doesNotMatch(await chat(),/Продолжить|Закрыть обращение/);
+  assert.deepEqual(errors,[]);
+  if(process.argv.includes('--support-only')){
+    console.log('OK: private conversation demo, owner reply, history, closure, unchanged quota');
+    return;
+  }
+  await el('#reset').click();
   await myMenu();await button('Anna');
   assert.doesNotMatch(await chat(),/Последний IP|💬 Telegram|Доступ и срок|📨 Заявки/);
   await button('🔗 Страница подключения');
@@ -711,7 +740,7 @@ async function check(browser){
 (async()=>{
   const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking']});
   try{
-    if(!menusOnly)await checkVlessAmnezia(browser);
+    if(!menusOnly&&!process.argv.includes('--support-only'))await checkVlessAmnezia(browser);
     if(!process.argv.includes('--amnezia-only'))await check(browser);
   }finally{await browser.close()}
 })().catch(err=>{console.error(err);process.exitCode=1});

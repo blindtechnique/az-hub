@@ -36,7 +36,11 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
     require(type(data) is dict and data.keys() == {"actor", "op", "value", "token"})
     uid, op, value, token = (data[k] for k in ("actor", "op", "value", "token"))
     require(valid_id(uid) and type(op) is str and type(token) is str)
-    if op.startswith("tg-rq-"):
+    if op.startswith("tg-help-"):
+        import az_bot_support
+        require(not token)
+        az_bot_support.validate(op[8:], value)
+    elif op.startswith("tg-rq-"):
         import az_bot_requests
         require(not token)
         az_bot_requests.validate(op[6:], value)
@@ -208,6 +212,9 @@ def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -
 
 def respond(root: Path, raw: bytes) -> Payload:
     uid, op, value, token = decode(raw)
+    if op.startswith("tg-help-"):
+        import az_bot_support
+        return az_bot_support.respond(root, uid, op[8:], value, roster)
     if op.startswith("tg-rq-"):
         import az_bot_requests
         return az_bot_requests.respond(root, uid, op[6:], value)

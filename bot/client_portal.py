@@ -20,6 +20,8 @@ UNAVAILABLE = "Доступ не подтверждён или данные из
 EMPTY = "Нет подтверждённых привязок. Попросите приглашение у администратора."
 LINKED = "✅ Привязка подтверждена. Откройте /my."
 BUSY = "Повторите через несколько секунд."
+SUPPORT_STALE = ("Обращение недоступно или уже изменилось. Проверьте историю через /my или «Заявки» "
+                 "перед повторной отправкой.")
 BATCH = 7
 # One polling process per bot. Keep the keyboard in sync with /my without
 # reading the protected settings database on every admin navigation event.
@@ -72,7 +74,8 @@ async def authorized(bot, method):
         if attachment:
             if op != attachment or len(args) != 1:
                 raise bot_admins.Revoked()
-        elif op not in ("mine", "card", "devices", "page", "files", "rq-menu", "rq-result") or args:
+        elif op not in ("mine", "card", "devices", "page", "files", "rq-menu", "rq-result",
+                         "help-mine", "help-view", "help-list", "help-read") or args:
             raise bot_admins.Revoked()
         current = await _read(bot, uid, op, key, *args)
         if op == "file":
@@ -86,24 +89,30 @@ async def authorized(bot, method):
         if not stamp or current.get("stamp") != stamp or not bot_jobs.current_visit():
             raise bot_admins.Revoked()
     else:
-        if attachment or method.text not in (UNAVAILABLE, EMPTY, LINKED, BUSY, _pending(uid)):
+        if attachment or method.text not in (UNAVAILABLE, EMPTY, LINKED, BUSY, SUPPORT_STALE, _pending(uid)):
             raise bot_admins.Revoked()
         if method.reply_markup and method.reply_markup != kb([back("mine:list:0")]):
             raise bot_admins.Revoked()
     return True
 
 
-async def _reply_to(bot, uid, text, rows=None, *, message_id=None, proof=None):
+async def _reply_to(bot, uid, text, rows=None, *, message_id=None, proof=None, prompt=False):
     from aiogram.methods import EditMessageText, SendMessage
-    from aiogram.types import LinkPreviewOptions
+    from aiogram.types import ForceReply, LinkPreviewOptions
 
     options = dict(chat_id=uid, text=text, parse_mode="HTML", reply_markup=kb(rows) if rows else None,
                    link_preview_options=LinkPreviewOptions(is_disabled=True))
+    if prompt:
+        if message_id or rows or not proof or proof[0] not in ("help-mine", "help-view", "help-read"):
+            raise bot_admins.Revoked()
+        options["reply_markup"] = ForceReply(force_reply=True, input_field_placeholder="Введите сообщение")
     method = (EditMessageText(message_id=message_id, **options) if message_id else
               SendMessage(protect_content=True, **options))
     token = _reply.set((method, uid, proof))
     try:
-        await bot(method)
+        result = await bot(method)
+        if prompt:
+            return result
     finally:
         _reply.reset(token)
 
@@ -171,11 +180,15 @@ def _card(data, view, index):
     if data.get("mtproxy"):
         rows.append([("✈️ Прокси для Telegram", f"mine:mt:{handle}:{data['mtproxy']}")])
     rows.append([("📝 Заявки", "mine:q:m:" + handle)])
+    rows.append([("💬 Написать администратору", "mine:s:mine:" + handle)])
     rows.append([("🔄 Обновить", "mine:card:" + handle), ("👤 Мой доступ", "mine:list:0")])
     return "\n".join(lines), rows
 
 
 async def _client(bot, uid, action, message_id, *, start=False, sender_name=""):
+    if action.startswith("mine:s:"):
+        import client_support
+        return await client_support.menu(bot, uid, action, message_id, staff=False)
     if action.startswith(("mine:devices:", "mine:h:")):
         import client_hwid
         return await client_hwid.client(bot, uid, action, message_id)
@@ -243,6 +256,8 @@ async def _visit(bot, event, uid, claim, callback, start):
 
 def install(dp, bot, is_admin):
     # Only intercept the narrow personal namespace before the original private_admin filters.
+    import client_support
+    prompts = client_support.Prompts()
     recent = OrderedDict()
     slots = asyncio.Semaphore(2)
 
@@ -256,17 +271,28 @@ def install(dp, bot, is_admin):
         uid = user.id
         text = (getattr(event, "text", None) or "").strip()
         claim = re.fullmatch(r"/start\s+tg_([A-Za-z0-9_-]{32})", text)
-        if callback is not None and callback.startswith("mine:"):
+        replying = (callback is None and text not in ("/my", "/start") and not claim
+                    and client_support.is_reply(bot, message))
+        if callback is not None and callback.startswith(("mine:", "rq:s:")):
             if (getattr(getattr(message, "from_user", None), "id", None) != bot.id
                     or not any(b.callback_data == callback for row in getattr(
                         getattr(message, "reply_markup", None), "inline_keyboard", []) for b in row)):
                 return
-        elif text != "/my" and not claim and not (text == "/start" and not is_admin(uid)):
+        elif not replying and text != "/my" and not claim and not (text == "/start" and not is_admin(uid)):
+            if callback or text.startswith("/"):
+                prompts.cancel(uid)
             if is_admin(uid):
                 return await handler(event, data)
             return
         if (user.is_bot or getattr(message, "business_connection_id", None)
                 or getattr(message, "forward_origin", None) or getattr(message, "via_bot", None)):
+            return
+        if not replying:
+            prompts.cancel(uid)
+        if callback and callback.startswith("rq:s:"):
+            if is_admin(uid):
+                with prompts.active():
+                    return await handler(event, data)
             return
         now = time.monotonic()
         update_id = getattr(data.get("event_update"), "update_id", None)
@@ -289,7 +315,12 @@ def install(dp, bot, is_admin):
                     await _reply_to(bot, uid, BUSY)
                 return
             try:
-                await _visit(bot, event, uid, claim, callback, text == "/start")
+                if replying:
+                    async with bot_jobs.navigation(uid):
+                        await prompts.receive(bot, uid, message, is_admin)
+                else:
+                    with prompts.active():
+                        await _visit(bot, event, uid, claim, callback, text == "/start")
             finally:
                 slots.release()
         except (TelegramAPIError, OSError):
