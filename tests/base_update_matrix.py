@@ -1,4 +1,4 @@
-"""Offline matrix. Supply OLD and NEW codeload archives, plus PREVIOUS for the parser transition."""
+"""Offline matrix. Supply OLD and NEW archives, optionally PREVIOUS and EARLIER."""
 import itertools
 from pathlib import Path
 import subprocess
@@ -29,13 +29,14 @@ def check_parsers(root, previous, current):
     path.chmod(0o750)
     expected = base.inspect(root)
     assert expected[0] is None
-    assert base.digest(previous) == base.PREVIOUS_PARSE
+    expected_local = {base.PREVIOUS_PARSE: base.PREVIOUS_LOCAL_PARSE,
+                      base.EARLIER_PARSE: base.EARLIER_LOCAL_PARSE}[base.digest(previous)]
     protected = previous.replace(b"sed -i 's/^WARP_MTU=.*/WARP_MTU=1280/' /root/antizapret/setup\n", b"")
-    assert base.digest(protected) == base.PREVIOUS_LOCAL_PARSE
+    assert base.digest(protected) == expected_local
     for stock, local in ((previous, protected), (current, path.read_bytes())):
         assert review.PROTECTED_PARSERS[base.digest(local)] == review._blob_id(stock)
     for key in base.PINS[base.DNS]:
-        (root/"var/cache/az-hub-base"/key).unlink()
+        (root/"var/cache/az-hub-base"/key).unlink(missing_ok=True)
     for variant, data in (("previous stock", previous), ("previous managed", protected), ("current stock", current)):
         path.write_bytes(data)
         assert review._local(root)["protected_mtu"] == (data == protected)
@@ -116,7 +117,7 @@ def check_warp(root, parsers):
         (wireguard / (name + ".conf")).write_text("fixture")
     probes = []
     for parser in parsers:
-        assert base.digest(parser) in (*base.PINS[base.PARSE], base.PREVIOUS_PARSE)
+        assert base.digest(parser) in (*base.PINS[base.PARSE], base.PREVIOUS_PARSE, base.EARLIER_PARSE)
         block = parser[parser.index(b'if [[ "$RECONNECT_WARP"'):parser.index(b"./custom-parse.sh")]
         block = block.replace(b"/etc/wireguard/", b"./wireguard/").replace(b"/proc/uptime", b"./uptime")
         probes.append(b'source ./setup\nwg-quick() { echo "$*" >> trace; }\ncut() { echo "$AGE"; }\n' + block)
@@ -228,7 +229,64 @@ printf 200
     return ordinary
 
 
-def run(root, client, fake, warp, old, new, revoke=False, previous=None, ordinary=None):
+def check_spam_filter(root, parser):
+    """Run the actual CLEAR_HOSTS branch in isolation without rebuilding system lists."""
+    tmp = root/"temp"
+    tmp.mkdir()
+    start = parser.index(b'if [[ "$CLEAR_HOSTS"')
+    block = parser[start:parser.index(b'\n\tfi', start)] + b"\nfi\n"
+    inputs = b"vodka.example.org\nvodka1.example.org\nvodka-test.example.org\nnormal.example.org\n"
+    (tmp/"include-hosts.txt").write_bytes(inputs)
+    for clear in ("y", "n"):
+        subprocess.run(["bash"], cwd=root, input=block, env=dict(base.ENV, CLEAR_HOSTS=clear), check=True)
+        found = (tmp/"include-hosts2.txt").read_bytes().splitlines()
+        assert found == (sorted(inputs.splitlines()) if clear == "n" else [b"normal.example.org", b"vodka.example.org"])
+    print("ok CLEAR_HOSTS on/off using the new parse.sh")
+
+
+def check_openvpn(root, old, new):
+    """Run the pinned hook against old and new daemons, including OpenVPN 2.4."""
+    for key in base.PINS:
+        if not key.startswith(base.OVPN):
+            continue
+        assert base.ovpn_generation(key, old[key]) == "old"
+        assert base.ovpn_generation(key, new[key]) == "stock"
+        assert not base.needs_update(key, new[key])
+        assert not base.needs_update(key, None)
+        assert base.needs_update(key, old[key])
+        for variant in (old[key], new[key], base.ovpn_upgrade(key, old[key], new[key])):
+            try:
+                base.ovpn_generation(key, variant + b"\n# modified\n")
+            except base.Stop:
+                pass
+            else:
+                raise AssertionError("accepted unknown OpenVPN template")
+    scripts = root/"scripts"
+    scripts.mkdir()
+    custom = scripts/"custom-client-connect.sh"
+    custom.write_text('#!/bin/bash\necho custom >> "$1"\n')
+    custom.chmod(0o755)
+    hook = scripts/"client-connect.sh"
+    hook.write_bytes(base.ovpn_upgrade(base.CONNECT, old[base.CONNECT], new[base.CONNECT]))
+    assert review.STOCK_CONNECT_BLOB == review._blob_id(new[base.CONNECT])
+    output = root/"push"
+    for daemon, platform, version in itertools.product(("old", "new"), ("linux", "android"), ("2.4.12", "2.7.10")):
+        output.write_bytes(b"")
+        env = dict(base.ENV, IV_VER=version, IV_PLAT=platform)
+        if daemon == "new":
+            env["AZ_HUB_IPV6_PUSH"] = "1"
+        subprocess.run(["bash", hook, output], cwd=root, env=env, check=True)
+        pushed = output.read_text().splitlines()
+        assert pushed[-1:] == ["custom"] and pushed.count("custom") == 1
+        if daemon == "old":
+            assert ("ifconfig-ipv6" in output.read_text()) == (platform != "linux")
+            assert ("block-ipv6" in output.read_text()) == (platform != "linux")
+        else:
+            assert pushed == (["custom"] if version.startswith("2.4.") else ['push "block-ipv6"', "custom"])
+    print("ok OpenVPN hook before/after daemon reload, custom hook and 2.4 exception")
+
+
+def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=None):
     def put(name, data):
         file = root/name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -266,8 +324,12 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=None, ordinar
     put("opt/antizapret-awg/clients/antizapret3/test.conf",
         f"DNS = {addr}, {addr}\nAllowedIPs = {prefix}.29.10.0/24, {addr}/32\n".encode())
     put(base.AZ+"client/wireguard/vpn/full.conf", b"DNS = 1.1.1.1, 1.0.0.1\nAllowedIPs = 0.0.0.0/0\n")
-    put("etc/openvpn/server/antizapret-udp.conf",
-        f'server {prefix}.29.0.0 255.255.248.0\npush "dhcp-option DNS {prefix}.29.0.1"\n'.encode())
+    (root/base.CONNECT).chmod(0o755)
+    for key in base.PINS:
+        if key.startswith(base.OVPN) and key.endswith(".conf"):
+            config = old[key].replace(b"10.", (prefix+".").encode())
+            config = config.replace(b"tun-mtu 1420", b"tun-mtu 1360").replace(b"port 50", b"port 52")
+            put(key, config.replace(b"duplicate-cn", b"#duplicate-cn").replace(b"#status", b"status"))
     (root/"run").mkdir()
     (root/"var/lib").mkdir()
     (root/"etc/systemd/system").mkdir(parents=True, exist_ok=True)
@@ -282,11 +344,23 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=None, ordinar
         base.register(root, "install")
     if previous:
         # A stock nightly refresh may already have moved just parse.sh forward.
-        put(base.PARSE, previous)
+        put(base.PARSE, previous[0])
         assert base.inspect(root)[0]
         put(base.PARSE, new[base.PARSE])
     before = base.inspect(root)
     assert before[0] and len(before[4]) >= 6
+    if previous:
+        hook = root/base.CONNECT
+        for partial in (new[base.CONNECT], None):
+            if partial:
+                hook.write_bytes(partial)
+            else:
+                hook.unlink()
+            stamp, lines = base.plan(root)
+            assert stamp is None and "OpenVPN" in lines[0]
+        hook.write_bytes(old[base.CONNECT])
+        hook.chmod(0o755)
+        assert base.inspect(root) == before
     assert "opt/antizapret-awg/clients/antizapret3/test.conf" in before[4]
     assert base.AZ+"client/wireguard/vpn/full.conf" in before[4]
     for name in ("antizapret", "vpn"):
@@ -338,11 +412,19 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=None, ordinar
             assert revoke and "Права" in str(exc), exc
         else:
             assert not revoke
-        if previous:
-            check_parsers(root, previous, new[base.PARSE])
+        for parser in previous:
+            check_parsers(root, parser, new[base.PARSE])
         if ordinary:
             check_guard_upgrade(root, ordinary)
     after = base.inspect(root)
+    if not revoke:
+        assert "IPv6" in " ".join(before[1])
+        for name in base.PINS:
+            if name.startswith(base.OVPN):
+                assert base.ovpn_generation(name, after[2][name]) == "managed"
+                assert after[3][name][1:] == before[3][name][1:]
+                if name.endswith(".conf"):
+                    assert base.ovpn_settings(after[2][name]) == base.ovpn_settings(before[2][name])
     assert base.dns_bindings(before[2][base.DNS]) == base.dns_bindings(after[2][base.DNS])
     assert before[4] == after[4] and not (root/base.STATE/"pending.json").exists()
     assert after[0] == (before[0] if revoke else None)
@@ -354,19 +436,24 @@ if __name__ == "__main__":
     old = load(cache, base.OLD, [n for n in base.PINS if n != base.WATCHDOG] +
                [base.AZ+n for n in (*base.COMMON, "proxy.py")])
     new = load(cache, base.NEW, base.PINS)
-    previous = None
-    if (cache/(base.PREVIOUS+".tar.gz")).is_file():
-        prior = load(cache, base.PREVIOUS, base.PINS)
-        assert {k for k in prior if prior[k] != new[k]} == {base.PARSE}
-        previous = prior[base.PARSE]
-    else:
-        print("PREVIOUS archive absent, skipping parser-only transition")
     with tempfile.TemporaryDirectory() as work:
-        parsers = [p for p in (old[base.PARSE], previous, new[base.PARSE]) if p]
+        check_openvpn(Path(work), old, new)
+        check_spam_filter(Path(work), new[base.PARSE])
+    previous = []
+    for rev in (base.PREVIOUS, base.EARLIER):
+        if (cache/(rev+".tar.gz")).is_file():
+            prior = load(cache, rev, base.PINS)
+            assert {k for k in prior if prior[k] != new[k]} == {
+                k for k in base.PINS if k == base.PARSE or k.startswith(base.OVPN)}
+            previous.append(prior[base.PARSE])
+        else:
+            print(rev[:12], "archive absent, skipping parser-only transition")
+    with tempfile.TemporaryDirectory() as work:
+        parsers = [old[base.PARSE], *previous, new[base.PARSE]]
         ordinary = check_downloads(Path(work), new, old[base.AZ+"doall.sh"], parsers)
     for flags in itertools.product("ny", "ny", (False, True)):
         with tempfile.TemporaryDirectory() as work:
-            run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else None,
+            run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else (),
                 ordinary=ordinary if flags == ("n", "y", True) else None)
     with tempfile.TemporaryDirectory() as work:
         run(Path(work), "y", "y", True, old, new, revoke=True)

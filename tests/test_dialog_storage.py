@@ -41,6 +41,23 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             await session.clear()
             self.assertIsNone(await session.get_state())
 
+    async def test_keyboard_preference_survives_restart_but_never_crosses_bots_or_users(self):
+        store = self.first.storage
+        self.assertFalse(await store.keyboard_hidden(18, 42))
+        await self.first.set_state("Flow:hub_input")
+        await self.first.update_data(search_prompt=True)
+        self.assertTrue(await store.keyboard_hidden(18, 42, toggle=True))
+        self.assertEqual(await (await self.open()).get_state(), "Flow:hub_input")
+        fresh = (await self.open(epoch="new")).storage
+        self.assertTrue(await fresh.keyboard_hidden(18, 42))
+        self.assertFalse(await fresh.keyboard_hidden(18, 43))
+        self.assertFalse(await fresh.keyboard_hidden(19, 42))
+        self.assertFalse(await fresh.keyboard_hidden(18, 42, toggle=True))
+        self.assertFalse(await store.keyboard_hidden(18, 42))
+        self.db.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            await store.keyboard_hidden(18, 42, toggle=True)
+
     async def test_real_restart_and_clear(self):
         for data in (dict(search_prompt=True), dict(hub_edit="client"),
                      dict(new_client=dict(temporary=True)), dict(budget_input=["card","+"]),

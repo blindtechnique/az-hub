@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from aiogram.types import Update, User
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, User
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bot"), str(ROOT / "overlay/bin"), str(ROOT / "tests")]
@@ -92,16 +92,12 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         bot, dp = app.bot, app.dp
         self.addAsyncCleanup(bot.session.close)
         bot._me = User(id=BOT, first_name="Offline", is_bot=True, username="fixture_bot")
-        dp.message.filter(app.private_admin)
-        dp.callback_query.filter(app.private_admin)
-        bot_admins.install_guards(dp, bot, app.is_admin)
-        client_portal.install(dp, bot, app.is_admin)
-        bot.session.middleware(registry_reader.guard_delivery)
-        dp.message.middleware(registry_reader.middleware)
-        dp.callback_query.middleware(registry_reader.middleware)
+        dp.fsm.storage.path = root / "dialogs.db"
+        app.install_handlers()
         sequence = 0
         sent = []
         commands = []
+        keyboards = {}
         calls = []
         revoked = False
         lose_ack = False
@@ -154,6 +150,11 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             if method.__api_method__ == "answerCallbackQuery":
                 return True
             self.assertIn(method.__api_method__, ("editMessageText", "sendMessage", "sendDocument", "sendPhoto"))
+            if isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
+                self.assertEqual(method.__api_method__, "sendMessage")
+                self.assertTrue(method.protect_content and method.disable_notification)
+                keyboards[method.chat_id] = method.reply_markup
+                return True
             if method.reply_markup:
                 for value in buttons(method).values():
                     self.assertLessEqual(len(value.encode()), 64)
@@ -188,8 +189,11 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(bot.session, "make_request", side_effect=mock_api))
         self.enterContext(patch.object(bot_jobs, "watch_card"))
         self.assertIsNone(await feed(71))
+        self.assertNotIn(71, keyboards)
         for uid in (42, 43, 44):
             home = await feed(uid)
+            self.assertEqual([[k.text for k in row] for row in keyboards[uid].keyboard],
+                             [["👥 Клиенты"], ["🏠 Главное меню"]])
             self.assertIn("👥 Клиенты", buttons(home))
             self.assertNotIn("📨 Заявки", buttons(home))
             self.assertEqual([b.text for b in home.reply_markup.inline_keyboard[0]], ["👥 Клиенты"])
@@ -207,10 +211,10 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         settings = await feed(42, callback=buttons(components)["👤 Клиентское меню"])
         self.assertEqual(buttons(settings)["⬅️ Назад"], "component:list")
         self.assertNotIn("💬 Telegram", buttons(await feed(43, callback="hub:card:" + cards["anna"])))
-        self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start"])
+        self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start", "keyboard"])
         enabled = await feed(42, callback=buttons(settings)["Включить"])
         self.assertIn("Выключить", buttons(enabled))
-        self.assertEqual(commands[-1], ["start", "my"])
+        self.assertEqual(commands[-1], ["start", "my", "keyboard"])
         for uid in (42, 43, 44):
             home = await feed(uid)
             self.assertEqual(buttons(home)["📨 Заявки"], "rq:list:0")
@@ -220,9 +224,9 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(buttons(queue)["⬅️ Назад"], "menu:main")
             self.assertIn("📨 Заявки", buttons(await feed(uid, callback=buttons(queue)["⬅️ Назад"])))
         self.assertIn("👤 Клиентское меню", buttons(await feed(42, callback=buttons(enabled)["⬅️ Назад"])))
-        self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start", "my"])
+        self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start", "my", "keyboard"])
         off = await feed(42, callback=buttons(enabled)["Выключить"])
-        self.assertEqual(commands[-1], ["start"])
+        self.assertEqual(commands[-1], ["start", "keyboard"])
         self.assertNotIn("📨 Заявки", buttons(await feed(43)))
         calls_before = calls.count((43, "tg-rq-list"))
         stale = await feed(43, callback="rq:list:0")
@@ -252,6 +256,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<code>71</code>", check.text)
         linked = await feed(43, callback=buttons(check)["Привязать без выдачи"])
         menu = await feed(71)
+        self.assertEqual([[k.text for k in row] for row in keyboards[71].keyboard],
+                         [["👤 Мой доступ", "💬 Поддержка"]])
         self.assertTrue(menu.protect_content)
         self.assertEqual(list(buttons(menu)), ["anna"])
         open_card = buttons(menu)["anna"]

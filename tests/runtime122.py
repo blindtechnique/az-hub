@@ -19,7 +19,8 @@ def measure_dialogs(python: Path, work: Path) -> None:
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (site, env.get("PYTHONPATH"))))
     command = [sys.executable, "-B", "-m", "coverage"]
     for module, suite in (("bot/dialog_storage.py", "tests/test_dialog_storage.py"),
-                          ("bot/client_support.py", "tests/support_dispatch.py")):
+                          ("bot/client_support.py", "tests/support_dispatch.py"),
+                          ("bot/quick_keyboard.py", "tests/keyboard_dispatch.py")):
         sp.run([*command, "run", "--branch", "--include=" + module, suite], cwd=ROOT, env=env, check=True)
         sp.run([*command, "report", "--precision=1", "--fail-under=75", module], cwd=ROOT, env=env, check=True)
 
@@ -42,7 +43,8 @@ def main():
         old = Path(sp.check_output(cmd, env=env, text=True).strip())
         assert old.is_file()
         assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
-        for script in ("test_dialog_storage.py", "reader_dispatch.py", "portal_dispatch.py", "support_dispatch.py"):
+        for script in ("test_dialog_storage.py", "reader_dispatch.py", "portal_dispatch.py", "support_dispatch.py",
+                       "keyboard_dispatch.py"):
             sp.run([old, "-IB", ROOT / "tests" / script], check=True)
         if sys.argv[1:] == ["--coverage"]:
             measure_dialogs(old, base)

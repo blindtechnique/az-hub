@@ -53,6 +53,7 @@ class IsolatedInstall(unittest.TestCase):
         self.install_bot()
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         self.assertEqual((folder / "awg_bot.py").read_bytes(), (ROOT / "bot/awg_bot.py").read_bytes())
+        self.assertEqual((folder / "quick_keyboard.py").read_bytes(), (ROOT / "bot/quick_keyboard.py").read_bytes())
         self.assertEqual((folder / "mt_card.py").read_bytes(), (ROOT / "bot/mt_card.py").read_bytes())
         self.assertEqual((folder / "client_connections.py").read_bytes(), (ROOT / "bot/client_connections.py").read_bytes())
 
@@ -133,7 +134,7 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         self.assertIn(self.dest / "az_bot_files.py", deployed)
         for script in ("az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py", "az_bot_hwid.py"):
             self.assertIn(self.dest / script, deployed)
-        for script in ("client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_hwid.py", "mt_card.py"):
+        for script in ("quick_keyboard.py", "client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_hwid.py", "mt_card.py"):
             self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
         self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()
@@ -165,8 +166,10 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             targets = set(awg_rollback.targets(self.dest))
             self.assertFalse(set(deployed) - targets)
             self.assertIn(self.dest / "bot/mt_card.py", targets)
+            self.assertIn(self.dest / "bot/quick_keyboard.py", targets)
             frontend = runtime.frontend_files(self.dest, self.edits)
             self.assertIn(Path("bot/mt_card.py"), frontend)
+            self.assertIn(Path("bot/quick_keyboard.py"), frontend)
             self.assertIn(Path("bot/client_connections.py"), frontend)
             for name in ("az_connections.py", "az_console_connections.py"):
                 self.assertIn(self.dest / name, targets)

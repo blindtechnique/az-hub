@@ -39,6 +39,7 @@ import antizapret_settings
 import protocol_settings
 import awg_settings
 import bot_admins
+import quick_keyboard
 import bot_components
 import bot_doctor
 import bot_jobs
@@ -343,16 +344,20 @@ def component_inventory():
     )
 
 
+def has_client_menu():
+    return not standalone_vless() or has_registry()
+
+
 def main_menu(uid=None) -> InlineKeyboardMarkup:
     full = manager(OWNER if uid is None else uid)
     rows = []
     standalone = standalone_vless()
-    if not standalone or has_registry():
-        rows.append([("👥 Клиенты", "clients:menu")])
+    if has_client_menu():
+        rows.append([(quick_keyboard.CLIENTS, "clients:menu")])
         if registry_reader.isolated():
             import client_portal
             if client_portal.menu_enabled():
-                rows.append([("📨 Заявки", "rq:list:0")])
+                rows.append([(quick_keyboard.REQUESTS, "rq:list:0")])
     rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
     if full or not standalone:
         rows.append([("🧩 Компоненты", "component:list")])
@@ -526,15 +531,51 @@ async def send_ovpn_files(chat: int, name: str):
 
 # ── /start ───────────────────────────────────────────────────────────────────
 
-@dp.message(Command("start"))
-async def cmd_start(m: Message, state: FSMContext):
-    if not is_admin(m.chat.id):
-        return await m.answer("⛔️ Доступ запрещён.")
-    archives.drop_restore(m.chat.id)
+async def reset_navigation(uid: int, state: FSMContext):
+    archives.drop_restore(uid)
+    _azcfg_edit.pop(uid, None)
     if registry_reader.isolated():
-        registry_reader.cancel_vless(m.chat.id)
+        registry_reader.cancel_vless(uid)
     await state.clear()
-    await m.answer(menu_header(), parse_mode="HTML", reply_markup=main_menu(m.chat.id))
+
+
+@dp.message(Command("start"))
+@dp.message(Command("keyboard"))
+@dp.message(quick_keyboard.button)
+async def cmd_start(m: Message, state: FSMContext, shortcuts=None, command=None):
+    uid = m.chat.id
+    if not is_admin(uid):
+        return await m.answer("⛔️ Доступ запрещён.")
+    if (getattr(m, "forward_origin", None) or getattr(m, "via_bot", None)
+            or getattr(m, "business_connection_id", None) or getattr(getattr(m, "from_user", None), "is_bot", False)):
+        return
+    text = (getattr(m, "text", "") or "").strip()
+    if shortcuts and command and command.command == "keyboard":
+        return await shortcuts.sync(uid, toggle=True, during_input=bool(await state.get_state()))
+    await reset_navigation(uid, state)
+    if shortcuts:
+        await shortcuts.sync(uid)
+    try:
+        if text == quick_keyboard.CLIENTS and has_client_menu():
+            if has_registry():
+                title, markup = hub_list(await menu_list("list"))
+            else:
+                title, markup = "👥 <b>Клиенты</b>", await asyncio.to_thread(clients_menu)
+        elif text == quick_keyboard.REQUESTS and registry_reader.isolated():
+            import client_portal
+            import request_review
+            if not client_portal.menu_enabled():
+                return await m.answer("Клиентское меню выключено.", reply_markup=main_menu(uid))
+            title, rows = await request_review.inbox(bot, uid, 0)
+            markup = kb(rows)
+        else:
+            title, markup = menu_header(), main_menu(uid)
+    except bot_admins.Revoked:
+        return
+    except (OSError, ValueError, KeyError):
+        title, markup = "Не удалось открыть раздел. Повторите позже.", main_menu(uid)
+    if is_admin(uid) and bot_jobs.current_visit():
+        await m.answer(title, parse_mode="HTML", reply_markup=markup)
 
 
 # ── ввод имени клиента ───────────────────────────────────────────────────────
@@ -1412,21 +1453,30 @@ archives = ArchiveHandler(bot=bot, run=run, show=show, component_bundle=componen
                         client_lock=CLIENT_SH_LOCK, manager=manager, available=bundle_available if registry_reader.isolated() else None)
 
 
-async def main():
-    from aiogram.types import BotCommand
+def install_handlers():
     dp.message.filter(private_admin)
     dp.callback_query.filter(private_admin)
     bot_admins.install_guards(dp, bot, is_admin)
+    shortcuts = quick_keyboard.Keyboard(bot, dp.fsm.storage, is_admin, has_client_menu)
+    if registry_reader.isolated():
+        import client_portal
+        client_portal.install(dp, bot, is_admin, shortcuts=shortcuts, reset=reset_navigation)
+        bot.session.middleware(registry_reader.guard_delivery)
+        dp.message.middleware(registry_reader.middleware)
+        dp.callback_query.middleware(registry_reader.middleware)
+    dp.message.middleware(shortcuts.middleware)
+    dp.callback_query.middleware(shortcuts.middleware)
+
+
+async def main():
+    from aiogram.types import BotCommand
+    install_handlers()
     if registry_reader.isolated():
         if os.geteuid() == 0:
             raise RuntimeError("Изолированный бот требует отдельного пользователя")
         generation = await bot_admins.startup(OWNER, ADMINS)
         await dp.fsm.storage.activate(bot.id, ADMINS, generation)
         import client_portal
-        client_portal.install(dp, bot, is_admin)
-        bot.session.middleware(registry_reader.guard_delivery)
-        dp.message.middleware(registry_reader.middleware)
-        dp.callback_query.middleware(registry_reader.middleware)
         # Signal readiness only after the privileged service accepted the ACL.
         # Telegram connectivity is independent of the local installation.
         notify = os.environ.get("NOTIFY_SOCKET")
@@ -1448,7 +1498,7 @@ async def main():
                 print("Нет связи с Telegram. Повтор через 15 секунд.", file=sys.stderr)
                 await asyncio.sleep(15)
     else:
-        await bot.set_my_commands([BotCommand(command="start", description="Меню")])
+        await bot.set_my_commands([BotCommand(command="start", description="Меню"), quick_keyboard.command()])
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}", flush=True)
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     monitor = asyncio.create_task(bot_notifications.doctor_loop(OWNER, ADMINS))

@@ -84,7 +84,7 @@ def main() -> None:
             sys.exit("Нет проверки типов и покрытия для " + ", ".join(sorted(missing)))
         os.environ["COVERAGE_FILE"] = str(Path(work)/".coverage-workers")
         run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT,
-            "bot/dialog_storage.py", "bot/client_support.py")
+            "bot/quick_keyboard.py", "bot/dialog_storage.py", "bot/client_support.py")
         for suite in (("registry_reader", "bot_admin_service") if support_only else SUITES):
             # Separate processes keep the Telegram and installed-module stubs isolated.
             run("coverage", "run", "--branch", "--append", f"tests/test_{suite}.py")

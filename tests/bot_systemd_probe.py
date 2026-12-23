@@ -12,7 +12,7 @@ installed = Path("/run/az-hub-frontend/bot")
 code = installed if installed.exists() else Path("/usr/lib/az-hub-bot/bot")
 sys.path.insert(0, str(code))
 from aiogram.client.session.base import BaseSession
-from aiogram.types import Update, User
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, User
 import awg_bot as app
 import registry_reader
 
@@ -109,6 +109,9 @@ class Offline(BaseSession):
             return True
         if api == "sendMessage" and method.text.startswith("🖥 <b>AZ Hub ·"):
             self.notices.append(method)
+            return True
+        if api == "sendMessage" and isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
+            assert method.protect_content and method.disable_notification and method.text.startswith("⌨️")
             return True
         if api in ("sendMessage", "editMessageText"):
             self.output.append(method)

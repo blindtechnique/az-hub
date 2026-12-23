@@ -66,7 +66,7 @@ class DialogStorage(MemoryStorage):
         self.epoch: str | None = None
         self.lock = asyncio.Lock()
 
-    def _transaction(self, uid: int | None = None, row: SavedPrompt | None = None) -> list[DialogRow]:
+    def _check_file(self) -> None:
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             meta = os.fstat(fd)
@@ -75,6 +75,29 @@ class DialogStorage(MemoryStorage):
                 raise PermissionError("Unsafe dialog storage")
         finally:
             os.close(fd)
+
+    def _keyboard(self, bot: int, uid: int, toggle: bool) -> bool:
+        # A local display preference outlives a prompt, an ACL generation and a restart.
+        self._check_file()
+        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS hidden_keyboards (bot INTEGER, uid INTEGER, PRIMARY KEY(bot,uid))")
+            if toggle:
+                db.execute("BEGIN IMMEDIATE")
+            hidden = db.execute("SELECT 1 FROM hidden_keyboards WHERE bot=? AND uid=?", (bot, uid)).fetchone()
+            if not toggle:
+                return bool(hidden)
+            if hidden:
+                db.execute("DELETE FROM hidden_keyboards WHERE bot=? AND uid=?", (bot, uid))
+            else:
+                db.execute("INSERT INTO hidden_keyboards VALUES(?,?)", (bot, uid))
+            return not hidden
+
+    async def keyboard_hidden(self, bot: int, uid: int, *, toggle: bool = False) -> bool:
+        async with self.lock:
+            return await asyncio.to_thread(self._keyboard, bot, uid, toggle)
+
+    def _transaction(self, uid: int | None = None, row: SavedPrompt | None = None) -> list[DialogRow]:
+        self._check_file()
         now = int(time.time())
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS dialogs (uid INTEGER PRIMARY KEY, epoch TEXT, "

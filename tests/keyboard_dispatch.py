@@ -1,0 +1,239 @@
+"""Real dispatcher, fixture IPC and private keyboards. No Telegram or external servers."""
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from aiogram.types import BotFullInfo, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_dispatch import (BOT, app, az_bot_reader, bot_admins, buttons, client_portal,
+                             dispatch, json, registry_reader)
+import quick_keyboard as keys
+import test_client_portal
+
+
+class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        portal = self.portal = test_client_portal.ClientPortal()
+        portal.setUp()
+        self.addCleanup(portal.doCleanups)
+        (portal.root / "run").mkdir()
+        portal.toggle()
+        self.handle = portal.bind(portal.a)
+        self.sent, self.keyboards, self.calls = [], [], []
+        self.sequence = 0
+        self.fail_send = False
+        bot = app.bot
+        self.addAsyncCleanup(bot.session.close)
+        bot._me = BotFullInfo.model_construct(id=BOT, first_name="Offline", is_bot=True,
+                                              username="fixture_bot", active_usernames=None)
+        # Each test has its own dispatcher, including its FSM, handlers and middleware.
+        from aiogram import Dispatcher
+        dp = Dispatcher(storage=app.DialogStorage(portal.root / "dialogs.db"))
+        for observer in ("message", "callback_query"):
+            getattr(dp, observer).handlers.extend(getattr(app.dp, observer).handlers)
+        self.enterContext(patch.object(app, "dp", dp))
+        app.install_handlers()
+        self.enterContext(patch.object(client_portal, "time", SimpleNamespace(
+            time=time.time, monotonic=lambda: float(self.sequence))))
+        self.enterContext(patch.object(registry_reader, "exchange", side_effect=self.exchange))
+        self.enterContext(patch.object(bot.session, "make_request", side_effect=self.telegram))
+        await client_portal.startup_commands(bot, 42)
+
+    def exchange(self, path, req, timeout):
+        uid, op = req["actor"], req["op"]
+        self.calls.append((uid, op))
+        if path == registry_reader.SOCKET:
+            self.assertIn(uid, app.ADMINS)
+            return az_bot_reader.read_view(self.portal.root, json.dumps(req).encode())
+        self.assertTrue(path.endswith("/admin.sock"))
+        try:
+            return dispatch(self.portal.root, **req)
+        except PermissionError:
+            raise ValueError from None
+
+    async def telegram(self, bot, method, **kwargs):
+        if method.__api_method__ == "answerCallbackQuery":
+            return True
+        self.assertIn(method.__api_method__, ("editMessageText", "sendMessage"))
+        if isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
+            self.assertTrue(method.protect_content and method.disable_notification)
+            self.assertTrue(method.text.startswith("⌨️"))
+            self.keyboards.append(method)
+            if self.fail_send:
+                raise TimeoutError
+        else:
+            self.sent.append(method)
+        return True
+
+    async def feed(self, uid, text="/start", *, callback="", forwarded=False, group=False, repeat=False):
+        self.sequence += not repeat
+        sender = dict(id=uid, first_name="Test", is_bot=False)
+        message = {"message_id": self.sequence, "from": sender, "date": 1700000000, "text": text,
+                   "chat": dict(id=uid, type="group" if group else "private")}
+        if forwarded:
+            message["forward_origin"] = dict(type="hidden_user", date=1700000000, sender_user_name="Anna")
+        update = dict(update_id=self.sequence)
+        if callback:
+            message["from"] = dict(id=BOT, first_name="Bot", is_bot=True)
+            message["reply_markup"] = dict(inline_keyboard=[[dict(text="button", callback_data=callback)]])
+            update["callback_query"] = {"id": str(self.sequence), "from": sender, "message": message,
+                                        "chat_instance": "test", "data": callback}
+        else:
+            update["message"] = message
+        before = len(self.sent)
+        await app.dp.feed_update(app.bot, Update.model_validate(update))
+        return self.sent[-1] if len(self.sent) > before else None
+
+    def layout(self, uid):
+        method = next(m for m in reversed(self.keyboards) if m.chat_id == uid)
+        if isinstance(method.reply_markup, ReplyKeyboardRemove):
+            return []
+        self.assertTrue(method.reply_markup.resize_keyboard and method.reply_markup.is_persistent)
+        return [[b.text for b in row] for row in method.reply_markup.keyboard]
+
+    async def test_roles_and_same_screens_as_inline_navigation(self):
+        for uid in (42, 43, 44):
+            main = await self.feed(uid)
+            self.assertEqual(self.layout(uid), [[keys.CLIENTS, keys.REQUESTS], [keys.HOME]])
+            for label in (keys.CLIENTS, keys.REQUESTS):
+                normal = await self.feed(uid, callback=buttons(main)[label])
+                quick = await self.feed(uid, label)
+                self.assertEqual((normal.text, buttons(normal)), (quick.text, buttons(quick)))
+            self.assertEqual(buttons(await self.feed(uid, keys.HOME)), buttons(main))
+        self.assertEqual(len(self.keyboards), 3)
+        self.portal.bind(self.portal.b, 43)
+        self.assertEqual(list(buttons(await self.feed(43, keys.MINE))), ["boris"])
+        self.assertEqual(self.layout(43), [[keys.CLIENTS, keys.REQUESTS], [keys.HOME, keys.MINE]])
+        self.assertIn(keys.CLIENTS, buttons(await self.feed(43, keys.HOME)))
+        self.portal.act("unlink", self.portal.b)
+        await self.feed(43)
+        self.assertEqual(self.layout(43)[1], [keys.HOME])
+
+    async def test_client_support_uses_only_current_bindings(self):
+        self.assertEqual(list(buttons(await self.feed(71))), ["anna"])
+        self.assertEqual(self.layout(71), [[keys.MINE, keys.SUPPORT]])
+        one = await self.feed(71, keys.SUPPORT)
+        self.assertEqual(buttons(one)["⬅️ Назад"], "mine:card:" + self.handle)
+        self.assertNotIn("boris", one.text)
+        other = self.portal.bind(self.portal.b)
+        choose = buttons(await self.feed(71, keys.SUPPORT))
+        self.assertEqual(choose["boris"], "mine:s:mine:" + other)
+        self.assertEqual(choose["anna"], "mine:s:mine:" + self.handle)
+        self.assertIn("boris", (await self.feed(71, callback=choose["boris"])).text)
+        self.portal.act("unlink", self.portal.b)
+        self.assertNotIn("boris", (await self.feed(71, callback=choose["boris"])).text)
+        for label in (keys.CLIENTS, keys.REQUESTS, keys.HOME):
+            self.assertIsNone(await self.feed(71, label))
+        self.assertNotIn((71, "tg-rq-list"), self.calls)
+        self.assertNotIn((71, "list"), self.calls)
+        with self.assertRaises(bot_admins.Revoked):
+            await app.bot(self.keyboards[0])
+        self.portal.act("unlink", self.portal.a)
+        self.assertEqual((await self.feed(71, keys.MINE)).text, client_portal.EMPTY)
+        self.assertEqual(self.layout(71), [])
+
+    async def test_hidden_is_personal_and_preserves_inline_commands(self):
+        for uid in (43, 71):
+            await self.feed(uid)
+            await self.feed(uid, "/keyboard")
+            await self.feed(uid, "/keyboard", repeat=True)
+            self.assertEqual(self.layout(uid), [])
+            original = len(self.keyboards)
+            self.assertIsNotNone(await self.feed(uid))
+            self.assertEqual(len(self.keyboards), original)
+            self.assertTrue(await app.dp.fsm.storage.keyboard_hidden(BOT, uid))
+        await self.feed(42)
+        self.assertTrue(self.layout(42))
+        await self.feed(71, "/keyboard")
+        self.assertEqual(self.layout(71), [[keys.MINE, keys.SUPPORT]])
+        self.assertEqual(self.layout(43), [])
+        self.assertIn("anna", buttons(await self.feed(71, "/my")))
+
+    async def test_navigation_never_becomes_a_form_value(self):
+        await self.feed(43)
+        state = app.dp.fsm.get_context(bot=app.bot, chat_id=43, user_id=43)
+        await self.feed(43, callback="hub:search")
+        self.assertEqual(self.layout(43), [])
+        self.assertEqual(await state.get_state(), app.Flow.hub_input.state)
+        found = await self.feed(43, "anna")
+        self.assertIn("Результаты поиска", found.text)
+        self.assertTrue(self.layout(43))
+        for flow, label in ((app.Flow.archive_password, keys.HOME), (app.Flow.name, keys.CLIENTS),
+                            (app.Flow.admin_id, keys.REQUESTS), (app.Flow.vless_setting, keys.MINE)):
+            await state.set_state(flow)
+            await state.set_data({"client_decision": {"nonce": "old"}})
+            await self.feed(43, label)
+            self.assertIsNone(await state.get_state())
+            self.assertEqual(await state.get_data(), {})
+        self.assertFalse(any(op in ("tg-rq-apply", "add", "remove") for _, op in self.calls))
+
+    async def test_stale_buttons_and_untrusted_inputs(self):
+        for uid in (43, 71):
+            for label in (*keys.BUTTONS, "/keyboard"):
+                for kind in (dict(group=True), dict(forwarded=True)):
+                    self.assertIsNone(await self.feed(uid, label, **kind))
+        self.assertFalse(self.keyboards)
+        await self.feed(43)
+        await self.feed(71)
+        self.portal.toggle("disable")
+        await client_portal.startup_commands(app.bot, 42)
+        self.assertIn("выключено", (await self.feed(43, keys.REQUESTS)).text)
+        self.assertNotIn((43, "tg-rq-list"), self.calls)
+        self.assertEqual(self.layout(43), [[keys.CLIENTS], [keys.HOME]])
+        self.assertEqual((await self.feed(71, keys.MINE)).text, client_portal.UNAVAILABLE)
+        self.assertEqual(self.layout(71), [])
+        app.ADMINS.discard(43)
+        self.addCleanup(app.ADMINS.add, 43)
+        self.assertIsNone(await self.feed(43, keys.CLIENTS))
+        self.assertEqual(self.layout(43), [])
+
+    async def test_toggle_while_typing_keeps_the_prompt(self):
+        await self.feed(43)
+        await self.feed(43, callback="hub:search")
+        before = len(self.keyboards)
+        await self.feed(43, "/keyboard")
+        self.assertTrue(await app.dp.fsm.storage.keyboard_hidden(BOT, 43))
+        await self.feed(43, "/keyboard@fixture_bot")
+        self.assertFalse(await app.dp.fsm.storage.keyboard_hidden(BOT, 43))
+        self.assertEqual(len(self.keyboards), before + 2)
+        self.assertTrue(all(isinstance(m.reply_markup, ReplyKeyboardRemove) for m in self.keyboards[before:]))
+        self.assertIn("Результаты поиска", (await self.feed(43, "anna")).text)
+        self.assertTrue(self.layout(43))
+
+    async def test_failed_preference_or_personal_lookup_preserves_admin_menu(self):
+        with patch.object(app.dp.fsm.storage, "keyboard_hidden", side_effect=PermissionError):
+            with self.assertLogs("quick_keyboard", level="WARNING"):
+                home = await self.feed(43)
+            self.assertIn(keys.CLIENTS, buttons(home))
+            self.assertEqual(self.layout(43), [])
+        self.portal.bind(self.portal.b, 43)
+        with patch.object(client_portal, "_read", side_effect=TimeoutError):
+            self.assertIn(keys.REQUESTS, buttons(await self.feed(43)))
+            self.assertEqual(self.layout(43)[1], [keys.HOME])
+        await self.feed(43)
+        self.assertEqual(self.layout(43)[1], [keys.HOME, keys.MINE])
+
+    async def test_stale_personal_key_after_restart_is_removed(self):
+        self.portal.act("unlink", self.portal.a)
+        self.assertEqual((await self.feed(71, keys.SUPPORT)).text, client_portal.EMPTY)
+        self.assertEqual(self.layout(71), [])
+        self.assertFalse(any(op.startswith("tg-help") for _, op in self.calls))
+
+    async def test_keyboard_timeout_does_not_repeat_or_lose_the_menu(self):
+        self.fail_send = True
+        with self.assertLogs("quick_keyboard", level="WARNING"):
+            home = await self.feed(43)
+        self.assertIn(keys.CLIENTS, buttons(home))
+        self.assertEqual(len(self.keyboards), 1)
+        self.fail_send = False
+        await self.feed(43)
+        await self.feed(43)
+        self.assertEqual(len(self.keyboards), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

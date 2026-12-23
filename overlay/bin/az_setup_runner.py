@@ -43,8 +43,8 @@ def _write(path, data):
 BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
 # The latest reviewed transition is distinct from the initial install pin.
-REVIEWED_COMMIT = "57031f4245e82c53e20c1438b50f8e28c0e8fb32"
-REVIEWED_TREE = "b56a1b564f05f885e801f80e8e335ccddd2d17b7"
+REVIEWED_COMMIT = "9e3a6261e2b40e37f8edd8df42ea037a6a13f9c4"
+REVIEWED_TREE = "dd57ae8c69e41ec70ecd4e7dec212d56c6a62935"
 LIST_PATH = re.compile(r"setup/root/antizapret/download/[A-Za-z0-9._-]+\.txt")
 DOC_PATH = re.compile(r"(?:[^/]+\.(?:md|markdown|rst)|docs/(?:[^/]+/)*[^/]+\.(?:md|markdown|rst|txt))", re.I)
 API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
@@ -52,13 +52,17 @@ OID = re.compile("[0-9a-f]{40}")
 WATCHDOG = "setup/root/antizapret/watchdog.sh"
 UNIT = "setup/etc/systemd/system/antizapret.service"
 PARSER = "setup/root/antizapret/parse.sh"
+CONNECT = "setup/etc/openvpn/server/scripts/client-connect.sh"
+MANAGED_CONNECT = "9b442d5133f9a0a69e208bd567d32a48f76e0a061223bd474eed1f69f1f0eaef"
+STOCK_CONNECT_BLOB = "f6974e511d2faa462ae3888c7e4d9f58e0decebf"
 # Read-only identification: exact SHA256 of each MTU-preserving variant
 # maps to its own upstream Git blob. Never normalize arbitrary edits.
 PROTECTED_PARSERS = {
     "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082": "9bcbc78bd04064ed1557c6598974de3d7f8de082",
     "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136": "418e1f3327ffdaa2f7c6380134e520a7a29737be",
+    "a7f3aa8d2ed1c030635922b612ed82f229c371ad369698e041bf085b6a04a0cd": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
 }
-SAMPLES = ("setup/root/antizapret/client.sh", PARSER,
+SAMPLES = ("setup/root/antizapret/client.sh", PARSER, CONNECT,
            "setup/root/antizapret/proxy.py", UNIT, WATCHDOG)
 LIMIT = 2 * 1024 * 1024
 
@@ -242,6 +246,8 @@ def _sample(root, reference, target, settings=None):
                 local = _proxy_blob(raw, settings if settings is not None else _local(root))
             elif name == PARSER:
                 local = PROTECTED_PARSERS.get(hashlib.sha256(raw).hexdigest(), _blob_id(raw))
+            elif name == CONNECT and hashlib.sha256(raw).hexdigest() == MANAGED_CONNECT:
+                local = STOCK_CONNECT_BLOB
             else:
                 local = _blob_id(raw)
             examined += 1

@@ -126,11 +126,16 @@ async def write(actor, profiles, key, arg, confirm=""):
     return result
 
 
+async def inbox(bot, actor, page):
+    result = await asyncio.to_thread(bot_admins.personal, actor, "tg-rq-list", [bot.id, str(page), ""])
+    return listing(result, page)
+
+
 async def navigate(c, state, action, panel, pending):
     actor = c.from_user.id
     await state.clear()
     if match := re.fullmatch("rq:list:([0-9]{1,5})", action):
-        return listing(await _admin(c, panel, "rq-list", match[1]), int(match[1]))
+        return await inbox(panel.bot, actor, int(match[1]))
     if match := CONFIRM.fullmatch(action):
         if (not pending or pending["nonce"] != match[2] or pending["actor"] != actor
                 or (match[1] and match[1] != pending["id"])

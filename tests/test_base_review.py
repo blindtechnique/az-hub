@@ -232,7 +232,45 @@ class Review(unittest.TestCase):
         self.assertIn(f'local tree="{runner.BASE_TREE}"', install)
         self.assertEqual(base.OLD, runner.BASE_COMMIT)
         self.assertEqual(base.NEW, runner.REVIEWED_COMMIT)
-        self.assertEqual(set(runner.PROTECTED_PARSERS), {base.PREVIOUS_LOCAL_PARSE, base.LOCAL[base.PARSE]})
+        self.assertEqual(set(runner.PROTECTED_PARSERS),
+                         {base.EARLIER_LOCAL_PARSE, base.PREVIOUS_LOCAL_PARSE, base.LOCAL[base.PARSE]})
+        self.assertEqual(runner.MANAGED_CONNECT, base.LOCAL[base.CONNECT])
+        self.assertEqual(runner.CONNECT, "setup/" + base.CONNECT)
+
+
+class OpenVPNTransition(unittest.TestCase):
+    def test_only_reviewed_ipv6_changes_and_local_installer_options(self):
+        import az_base_update as base
+        for mode, port in (("antizapret", b"50443"), ("vpn", b"50080")):
+            name = base.OVPN + mode + "-udp.conf"
+            prefix = b"port " + port + b"\ntun-mtu 1420\nserver 10.29.0.0 255.255.248.0\n"
+            prefix += b'push "dhcp-option DNS 10.29.0.1"\npush "block-outside-dns"\n'
+            old = b"mode server\n" + prefix + (base.VPN_ROUTE if mode == "vpn" else b"") + b"user nobody\n"
+            new = prefix + base.IPV6_ADDRESS + (base.VPN_DUAL if mode == "vpn" else base.IPV6_ONLY)
+            new += b"user nobody\ngroup nogroup\n"
+            with self.subTest(mode=mode), patch.dict(base.PINS, {name: (base.digest(old), base.digest(new))}):
+                current = old.replace(port, b"4444").replace(b"10.", b"172.").replace(b"1420", b"1360")
+                result = base.ovpn_upgrade(name, current, new)
+                self.assertEqual(base.ovpn_settings(result), base.ovpn_settings(current))
+                self.assertEqual(result.count(base.IPV6_MARKER), 1)
+                self.assertEqual(result.count(b'redirect-gateway'), 1)
+                self.assertIn(b"172.29.0.1", result)
+                self.assertIn(b"tun-mtu 1360", result)
+                self.assertIn(b"port 4444", result)
+                self.assertFalse(base.needs_update(name, result))
+                self.assertFalse(base.needs_update(name, new))
+                for bad in (current + b"local modification\n", result + base.IPV6_MARKER,
+                            current.replace(b"block-outside-dns", b"redirect-gateway def1")):
+                    with self.assertRaises(base.Stop):
+                        base.needs_update(name, bad)
+
+    def test_activation_explains_deferred_changes(self):
+        import az_base_update as base
+        message = base.activation({base.CONNECT, base.DNS})
+        self.assertIn("при следующем запуске OpenVPN", message)
+        self.assertIn("DNS", message)
+        self.assertNotIn("перезагруз", base.activation({base.CONNECT}))
+        self.assertNotIn("OpenVPN", base.activation({base.PARSE}))
 
 
 class Transaction(unittest.TestCase):
@@ -311,7 +349,7 @@ class Transaction(unittest.TestCase):
             original(*args)
             os.kill(os.getpid(), signal.SIGKILL)
 
-        for count in (1, 3, len(self.base.PINS)):
+        for count in (1, 3, list(self.base.PINS).index(self.base.CONNECT) + 1, len(self.base.PINS)):
             with self.subTest(count=count):
                 if count != 1:
                     self.base.stage(self.root, self.state, self.original, self.meta, self.after, "kit")

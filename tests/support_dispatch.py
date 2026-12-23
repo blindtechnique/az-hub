@@ -7,11 +7,11 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_dispatch import (BOT, app, az_bot_reader, bot_admins, bot_jobs, buttons, client_portal,
+from portal_dispatch import (BOT, app, az_bot_reader, bot_jobs, buttons, client_portal,
                              dispatch, json, registry_reader, Update, User)
 import test_client_portal
 import client_support
-from aiogram.types import ForceReply
+from aiogram.types import ForceReply, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 
 class SupportFlow(unittest.IsolatedAsyncioTestCase):
@@ -26,13 +26,9 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         bot, dp = app.bot, app.dp
         self.addAsyncCleanup(bot.session.close)
         bot._me = User(id=BOT, first_name="Offline", is_bot=True, username="fixture_bot")
-        dp.message.filter(app.private_admin)
-        dp.callback_query.filter(app.private_admin)
-        bot_admins.install_guards(dp, bot, app.is_admin)
-        client_portal.install(dp, bot, app.is_admin)
-        bot.session.middleware(registry_reader.guard_delivery)
-        dp.message.middleware(registry_reader.middleware)
-        dp.callback_query.middleware(registry_reader.middleware)
+        dp.fsm.storage.path = root / "dialogs.db"
+        app.install_handlers()
+        keyboards = {}
         sent, calls, prompts = [], [], {}
         lost, block = set(), set()
         number = 0
@@ -57,6 +53,10 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
             if method.__api_method__ == "answerCallbackQuery":
                 return True
             self.assertIn(method.__api_method__, ("editMessageText", "sendMessage"))
+            if isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
+                self.assertEqual(method.__api_method__, "sendMessage")
+                keyboards[method.chat_id] = method.reply_markup
+                return True
             if isinstance(method.reply_markup, ForceReply):
                 self.assertTrue(method.protect_content)
                 prompts[method.chat_id] = dict(message_id=5000+len(sent), text=method.text,
@@ -120,6 +120,7 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         menu = await click(71, card, "💬 Написать администратору")
         self.assertEqual(buttons(menu)["⬅️ Назад"], "mine:card:"+handle)
         await click(71, menu, "✍️ Задать вопрос")
+        self.assertIsInstance(keyboards[71], ReplyKeyboardRemove)
         parent = prompts[71]
         for other in (dict(kind="group"), dict(forwarded=True)):
             self.assertIsNone(await feed(71, "ignore", reply=parent, **other))
@@ -129,7 +130,12 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         await feed(71, "x"*601, reply=parent)
         self.assertIn("Нужен текст", last(71).text)
         parent = prompts[71]
+        for _ in range(2):
+            await feed(71, "/keyboard", reply=parent)
+            self.assertIsInstance(keyboards[71], ReplyKeyboardRemove)
+        self.assertNotIn((71, "tg-help-new"), calls)
         question = await feed(71, "Secret <one> & <b>text</b>", reply=parent)
+        self.assertIsInstance(keyboards[71], ReplyKeyboardMarkup)
         self.assertIn("Secret &lt;one&gt; &amp;", question.text)
         self.assertNotIn("Secret", last(43).text)
         self.assertFalse(any(m.chat_id in (44,42) for m in sent))
@@ -148,8 +154,10 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         ticket = callback.split(":")[-1]
         previous = portal.tg(43, "help-read", ticket)
         await click(43, taken, "✍️ Ответить")
+        self.assertIsInstance(keyboards[43], ReplyKeyboardRemove)
         old = prompts[43]
         transferred = await click(43, taken, "Передать суперадмину")
+        self.assertIsInstance(keyboards[43], ReplyKeyboardMarkup)
         self.assertIn("передано", transferred.text)
         self.assertNotIn("Secret", transferred.text)
         deliveries = len(sent)
@@ -217,6 +225,9 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         await feed(43, "/my", reply=cancelled)
         await feed(43, "cancelled", reply=cancelled)
         await click(43, menu, "✍️ Задать вопрос")
+        mine = await feed(43, "👤 Мой доступ", reply=prompts[43])
+        self.assertIn("boris", buttons(mine))
+        await click(43, menu, "✍️ Задать вопрос")
         future = SimpleNamespace(monotonic=lambda: time.monotonic()+301)
         with patch.object(client_support, "time", future):
             expired = await feed(43, "expired", reply=prompts[43])
@@ -231,7 +242,11 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("📨 Заявки", buttons(await feed(43, "/start")))
         taken = await click(44, await click(44, last(44), "Открыть обращение"), "Взять в работу")
         await click(44, taken, "✍️ Ответить")
+        for _ in range(2):
+            await feed(44, "/keyboard")
+            self.assertIsInstance(keyboards[44], ReplyKeyboardRemove)
         await feed(44, "First staff answer", reply=prompts[44])
+        self.assertIsInstance(keyboards[44], ReplyKeyboardMarkup)
         opened = await click(43, last(43), "Открыть обращение")
         await click(43, opened, "✍️ Продолжить")
         await feed(43, "Follow up", reply=prompts[43])
