@@ -518,14 +518,17 @@ class InboxNavigation(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(harness.bot.bot, "id", fixture.BOT, create=True))
         self.item = dict(id="d" * 20, uid=71, created=1700000000, state="pending", valid=True, title="Запрос",
                          card=self.lab.key, name="alex", kind="term", revision="d" * 20)
-        self.enterContext(patch.object(request_review, "_admin", side_effect=self.admin))
+        # Both reply buttons and callbacks go through personal(). Keep its
+        # actor checks and verify the actual worker envelope at the IPC boundary.
+        self.enterContext(patch.object(request_review.bot_admins, "exchange", side_effect=self.admin))
         self.write = self.enterContext(patch.object(request_review, "write"))
 
-    async def admin(self, c, panel, op, key):
-        if op == "rq-list":
-            self.assertEqual(key, "1")
+    def admin(self, actor, op, value, token):
+        self.assertEqual((actor, token), (43, ""))
+        if op == "tg-rq-list":
+            self.assertEqual(value, [fixture.BOT, "1", ""])
             return dict(items=[self.item], more=False)
-        self.assertEqual((op, key), ("rq-item", self.item["id"]))
+        self.assertEqual((op, value), ("tg-rq-item", [fixture.BOT, self.item["id"], ""]))
         return self.item
 
     async def test_queue_card_and_cancel_return_to_same_request_and_page(self):
