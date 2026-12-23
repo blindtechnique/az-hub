@@ -153,20 +153,21 @@ function components(selected=1,previous=()=>home(4)){
     ['Результат установки'],['Состояние служб'],['Обновить',()=>components(16,previous)]
   ],previous,selected);
 }
+let selfmaskOn=false;
 function proxyStatus(previous){
-  show('MTProxyL','Подключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · выключен\nУстановка, обновления и настройки прокси остаются у владельца сервера.',
-    [['Selfmask · заглушка AZ Hub',()=>proxyThemes(()=>proxyStatus(previous))],
+  show('MTProxyL','Подключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · '+(selfmaskOn?'включён':'выключен')+'\nУстановка и обслуживание прокси остаются у владельца сервера.',
+    [['Selfmask · заглушка AZ Hub',()=>proxySwitch(()=>proxyStatus(previous))],
      ['Обновить статус',()=>proxyStatus(previous)]],previous,1);
 }
-function proxyThemes(previous){
-  const title='MTProxyL / Selfmask',again=()=>proxyThemes(previous);
-  const themes=['Деревья нашего города','Ночной атлас','Линия горизонта','Первая чашка'];
-  const ports='Вход MTProxyL · TCP 4443\nTCP 80 · есть слушатель · nginx\nTCP 443 · есть слушатель · Xray\nTCP 8444 · слушателей не найдено';
-  const notice='Не меняйте домен FakeTLS, адрес и порт старых ссылок. При применении MTProxyL может перезапустить прокси.';
-  show(title,'Заглушка AZ Hub · '+themes[0]+'\n'+ports+'\n\nВыберите тему для отдельной копии.\n'+notice,
-    themes.map((label,i)=>[label+(i?'':' · текущая'),()=>confirmPlan(title,
-      ['Подготовить «'+label+'» для Selfmask?',ports,'Только главная, три статьи, значок и страница 404.',notice],
-      ()=>show(title,'Готово · '+label+'\nВ MTProxyL укажите каталог темы как локальный сайт.\nДемо · файлы не создаются.',[],again,0,'К темам'),again)]),previous);
+function proxySwitch(previous){
+  const title='MTProxyL / Selfmask',again=()=>proxySwitch(previous),next=!selfmaskOn;
+  const label=next?'Включить Selfmask':'Выключить Selfmask';
+  const ports='Вход MTProxyL · TCP 4443\nTCP 80 · есть слушатель · nginx\nTCP 443 · есть слушатель · Xray\nTCP 8444 · '+(next?'слушателей не найдено':'есть слушатель · nginx Selfmask');
+  const current=next?'Selfmask · выключен\nFakeTLS · mask.example\nЗаглушка AZ Hub · Деревья нашего города\nДомен Selfmask · demo.example':
+    'Selfmask · включён\nFakeTLS · demo.example\nВернётся домен · mask.example';
+  show(title,current+'\n\n'+ports,[[label,()=>confirmPlan(title,
+      [label+'?',current,ports,'MTProxyL перезапустит прокси. Сменится домен FakeTLS. Старые ссылки могут перестать работать.'],
+      ()=>{selfmaskOn=next;show(title,'Selfmask '+(next?'включён':'выключен')+'.\nДомен FakeTLS · '+(next?'demo.example':'mask.example'),[],previous,0,'К MTProxyL');},again)]],previous);
 }
 function vless(previous,selected=1){
   const feed=()=>show('Подписки и значки',

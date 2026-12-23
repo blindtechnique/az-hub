@@ -50,9 +50,8 @@ def decode(raw: bytes) -> tuple[int, Payload]:
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
     elif op == "mt_selfmask":
-        from az_mt_selfmask import THEMES
-        require(data.keys() == {"op", "theme", "confirm"} and type(data["confirm"]) is str)
-        require(type(data["theme"]) is str and (data["theme"] in THEMES or not data["theme"] and not data["confirm"]))
+        require(data.keys() == {"op", "mode", "confirm"} and type(data["confirm"]) is str)
+        require(type(data["mode"]) is str and (data["mode"] in ("on", "off") or not data["mode"] and not data["confirm"]))
         require(not data["confirm"] or HEX.fullmatch(data["confirm"]))
     elif op == "adopt_mtproxyl":
         require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str)
@@ -303,7 +302,7 @@ def respond(root: Path, raw: bytes) -> Payload:
         result = az_mtproxyl.status(root)
         check()
         return result
-    if op == "mt_selfmask" and not data["theme"]:
+    if op == "mt_selfmask" and not data["mode"]:
         import az_mt_selfmask as site
         result = site.menu(root)
         check()
@@ -328,7 +327,7 @@ def respond(root: Path, raw: bytes) -> Payload:
     elif op == "adopt_mtproxyl":
         request["action"] = op
     elif op == "mt_selfmask":
-        request.update(action=op, theme=data["theme"])
+        request.update(action=op, mode=data["mode"])
 
     def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         def approve() -> None:
@@ -340,8 +339,8 @@ def respond(root: Path, raw: bytes) -> Payload:
         if op == "mt_selfmask":
             import az_mt_selfmask as site
             if saved:
-                return site.export(root, data["theme"], saved["digest"], approve)
-            site_plan = site.preview(root, data["theme"])
+                return site.apply(root, data["mode"], saved["digest"], approve)
+            site_plan = site.preview(root, data["mode"])
             check()
             return dict(text=site_plan["text"]), site_plan
         if op == "adopt_mtproxyl":

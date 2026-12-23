@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CID = "d" * 64
 GROUP = f"/system.slice/docker-{CID}.scope"
 NOTIFY = docker.reload_config
+INVOKE = site._invoke
 
 
 class Manager(unittest.TestCase):
@@ -343,35 +344,89 @@ class Themes(Manager):
         home.parent.mkdir(parents=True)
         home.write_bytes((ROOT/"vless/home-coffee.html").read_bytes())
         self.fx.put(home.with_name("private"),fx.SECRET,0o600)
+        self.fx.put(self.root / "etc/az-hub/page.json", '{"base":"https://demo.example:443/connect"}')
+        for path in (site.SCRIPT, proxy.BASE/"lib/selfmask.sh", site.PQ/"bin/openssl", site.PQ/"sbin/nginx"):
+            self.fx.put(self.root/path,"dummy",0o755)
+        (self.root/"var/www").mkdir(parents=True,exist_ok=True)
+        self.fx.put(self.fx.config,fx.CONFIG+'\n[censorship]\ntls_domain = "private.test"\n')
+        self.fx.put(self.root/store.DB,f"private_client|{fx.SECRET}|123|true|0|0|0|0|||\n",0o600)
+        self.mask=self.root/site.CONF
+        self.fx.put(self.mask,"SELFMASK_CERT_MODE='selfsigned'\nSELFMASK_ENABLED='false'\n")
+        self.users=self.enterContext(patch.object(site.engine,"users",return_value={"a":{"connections":0}}))
+        self.invoke=self.enterContext(patch.object(site,"_invoke",side_effect=self.command))
         self.adopt()
-
-    def adopt(self):
-        proxy.adopt(self.root,proxy.plan(self.root)[1])
-        self.owner = "nginx.service"
+        self.owner="nginx.service"
+        self.busy=False
+        self.online=False
         def probe(root,cmd,*args):
+            if cmd=="/usr/bin/ss" and "established" in args:
+                return "ESTAB" if self.online else ""
             if cmd=="/usr/bin/ss" and args[-1] != "sport = :4443":
+                if args[-1] in ("sport = :8444","sport = :9444") and not self.busy:
+                    return ""
                 owner = self.owner if args[-1] == "sport = :443" else "private-host-name.service"
-                return "" if "8444" in args[-1] else f"LISTEN cgroup:/system.slice/{owner}\n"
+                return f"LISTEN cgroup:/system.slice/{owner}\n"
             return self.fx.probe(root,cmd,*args)
         self.enterContext(patch.object(proxy,"_query",side_effect=probe))
 
-    def call(self,theme="",ticket="",uid=42):
-        return worker.respond(self.root,json.dumps(dict(actor=uid,op="mt_selfmask",theme=theme,confirm=ticket)).encode())
+    def adopt(self):
+        proxy.adopt(self.root,proxy.plan(self.root)[1])
 
-    def test_public_only_all_themes_and_idempotence(self):
+    def command(self,root,op,*args):
+        conf=site._settings(root)
+        vals={k:v for k,v in conf.items() if k.startswith("SELFMASK_")}
+        if op=="set":
+            vals[args[0]]=args[1]
+        else:
+            self.assertIn(op,("apply","disable"))
+            enable=op=="apply"
+            vals.update(SELFMASK_ENABLED=str(enable).lower(),SELFMASK_PREV_SAVED=str(enable).lower(),
+                        SELFMASK_PREV_DOMAIN=conf["PROXY_DOMAIN"] if enable else "")
+            name=conf["SELFMASK_DOMAIN" if enable else "SELFMASK_PREV_DOMAIN"]
+            self.fx.settings.write_text(self.fx.settings.read_text().replace(conf["PROXY_DOMAIN"],name))
+            self.fx.config.write_text(fx.CONFIG+f'\n[censorship]\ntls_domain = "{name}"\n'+
+                                      ('mask = true\nmask_host = "127.0.0.1"\nmask_port = 8444\n' if enable else ""))
+        self.mask.write_text("".join(f"{key}='{value}'\n" for key,value in vals.items()))
+
+    def call(self,mode="",ticket="",uid=42):
+        return worker.respond(self.root,json.dumps(dict(actor=uid,op="mt_selfmask",mode=mode,confirm=ticket)).encode())
+
+    def switch(self,mode):
+        return self.call(mode,self.call(mode)["confirm"])
+
+    def test_only_active_home_and_exact_previous_domain(self):
         original=self.fx.snapshot()
         data=self.call()
-        self.assertEqual(data["choices"][0]["theme"],"home-coffee")
-        self.assertTrue(data["choices"][0]["selected"])
+        self.assertEqual(data["mode"],"on")
+        self.assertNotIn("choices",data)
+        self.assertIn("Первая чашка",data["text"])
         self.assertIn("TCP 80 · есть слушатель",data["text"])
         self.assertIn("TCP 443 · есть слушатель · nginx",data["text"])
         self.assertNotIn("private-host-name",data["text"])
         self.assertIn("TCP 8444 · слушателей не найдено",data["text"])
+        plan=self.call("on")
+        self.assertIn("Сменится домен",plan["text"])
+        self.assertNotIn(fx.SECRET,str(plan))
+        self.assertEqual(original,self.fx.snapshot())
+        self.assertFalse((self.root/site.EXPORT).exists())
+        self.assertIn("demo.example",self.call("on",plan["confirm"])["text"])
+        self.assertEqual(self.call()["mode"],"off")
+        self.assertIn("private.test",self.call()["text"])
+        (self.root/site.HOME).unlink()
+        with self.assertRaises((ValueError,FileNotFoundError)):
+            self.call("on",plan["confirm"])
+        with self.assertRaises(proxy.Refused):
+            self.call("on")
+        self.assertIn("private.test",self.switch("off")["text"])
+        self.assertEqual(proxy.status(self.root)["state"],"managed")
+        self.assertEqual(site._settings(self.root)["PROXY_DOMAIN"],"private.test")
+        self.assertEqual([c.args[1] for c in self.invoke.call_args_list],["set","set","apply","disable"])
+
+    def test_public_only_all_themes_and_idempotence(self):
         for name in site.THEMES:
-            stamp=self.call(name)["confirm"]
-            self.assertFalse((self.root/site.EXPORT).is_dir() and not list((self.root/site.EXPORT).iterdir()))
-            reply=self.call(name,stamp)
-            target=self.root/reply["path"].lstrip("/")
+            (self.root/site.HOME).write_bytes((ROOT/f"vless/{name}.html").read_bytes())
+            self.switch("on")
+            target=self.root/site._settings(self.root)["SELFMASK_SITE_SOURCE"].lstrip("/")
             pages={f.relative_to(target).as_posix():f.read_bytes() for f in target.rglob("*") if f.is_file()}
             self.assertEqual(len(pages),6)
             self.assertTrue({"index.html","404.html","favicon.svg"}<=pages.keys())
@@ -380,94 +435,182 @@ class Themes(Manager):
                 for link in re.findall(rb'href="([^"]+)"',content):
                     self.assertTrue(link==b"/" or link.startswith(b"#") or link.decode()[1:] in pages)
             stat=(target/"index.html").stat()
-            self.assertEqual(reply,self.call(name,self.call(name)["confirm"]))
+            self.switch("off")
+            self.switch("on")
             again=(target/"index.html").stat()
             self.assertEqual((stat.st_ino, stat.st_mtime_ns), (again.st_ino, again.st_mtime_ns))
-            with self.assertRaises((ValueError,FileNotFoundError)):
-                self.call(name,stamp)
-        self.assertEqual(original,self.fx.snapshot())
+            self.switch("off")
 
-    def test_listener_change_requires_new_preview_and_custom_backend_is_probed(self):
-        ticket = self.call("home")["confirm"]
-        self.owner = "az-vless.service"
+    def test_ports_activity_drift_and_missing_previous(self):
+        ticket=self.call("on")["confirm"]
+        self.owner="az-vless.service"
         with self.assertRaises(proxy.Refused):
-            self.call("home", ticket)
+            self.call("on",ticket)
+        self.busy=True
+        with self.assertRaisesRegex(proxy.Refused,"порты"):
+            self.call("on")
+        self.busy=False
+        self.online=True
+        with self.assertRaisesRegex(proxy.Refused,"подключения"):
+            self.call("on")
+        self.online=False
+        self.users.return_value["a"]["connections"]=1
+        with self.assertRaisesRegex(proxy.Refused,"подключения"):
+            self.call("on")
+        self.users.return_value["a"]["connections"]=0
+        self.invoke.assert_not_called()
+        self.switch("on")
+        self.mask.write_text(self.mask.read_text().replace("private.test",""))
+        self.adopt()
+        with self.assertRaisesRegex(proxy.Refused,"прежний домен"):
+            self.call("off")
+
+    def test_read_only_preview_preserves_domains_and_ticket_when_not_ready(self):
+        import az_console as ui
+        ticket = self.call("on")["confirm"]
+        pending = self.root / "run/az-hub/components/42"
+        original = pending.read_bytes()
+        self.online = True
+        self.mask.write_text("SELFMASK_CERT_MODE='letsencrypt'\n")
+        self.adopt()
+        (self.root/site.PQ/"sbin/nginx").unlink()
+        before = self.fx.snapshot()
+        data = self.call()
+        self.assertEqual((data["button"],data["mode"]),("Обновить статус",""))
+        for label in ("private.test","demo.example","Сменится домен","TCP 80","external","PQ nginx","подключения"):
+            self.assertIn(label,data["text"])
+        self.assertNotIn("confirm",data)
+        self.assertNotIn(ticket,str(data))
+        with patch.object(ui,"choose",side_effect=[1,0]),patch.object(ui,"approve") as approve:
+            site.console(self.root)
+            approve.assert_not_called()
+        self.assertEqual(before,self.fx.snapshot())
+        self.assertEqual(original,pending.read_bytes())
         self.assertFalse((self.root/site.EXPORT).exists())
-        with self.fx.config.open("a") as out:
-            out.write('\n[general.links]\npublic_port = 24443\n[censorship]\n'
-                      'mask = true\nmask_host = "127.0.0.1"\nmask_port = 9444\n')
-        with self.assertRaises(proxy.Refused):
-            self.call()
-        proxy.adopt(self.root, proxy.plan(self.root)[1])
-        text = self.call()["text"]
-        self.assertIn("Порт в ссылках · TCP 24443", text)
-        self.assertIn("TCP 443 · есть слушатель · Xray", text)
-        self.assertIn("TCP 9444 ·", text)
-        self.assertNotIn("TCP 8444", text)
+        self.invoke.assert_not_called()
 
     def test_selfmask_warns_before_secure_links_are_lost(self):
-        self.assertNotIn("Secure (dd)", self.call()["text"])
-        self.fx.config.write_text(fx.CONFIG.replace("tls = true", "tls = true\nsecure = true"))
-        proxy.adopt(self.root, proxy.plan(self.root)[1])
-        before = self.fx.snapshot()
-        menu = self.call()
-        plan = self.call("home")
-        ready = self.call("home", plan["confirm"])
-        for response in (menu, plan, ready):
-            self.assertIn("Secure (dd)", response["text"])
-            self.assertIn("FakeTLS (ee)", response["text"])
-            self.assertNotIn(fx.SECRET, response["text"])
-        self.assertEqual(self.fx.snapshot(), before)
+        self.fx.config.write_text(self.fx.config.read_text().replace("tls = true","tls = true\nsecure = true"))
+        self.adopt()
+        plan=self.call("on")
+        self.assertIn("Secure (dd)",plan["text"])
+        self.assertIn("FakeTLS (ee)",plan["text"])
+        self.assertNotIn(fx.SECRET,plan["text"])
 
     def test_permissions_confirmation_drift_and_conflicts(self):
-        for theme in ("../../root","home/../anything",True):
+        for mode in ("../../root","home","toggle",True):
             with self.assertRaises(ValueError):
-                self.call(theme)
+                self.call(mode)
         with self.assertRaises(PermissionError):
-            self.call("home",uid=43)
-        ticket=self.call("home",uid=44)["confirm"]
+            self.call("on",uid=43)
+        ticket=self.call("on",uid=44)["confirm"]
         self.fx.roles.write_text('{"owner":42,"ids":[]}')
         with self.assertRaises(PermissionError):
-            self.call("home",ticket,44)
-        ticket=self.call("home")["confirm"]
+            self.call("on",ticket,44)
+        ticket=self.call("on")["confirm"]
         self.fx.show["InvocationID"]="b"*32
         with self.assertRaises(proxy.Refused):
-            self.call("home",ticket)
+            self.call("on",ticket)
         self.assertFalse((self.root/site.EXPORT).exists())
         az_approval.configure(self.root,"components:on")
-        plan=self.call("home")
+        plan=self.call("on")
         with self.assertRaises(PermissionError):
-            self.call("home",plan["confirm"])
+            self.call("on",plan["confirm"])
         with patch("builtins.input",return_value=plan["approval"]),patch("builtins.print") as output:
             az_approval.cli(self.root,plan["approval"])
         self.assertIn("Selfmask",str(output.call_args_list))
-        result=self.call("home",plan["confirm"])
-        foreign=self.root/result["path"].lstrip("/")/"local.txt"
+        self.call("on",plan["confirm"])
+        self.assertEqual(self.call()["mode"],"off")
+
+    def test_conflicts_no_automatic_port_takeover(self):
+        target=self.root/site.SITE[1:]
+        target.mkdir()
+        foreign=target/"private.txt"
         foreign.write_text("owner")
         with self.assertRaisesRegex(proxy.Refused,"сторонние"):
-            site.export(self.root,"home",site.preview(self.root,"home")["digest"],lambda:None)
+            self.call("on")
         self.assertEqual(foreign.read_text(),"owner")
+        self.mask.write_text("SELFMASK_CERT_MODE='letsencrypt'\n")
+        self.adopt()
+        with self.assertRaisesRegex(proxy.Refused,"TCP 80"):
+            self.call("on")
+        self.invoke.assert_not_called()
+
+    def test_domain_and_home_pinned_no_panel_or_foreign_executable(self):
+        page=self.root/"etc/az-hub/page.json"
+        ticket=self.call("on")["confirm"]
+        page.write_text('{"base":"https://other.example/connect"}')
+        with self.assertRaisesRegex(proxy.Refused,"изменилось"):
+            self.call("on",ticket)
+        page.write_text('{"base":"https://user@other.example/connect"}')
+        with self.assertRaisesRegex(proxy.Refused,"HTTPS"):
+            self.call("on")
+        page.write_text('{"base":"https://private.test/connect"}')
+        self.assertNotIn("Сменится домен",self.call("on")["text"])
+        self.fx.put(self.root/site.PANEL,"PANEL_SELFMASK_ENABLED='true'\n")
+        with self.assertRaises(proxy.Refused):
+            self.call("on")
+        (self.root/site.PANEL).unlink()
+        binary=self.root/site.PQ/"sbin/nginx"
+        binary.chmod(0o777)
+        with self.assertRaises(proxy.Refused):
+            self.call("on")
+        binary.chmod(0o755)
+        os.link(binary,binary.parent/"alias")
+        with self.assertRaises(proxy.Refused):
+            self.call("on")
+        self.invoke.assert_not_called()
+
+    def test_manager_only_receives_confirmation_for_disable(self):
+        with patch.object(site.subprocess,"run") as run:
+            for args in (("set","SELFMASK_DOMAIN","demo.example"),("apply",),("disable",)):
+                INVOKE(Path("/"),*args)
+                argv=run.call_args.args[0]
+                self.assertEqual(argv[argv.index("--")+1:],["/opt/mtproxyl/mtproxyl.sh","selfmask",*args])
+                self.assertEqual(run.call_args.kwargs["input"],b"y\n" if args==("disable",) else b"")
+                self.assertIn("--property=ProtectSystem=strict",argv)
+                self.assertNotIn("shell",run.call_args.kwargs)
+            run.side_effect=OSError("private")
+            with self.assertRaisesRegex(proxy.Refused,"статус"):
+                INVOKE(Path("/"),"apply")
+
+    def test_manager_must_restore_correct_domain_and_not_change_secrets(self):
+        self.switch("on")
+        stamp=self.fx.marker.read_bytes()
+        self.invoke.side_effect=None
+        with self.assertRaisesRegex(proxy.Refused,"статус"):
+            self.switch("off")
+        self.assertEqual(self.fx.marker.read_bytes(),stamp)
+        def unexpected(*args):
+            self.command(*args)
+            self.fx.config.write_text(self.fx.config.read_text().replace(fx.SECRET,"e"*32))
+        self.invoke.side_effect=unexpected
+        with self.assertRaisesRegex(proxy.Refused,"статус"):
+            self.switch("off")
+        self.assertEqual(self.fx.marker.read_bytes(),stamp)
 
     def test_console_navigation_and_no_current_site(self):
         import az_console as ui
         import az_console_components as cm
-        (self.root/site.HOME).unlink()
-        self.assertFalse(any(c["selected"] for c in site.menu(self.root)["choices"]))
         with patch.object(ui,"choose",side_effect=[1,1,1,1,0,0]),patch.object(ui,"approve",side_effect=[False,True]):
             cm.mtproxyl(self.root)
-        self.assertEqual(len(list((self.root/site.EXPORT).glob("home-*"))),1)
+        self.assertEqual(self.call()["mode"],"off")
+        self.switch("off")
+        (self.root/site.HOME).unlink()
+        with self.assertRaisesRegex(proxy.Refused,"Заглушка"):
+            site.menu(self.root)
         with patch.object(sys.stdin,"isatty",return_value=False),self.assertRaises(proxy.Refused):
             proxy.cli(self.root,"selfmask")
 
     def test_no_source_paths_or_zip_traversal(self):
         bundle=self.root/site.BUNDLE
         with zipfile.ZipFile(bundle,"a") as z:
-            z.writestr("selfmask/home/../outside.html","no")
+            z.writestr("selfmask/home-coffee/../outside.html","no")
         with self.assertRaises(proxy.Refused):
-            site.preview(self.root,"home")
+            site.preview(self.root,"on")
         bundle.write_bytes(b"not a zip")
         with self.assertRaises(proxy.Refused):
-            site.preview(self.root,"home")
+            site.preview(self.root,"on")
         self.assertFalse((self.root/site.EXPORT).exists())
 
 

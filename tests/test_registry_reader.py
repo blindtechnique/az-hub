@@ -73,7 +73,7 @@ class RegistryReader(unittest.TestCase):
         uid = next(p["traffic_id"] for p in card["profiles"] if p["source"] == "vless")
         ref = next(p["ref"] for p in card["profiles"] if p["source"] == "openvpn")
         now = int(time.time())
-        db = sqlite3.connect(self.acl.parent / "stats.db")
+        db = sqlite3.connect(self.root / az_clients.STORE.parent / "stats.db")
         self.addCleanup(db.close)
         db.executescript("""
             CREATE TABLE totals(pubkey TEXT,last_handshake INT);
@@ -838,7 +838,10 @@ assert "alex" in text and "&lt;phone&gt;" in text
 assert "🟢 Онлайн" in text and "8.8.8.8" in text and "сейчас" in text
 assert not set(sys.modules).intersection({"az_clients", "az_bot_presence", "awg_stats"})
 text, rows = asyncio.run(reader.card(key,view="protocols"))
-assert len(rows)==4 and "Профили и файлы" in text
+assert "Профили и файлы" in text
+assert len(rows)==3 and rows[-1]==[("⬅️ Назад","hub:card:"+key)]
+assert all(len(row)==1 and row[0][1].startswith("hub:open:"+key+":") for row in rows[:-1])
+assert any("WireGuard / AWG 1.5" in button for row in rows for button,_ in row)
 assert any("🟢 VLESS" in button for row in rows for button,_ in row)
 for data in [b'{"op":"merge","actor":42}', b'{"op":"show","key":"00000000000000000000","actor":42}',b'{"op":"list","actor":42}']:
     with socket.socket(socket.AF_UNIX) as client:

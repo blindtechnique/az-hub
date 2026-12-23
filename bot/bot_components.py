@@ -92,7 +92,7 @@ async def mtproxyl(c, state, action, installed, *, call, show):
         return await show(c, title + "Компонент недоступен.", kb([nav]))
     refresh = [("🔄 Обновить статус", target)]
     site = target + ":site"
-    theme = ""
+    mode = ""
     nonce = secrets.token_hex(12)
     applying = action.startswith(target + ":apply:")
     # Consume the previous ticket before starting any I/O with the worker.
@@ -107,18 +107,18 @@ async def mtproxyl(c, state, action, installed, *, call, show):
     try:
         if action == target:
             result = await call("mtproxyl")
-        elif action == site or action.startswith(site + ":"):
-            theme = action[len(site) + 1:]
-            result = await call("mt_selfmask", theme=theme, confirm="")
+        elif action in (site, site + ":on", site + ":off"):
+            mode = action[len(site) + 1:]
+            result = await call("mt_selfmask", mode=mode, confirm="")
         elif action == target + ":plan":
             result = await call("adopt_mtproxyl", confirm="")
         elif applying:
             if (not pending or len(pending) != 5 or pending[0] != c.from_user.id or action != target + ":apply:" + pending[1]
                     or time.monotonic() >= pending[2]):
                 raise ValueError("Подтверждение устарело. Откройте план заново.")
-            theme = pending[4]
-            if theme:
-                result = await call("mt_selfmask", theme=theme, confirm=pending[3])
+            mode = pending[4]
+            if mode:
+                result = await call("mt_selfmask", mode=mode, confirm=pending[3])
             else:
                 result = await call("adopt_mtproxyl", confirm=pending[3])
         else:
@@ -127,21 +127,18 @@ async def mtproxyl(c, state, action, installed, *, call, show):
             return
         text = html.escape(result["text"])
         if action == site:
-            rows = [[(("✓ " if item["selected"] else "") + item["title"], site + ":" + item["theme"])]
-                    for item in result["choices"]]
-            rows.append(back(target))
-        elif applying and theme:
-            path = html.escape(result["path"])
-            text = text.replace(path, f"<code>{path}</code>")
-            rows = [back(site)]
-        elif action == target + ":plan" or theme:
+            dest = site + ":" + result["mode"] if result["mode"] else site
+            rows = [[(result["button"], dest)], back(target)]
+        elif applying and mode:
+            rows = [back(target)]
+        elif action == target + ":plan" or mode:
             ticket = result.get("confirm")
             if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{64}", ticket):
                 raise ValueError("План недоступен. Обновите статус.")
             text += "\n\nПодтверждение действует 2 минуты." + approval_hint(result.get("approval"))
-            await state.update_data(mtproxyl_pending=(c.from_user.id, nonce, time.monotonic() + 120, ticket, theme))
-            rows = [[("Подготовить" if theme else "Подтвердить", target + ":apply:" + nonce)],
-                    [("Отмена", site if theme else target)]]
+            await state.update_data(mtproxyl_pending=(c.from_user.id, nonce, time.monotonic() + 120, ticket, mode))
+            rows = [[("Подтвердить", target + ":apply:" + nonce)],
+                    [("Отмена", site if mode else target)]]
         else:
             rows = [refresh, nav]
             if result.get("can_adopt") is True:

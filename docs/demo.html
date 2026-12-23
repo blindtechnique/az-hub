@@ -360,21 +360,24 @@ function render(page='home',announce=true,fromRequest=null){
       row(go('👤 Клиентское меню','portal'));
       row(button('📋 Результат установки'));back('main');break;
     case 'proxyStatus':
-      text='✈️ <b>MTProxyL</b>\n\nПодключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · выключен\n\nУстановку, обновления, домен и настройки прокси обслуживает владелец сервера.';
-      row(go('🌐 Selfmask · заглушка AZ Hub','proxyThemes'));
+      text='✈️ <b>MTProxyL</b>\n\nПодключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · '+(state.selfmask?'включён':'выключен')+'\n\nУстановкой и обслуживанием прокси занимается владелец сервера.';
+      row(go('🌐 Selfmask · заглушка AZ Hub','proxySwitch'));
       row(go('🔄 Обновить статус','proxyStatus'));back('components');break;
-    case 'proxyThemes':{
-      const themes=['Деревья нашего города','Ночной атлас','Линия горизонта','Первая чашка'];
-      const ports='Вход MTProxyL · TCP 4443\nTCP 80 · есть слушатель · nginx\nTCP 443 · есть слушатель · Xray\nTCP 8444 · слушателей не найдено';
-      const notice='Не меняйте домен FakeTLS, адрес и порт старых ссылок. При применении MTProxyL может перезапустить прокси.';
-      text='✈️ <b>MTProxyL</b>\n\nЗаглушка AZ Hub · '+themes[0]+'\n'+ports+'\n\nВыберите тему для отдельной копии.\n'+notice;
-      themes.forEach((label,i)=>row(button((i?'':'✓ ')+label,()=>{
+    case 'proxySwitch':{
+      const next=!state.selfmask,label=next?'Включить Selfmask':'Выключить Selfmask';
+      const ports='Вход MTProxyL · TCP 4443\nTCP 80 · есть слушатель · nginx\nTCP 443 · есть слушатель · Xray\nTCP 8444 · '+(next?'слушателей не найдено':'есть слушатель · nginx Selfmask');
+      const current=next?'Selfmask · выключен\nFakeTLS · mask.example\nЗаглушка AZ Hub · Деревья нашего города\nДомен Selfmask · demo.example':
+        'Selfmask · включён\nFakeTLS · demo.example\nВернётся домен · mask.example';
+      text='✈️ <b>MTProxyL</b>\n\n'+current+'\n\n'+ports;
+      row(button(label,()=>{
         const until=Date.now()+120000;
-        draw('Подготовить «'+label+'» для Selfmask?\n\n'+ports+'\n\nТолько главная, три статьи, значок и страница 404.\n'+notice+'\n\nПодтверждение действует 2 минуты.',
-          [[button('Подготовить',()=>draw(Date.now()>until?'Подтверждение устарело.':
-            'Готово · '+label+'\nВ MTProxyL укажите каталог темы как локальный сайт.\nДемо · файлы не создаются.',[[go('⬅️ Назад','proxyThemes')]],true))],
-           [go('Отмена','proxyThemes')]],true);
-      })));
+        draw(label+'?\n\n'+current+'\n\n'+ports+'\n\nMTProxyL перезапустит прокси. Сменится домен FakeTLS. Старые ссылки могут перестать работать.\n\nПодтверждение действует 2 минуты.',
+          [[button('Подтвердить',()=>{
+            const stale=Date.now()>until||!!state.selfmask===next;
+            if(!stale)state.selfmask=next;
+            draw(stale?'Подтверждение устарело.':'Selfmask '+(next?'включён':'выключен')+'.\nДомен FakeTLS · '+(next?'demo.example':'mask.example'),[[go('⬅️ Назад','proxyStatus')]],true);
+          })],[go('Отмена','proxySwitch')]],true);
+      }));
       back('proxyStatus');break;
     }
     case 'portal':

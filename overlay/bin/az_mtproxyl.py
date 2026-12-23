@@ -380,7 +380,7 @@ def cli(root: Path, action: str) -> None:
     if action == "selfmask":
         from az_mt_selfmask import console
         if not sys.stdin.isatty():
-            raise Refused("Для выбора заглушки нужен интерактивный терминал.")
+            raise Refused("Для переключения Selfmask нужен интерактивный терминал.")
         console(root)
         return
     if action == "detach":

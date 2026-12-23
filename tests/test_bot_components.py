@@ -760,29 +760,39 @@ class MTProxyL(unittest.IsolatedAsyncioTestCase):
     plan = target + ":plan"
     ticket = "ab" * 32
 
-    async def test_selfmask_theme_preview_apply_and_return(self):
+    async def test_selfmask_blocked_preview_can_only_refresh_or_go_back(self):
+        site = self.target + ":site"
+        self.exchange.return_value = dict(text="Переключение недоступно", mode="", button="Обновить статус")
+        for _ in range(2):
+            buttons = await self.click(site)
+            self.assertEqual(buttons, {"Обновить статус":site, "⬅️ Назад":self.target})
+            self.assertEqual(self.exchange.call_args.args[1],dict(op="mt_selfmask",actor=42,mode="",confirm=""))
+
+    async def test_selfmask_single_switch_preview_apply_and_return(self):
         site = self.target + ":site"
         self.exchange.return_value = dict(text="Docker", state="managed", can_adopt=False)
         self.assertIn(site, (await self.click(self.target)).values())
-        self.exchange.return_value = dict(text="Selfmask", choices=[dict(theme="home-stars", title="Звёзды", selected=True)])
-        buttons = await self.click(site)
-        self.assertEqual(buttons["⬅️ Назад"], self.target)
-        self.assertEqual(buttons["✓ Звёзды"], site + ":home-stars")
-        self.exchange.return_value = dict(text="Снимок", confirm=self.ticket)
-        plan = await self.click(buttons["✓ Звёзды"])
-        self.assertEqual(plan["Отмена"], site)
-        self.assertFalse(await self.click(plan["Подготовить"], 43))
-        self.assertLessEqual(len(plan["Подготовить"].encode()), 64)
-        self.exchange.return_value = dict(text="Файлы /test", path="/test")
-        done = await self.click(plan["Подготовить"])
-        self.assertIn("<code>/test</code>", self.text)
-        self.assertEqual(done["⬅️ Назад"], site)
-        self.assertEqual(self.exchange.call_args.args[1], dict(op="mt_selfmask", actor=42,
-                         theme="home-stars", confirm=self.ticket))
-        self.exchange.reset_mock()
-        await self.click(plan["Подготовить"])
+        for mode, label in (("on", "Включить Selfmask"), ("off", "Выключить Selfmask")):
+            self.exchange.return_value = dict(text="Selfmask", mode=mode, button=label)
+            buttons = await self.click(site)
+            self.assertEqual(buttons, {"⬅️ Назад": self.target, label: site + ":" + mode})
+            self.exchange.return_value = dict(text="Сменится домен", confirm=self.ticket)
+            plan = await self.click(buttons[label])
+            self.assertEqual(plan["Отмена"], site)
+            self.assertFalse(await self.click(plan["Подтвердить"], 43))
+            self.assertLessEqual(len(plan["Подтвердить"].encode()), 64)
+            self.exchange.return_value = dict(text="Готово")
+            done = await self.click(plan["Подтвердить"])
+            self.assertEqual(done["⬅️ Назад"], self.target)
+            self.assertEqual(self.exchange.call_args.args[1], dict(op="mt_selfmask", actor=42,
+                             mode=mode, confirm=self.ticket))
+            self.exchange.reset_mock()
+            await self.click(plan["Подтвердить"])
+            self.exchange.assert_not_called()
+            self.assertIn("устарело", self.text)
+        await self.click(site + ":home-stars")
         self.exchange.assert_not_called()
-        self.assertIn("устарело", self.text)
+        self.assertIn("устарела", self.text)
 
     def setUp(self):
         self.features = dict(standalone=False, awg2=False, third_version="", parallel31=False, vless=False,

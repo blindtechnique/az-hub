@@ -181,7 +181,7 @@ def component(actor: int, op: str, **params: Any) -> Payload:
     elif op in ("start", "adopt_mtproxyl"):
         request = dict(op=op, confirm=params["confirm"])
     elif op == "mt_selfmask":
-        request = dict(op=op, theme=params["theme"], confirm=params["confirm"])
+        request = dict(op=op, mode=params["mode"], confirm=params["confirm"])
     elif op == "view":
         request = dict(op=op, kind=params["kind"])
     elif op in ("status", "mtproxyl"):
@@ -195,7 +195,7 @@ def component(actor: int, op: str, **params: Any) -> Payload:
     else:
         raise Restricted()
     try:
-        timeout = {"plan":205, "start":255, "home":100}.get(request["op"], 50)
+        timeout = {"plan":205, "start":255, "home":100, "mt_selfmask":240}.get(request["op"], 50)
         result = exchange(COMPONENT_SOCKET, dict(request, actor=actor), timeout)
     except (OSError, ValueError):
         raise ValueError("Служба компонентов не ответила. Проверьте результат перед повтором.") from None
