@@ -191,8 +191,8 @@ def _installed(root: Path, settings: dict[str, str]) -> str:
     if not (library / "selfmask.sh").exists():
         raise Refused(UNSUPPORTED)
     prefix = proxy._trusted(root / PQ, directory=True)
-    for path in ("sbin/nginx", "bin/openssl"):
-        binary = root / PQ / path
+    for relative in ("sbin/nginx", "bin/openssl"):
+        binary = root / PQ / relative
         # Tar may preserve the builder's uid. Accept such a file only
         # behind two root-only directories and without another hard link.
         directory = proxy._trusted(binary.parent, directory=True)
