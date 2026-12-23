@@ -107,6 +107,44 @@ class Review(unittest.TestCase):
             entry = {"setup/root/antizapret/download/include-hosts.txt": (old, mode, "blob")}
             self.assertEqual(runner._code_files(entry), entry)
 
+    def test_documentation_and_lists_do_not_mask_code_or_approve_a_revision(self):
+        self.base.update({"README.md": b"old", "Keenetic.md": b"removed"})
+        self.new.update({"README.md": b"new", "TP-Link.md": b"added", "docs/ru/router.md": b"guide"})
+        for path in (None, "setup/root/antizapret/download/include-hosts.txt"):
+            if path:
+                self.new[path] = b"example.org"
+            self.assertEqual(runner.code_change(runner.REVIEWED_COMMIT), (self.sha, False))
+            report, text = self.check_review()
+            self.assertEqual(report["changes"], {"count": 0, "sections": []})
+            self.assertIn("Код AntiZapret не изменился", text)
+            self.assertNotIn(self.sha[:12], text)
+        self.new[runner.PARSER] = b"changed filter"
+        self.assertEqual(runner.code_change(runner.REVIEWED_COMMIT), (self.sha, True))
+        self.assertEqual(self.check_review()[0]["changes"], {"count": 1, "sections": ["обработка списков"]})
+
+    def test_documentation_filter_is_limited_to_regular_document_files(self):
+        for path in ("README.md", "docs/guide.md", "setup/root/antizapret/download/include-hosts.txt"):
+            for mode, kind in (("100755", "blob"), ("120000", "blob"), ("160000", "commit")):
+                entry = {path: (self.sha, mode, kind)}
+                self.assertEqual(runner._code_files(entry), entry)
+        for path in ("README.md.sh", "docs/setup.sh", "setup/root/antizapret/config/deny-ips.txt",
+                     "setup/root/antizapret/download/update.sh", "setup/etc/systemd/system/extra.service"):
+            entry = {path: (self.sha, "100644", "blob")}
+            self.assertEqual(runner._code_files(entry), entry)
+
+    def test_poll_skips_over_reviewed_commit_and_subsequent_list_refresh(self):
+        # The previous poll predates the reviewed code. The current head
+        # includes that code plus newer lists and documentation.
+        original = {"setup.sh": ("1"*40, "100644", "blob")}
+        reviewed = {**original, runner.PARSER: ("2"*40, "100644", "blob")}
+        latest = {**reviewed, "README.md": ("3"*40, "100644", "blob"),
+                  "setup/root/antizapret/download/include-hosts.txt": ("4"*40, "100644", "blob")}
+        trees = {runner.BASE_TREE: original, runner.REVIEWED_TREE: reviewed, self.target: latest}
+        with patch.object(runner, "_tree", side_effect=trees.__getitem__):
+            self.assertEqual(runner.code_change(runner.BASE_COMMIT), (self.sha, False))
+            latest[runner.PARSER] = ("5"*40, "100644", "blob")
+            self.assertEqual(runner.code_change(runner.BASE_COMMIT), (self.sha, True))
+
     def test_same_files_do_not_approve_unknown_commit(self):
         self.target = runner.BASE_TREE
         _, text = self.check_review()
@@ -188,9 +226,13 @@ class Review(unittest.TestCase):
             self.assertNotEqual(runner._proxy_blob(local, settings), runner._blob_id(raw))
 
     def test_pinned_source_matches_installer(self):
+        import az_base_update as base
         install = (ROOT / "overlay/bin/az_install_base.sh").read_text()
         self.assertIn(f'local ref="{runner.BASE_COMMIT}"', install)
         self.assertIn(f'local tree="{runner.BASE_TREE}"', install)
+        self.assertEqual(base.OLD, runner.BASE_COMMIT)
+        self.assertEqual(base.NEW, runner.REVIEWED_COMMIT)
+        self.assertEqual(set(runner.PROTECTED_PARSERS), {base.PREVIOUS_LOCAL_PARSE, base.LOCAL[base.PARSE]})
 
 
 class Transaction(unittest.TestCase):
@@ -292,6 +334,26 @@ class Transaction(unittest.TestCase):
         self.assertIn("Откат выполнен", self.base.status(self.root))
         for name in self.meta:
             self.assertEqual(self.base.snapshot(self.root/name), (self.original[name], self.meta[name]))
+
+    def test_rollback_of_previous_target_only_with_recognized_journal(self):
+        base = self.base
+        self.change(base.PARSE)
+        pending = self.state/"pending.json"
+        record = json.loads(pending.read_bytes())
+        base.save(self.state, pending.name, dict(record, target="a"*40))
+        with self.assertRaises(base.Stop):
+            base.rollback(self.root)
+        self.assertEqual((self.root/base.PARSE).read_bytes(), self.after[base.PARSE])
+        base.save(self.state, pending.name, dict(record, target=base.PREVIOUS))
+        base.rollback(self.root)
+        self.assertFalse(pending.exists())
+        self.assertEqual(base.snapshot(self.root/base.PARSE), (self.original[base.PARSE], self.meta[base.PARSE]))
+
+    def test_already_merged_dns_is_left_alone(self):
+        base = self.base
+        dns = b"local antizapret_dns = 3\npolicy.PASS = function(state, _)\n\treturn nil\nend\nview:addr(local_rule)\n"
+        with patch.object(base, "fetch", side_effect=AssertionError), patch.object(base.sp, "run", side_effect=AssertionError):
+            self.assertEqual(base.prepare(self.root, {base.DNS: dns}, self.state), {base.DNS: dns})
 
     def test_foreign_edit_and_bad_copy_keep_journal(self):
         self.change(self.base.CLIENT)

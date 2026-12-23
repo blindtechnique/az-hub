@@ -43,14 +43,22 @@ def _write(path, data):
 BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
 # The latest reviewed transition is distinct from the initial install pin.
-REVIEWED_COMMIT = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
-REVIEWED_TREE = "a53a8a802f2a724fe1c0bfe1586245307d019cf2"
+REVIEWED_COMMIT = "57031f4245e82c53e20c1438b50f8e28c0e8fb32"
+REVIEWED_TREE = "b56a1b564f05f885e801f80e8e335ccddd2d17b7"
 LIST_PATH = re.compile(r"setup/root/antizapret/download/[A-Za-z0-9._-]+\.txt")
+DOC_PATH = re.compile(r"(?:[^/]+\.(?:md|markdown|rst)|docs/(?:[^/]+/)*[^/]+\.(?:md|markdown|rst|txt))", re.I)
 API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
 OID = re.compile("[0-9a-f]{40}")
 WATCHDOG = "setup/root/antizapret/watchdog.sh"
 UNIT = "setup/etc/systemd/system/antizapret.service"
-SAMPLES = ("setup/root/antizapret/client.sh", "setup/root/antizapret/parse.sh",
+PARSER = "setup/root/antizapret/parse.sh"
+# Read-only identification: exact SHA256 of each MTU-preserving variant
+# maps to its own upstream Git blob. Never normalize arbitrary edits.
+PROTECTED_PARSERS = {
+    "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082": "9bcbc78bd04064ed1557c6598974de3d7f8de082",
+    "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136": "418e1f3327ffdaa2f7c6380134e520a7a29737be",
+}
+SAMPLES = ("setup/root/antizapret/client.sh", PARSER,
            "setup/root/antizapret/proxy.py", UNIT, WATCHDOG)
 LIMIT = 2 * 1024 * 1024
 
@@ -130,13 +138,13 @@ def _section(path):
 
 
 def _code_files(files):
-    """Exclude only regular list data. A script, symlink or mode change still matters."""
+    """Ignore ordinary documentation and list data, never executables or symlinks."""
     return {path: entry for path, entry in files.items()
-            if entry[1:] != ("100644", "blob") or not LIST_PATH.fullmatch(path)}
+            if entry[1:] != ("100644", "blob") or not (LIST_PATH.fullmatch(path) or DOC_PATH.fullmatch(path))}
 
 
 def code_change(previous):
-    """Compare complete trees between successful polls, even across several commits."""
+    """Return the new poll cursor and whether unreviewed code changed."""
     main = _github("commits/main")
     head = _oid(main["sha"])
     if not previous or previous == head:
@@ -148,8 +156,16 @@ def code_change(previous):
         if old["sha"] != previous:
             raise ValueError("Ошибка исходной ревизии")
         prior = _oid(old["commit"]["tree"]["sha"])
-    changed = current != prior and _code_files(_tree(current)) != _code_files(_tree(prior))
-    return head, changed
+    if current in (prior, REVIEWED_TREE):
+        return head, False
+    code = _code_files(_tree(current))
+    if code == _code_files(_tree(prior)):
+        return head, False
+    # A poll can span a reviewed update followed by a list or documentation
+    # commit. The reviewed update has its own per-server notice.
+    if prior != REVIEWED_TREE and code == _code_files(_tree(REVIEWED_TREE)):
+        return head, False
+    return head, True
 
 
 def _compare(reference, target):
@@ -189,8 +205,7 @@ def _local(root):
     script = root / WATCHDOG.removeprefix("setup/")
     parser = settings.parent/"parse.sh"
     if parser.is_file() and not parser.is_symlink() and parser.stat().st_size <= LIMIT:
-        result["protected_mtu"] = hashlib.sha256(parser.read_bytes()).hexdigest() == (
-            "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082")
+        result["protected_mtu"] = hashlib.sha256(parser.read_bytes()).hexdigest() in PROTECTED_PARSERS
     result["watchdog"] = (script.is_file() and unit.is_file() and
                           "ExecStartPost=/root/antizapret/watchdog.sh" in unit.read_text(errors="replace").splitlines())
     return result
@@ -225,6 +240,8 @@ def _sample(root, reference, target, settings=None):
             raw = path.read_bytes()
             if name == "setup/root/antizapret/proxy.py":
                 local = _proxy_blob(raw, settings if settings is not None else _local(root))
+            elif name == PARSER:
+                local = PROTECTED_PARSERS.get(hashlib.sha256(raw).hexdigest(), _blob_id(raw))
             else:
                 local = _blob_id(raw)
             examined += 1

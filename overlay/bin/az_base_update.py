@@ -13,7 +13,8 @@ import tempfile
 import time
 
 OLD = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
-NEW = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
+PREVIOUS = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
+NEW = "57031f4245e82c53e20c1438b50f8e28c0e8fb32"
 ROUTE_WARNING = ("⚠️ Ручное обновление AntiZapret может нарушить маршрутизацию. "
                  "Сохраните прежние подсети CLIENT IP и FAKE IP, DNS клиентов и настройки WARP.")
 HOME = Path("/opt/antizapret-awg")
@@ -26,7 +27,8 @@ RECEIPT = AZ + ".az-hub-managed"
 DNS = "etc/knot-resolver/kresd.conf"
 UNIT = "etc/systemd/system/antizapret.service"
 WATCHDOG, CLIENT, PARSE, UPDATE = (AZ+k+".sh" for k in ("watchdog", "client", "parse", "update"))
-# Old and new upstream bytes, before local DNS and WARP preservation.
+# Initial installation and current target, before local DNS and WARP preservation.
+# Keep the order stable: the standalone recovery journal numbers files in this order.
 PINS = {
     WATCHDOG: (None, "6982a197c67b39b9bea1b87ad5d73aa703f325bd731f7c3ddfd597b4d348db52"),
     CLIENT: ("36ffa9695057a26cfab52a09499afed4c5cc9ed5308e2f8526beac960f4c8c03",
@@ -34,14 +36,18 @@ PINS = {
     UPDATE: ("e3f8460ee1926913308de20120dfb8e011e61594e879b6216b01dafb785d257b",
              "e3f8460ee1926913308de20120dfb8e011e61594e879b6216b01dafb785d257b"),
     PARSE: ("b0b2cb36facb98edfabe4c4a31a2de69dec0f9df0364f642b95b7519250345ce",
-            "f20c7c3bd2e06deca529e9e82e21e764f71e97f9053b5f1c38d6d04bb63979f3"),
+            "91720483d85d3685f577563fec0fef5610d7e9e024db825e011f3f324d6c4415"),
     DNS: ("114356e23388b991066c1eea9defd8930d3df26c660a8e0749d2bffaafbc8931",
           "636c851ba046fd7caf2f92596837e8638f7296f2395c9e642426cf7c95f75d7a"),
     UNIT: ("ce6f8b495dde6b8246e89f83793aab0f615cac38073ee2f14d5542cf3a1ba45f",
            "7c67349fd0ff4804a9cb4d8f0efa87ed9e45754e3de8100b93f50861ca05d5d7"),
 }
 LOCAL = {UPDATE: "3939fe51c316b80107ceb9b78a197f10d88582397697cb4129bce0c02e0b8d81",
-         PARSE: "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082"}
+         PARSE: "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136"}
+# Only parse.sh changed since PREVIOUS. Both stock list refresh and the
+# previous AZ Hub transition can have supplied it, even on a mixed installation.
+PREVIOUS_PARSE = "f20c7c3bd2e06deca529e9e82e21e764f71e97f9053b5f1c38d6d04bb63979f3"
+PREVIOUS_LOCAL_PARSE = "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082"
 COMMON = {"up.sh": "03269e69693f3fe9cb233190665c81a08ad08ad9d3d7467f5f0fbe0e427df157",
           "down.sh": "207b12d1821ffecc2b75ae9cf262e5ca8d6cacfd6cd5f8cd6f0bad8361853a18",
           "doall.sh": "0aae03bf23ca959318eaabe58a6d656e4186e0fa9a4768286a0fea1337f85489"}
@@ -204,6 +210,20 @@ def inspect(root):
     return _review(root)
 
 
+def needs_update(name: str, data: bytes | None) -> bool:
+    if name == DNS:
+        # Both reviewed targets have the same resolver patch. Do not fetch
+        # or re-merge the resolver when the plan only changes list processing.
+        return not data or b"policy.PASS = function(state, _)\n\treturn nil\nend" not in data
+    return digest(data) != LOCAL.get(name, PINS[name][1])
+
+
+def activation(changed) -> str:
+    if any(name in changed for name in (DNS, UNIT, WATCHDOG)):
+        return "DNS и сторож WARP вступят в силу при следующей перезагрузке."
+    return "Для этого обновления перезагрузка не нужна."
+
+
 def _review(root):
     import az_setup_runner as review
     keep = protected(root)
@@ -226,13 +246,13 @@ def _review(root):
         if name == DNS:
             check(raw[name] and b"local antizapret_dns" in raw[name] and b"view:addr(" in raw[name],
                   "Неизвестный формат kresd.conf.")
-            if b"policy.PASS = function(state, _)\n\treturn nil\nend" not in raw[name]:
-                changed.append(name)
         else:
-            target = LOCAL.get(name, pins[1])
-            check(sha in (*pins, target), "Неизвестная версия или локальная правка " + Path(name).name)
-            if sha != target:
-                changed.append(name)
+            accepted = (*pins, LOCAL.get(name, pins[1]))
+            if name == PARSE:
+                accepted += (PREVIOUS_PARSE, PREVIOUS_LOCAL_PARSE)
+            check(sha in accepted, "Неизвестная версия или локальная правка " + Path(name).name)
+        if needs_update(name, raw[name]):
+            changed.append(name)
     dns_line = client_dns(root, raw[DNS], keep)
     stamp = digest(json.dumps([NEW, meta, keep, digest(proxy)], sort_keys=True).encode())
     lines = ["AntiZapret · " + NEW[:12], "CLIENT IP / FAKE IP · " + " / ".join(
@@ -241,7 +261,7 @@ def _review(root):
         lines += ["Файлы · " + ", ".join(Path(k).name for k in changed),
                   "Сначала проверим два зашифрованных архива. Клиенты и настройки сохранятся.",
                   "Списки продолжат обновляться. Код скриптов будет обновляться отдельно через AZ Hub.",
-                  "Без перезапуска туннелей. DNS и сторож WARP вступят в силу при следующей перезагрузке."]
+                  "Без перезапуска туннелей. " + activation(changed)]
     else:
         lines.append("Проверенное обновление уже применено.")
     return stamp if changed else None, lines, raw, meta, keep
@@ -277,7 +297,7 @@ def fetch(root, name, index):
 def prepare(root, raw, directory):
     after = {}
     for name, before in raw.items():
-        if name != DNS and digest(before) == LOCAL.get(name, PINS[name][1]):
+        if not needs_update(name, before):
             after[name] = before
             continue
         data = before if digest(before) == PINS[name][1] else fetch(root, name, 1)
@@ -339,7 +359,7 @@ def rollback(root):
         return
     journal = json.loads(pending)
     records = journal["files"]
-    check(journal["target"] == NEW and records and records.keys() <= PINS.keys())
+    check(journal["target"] in (PREVIOUS, NEW) and records and records.keys() <= PINS.keys())
     todo = []
     for i, key in reversed(list(enumerate(PINS))):
         if key not in records:
@@ -528,7 +548,8 @@ def run(root, lock, stamp, uid, grant, started):
         final = inspect(root)
         check(final[4] == keep and final[0] is None, "Изменились настройки или конфиги.")
         check(epoch(root, actor) == grant, "Права изменились.")
-        finish(directory, "AntiZapret · " + NEW[:12] + " · установлено. DNS и сторож WARP активируются при перезагрузке.", folder)
+        changed = {key for key in PINS if after[key] != raw[key]}
+        finish(directory, "AntiZapret · " + NEW[:12] + " · установлено. " + activation(changed), folder)
 
 
 def worker(root, args):

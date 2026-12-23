@@ -1,4 +1,4 @@
-"""Offline matrix. Pass the directory with <full commit>.tar.gz from codeload."""
+"""Offline matrix. Supply OLD and NEW codeload archives, plus PREVIOUS for the parser transition."""
 import itertools
 from pathlib import Path
 import sys
@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
 import az_base_update as base
+import az_setup_runner as review
 
 
 def load(directory, sha, names):
@@ -21,7 +22,58 @@ def load(directory, sha, names):
     return files
 
 
-def run(root, client, fake, warp, old, new, revoke=False):
+def check_parsers(root, previous, current):
+    """Run after the full transition, with real scripts and no DNS cache or network."""
+    path = root/base.PARSE
+    path.chmod(0o750)
+    expected = base.inspect(root)
+    assert expected[0] is None
+    assert base.digest(previous) == base.PREVIOUS_PARSE
+    protected = previous.replace(b"sed -i 's/^WARP_MTU=.*/WARP_MTU=1280/' /root/antizapret/setup\n", b"")
+    assert base.digest(protected) == base.PREVIOUS_LOCAL_PARSE
+    for stock, local in ((previous, protected), (current, path.read_bytes())):
+        assert review.PROTECTED_PARSERS[base.digest(local)] == review._blob_id(stock)
+    for key in base.PINS[base.DNS]:
+        (root/"var/cache/az-hub-base"/key).unlink()
+    for variant, data in (("previous stock", previous), ("previous managed", protected), ("current stock", current)):
+        path.write_bytes(data)
+        assert review._local(root)["protected_mtu"] == (data == protected)
+        stamp, lines = base.plan(root)
+        assert stamp and "Файлы · parse.sh" in lines and "перезагрузка не нужна" in " ".join(lines)
+        if data == protected:
+            before = base.inspect(root)
+
+            def revoke_after_replace(*_):
+                return "lost" if path.read_bytes() == expected[2][base.PARSE] else "valid"
+
+            with patch.object(base, "epoch", side_effect=revoke_after_replace):
+                try:
+                    base.worker(root, ["--run", stamp, "42", "valid", str(int(time.time()))])
+                except base.Stop as exc:
+                    assert "Права" in str(exc), exc
+                else:
+                    raise AssertionError("applied after revocation")
+            assert base.inspect(root) == before and not (root/base.STATE/"pending.json").exists()
+            assert "Откат выполнен" in base.status(root)
+            print("ok parser rollback after replacement")
+        with patch.object(base, "fetch", wraps=base.fetch) as fetch:
+            base.worker(root, ["--run", stamp, "42", "valid", str(int(time.time()))])
+            if data == current:
+                fetch.assert_not_called()
+            else:
+                fetch.assert_called_once_with(root, base.PARSE, 1)
+        assert base.inspect(root) == expected
+        assert review._local(root)["protected_mtu"] and "перезагрузка не нужна" in base.status(root)
+        print("ok parser only", variant)
+    # A local edit must block the plan even when the script is otherwise the right version.
+    path.write_bytes(expected[2][base.PARSE] + b"\n")
+    stamp, lines = base.plan(root)
+    assert stamp is None and "локальная правка parse.sh" in lines[0]
+    assert not review._local(root)["protected_mtu"]
+    path.write_bytes(expected[2][base.PARSE])
+
+
+def run(root, client, fake, warp, old, new, revoke=False, previous=None):
     def put(name, data):
         file = root/name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -73,6 +125,11 @@ def run(root, client, fake, warp, old, new, revoke=False):
         assert (root/base.RECEIPT).read_bytes().endswith(b"adopt\n")
     else:
         base.register(root, "install")
+    if previous:
+        # A stock nightly refresh may already have moved just parse.sh forward.
+        put(base.PARSE, previous)
+        assert base.inspect(root)[0]
+        put(base.PARSE, new[base.PARSE])
     before = base.inspect(root)
     assert before[0] and len(before[4]) >= 6
     assert "opt/antizapret-awg/clients/antizapret3/test.conf" in before[4]
@@ -126,6 +183,8 @@ def run(root, client, fake, warp, old, new, revoke=False):
             assert revoke and "Права" in str(exc), exc
         else:
             assert not revoke
+        if previous:
+            check_parsers(root, previous, new[base.PARSE])
     after = base.inspect(root)
     assert base.dns_bindings(before[2][base.DNS]) == base.dns_bindings(after[2][base.DNS])
     assert before[4] == after[4] and not (root/base.STATE/"pending.json").exists()
@@ -138,8 +197,15 @@ if __name__ == "__main__":
     old = load(cache, base.OLD, [n for n in base.PINS if n != base.WATCHDOG] +
                [base.AZ+n for n in (*base.COMMON, "proxy.py")])
     new = load(cache, base.NEW, base.PINS)
+    previous = None
+    if (cache/(base.PREVIOUS+".tar.gz")).is_file():
+        prior = load(cache, base.PREVIOUS, base.PINS)
+        assert {k for k in prior if prior[k] != new[k]} == {base.PARSE}
+        previous = prior[base.PARSE]
+    else:
+        print("PREVIOUS archive absent, skipping parser-only transition")
     for flags in itertools.product("ny", "ny", (False, True)):
         with tempfile.TemporaryDirectory() as work:
-            run(Path(work), *flags, old, new)
+            run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else None)
     with tempfile.TemporaryDirectory() as work:
         run(Path(work), "y", "y", True, old, new, revoke=True)

@@ -420,6 +420,46 @@ class Maintenance(unittest.TestCase):
             self.call("apply",44,"alpha",ticket)
         self.assertNotIn("systemd-run",str(self.start.call_args_list))
 
+    def test_base_notices_advance_silently_across_docs_and_domain_lists(self):
+        import az_base_update as base
+        import az_setup_runner as upstream
+
+        self.stub(service, "features", return_value={"standalone": False})
+        plan = self.stub(base, "plan", return_value=(None, []))
+        self.stub(ui, "exchange", side_effect=lambda uid, op, value="", token="": self.call(op, uid, value, token))
+        bot = SimpleNamespace(send_message=AsyncMock())
+        trees = {}
+        heads = {}
+
+        def github(endpoint):
+            ref = endpoint.removeprefix("commits/")
+            return heads[ref]
+
+        self.stub(upstream, "_github", side_effect=github)
+        self.stub(upstream, "_tree", side_effect=trees.__getitem__)
+        for i, (doc, hosts, parser) in enumerate((
+            ("one", "a", "initial"), ("two", "a", "initial"), ("two", "b", "initial"),
+            ("three", "c", "initial"), ("four", "d", "new"), ("five", "d", "new"),
+        )):
+            head = str(i+1)*40
+            tree = format(i+10, "x")*40
+            heads["main"] = heads[head] = dict(sha=head, commit=dict(tree=dict(sha=tree)))
+            files = {"setup.sh": "setup", "README.md": doc, upstream.PARSER: parser,
+                     "setup/root/antizapret/download/include-hosts.txt": hosts}
+            trees[tree] = {path: (upstream._blob_id(data.encode()), "100644", "blob") for path, data in files.items()}
+            if i == 0:
+                trees[upstream.REVIEWED_TREE] = trees[tree]
+            asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+            self.assertEqual(service.store.alerts(self.base, 42)["base_head"], head)
+            self.assertEqual(bot.send_message.await_count, int(i >= 4))
+        self.assertIn("не проверена", bot.send_message.await_args.args[1])
+        # A newly applicable reviewed transition has its own one-shot notice.
+        plan.return_value = ("stamp", [])
+        asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+        asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+        self.assertEqual(bot.send_message.await_count, 2)
+        self.assertIn(base.NEW[:12], bot.send_message.await_args.args[1])
+
     def test_base_notifications(self):
         import az_base_update as base
         import az_setup_runner as upstream
