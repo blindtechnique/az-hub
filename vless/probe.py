@@ -8,6 +8,10 @@ import sys
 import time
 
 
+class ServFail(ValueError):
+    """The resolver returned RCODE 2 for our query."""
+
+
 def exact(sock, size):
     data = bytearray()
     while len(data) < size:
@@ -33,7 +37,11 @@ def lookup(src, dns, name, tcp, qtype=1):
         else:
             sock.sendall(query)
             data = sock.recv(4096)
-    if len(data) < 12 or data[:2] != ident or not data[2] & 128 or data[3] & 15 not in (0, 3):
+    if len(data) < 12 or data[:2] != ident or not data[2] & 128:
+        raise ValueError("Ошибка DNS AntiZapret")
+    if data[3] & 15 == 2:
+        raise ServFail("Ошибка DNS AntiZapret")
+    if data[3] & 15 not in (0, 3):
         raise ValueError("Ошибка DNS AntiZapret")
     return data
 
@@ -70,11 +78,7 @@ def local_dns():
             time.sleep(.1)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--local-dns"]:
-        local_dns()
-        sys.exit(0)
-    src, dns, fake, name, port = sys.argv[1:]
+def check(src, dns, fake, name, port):
     for tcp in (False, True):
         protocol = "TCP" if tcp else "UDP"
         try:
@@ -83,16 +87,24 @@ if __name__ == "__main__":
                 continue
             pool = ipaddress.IPv4Network(fake)
             ip = next((str(x) for x in addresses(reply) if x in pool), None)
-        except (OSError, ValueError, IndexError, struct.error):
-            print(json.dumps({"error": "Нет корректного ответа DNS AntiZapret по " + protocol}))
-            sys.exit(0)
+        except (OSError, ValueError, IndexError, struct.error) as exc:
+            result = {"error": "Нет корректного ответа DNS AntiZapret по " + protocol}
+            # Keep malformed replies, bind/routing errors and explicit Fake IP checks strict.
+            if not name and isinstance(exc, (TimeoutError, ConnectionError, ServFail)):
+                result["code"] = "dns_unavailable"
+            return result
         if not ip:
-            print(json.dumps({"error": "DNS не выдал Fake IP по " + protocol}))
-            sys.exit(0)
+            return {"error": "DNS не выдал Fake IP по " + protocol}
         try:
             with socket.create_connection((ip, int(port)), timeout=3, source_address=(src, 0)):
                 pass
         except OSError:
-            print(json.dumps({"error": "Нет TCP-соединения через Fake IP. Проверьте mapping и доступность назначения"}))
-            sys.exit(0)
-    print(json.dumps({"dns": "udp+tcp", "mapping": "tcp-ok" if name else "not-probed"}))
+            return {"error": "Нет TCP-соединения через Fake IP. Проверьте mapping и доступность назначения"}
+    return {"dns": "udp+tcp", "mapping": "tcp-ok" if name else "not-probed"}
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--local-dns"]:
+        local_dns()
+    else:
+        print(json.dumps(check(*sys.argv[1:])))

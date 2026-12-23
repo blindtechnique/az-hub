@@ -432,8 +432,7 @@ def publish_users(c, files, changed, target, pending):
     durable(pending)
 
 
-def path_check(c, domain="", port=443, checked=False):
-    p.require(checked or net.healthy(c), "Нарушены адреса, маршрут или изоляция VLESS")
+def check_listeners(c):
     try:
         for backend in p.backends(c).values():
             with socket.create_connection((p.addr(c, "transit"), backend), timeout=2,
@@ -441,6 +440,9 @@ def path_check(c, domain="", port=443, checked=False):
                 pass
     except OSError as exc:
         raise ValueError("Хост не может подключиться к входу Xray") from exc
+
+
+def check_dns(c, domain="", port=443, *, live=False):
     if domain:
         p.hostname(domain)
         p.require(1 <= port <= 65535, "Неверный порт проверки")
@@ -448,10 +450,19 @@ def path_check(c, domain="", port=443, checked=False):
                                 CURRENT / "probe.py", p.addr(c, "az"), p.addr(c, "az", 1),
                                 c["fake"], domain, str(port)))
     if "error" in result:
+        if live and not domain and result.get("code") == "dns_unavailable":
+            print(f"{result['error']}. Права VLESS сверены. Повтор DNS при следующей сверке.", file=sys.stderr)
+            return
         raise ValueError(result["error"])
     p.require(result.get("dns") == "udp+tcp" and result.get("mapping") == ("tcp-ok" if domain else "not-probed"),
               "Неполный результат проверки VLESS")
     return result
+
+
+def path_check(c, domain="", port=443):
+    p.require(net.healthy(c), "Нарушены адреса, маршрут или изоляция VLESS")
+    check_listeners(c)
+    return check_dns(c, domain, port)
 
 
 def configure_boot(c):
@@ -618,7 +629,12 @@ def _refresh_live(c, old, files, changed, target, pending, binary, *, periodic, 
     reservation = ETC / "reserved.json"
     if not reservation.exists() or reservation.read_bytes() != encode([c["az"], c["vpn"]]):
         reserve(c)
-    path_check(c, checked=True)
+    # Only reached for a verified running generation with intact network isolation.
+    # Do not let a resolver timeout delay a withdrawal or bypass the live ACL check.
+    check_listeners(c)
+    defer_dns = periodic or enforce
+    if not defer_dns:
+        check_dns(c)
     if periodic and SERVER in changed:
         check(binary, json.loads(files[SERVER]))
     if enforce or STATE in changed or SERVER in changed:
@@ -632,6 +648,8 @@ def _refresh_live(c, old, files, changed, target, pending, binary, *, periodic, 
         reconcile(json.loads(files[SERVER]))
         if FEED in changed:
             write(FEED, files[FEED])
+    if defer_dns:
+        check_dns(c, live=True)
 
 
 def _rollback_usage(old, samples, before, changed, nets):

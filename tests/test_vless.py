@@ -36,6 +36,7 @@ import setup_vless
 import subscription_port as https
 import manage as m
 import network as n
+import probe
 import profiles as p
 import units
 import upstream
@@ -3003,7 +3004,9 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                   patch.object(n, "discover", return_value=[self.c["fake"]]),
                   patch.object(n, "recover_speed"), patch.object(n, "healthy", return_value=True),
                   patch.object(m, "hot_generation", return_value={"invocation":"current"}),
-                  patch.object(m, "path_check"), patch.object(m, "reconcile") as reconcile,
+                  patch.object(m, "check_listeners"), patch.object(n, "run", return_value=json.dumps(
+                      {"dns": "udp+tcp", "mapping": "not-probed"})),
+                  patch.object(m, "reconcile") as reconcile,
                   patch.object(m, "reserve", side_effect=AssertionError("unexpected cold apply")),
                   patch.object(m, "build", return_value={m.SERVER:b"{}", m.FEED:b"feed",m.STATE:b"state"})):
                 for name, text in units.units(self.c).items():
@@ -3016,6 +3019,118 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 def apply(revoking=False):
                     m._apply(self.c,self.c,None,False,False,True,revoking,root/"pending.json")
                 yield apply, system, reconcile
+
+    def test_dns_probe_marks_only_resolver_outages(self):
+        for tcp in (False, True):
+            for exc in (TimeoutError(), ConnectionRefusedError(), ConnectionResetError(), probe.ServFail()):
+                replies = [b"ok", exc] if tcp else [exc]
+                with self.subTest(tcp=tcp, exc=exc), patch.object(probe, "lookup", side_effect=replies):
+                    result = probe.check("src", "dns", self.c["fake"], "", "443")
+                    self.assertEqual(result["code"], "dns_unavailable")
+                    self.assertIn("TCP" if tcp else "UDP", result["error"])
+        for name, exc in (("example.org", TimeoutError()), ("", PermissionError()),
+                          ("", OSError("no route")), ("", ValueError("malformed"))):
+            with self.subTest(name=name, exc=exc), patch.object(probe, "lookup", side_effect=exc):
+                result = probe.check("src", "dns", self.c["fake"], name, "443")
+                self.assertEqual(set(result), {"error"})
+
+    def test_dns_servfail_requires_matching_transaction(self):
+        with patch.object(probe.secrets, "token_bytes", return_value=b"AB"), patch.object(socket, "socket") as sock:
+            recv = sock.return_value.__enter__.return_value.recv
+            recv.return_value = b"AB\x81\x82" + bytes(8)
+            self.assertEqual(probe.check("src", "dns", "", "", "")["code"], "dns_unavailable")
+            for packet in (b"AB", b"BA\x81\x82", b"AB\x01\x82", b"AB\x81\x85"):
+                recv.return_value = packet + bytes(8)
+                self.assertEqual(set(probe.check("src", "dns", "", "", "")), {"error"})
+
+    def test_dns_outage_keeps_drift_check_and_retries_without_restart(self):
+        with self.request_unit_fixture() as (apply, system, reconcile), contextlib.redirect_stderr(io.StringIO()) as log:
+            n.run.side_effect = [json.dumps({"code": "dns_unavailable", "error": "DNS UDP"}),
+                                 json.dumps({"dns": "udp+tcp", "mapping": "not-probed"})]
+            apply()
+            apply()
+            self.assertEqual(reconcile.call_count, 2)
+            self.assertEqual(n.run.call_count, 2)
+            self.assertEqual(log.getvalue().count("DNS UDP"), 1)
+            system.assert_not_called()
+
+    def test_dns_outage_does_not_delay_or_bypass_access_changes(self):
+        build = m.build
+        for action in ("expire", "quota", "delete"):
+            with (self.subTest(action=action), self.request_unit_fixture() as (_, system, reconcile),
+                  patch.object(m, "project_access"), patch.object(m, "build", build), patch.object(m, "speed_routes"),
+                  patch.object(m, "check"), patch.object(m, "checkpoint_traffic"),
+                  patch.object(m, "generation", return_value={"invocation":"current"}),
+                  patch.object(m, "serving", return_value=True), patch.object(m, "close_access") as stop,
+                  contextlib.redirect_stderr(io.StringIO()) as log):
+                c = copy.deepcopy(self.c)
+                c["users"]["other"] = p.new_user()
+                if action == "quota":
+                    c["users"]["alice"]["quota"] = m.meter("alice", 1024, ("a"*32, {}))
+                for path, data in build(c, [c["fake"]], m.XR, verify=False).items():
+                    path.write_bytes(data)
+                if action == "expire":
+                    c["users"]["alice"]["expires"] = 1
+                    m.STATE.write_bytes(m.encode(c))
+                def outage(*args, reconcile=reconcile):
+                    reconcile.assert_called_once()
+                    self.assertFalse((m.ETC/"pending.json").exists())
+                    return json.dumps({"code": "dns_unavailable", "error": "DNS TCP"})
+                n.run.side_effect = outage
+                if action == "delete":
+                    del c["users"]["alice"]
+                    m.apply(c)
+                else:
+                    sample = ("a"*32, {"user>>>alice@az>>>traffic>>>downlink": 1024})
+                    with patch.object(m, "quota_sample", return_value=sample):
+                        m.sync()
+                server = reconcile.call_args.args[0]
+                for inbound in server["inbounds"]:
+                    self.assertEqual(set(m.accounts(server, inbound["tag"])), {"other@az", "other@vpn"})
+                self.assertIn("DNS TCP", log.getvalue())
+                stop.assert_not_called()
+                system.assert_not_called()
+
+    def test_dns_outage_stays_fatal_for_startup_diagnostics_and_new_grants(self):
+        failure = json.dumps({"error": "DNS UDP", "code": "dns_unavailable"})
+        with self.request_unit_fixture() as (_, _, reconcile):
+            n.run.return_value = failure
+            with self.assertRaisesRegex(ValueError, "DNS UDP"):
+                m.path_check(self.c)
+            with self.assertRaisesRegex(ValueError, "DNS UDP"):
+                m.path_check(self.c, "example.org")
+            with self.assertRaisesRegex(ValueError, "DNS UDP"):
+                m._apply(self.c, self.c, None, False, False, False, False, m.ETC/"pending.json")
+            reconcile.assert_not_called()
+
+    def test_dns_outage_never_masks_failed_reconciliation(self):
+        with (self.request_unit_fixture() as (_, _, reconcile), patch.object(m, "read", return_value=self.c),
+              patch.object(m, "project_access"), patch.object(m, "close_access") as stop):
+            n.run.return_value = json.dumps({"error": "DNS UDP", "code": "dns_unavailable"})
+            reconcile.side_effect = ValueError("ACL failed")
+            with self.assertRaisesRegex(ValueError, "ACL failed"):
+                m.sync()
+            n.run.assert_not_called()
+            stop.assert_called_once()
+
+    def test_dns_sync_still_closes_on_unsafe_path_or_invalid_probe(self):
+        for fault in ("listener", "unclassified", "incomplete", "invalid-json", "probe-command"):
+            with (self.subTest(fault=fault), self.request_unit_fixture() as (_, _, reconcile),
+                  patch.object(m, "read", return_value=self.c), patch.object(m, "project_access"),
+                  patch.object(m, "close_access") as stop):
+                if fault == "listener":
+                    m.check_listeners.side_effect = ValueError("unreachable")
+                elif fault == "probe-command":
+                    n.run.side_effect = ValueError("probe failed")
+                else:
+                    n.run.return_value = {"unclassified": '{"error":"DNS UDP"}',
+                                          "incomplete": '{"dns":"udp+tcp"}', "invalid-json": "?"}[fault]
+                with self.assertRaises(ValueError):
+                    m.sync()
+                if fault == "listener":
+                    reconcile.assert_not_called()
+                    n.run.assert_not_called()
+                stop.assert_called_once()
 
     def test_network_mount_has_only_fixed_host_commands(self):
         with patch.object(n, "run") as run, patch.dict(os.environ, {"AZ_HUB_HOST_NETNS": "1"}):
