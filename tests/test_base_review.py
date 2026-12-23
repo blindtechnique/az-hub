@@ -239,6 +239,29 @@ class Review(unittest.TestCase):
 
 
 class OpenVPNTransition(unittest.TestCase):
+    def test_stock_dco_toggle_preserves_mode_and_rejects_other_cipher_edits(self):
+        import az_base_update as base
+        name = base.OVPN + "antizapret-tcp.conf"
+        common = b'port 50443\ntun-mtu 1420\nduplicate-cn\npush "block-outside-dns"\n'
+        old = b"mode server\n" + common + base.OVPN_CIPHERS
+        new = common + base.IPV6_ADDRESS + base.IPV6_ONLY + base.OVPN_CIPHERS
+        local = old.removesuffix(base.OVPN_CIPHERS).replace(b"1420", b"1416").replace(b"duplicate-cn", b"#duplicate-cn")
+        with patch.dict(base.PINS, {name: (base.digest(old), base.digest(new))}):
+            for tail in (base.OVPN_DCO_ON, base.OVPN_DCO_OFF):
+                current = local + tail
+                result = base.ovpn_upgrade(name, current, new)
+                self.assertEqual(base.ovpn_settings(result), base.ovpn_settings(current))
+                self.assertTrue(result.endswith(tail))
+                self.assertFalse(base.needs_update(name, result))
+                self.assertEqual(base.ovpn_generation(name, new.removesuffix(base.OVPN_CIPHERS) + tail), "stock")
+            self.assertNotEqual(base.ovpn_settings(local + base.OVPN_DCO_ON),
+                                base.ovpn_settings(local + base.OVPN_DCO_OFF))
+            for tail in (b'data-ciphers "AES-128-GCM"\n', base.OVPN_DCO_ON + b"disable-dco\n",
+                         base.OVPN_DCO_OFF + b"disable-dco\n", base.OVPN_CIPHERS + base.OVPN_DCO_ON,
+                         base.OVPN_DCO_ON + b"route-nopull\n"):
+                with self.subTest(tail=tail), self.assertRaises(base.Stop):
+                    base.needs_update(name, local + tail)
+
     def test_only_reviewed_ipv6_changes_and_local_installer_options(self):
         import az_base_update as base
         for mode, port in (("antizapret", b"50443"), ("vpn", b"50080")):

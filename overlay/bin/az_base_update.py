@@ -35,6 +35,9 @@ IPV6_ADDRESS = b'push "ifconfig-ipv6 fdea:dead::2/64 fdea:dead::1"\n'
 IPV6_ONLY = b'push "redirect-gateway ipv6 !ipv4"\n'
 VPN_ROUTE = b'push "redirect-gateway def1 bypass-dhcp"\n'
 VPN_DUAL = b'push "redirect-gateway def1 bypass-dhcp ipv6"\n'
+OVPN_CIPHERS = b'data-ciphers "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305:AES-128-CBC:AES-192-CBC:AES-256-CBC"\n'
+OVPN_DCO_ON = b'data-ciphers "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305"\n'
+OVPN_DCO_OFF = OVPN_CIPHERS + b"disable-dco\n"
 # Initial installation and current target, before local DNS and WARP preservation.
 # Keep the order stable: the standalone recovery journal numbers files in this order.
 PINS = {
@@ -157,6 +160,13 @@ def ovpn_generation(name: str, data: bytes | None) -> str:
         template = re.sub(rb"(?m)^#duplicate-cn$", b"duplicate-cn", template)
         template = re.sub(rb"(?m)^(verb |log-append |status )", rb"#\1", template)
         template = re.sub(rb"\b172\.(2[89])\.", rb"10.\1.", template)
+        # Upstream openvpn-dco.sh rewrites the tail of all four configs.
+        # Accept only its exact outputs for identification. The original bytes
+        # remain part of the plan stamp, settings check and installed file.
+        for tail in (OVPN_DCO_ON, OVPN_DCO_OFF):
+            if template.endswith(tail):
+                template = template.removesuffix(tail) + OVPN_CIPHERS
+                break
         if IPV6_MARKER in template:
             clean = template.replace(IPV6_MARKER + IPV6_ADDRESS, IPV6_ADDRESS, 1)
             check(digest(clean) == PINS[name][1], "Проверьте настройки OpenVPN · " + Path(name).name)

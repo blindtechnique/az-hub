@@ -261,6 +261,15 @@ def check_openvpn(root, old, new):
                 pass
             else:
                 raise AssertionError("accepted unknown OpenVPN template")
+        if key.endswith(".conf"):
+            assert old[key].endswith(base.OVPN_CIPHERS) and new[key].endswith(base.OVPN_CIPHERS)
+            for tail in (base.OVPN_DCO_ON, base.OVPN_DCO_OFF):
+                original = old[key].removesuffix(base.OVPN_CIPHERS) + tail
+                local = original.replace(b"tun-mtu 1420", b"tun-mtu 1416").replace(b"duplicate-cn", b"#duplicate-cn")
+                updated = base.ovpn_upgrade(key, local, new[key])
+                assert base.ovpn_generation(key, updated) == "managed"
+                assert base.ovpn_settings(updated) == base.ovpn_settings(local)
+                assert updated.endswith(tail)
     scripts = root/"scripts"
     scripts.mkdir()
     custom = scripts/"custom-client-connect.sh"
@@ -329,6 +338,9 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=
         if key.startswith(base.OVPN) and key.endswith(".conf"):
             config = old[key].replace(b"10.", (prefix+".").encode())
             config = config.replace(b"tun-mtu 1420", b"tun-mtu 1360").replace(b"port 50", b"port 52")
+            if revoke or warp:
+                tail = base.OVPN_DCO_ON if revoke or client == "n" else base.OVPN_DCO_OFF
+                config = config.removesuffix(base.OVPN_CIPHERS) + tail
             put(key, config.replace(b"duplicate-cn", b"#duplicate-cn").replace(b"#status", b"status"))
     (root/"run").mkdir()
     (root/"var/lib").mkdir()
