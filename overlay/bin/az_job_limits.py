@@ -41,6 +41,7 @@ _NETWORK = (*_FILES, "NET_ADMIN", "NET_RAW", "SETUID", "SETGID", "KILL")
 _PROFILES = {
     # doall updates routes and sets, and can restart installed services.
     "refresh": _NETWORK,
+    "warp-reconnect": (),
     "awg": _NETWORK,
     "dco": _FILES,
     # The stock OpenVPN patch builds and installs packages via apt/dpkg.
@@ -65,7 +66,19 @@ def properties(operation: str) -> list[str]:
     ]
     if operation in ("dco", "refresh", "awg"):
         settings.extend(("RestrictSUIDSGID=yes", "ProtectControlGroups=yes"))
-    if operation == "dco":
+    if operation == "warp-reconnect":
+        # Atomic replacement needs the parent directory. Bind the installed
+        # scripts and provenance file read-only, even for this short root job.
+        fixed = (".az-hub-managed", "setup.sh", "config", "client", "download", "result",
+                 "doall.sh", "parse.sh", "update.sh", "client.sh", "proxy.py", "watchdog.sh",
+                 "up.sh", "down.sh", "custom-update.sh", "custom-parse.sh", "custom-doall.sh",
+                 "custom-up.sh", "custom-down.sh")
+        settings.extend(("RestrictSUIDSGID=yes", "ProtectControlGroups=yes", "ProtectSystem=strict",
+                         "ReadWritePaths=/root/antizapret /run/az-hub-components.lock",
+                         "RestrictAddressFamilies=AF_UNIX",
+                         "IPAddressDeny=any", "ProtectKernelTunables=yes", "PrivateDevices=yes",
+                         "RuntimeMaxSec=35", "ReadOnlyPaths=" + " ".join("-/root/antizapret/" + k for k in fixed)))
+    elif operation == "dco":
         settings.extend(("ProtectSystem=strict", "ReadWritePaths=/etc/openvpn/server",
                          "LogsDirectory=az-hub-dco", "LogsDirectoryMode=0700",
                          "ProtectKernelTunables=yes"))
@@ -211,6 +224,16 @@ def restore_command(path: Path) -> list[str]:
     return [*_isolated("restore", 895, hwid=True), "--setenv=AZ_HUB_JOB_ROLE", "--",
             "/usr/bin/python3", "-IB", "/opt/antizapret-awg/components.pyz",
             "hub-backup", "restore", str(path), "--apply"]
+
+
+def list_outcome(code: int, output: bytes) -> dict[str, bool]:
+    # Do not expose command output, source URLs or file contents through IPC.
+    result = {"ok": code == 0}
+    if code == 0 and b"AZ_LIST_CACHED:" in output:
+        result["cached"] = True
+    if code and b"AZ_LIST_FAILED:" in output:
+        result["download_failed"] = True
+    return result
 
 
 def refresh_lists(root: Path = Path("/")) -> None:

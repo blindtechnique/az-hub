@@ -57,6 +57,16 @@ def preview(root: Path) -> str:
 
 def stage(root: Path, expected: str, target: Path) -> None:
     path = archive(root, expected)
+    # Keep the first doall on the reviewed scripts, before an install receipt
+    # exists. Only the text sources may change during the bootstrap download.
+    updater = target / base.UPDATE
+    if updater.exists() or updater.is_symlink():
+        raw, meta = base.snapshot(updater)
+        require(base.digest(raw) in (base.PINS[base.UPDATE][1], base.LOCAL[base.UPDATE]),
+                "Неизвестный загрузчик списков AntiZapret")
+        prepared = base.prepare(target, {base.UPDATE: raw}, target)[base.UPDATE]
+        if raw != prepared:
+            base.replace(target, base.UPDATE, meta, prepared)
     if not path:
         return
     require(target.is_dir() and target.resolve() == target, "Проверьте каталог установки")
@@ -86,7 +96,14 @@ def finish(root: Path, expected: str) -> None:
                         require(hashlib.file_digest(src, "sha256").hexdigest() ==
                                 recovery.backup.digest(root/destination(item.name)),
                                 "Не подтверждено восстановление ключей OpenVPN")
+    # The installer has just verified the base and any restored native archive.
+    # Older installs get this change through their normal, backed-up update plan.
+    raw, meta = base.snapshot(root / base.UPDATE)
+    require(raw is not None, "В установке AntiZapret отсутствует update.sh")
+    updated = base.verified_guard(raw)
     base.register(root, "install")
+    if updated != raw:
+        base.replace(root, base.UPDATE, meta, updated)
 
 
 if __name__ == "__main__":

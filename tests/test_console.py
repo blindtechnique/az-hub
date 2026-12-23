@@ -39,6 +39,18 @@ class Console(unittest.TestCase):
                 args = run.call_args.args[0]
                 self.assertTrue(set(az_job_limits.properties(op)) <= set(args))
 
+    def test_list_refresh_reports_fallback_and_rejected_download_without_raw_log(self):
+        import az_console_protocols as pr
+        with patch.object(pr.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=b"AZ_LIST_CACHED: secret", stderr=b"")
+            text = pr.job("az-doall", ["test"])
+            self.assertIn("предыдущая копия", text)
+            self.assertNotIn("secret", text)
+            run.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"AZ_LIST_FAILED: secret")
+            with self.assertRaisesRegex(ValueError, "Пересборка не запускалась") as err:
+                pr.job("az-doall", ["test"])
+            self.assertNotIn("secret", str(err.exception))
+
     def test_page_skips_redundant_app_choice(self):
         import az_console_delivery as delivery
         card = {"id": "test", "name": "example"}
@@ -1261,6 +1273,37 @@ class Console(unittest.TestCase):
         self.assertFalse(marker.exists())
         setup.write_text("ALTERNATIVE_FAKE_IP=y\nFAKE_IP=198.18\n")
         self.assertIn("198.18.0.0/15",pr.base_summary(self.root))
+
+    def test_console_warp_reconnect_visibility_confirmation_and_return(self):
+        import az_base_update as base
+        import az_console_protocols as pr
+        import az_warp
+
+        home = self.root / base.AZ
+        home.mkdir(parents=True, exist_ok=True)
+        (self.root / "run").mkdir(exist_ok=True)
+        (self.root / base.CLIENT).write_bytes(b"client")
+        (home / "doall.sh").touch()
+        setup = home / "setup"
+        initial = b"MTU=1400\nRECONNECT_WARP=n\nANTIZAPRET_WARP=3\nVPN_WARP=2\n"
+        setup.write_bytes(initial)
+        base.register(self.root, "adopt")
+        with patch.object(pr, "select", return_value=None) as menu:
+            pr.stock(self.root)
+            self.assertNotIn("warp", menu.call_args.args[1])
+            self.assertIn("refresh", menu.call_args.args[1])
+        base.register(self.root, "install")
+        with patch.object(pr, "select", side_effect=["warp", "warp", None]) as menu, \
+                patch.object(pr.ui, "approve", side_effect=[False, True]) as approve, \
+                patch.object(az_warp, "idle") as check, patch.object(pr, "job") as launch:
+            pr.stock(self.root)
+            self.assertEqual(approve.call_count, 2)
+            self.assertIn("короткий перерыв", str(approve.call_args))
+            check.assert_called_once_with(self.root)
+            launch.assert_not_called()
+            self.assertIn("выкл.", menu.call_args_list[1].args[1]["warp"])
+            self.assertIn("вкл.", menu.call_args.args[1]["warp"])
+        self.assertEqual(setup.read_bytes(), initial.replace(b"RECONNECT_WARP=n", b"RECONNECT_WARP=y"))
 
     def test_console_stock_warp_and_return(self):
         import az_console_protocols as pr

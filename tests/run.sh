@@ -95,6 +95,7 @@ run "VLESS: профили, изоляция, подписки и откат" "$
 run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
 run "AZ Hub: настройки протоколов и списки через отдельную службу" "$PY" tests/test_bot_settings_service.py
 run "AZ Hub: проверка ревизии AntiZapret без установки" "$PY" tests/test_base_review.py
+run "AZ Hub: защита списков AntiZapret при сбое загрузки" "$PY" tests/test_list_guard.py
 run "AZ Hub: ревизия поставки и загрузка списков при восстановлении" "$PY" tests/test_recovery_delivery.py
 run "AZ Hub: Доктор и обновления без root у бота" "$PY" tests/test_bot_maintenance.py
 run "AZ Hub: администраторы и персональные уведомления через отдельную службу" "$PY" tests/test_bot_admin_service.py

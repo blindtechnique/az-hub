@@ -72,8 +72,10 @@ def validate(op: str, value: Any) -> None:
     elif op == "edit":
         require(type(value) is list and len(value)==2 and value[0] in lists.TITLES)
         require(type(value[1]) is str and 0 < len(value[1]) <= 4096 and "\0" not in value[1])
-    elif op in ("refresh","certificate"):
+    elif op in ("refresh","certificate","warp-status"):
         require(value == "")
+    elif op == "warp-reconnect":
+        require(type(value) is str and value in ("y", "n"))
     elif op in ("patch","dco"):
         require(value in (("0","1","2") if op=="patch" else ("y","n")))
     elif op == "awg":
@@ -99,7 +101,7 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
     actor, op, value, token = (data[k] for k in ("actor","op","value","confirm"))
     require(type(actor) is int and 0 < actor < 2**52 and type(op) is str)
     require(type(token) is str and (not token or
-            (op in ("clear","awg","vless") and re.fullmatch("[0-9a-f]{64}",token))))
+            (op in ("clear","awg","vless","warp-reconnect") and re.fullmatch("[0-9a-f]{64}",token))))
     validate(op, value)
     return actor, op, value, token
 
@@ -135,6 +137,14 @@ def execute(job: Payload) -> Payload:
     actor, op, value, epoch = (job[k] for k in ("actor","op","value","epoch"))
     validate(op,value)
     require(access(Path("/"),actor,op)==epoch)
+    if op == "warp-reconnect":
+        import az_warp
+
+        def recheck() -> None:
+            require(access(Path("/"), actor, op) == epoch)
+
+        az_warp.apply(Path("/"), value, job["stamp"], recheck)
+        return dict(ok=True)
     if op in ("vless","certificate"):
         if op == "certificate":
             options = ["--certificate","status"]
@@ -175,10 +185,15 @@ def execute(job: Payload) -> Payload:
                if op == "patch" else ["bash", "/root/antizapret/openvpn-dco.sh", value])
     directory = Path("/var/log/az-hub-dco" if op == "dco" else "/var/log")
     log = directory / (JOBS[op]+".log")
-    fd = os.open(log, os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW|os.O_TRUNC, 0o600)
-    with os.fdopen(fd,"wb") as stream:
+    fd = os.open(log, os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_TRUNC, 0o600)
+    with os.fdopen(fd,"w+b") as stream:
         require(access(Path("/"),actor,op)==epoch)
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, env=ENV)
+        if op == "refresh":
+            import az_job_limits
+            require(access(Path("/"),actor,op)==epoch)
+            stream.seek(0)
+            return az_job_limits.list_outcome(proc.returncode, stream.read(65536))
     require(access(Path("/"),actor,op)==epoch)
     if op=="awg":
         outcome = awg.obf_result(RESULT)
@@ -193,7 +208,9 @@ def launch(job: Payload) -> Payload:
     import az_job_limits
     unit = JOBS.get(job["op"])
     cmd = ["systemd-run","--quiet","--collect","--wait","--pipe"]
-    if job["op"] == "certificate":
+    if job["op"] == "warp-reconnect":
+        cmd.extend(az_job_limits.properties("warp-reconnect"))
+    elif job["op"] == "certificate":
         # Status only. az-vless takes its usual exclusive lock even for a read.
         cmd.extend(["--property=UMask=0077", "--property=CapabilityBoundingSet=", "--property=NoNewPrivileges=yes",
                     "--property=ProtectSystem=strict", "--property=ReadWritePaths=-/run/az-vless.lock",
@@ -230,6 +247,14 @@ def respond(root: Path, raw: bytes) -> Payload:
                 raise PermissionError
             authorize()
             return check()
+        if op == "warp-reconnect":
+            import az_warp
+            revision = az_warp.plan(root, value)
+            if not saved:
+                return dict(reconnect=value), revision
+            require(saved == revision)
+            approved()
+            return launch(dict(job, stamp=revision))
         if op=="clear":
             if not saved:
                 digest, n = lists.snapshot(value)
@@ -255,14 +280,17 @@ def respond(root: Path, raw: bytes) -> Payload:
         approved()
         return launch(job)
 
-    if op=="read":
+    if op == "warp-status":
+        import az_warp
+        result = dict(az_warp.status(root))
+    elif op=="read":
         result = dict(text=lists.preview(value))
     elif op=="edit":
         import az_audit
         with az_audit.action(root, actor, "edit"):
             added, removed = lists.update(*value, check)
         result = dict(added=added, removed=removed)
-    elif op in ("clear","awg","vless"):
+    elif op in ("clear","awg","vless","warp-reconnect"):
         if op=="clear" and not token and not lists.list_path(value).exists():
             return dict(count=0)
         result = confirmed(root, "settings-"+op, actor, job.copy(), token, prepare)

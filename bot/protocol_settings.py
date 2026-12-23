@@ -71,6 +71,10 @@ async def run_job(c, show, op, value, target, title, *, token=""):
     if op=="awg":
         version = {"2":"2.0","3":"awg3","31":"3.1"}[value[0]]
         text = awg_settings.obf_result_note(result["outcome"],version,"/var/log/awg-obf-reconf.log")
+    elif op == "refresh" and result.get("cached") and result.get("ok"):
+        text = "⚠️ Списки обновлены с предыдущей копией antifilter.download. Проверьте источник позже."
+    elif op == "refresh" and result.get("download_failed"):
+        text = "❌ Не удалось подготовить полный набор списков. Пересборка не запускалась."
     elif not result.get("ok"):
         text = "❌ Операция не завершена. Проверьте журнал на сервере."
     elif op=="refresh":
@@ -86,13 +90,39 @@ def handles(action):
     return action.startswith(("azcfg:","reconf:","reconf3:","obf:","parallel31:")) or action=="upd:doall"
 
 
-async def handle(c, state, action, *, show, edits, input_state, is_admin, view):
+async def handle(c, state, action, *, show, edits, input_state, is_admin, view, is_manager=None):
     uid = c.from_user.id
     if uid!=bot_admins.request_actor():
         return
     inventory = registry_reader.features()
     pending = (await state.get_data()).get("protocol_pending")
     await state.clear()
+    if action.startswith(("azcfg:warp:", "azcfg:warp-go:")):
+        edits.pop(uid, None)
+        if not is_manager or not is_manager(uid):
+            return
+        nav = kb([back("azcfg:menu")])
+        try:
+            if action.startswith("azcfg:warp-go:"):
+                value, ticket = approval(pending, "warp-reconnect", action.split(":", 2)[2])
+                result = await call("warp-reconnect", value, ticket)
+                if not result.get("ok"):
+                    raise PermissionError
+                mode = "включено" if value == "y" else "выключено"
+                return await show(c, f"✅ Переподключение WARP при пересборке {mode}. Текущие соединения сохранены.", nav)
+            value = action.split(":", 2)[2]
+            if value not in ("y", "n"):
+                raise PermissionError
+            result = await call("warp-reconnect", value)
+            key = await remember(state, "warp-reconnect", value, result["confirm"])
+            verb = "Включить" if value == "y" else "Выключить"
+            note = ("После обновления списков все туннели WARP переподключатся. Возможен короткий перерыв связи."
+                    if value == "y" else "После обновления списков туннели WARP останутся подключёнными.")
+            return await show(c, f"<b>{verb} переподключение WARP?</b>\n{note}\n\n"
+                              "Действует со следующей пересборки, в том числе ночной. Сейчас связь не изменится.",
+                              kb([[(verb, "azcfg:warp-go:" + key)], back("azcfg:menu")]))
+        except (OSError, ValueError, KeyError):
+            return await show(c, "Изменение не подтверждено. Заново откройте настройки AntiZapret.", nav)
     if action in ("azcfg:doall","upd:doall"):
         edits.pop(uid,None)
         target = "azcfg:menu" if action=="azcfg:doall" else "upd:menu"
@@ -104,11 +134,18 @@ async def handle(c, state, action, *, show, edits, input_state, is_admin, view):
             return await run_job(c,show,op,val,"azcfg:openvpn","🔒 <b>Применяю настройки OpenVPN…</b>")
         return
     if action.startswith("azcfg:"):
+        warp = {}
+        if action == "azcfg:menu" and is_manager and is_manager(uid):
+            try:
+                warp = await call("warp-status")
+            except (OSError, ValueError):
+                # The list editor must also work during a rolling upgrade.
+                warp = {}
         # No privileged callable is passed to the renderer in isolated mode.
         return await antizapret_settings.menu(
             c,state,action,edits=edits,input_state=input_state,
             has_openvpn=lambda: inventory["openvpn"],show=show,start_bg_unit=None,watch_unit=None,
-            log_dir=None,is_admin=is_admin,remote=call)
+            log_dir=None,is_admin=is_admin,remote=call,warp=warp)
 
     target = "component:list"
     try:

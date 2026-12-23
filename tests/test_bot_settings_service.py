@@ -6,8 +6,9 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"overlay/bin"))
 import az_bot_settings as service
@@ -99,7 +100,7 @@ make install
         import az_job_limits as limits
         with patch.object(service.subprocess, "run") as run:
             run.return_value.stdout = b"{}"
-            for op in ("vless", "awg", "patch", "dco", "refresh"):
+            for op in ("vless", "awg", "patch", "dco", "refresh", "warp-reconnect"):
                 service.launch({"op":op})
                 cmd = run.call_args.args[0]
                 self.assertIn("--property=NoNewPrivileges=yes", cmd)
@@ -107,6 +108,12 @@ make install
                 self.assertEqual("CAP_SYS_ADMIN" in str(cmd), op == "vless")
                 self.assertEqual("CAP_NET_ADMIN" in str(cmd), op in ("vless","awg","refresh"))
                 self.assertNotIn("CAP_SYS_PTRACE", str(cmd))
+                if op == "warp-reconnect":
+                    self.assertIn("--property=CapabilityBoundingSet=", cmd)
+                    self.assertIn("--property=IPAddressDeny=any", cmd)
+                    self.assertIn("--property=ProtectSystem=strict", cmd)
+                    self.assertIn("--property=ReadWritePaths=/root/antizapret /run/az-hub-components.lock", cmd)
+                    self.assertIn("-/root/antizapret/update.sh", str(cmd))
                 if op == "dco":
                     self.assertIn("--property=LogsDirectory=az-hub-dco", cmd)
                     self.assertIn("--property=ReadWritePaths=/etc/openvpn/server", cmd)
@@ -209,6 +216,150 @@ class Settings(unittest.TestCase):
             self.call(43,"clear",self.which,token)
         self.assertEqual(self.path.read_text(),"again\n")
         self.assertTrue(self.call(43,"refresh")["ok"])
+
+    def warp_fixture(self, origin="install"):
+        import az_base_update as base
+        setup = self.config.parent / "setup"
+        setup.write_bytes(b"DNS_WARP=y\nRECONNECT_WARP='y'  # keep\nWARP_MTU=1337\n# RECONNECT_WARP=n\n")
+        setup.chmod(0o640)
+        (self.root / base.CLIENT).write_bytes(b"client")
+        if origin:
+            base.register(self.root, origin)
+        return setup
+
+    def test_warp_controls_only_on_original_install(self):
+        import az_base_update as base
+        for origin in ("", "adopt", "install"):
+            setup = self.warp_fixture(origin)
+            if origin == "install":
+                (self.root / base.RECEIPT).write_bytes(b"AZ Hub v1 0 install\n")
+            self.assertEqual(self.call(42, "warp-status"), {})
+            with self.assertRaises(ValueError):
+                self.call(42, "warp-reconnect", "n")
+            self.assertIn("first", self.call(43, "read", self.which)["text"])
+        base.register(self.root, "install")
+        for op, value in (("warp-status", ""), ("warp-reconnect", "n")):
+            with self.assertRaises(PermissionError):
+                self.call(43, op, value)
+        for val in ("", "N", "n\n", ["n"], 0, "yes"):
+            with self.assertRaises(ValueError):
+                self.call(42, "warp-reconnect", val)
+        for val in (b"", b"RECONNECT_WARP=y#bad\n", b"RECONNECT_WARP=$(true)\n",
+                    b"RECONNECT_WARP=y\nexport RECONNECT_WARP=n\n"):
+            setup.write_bytes(val)
+            self.assertNotIn("reconnect", self.call(42, "warp-status"))
+            with self.assertRaises(ValueError):
+                self.call(42, "warp-reconnect", "n")
+        setup.unlink()
+        setup.symlink_to(self.path)
+        self.assertNotIn("reconnect", self.call(42, "warp-status"))
+        with self.assertRaises(ValueError):
+            self.call(42, "warp-reconnect", "n")
+        self.jobs.assert_not_called()
+
+    def test_warp_preview_replay_and_settings_job(self):
+        import az_warp
+        setup = self.warp_fixture()
+        original = setup.read_bytes()
+        self.assertEqual(self.call(44, "warp-status"), dict(reconnect="y", protected=False))
+        token = self.call(44, "warp-reconnect", "n")["confirm"]
+        self.assertEqual(setup.read_bytes(), original)
+        with self.assertRaises((ValueError, OSError)):
+            self.call(42, "warp-reconnect", "n", token)
+        setup.write_bytes(original + b"MTU=1270\n")
+        with self.assertRaises((ValueError, OSError)):
+            self.call(44, "warp-reconnect", "n", token)
+        self.jobs.assert_not_called()
+        token = self.call(44, "warp-reconnect", "n")["confirm"]
+        self.call(44, "warp-reconnect", "n", token)
+        job = self.jobs.call_args.args[0]
+        with self.assertRaises((ValueError, OSError)):
+            self.call(44, "warp-reconnect", "n", token)
+        self.jobs.assert_called_once()
+        with patch.object(service, "Path", side_effect=lambda path: self.root if path == "/" else Path(path)), \
+                patch.object(az_warp.subprocess, "check_output", return_value=b"inactive\n") as checks:
+            self.assertTrue(service.execute(job)["ok"])
+            self.assertTrue(all(c.args[0][:2] == ["systemctl", "show"] for c in checks.call_args_list))
+            with self.assertRaises(ValueError):
+                service.execute(job)
+        self.assertEqual(setup.read_bytes(), original.replace(b"'y'", b"'n'") + b"MTU=1270\n")
+        self.assertEqual(setup.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.call(42, "warp-status")["reconnect"], "n")
+
+    def test_warp_busy_or_revoked_during_confirmation(self):
+        import az_warp
+        setup = self.warp_fixture()
+        initial = setup.read_bytes()
+        token = self.call(44, "warp-reconnect", "n")["confirm"]
+        self.roles.write_text(json.dumps(dict(owner=42, ids=[])))
+        with self.assertRaises(PermissionError):
+            self.call(44, "warp-reconnect", "n", token)
+        self.jobs.assert_not_called()
+        stamp = az_warp.plan(self.root, "n")
+        with patch.object(az_warp.subprocess, "check_output", return_value=b"active\n"), \
+                self.assertRaises(ValueError):
+            az_warp.apply(self.root, "n", stamp, lambda: None)
+        with patch.object(az_warp, "idle"), patch.object(service, "access", side_effect=[True, PermissionError]), \
+                self.assertRaises(PermissionError):
+            az_warp.apply(self.root, "n", stamp, lambda: service.access(self.root, 42, "warp-reconnect"))
+        self.assertEqual(setup.read_bytes(), initial)
+
+    def test_warp_bot_menu_preview_confirm_return(self):
+        import az_base_update as base
+        self.warp_fixture("adopt")
+        state, show = AsyncMock(), AsyncMock()
+        state.get_data.return_value = {}
+        self.stub(ui.registry_reader, "features", return_value=dict(openvpn=True))
+        self.stub(ui.bot_admins, "request_actor", return_value=42)
+        self.stub(ui, "call", AsyncMock(side_effect=lambda *args: self.call(42, *args)))
+        c = SimpleNamespace(from_user=SimpleNamespace(id=42))
+
+        def click(action, manager=True):
+            asyncio.run(ui.handle(c, state, action, show=show, edits={}, input_state=None,
+                                  is_admin=lambda _: True, is_manager=lambda _: manager, view=None))
+            return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+
+        self.assertNotIn("azcfg:warp:n", click("azcfg:menu"))
+        base.register(self.root, "install")
+        regular = click("azcfg:menu", manager=False)
+        self.assertNotIn("azcfg:warp:n", regular)
+        self.assertIn("azcfg:edit:include-warp-hosts", regular)
+        self.assertIn("azcfg:warp:n", click("azcfg:menu"))
+        confirm, back = click("azcfg:warp:n")
+        self.assertEqual(back, "azcfg:menu")
+        self.assertTrue(confirm.startswith("azcfg:warp-go:") and len(confirm) <= 64)
+        self.jobs.assert_not_called()
+        state.get_data.return_value = state.update_data.await_args.kwargs
+        self.assertEqual(click(confirm), ["azcfg:menu"])
+        self.assertIn("выключено", show.await_args.args[1])
+        self.assertEqual(click(confirm), ["azcfg:menu"])
+        self.assertIn("не подтверждено", show.await_args.args[1])
+        self.jobs.assert_called_once()
+
+    def test_list_result_from_broker_to_bot(self):
+        from contextlib import nullcontext
+        self.stub(ui.bot_jobs, "activity", return_value=nullcontext())
+        self.stub(ui.bot_jobs, "invalidate_reads")
+        bot = SimpleNamespace(from_user=SimpleNamespace(id=42), bot=None)
+        show = AsyncMock()
+        job = dict(actor=42, op="refresh", value="", epoch="valid")
+        (self.root / "var/log").mkdir(parents=True, exist_ok=True)
+        self.stub(service, "access", return_value="valid")
+        for marker, code, expected in ((b"AZ_LIST_CACHED:", 0, "предыдущей копией"),
+                                       (b"AZ_LIST_FAILED:", 1, "Пересборка не запускалась"),
+                                       (b"", 0, "✅ Списки обновлены.")):
+            def execute(cmd, *, content=marker, rc=code, **kwargs):
+                kwargs["stdout"].write(content + b" secret")
+                return service.subprocess.CompletedProcess(cmd, rc)
+
+            with patch.object(service, "Path", side_effect=lambda path: self.root / str(path).lstrip("/")), \
+                    patch.object(service.subprocess, "run", side_effect=execute):
+                result = service.execute(job)
+            self.assertNotIn("secret", str(result))
+            with patch.object(ui, "call", AsyncMock(return_value=result)):
+                asyncio.run(ui.run_job(bot, show, "refresh", "", "azcfg:menu", "..."))
+            self.assertIn(expected, show.await_args.args[1])
+            self.assertNotIn("secret", show.await_args.args[1])
 
     def test_warp_lists_are_independent_and_protected(self):
         for which in ("include-warp-hosts","exclude-warp-hosts"):

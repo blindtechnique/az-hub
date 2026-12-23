@@ -44,6 +44,7 @@ LABELS = {
     "transport": "Транспорт VLESS", "delivery": "Страница подключения", "appearance": "Оформление",
     "components": "Компоненты", "home": "Публичная главная", "update-plans": "Запуск обновления", "base-plans": "Обновление AntiZapret",
     "adopt_mtproxyl": "Подключение MTProxyL",
+    "warp-reconnect": "Переподключение WARP при пересборке",
     "mt_selfmask": "MTProxyL · переключить Selfmask",
     "mt-create": "MTProxyL · создание пользователя", "mt-bind": "MTProxyL · привязка",
     "mt-unbind": "MTProxyL · отвязка", "mt-enable": "MTProxyL · включение",

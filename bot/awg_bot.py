@@ -1259,7 +1259,7 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
     if registry_reader.isolated() and protocol_settings.handles(d):
         return await protocol_settings.handle(c, state, d, show=show, edits=_azcfg_edit,
                                               input_state=Flow.azcfg_input, is_admin=is_admin,
-                                              view=component_call)
+                                              view=component_call, is_manager=manager)
     if registry_reader.isolated() and registry_reader.needs_worker(d):
         raise registry_reader.Restricted()
 

@@ -1,6 +1,7 @@
 """Offline matrix. Supply OLD and NEW codeload archives, plus PREVIOUS for the parser transition."""
 import itertools
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -73,7 +74,161 @@ def check_parsers(root, previous, current):
     path.write_bytes(expected[2][base.PARSE])
 
 
-def run(root, client, fake, warp, old, new, revoke=False, previous=None):
+def check_guard_upgrade(root, ordinary):
+    """Adding only the guard to an already current base must support rollback."""
+    expected = base.inspect(root)
+    path = root / base.UPDATE
+    path.write_bytes(ordinary)
+    before = base.inspect(root)
+    assert before[0] and "Файлы · update.sh" in before[1]
+    assert any("Защита списков" in line for line in before[1])
+    args = ["--run", before[0], "42", "valid", str(int(time.time()))]
+
+    def revoke(*_):
+        return "valid" if path.read_bytes() == ordinary else "lost"
+
+    with patch.object(base, "fetch", side_effect=AssertionError("unexpected network")):
+        with patch.object(base, "epoch", side_effect=revoke):
+            try:
+                base.worker(root, args)
+            except base.Stop as exc:
+                assert "Права" in str(exc), exc
+            else:
+                raise AssertionError("applied after revocation")
+        assert base.inspect(root) == before and not (root/base.STATE/"pending.json").exists()
+        assert "Откат выполнен" in base.status(root)
+        base.worker(root, args)
+    assert base.inspect(root) == expected
+    print("ok guard-only plan, rollback on lost role, reapply and empty final plan")
+
+
+def check_warp(root, parsers):
+    """Run only the pinned WARP block. Commands are shell stubs with an empty PATH."""
+    import az_warp
+
+    home = root / base.AZ
+    before = (home / "setup").read_bytes()
+    (root / "run").mkdir()
+    wireguard = home / "wireguard"
+    wireguard.mkdir()
+    names = ("warp-antizapret", "warp-vpn", "warp-dns")
+    for name in names:
+        (wireguard / (name + ".conf")).write_text("fixture")
+    probes = []
+    for parser in parsers:
+        assert base.digest(parser) in (*base.PINS[base.PARSE], base.PREVIOUS_PARSE)
+        block = parser[parser.index(b'if [[ "$RECONNECT_WARP"'):parser.index(b"./custom-parse.sh")]
+        block = block.replace(b"/etc/wireguard/", b"./wireguard/").replace(b"/proc/uptime", b"./uptime")
+        probes.append(b'source ./setup\nwg-quick() { echo "$*" >> trace; }\ncut() { echo "$AGE"; }\n' + block)
+    trace = home / "trace"
+    with patch.object(az_warp, "idle"):
+        for value in ("n", "y"):
+            az_warp.apply(root, value, az_warp.plan(root, value), lambda: None)
+            for probe in probes:
+                for age in ("60", "61"):
+                    trace.write_bytes(b"")
+                    subprocess.run(["/bin/bash", "-e"], cwd=home, input=probe, env=dict(PATH="", AGE=age),
+                                   capture_output=True, check=True, timeout=5)
+                    expected = [f"{op} {name}" for name in names for op in ("down", "up")]
+                    assert trace.read_text().splitlines() == (expected if value == "y" and age == "61" else [])
+    assert (home / "setup").read_bytes() == before
+    assert all(f.read_text() == "fixture" for f in wireguard.iterdir())
+    print("ok WARP on/off and uptime guard, three mock tunnels,", len(probes), "parser versions")
+
+
+def check_downloads(root, new, doall, parsers):
+    """Run the actual reviewed update script with entirely offline source responses."""
+    import az_base_install
+    import az_warp
+    base_dir = root / base.AZ
+    base_dir.mkdir(parents=True)
+    (root / base.CLIENT).write_bytes(b"client")
+    (base_dir / "setup").write_bytes(b"RECONNECT_WARP=y\nDISCORD_INCLUDE=y\n")
+    (root / base.UPDATE).write_bytes(b"unrecognized")
+    for action in (lambda: az_base_install.stage(root, "none", root), lambda: az_base_install.finish(root, "none")):
+        try:
+            action()
+        except ValueError:
+            assert not (root / base.RECEIPT).exists()
+        else:
+            raise AssertionError("accepted unrecognized updater")
+    (root / base.UPDATE).write_bytes(new[base.UPDATE])
+    az_base_install.stage(root, "none", root)
+    ordinary = (root / base.UPDATE).read_bytes()
+    assert base.digest(ordinary) == base.LOCAL[base.UPDATE]
+    base.register(root, "adopt")
+    assert base.prepare(root, {base.UPDATE: ordinary}, root)[base.UPDATE] == ordinary
+    (root / base.RECEIPT).unlink()
+    az_base_install.finish(root, "none")
+    protected = (root / base.UPDATE).read_bytes()
+    assert protected == base.guarded_update(new[base.UPDATE])
+    assert base.digest(protected) == base.GUARDED_UPDATE
+    assert az_warp.status(root) == {"protected": True, "reconnect": "y"}
+    check_warp(root, parsers)
+    assert b"download $UPDATE_PATH" not in protected and b"rm -rf download" not in protected
+    fake = root / "fake-curl"
+    fake.write_text("""#!/bin/bash
+set -eu
+while [[ "$1" != -o ]]; do shift; done
+name=$(basename "$2")
+echo "$name" >> calls
+if [[ "$name" == "$FAIL" ]]; then printf partial > "$2"; exit 28; fi
+if [[ "$name" == *-ips.txt ]]; then printf '192.0.2.0/24\\n'; else printf 'input.example\\n'; fi > "$2"
+printf 200
+""")
+    fake.chmod(0o700)
+    # Replace the only two absolute deployment paths before executing anything.
+    script = protected.replace(b"/usr/bin/curl", str(fake).encode()).replace(
+        b"cd /root/antizapret", b"cd " + str(base_dir).encode())
+    assert b"/usr/bin/curl" not in script and b"cd /root/" not in script
+    assert b"cd " + str(base_dir).encode() + b"\n" in script
+    (base_dir/"custom-update.sh").write_text("#!/bin/bash\necho ok >> hook\n")
+    (base_dir/"custom-update.sh").chmod(0o700)
+
+    # Keep upstream set -e, reload check, pipeline and hook order. Stub out
+    # unrelated log maintenance and the real resolver, firewall and WARP.
+    assert base.digest(doall) == base.COMMON["doall.sh"]
+    body = doall[doall.index(b"cd /root/antizapret"):]
+    local = b"set -e\n" + body.replace(b"cd /root/antizapret", b"cd " + str(base_dir).encode())
+    assert b"/etc/" not in local and b"cd /root/" not in local
+    (root / base.UPDATE).write_bytes(script)
+    for name in ("parse.sh", "custom-doall.sh"):
+        mock = base_dir / name
+        mock.write_text("#!/bin/bash\necho " + name + " >> run.log\n")
+        mock.chmod(0o700)
+
+    def run_script(fail, *args):
+        return subprocess.run(["/bin/bash", "-s", "--", *args], input=local, capture_output=True,
+                              env=dict(PATH="/usr/bin:/bin", FAIL=fail), timeout=15, cwd=base_dir)
+
+    first = run_script("")
+    assert not first.returncode, first.stderr
+    dl = base_dir / "download"
+    saved = dl / "antifilter-download-domain.txt"
+    assert saved.is_file() and (dl / "discord-ips.txt").is_file()
+    assert (dl / "adguard.txt").read_bytes() == b""
+    saved.write_bytes(b"keep.example\n")
+    rc = run_script(saved.name, "hosts")
+    assert rc.returncode == 0 and b"AZ_LIST_CACHED:" in rc.stdout
+    assert saved.read_bytes() == b"keep.example\n" and (dl / "discord-ips.txt").is_file()
+    before = {p.name: p.read_bytes() for p in dl.iterdir()}
+    rc = run_script("include-hosts.txt")
+    assert rc.returncode and b"AZ_LIST_FAILED:" in rc.stderr
+    assert before == {p.name: p.read_bytes() for p in dl.iterdir()}
+    assert (base_dir / "hook").read_text().splitlines() == ["ok", "ok"]
+    assert (base_dir / "run.log").read_text().splitlines() == ["parse.sh", "custom-doall.sh"] * 2
+    saved.unlink()
+    rc = run_script(saved.name)
+    assert rc.returncode and b"AZ_LIST_FAILED:" in rc.stderr
+    assert (base_dir / "run.log").read_text().splitlines() == ["parse.sh", "custom-doall.sh"] * 2
+    assert not run_script("").returncode and saved.is_file()
+    assert (base_dir / "run.log").read_text().splitlines() == ["parse.sh", "custom-doall.sh"] * 3
+    assert all(n.endswith(".txt") for n in (base_dir/"calls").read_text().splitlines())
+    print("ok protected install, adopted base, doall host/IP choices, fallback, stop before parse and recovery")
+    return ordinary
+
+
+def run(root, client, fake, warp, old, new, revoke=False, previous=None, ordinary=None):
     def put(name, data):
         file = root/name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +340,8 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=None):
             assert not revoke
         if previous:
             check_parsers(root, previous, new[base.PARSE])
+        if ordinary:
+            check_guard_upgrade(root, ordinary)
     after = base.inspect(root)
     assert base.dns_bindings(before[2][base.DNS]) == base.dns_bindings(after[2][base.DNS])
     assert before[4] == after[4] and not (root/base.STATE/"pending.json").exists()
@@ -204,8 +361,12 @@ if __name__ == "__main__":
         previous = prior[base.PARSE]
     else:
         print("PREVIOUS archive absent, skipping parser-only transition")
+    with tempfile.TemporaryDirectory() as work:
+        parsers = [p for p in (old[base.PARSE], previous, new[base.PARSE]) if p]
+        ordinary = check_downloads(Path(work), new, old[base.AZ+"doall.sh"], parsers)
     for flags in itertools.product("ny", "ny", (False, True)):
         with tempfile.TemporaryDirectory() as work:
-            run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else None)
+            run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else None,
+                ordinary=ordinary if flags == ("n", "y", True) else None)
     with tempfile.TemporaryDirectory() as work:
         run(Path(work), "y", "y", True, old, new, revoke=True)

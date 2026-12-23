@@ -299,7 +299,15 @@ class Cases(unittest.TestCase):
             installer.finish(target, expected)
         self.assertFalse((target/installer.base.RECEIPT).exists())
         key.write_bytes(b"wireguard/key")
-        installer.finish(target, expected)
+        with self.assertRaisesRegex(ValueError, "update.sh"):
+            installer.finish(target, expected)
+        self.assertFalse((target/installer.base.RECEIPT).exists())
+        updater = target / installer.base.UPDATE
+        updater.write_bytes(b"fixture")
+        with patch.object(installer.base, "verified_guard", return_value=b"guarded") as verify:
+            installer.finish(target, expected)
+            verify.assert_called_once_with(b"fixture")
+        self.assertEqual(updater.read_bytes(), b"guarded")
         self.assertTrue((target/installer.base.RECEIPT).is_file())
         self.assertEqual(backup.digest(restored), expected)
         self.assertEqual(backup.digest(native), expected)

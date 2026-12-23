@@ -210,7 +210,7 @@ def deploy(stack, dest, bindir):
         "awg-reintegrate.sh",
         "awg2-verify-profile.py",
         "awg-upstream-check.sh",
-        "az_setup_runner.py", "az_base_update.py",
+        "az_setup_runner.py", "az_base_update.py", "az_list_guard.py", "az_warp.py",
     ]
     for name in names:
         replace(stack, dest / name, (ROOT / "bin" / name).read_bytes(), 0o755)

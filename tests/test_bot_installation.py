@@ -97,6 +97,8 @@ assert callable(az_bot_clients.respond) and callable(az_bot_admin.respond)
 import az_bot_requests, az_bot_decisions, az_bot_support
 assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change) and callable(az_bot_support.respond)
 import az_access, awg_stats
+import az_base_update, az_list_guard, az_warp
+assert az_warp.base is az_base_update and callable(az_list_guard.refresh)
 import az_bot_components, az_mtproxyl
 assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
 import az_mt_users

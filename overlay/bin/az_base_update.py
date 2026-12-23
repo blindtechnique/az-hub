@@ -48,6 +48,7 @@ LOCAL = {UPDATE: "3939fe51c316b80107ceb9b78a197f10d88582397697cb4129bce0c02e0b8d
 # previous AZ Hub transition can have supplied it, even on a mixed installation.
 PREVIOUS_PARSE = "f20c7c3bd2e06deca529e9e82e21e764f71e97f9053b5f1c38d6d04bb63979f3"
 PREVIOUS_LOCAL_PARSE = "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082"
+GUARDED_UPDATE = "99fc22ea323f3e24658b150b062f44640becd6a6d5b1e1de7764a3d2a6936d2d"
 COMMON = {"up.sh": "03269e69693f3fe9cb233190665c81a08ad08ad9d3d7467f5f0fbe0e427df157",
           "down.sh": "207b12d1821ffecc2b75ae9cf262e5ca8d6cacfd6cd5f8cd6f0bad8361853a18",
           "doall.sh": "0aae03bf23ca959318eaabe58a6d656e4186e0fa9a4768286a0fea1337f85489"}
@@ -202,6 +203,38 @@ def register(root, origin):
     atomic(root/RECEIPT, identity(root) + origin.encode() + b"\n")
 
 
+def installed_here(root: Path) -> bool:
+    """Adoption grants the reviewed update only, never installation privileges."""
+    marker = read(root/RECEIPT)
+    return bool(marker and marker == identity(root) + b"install\n")
+
+
+def guarded_update(data: bytes) -> bytes:
+    """Keep the upstream list choices, not its destructive download directory reset."""
+    check(digest(data) in (PINS[UPDATE][1], LOCAL[UPDATE]))
+    choices = data[data.index(b"DO_IP="):data.index(b"echo 'Update AntiZapret")]
+    sources = data[data.index(b"DOMAIN_LINK="):data.index(b"function download")]
+    rules = data[data.index(b'if [[ -n "$DO_HOST"'):data.index(b"./custom-update.sh")]
+    selection = (choices + sources + b'source ../setup\n'
+                 + b"""function download { printf '%s\\0%s\\0' "$1" "$2"; }\n""" + rules)
+    # Keep the resulting script standalone across reboots, uninstall and rollback.
+    helper = Path(__file__).with_name("az_list_guard.py").read_bytes().replace(b"\r\n", b"\n")
+    return (b"#!/bin/bash\nset -e\nexport LC_ALL=C\ncd /root/antizapret\n"
+            b"echo 'Update AntiZapret VPN files:'\n"
+            b"/usr/bin/python3 -IB - \"$@\" <<'AZ_LIST_GUARD'\n" + helper
+            + b'\nmain(r"""\n' + selection + b'""")\n'
+            + b'AZ_LIST_GUARD\n./custom-update.sh "$@" || true\n')
+
+
+def verified_guard(data: bytes) -> bytes:
+    if digest(data) == GUARDED_UPDATE:
+        return data
+    result = guarded_update(data)
+    check(digest(result) == GUARDED_UPDATE, "Не совпала проверенная версия защиты списков.")
+    sp.run(["bash", "-n"], input=result, check=True, env=ENV, timeout=10)
+    return result
+
+
 def inspect(root):
     marker = read(root/RECEIPT)
     check(marker and marker in (identity(root)+b"install\n", identity(root)+b"adopt\n"),
@@ -210,7 +243,9 @@ def inspect(root):
     return _review(root)
 
 
-def needs_update(name: str, data: bytes | None) -> bool:
+def needs_update(name: str, data: bytes | None, *, guarded: bool = False) -> bool:
+    if name == UPDATE and guarded:
+        return digest(data) != GUARDED_UPDATE
     if name == DNS:
         # Both reviewed targets have the same resolver patch. Do not fetch
         # or re-merge the resolver when the plan only changes list processing.
@@ -226,6 +261,7 @@ def activation(changed) -> str:
 
 def _review(root):
     import az_setup_runner as review
+    guarded = installed_here(root)
     keep = protected(root)
     check(keep[AZ+"setup"][0], "Файл настроек AntiZapret не найден.")
     cfg = review._local(root)
@@ -248,16 +284,20 @@ def _review(root):
                   "Неизвестный формат kresd.conf.")
         else:
             accepted = (*pins, LOCAL.get(name, pins[1]))
+            if name == UPDATE and guarded:
+                accepted += (GUARDED_UPDATE,)
             if name == PARSE:
                 accepted += (PREVIOUS_PARSE, PREVIOUS_LOCAL_PARSE)
             check(sha in accepted, "Неизвестная версия или локальная правка " + Path(name).name)
-        if needs_update(name, raw[name]):
+        if needs_update(name, raw[name], guarded=guarded):
             changed.append(name)
     dns_line = client_dns(root, raw[DNS], keep)
-    stamp = digest(json.dumps([NEW, meta, keep, digest(proxy)], sort_keys=True).encode())
+    stamp = digest(json.dumps([NEW, meta, keep, digest(proxy), guarded], sort_keys=True).encode())
     lines = ["AntiZapret · " + NEW[:12], "CLIENT IP / FAKE IP · " + " / ".join(
         "альтернативный" if x == "y" else "стандартный" for x in flags), "MTU WARP · " + mtu[0].decode(), dns_line]
     if changed:
+        if guarded and UPDATE in changed:
+            lines.append("Защита списков · проверка загрузки до замены, в том числе по таймеру.")
         lines += ["Файлы · " + ", ".join(Path(k).name for k in changed),
                   "Сначала проверим два зашифрованных архива. Клиенты и настройки сохранятся.",
                   "Списки продолжат обновляться. Код скриптов будет обновляться отдельно через AZ Hub.",
@@ -296,9 +336,13 @@ def fetch(root, name, index):
 
 def prepare(root, raw, directory):
     after = {}
+    guarded = UPDATE in raw and installed_here(root)
     for name, before in raw.items():
-        if not needs_update(name, before):
+        if not needs_update(name, before, guarded=guarded):
             after[name] = before
+            continue
+        if name == UPDATE and guarded:
+            after[name] = verified_guard(before)
             continue
         data = before if digest(before) == PINS[name][1] else fetch(root, name, 1)
         if name == DNS:

@@ -163,10 +163,16 @@ def job(unit, command):
               "az-hub-awg-profile": "awg"}[unit]
     # The worker finishes even if the SSH session goes away.
     print("  Выполняется…", flush=True)
+    outputs = ["--pipe"] if action == "refresh" else ["--property=StandardOutput=null", "--property=StandardError=null"]
     proc = subprocess.run(["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--unit=" + unit,
-                           *az_job_limits.properties(action), "--property=StandardOutput=null",
-                           "--property=StandardError=null", *command],
+                           *az_job_limits.properties(action), *outputs, *command],
                           stdin=subprocess.DEVNULL, capture_output=True, env={"PATH": PATH})
+    if action == "refresh":
+        outcome = az_job_limits.list_outcome(proc.returncode, proc.stdout + proc.stderr)
+        if outcome.get("cached"):
+            return "Использована предыдущая копия antifilter.download. Проверьте источник позже."
+        if outcome.get("download_failed"):
+            raise ValueError("Не удалось подготовить полный набор списков. Пересборка не запускалась.")
     if proc.returncode:
         raise ValueError("Операция не подтверждена. Проверьте службы и журнал " + unit + ".")
     return "Готово."
@@ -296,6 +302,8 @@ def base_summary(root):
 
 
 def stock(root):
+    import az_warp
+
     base = root/"root/antizapret"
     entries = {**LISTS, "info":"Параметры AntiZapret"}
     script = base/"doall.sh"
@@ -303,7 +311,17 @@ def stock(root):
         entries["refresh"] = "Обновить списки"
     note = ""
     while True:
-        action = select("AntiZapret", entries, warp_modes(base_settings(root))+"\n"+note)
+        options = entries.copy()
+        info = az_warp.status(root)
+        current = info.get("reconnect")
+        hint = warp_modes(base_settings(root))
+        if info.get("protected"):
+            hint += "\nЗащита загрузки списков включена."
+        elif info:
+            hint += "\nДля защиты списков проверьте план обновления AntiZapret."
+        if current in ("y", "n"):
+            options["warp"] = "Переподключение WARP при пересборке · " + ("вкл." if current == "y" else "выкл.")
+        action = select("AntiZapret", options, hint+"\n"+note)
         if not action:
             return
         note = ""
@@ -311,7 +329,21 @@ def stock(root):
             note = edit_list(root,action)
         elif action == "info":
             ui.choose("Параметры AntiZapret", [], base_summary(root))
-        elif ui.approve("Обновить списки", ["Штатный doall.sh скачает списки и применит правила."]):
+        elif action == "warp" and current in ("y", "n"):
+            import az_audit
+            value, verb = ("n", "Выключить") if current == "y" else ("y", "Включить")
+            stamp = az_warp.plan(root, value)
+            effect = ("Все туннели WARP переподключатся. Возможен короткий перерыв связи." if value == "y"
+                      else "Туннели WARP останутся подключёнными.")
+            if ui.approve(verb + " переподключение WARP", [
+                    "Действует со следующей пересборки, в том числе ночной.", effect,
+                    "Сейчас соединения не изменятся."]):
+                with az_audit.console(root, "warp-reconnect"):
+                    az_warp.apply(root, value, stamp, lambda: None)
+                note = "Настройка сохранена. Текущие подключения не изменились."
+        elif action == "refresh" and ui.approve("Обновить списки", [
+                "Штатный doall.sh скачает списки и применит правила.",
+                *(["WARP переподключится. Возможен короткий перерыв связи."] if current == "y" else [])]):
             note = job("az-doall", ["/usr/bin/flock","-n","/run/az-hub-components.lock",
                                     "/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
                                     "--refresh-lists"])
