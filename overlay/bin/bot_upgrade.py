@@ -91,7 +91,7 @@ def bot_files(repo, dest):
     return [(dest / "bot" / name, (repo / "bot" / name).read_bytes(),
              0o755 if name == "awg_bot.py" else 0o644) for name in names] + [
         (dest / name, (repo / "overlay/bin" / name).read_bytes(), 0o755)
-        for name in (*helpers, "az_setup_runner.py", "az_base_update.py", "az_list_guard.py", "az_warp.py",
+        for name in (*helpers, "az_setup_runner.py", "az_base_update.py", "az_list_guard.py", "az_dns_guard.py", "az_warp.py",
                      "az_schedule.py", "az_reports.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py")]
 
 

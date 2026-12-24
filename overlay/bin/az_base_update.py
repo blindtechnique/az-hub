@@ -15,7 +15,8 @@ import time
 OLD = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 EARLIER = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
 PREVIOUS = "57031f4245e82c53e20c1438b50f8e28c0e8fb32"
-NEW = "9e3a6261e2b40e37f8edd8df42ea037a6a13f9c4"
+REDIRECT_REV = "9e3a6261e2b40e37f8edd8df42ea037a6a13f9c4"
+NEW = "52666ec856656ab6be36fa7147116dd1b8fd2dd1"
 ROUTE_WARNING = ("⚠️ Ручное обновление AntiZapret может нарушить маршрутизацию. "
                  "Сохраните прежние подсети CLIENT IP и FAKE IP, DNS клиентов и настройки WARP.")
 HOME = Path("/opt/antizapret-awg")
@@ -30,9 +31,14 @@ UNIT = "etc/systemd/system/antizapret.service"
 WATCHDOG, CLIENT, PARSE, UPDATE = (AZ+k+".sh" for k in ("watchdog", "client", "parse", "update"))
 OVPN = "etc/openvpn/server/"
 CONNECT = OVPN+"scripts/client-connect.sh"
+AZ_SERVERS = (OVPN+"antizapret-tcp.conf", OVPN+"antizapret-udp.conf")
 IPV6_MARKER = b"setenv AZ_HUB_IPV6_PUSH 1\n"
 IPV6_ADDRESS = b'push "ifconfig-ipv6 fdea:dead::2/64 fdea:dead::1"\n'
 IPV6_ONLY = b'push "redirect-gateway ipv6 !ipv4"\n'
+IPV6_ROUTES = (b'push "route-ipv6 ::/3"\n'
+               b'push "route-ipv6 2000::/4"\n'
+               b'push "route-ipv6 3000::/4"\n'
+               b'push "route-ipv6 fc00::/7"\n')
 VPN_ROUTE = b'push "redirect-gateway def1 bypass-dhcp"\n'
 VPN_DUAL = b'push "redirect-gateway def1 bypass-dhcp ipv6"\n'
 OVPN_CIPHERS = b'data-ciphers "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305:AES-128-CBC:AES-192-CBC:AES-256-CBC"\n'
@@ -56,9 +62,9 @@ PINS = {
     CONNECT: ("1a9def30b7d4d95f12967297e8b99464da699bb69599218eca54a4a59433e314",
         "cc5126616c7ae057b66faa0dc11c49eea3074b3bf5f2bc006dd125a37006486a"),
     OVPN+"antizapret-tcp.conf": ("1964fbbd2b0a3bc1c938bb86e3bcad1979282d7201977cb5c4bca75204e15b2b",
-        "deb65b7f6a991846a690e9ca8c7b8528c70a8b3ea96d61d0c6d52dd834099bb7"),
+        "089d35b0ba0e6bcf105722629b33bc69971ec8284b8739f88d603f0380b45ade"),
     OVPN+"antizapret-udp.conf": ("253d1ee6ae72b41f800d963be6bd4d4f30d707b2452c1fb5b6374fb6b9d605bb",
-        "c02fe07f611127e866cea3dc5d530ac87bbd9e0fcef705c4d83fd54a21723234"),
+        "4e08ba38638041e2d34915b63ad06cb3670bd9c68061b145ae921a7d94227bfb"),
     OVPN+"vpn-tcp.conf": ("8389ea37632623bd7fec85476ad178b76c5f14713a1c0ae2c3ed3df9b8600ec2",
         "ab79b43cfc859ed8840851b800948c754f74a7a89012d3f5ab81d2d8c2b28bc5"),
     OVPN+"vpn-udp.conf": ("ed8b393b3d6313261d9b7be977408504cf2966e32523876e22853f293b7d1223",
@@ -73,6 +79,8 @@ EARLIER_LOCAL_PARSE = "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bd
 PREVIOUS_PARSE = "91720483d85d3685f577563fec0fef5610d7e9e024db825e011f3f324d6c4415"
 PREVIOUS_LOCAL_PARSE = "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136"
 GUARDED_UPDATE = "99fc22ea323f3e24658b150b062f44640becd6a6d5b1e1de7764a3d2a6936d2d"
+GUARDED_INITIAL_PARSE = "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4"
+GUARDED_PARSE = "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a"
 COMMON = {"up.sh": "03269e69693f3fe9cb233190665c81a08ad08ad9d3d7467f5f0fbe0e427df157",
           "down.sh": "207b12d1821ffecc2b75ae9cf262e5ca8d6cacfd6cd5f8cd6f0bad8361853a18",
           "doall.sh": "0aae03bf23ca959318eaabe58a6d656e4186e0fa9a4768286a0fea1337f85489"}
@@ -144,6 +152,29 @@ def dns_bindings(raw):
         rb"^\s*(?:local\s+\w*dns\w*\s*=|net\.listen\s*\(|view:addr\s*\()", line, re.I)]
 
 
+def ovpn_template(name: str, data: bytes) -> bytes:
+    """Reverse installer options for read-only comparisons, preserving the actual IPv6 generation."""
+    # Never use the normalized bytes as the file to install.
+    port = b"50443" if Path(name).name.startswith("antizapret-") else b"50080"
+    template = re.sub(rb"(?m)^port [0-9]{1,5}$", b"port "+port, data)
+    template = re.sub(rb"(?m)^tun-mtu [0-9]{3,4}$", b"tun-mtu 1420", template)
+    template = re.sub(rb"(?m)^#duplicate-cn$", b"duplicate-cn", template)
+    template = re.sub(rb"(?m)^(verb |log-append |status )", rb"#\1", template)
+    template = re.sub(rb"\b172\.(2[89])\.", rb"10.\1.", template)
+    # Upstream openvpn-dco.sh rewrites the tail of all four configs.
+    # Accept only its exact outputs for identification. The original bytes
+    # remain part of the plan stamp, settings check and installed file.
+    for tail in (OVPN_DCO_ON, OVPN_DCO_OFF):
+        if template.endswith(tail):
+            template = template.removesuffix(tail) + OVPN_CIPHERS
+            break
+    return template.replace(IPV6_MARKER + IPV6_ADDRESS, IPV6_ADDRESS, 1)
+
+
+def uses_redirect(name: str, data: bytes | None) -> bool:
+    return name in AZ_SERVERS and data is not None and IPV6_ONLY in data
+
+
 def ovpn_generation(name: str, data: bytes | None) -> str:
     """Recognize only reviewed templates, including the stock installer's local substitutions."""
     if data is None:
@@ -153,23 +184,13 @@ def ovpn_generation(name: str, data: bytes | None) -> str:
             return "managed"
         template = data
     else:
-        # Never use the normalized bytes as the file to install.
-        port = b"50443" if Path(name).name.startswith("antizapret-") else b"50080"
-        template = re.sub(rb"(?m)^port [0-9]{1,5}$", b"port "+port, data)
-        template = re.sub(rb"(?m)^tun-mtu [0-9]{3,4}$", b"tun-mtu 1420", template)
-        template = re.sub(rb"(?m)^#duplicate-cn$", b"duplicate-cn", template)
-        template = re.sub(rb"(?m)^(verb |log-append |status )", rb"#\1", template)
-        template = re.sub(rb"\b172\.(2[89])\.", rb"10.\1.", template)
-        # Upstream openvpn-dco.sh rewrites the tail of all four configs.
-        # Accept only its exact outputs for identification. The original bytes
-        # remain part of the plan stamp, settings check and installed file.
-        for tail in (OVPN_DCO_ON, OVPN_DCO_OFF):
-            if template.endswith(tail):
-                template = template.removesuffix(tail) + OVPN_CIPHERS
-                break
-        if IPV6_MARKER in template:
-            clean = template.replace(IPV6_MARKER + IPV6_ADDRESS, IPV6_ADDRESS, 1)
-            check(digest(clean) == PINS[name][1], "Проверьте настройки OpenVPN · " + Path(name).name)
+        template = ovpn_template(name, data)
+        # 9e3a626 differs from the target only in this exact push line.
+        # Check the whole resulting template against the pinned target.
+        if uses_redirect(name, template):
+            template = template.replace(IPV6_ONLY, IPV6_ROUTES, 1)
+        if IPV6_MARKER in data:
+            check(digest(template) == PINS[name][1], "Проверьте настройки OpenVPN · " + Path(name).name)
             return "managed"
     sha = digest(template)
     check(sha in PINS[name], "Неизвестная версия или локальная правка OpenVPN · " + Path(name).name)
@@ -180,11 +201,20 @@ def ovpn_settings(data: bytes) -> bytes:
     """Keep the original IPv4 routing, DNS, MTU, logging and access policy byte-for-byte."""
     return (data.replace(b"mode server\n", b"").replace(b"group nogroup\n", b"")
             .replace(IPV6_MARKER, b"").replace(IPV6_ADDRESS, b"").replace(IPV6_ONLY, b"")
-            .replace(VPN_DUAL, VPN_ROUTE))
+            .replace(IPV6_ROUTES, b"").replace(VPN_DUAL, VPN_ROUTE))
 
 
 def ovpn_upgrade(name: str, before: bytes, stock: bytes) -> bytes:
-    check(ovpn_generation(name, before) == "old" and digest(stock) == PINS[name][1])
+    generation = ovpn_generation(name, before)
+    check(digest(stock) == PINS[name][1])
+    if generation != "old":
+        # Both stock and AZ Hub installations already have the correct hook.
+        # Keep the running daemon's marker, DCO choice and all local options.
+        check(uses_redirect(name, before))
+        result = before.replace(IPV6_ONLY, IPV6_ROUTES, 1)
+        check(ovpn_generation(name, result) == generation and not uses_redirect(name, result))
+        check(ovpn_settings(result) == ovpn_settings(before), "Изменятся настройки OpenVPN.")
+        return result
     if name == CONNECT:
         # Existing daemons read the hook on every connection, but their push
         # rules only at startup. The marker is local to each new server process.
@@ -194,7 +224,7 @@ def ovpn_upgrade(name: str, before: bytes, stock: bytes) -> bytes:
                   + b"\nelse\n" + legacy + b"\nfi\n\n" + custom)
     else:
         anchor = b'push "block-outside-dns"\n'
-        route = VPN_DUAL if VPN_ROUTE in before else IPV6_ONLY
+        route = VPN_DUAL if VPN_ROUTE in before else IPV6_ROUTES
         result = (before.replace(b"mode server\n", b"").replace(VPN_ROUTE, b"")
                   .replace(anchor, anchor + IPV6_MARKER + IPV6_ADDRESS + route)
                   .replace(b"user nobody\n", b"user nobody\ngroup nogroup\n"))
@@ -309,6 +339,30 @@ def guarded_update(data: bytes) -> bytes:
             + b'AZ_LIST_GUARD\n./custom-update.sh "$@" || true\n')
 
 
+def guarded_parser(data: bytes) -> bytes:
+    """Keep list generation and WARP intact. Publish all six zones after validation."""
+    check(digest(data) in (PINS[PARSE][0], LOCAL[PARSE]))
+    pattern = (rb"(?m)^\t# [^\n]+\n\tif \[\[ -f result/([a-z0-9]+)\.rpz \]\] && ! diff -q [^\n]+\n"
+               rb"\t\tcp [^\n]+\n\t\tmv [^\n]+\n\t\tsleep 5\n\tfi\n\n")
+    check(re.findall(pattern, data) == [b"deny", b"deny2", b"deny3", b"proxy", b"warp", b"warp2"])
+    data = re.sub(pattern, b"", data)
+    start = data.rindex(b"\n\t# ", 0, data.index(b'\tif [[ "$CLEAR_DNS_CACHE"'))
+    end = data.index(b"\nfi\n", start)
+    helper = Path(__file__).with_name("az_dns_guard.py").read_bytes().replace(b"\r\n", b"\n")
+    return (data[:start] + b'\n\t/usr/bin/python3 -IB - "$CLEAR_DNS_CACHE" <<\'AZ_DNS_GUARD\' || exit 1\n'
+            + helper + b"\nmain(sys.argv[1])\nAZ_DNS_GUARD" + data[end:])
+
+
+def verified_parser(data: bytes) -> bytes:
+    if digest(data) in (GUARDED_INITIAL_PARSE, GUARDED_PARSE):
+        return data
+    expected = GUARDED_INITIAL_PARSE if digest(data) == PINS[PARSE][0] else GUARDED_PARSE
+    result = guarded_parser(data)
+    check(digest(result) == expected, "Не совпала проверенная версия защиты DNS.")
+    sp.run(["bash", "-n"], input=result, check=True, env=ENV, timeout=10)
+    return result
+
+
 def verified_guard(data: bytes) -> bytes:
     if digest(data) == GUARDED_UPDATE:
         return data
@@ -328,9 +382,11 @@ def inspect(root):
 
 def needs_update(name: str, data: bytes | None, *, guarded: bool = False) -> bool:
     if name.startswith(OVPN):
-        return ovpn_generation(name, data) == "old"
+        return ovpn_generation(name, data) == "old" or uses_redirect(name, data)
     if name == UPDATE and guarded:
         return digest(data) != GUARDED_UPDATE
+    if name == PARSE and guarded:
+        return digest(data) != GUARDED_PARSE
     if name == DNS:
         # Both reviewed targets have the same resolver patch. Do not fetch
         # or re-merge the resolver when the plan only changes list processing.
@@ -340,7 +396,7 @@ def needs_update(name: str, data: bytes | None, *, guarded: bool = False) -> boo
 
 def activation(changed) -> str:
     messages = []
-    if CONNECT in changed:
+    if any(name.startswith(OVPN) for name in changed):
         messages.append("Новые правила IPv6 вступят в силу при следующем запуске OpenVPN.")
     if any(name in changed for name in (DNS, UNIT, WATCHDOG)):
         messages.append("DNS и сторож WARP вступят в силу при следующей перезагрузке.")
@@ -381,17 +437,25 @@ def _review(root):
                 accepted += (GUARDED_UPDATE,)
             if name == PARSE:
                 accepted += (EARLIER_PARSE, EARLIER_LOCAL_PARSE, PREVIOUS_PARSE, PREVIOUS_LOCAL_PARSE)
+                if guarded:
+                    accepted += (GUARDED_INITIAL_PARSE, GUARDED_PARSE)
             check(sha in accepted, "Неизвестная версия или локальная правка " + Path(name).name)
         if needs_update(name, raw[name], guarded=guarded):
             changed.append(name)
-    check(len(generations) == 1, "Неполный комплект или разные версии файлов OpenVPN. Проверьте конфигурацию.")
+    redirects = {uses_redirect(name, raw[name]) for name in AZ_SERVERS}
+    check(len(generations) == 1 and len(redirects) == 1,
+          "Неполный комплект или разные версии файлов OpenVPN. Проверьте конфигурацию.")
     dns_line = client_dns(root, raw[DNS], keep)
-    stamp = digest(json.dumps([NEW, meta, keep, digest(proxy), guarded], sort_keys=True).encode())
+    # A previous plan for the same upstream revision did not authorize a DNS guard.
+    target = GUARDED_PARSE if guarded and PARSE in changed else None
+    stamp = digest(json.dumps([NEW, meta, keep, digest(proxy), guarded, target], sort_keys=True).encode())
     lines = ["AntiZapret · " + NEW[:12], "CLIENT IP / FAKE IP · " + " / ".join(
         "альтернативный" if x == "y" else "стандартный" for x in flags), "MTU WARP · " + mtu[0].decode(), dns_line]
     if changed:
         if guarded and UPDATE in changed:
             lines.append("Защита списков · проверка загрузки до замены, в том числе по таймеру.")
+        if guarded and PARSE in changed:
+            lines.append("Защита DNS · проверка и поэтапная загрузка правил без перезапуска Knot Resolver.")
         lines += ["Файлы · " + ", ".join(Path(k).name for k in changed),
                   "Сначала проверим два зашифрованных архива. Клиенты и настройки сохранятся.",
                   "Списки продолжат обновляться. Код скриптов будет обновляться отдельно через AZ Hub.",
@@ -430,13 +494,16 @@ def fetch(root, name, index):
 
 def prepare(root, raw, directory):
     after = {}
-    guarded = UPDATE in raw and installed_here(root)
+    guarded = (UPDATE in raw or PARSE in raw) and installed_here(root)
     for name, before in raw.items():
         if not needs_update(name, before, guarded=guarded):
             after[name] = before
             continue
         if name == UPDATE and guarded:
             after[name] = verified_guard(before)
+            continue
+        if name == PARSE and guarded and digest(before) == LOCAL[PARSE]:
+            after[name] = verified_parser(before)
             continue
         data = before if digest(before) == PINS[name][1] else fetch(root, name, 1)
         if name.startswith(OVPN):
@@ -461,6 +528,8 @@ def prepare(root, raw, directory):
             data = re.sub(rb"(?m)^download \$(UPDATE|PARSE|DOALL)_PATH .*\n", b"", data)
         if name in LOCAL:
             check(digest(data) == LOCAL[name])
+        if name == PARSE and guarded:
+            data = verified_parser(data)
         if name.endswith(".sh"):
             sp.run(["bash", "-n"], input=data, check=True, env=ENV, timeout=10)
         after[name] = data
@@ -499,7 +568,7 @@ def rollback(root):
         return
     journal = json.loads(pending)
     records = journal["files"]
-    check(journal["target"] in (EARLIER, PREVIOUS, NEW) and records and records.keys() <= PINS.keys())
+    check(journal["target"] in (EARLIER, PREVIOUS, REDIRECT_REV, NEW) and records and records.keys() <= PINS.keys())
     todo = []
     for i, key in reversed(list(enumerate(PINS))):
         if key not in records:

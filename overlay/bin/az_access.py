@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -291,6 +292,30 @@ def install_timer(directory):
 
 def wake():
     run("systemctl", "start", "--no-block", UNIT + ".service")
+
+
+def wake_limited(directory: Path = Path("/run/az-hub/limits")) -> None:
+    # CLI, Telegram and approved requests share the same oneshot. Leave slots
+    # for the 10s timer and recovery. The timer also picks up coalesced edits.
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError
+    fd = os.open(directory / "wake", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+", encoding="ascii") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        now = time.monotonic()
+        try:
+            recent = [t for t in map(float, stream.read().split()) if 0 <= now - t < 11]
+        except ValueError:
+            # A partial runtime record must not invalidate an already saved edit.
+            recent = []
+        if len(recent) >= 3:
+            return
+        wake()
+        stream.seek(0)
+        stream.truncate()
+        stream.write(" ".join(map(str, recent + [now])))
 
 
 def peer_networks(source, iface, text, blocked=()):

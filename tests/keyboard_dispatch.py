@@ -69,7 +69,8 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             self.sent.append(method)
         return True
 
-    async def feed(self, uid, text="/start", *, callback="", forwarded=False, group=False, repeat=False):
+    async def feed(self, uid, text="/start", *, callback="", forwarded=False, group=False, repeat=False,
+                   source=BOT, attached=True):
         self.sequence += not repeat
         sender = dict(id=uid, first_name="Test", is_bot=False)
         message = {"message_id": self.sequence, "from": sender, "date": 1700000000, "text": text,
@@ -78,8 +79,9 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             message["forward_origin"] = dict(type="hidden_user", date=1700000000, sender_user_name="Anna")
         update = dict(update_id=self.sequence)
         if callback:
-            message["from"] = dict(id=BOT, first_name="Bot", is_bot=True)
-            message["reply_markup"] = dict(inline_keyboard=[[dict(text="button", callback_data=callback)]])
+            message["from"] = dict(id=source, first_name="Bot", is_bot=True)
+            if attached:
+                message["reply_markup"] = dict(inline_keyboard=[[dict(text="button", callback_data=callback)]])
             update["callback_query"] = {"id": str(self.sequence), "from": sender, "message": message,
                                         "chat_instance": "test", "data": callback}
         else:
@@ -95,9 +97,71 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(method.reply_markup.resize_keyboard and method.reply_markup.is_persistent)
         return [[b.text for b in row] for row in method.reply_markup.keyboard]
 
+    async def show(self, uid, screen):
+        await self.feed(uid, callback=buttons(screen)[keys.SHOW])
+
+    async def test_first_start_only_one_menu_then_explicit_show_for_each_role(self):
+        for uid in (42, 43, 44, 71):
+            with self.subTest(uid=uid):
+                before = len(self.sent), len(self.keyboards)
+                home = await self.feed(uid)
+                self.assertEqual((len(self.sent), len(self.keyboards)), (before[0]+1, before[1]))
+                self.assertEqual(buttons(home)[keys.SHOW], keys.CLIENT_SHOW if uid == 71 else keys.ADMIN_SHOW)
+                await self.show(uid, home)
+                layout = [[keys.MINE, keys.SUPPORT]] if uid == 71 else [[keys.CLIENTS, keys.REQUESTS], [keys.HOME]]
+                self.assertEqual(self.layout(uid), layout)
+                self.assertEqual((len(self.sent), len(self.keyboards)), (before[0]+1, before[1]+1))
+                await self.feed(uid, callback=buttons(home)[keys.SHOW], repeat=True)
+                await self.feed(uid)
+                self.assertEqual(len(self.keyboards), before[1]+1)
+                await self.show(uid, home)
+                self.assertEqual(self.layout(uid), layout)
+                self.assertFalse(await app.dp.fsm.storage.keyboard_hidden(BOT, uid))
+
+    async def test_search_back_create_cancel_and_main_never_change_keyboard(self):
+        menu = await self.feed(43)
+        for visible in (False, True):
+            if visible:
+                await self.show(43, menu)
+            original = self.keyboards.copy()
+            for _ in range(2):
+                count = len(self.sent)
+                await self.feed(43, callback="hub:search")
+                result = await self.feed(43, "anna")
+                self.assertIn("Результаты поиска", result.text)
+                self.assertEqual(len(self.sent), count+2)
+            await self.feed(43, callback="hub:search")
+            await self.feed(43, callback="clients:menu")
+            await self.feed(43, callback="hub:begin:temporary")
+            await self.feed(43)
+            await self.feed(43, callback="menu:main")
+            self.assertEqual(self.keyboards, original)
+        self.assertFalse(any("⌨️ /keyboard" in m.text for m in self.sent + self.keyboards))
+
+    async def test_no_keyboard_for_wrong_sender_or_forged_action(self):
+        for uid, action in ((43, keys.ADMIN_SHOW), (71, keys.CLIENT_SHOW)):
+            for bad in (dict(group=True), dict(source=7000), dict(attached=False)):
+                await self.feed(uid, callback=action, **bad)
+        await self.feed(71, callback=keys.ADMIN_SHOW)
+        self.assertFalse(self.keyboards)
+
+    async def test_revocation_during_lookup_blocks_pending_keyboard(self):
+        main = await self.feed(43)
+
+        async def revoke(*args):
+            app.ADMINS.discard(43)
+            return {"cards": []}
+
+        self.addCleanup(app.ADMINS.add, 43)
+        with patch.object(client_portal, "_read", side_effect=revoke):
+            await self.show(43, main)
+        self.assertFalse(self.keyboards)
+        self.assertTrue(await app.dp.fsm.storage.keyboard_hidden(BOT, 43))
+
     async def test_roles_and_same_screens_as_inline_navigation(self):
         for uid in (42, 43, 44):
             main = await self.feed(uid)
+            await self.show(uid, main)
             self.assertEqual(self.layout(uid), [[keys.CLIENTS, keys.REQUESTS], [keys.HOME]])
             for label in (keys.CLIENTS, keys.REQUESTS):
                 normal = await self.feed(uid, callback=buttons(main)[label])
@@ -106,15 +170,19 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(buttons(await self.feed(uid, keys.HOME)), buttons(main))
         self.assertEqual(len(self.keyboards), 3)
         self.portal.bind(self.portal.b, 43)
-        self.assertEqual(list(buttons(await self.feed(43, keys.MINE))), ["boris"])
+        menu = await self.feed(43, keys.MINE)
+        self.assertEqual(list(buttons(menu)), ["boris", keys.SHOW])
+        await self.show(43, menu)
         self.assertEqual(self.layout(43), [[keys.CLIENTS, keys.REQUESTS], [keys.HOME, keys.MINE]])
         self.assertIn(keys.CLIENTS, buttons(await self.feed(43, keys.HOME)))
         self.portal.act("unlink", self.portal.b)
-        await self.feed(43)
+        await self.show(43, menu)
         self.assertEqual(self.layout(43)[1], [keys.HOME])
 
     async def test_client_support_uses_only_current_bindings(self):
-        self.assertEqual(list(buttons(await self.feed(71))), ["anna"])
+        menu = await self.feed(71)
+        self.assertEqual(list(buttons(menu)), ["anna", keys.SHOW])
+        await self.show(71, menu)
         self.assertEqual(self.layout(71), [[keys.MINE, keys.SUPPORT]])
         one = await self.feed(71, keys.SUPPORT)
         self.assertEqual(buttons(one)["⬅️ Назад"], "mine:card:" + self.handle)
@@ -134,11 +202,12 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             await app.bot(self.keyboards[0])
         self.portal.act("unlink", self.portal.a)
         self.assertEqual((await self.feed(71, keys.MINE)).text, client_portal.EMPTY)
+        await self.show(71, menu)
         self.assertEqual(self.layout(71), [])
 
     async def test_hidden_is_personal_and_preserves_inline_commands(self):
         for uid in (43, 71):
-            await self.feed(uid)
+            await self.show(uid, await self.feed(uid))
             await self.feed(uid, "/keyboard")
             await self.feed(uid, "/keyboard", repeat=True)
             self.assertEqual(self.layout(uid), [])
@@ -146,7 +215,7 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await self.feed(uid))
             self.assertEqual(len(self.keyboards), original)
             self.assertTrue(await app.dp.fsm.storage.keyboard_hidden(BOT, uid))
-        await self.feed(42)
+        await self.feed(42, "/keyboard")
         self.assertTrue(self.layout(42))
         await self.feed(71, "/keyboard")
         self.assertEqual(self.layout(71), [[keys.MINE, keys.SUPPORT]])
@@ -154,10 +223,10 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("anna", buttons(await self.feed(71, "/my")))
 
     async def test_navigation_never_becomes_a_form_value(self):
-        await self.feed(43)
+        await self.show(43, await self.feed(43))
         state = app.dp.fsm.get_context(bot=app.bot, chat_id=43, user_id=43)
         await self.feed(43, callback="hub:search")
-        self.assertEqual(self.layout(43), [])
+        self.assertTrue(self.layout(43))
         self.assertEqual(await state.get_state(), app.Flow.hub_input.state)
         found = await self.feed(43, "anna")
         self.assertIn("Результаты поиска", found.text)
@@ -177,22 +246,28 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
                 for kind in (dict(group=True), dict(forwarded=True)):
                     self.assertIsNone(await self.feed(uid, label, **kind))
         self.assertFalse(self.keyboards)
-        await self.feed(43)
-        await self.feed(71)
+        main = await self.feed(43)
+        client = await self.feed(71)
         self.portal.toggle("disable")
         await client_portal.startup_commands(app.bot, 42)
         self.assertIn("выключено", (await self.feed(43, keys.REQUESTS)).text)
         self.assertNotIn((43, "tg-rq-list"), self.calls)
+        self.assertFalse(self.keyboards)
+        await self.show(43, main)
         self.assertEqual(self.layout(43), [[keys.CLIENTS], [keys.HOME]])
         self.assertEqual((await self.feed(71, keys.MINE)).text, client_portal.UNAVAILABLE)
+        await self.show(71, client)
         self.assertEqual(self.layout(71), [])
         app.ADMINS.discard(43)
         self.addCleanup(app.ADMINS.add, 43)
+        count = len(self.keyboards)
+        await self.show(43, main)
+        self.assertEqual(len(self.keyboards), count)
         self.assertIsNone(await self.feed(43, keys.CLIENTS))
         self.assertEqual(self.layout(43), [])
 
     async def test_toggle_while_typing_keeps_the_prompt(self):
-        await self.feed(43)
+        await self.show(43, await self.feed(43))
         await self.feed(43, callback="hub:search")
         before = len(self.keyboards)
         await self.feed(43, "/keyboard")
@@ -200,39 +275,46 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
         await self.feed(43, "/keyboard@fixture_bot")
         self.assertFalse(await app.dp.fsm.storage.keyboard_hidden(BOT, 43))
         self.assertEqual(len(self.keyboards), before + 2)
-        self.assertTrue(all(isinstance(m.reply_markup, ReplyKeyboardRemove) for m in self.keyboards[before:]))
+        self.assertIsInstance(self.keyboards[before].reply_markup, ReplyKeyboardRemove)
+        self.assertTrue(self.layout(43))
         self.assertIn("Результаты поиска", (await self.feed(43, "anna")).text)
         self.assertTrue(self.layout(43))
 
     async def test_failed_preference_or_personal_lookup_preserves_admin_menu(self):
         with patch.object(app.dp.fsm.storage, "keyboard_hidden", side_effect=PermissionError):
+            home = await self.feed(43)
             with self.assertLogs("quick_keyboard", level="WARNING"):
-                home = await self.feed(43)
+                await self.show(43, home)
             self.assertIn(keys.CLIENTS, buttons(home))
             self.assertEqual(self.layout(43), [])
         self.portal.bind(self.portal.b, 43)
         with patch.object(client_portal, "_read", side_effect=TimeoutError):
             self.assertIn(keys.REQUESTS, buttons(await self.feed(43)))
+            await self.show(43, home)
             self.assertEqual(self.layout(43)[1], [keys.HOME])
-        await self.feed(43)
+        await self.show(43, home)
         self.assertEqual(self.layout(43)[1], [keys.HOME, keys.MINE])
 
-    async def test_stale_personal_key_after_restart_is_removed(self):
+    async def test_stale_personal_key_after_restart_is_denied(self):
         self.portal.act("unlink", self.portal.a)
         self.assertEqual((await self.feed(71, keys.SUPPORT)).text, client_portal.EMPTY)
-        self.assertEqual(self.layout(71), [])
+        self.assertFalse(self.keyboards)
         self.assertFalse(any(op.startswith("tg-help") for _, op in self.calls))
 
     async def test_keyboard_timeout_does_not_repeat_or_lose_the_menu(self):
         self.fail_send = True
+        home = await self.feed(43)
+        self.assertFalse(self.keyboards)
         with self.assertLogs("quick_keyboard", level="WARNING"):
-            home = await self.feed(43)
+            await self.show(43, home)
         self.assertIn(keys.CLIENTS, buttons(home))
         self.assertEqual(len(self.keyboards), 1)
         self.fail_send = False
         await self.feed(43)
-        await self.feed(43)
+        self.assertEqual(len(self.keyboards), 1)
+        await self.show(43, home)
         self.assertEqual(len(self.keyboards), 2)
+        self.assertTrue(self.layout(43))
 
 
 if __name__ == "__main__":

@@ -366,6 +366,7 @@ def main_menu(uid=None) -> InlineKeyboardMarkup:
     if not standalone or bundle_available():
         backup = ("💾 Бэкап", "archive:save")
         rows.append([backup, ("♻️ Восстановить", "archive:restore")] if full else [backup])
+    rows.append([(quick_keyboard.SHOW, quick_keyboard.ADMIN_SHOW)])
     return kb(rows)
 
 
@@ -551,10 +552,8 @@ async def cmd_start(m: Message, state: FSMContext, shortcuts=None, command=None)
         return
     text = (getattr(m, "text", "") or "").strip()
     if shortcuts and command and command.command == "keyboard":
-        return await shortcuts.sync(uid, toggle=True, during_input=bool(await state.get_state()))
+        return await shortcuts.request(uid)
     await reset_navigation(uid, state)
-    if shortcuts:
-        await shortcuts.sync(uid)
     try:
         if text == quick_keyboard.CLIENTS and has_client_menu():
             if has_registry():
@@ -1251,10 +1250,23 @@ async def after_creation(name, service, uid=None):
 
 
 @dp.callback_query()
-async def on_cb(c: CallbackQuery, state: FSMContext):
+async def on_cb(c: CallbackQuery, state: FSMContext, shortcuts=None):
     if not is_admin(c.message.chat.id):
         return await c.answer("⛔️", show_alert=True)
     d = c.data or ""
+    if d == quick_keyboard.ADMIN_SHOW:
+        markup = getattr(c.message, "reply_markup", None)
+        sender = getattr(c.message, "from_user", None)
+        if (not shortcuts or not private_admin(c) or not sender or sender.id != bot.id
+                or not any(b.callback_data == d for row in getattr(markup, "inline_keyboard", []) for b in row)):
+            return
+        try:
+            await c.answer(request_timeout=5)
+        except (TelegramNetworkError, TelegramBadRequest, TimeoutError):
+            return
+        if is_admin(c.from_user.id):
+            await shortcuts.request(c.from_user.id, show=True)
+        return
     if not d.startswith(("archive:apply:", "archive:check:")):
         archives.drop_restore(c.message.chat.id)
     if d == "restore:ask":
@@ -1464,8 +1476,7 @@ def install_handlers():
         bot.session.middleware(registry_reader.guard_delivery)
         dp.message.middleware(registry_reader.middleware)
         dp.callback_query.middleware(registry_reader.middleware)
-    dp.message.middleware(shortcuts.middleware)
-    dp.callback_query.middleware(shortcuts.middleware)
+    dp["shortcuts"] = shortcuts
 
 
 async def main():

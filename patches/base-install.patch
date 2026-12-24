@@ -222,7 +222,7 @@
 +rm -rf ${AZ_BASE_SOURCE:?}/stage
  
  # Настраиваем DNS в AntiZapret VPN
-@@ -717,9 +612,15 @@
+@@ -717,9 +612,25 @@
  
  # Изменяем поведение Knot Resolver
 -sed -i '/function policy\.PASS(state, _)/,/^end$/s/return state/return nil/' /usr/lib/knot-resolver/kres_modules/policy.lua
@@ -232,6 +232,16 @@
 +    # В пакете Ubuntu путь включает архитектуру.
 +    policy_file=$(dpkg-query -L knot-resolver | grep -E '^/usr/lib/[^/]+/knot-resolver/kres_modules/policy\.lua$' || true)
 +    [[ -f "$policy_file" ]] || { echo "Не найден однозначный путь к policy.lua в пакете knot-resolver" >&2; exit 1; }
++    # Ubuntu loads Lua modules from its multiarch directory. Keep a single AntiZapret copy.
++    fallback=/usr/lib/knot-resolver/kres_modules/fallback.lua
++    module="$(dirname "$policy_file")/fallback.lua"
++    [[ -f "$fallback" ]] || { echo "Нет модуля fallback.lua AntiZapret" >&2; exit 1; }
++    if [[ ! -e "$module" && ! -L "$module" ]]; then
++        ln -srT -- "$fallback" "$module" || exit 1
++    fi
++    if [[ ! -f "$module" ]] || ! cmp -s "$fallback" "$module"; then
++        echo "Проверьте модуль $module" >&2; exit 1
++    fi
 +fi
 +sed -i '/function policy\.PASS(state, _)/,/^end$/s/return state/return nil/' "$policy_file"
 +sed -i -z -E 's/policy\.DENY_MSG\([^)]*kres\.extended_error\.NOTSUP[^)]*\)/policy.DENY/g' "$policy_file"
@@ -241,7 +251,7 @@
 +PATH="${AZ_BASE_SOURCE:?}/az-list-bin:$PATH" /root/antizapret/doall.sh
  
  # Настраиваем сервера OpenVPN и WireGuard/AmneziaWG для первого запуска
-@@ -779,6 +680,4 @@
+@@ -779,6 +690,4 @@
  fi
  
 -# Перезагружаем

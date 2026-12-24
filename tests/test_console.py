@@ -50,6 +50,14 @@ class Console(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Пересборка не запускалась") as err:
                 pr.job("az-doall", ["test"])
             self.assertNotIn("secret", str(err.exception))
+            run.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"AZ_RPZ_FAILED: secret")
+            with self.assertRaisesRegex(ValueError, "Загрузка правил DNS не подтверждена") as err:
+                pr.job("az-doall", ["test"])
+            self.assertNotIn("secret", str(err.exception))
+            run.return_value.stderr = "AZ_RPZ: проверьте откат deny.rpz\nAZ_RPZ_FAILED: secret".encode()
+            with self.assertRaisesRegex(ValueError, "Откат правил DNS не подтверждён") as err:
+                pr.job("az-doall", ["test"])
+            self.assertNotIn("secret", str(err.exception))
 
     def test_page_skips_redundant_app_choice(self):
         import az_console_delivery as delivery

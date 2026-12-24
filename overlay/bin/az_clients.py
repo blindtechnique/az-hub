@@ -334,7 +334,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         if warnings:
             result["speed_warnings"] = warnings
     if root == Path("/") and sync_access:
-        (wake or access_module().wake)()
+        (wake or access_module().wake_limited)()
     return result
 
 

@@ -173,6 +173,10 @@ def job(unit, command):
             return "Использована предыдущая копия antifilter.download. Проверьте источник позже."
         if outcome.get("download_failed"):
             raise ValueError("Не удалось подготовить полный набор списков. Пересборка не запускалась.")
+        if outcome.get("dns_rollback_failed"):
+            raise ValueError("Откат правил DNS не подтверждён. До повтора проверьте зоны в /etc/knot-resolver.")
+        if outcome.get("dns_failed"):
+            raise ValueError("Загрузка правил DNS не подтверждена. Проверьте файлы RPZ и журнал Knot Resolver.")
     if proc.returncode:
         raise ValueError("Операция не подтверждена. Проверьте службы и журнал " + unit + ".")
     return "Готово."

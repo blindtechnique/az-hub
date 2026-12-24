@@ -101,9 +101,14 @@ def finish(root: Path, expected: str) -> None:
     raw, meta = base.snapshot(root / base.UPDATE)
     require(raw is not None, "В установке AntiZapret отсутствует update.sh")
     updated = base.verified_guard(raw)
+    parser, parser_meta = base.snapshot(root / base.PARSE)
+    require(parser is not None, "В установке AntiZapret отсутствует parse.sh")
+    guarded = base.verified_parser(parser)
     base.register(root, "install")
     if updated != raw:
         base.replace(root, base.UPDATE, meta, updated)
+    if guarded != parser:
+        base.replace(root, base.PARSE, parser_meta, guarded)
 
 
 if __name__ == "__main__":

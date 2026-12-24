@@ -50,8 +50,7 @@ def is_reply(bot: Any, message: Any) -> bool:
 class Prompts:
     """Keep only short-lived routing metadata. A restart invalidates all drafts."""
 
-    def __init__(self, shortcuts: Any = None) -> None:
-        self.shortcuts = shortcuts
+    def __init__(self) -> None:
         self.waiting: OrderedDict[int, Pending] = OrderedDict()
 
     @contextmanager
@@ -90,8 +89,6 @@ class Prompts:
         text += (f"\n\nОтветьте на это сообщение, чтобы отправить текст {target}. "
                  "До 600 символов. Не отправляйте пароли, ключи и личные ссылки."
                  f"\n\nНа ответ есть 5 минут. Для отмены откройте {home}.")
-        if self.shortcuts:
-            await self.shortcuts.pause(uid)
         sent = await portal._reply_to(bot, uid, text, prompt=True, proof=("help-"+source, key, value["stamp"]))
         if bot_jobs.current_visit():
             self.waiting[uid] = Pending(sent.message_id, time.monotonic()+300, op, key, revision)

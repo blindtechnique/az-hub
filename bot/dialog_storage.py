@@ -76,25 +76,31 @@ class DialogStorage(MemoryStorage):
         finally:
             os.close(fd)
 
-    def _keyboard(self, bot: int, uid: int, toggle: bool) -> bool:
-        # A local display preference outlives a prompt, an ACL generation and a restart.
+    def _keyboard(self, bot: int, uid: int, toggle: bool, show: bool) -> bool:
+        # Legacy versions only recorded opt-outs. Keep them readable on rollback.
+        # An unknown chat has not yet requested a keyboard in the new menu.
         self._check_file()
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS hidden_keyboards (bot INTEGER, uid INTEGER, PRIMARY KEY(bot,uid))")
-            if toggle:
+            db.execute("CREATE TABLE IF NOT EXISTS shown_keyboards (bot INTEGER, uid INTEGER, PRIMARY KEY(bot,uid))")
+            key = (bot, uid)
+            if toggle or show:
                 db.execute("BEGIN IMMEDIATE")
-            hidden = db.execute("SELECT 1 FROM hidden_keyboards WHERE bot=? AND uid=?", (bot, uid)).fetchone()
-            if not toggle:
-                return bool(hidden)
-            if hidden:
-                db.execute("DELETE FROM hidden_keyboards WHERE bot=? AND uid=?", (bot, uid))
-            else:
-                db.execute("INSERT INTO hidden_keyboards VALUES(?,?)", (bot, uid))
-            return not hidden
+            hidden = db.execute("SELECT 1 FROM hidden_keyboards WHERE bot=? AND uid=?", key).fetchone()
+            shown = db.execute("SELECT 1 FROM shown_keyboards WHERE bot=? AND uid=?", key).fetchone()
+            if not toggle and not show:
+                return bool(hidden or not shown)
+            if show or hidden or not shown:
+                db.execute("DELETE FROM hidden_keyboards WHERE bot=? AND uid=?", key)
+                db.execute("INSERT OR IGNORE INTO shown_keyboards VALUES(?,?)", key)
+                return False
+            db.execute("DELETE FROM shown_keyboards WHERE bot=? AND uid=?", key)
+            db.execute("INSERT OR IGNORE INTO hidden_keyboards VALUES(?,?)", key)
+            return True
 
-    async def keyboard_hidden(self, bot: int, uid: int, *, toggle: bool = False) -> bool:
+    async def keyboard_hidden(self, bot: int, uid: int, *, toggle: bool = False, show: bool = False) -> bool:
         async with self.lock:
-            return await asyncio.to_thread(self._keyboard, bot, uid, toggle)
+            return await asyncio.to_thread(self._keyboard, bot, uid, toggle, show)
 
     def _transaction(self, uid: int | None = None, row: SavedPrompt | None = None) -> list[DialogRow]:
         self._check_file()

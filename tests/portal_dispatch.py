@@ -33,6 +33,7 @@ import client_downloads
 import client_hwid
 import test_client_hwid
 import client_requests
+import quick_keyboard
 import registry_reader
 
 os.environ.update(AWG_BOT_TOKEN="123456:offline", AWG_BOT_ADMINS="42,43,44", AZ_HUB_BOT_ISOLATED="1")
@@ -192,6 +193,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(71, keyboards)
         for uid in (42, 43, 44):
             home = await feed(uid)
+            self.assertNotIn(uid, keyboards)
+            await feed(uid, callback=buttons(home)[quick_keyboard.SHOW])
             self.assertEqual([[k.text for k in row] for row in keyboards[uid].keyboard],
                              [["👥 Клиенты"], ["🏠 Главное меню"]])
             self.assertIn("👥 Клиенты", buttons(home))
@@ -256,10 +259,12 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<code>71</code>", check.text)
         linked = await feed(43, callback=buttons(check)["Привязать без выдачи"])
         menu = await feed(71)
+        self.assertNotIn(71, keyboards)
+        await feed(71, callback=buttons(menu)[quick_keyboard.SHOW])
         self.assertEqual([[k.text for k in row] for row in keyboards[71].keyboard],
                          [["👤 Мой доступ", "💬 Поддержка"]])
         self.assertTrue(menu.protect_content)
-        self.assertEqual(list(buttons(menu)), ["anna"])
+        self.assertEqual(list(buttons(menu)), ["anna", quick_keyboard.SHOW])
         open_card = buttons(menu)["anna"]
         mine = await feed(71, callback=open_card)
         self.assertIn("anna", mine.text)
@@ -503,7 +508,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Закрыть выдачу в /my", buttons(allowed))
         self.assertNotIn("📥 Файлы в /my", buttons(allowed))
         menu = await feed(43, "/my")
-        self.assertEqual(list(buttons(menu)), ["alex"])
+        self.assertEqual(list(buttons(menu)), ["alex", quick_keyboard.SHOW])
         home = await feed(43)
         self.assertIn("👥 Клиенты", buttons(home))
         self.assertIn("📨 Заявки", buttons(home))

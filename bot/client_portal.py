@@ -204,8 +204,6 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
         return await client_requests.menu(bot, uid, action, message_id, sender_name=sender_name)
     if match := re.fullmatch(r"mine:(list|help):([0-9]{1,5})", action):
         result = await _read(bot, uid, "mine")
-        if shortcuts:
-            await shortcuts.sync(uid, linked=bool(result.get("cards")), stale=not start and message_id is None)
         if result.get("enabled") is False:
             if start:
                 return
@@ -227,6 +225,8 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
                                    rows + nav + [back("mine:list:0")], message_id=message_id,
                                    proof=("mine", "", result["stamp"]))
         rows = [[(item["name"][:60], "mine:card:" + item["handle"])] for item in part]
+        if shortcuts:
+            nav.append([(quick_keyboard.SHOW, quick_keyboard.CLIENT_SHOW)])
         return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите карточку.", rows + nav,
                                message_id=message_id, proof=("mine", "", result["stamp"]))
     match = re.fullmatch(r"mine:(card|page|profiles):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
@@ -261,9 +261,10 @@ async def _visit(bot, event, uid, claim, callback, start, *, shortcuts=None):
             if claim:
                 return await _claim(bot, uid, claim[1])
             text = "" if callback else (event.text or "").strip()
-            if shortcuts and (text == "/keyboard" or text in (
-                    quick_keyboard.HOME, quick_keyboard.CLIENTS, quick_keyboard.REQUESTS)):
-                return await shortcuts.sync(uid, toggle=text == "/keyboard", stale=True)
+            if shortcuts and (callback == quick_keyboard.CLIENT_SHOW or text == "/keyboard"):
+                return await shortcuts.request(uid, show=callback == quick_keyboard.CLIENT_SHOW)
+            if shortcuts and text in (quick_keyboard.HOME, quick_keyboard.CLIENTS, quick_keyboard.REQUESTS):
+                return await shortcuts.unavailable(uid)
             action = "mine:help:0" if text == quick_keyboard.SUPPORT else "mine:list:0"
             return await _client(bot, uid, callback or action, message_id, start=start,
                                  sender_name=event.from_user.full_name, shortcuts=shortcuts)
@@ -276,9 +277,7 @@ async def _visit(bot, event, uid, claim, callback, start, *, shortcuts=None):
 def install(dp, bot, is_admin, *, shortcuts=None, reset=None):
     # Only intercept the narrow personal namespace before the original private_admin filters.
     import client_support
-    prompts = client_support.Prompts(shortcuts)
-    if shortcuts:
-        shortcuts.awaiting_reply = prompts.waiting.__contains__
+    prompts = client_support.Prompts()
     recent = OrderedDict()
     slots = asyncio.Semaphore(2)
 
@@ -305,7 +304,8 @@ def install(dp, bot, is_admin, *, shortcuts=None, reset=None):
                         getattr(message, "reply_markup", None), "inline_keyboard", []) for b in row)):
                 return
         elif not personal and not replying and text != "/my" and not claim and not (text == "/start" and not is_admin(uid)):
-            if (quick or callback or text.startswith("/")) and text != "/keyboard":
+            if ((quick or callback or text.startswith("/")) and text != "/keyboard"
+                    and callback != quick_keyboard.ADMIN_SHOW):
                 prompts.cancel(uid)
             if is_admin(uid):
                 return await handler(event, data)
@@ -313,7 +313,7 @@ def install(dp, bot, is_admin, *, shortcuts=None, reset=None):
         if (user.is_bot or getattr(message, "business_connection_id", None)
                 or getattr(message, "forward_origin", None) or getattr(message, "via_bot", None)):
             return
-        if not replying and text != "/keyboard":
+        if not replying and text != "/keyboard" and callback != quick_keyboard.CLIENT_SHOW:
             prompts.cancel(uid)
         if callback and callback.startswith("rq:s:"):
             if is_admin(uid):
@@ -349,8 +349,6 @@ def install(dp, bot, is_admin, *, shortcuts=None, reset=None):
                         await reset(uid, data["state"])
                     with prompts.active():
                         await _visit(bot, event, uid, claim, callback, text == "/start", shortcuts=shortcuts)
-                if shortcuts and shortcuts.paused(uid) and uid not in prompts.waiting:
-                    await shortcuts.sync(uid)
             finally:
                 slots.release()
         except (TelegramAPIError, OSError):

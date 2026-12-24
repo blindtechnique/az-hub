@@ -75,6 +75,10 @@ async def run_job(c, show, op, value, target, title, *, token=""):
         text = "⚠️ Списки обновлены с предыдущей копией antifilter.download. Проверьте источник позже."
     elif op == "refresh" and result.get("download_failed"):
         text = "❌ Не удалось подготовить полный набор списков. Пересборка не запускалась."
+    elif op == "refresh" and result.get("dns_rollback_failed"):
+        text = "❌ Откат правил DNS не подтверждён. До повтора проверьте зоны Knot Resolver и /var/log/az-doall.log."
+    elif op == "refresh" and result.get("dns_failed"):
+        text = "❌ Загрузка правил DNS не подтверждена. Проверьте Knot Resolver и /var/log/az-doall.log."
     elif not result.get("ok"):
         text = "❌ Операция не завершена. Проверьте журнал на сервере."
     elif op=="refresh":

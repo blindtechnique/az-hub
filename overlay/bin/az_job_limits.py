@@ -233,6 +233,10 @@ def list_outcome(code: int, output: bytes) -> dict[str, bool]:
         result["cached"] = True
     if code and b"AZ_LIST_FAILED:" in output:
         result["download_failed"] = True
+    if code and b"AZ_RPZ_FAILED:" in output:
+        result["dns_failed"] = True
+        if "AZ_RPZ: проверьте откат ".encode() in output:
+            result["dns_rollback_failed"] = True
     return result
 
 

@@ -1,4 +1,4 @@
-"""Offline matrix. Supply OLD and NEW archives, optionally PREVIOUS and EARLIER."""
+"""Offline matrix. Supply OLD and NEW archives, optionally REDIRECT_REV, PREVIOUS and EARLIER."""
 import itertools
 from pathlib import Path
 import subprocess
@@ -37,12 +37,16 @@ def check_parsers(root, previous, current):
         assert review.PROTECTED_PARSERS[base.digest(local)] == review._blob_id(stock)
     for key in base.PINS[base.DNS]:
         (root/"var/cache/az-hub-base"/key).unlink(missing_ok=True)
-    for variant, data in (("previous stock", previous), ("previous managed", protected), ("current stock", current)):
+    existing = current.replace(b"sed -i 's/^WARP_MTU=.*/WARP_MTU=1280/' /root/antizapret/setup\n", b"")
+    assert base.digest(existing) == base.LOCAL[base.PARSE]
+    for variant, data in (("previous stock", previous), ("previous managed", protected),
+                          ("current stock", current), ("current without DNS guard", existing)):
         path.write_bytes(data)
-        assert review._local(root)["protected_mtu"] == (data == protected)
+        assert review._local(root)["protected_mtu"] == (data in (protected, existing))
         stamp, lines = base.plan(root)
         assert stamp and "Файлы · parse.sh" in lines and "перезагрузка не нужна" in " ".join(lines)
-        if data == protected:
+        assert "Защита DNS" in " ".join(lines)
+        if data in (protected, existing):
             before = base.inspect(root)
 
             def revoke_after_replace(*_):
@@ -60,7 +64,7 @@ def check_parsers(root, previous, current):
             print("ok parser rollback after replacement")
         with patch.object(base, "fetch", wraps=base.fetch) as fetch:
             base.worker(root, ["--run", stamp, "42", "valid", str(int(time.time()))])
-            if data == current:
+            if data in (current, existing):
                 fetch.assert_not_called()
             else:
                 fetch.assert_called_once_with(root, base.PARSE, 1)
@@ -117,7 +121,8 @@ def check_warp(root, parsers):
         (wireguard / (name + ".conf")).write_text("fixture")
     probes = []
     for parser in parsers:
-        assert base.digest(parser) in (*base.PINS[base.PARSE], base.PREVIOUS_PARSE, base.EARLIER_PARSE)
+        assert base.digest(parser) in (*base.PINS[base.PARSE], base.PREVIOUS_PARSE, base.EARLIER_PARSE,
+                                       base.GUARDED_INITIAL_PARSE, base.GUARDED_PARSE)
         block = parser[parser.index(b'if [[ "$RECONNECT_WARP"'):parser.index(b"./custom-parse.sh")]
         block = block.replace(b"/etc/wireguard/", b"./wireguard/").replace(b"/proc/uptime", b"./uptime")
         probes.append(b'source ./setup\nwg-quick() { echo "$*" >> trace; }\ncut() { echo "$AGE"; }\n' + block)
@@ -154,6 +159,7 @@ def check_downloads(root, new, doall, parsers):
         else:
             raise AssertionError("accepted unrecognized updater")
     (root / base.UPDATE).write_bytes(new[base.UPDATE])
+    (root / base.PARSE).write_bytes(parsers[0])
     az_base_install.stage(root, "none", root)
     ordinary = (root / base.UPDATE).read_bytes()
     assert base.digest(ordinary) == base.LOCAL[base.UPDATE]
@@ -164,8 +170,17 @@ def check_downloads(root, new, doall, parsers):
     protected = (root / base.UPDATE).read_bytes()
     assert protected == base.guarded_update(new[base.UPDATE])
     assert base.digest(protected) == base.GUARDED_UPDATE
+    guarded = (root / base.PARSE).read_bytes()
+    assert base.digest(guarded) == base.GUARDED_INITIAL_PARSE
+    assert review.PROTECTED_PARSERS[base.digest(guarded)] == review._blob_id(parsers[0])
+    current = base.prepare(root, {base.PARSE: new[base.PARSE]}, root)[base.PARSE]
+    assert base.digest(current) == base.GUARDED_PARSE
+    for data in (guarded, current):
+        assert b"sleep 5" not in data and b"|| echo 0" not in data
+        assert b"AZ_DNS_GUARD" in data and b"worker.coroutine" in data
+        assert b"systemctl restart" not in data
     assert az_warp.status(root) == {"protected": True, "reconnect": "y"}
-    check_warp(root, parsers)
+    check_warp(root, [*parsers, guarded, current])
     assert b"download $UPDATE_PATH" not in protected and b"rm -rf download" not in protected
     fake = root / "fake-curl"
     fake.write_text("""#!/bin/bash
@@ -295,7 +310,64 @@ def check_openvpn(root, old, new):
     print("ok OpenVPN hook before/after daemon reload, custom hook and 2.4 exception")
 
 
-def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=None):
+def check_redirect_upgrade(root, prior, new):
+    """Recreate both forms of 9e3a626 with the installer options already applied."""
+    expected = base.inspect(root)
+    assert {k for k in prior if prior[k] != new[k]} == set(base.AZ_SERVERS)
+    for key in base.AZ_SERVERS:
+        assert prior[key].replace(base.IPV6_ONLY, base.IPV6_ROUTES) == new[key]
+    first, second = base.AZ_SERVERS
+    path = root/first
+    real_replace = base.replace
+
+    def fail_second(directory, key, meta, raw):
+        if key == second:
+            assert base.IPV6_ROUTES in path.read_bytes()
+            raise OSError("second configuration")
+        return real_replace(directory, key, meta, raw)
+
+    for managed in (True, False):
+        for key in base.PINS:
+            if not key.startswith(base.OVPN):
+                continue
+            data = expected[2][key]
+            if not managed:
+                data = prior[key] if key == base.CONNECT else data.replace(base.IPV6_MARKER, b"")
+            if key in base.AZ_SERVERS:
+                data = data.replace(base.IPV6_ROUTES, base.IPV6_ONLY)
+                assert base.ovpn_template(key, data) == prior[key]
+            (root/key).write_bytes(data)
+        before = base.inspect(root)
+        assert before[0] and "Файлы · antizapret-tcp.conf, antizapret-udp.conf" in before[1]
+        assert "при следующем запуске OpenVPN" in " ".join(before[1])
+        path.write_bytes(before[2][first].replace(base.IPV6_ONLY, base.IPV6_ROUTES))
+        token, lines = base.plan(root)
+        assert token is None and "разные версии" in lines[0]
+        path.write_bytes(before[2][first])
+        args = ["--run", before[0], "42", "valid", str(int(time.time()))]
+        with patch.object(base, "replace", side_effect=fail_second):
+            try:
+                base.worker(root, args)
+            except OSError as exc:
+                assert str(exc) == "second configuration"
+            else:
+                raise AssertionError("ignored failure of second configuration")
+        assert base.inspect(root) == before and not (root/base.STATE/"pending.json").exists()
+        assert "Откат выполнен" in base.status(root)
+        base.worker(root, args)
+        final = base.inspect(root)
+        assert final[0] is None and final[4] == expected[4]
+        for key, raw in before[2].items():
+            target = raw.replace(base.IPV6_ONLY, base.IPV6_ROUTES) if key in base.AZ_SERVERS else raw
+            assert final[2][key] == target and final[3][key][1:] == before[3][key][1:]
+        print("ok 9e3a626 routes, mixed files rejected, rollback, retry, managed", managed)
+    for key in base.PINS:
+        if key.startswith(base.OVPN):
+            (root/key).write_bytes(expected[2][key])
+    assert base.inspect(root) == expected
+
+
+def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=None, redirect=None):
     def put(name, data):
         file = root/name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -352,6 +424,9 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=
             with patch("builtins.input", return_value="ПРИНЯТЬ"), patch("builtins.print"):
                 base.cli(root, "adopt")
         assert (root/base.RECEIPT).read_bytes().endswith(b"adopt\n")
+        adopted = base.prepare(root, {base.PARSE: new[base.PARSE]}, root)[base.PARSE]
+        assert base.digest(adopted) == base.LOCAL[base.PARSE] and b"AZ_DNS_GUARD" not in adopted
+        assert "Защита DNS" not in " ".join(base.plan(root)[1])
     else:
         base.register(root, "install")
     if previous:
@@ -428,6 +503,8 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=
             check_parsers(root, parser, new[base.PARSE])
         if ordinary:
             check_guard_upgrade(root, ordinary)
+        if redirect:
+            check_redirect_upgrade(root, redirect, new)
     after = base.inspect(root)
     if not revoke:
         assert "IPv6" in " ".join(before[1])
@@ -448,6 +525,11 @@ if __name__ == "__main__":
     old = load(cache, base.OLD, [n for n in base.PINS if n != base.WATCHDOG] +
                [base.AZ+n for n in (*base.COMMON, "proxy.py")])
     new = load(cache, base.NEW, base.PINS)
+    redirect = None
+    if (cache/(base.REDIRECT_REV+".tar.gz")).is_file():
+        redirect = load(cache, base.REDIRECT_REV, base.PINS)
+    else:
+        print(base.REDIRECT_REV[:12], "archive absent, skipping IPv6-only transition")
     with tempfile.TemporaryDirectory() as work:
         check_openvpn(Path(work), old, new)
         check_spam_filter(Path(work), new[base.PARSE])
@@ -466,6 +548,7 @@ if __name__ == "__main__":
     for flags in itertools.product("ny", "ny", (False, True)):
         with tempfile.TemporaryDirectory() as work:
             run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else (),
-                ordinary=ordinary if flags == ("n", "y", True) else None)
+                ordinary=ordinary if flags == ("n", "y", True) else None,
+                redirect=redirect if flags[1:] == ("y", True) else None)
     with tempfile.TemporaryDirectory() as work:
         run(Path(work), "y", "y", True, old, new, revoke=True)

@@ -29,6 +29,7 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         dp.fsm.storage.path = root / "dialogs.db"
         app.install_handlers()
         keyboards = {}
+        changes = []
         sent, calls, prompts = [], [], {}
         lost, block = set(), set()
         number = 0
@@ -56,6 +57,7 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
             if isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
                 self.assertEqual(method.__api_method__, "sendMessage")
                 keyboards[method.chat_id] = method.reply_markup
+                changes.append(method.chat_id)
                 return True
             if isinstance(method.reply_markup, ForceReply):
                 self.assertTrue(method.protect_content)
@@ -120,7 +122,7 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         menu = await click(71, card, "💬 Написать администратору")
         self.assertEqual(buttons(menu)["⬅️ Назад"], "mine:card:"+handle)
         await click(71, menu, "✍️ Задать вопрос")
-        self.assertIsInstance(keyboards[71], ReplyKeyboardRemove)
+        self.assertFalse(changes)
         parent = prompts[71]
         for other in (dict(kind="group"), dict(forwarded=True)):
             self.assertIsNone(await feed(71, "ignore", reply=parent, **other))
@@ -130,12 +132,12 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         await feed(71, "x"*601, reply=parent)
         self.assertIn("Нужен текст", last(71).text)
         parent = prompts[71]
-        for _ in range(2):
+        for markup in (ReplyKeyboardMarkup, ReplyKeyboardRemove):
             await feed(71, "/keyboard", reply=parent)
-            self.assertIsInstance(keyboards[71], ReplyKeyboardRemove)
+            self.assertIsInstance(keyboards[71], markup)
         self.assertNotIn((71, "tg-help-new"), calls)
         question = await feed(71, "Secret <one> & <b>text</b>", reply=parent)
-        self.assertIsInstance(keyboards[71], ReplyKeyboardMarkup)
+        self.assertEqual(changes, [71, 71])
         self.assertIn("Secret &lt;one&gt; &amp;", question.text)
         self.assertNotIn("Secret", last(43).text)
         self.assertFalse(any(m.chat_id in (44,42) for m in sent))
@@ -154,10 +156,10 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         ticket = callback.split(":")[-1]
         previous = portal.tg(43, "help-read", ticket)
         await click(43, taken, "✍️ Ответить")
-        self.assertIsInstance(keyboards[43], ReplyKeyboardRemove)
+        self.assertNotIn(43, keyboards)
         old = prompts[43]
         transferred = await click(43, taken, "Передать суперадмину")
-        self.assertIsInstance(keyboards[43], ReplyKeyboardMarkup)
+        self.assertNotIn(43, keyboards)
         self.assertIn("передано", transferred.text)
         self.assertNotIn("Secret", transferred.text)
         deliveries = len(sent)
@@ -242,11 +244,11 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("📨 Заявки", buttons(await feed(43, "/start")))
         taken = await click(44, await click(44, last(44), "Открыть обращение"), "Взять в работу")
         await click(44, taken, "✍️ Ответить")
-        for _ in range(2):
+        for markup in (ReplyKeyboardMarkup, ReplyKeyboardRemove):
             await feed(44, "/keyboard")
-            self.assertIsInstance(keyboards[44], ReplyKeyboardRemove)
+            self.assertIsInstance(keyboards[44], markup)
         await feed(44, "First staff answer", reply=prompts[44])
-        self.assertIsInstance(keyboards[44], ReplyKeyboardMarkup)
+        self.assertEqual(changes, [71, 71, 44, 44])
         opened = await click(43, last(43), "Открыть обращение")
         await click(43, opened, "✍️ Продолжить")
         await feed(43, "Follow up", reply=prompts[43])

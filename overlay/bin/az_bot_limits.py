@@ -67,22 +67,6 @@ def preview(op: str, plan: Payload) -> Payload:
     return out
 
 
-def wake_limited(directory: Path) -> None:
-    # The access timer also starts the oneshot every 10s. Leave room in
-    # systemd's start window for that tick and independent CLI operations.
-    with (directory / "wake").open("a+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        now = time.monotonic()
-        stream.seek(0)
-        recent = [float(t) for t in stream.read().split() if now - float(t) < 11]
-        if len(recent) >= 3:
-            return
-        az_clients.access_module().wake()
-        stream.seek(0)
-        stream.truncate()
-        stream.write(" ".join(map(str, recent + [now])))
-
-
 def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
     if request["op"] == "rq-apply":
@@ -97,8 +81,7 @@ def limits_request(
     if not confirm:
         plan = az_clients.request(root, **request)
         return preview(request["op"], plan), plan["confirm"]
-    saved = az_clients.request(root, **request, confirm=confirm, authorize=authorize,
-                               wake=lambda: wake_limited(directory))
+    saved = az_clients.request(root, **request, confirm=confirm, authorize=authorize)
     if not saved.get("saved") or saved["id"] != request["key"]:
         raise ValueError
     return dict(saved=True, id=request["key"])

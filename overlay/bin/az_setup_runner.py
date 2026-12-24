@@ -11,6 +11,12 @@ import subprocess
 import sys
 import os
 
+# Also loaded directly by path, without the overlay on sys.path.
+_BIN = str(Path(__file__).resolve().parent)
+if _BIN not in sys.path:
+    sys.path.insert(0, _BIN)
+from az_base_update import AZ_SERVERS, ovpn_template
+
 LAYER_REPO = "https://github.com/blindtechnique/az-hub.git"
 LAYER_REV_FILE = "/opt/antizapret-awg/.layer-rev"
 LAYER_BRANCH_FILE = "/opt/antizapret-awg/.layer-branch"
@@ -43,8 +49,8 @@ def _write(path, data):
 BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
 # The latest reviewed transition is distinct from the initial install pin.
-REVIEWED_COMMIT = "9e3a6261e2b40e37f8edd8df42ea037a6a13f9c4"
-REVIEWED_TREE = "dd57ae8c69e41ec70ecd4e7dec212d56c6a62935"
+REVIEWED_COMMIT = "52666ec856656ab6be36fa7147116dd1b8fd2dd1"
+REVIEWED_TREE = "82b6cfb71b9e02e452d439d14651ed31c055dfaa"
 LIST_PATH = re.compile(r"setup/root/antizapret/download/[A-Za-z0-9._-]+\.txt")
 DOC_PATH = re.compile(r"(?:[^/]+\.(?:md|markdown|rst)|docs/(?:[^/]+/)*[^/]+\.(?:md|markdown|rst|txt))", re.I)
 API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
@@ -58,11 +64,14 @@ STOCK_CONNECT_BLOB = "f6974e511d2faa462ae3888c7e4d9f58e0decebf"
 # Read-only identification: exact SHA256 of each MTU-preserving variant
 # maps to its own upstream Git blob. Never normalize arbitrary edits.
 PROTECTED_PARSERS = {
+    "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",
+    "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
     "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082": "9bcbc78bd04064ed1557c6598974de3d7f8de082",
     "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136": "418e1f3327ffdaa2f7c6380134e520a7a29737be",
     "a7f3aa8d2ed1c030635922b612ed82f229c371ad369698e041bf085b6a04a0cd": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
 }
-SAMPLES = ("setup/root/antizapret/client.sh", PARSER, CONNECT,
+OVPN_SAMPLES = tuple("setup/" + name for name in AZ_SERVERS)
+SAMPLES = ("setup/root/antizapret/client.sh", PARSER, CONNECT, *OVPN_SAMPLES,
            "setup/root/antizapret/proxy.py", UNIT, WATCHDOG)
 LIMIT = 2 * 1024 * 1024
 
@@ -154,13 +163,16 @@ def code_change(previous):
     if not previous or previous == head:
         return head, False
     current = _oid(main["commit"]["tree"]["sha"])
-    prior = {BASE_COMMIT: BASE_TREE, REVIEWED_COMMIT: REVIEWED_TREE}.get(_oid(previous))
+    previous = _oid(previous)
+    if current == REVIEWED_TREE:
+        return head, False
+    prior = {BASE_COMMIT: BASE_TREE, REVIEWED_COMMIT: REVIEWED_TREE}.get(previous)
     if not prior:
         old = _github("commits/" + previous)
         if old["sha"] != previous:
             raise ValueError("Ошибка исходной ревизии")
         prior = _oid(old["commit"]["tree"]["sha"])
-    if current in (prior, REVIEWED_TREE):
+    if current == prior:
         return head, False
     code = _code_files(_tree(current))
     if code == _code_files(_tree(prior)):
@@ -248,6 +260,9 @@ def _sample(root, reference, target, settings=None):
                 local = PROTECTED_PARSERS.get(hashlib.sha256(raw).hexdigest(), _blob_id(raw))
             elif name == CONNECT and hashlib.sha256(raw).hexdigest() == MANAGED_CONNECT:
                 local = STOCK_CONNECT_BLOB
+            elif name in OVPN_SAMPLES:
+                # The two IPv6 revisions have the same client-connect hook.
+                local = _blob_id(ovpn_template(name, raw))
             else:
                 local = _blob_id(raw)
             examined += 1

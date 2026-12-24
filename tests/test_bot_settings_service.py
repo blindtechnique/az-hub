@@ -347,6 +347,9 @@ class Settings(unittest.TestCase):
         self.stub(service, "access", return_value="valid")
         for marker, code, expected in ((b"AZ_LIST_CACHED:", 0, "предыдущей копией"),
                                        (b"AZ_LIST_FAILED:", 1, "Пересборка не запускалась"),
+                                       (b"x"*70000 + b"AZ_RPZ_FAILED:", 1, "Загрузка правил DNS не подтверждена"),
+                                       ("AZ_RPZ: проверьте откат deny.rpz\nAZ_RPZ_FAILED:".encode(), 1,
+                                        "Откат правил DNS не подтверждён"),
                                        (b"", 0, "✅ Списки обновлены.")):
             def execute(cmd, *, content=marker, rc=code, **kwargs):
                 kwargs["stdout"].write(content + b" secret")

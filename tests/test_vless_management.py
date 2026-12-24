@@ -144,6 +144,7 @@ class Tools(unittest.TestCase):
         self.apply()
         self.assertTrue((m.DEST/".vless-tools").exists())
         self.assertTrue((m.DEST / "awg-doctor-vless.py").is_file())
+        self.assertEqual((m.DEST / "hub_update.py").read_bytes(), (m.ROOT / "bot/hub_update.py").read_bytes())
         self.assertFalse((m.UNITS/m.BOT).exists())
         self.assertEqual(self.states[m.TIMER], ("enabled", "active"))
         self.assertFalse(m.AWG.exists())

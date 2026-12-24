@@ -192,7 +192,11 @@ def execute(job: Payload) -> Payload:
         if op == "refresh":
             import az_job_limits
             require(access(Path("/"),actor,op)==epoch)
-            stream.seek(0)
+            # Download warnings occur early, a DNS failure can follow a long parse log.
+            if proc.returncode:
+                stream.seek(max(0, stream.seek(0, os.SEEK_END) - 65536))
+            else:
+                stream.seek(0)
             return az_job_limits.list_outcome(proc.returncode, stream.read(65536))
     require(access(Path("/"),actor,op)==epoch)
     if op=="awg":

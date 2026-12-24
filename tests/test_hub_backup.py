@@ -304,10 +304,15 @@ class Cases(unittest.TestCase):
         self.assertFalse((target/installer.base.RECEIPT).exists())
         updater = target / installer.base.UPDATE
         updater.write_bytes(b"fixture")
-        with patch.object(installer.base, "verified_guard", return_value=b"guarded") as verify:
+        parser = target / installer.base.PARSE
+        parser.write_bytes(b"fixture-parser")
+        with patch.object(installer.base, "verified_guard", return_value=b"guarded") as verify, \
+                patch.object(installer.base, "verified_parser", return_value=b"guarded-parser") as check_parser:
             installer.finish(target, expected)
             verify.assert_called_once_with(b"fixture")
+            check_parser.assert_called_once_with(b"fixture-parser")
         self.assertEqual(updater.read_bytes(), b"guarded")
+        self.assertEqual(parser.read_bytes(), b"guarded-parser")
         self.assertTrue((target/installer.base.RECEIPT).is_file())
         self.assertEqual(backup.digest(restored), expected)
         self.assertEqual(backup.digest(native), expected)
