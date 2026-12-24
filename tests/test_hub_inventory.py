@@ -544,7 +544,14 @@ class Inventory(unittest.TestCase):
             menu = bot.main_menu()
             self.assertEqual([[label for label, _ in row] for row in menu], [
                 ["👥 Клиенты"], ["ℹ️ Информация","🩺 Диагностика"], ["🧩 Компоненты"], ["🔄 Обновление","🔔 Уведомления"],
-                ["💾 Бэкап","♻️ Восстановить"]])
+                ["💾 Бэкап","♻️ Восстановить"], ["⌨️ Показать клавиатуру"]])
+            self.assertEqual(menu[-1], [("⌨️ Показать клавиатуру", "menu:keyboard")])
+            with patch.object(bot, "manager", return_value=False):
+                limited = bot.main_menu(43)
+            self.assertEqual(limited[-1], menu[-1])
+            self.assertEqual([action for row in limited for _, action in row], [
+                "clients:menu", "info:server", "doctor:run", "component:list",
+                "notify:menu", "archive:save", "menu:keyboard"])
             with patch.object(bot,"show",AsyncMock()) as show, patch.object(bot.bot_components, "kb", lambda rows: rows):
                 owner = SimpleNamespace(id=42, type="private")
                 cb = SimpleNamespace(message=SimpleNamespace(chat=owner), from_user=owner, answer=AsyncMock())
