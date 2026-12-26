@@ -103,10 +103,10 @@ async function check(browser){
   const page=await browser.newPage({viewport:{width:414,height:1080},deviceScaleFactor:2,
     locale:'ru-RU',timezoneId:'UTC',colorScheme:'dark',reducedMotion:'reduce'});
   page.setDefaultTimeout(4000);
-  await page.clock.setFixedTime(new Date('2026-12-21T12:00:00Z'));
+  await page.clock.setFixedTime(new Date('2026-12-24T12:00:00Z'));
   page.on('pageerror',err=>errors.push(err.message));
   await page.route(/^https?:/,route=>{errors.push(route.request().url());return route.abort()});
-  const go=name=>page.goto(pathToFileURL(path.join(docs,name+'.html')).href);
+  const go=(name,suffix='')=>page.goto(pathToFileURL(path.join(docs,name+'.html')).href+suffix);
   const el=s=>page.locator(s);
   const button=label=>page.getByRole('button',{name:label,exact:true}).click();
   const key=k=>page.keyboard.press(k);
@@ -116,10 +116,57 @@ async function check(browser){
     await el(selector).screenshot({path:path.join(docs,'assets',name+'.png'),animations:'disabled'});
   }
   await go('demo');
-  await shot('.phone','bot');
   const myMenu=()=>el('.commands [data-go=mine]').click();
   const startMenu=()=>el('.commands [data-go=main]').click();
   const chat=()=>el('#screen').innerText();
+  const shortcut=label=>el('#shortcuts').getByRole('button',{name:label,exact:true}).click();
+  const quickKeys=()=>el('#shortcuts button').allTextContents();
+  const toggleKeys=()=>el('#keyboard').click();
+  const silent=async()=>assert.equal(await el('#keyboardStatus').textContent(),'');
+  await startMenu();
+  assert(await el('#shortcuts').isHidden());
+  await button('⌨️ Показать клавиатуру');
+  await button('⌨️ Показать клавиатуру');
+  assert.deepEqual(await quickKeys(),['👥 Клиенты','📨 Заявки','🏠 Главное меню']);
+  await shortcut('👥 Клиенты');await button('🔍 Найти');await silent();
+  await el('#findClient input').fill('Отсутствует');await key('Enter');
+  assert.match(await chat(),/Нет подходящих записей/);
+  await button('🔍 Найти');await key('Escape');
+  await button('🔍 Найти');await el('#findClient input').fill('anNa');await key('Enter');
+  await silent();await button('🟢 Anna');
+  await shot('.phone','bot');
+  await myMenu();assert(await el('#shortcuts').isHidden());
+  await toggleKeys();
+  assert.deepEqual(await quickKeys(),['👤 Мой доступ','💬 Поддержка']);
+  await shortcut('💬 Поддержка');await button('✍️ Задать вопрос');await silent();
+  await button('⬅️ Назад');await silent();
+  await shortcut('👤 Мой доступ');assert.match(await chat(),/Anna/);
+  await toggleKeys();assert(await el('#shortcuts').isHidden());
+  await startMenu();await shortcut('🏠 Главное меню');await silent();
+  await toggleKeys();await startMenu();assert(await el('#shortcuts').isHidden());
+
+  const revision=require('node:fs').readFileSync(path.join(docs,'../overlay/bin/az_base_update.py'),'utf8')
+    .match(/^NEW = "([a-f0-9]{12})/m)[1];
+  for(const adopted of [true,false]){
+    await go('demo',adopted?'?base=adopt':'');
+    await startMenu();await button('🧩 Компоненты');await button('⚙️ AntiZapret');
+    assert.equal((await el('#baseNote').innerText()).includes('adopt'),adopted);
+    assert.equal((await chat()).includes('Переподключение WARP'),!adopted);
+    if(!adopted){
+      await button('🔄 Переподключение WARP · выкл.');await button('⬅️ Назад');
+      await button('🔄 Переподключение WARP · выкл.');await button('Включить');
+      await button('⬅️ Назад');assert.match(await chat(),/Переподключение WARP · вкл\./);
+    }
+    await button('📋 Обновить списки');assert.match(await chat(),/Списки обновлены/);
+    await startMenu();await button('🔄 Обновление');await button('🔄 Обновление AntiZapret');
+    assert((await chat()).includes(revision));
+    assert.equal((await chat()).includes('parse.sh'),!adopted);
+    assert.match(await chat(),/antizapret-tcp\.conf, antizapret-udp\.conf/);
+    await button('Подтвердить обновление с копией');await button('Результат AntiZapret');
+    assert((await chat()).includes(revision));await button('⬅️ Назад');
+    assert.doesNotMatch(await chat(),/Подтвердить обновление/);
+  }
+  await el('#reset').click();
   await myMenu();await button('Anna');await button('💬 Написать администратору');
   await button('✍️ Задать вопрос');await button('Отправить пример');
   assert.match(await chat(),/Ожидает ответа/);
@@ -128,7 +175,9 @@ async function check(browser){
   await button('🆕 Anna · №000001');
   assert.doesNotMatch(await chat(),/сколько трафика/);
   await button('Взять в работу');assert.match(await chat(),/сколько трафика/);
-  await button('✍️ Ответить');await button('Отправить пример');
+  await toggleKeys();
+  await button('✍️ Ответить');await silent();await button('Отправить пример');await silent();
+  await toggleKeys();
   assert.doesNotMatch(await chat(),/✍️ Ответить/);
   await myMenu();await button('Anna');await button('💬 Написать администратору');
   await button('✅ Есть ответ · №000001');
@@ -188,6 +237,9 @@ async function check(browser){
   await button('Выключить');
   assert(await el('[data-go=mine]').isDisabled());
   await startMenu();assert.doesNotMatch(await chat(),/📨 Заявки/);
+  await button('⌨️ Показать клавиатуру');
+  assert.deepEqual(await quickKeys(),['👥 Клиенты','🏠 Главное меню']);
+  await toggleKeys();
   await button('🧩 Компоненты');await button('👤 Клиентское меню');await button('Включить');
   await startMenu();await button('👥 Клиенты');await button('🟢 Anna');await button('💬 Telegram');
   assert.match(await chat(),/Прежняя выдача в \/my · страница/);
@@ -474,6 +526,24 @@ async function check(browser){
   await page.setViewportSize({width:862,height:1080});
   const cli=async n=>{for(const digit of String(n))await key(digit);await key('Enter')};
   const approveCli=async()=>{await key('ArrowUp');await key('Enter')};
+  for(const adopted of [true,false]){
+    await go('console',adopted?'?base=adopt':'');
+    await cli(4);await cli(1);
+    assert.equal((await el('#baseNote').innerText()).includes('adopt'),adopted);
+    assert.equal((await el('#items').innerText()).includes('Переподключение WARP'),!adopted);
+    if(!adopted){
+      await cli(8);await key('Enter');assert.match(await el('#items').innerText(),/выкл\./);
+      await cli(8);await approveCli();assert.match(await el('#items').innerText(),/вкл\./);
+    }
+    await cli(7);await approveCli();assert.match(await el('#hint').innerText(),/Списки обновлены/);
+    await key('Escape');await key('Escape');await cli(9);await cli(5);
+    assert((await el('#hint').innerText()).includes(revision));
+    assert.equal((await el('#hint').innerText()).includes('parse.sh'),!adopted);
+    await cli(2);await key('Enter');assert.match(await el('#items').innerText(),/Установить/);
+    await cli(2);await approveCli();assert((await el('#hint').innerText()).includes(revision));
+    await key('Escape');assert.doesNotMatch(await el('#items').innerText(),/Установить/);
+  }
+  await el('#reset').click();
   assert.match(await el('#name').innerText(),/\d{12} UTC · alpha/);
   assert.match(await el('.bar').innerText(),/1\.7\.0 alpha/);
   await cli(4);await cli(7);
@@ -531,6 +601,9 @@ async function check(browser){
   assert.match(await el('#name').innerText(),/Страница подключения/);
   const cliItems=()=>el('#items').innerText();
   const cliHint=()=>el('#hint').innerText();
+  const preview=()=>el('#preview').evaluate(a=>a.href);
+  const legacy=await preview();
+  assert.equal(new URL(legacy).hash.includes('openAz'),false);
   assert.doesNotMatch(await cliItems(),/Приложения|Добавить AWG в подписку INCY|Изменить подключения|Ключи роутеров/);
   assert.match(await cliItems(),/Синхронизировать с карточкой/);
   await cli(2);
@@ -579,7 +652,8 @@ async function check(browser){
   assert.doesNotMatch(await cliItems(),/Синхронизировать с карточкой/);
   assert.doesNotMatch(await cliHint(),/Ноутбук/);
   assert.match(await cliHint(),/Роутер · AWG/);
-  await key('ArrowDown');await shot('#terminal','console');
+  const synced=await preview();
+  await shot('#terminal','console');
   await cli(2);
   assert.match(await cliHint(),/Прежняя ссылка.*перестанут работать/);
   await key('Enter');
@@ -606,8 +680,10 @@ async function check(browser){
   await cli(3);await cli(1);
   assert.doesNotMatch(await cliHint(),/Полный VPN|полный VPN/);
   assert.match(await cliHint(),/Роутер · AWG/);
+  const reduced=await preview();
   await cli(3);await approveCli();
   assert.match(await cliHint(),/Ссылка отозвана/);
+  assert.equal(await el('#preview').getAttribute('href'),null);
   await cli(3);await cli(1);
   assert.match(await cliItems(),/Создать страницу/);
   assert.doesNotMatch(await cliItems(),/Заменить ссылку|Синхронизировать/);
@@ -626,6 +702,36 @@ async function check(browser){
     return;
   }
   await page.setViewportSize({width:414,height:1800});
+  for(const url of [legacy,synced,reduced]){
+    await page.goto('about:blank');await page.goto(url);
+    assert.match(await el('#sampleScope').innerText(),/Анны/);
+    const profiles=await el('#bundle option').allTextContents();
+    assert(profiles.some(s=>s.includes('AmneziaWG 3.1')));
+    assert.equal(profiles.some(s=>s.includes('OpenVPN · AntiZapret')),url!==legacy);
+    assert.equal(profiles.some(s=>s.includes('OpenVPN · Полный VPN')),url===synced);
+    assert.equal(await el('#device option[value=router]').count(),Number(url!==legacy));
+    assert.match(await el('#balance').innerText(),url===reduced?/74,5 ГБ/:/62 ГБ/);
+    if(url===legacy)continue;
+    await el('#device').selectOption('router');
+    assert.doesNotMatch(await el('#routerProfiles').innerText(),/Роутер · AWG 2.0/);
+    await el('#firmware').selectOption('1');
+    assert.match(await el('#routerProfiles').innerText(),/Роутер · AWG 2.0/);
+  }
+  await page.goto('about:blank');
+  await go('connect','#vless=0&az=0&vpn=0&openAz=1&used=0&quota=12.5');
+  assert(await el('#bundle').isHidden());
+  assert.equal(await el('#nativeTitle').innerText(),'OpenVPN · AntiZapret');
+  assert.equal(await el('#nativeFiles a').innerText(),'Скачать .ovpn');
+  assert.doesNotMatch(await el('main').innerText(),/VLESS|AmneziaWG|Полный VPN/);
+  assert.match(await el('#balance').innerText(),/12,5 ГБ/);
+  await page.goto('about:blank');
+  await go('connect','#vless=0&routerKey=1&quota=10&used=38&throttle=2');
+  assert.match(await el('#quotaNotice').innerText(),/Квота исчерпана · до 2 Мбит\/с/);
+  assert(await el('#platformRow').isHidden());
+  await el('#firmware').selectOption('1');
+  assert.match(await el('#routerProfiles').innerText(),/Роутер · AWG 2.0/);
+  assert.doesNotMatch(await el('main').innerText(),/VLESS|Полный VPN/);
+  await page.goto('about:blank');
   await go('connect');
   await page.evaluate(()=>localStorage.removeItem('az-demo-privacy'));
   await page.reload();

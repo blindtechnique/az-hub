@@ -28,6 +28,7 @@ STATS_MODULES = (
 DOCTOR_MODULES = (
     "awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
 )
+BASE_UPDATE_MODULES = ("az_list_guard.py", "az_dns_guard.py", "az_base_update.py", "az_warp.py")
 MT_DELIVERY_MODULES = (
     "az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
     "az_mt_docker.py",
@@ -299,6 +300,12 @@ def upgrade(base: Path, *, undo=None):
 def _state_consumers(directory: Path, base: Path) -> list[Path]:
     """Include new dependencies of existing helpers on pre-state-layout hosts."""
     required = ["az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py"]
+    # A CLI-only host never runs the second deployment pass for bot workers.
+    # Publish both embedded guards before the updater and the console entry point.
+    if any((base / name).is_file() for name in ("az_base_update.py", "az_console_protocols.py", "az_bot_settings.py")):
+        required.extend(BASE_UPDATE_MODULES)
+    if any((base / name).is_file() for name in ("bot_upgrade.py", "parallel31.py")):
+        required.append("az_install_manifest.py")
     proxy = any((base / name).is_file() for name in (
         "az_console_components.py", "az_console_card.py", "az_bot_reader.py",
         "az_bot_components.py", "az_schedule.py", "az_mtproxyl.py",
@@ -315,12 +322,14 @@ def _state_consumers(directory: Path, base: Path) -> list[Path]:
         required.extend(STATS_MODULES)
     if (base / "awg-doctor.sh").is_file():
         required.extend(DOCTOR_MODULES)
-    # Missing required sources must fail the transfer before publishing a new
-    # entry point. The caller rolls back any helpers already written.
-    return [directory / name for name in required] + [
+    sources = [directory / name for name in required] + [
         path for path in sorted(directory.iterdir())
         if path.suffix in (".py", ".sh") and path.name not in required and (base / path.name).is_file()
     ]
+    for src in sources:
+        if src.is_symlink() or not src.is_file() or not src.stat().st_size:
+            raise ValueError(f"Неполный комплект обновления AZ Hub — {src.name}")
+    return sources
 
 
 def deploy(branch: str = "") -> None:
@@ -343,12 +352,14 @@ def deploy(branch: str = "") -> None:
             branch = source.read_text().strip()
     if branch not in ("alpha", "main"):
         branch = "main"
+    # Check the checkout before stopping writers or changing the state layout.
+    consumers = _state_consumers(repo / "overlay/bin", base)
     running = _active({bot.name})
     with ExitStack() as stack:
         with upgrade(base, undo=stack):
             # Also handle --install-bot on an older layer. Switch all previously
             # installed state consumers, without installing optional components.
-            for src in _state_consumers(repo / "overlay/bin", base):
+            for src in consumers:
                 dst = base / src.name
                 content = src.read_bytes()
                 if not dst.is_file() or dst.read_bytes() != content:

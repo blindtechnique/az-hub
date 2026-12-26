@@ -36,11 +36,11 @@ fixture = r"""
  const demoKeys=new Map()
  const page=(()=>{
  const input=new URLSearchParams(location.hash.slice(1))
- const num=(key,lo,hi,d)=>{const v=Number(input.get(key));return Number.isInteger(v)&&v>=lo&&v<=hi?v:d}
- const vpn=input.get('vpn')!=='0',az=!vpn||input.get('az')!=='0'
+ const num=(key,lo,hi,d)=>{const raw=input.get(key),v=Number(raw);return raw&&Number.isFinite(v)&&v>=lo&&v<=hi?v:d}
+ const vpn=input.get('vpn')!=='0',az=input.get('az')!=='0'
  const base='https://demo.invalid/az-hub/'
  const choices=[],combined=[],amneziaFiles={},amneziaKeys=[],files={}
- const apps=new Set((input.get('apps')||'happ,v2rayng,singbox,amnezia,files').split(','))
+ const apps=new Set((input.get('apps')??'happ,v2rayng,singbox,amnezia,files').split(','))
  const ticket=n=>n.toString(16).padStart(64,'0')
  let id=100
  for(const [app,kind,scope,group] of /*@CATALOGUE@*/){
@@ -67,15 +67,16 @@ fixture = r"""
    }
    if(apps.has(app))combined.push([app,kind,scope,url,downloads])
  }
- // The bot passes a snapshot of the granted modes, never a secret or a real URL.
+ // The bot and console pass a snapshot of the granted modes, never a secret or a real URL.
  // An unqualified visit to connect.html shows the full sample catalogue.
  const catalogue=!input.has('vless')
+ document.querySelector('#sampleScope').textContent=catalogue?'Пример со всеми подключениями.':'Права Анны на момент открытия страницы.'
  const awg31=input.get('awg31')||''
  // Old snapshots used limited (key only) or full (all three grants).
  // New snapshots list only the representations actually available by this URL.
  const grants=new Set(catalogue||awg31==='full'?['amnezia','awg','incy']:
    awg31==='limited'?['amnezia']:awg31.split(',').filter(id=>['amnezia','awg','incy'].includes(id)))
- const vless=input.get('vless')!=='0'||(!grants.size&&input.get('mt')!=='1')
+ const vless=input.get('vless')!=='0'&&(az||vpn)&&(choices.length||combined.length||amneziaKeys.length)
  const bundles=vless?[{label:'VLESS',choices,combined,files,amneziaFiles,amneziaKeys}]:[]
  // Mirror the production grants. Router files need their own download tokens.
  const standard={mikrotik:ticket(2),'mikrotik-routes':ticket(3),openwrt:ticket(4),tplink:ticket(5)}
@@ -103,13 +104,15 @@ fixture = r"""
        if(!bundle.file&&preset)bundle.variants[preset]=key
      }
  }
- if(az&&catalogue){
-   bundles.push({label:'WireGuard · AntiZapret',format:'wg',routerWG:'wg',keenetic:ticket(1),
+ if(az&&catalogue)bundles.push({label:'WireGuard · AntiZapret',format:'wg',routerWG:'wg',keenetic:ticket(1),
      routers:standard,mode:'az',file:base+'wireguard.conf'})
+ if(!catalogue&&input.get('routerKey')==='1'&&input.get('router')!=='0')
+   bundles.push({label:'Роутер · AWG 2.0 · AntiZapret',format:'keenetic',mode:'az',
+     routerWG:'2.0',keenetic:ticket(35),routers:{openwrt:ticket(36)}})
+ if(catalogue?az:input.get('openAz')==='1')
    bundles.push({label:'OpenVPN · AntiZapret',format:'ovpn',keenetic:ticket(6),mode:'az',
      routers:{mikrotik:ticket(7),openwrt:ticket(8),tplink:ticket(9)},file:base+'sample.ovpn'})
- }
- if(vpn&&catalogue)bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
+ if(catalogue?vpn:input.get('openVpn')==='1')bundles.push({label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',
     routers:{mikrotik:ticket(30),openwrt:ticket(31),tplink:ticket(32)},file:base+'full.ovpn'})
  if(input.get('router')==='0')for(const bundle of bundles){
    delete bundle.routerWG
@@ -120,8 +123,9 @@ fixture = r"""
  return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
   mtproxy:input.size&&input.get('mt')!=='1'?null:{name:'Anna',only:!bundles.length,link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
-  account:{limit:input.get('quota')==='0'?0:num('quota',38,10000,100)*1024**3,used:38*1024**3,
-    until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*num('days',1,36500,30)}}
+  account:{limit:Math.floor(num('quota',0,2**23-1,100)*1024**3),used:Math.floor(num('used',0,38,38)*1024**3),
+    throttle:num('throttle',0,10000,0),
+    until:input.get('days')==='0'?0:Math.floor(Date.now()/1000)+86400*Math.floor(num('days',1,36500,30))}}
  })()
  const notice=document.querySelector('#demoNotice')
  let timer
@@ -141,7 +145,7 @@ fixture = r"""
 """
 banner = """<aside class="sample"><div><a href="index.html">← AZ Hub</a>
 <a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.7.0 alpha</b></div>
-Ссылки, ключи и QR учебные. Файлы и приложения не открываются.</aside>
+<span id="sampleScope"></span> Ссылки, ключи и QR учебные. Файлы и приложения не открываются.</aside>
 <div id="demoNotice" role="status" hidden></div>
 <main>"""
 css = """

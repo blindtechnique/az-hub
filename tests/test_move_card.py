@@ -11,6 +11,7 @@ sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "overlay/bin")]
 import awg_stats
 import az_clients as hub
 import az_move as agent
+import az_mt_store as mt
 from move_protocol import transfer
 import test_move_vless as fixture
 
@@ -96,6 +97,37 @@ class CardMove(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call(tx)
         self.only(self.a, self.b)
+
+    def test_proxy_binding_is_local_to_each_node(self):
+        def bind(root, client):
+            path = root / mt.BINDINGS
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"alice": dict(client=client, identity="c"*64,
+                                                      owned=False, id="a"*16)}))
+            path.chmod(0o600)
+        plan = self.call()
+        for node in (self.a, self.b):
+            bind(node, self.client)
+            with self.assertRaisesRegex(agent.Conflict, "MTProxyL"):
+                self.call(plan["confirm"])
+            self.assertFalse(agent.journal_path(self.a).exists())
+            bind(node, self.keep["client_id"])
+            self.only(self.a, self.b)
+        self.call(plan["confirm"])
+        self.only(self.b, self.a)
+
+    def test_move_waits_for_unfinished_proxy_change_on_either_node(self):
+        plan = self.call()
+        for node in (self.a, self.b):
+            pending = node / mt.PENDING
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_bytes(b"partial")
+            with self.assertRaisesRegex(agent.Conflict, "MTProxyL"):
+                self.call(plan["confirm"])
+            self.assertFalse(agent.journal_path(self.a).exists())
+            self.assertEqual(pending.read_bytes(), b"partial")
+            pending.unlink()
+            self.only(self.a, self.b)
 
     def test_source_stage_disconnect(self):
         self.recover("prepare")

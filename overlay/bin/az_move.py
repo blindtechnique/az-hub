@@ -27,6 +27,7 @@ import az_move_telegram as telegram
 import az_move_wg as wg
 import az_move_traffic as traffic
 import az_move_vless as vless
+import az_mt_store as mt
 import az_quota
 import az_share
 from move_protocol import IDLE, digest
@@ -112,8 +113,18 @@ def page_base(root: Path, group: Record) -> str:
     return az_share.settings(root, bool(grant.get("standalone")))[0]
 
 
+def check_local_proxy(root: Path, client: str) -> None:
+    # The transport does not migrate Telemt credentials or policy. A binding on
+    # the receiver would become active again when the same client UUID appears.
+    require(not os.path.lexists(root / mt.PENDING), "Сначала завершите операцию MTProxyL")
+    rows = mt.bindings(mt.read(root, mt.BINDINGS))
+    require(all(row["client"] != client for row in rows.values()),
+            "Карточка связана с MTProxyL. Проверьте доступ и отвяжите прокси перед переносом")
+
+
 def selection(root: Path, client: str) -> tuple[str, Record, list[str]]:
     az_identity.checked(client)
+    check_local_proxy(root, client)
     groups = hub.load(root / hub.STORE)
     inventory = hub.inspect(root)
     require(not inventory["issues"], "Проверьте инвентаризацию клиентов")
@@ -244,6 +255,7 @@ def page_tokens(group: Record) -> set[str]:
 
 def validate_target(root: Path, payload: Record, retry: bool) -> None:
     key, group, names = payload["key"], payload["group"], payload["names"]
+    check_local_proxy(root, group["client_id"])
     groups = hub.load(root / hub.STORE)
     inventory = hub.inspect(root)
     require(not inventory["issues"], "Проверьте инвентаризацию назначения")
@@ -334,6 +346,7 @@ def verify_withdrawn(root: Path, p: Record, *, received: bool = False) -> None:
 
 def withdraw(root: Path, data: Record) -> None:
     p = data["payload"]
+    check_local_proxy(root, data["route"]["client"])
     users = p["vless"]["users"]
     if vless.export(root, p["names"]):
         # A previous controller may have disconnected after prepare. A fresh
@@ -413,6 +426,7 @@ def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Rec
     if op == "reserve":
         require(phase in IDLE and node == route["destination"] and node != route["source"])
         az_identity.checked(route["client"])
+        check_local_proxy(root, route["client"])
         rows = message["rows"]
         require(rows and all(g["client_id"] != route["client"] and set(g["refs"]).isdisjoint(
             r["ref"] for r in rows) for g in hub.load(root / hub.STORE).values()))
@@ -451,7 +465,7 @@ def serve() -> None:
                     maintenance()
                     result = request(LIVE, **json.loads(line))
                 reply = dict(ok=True, result=result)
-            except (Conflict, ovpn.Gate) as exc:
+            except (Conflict, ovpn.Gate, telegram.OpenConversation) as exc:
                 reply = dict(ok=False, error=str(exc))
             except Exception as exc:
                 reply = dict(ok=False, error=f"Перенос остановлен ({type(exc).__name__}). Проверьте состояние обеих ВМ")

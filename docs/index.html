@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AZ Hub 1.5.1 · Управление VPN на AntiZapret и демо 1.7.0 alpha</title>
 <link rel="icon" href="assets/az-hub.svg">
-<meta name="description" content="Управляйте OpenVPN, WireGuard, AmneziaWG и VLESS на своём сервере AntiZapret через Telegram и SSH. Попробуйте заявки клиентов и подписку INCY в демо 1.7.0 alpha.">
+<meta name="description" content="Управляйте VPN-клиентами на своём сервере AntiZapret из Telegram и по SSH. В демо AZ Hub 1.7.0 alpha попробуйте заявки, общую подписку INCY и выдачу прокси для Telegram.">
 <style>
 :root{color-scheme:light dark;--bg:#fafbf8;--card:white;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9;--cta:#daf8ae;--night:#0d2525}
 *{box-sizing:border-box}
@@ -50,7 +50,7 @@ details,.tile{border:1px solid var(--line);border-radius:18px;background:var(--c
 details{margin-top:12px}
 .inside{padding:0 24px 20px}
 .intro{max-width:80ch;text-wrap:pretty}
-.intro a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.intro a,.example-note a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
 .intro+.intro{margin-top:12px}
 .intro+.grid{margin-top:24px}
 .inside p,.intro,.tile p,footer{color:var(--soft)}
@@ -109,8 +109,8 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <figure>
 <div class="stage">
 <a href="connect.html"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 62 ГБ" src="assets/connect.png"></a>
-<a hidden href="demo.html"><img alt="Открыть пример карточки клиента в боте" src="assets/bot.png"></a>
-<a hidden href="console.html"><img alt="Открыть консоль с правами страницы подключения и подпиской INCY" src="assets/console.png"></a>
+<a hidden href="demo.html"><img alt="Открыть карточку Anna с нижними кнопками владельца в боте" src="assets/bot.png"></a>
+<a hidden href="console.html"><img alt="Открыть консоль с подключениями Анны по действующей ссылке" src="assets/console.png"></a>
 </div>
 <div class="switch" hidden role="group" aria-label="Примеры интерфейса">
 <button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
@@ -122,20 +122,21 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <section id="examples">
 <p class="kicker">Демо 1.7.0 alpha · без установки</p>
 <h2>Как это работает у Анны</h2>
-<p class="intro">У Анны два устройства и одна квота. В карточке <strong>Anna</strong> осталось 62 ГБ из 100. Запросите ещё 5 ГБ от имени Анны, проверьте права ссылки в консоли и посмотрите, как добавить оба протокола в одну подписку.</p>
+<p class="intro">У Анны два устройства. Из общих 100 ГБ осталось 62. Попробуйте увеличить квоту по её заявке или изменить набор подключений по уже выданной ссылке.</p>
 <div class="grid examples">
-<a class="tile" href="demo.html"><small>01 / Telegram</small><h3>Заявка на 5 ГБ</h3><p>В чате клиента откройте /my → Anna → «Заявки». Запросите увеличение квоты. В чате владельца откройте /start → «Заявки» и проверьте расчёт.</p><span>Открыть оба чата →</span></a>
-<a class="tile" href="console.html"><small>02 / Консоль</small><h3>Права прежней ссылки</h3><p>Откройте «Клиенты» → Anna → «Приложения» → «Добавить AWG в подписку INCY». Проверьте, какие профили добавятся в подписку без выдачи файлов.</p><span>Открыть меню az-hub →</span></a>
-<a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Два протокола в INCY</h3><p>Откройте «Единая подписка INCY» для VLESS и AWG. Для отдельных ключей выберите AmneziaVPN. В разделе «Роутер» сравните файлы для разных прошивок.</p><span>Открыть страницу →</span></a>
+<a class="tile" href="demo.html"><small>01 / Telegram</small><h3>Заявка на 5 ГБ</h3><p>В /my откройте «Anna → Заявки» и запросите ещё 5 ГБ. В /start нажмите «Показать клавиатуру» и откройте «Заявки» нижней кнопкой. Проверьте расчёт перед ответом.</p><span>Открыть оба чата →</span></a>
+<a class="tile" href="console.html"><small>02 / Консоль</small><h3>Права прежней ссылки</h3><p>Откройте «Клиенты → Anna → Выдать доступ → Страница подключения». Сравните права до и после синхронизации с карточкой. Адрес ссылки сохранится.</p><span>Открыть меню az-hub →</span></a>
+<a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Два протокола в INCY</h3><p>Посмотрите, как добавить VLESS и AWG одной подпиской. Для отдельных ключей выберите AmneziaVPN. В разделе «Роутер» сравните файлы для разных прошивок.</p><span>Открыть страницу →</span></a>
 </div>
-<p class="example-note"><strong>Прокси для Telegram.</strong> На демосервере MTProxyL уже работает в Docker. В карточке Anna откройте «MTProxyL», чтобы выдать ссылку и привязать паузу прокси к сроку карточки. В «Компоненты → MTProxyL» можно включить Selfmask с действующей заглушкой AZ Hub или вернуть прежний домен. Прокси устанавливает владелец сервера.</p>
-<p class="example-note">В каждом демо своя копия данных. Ссылка из демо бота открывает страницу с выбранными правами. Реальных ключей нет, сервер и Telegram не используются.</p>
+<p class="example-note"><strong>Прокси для Telegram.</strong> В примере владелец уже установил MTProxyL в Docker. Откройте «MTProxyL» в карточке Anna, чтобы выдать прокси и связать его с правилами карточки. В «Компоненты → MTProxyL» можно проверить домен перед включением Selfmask.</p>
+<p class="example-note"><strong>Обновление AntiZapret.</strong> Сравните «Компоненты → AntiZapret» для <a href="console.html">базы от AZ Hub</a> и <a href="console.html?base=adopt">базы, принятой под управление</a>. Переключатель переподключения WARP есть только в первом случае.</p>
+<p class="example-note">Бот и консоль работают независимо. Кнопка «Открыть страницу Анны» показывает права на момент перехода. В отдельном демо страницы доступны все примеры. Данные вымышлены, подключение к серверу и Telegram не требуется.</p>
 </section>
 <section id="start">
 <p class="kicker">Стабильный канал · main</p>
 <h2>С чего начинаете?</h2>
 <p class="intro">Проверьте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md#системные-требования">системные требования</a> и <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md#ограничения-vless">ограничения VLESS</a>. Войдите на сервер по SSH от root. Если AZ Hub уже установлен, откройте <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md">инструкцию обновления</a>.</p>
-<p class="intro">Команды ниже устанавливают стабильную версию. Клиентское меню Telegram и общая подписка INCY из демо пока доступны только в alpha. Перед тестированием сохраните бэкап вне VPS. После переноса данных вернуться к 1.5.1 простой сменой канала нельзя.</p>
+<p class="intro">Команды на этой странице устанавливают стабильную ветку main. Возможности 1.7.0 доступны в alpha. Перед проверкой на отдельном стенде сохраните оба архива и инструкцию вне VPS. После переноса данных вернуться к 1.5.1 простой сменой канала нельзя.</p>
 <details open>
 <summary>AntiZapret уже установлен</summary>
 <div class="inside"><p>Если портами пользуются другие службы, сначала <a href="https://github.com/blindtechnique/az-hub/blob/main/docs/coexistence.md">проверьте совместимость</a>. Сохраните резервную копию вне VPS. Запустите мастер и выберите нужные компоненты.</p>

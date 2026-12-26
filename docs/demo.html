@@ -69,6 +69,18 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 .chat .note{margin:10px 0}
 .chat{min-width:0}
 .row button{overflow-wrap:anywhere}
+.reply-panel{padding:9px 12px 12px;background:#1d3343;border-top:1px solid #426075}
+.reply-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;color:#c4dce9}
+.reply-toolbar button{min-height:36px;border-radius:20px;padding:5px 13px;color:#a6f2de;background:#284b5b}
+.reply-toolbar button:hover{background:#386279}
+.reply-panel .row button{background:#2c475b;border-color:#58758b66}
+.reply-panel .row button:hover{background:#42647b}
+#keyboardStatus{font-size:13px;color:#b1edda}
+#keyboardStatus:not(:empty){padding:6px 0}
+#findClient{display:flex;gap:6px;margin-top:8px}
+#findClient input{min-width:0;flex:1;background:#1c3446;color:#fff;border:1px solid #668398;border-radius:9px;font:inherit;padding:9px}
+#findClient input::placeholder{color:#bfd2e1}
+#findClient button{min-height:44px;background:#99f5dc;color:#132a29;border-radius:9px;padding:7px 12px}
 @media(max-width:720px){.related{margin-bottom:4px}#sampleNote{margin:4px 0 12px}}
 </style>
 </head>
@@ -78,7 +90,7 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 <section>
 <div class="kicker">Telegram · AZ Hub 1.7.0 alpha</div>
 <h1>Клиент и администратор</h1>
-<p>В <strong>/my → Anna</strong> задайте вопрос администратору или запросите ещё 5 ГБ. Переключитесь в <strong>/start → Заявки</strong>, чтобы ответить Анне или проверить новую квоту.</p>
+<p>В <strong>/my → Anna</strong> запросите ещё 5 ГБ или напишите администратору. В <strong>/start → Заявки</strong> проверьте новую квоту или ответьте Анне.</p>
 <nav aria-label="Сценарии">
 <button data-go="home"><b>01</b><span>Карточка<small>Профили, устройства и расход трафика</small></span></button>
 <button data-go="term"><b>02</b><span>Срок и квота<small>Продлите доступ или добавьте 10 ГБ</small></span></button>
@@ -96,10 +108,17 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 <div class="phone">
 <div class="bar"><div class="person"><img src="assets/az-hub.svg" alt="" width="40" height="40"><strong>AZ Hub<small id="account">бот</small></strong></div><span>ДЕМО</span></div>
 <div id="screen"><noscript>Включите JavaScript для работы интерактивного примера.</noscript></div>
+<div class="reply-panel">
+<div class="reply-toolbar"><button id="keyboard" aria-controls="shortcuts" aria-pressed="false">/keyboard</button><span>Нижние кнопки</span></div>
+<div id="keyboardStatus" role="status"></div>
+<div id="shortcuts" role="group" aria-label="Нижняя клавиатура" hidden></div>
+</div>
 </div>
 <p id="guide" class="note" role="status"></p>
+<p class="note" id="baseNote" hidden></p>
 </section>
 </main>
+<script src="assets/demo-base.js"></script>
 <script>
 const screenEl=document.querySelector('#screen');
 const vlApps={happ:'Happ и INCY',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN',files:'Скачивание JSON'};
@@ -108,9 +127,39 @@ let appDraft,routerDraft;
 const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
   routers:true,linked:false,awg:true,awgApps:['amnezia'],issued:['amnezia'],revoked:false,serial:1,period:0,critical:true,
   portal:true,intake:false,access:'legacy',proxy:false,proxyPolicy:false,proxyPaused:false,
+  keyboard:{owner:false,anna:false},base:createDemoBase(),
   requests:[],tickets:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
 let state=initial();
+function setupKeyboard(personal){
+  const key=personal?'anna':'owner';
+  const keys=document.querySelector('#shortcuts'),toggle=document.querySelector('#keyboard');
+  const status=document.querySelector('#keyboardStatus');
+  const rows=personal?[[['👤 Мой доступ','mine'],['💬 Поддержка','myHelp']]]:
+    [[['👥 Клиенты','list'],...(state.portal?[['📨 Заявки','inbox']]:[])],[['🏠 Главное меню','main']]];
+  function display(show,manual=false){
+    state.keyboard[key]=show;
+    toggle.setAttribute('aria-pressed',String(show));
+    keys.hidden=!show;
+    keys.replaceChildren();
+    status.textContent=manual?(show?'⌨️ Быстрые переходы. Скрыть — /keyboard':'⌨️ Клавиатура скрыта. Показать — /keyboard'):'';
+    if(!show)return;
+    for(const entries of rows){
+      const line=document.createElement('div');
+      line.className='row';
+      for(const [label,target] of entries){
+        const el=document.createElement('button');
+        el.textContent=label;
+        el.onclick=()=>render(target);
+        line.append(el);
+      }
+      keys.append(line);
+    }
+  }
+  display(state.keyboard[key]);
+  toggle.onclick=()=>display(!state.keyboard[key],true);
+  return ()=>display(true,true);
+}
 const modes={az:'AntiZapret',vpn:'Полный VPN'};
 const utc=stamp=>new Date(stamp).toLocaleString('ru-RU',
   {timeZone:'UTC',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}).replace(',','');
@@ -183,8 +232,12 @@ function syncPageLink(personal){
   if(personal&&!pageInMenu())document.querySelector('#sampleNote').textContent='В /my страница пока недоступна.';
   return {link,shared,awg,hasPage,selectedMode};
 }
-function render(page='home',announce=true,fromRequest=null){
+function render(page='home',announce=true,fromRequest=null,query=''){
   const personal=page.startsWith('my')||page==='mine';
+  const showKeyboard=setupKeyboard(personal);
+  const base=state.base,baseNote=document.querySelector('#baseNote');
+  baseNote.hidden=!['stock','updates','basePlan','baseStatus','baseStarted','lists','updateLists','warp'].includes(page);
+  baseNote.textContent=base.origin;
   const {link,shared,awg,hasPage,selectedMode}=syncPageLink(personal);
   const incyVless=shared.length&&state.apps.includes('happ');
   const published=awg?awgGrants():[],incy=published.includes('incy');
@@ -403,27 +456,97 @@ function render(page='home',announce=true,fromRequest=null){
       row(go('⚙️ Дополнительно','extra'));
       row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
       break;
-    case 'list':
-      text='👥 <b>Клиенты</b> · 1';
-      row(button('➕ Создать'),button('🔍 Найти'));
-      row(go((online()?'🟢 ':'')+'Anna','home'));back('main');break;
+    case 'list':{
+      const found='anna анна'.includes(query.toLowerCase());
+      text='👥 <b>Клиенты</b> · '+Number(found)+(query?'\nРезультаты поиска':'');
+      row(button('➕ Создать'),go('🔍 Найти','search'));
+      if(found)row(go((online()?'🟢 ':'')+'Anna','home'));
+      else text+='\nНет подходящих записей.';
+      if(query)row(go('Все клиенты','list'));
+      back('main');break;
+    }
+    case 'search':{
+      back('list');
+      draw('Введите часть имени или описания.',rows,announce);
+      const form=document.createElement('form');
+      form.id='findClient';
+      form.innerHTML='<input aria-label="Имя или описание" autocomplete="off" maxlength="100" placeholder="Например, Anna"><button>Найти</button>';
+      const field=form.querySelector('input');
+      form.onsubmit=event=>{event.preventDefault();render('list',true,null,field.value.trim())};
+      field.onkeydown=event=>{if(event.key==='Escape')render('list')};
+      screenEl.querySelector('article').after(form);
+      field.focus();
+      guide.textContent='В демо одна карточка. Попробуйте найти Anna или вернитесь назад без поиска.';
+      return;
+    }
     case 'main':
       text='🔐 <b>AZ Hub</b> · demo.invalid\nГлавное меню';
       row(go('👥 Клиенты','list'));
       if(state.portal)row(go('📨 Заявки','inbox'));
       row(button('ℹ️ Информация'),button('🩺 Диагностика'));
       row(go('🧩 Компоненты','components'));
-      row(button('🔄 Обновление'),go('🔔 Уведомления','alerts'));
-      row(button('💾 Бэкап'),button('♻️ Восстановить'));break;
+      row(go('🔄 Обновление','updates'),go('🔔 Уведомления','alerts'));
+      row(button('💾 Бэкап'),button('♻️ Восстановить'));
+      row(button('⌨️ Показать клавиатуру',showKeyboard));break;
     case 'components':
       text='🧩 <b>Компоненты</b>\nШтатные протоколы · WireGuard / AmneziaWG 1.5, OpenVPN\nВсе компоненты установлены.';
-      for(const name of ['⚙️ AntiZapret','🔒 OpenVPN','🛡 AmneziaWG 2.0','🛡 AmneziaWG 3.1','🔐 VLESS'])row(button(name));
+      row(go('⚙️ AntiZapret','stock'));
+      for(const name of ['🔒 OpenVPN','🛡 AmneziaWG 2.0','🛡 AmneziaWG 3.1','🔐 VLESS'])row(button(name));
       row(go('✈️ MTProxyL','proxyStatus'));
       for(const name of ['🌐 Страница подключения','🏠 Заглушка'])row(button(name));
       row(go('👤 Клиентское меню','portal'));
       row(button('📋 Результат установки'));back('main');break;
+    case 'stock':
+      text='⚙️ <b>Настройки AntiZapret</b>\nЧтобы применить изменения, выберите «📋 Обновить списки».';
+      for(const name of ['include-hosts (в туннель)','exclude-hosts (мимо туннеля)','include-ips (IP в туннель)','Домены через WARP','Исключения из WARP'])row(button('📝 '+name));
+      if(base.installed){
+        text+='\nЗащита загрузки списков включена.';
+        if(base.reconnect)text+='\nПри пересборке WARP переподключится. Возможен короткий перерыв связи.';
+        row(go('🔄 Переподключение WARP · '+base.mode,'warp'));
+      }
+      row(go('📋 Обновить списки','lists'));back('components');break;
+    case 'warp':{
+      if(!base.installed)return render('stock');
+      const next=!base.reconnect,verb=next?'Включить':'Выключить',until=Date.now()+120000;
+      text='<b>'+verb+' переподключение WARP?</b>\n'+(next?
+        'После обновления списков все туннели WARP переподключатся. Возможен короткий перерыв связи.':
+        'После обновления списков туннели WARP останутся подключёнными.')+
+        '\n\nДействует со следующей пересборки, в том числе ночной. Сейчас связь не изменится.';
+      row(button(verb,()=>{
+        const valid=Date.now()<until&&next!==base.reconnect;
+        if(valid)base.reconnect=next;
+        draw(valid?'✅ Переподключение WARP при пересборке '+(next?'включено':'выключено')+'. Текущие соединения сохранены.':
+          'Изменение не подтверждено. Заново откройте настройки AntiZapret.',[[go('⬅️ Назад','stock')]],true);
+      }));
+      back('stock');break;
+    }
+    case 'lists':
+    case 'updateLists':
+      text='✅ Списки обновлены.';
+      guide.textContent='Демо имитирует успешную пересборку. Код AntiZapret и версия AZ Hub остались прежними.';
+      back(page==='lists'?'stock':'updates');break;
+    case 'updates':
+      text='🔄 <b>Обновление AZ Hub</b>\nКанал обновлений · alpha\nБаза AntiZapret обновляется отдельно.';
+      for(const name of ['🔎 Проверить обновления','⚙️ Канал обновлений · alpha','🔔 Релизы main · уведомления включены','📋 Результат обновления'])row(button(name));
+      row(go('🔄 Обновление AntiZapret','basePlan'));
+      row(button('🔎 Проверить код AntiZapret'));
+      row(go('📋 Обновить списки АнтиЗапрета','updateLists'));back('main');break;
+    case 'basePlan':{
+      text=base.plan().join('\n');
+      const until=Date.now()+120000;
+      if(!base.updated)row(button('Подтвердить обновление с копией',()=>{
+        if(Date.now()>=until||base.updated)return draw('План устарел. Откройте его заново.',[[go('⬅️ Назад','basePlan')]],true);
+        base.updated=true;render('baseStarted');
+      }));
+      row(go('Результат AntiZapret','baseStatus'));back('updates');break;
+    }
+    case 'baseStarted':
+    case 'baseStatus':
+      text=page==='baseStarted'?'Обновление AntiZapret запущено.':base.result;
+      row(go('Результат AntiZapret','baseStatus'));back('basePlan');break;
     case 'proxyStatus':
       text='✈️ <b>MTProxyL</b>\n\nПодключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · '+(state.selfmask?'включён':'выключен')+'\n\nУстановкой и обслуживанием прокси занимается владелец сервера.';
+      text+='\nZapret2 · служба активна\nSYN-лимитер · служба активна';
       row(go('🌐 Selfmask · заглушка AZ Hub','proxySwitch'));
       row(go('🔄 Обновить статус','proxyStatus'));back('components');break;
     case 'proxySwitch':{
@@ -512,7 +635,8 @@ function render(page='home',announce=true,fromRequest=null){
       row(option('Разрешить сброс HWID','hwidReset','telegram'));back('telegram');break;
     case 'mine':
       text='👤 <b>Мой доступ</b>\n\nВыберите карточку.';
-      row(go('Anna','myCard'));break;
+      row(go('Anna','myCard'));
+      row(button('⌨️ Показать клавиатуру',showKeyboard));break;
     case 'myCard':
       text='👤 <b>Anna</b>\n\n'+status()+'\n📅 '+duration()+'\n'+quota()+'\n🚦 '+speed()+'\n📱 Устройства · '+state.devices.size+'\n\n'+traffic;
       row(go('🔌 Протоколы','myProfiles'),go('📱 Устройства','myDevices'));
@@ -839,6 +963,7 @@ function render(page='home',announce=true,fromRequest=null){
   draw(text,rows,announce);
 }
 function draw(text,rows,announce){
+  document.querySelector('#keyboardStatus').textContent='';
   const article=document.createElement('article');
   article.tabIndex=-1;
   article.innerHTML=text;

@@ -2,7 +2,7 @@
 
 [Краткое руководство](../docs/clients.md) · [Полный справочник](../docs/clients-reference.md)
 
-В 1.6.0 (alpha) доступны [клиентское меню и заявки](../docs/client-menu.md), [INCY и AmneziaVPN](../docs/clients.md#incy-и-amneziavpn).
+В 1.7.0 (alpha) доступны [клиентское меню и заявки](../docs/client-menu.md), [INCY и AmneziaVPN](../docs/clients.md#incy-и-amneziavpn).
 
 - <a id="доустановка-из-telegram"></a>[Доустановка из Telegram](../docs/clients-reference.md#доустановка-из-telegram)
 - <a id="карточка-клиента"></a>[Карточка клиента](../docs/clients-reference.md#карточка-клиента)

@@ -42,14 +42,18 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 #hint form{display:flex;gap:12px}
 #hint input{width:65%;border:1px solid #47777b;border-radius:6px;font:inherit;background:#13252f;color:white;padding:8px}
 #hint button{color:#93edcf}
+#preview:not([hidden]){display:inline-flex;align-items:center;padding:8px 14px;min-height:44px;background:#1a3b3c;color:#a6f6d8;border:1px solid #396862;border-radius:9px;font:600 15px/1.35 system-ui,sans-serif;text-decoration:none}
+#preview:hover{background:#234e4f}
+#baseNote{font-size:14px;margin:12px 0 0}
 </style>
 </head>
 <body>
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" alt="">AZ Hub</a><a href="demo.html">Бот</a><a href="connect.html">Подключение</a></header>
 <h1>Консоль az-hub</h1>
-<p>В «Компонентах» включите клиентское меню или откройте «Клиенты → Anna → Приложения» и подключите INCY. Выбирайте строки стрелками или нажатием. Серые пункты недоступны в демо. Все данные вымышлены, изменения остаются в этой вкладке.</p>
+<p>В «Клиенты → Anna → Приложения» добавьте AWG в подписку INCY. Затем откройте «Выдать доступ → Страница подключения» и посмотрите, что увидит Анна. Управляйте стрелками или нажатием. Серые пункты недоступны. Все данные вымышлены.</p>
 <main id="terminal" tabindex="-1">
-<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.7.0 alpha</strong></div>
+<div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.7.0 alpha</strong>
+<a id="preview" hidden target="_blank" rel="noopener noreferrer">Открыть страницу Анны ↗</a></div>
 <section>
 <div role="status"><h2 id="name">Главное меню</h2><div id="hint"></div></div>
 <div id="items"></div>
@@ -57,11 +61,13 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 </section>
 <footer><span><kbd>↑ ↓</kbd> Выбор</span><span><kbd>Enter</kbd> Открыть</span><span><kbd>←</kbd> Назад</span><span><kbd>0–9</kbd> Номер <strong id="digits"></strong></span></footer>
 </main>
+<p id="baseNote" hidden></p>
 <button id="reset">↺ Сбросить демо</button>
+<script src="assets/demo-base.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 let account,active,actions,back,digits;
-const version='202612211200 UTC · alpha';
+const version='202612241121 UTC · alpha';
 const presets=[5,10,20];
 const protocols=['Ноутбук · WireGuard / AWG 1.5 · AntiZapret','Роутер · AWG 2.0 · AntiZapret',
   'AWG 3.1 · AntiZapret','OpenVPN','VLESS'];
@@ -89,6 +95,10 @@ const quota=(q=account)=>q.quota?volume(q.used)+' из '+volume(q.quota)+' · о
   volume(Math.max(0,q.quota-q.used))+(q.slow?' · после исчерпания до '+q.slow+' Мбит/с':' · после исчерпания блокировка'):
   'без лимита'+(q.used?' · учтено '+volume(q.used):'');
 function show(title,hint,rows,parent,selected=1,exit='Назад'){
+  $('preview').hidden=true;
+  $('preview').removeAttribute('href');
+  $('baseNote').hidden=!title.includes('AntiZapret')&&!title.includes('WARP');
+  $('baseNote').textContent=account.base.origin;
   $('name').textContent='AZ Hub  /  '+title;
   $('hint').textContent=hint;
   $('items').classList.remove('matrix');
@@ -124,7 +134,7 @@ function home(selected=1){
     ['Информация о сервере',server],
     ['Диагностика',()=>info('Диагностика','Демонстрационные данные\n✓ Интерфейсы WG и AWG доступны\n✓ OpenVPN UDP работает\n✓ VLESS · проверка Fake IP пройдена',()=>home(3))],
     ['Компоненты',components],['Отчёты',reports],['Создать полный бэкап'],['Расписание копий на VPS'],
-    ['Удалить AZ Hub'],['Обновление и канал'],['Восстановить из архива'],['Telegram · администраторы и уведомления']
+    ['Удалить AZ Hub'],['Обновление и канал',updates],['Восстановить из архива'],['Telegram · администраторы и уведомления']
   ],()=>{show('Выход','Демонстрация завершена.',[],reset,0,'Запустить снова')},selected,'Выход');
 }
 function info(label,body,previous){show(label,body,[],previous,0)}
@@ -140,11 +150,51 @@ function confirmPlan(title,lines,commit,previous){
     commit();
   }]],previous,0,'Отмена');
 }
+function updates(selected=1){
+  show('Обновление AZ Hub',version,[
+    ['Проверить обновления'],['Выбрать канал'],['Результат обновления'],
+    ['Проверить код AntiZapret'],['Обновление AntiZapret',basePlan]
+  ],()=>home(9),selected);
+}
+function basePlan(){
+  const base=account.base,lines=base.plan();
+  const result=()=>info('Результат AntiZapret',base.result,basePlan);
+  const rows=[['Результат обновления',result]];
+  if(!base.updated)rows.push(['Установить с резервной копией',()=>confirmPlan('Обновить AntiZapret?',lines,()=>{
+    base.updated=true;
+    result();
+  },basePlan)]);
+  show('Обновление AntiZapret',lines.join('\n'),rows,()=>updates(5));
+}
+function stock(previous,note=''){
+  const base=account.base;
+  const hint=['WARP · AntiZapret — по спискам','WARP · полный VPN — по спискам'];
+  const rows=['Домены через туннель','Домены мимо туннеля','IP и сети через туннель',
+    'WARP · направлять домены через WARP','WARP · исключения для доменов'].map(name=>[name]);
+  const again=()=>stock(previous);
+  const refresh=['Штатный doall.sh скачает списки и применит правила.'];
+  if(base.reconnect)refresh.push('WARP переподключится. Возможен короткий перерыв связи.');
+  rows.push(['Параметры AntiZapret',()=>info('Параметры AntiZapret',hint.join('\n')+'\nMTU WARP · 1280',again)],
+    ['Обновить списки',()=>confirmPlan('Обновить списки',refresh,()=>stock(previous,'Списки обновлены.'),again)]);
+  if(base.installed){
+    hint.push('Защита загрузки списков включена.');
+    const next=!base.reconnect;
+    rows.push(['Переподключение WARP при пересборке · '+base.mode,()=>confirmPlan(
+      (next?'Включить':'Выключить')+' переподключение WARP',[
+        'Действует со следующей пересборки, в том числе ночной.',
+        next?'Все туннели WARP переподключатся. Возможен короткий перерыв связи.':'Туннели WARP останутся подключёнными.',
+        'Сейчас соединения не изменятся.'
+      ],()=>{base.reconnect=next;stock(previous,'Настройка сохранена. Текущие подключения не изменились.')},again)]);
+  }
+  if(note)hint.push(note);
+  show('AntiZapret',hint.join('\n'),rows,previous);
+}
 function components(selected=1,previous=()=>home(4)){
   // Inventory for this demo server with the isolated Telegram bot installed.
   const open=(i,menu)=>()=>menu(()=>components(i,previous));
   show('Компоненты','Выберите компонент для настройки или просмотра служб.',[
-    ...['AntiZapret','OpenVPN','WG / AWG 1.5','AWG 2.0','AWG 3.1'].map(name=>[name+' · работает']),
+    ['AntiZapret · работает',open(1,stock)],
+    ...['OpenVPN','WG / AWG 1.5','AWG 2.0','AWG 3.1'].map(name=>[name+' · работает']),
     ['VLESS · работает',open(6,vless)],
     ['MTProxyL',open(7,proxyStatus)],
     ['Страница подключения · включена'],['Заглушка · включена'],
@@ -155,7 +205,7 @@ function components(selected=1,previous=()=>home(4)){
 }
 let selfmaskOn=false;
 function proxyStatus(previous){
-  show('MTProxyL','Подключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · '+(selfmaskOn?'включён':'выключен')+'\nУстановка и обслуживание прокси остаются у владельца сервера.',
+  show('MTProxyL','Подключён к AZ Hub · управление пользователями в карточках клиентов\nDocker · mtproxyl · работает · TCP 4443\nFakeTLS · включён\nSelfmask · '+(selfmaskOn?'включён':'выключен')+'\nZapret2 · служба активна\nSYN-лимитер · служба активна\nУстановка и обслуживание прокси остаются у владельца сервера.',
     [['Selfmask · заглушка AZ Hub',()=>proxySwitch(()=>proxyStatus(previous))],
      ['Обновить статус',()=>proxyStatus(previous)]],previous,1);
 }
@@ -448,9 +498,27 @@ function routerKeys(){
   }
   draw();
 }
+// Build a snapshot from the current link, not from all profiles in the card.
+function previewPage(){
+  const ids=grants(),mt=account.proxy&&account.page==='linked'&&!account.proxyPaused&&!stopped();
+  if(!ids.length&&!mt)return;
+  const params=new URLSearchParams({
+    vless:+ids.some(isVless),az:+(ids.includes('az')||ids.includes('vlBoth')),vpn:+(ids.includes('vpn')||ids.includes('vlBoth')),
+    apps:account.apps.join(','),router:+account.routers,days:account.days,quota:account.quota,used:account.used
+  });
+  if(ids.includes('awg'))params.set('awg31',awgGrants().join(','));
+  if(ids.includes('router'))params.set('routerKey','1');
+  if(ids.includes('openAz'))params.set('openAz','1');
+  if(ids.includes('openVpn'))params.set('openVpn','1');
+  if(exhausted()&&account.slow)params.set('throttle',account.slow);
+  if(mt)params.set('mt','1');
+  $('preview').href='connect.html#'+params;
+  $('preview').hidden=false;
+}
 function linkMenu(previous){
   show('Anna','Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале.\nДемо · ссылки и QR не выдаются.',
     [['Показать ссылку'],['Показать QR'],['Сохранить QR в PNG']],previous,0);
+  previewPage();
 }
 function issue(){
   show('Выдать доступ · Anna','После подтверждения выдачи по карточке страница и /my показывают одинаковые подключения.',[
@@ -493,6 +561,7 @@ function connectionPage(note=''){
   ],()=>{account.page=null;card(3,'Ссылка отозвана.')},connectionPage)]);
   if(note)lines.push(note);
   show('Страница подключения · Anna',lines.join('\n'),rows,issue,1,'К выдаче');
+  previewPage();
 }
 const traffic='Всего   ↓ 35 ГБ    ↑ 3 ГБ\nСегодня   ↓ 1,4 ГБ   ↑ 92 МБ';
 const address=()=>'192.0.2.24 · Москва · '+(online()?'сейчас':'2 мин назад');
@@ -578,7 +647,8 @@ document.addEventListener('keydown',e=>{
   e.preventDefault();
 });
 function reset(){
-  account={quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
+  selfmaskOn=false;
+  account={base:createDemoBase(),quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
     access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
     proxy:false,proxyPaused:false,proxyPolicy:false,
     enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,awgApps:['amnezia'],issued:['amnezia'],apps:['happ']};

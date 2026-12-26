@@ -173,11 +173,55 @@ class InstallerModules(unittest.TestCase):
             self.assertEqual(len(order), len(set(order)))
             (self.host / entry).unlink()
 
+    def test_legacy_console_without_bot_loads_antizapret_after_state_switch(self):
+        # Only the existing helpers are replaced during this transition.
+        # Without a bot unit there is no second pass via bot_upgrade.prepare().
+        self.host.mkdir()
+        for name in ("az_console.py", "az_console_protocols.py", "az_console_components.py", "az_console_info.py",
+                     "az_schedule.py", "az_reports.py", "az_clients.py", "az_audit.py", "az_approval.py",
+                     "az_base_update.py", "bot_upgrade.py"):
+            (self.host / name).write_text("# previous version\n")
+        for src in az_paths._state_consumers(self.lib, self.host):
+            (self.host / src.name).write_bytes(src.read_bytes())
+        probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import az_console_protocols as cli
+seen = []
+cli.select = lambda title, options, hint: seen.append((title, options))
+cli.stock(Path(sys.argv[1]))
+assert len(seen) == 1 and seen[0][0] == "AntiZapret" and "info" in seen[0][1] and "warp" not in seen[0][1]
+import az_install_manifest
+"""
+        proc = subprocess.run([sys.executable, "-IB", "-c", probe, str(self.host)],
+                              text=True, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for name in ("az_list_guard.py", "az_dns_guard.py"):
+            self.assertEqual((self.host / name).read_bytes(), (BIN / name).read_bytes())
+        self.assertFalse((self.host / "az_bot_clients.py").exists())
+
+    def test_legacy_console_refuses_incomplete_sources_before_switch(self):
+        self.host.mkdir()
+        (self.host / "az_console_protocols.py").touch()
+        guard = self.lib / "az_dns_guard.py"
+        guard.unlink()
+        for state in ("missing", "empty", "link"):
+            if state == "empty":
+                guard.touch()
+            elif state == "link":
+                guard.unlink()
+                guard.symlink_to(BIN / guard.name)
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, guard.name):
+                az_paths._state_consumers(self.lib, self.host)
+
     def test_incomplete_installer_cannot_replace_the_component_bundle(self):
-        paths = [self.modules[0]]
+        paths = [self.modules[0], *az_paths._state_consumers(self.lib, self.host)]
         paths.extend(self.lib / name for name in (
+            *az_paths.BASE_UPDATE_MODULES, "az_access.py", "az_bot_runtime.py", "bot_upgrade.py",
+            "az_console_protocols.py", "az_approval.py", "az_audit.py",
             *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-            "az_clients.py", "az_console_connections.py", "awg_stats.py", "az_install_manifest.py", "az_paths.py", *az_paths.MTPROXYL_MODULES))
+            "az_clients.py", "az_console_connections.py", "awg_stats.py", "az_install_manifest.py", *az_paths.MTPROXYL_MODULES))
         paths.extend(self.repo / "vless" / name for name in (
             "management.py", "management_confirm.py", "profile_delivery.py", "speed_routes.py", "xray_runtime.py"))
         for path in paths:

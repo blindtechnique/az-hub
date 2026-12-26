@@ -2,7 +2,7 @@
 
 [Краткое руководство](../docs/vless.md) · [Полный справочник](../docs/vless-reference.md)
 
-В 1.6.0 (alpha) см. [подписку INCY и отдельные ключи AmneziaVPN](../docs/clients.md#incy-и-amneziavpn), [управление устройствами через Telegram](../docs/client-menu.md).
+В 1.7.0 (alpha) см. [подписку INCY и отдельные ключи AmneziaVPN](../docs/clients.md#incy-и-amneziavpn), [управление устройствами через Telegram](../docs/client-menu.md).
 
 - <a id="как-проходит-трафик"></a>[Как проходит трафик](../docs/vless-reference.md#как-проходит-трафик)
 - <a id="определение-fake-ip-и-warp"></a>[Определение Fake IP и WARP](../docs/vless-reference.md#определение-fake-ip-и-warp)

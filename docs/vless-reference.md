@@ -631,7 +631,7 @@ az-vless subscriptions alice --app v2rayng --access vpn
 
 ### INCY и AmneziaVPN
 
-В 1.6.0 · alpha можно выдать VLESS для этих приложений из командной строки. Вывод предназначен только для владельца профиля.
+В 1.7.0 · alpha можно выдать VLESS для этих приложений из командной строки. Вывод предназначен только для владельца профиля.
 
 ```bash
 az-vless subscriptions alice --app incy --access az

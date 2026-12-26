@@ -32,8 +32,8 @@ class PagesLinks(HTMLParser):
         values = dict(attrs)
         if values.get("id"):
             self.ids.add(values["id"])
-        if tag in {"img", "a", "link"}:
-            link = values.get("src" if tag == "img" else "href")
+        if tag in {"img", "script", "a", "link"}:
+            link = values.get("src" if tag in {"img", "script"} else "href")
             if link:
                 self.links.append(link.removeprefix("https://github.com/blindtechnique/az-hub/blob/main/docs/"))
 
@@ -64,6 +64,12 @@ def check_release_summary():
     if re.findall(r"^## Что изменилось в (.+)$", readme, re.MULTILINE) != [version]:
         raise SystemExit(f"README.md: update the summary for {version}")
     home = (ROOT / "docs/index.html").read_text(encoding="utf-8")
+    for guide in ("docs/README.md", "docs/quick-start-en.md"):
+        intro = (ROOT / guide).read_text(encoding="utf-8")
+        if f"**{version}**" not in intro:
+            raise SystemExit(f"{guide}: update the stable release to {version}")
+        if previews[0] and f"{previews[0]} alpha" not in intro:
+            raise SystemExit(f"{guide}: missing {previews[0]} alpha label")
     if previews[0]:
         if f"## {previews[0]} · возможности alpha" not in readme:
             raise SystemExit(f"README.md: missing alpha summary for {previews[0]}")

@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
 import az_bot_clients as portal
 import az_bot_requests
+import az_bot_support
 import az_clients as hub
 import az_identity
 import az_move_telegram as transfer
@@ -176,6 +177,31 @@ class TelegramMove(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     transfer.replace(self.src.root, self.key, self.group, self.payload, {})
+
+    def test_open_conversation_stops_move_even_after_preview(self):
+        # A question can arrive after export. Removing its binding would cascade
+        # into support_messages while the portable grant still looks unchanged.
+        with portal.database(self.src.root) as db:
+            bot = self.payload["binding"]["bot"]
+            now = int(time.time())
+            az_bot_support.schema(db, bot, "epoch", now)
+            db.execute("""INSERT INTO support_threads VALUES
+                       (?, ?, 71, ?, ?, 'epoch', 'test', 'regular', NULL, 'waiting', ?, ?, 1)""",
+                       ("a"*20, bot, self.handle, self.client, now, now))
+            db.execute("INSERT INTO support_messages VALUES (?, 1, 0, 'test', ?)", ("a"*20, now))
+        for state in ("waiting", "answered"):
+            with self.subTest(state=state):
+                with self.assertRaisesRegex(ValueError, "обращение"):
+                    self.current(self.src)
+                with self.assertRaisesRegex(ValueError, "обращение"):
+                    transfer.replace(self.src.root, self.key, self.group, self.payload, {})
+                with portal.database(self.src.root) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM support_messages").fetchone()[0], 1)
+                    db.execute("UPDATE support_threads SET state=?",
+                               ("answered" if state == "waiting" else "closed",))
+        self.assertEqual(self.current(self.src), self.payload)
+        transfer.replace(self.src.root, self.key, self.group, self.payload, {})
+        self.assertEqual(self.current(self.src), {})
 
     def test_unlink_retains_only_remaining_cooldown(self):
         self.src.act("unlink", self.key)

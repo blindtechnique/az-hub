@@ -587,7 +587,10 @@ def scheduled_sync(root, sync_speed):
             result = dict(result, speed_warnings=warnings)
         if (root / "var/lib/az-hub/components/mt-policies.json").is_file():
             import az_mt_policy
-            notices = az_mt_policy.sync(root, allow_resume=not (result.get("errors") or result.get("pending") or warnings))
+            # pending only tracks removed cards. A change to an existing one
+            # can still be awaiting Xray without errors during its grace period.
+            ready = result.get("waiting_since") is None and not (result.get("errors") or result.get("pending") or warnings)
+            notices = az_mt_policy.sync(root, allow_resume=ready)
             if notices:
                 result = dict(result, mt_warnings=notices)
         if not (result.get("errors") or warnings) or not os.getenv("INVOCATION_ID"):

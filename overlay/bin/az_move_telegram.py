@@ -19,6 +19,10 @@ PORTAL = "var/lib/az-hub-schedules/client-telegram.db"
 QUEUE = "var/lib/az-hub-requests/requests.db"
 
 
+class OpenConversation(ValueError):
+    """Safe to show on the controller without exposing the ticket or its author."""
+
+
 def _require(ok: object, reason: str = "Проверьте привязку Telegram и права карточки") -> None:
     if not ok:
         raise ValueError(reason)
@@ -103,6 +107,11 @@ def _read(root: Path, db: sqlite3.Connection | None, key: str, group: Record, no
              "Перед переносом завершите или отмените приглашение Telegram")
     _require(not db.execute("SELECT 1 FROM hwid_plans WHERE handle=? AND expires>?", (handle, now)).fetchone(),
              "Дождитесь завершения подтверждения сброса HWID")
+    # Support is created lazily. Do not initialize it or prune any history in a
+    # preflight. Recheck under BEGIN IMMEDIATE before DELETE cascades on unlink.
+    if handle and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='support_threads'").fetchone():
+        if db.execute("SELECT 1 FROM support_threads WHERE handle=? AND state != 'closed'", (handle,)).fetchone():
+            raise OpenConversation("Закройте обращение клиента перед переносом карточки")
     rows = db.execute("SELECT * FROM bindings WHERE card=? OR handle=?", (key, handle)).fetchall()
     binding: Record = {}
     if rows:

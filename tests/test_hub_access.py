@@ -94,6 +94,22 @@ class Access(unittest.TestCase):
         ctl = self.enterContext(patch.object(access, "run", return_value="active"))
         return state.with_name("pending.json"), key, ctl
 
+    def test_scheduled_proxy_pauses_still_run_but_resume_waits_for_xray(self):
+        import az_mt_policy
+        pending, _, _ = self.vless_runtime()
+        self.put("var/lib/az-hub/components/mt-policies.json", "{}")
+        pending.touch()
+        with patch.object(az_mt_policy, "sync", return_value=[]) as policy:
+            result = access.scheduled_sync(self.root, lambda _: [])
+            self.assertIn("waiting_since", result)
+            self.assertFalse(result["errors"] or result["pending"])
+            policy.assert_called_once_with(self.root, allow_resume=False)
+            pending.unlink()
+            policy.reset_mock()
+            result = access.scheduled_sync(self.root, lambda _: [])
+            self.assertNotIn("waiting_since", result)
+            policy.assert_called_once_with(self.root, allow_resume=True)
+
     def test_planned_xray_restart_keeps_last_success_and_rechecks_after_commit(self):
         pending, key, ctl = self.vless_runtime()
         now = 1800000000
