@@ -546,8 +546,8 @@ async function check(browser){
     await key('Escape');assert.doesNotMatch(await el('#items').innerText(),/Установить/);
   }
   await el('#reset').click();
-  assert.match(await el('#name').innerText(),/\d{12} UTC · alpha/);
-  assert.match(await el('.bar').innerText(),/1\.7\.0 alpha/);
+  assert.match(await el('#name').innerText(),/v1\.7\.0 · main/);
+  assert.match(await el('.bar').innerText(),/Демо · 1\.7\.0\b/);
   await cli(4);await cli(7);
   assert.match(await el('#hint').innerText(),/владельца сервера/);
   assert.match(await el('#items').innerText(),/Обновить статус/);
@@ -695,7 +695,7 @@ async function check(browser){
   assert.match(await cliHint(),/VLESS и AWG в одной подписке/);
   await key('Escape');await key('Escape');
   await key('ArrowLeft');await key('Escape');
-  assert.match(await el('#name').innerText(),/UTC · alpha/);
+  assert.match(await el('#name').innerText(),/v1\.7\.0 · main/);
   await el('#reset').click();await cli(4);await cli(10);
   assert.match(await el('#hint').innerText(),/Выключено/);
   if(menusOnly){

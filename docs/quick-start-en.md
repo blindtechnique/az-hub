@@ -2,7 +2,7 @@
 
 AZ Hub manages OpenVPN, WireGuard, AmneziaWG and VLESS clients on an AntiZapret server. The console and Telegram bot use Russian. The commands in this guide and on the [website](index.html#start) install `main`. The repository README follows the branch you are reading.
 
-The current stable release is **1.5.1**. The [bot](demo.html), [console](console.html) and [connection page](connect.html) demos preview **1.7.0 alpha**, which includes the work from the 1.6.0 development stage. Use a test server for `alpha` and keep backups off the server. Once the data directory has migrated, the updater blocks switching back to 1.5.1 or earlier.
+Try AZ Hub **1.7.0** in the [bot](demo.html), [console](console.html) and [connection page](connect.html) demos. Keep both backups and the recovery instructions off the server. Once the data directory has migrated, the updater blocks switching back to 1.5.1 or earlier.
 
 ## Before you start
 
@@ -44,7 +44,7 @@ Keep both archives, all parts and `restore.txt` off the server. Store the passwo
 
 Run `az-hub` as root. Select **Клиенты** (Clients) → **Создать клиента** (Create client). In Telegram, use `/start` if you installed the optional bot. **Назад** means Back, **Отмена** means Cancel. Treat configuration files, subscription URLs and QR codes as credentials.
 
-## Testing the alpha features
+## Client access and support
 
 - **Telegram self-service** is off by default. As the bot owner, enable **Компоненты → Клиентское меню**. Invite an existing client from their card and verify their numeric Telegram ID before confirming. Enable public requests for first access separately. Once sharing is confirmed, `/my` and the connection page follow the same card permissions. Older links retain narrower permissions until you review and confirm the change. [Client menu guide](client-menu.md).
 - **Keyboard and support.** In `/start` or `/my`, press **Показать клавиатуру** for role-specific shortcuts. Use `/keyboard` to toggle them. Clients can ask for help in `/my`. One administrator handles each conversation at a time and can refer it to a senior administrator or the owner.
