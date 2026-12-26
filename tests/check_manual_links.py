@@ -61,8 +61,14 @@ def check_release_summary():
         raise SystemExit("CHANGELOG.md and docs/release-notes.md disagree on the development milestone")
     version = releases[0][0]
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    if re.findall(r"^## Что изменилось в (.+)$", readme, re.MULTILINE) != [version]:
-        raise SystemExit(f"README.md: update the summary for {version}")
+    intro, start, _ = readme.partition("\n## Быстрый старт\n")
+    if not start or re.search(r"^#{2,} ", intro, re.MULTILINE):
+        raise SystemExit("README.md: quick start must be the first section")
+    release = f"https://github.com/blindtechnique/az-hub/releases/tag/v{version}"
+    if f"[Стабильная версия {version}]({release})" not in intro or "](CHANGELOG.md)" not in intro:
+        raise SystemExit(f"README.md: link to stable release {version} and CHANGELOG.md in the introduction")
+    if re.search(r"^#{2,} (?:Что (?:изменилось|меняется) в |.+ · возможности alpha$)", readme, re.MULTILINE):
+        raise SystemExit("README.md: keep the release history in CHANGELOG.md")
     home = (ROOT / "docs/index.html").read_text(encoding="utf-8")
     for guide in ("docs/README.md", "docs/quick-start-en.md"):
         intro = (ROOT / guide).read_text(encoding="utf-8")
@@ -71,8 +77,6 @@ def check_release_summary():
         if previews[0] and f"{previews[0]} alpha" not in intro:
             raise SystemExit(f"{guide}: missing {previews[0]} alpha label")
     if previews[0]:
-        if f"## {previews[0]} · возможности alpha" not in readme:
-            raise SystemExit(f"README.md: missing alpha summary for {previews[0]}")
         for name in ("index", "demo", "console", "connect"):
             path = ROOT / "docs" / f"{name}.html"
             if f"{previews[0]} alpha" not in path.read_text(encoding="utf-8"):
