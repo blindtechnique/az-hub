@@ -129,6 +129,20 @@ def transports(current=None):
     return ["--port", str(ports["tcp"]), "--xhttp-port", str(ports["xhttp"]), "--primary", primary]
 
 
+def choose_xray():
+    hint = ("Штатная сборка запрещает новые подключения. Уже открытые потоки могут остаться.\n"
+            "Адресная завершает и текущие потоки отозванного клиента. Это предварительная версия. "
+            "Для сборки нужны доступ к GitHub, go.dev и прокси Go, время и место в /tmp.")
+    if az_prompt.interactive():
+        return az_prompt.select_value("Отзыв доступа VLESS", (False, True), False, hint,
+                                      labels=("Штатная сборка", "Адресное отключение"))
+    if sys.stdin.isatty():
+        print(hint)
+        return yes("Собрать Xray с адресным отключением?")
+    # Keep existing scripted answers and unattended installs on the stable build.
+    return False
+
+
 def install():
     if os.environ.get("AZ_VLESS_TOOLS_INSTALLED") != "1":
         report.mark("vless")
@@ -195,8 +209,13 @@ def install():
             p.require(not subprocess.check_output(["ss", "-Hlnt", "sport = :" + n]).strip(), "Занят TCP " + n)
         print(f"Подписка https://{name}:{tls}/az/ требует публичной DNS-записи и TCP 80.")
         print("Будут установлены nginx и Certbot. Подтверждение означает согласие с условиями Let's Encrypt.")
+    selective = choose_xray()
+    if selective:
+        cmd.append("--disconnect")
     subprocess.run([*cmd, "--plan"], check=True)
-    print("Будет загружен Xray 26.11.9 для Linux amd64 с проверкой SHA-256. AWG не перенастраивается.")
+    build = ("Xray · предварительная сборка из исходников, адресное отключение" if selective else
+             "Xray 26.11.9 · штатная сборка, запрет новых подключений")
+    print(build + ". Проверка SHA-256. AWG не перенастраивается.")
     if az_prompt.interactive():
         summary = [f"Сервер · {host}", "AWG и его клиенты сохраняются."]
         if int(port):
@@ -219,7 +238,7 @@ def install():
                   "--key-days": "Смена ключей, дни", "--sid-days": "Смена Short ID, дни",
                   "--happ-az-flag": "Happ · AntiZapret", "--happ-vpn-flag": "Happ · VPN"}
         summary.extend(f"{labels[k]} · {v}" for k, v in zip(extra[::2], extra[1::2]) if k in labels and v)
-        summary.append("Xray 26.11.9 · загрузка с проверкой SHA-256")
+        summary.append(build)
         if not az_prompt.review("Проверка VLESS", summary, "Установить VLESS"):
             return
     elif not yes("Начать установку?", True):

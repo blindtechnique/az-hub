@@ -56,6 +56,43 @@ class Incy(unittest.TestCase):
         self.assertNotIn(self.page.encode(),raw)
         return json.loads(raw)["profiles"]
 
+    def test_old_az_only_page_keeps_url_files_and_subscription_across_key_changes(self):
+        self.page = self.lab.issue(self.awg + "," + self.az)
+        original = self.lab.page(self.page)
+        self.key = original["incy"]
+        profiles = self.profiles()
+        self.assertEqual(len(profiles), 4)
+        self.assertNotIn(self.user["vpn"], str(profiles))
+        old_grant = hub.load(self.root / hub.STORE)[self.lab.id]["share"]
+        vl, = (b for b in original["bundles"] if "combined" in b)
+        self.assertTrue(vl["files"])
+        self.assertFalse(vl.get("amneziaFiles") or vl.get("amneziaKeys"))
+        self.assertEqual(m.profile_delivery.legacy_key_users(self.cfg, feed=self.file), [])
+        self.build()
+        self.assertEqual(self.lab.page(self.page), original)
+        self.assertTrue(self.call("options")["needs_sync"])
+        self.call("share", "card")  # Opening the broader preview must not change the grant.
+        self.assertEqual(self.lab.page(self.page), original)
+        policy = "happ,v2rayng,singbox:on:amnezia="
+        m.change_access(self.cfg, "alex", "page-policy", policy + "on", 0)
+        data = self.build()
+        expanded = self.lab.page(self.page)
+        vl, = (b for b in expanded["bundles"] if "combined" in b)
+        keys = vl.pop("amneziaFiles")
+        self.assertEqual(expanded, original)
+        self.assertEqual(len(keys), 3)
+        for key in keys.values():
+            self.assertEqual(data["downloads"]["/" + key]["mode"], "az")
+            self.assertIn(b"200 OK", fetch(data, key)[0])
+        self.assertEqual(self.profiles(), profiles)
+        m.change_access(self.cfg, "alex", "page-policy", policy + "off", 0)
+        data = self.build()
+        self.assertEqual(self.lab.page(self.page), original)
+        self.assertEqual(self.profiles(), profiles)
+        for key in keys.values():
+            self.assertIn(b"404", fetch(data, key)[0])
+        self.assertEqual(hub.load(self.root / hub.STORE)[self.lab.id]["share"], old_grant)
+
     def test_independent_amnezia_on_old_page_does_not_restore_happ_json_or_incy(self):
         self.user.update(page_apps=[], page_json=False, page_amnezia=True)
         self.build()
@@ -368,6 +405,8 @@ class Incy(unittest.TestCase):
         self.assertEqual(len(subscription()["profiles"]), 7)
 
     def test_standalone_readiness_cross_origin_and_file_policy(self):
+        self.user["page_amnezia"] = True
+        self.build()
         self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True,base="https://elsewhere.example/connect")))
         page = self.lab.issue(self.awg + "," + self.both)
         def resolve(token):

@@ -59,24 +59,35 @@ def db_copy(source, target):
             require(dst.execute("PRAGMA quick_check").fetchall() == [("ok",)], "Повреждена база статистики")
 
 
-def empty_db(path, *, after_start=False):
+def empty_db(path, *, accounts=frozenset(), after_start=False):
+    """Only a checkpoint of these exact VLESS credentials can be disposable."""
     if not path.exists():
         return True
+    registered = set()
+    cursors = set()
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             if name.startswith("sqlite_") or name == "geoip":
                 continue
-            # Starting Xray registers accounts even before the first byte.
-            if after_start and name == "vless_clients":
+            # Old rollbacks checkpointed the retiring users after restoring
+            # SQLite. Before starting Xray those rows must all be inactive.
+            if accounts and name == "vless_clients":
+                for client, uid, active in db.execute("SELECT name,identity,active FROM vless_clients"):
+                    if active != 0 and not (after_start and active == 1):
+                        return False
+                    registered.add((client, uid))
                 continue
-            if after_start and name == "vless_cursor":
-                if db.execute("SELECT 1 FROM vless_cursor WHERE up != 0 OR down != 0 LIMIT 1").fetchone():
-                    return False
+            if accounts and name == "vless_cursor":
+                for email, uid, up, down in db.execute("SELECT email,identity,up,down FROM vless_cursor"):
+                    client, _, mode = email.partition("@")
+                    if up != 0 or down != 0 or mode not in ("az", "vpn"):
+                        return False
+                    cursors.add((client, uid))
                 continue
             require(re.fullmatch(r"\w+", name), "Неизвестная таблица статистики")
             if db.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone():
                 return False
-    return True
+    return cursors <= registered and (not registered or registered == accounts)
 
 
 def reset_moved_counters(db_path, config):
@@ -114,6 +125,7 @@ class Hub:
         self.code = root / "opt/antizapret-awg"
         self.dest = az_paths.data(self.code)
         self.reg = self.dest / registry.STORE.name
+        self.templates = self.dest / "connection-templates.json"
         self.db = self.dest / "stats.db"
         self.etc = root / "etc/amnezia/amneziawg"
         self.v = root / "etc/antizapret-vless/state.json"
@@ -175,6 +187,15 @@ class Hub:
         if self.awg:
             awg.snapshot(stage, self.etc, self.dest, hub_only=True, include=layout(self.etc)[0])
         registry.load(self.reg)
+        if self.templates.exists():
+            import az_templates
+            try:
+                catalog = az_templates.read_items(self.templates)
+            except (OSError, ValueError, RecursionError):
+                log("Шаблоны подключений не прошли проверку. Копия сохранится без шаблонов.")
+            else:
+                if catalog:
+                    atomic(data / self.templates.name, az_templates.packed(dict(version=1, items=catalog)).encode())
         if (self.root / "var/lib/az-hub/components/mt-users.json").is_file():
             import az_mt_store as mt
             try:
@@ -297,7 +318,8 @@ class Hub:
             log("VLESS совпадает. Перезапуск не нужен.")
             return None
         log("Будет применена конфигурация VLESS. Возможно переподключение.")
-        return opts, current
+        users = manage.traffic_snapshot(new, "", {})["users"]
+        return opts, current, frozenset((name, user["identity"]) for name, user in users.items())
 
     def page_plan(self, data, args):
         saved = data / self.page.name
@@ -347,7 +369,7 @@ class Hub:
         inventory = registry.inspect(self.root)
         known = {row["ref"] for row in inventory["records"]}
         for group in groups.values():
-            missing = set(group["refs"]) - known
+            missing = registry.missing_refs(group, known)
             if missing:
                 require(not group["public"] and not group.get("share"),
                         "У публичной карточки отсутствуют исходные профили")
@@ -373,9 +395,14 @@ class Hub:
                 check.pop("budget", None)
                 disabled = registry.disabled_modes(group, "vless")
                 paused = registry.closed(group)
-                if paused or disabled:
-                    items = [i for i in grant["items"] if i["fmt"] != "vless" or
-                             (not paused and len(disabled) < 2 and i["mode"] not in disabled)]
+                # Retain the original capability. Only skip the expired AWG
+                # member if its exact key is still absent on the target.
+                expired = set(group.get("expired_awg", {})) - known
+                if paused or disabled or expired:
+                    items = [i for i in grant["items"]
+                             if not (i["ref"] in expired and i["fmt"] in ("awg", az_share.KEENETIC))
+                             and (i["fmt"] != "vless" or
+                                  (not paused and len(disabled) < 2 and i["mode"] not in disabled))]
                     if not items:
                         continue
                     check["share"] = dict(grant, items=items)
@@ -413,6 +440,15 @@ class Hub:
         require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
                 "Неподдерживаемый формат AZ-Hub")
         cards = self.cards_plan(data, args)
+        catalog = None
+        if cards is not None and (data / self.templates.name).is_file():
+            import az_templates
+            if self.templates.exists() or self.templates.is_symlink():
+                log("Сохраняются текущие шаблоны подключений.")
+            else:
+                items = az_templates.read_items(data / self.templates.name)
+                catalog = az_templates.packed(dict(version=1, items=items)).encode()
+                log(f"Будут восстановлены шаблоны подключений · {len(items)}.")
         hints = frozenset()
         if cards is not None and (data / "mt-references.json").is_file():
             import az_mt_store as mt
@@ -457,14 +493,17 @@ class Hub:
                 log("Локальные геобазы в архив не входят. После восстановления их можно скачать "
                     "в боте через Информация → Геолокация → Обновить сейчас или по SSH командой "
                     "python3 -IB /opt/antizapret-awg/az_geo.py update")
+        vless = self.vless_plan(data, args)
         if transfer:
-            require(empty_db(self.db), "На цели есть история статистики. Перезапись запрещена")
+            # Only migration verifies an empty registry AND no live VLESS users.
+            retry_accounts = vless[2] if args.migrate and vless else frozenset()
+            require(empty_db(self.db, accounts=retry_accounts),
+                    "На цели есть история статистики. Перезапись запрещена")
             with contextlib.closing(sqlite3.connect(stats.as_uri() + "?mode=ro", uri=True)) as db:
                 require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "Повреждена статистика")
             log("Статистика переносится на пустую цель.")
         style_plan = self.page_plan(data, args)
         opts = self.awg_plan(stage, args)
-        vless = self.vless_plan(data, args)
         if args.migrate:
             log("Переезд вернёт ключи из архива, включая отозванные позднее.")
             log("Вернутся ссылки и открытые описания!" if args.keep_links else
@@ -474,7 +513,7 @@ class Hub:
             log("Только план. При применении права страниц повторно проверяются по восстановленным профилям.")
             return
         require(not args.migrate or args.accept_clients, "Для переезда подтвердите --accept-clients")
-        if not any((cards, transfer, style_plan, opts, vless, disable_geo, new_mode, saved_period, hints)):
+        if not any((cards, catalog, transfer, style_plan, opts, vless, disable_geo, new_mode, saved_period, hints)):
             log("Изменений нет.")
             return
         from az_job_limits import check_manager
@@ -491,6 +530,11 @@ class Hub:
         try:
             with contextlib.ExitStack() as undo:
                 check_manager()
+                if catalog is not None:
+                    require(not self.templates.exists() and not self.templates.is_symlink(),
+                            "Шаблоны изменились. Проверьте план повторно.")
+                    atomic(self.templates, catalog)
+                    undo.callback(self.templates.unlink)
                 if saved_period:
                     period_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     atomic(period_file, saved_period + b"\n")
@@ -510,18 +554,33 @@ class Hub:
                     policy, host, old, new = style_plan
                     page_style.publish(policy, host, old, new)
                     undo.callback(page_style.publish, policy, host, new, old)
+                def restore_database():
+                    original = before / "hub" / self.db.name
+                    if original.exists():
+                        db_copy(original, self.db)
+                    else:
+                        self.remove_new_db()
+
                 if vless:
                     import manage
-                    restore, previous = vless
+                    restore, previous, accounts = vless
+
+                    def undo_vless():
+                        self.run_vless(manage.apply, previous)
+                        # The final checkpoint runs with the writer locks released.
+                        # Recheck under lock and keep any traffic seen during undo.
+                        if transfer and args.migrate and accounts and empty_db(self.db, accounts=accounts):
+                            restore_database()
+
                     check_manager()
                     restore.plan = False
                     expected = self.writer_state()
                     self.run_vless(manage.main, restore)
-                    undo.callback(self.run_vless, manage.apply, previous)
+                    undo.callback(undo_vless)
                     require(self.writer_state() == expected and not (self.etc / ".restore-in-progress").exists(),
                             "Во время запуска VLESS изменились AWG или карточки. Повторите проверку плана")
                     if transfer:
-                        require(empty_db(self.db, after_start=True),
+                        require(empty_db(self.db, accounts=accounts, after_start=True),
                                 "Во время запуска VLESS появилась статистика. Перезапись запрещена")
 
                 def finish():
@@ -529,11 +588,7 @@ class Hub:
                     # Publish capabilities only after transport validation. Run inside AWG undo.
                     if transfer:
                         self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        original = before / "hub" / self.db.name
-                        if original.exists():
-                            undo.callback(db_copy, original, self.db)
-                        else:
-                            undo.callback(self.remove_new_db)
+                        undo.callback(restore_database)
                         if args.migrate:
                             reset_moved_counters(stats, stage / "amneziawg")
                         elif args.recover_stats and not cards:

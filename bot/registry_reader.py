@@ -207,6 +207,7 @@ def component(actor: int, op: str, **params: Any) -> Payload:
 
 
 PROFILE_OPS = {
+    "template-view", "template-save", "template-delete", "template-new",
     "merge", "detach", "forget",
     "profile-new", "profile-attach", "profile-delete", "device-add", "device-limit", "device-rename",
     "device-issue", "device-hwid", "device-revoke", "device-clean", "device-recover",
@@ -297,6 +298,10 @@ def change_profile(actor: int, op: str, key: str, arg: str, confirm: str) -> Pay
         result = {}
     if result.get("error") == "validation" and isinstance(result.get("message"), str):
         raise ValueError(result["message"])
+    if op == "template-view" and not confirm:
+        if not (result.get("text") or result.get("op")):
+            raise ValueError("Шаблоны недоступны. Откройте создание заново.")
+        return result
     if confirm:
         if result.get("saved") is not True or "id" not in result:
             raise ValueError("Результат не подтверждён. Проверьте карточку перед повтором.")

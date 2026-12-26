@@ -64,6 +64,8 @@ STOCK_CONNECT_BLOB = "f6974e511d2faa462ae3888c7e4d9f58e0decebf"
 # Read-only identification: exact SHA256 of each MTU-preserving variant
 # maps to its own upstream Git blob. Never normalize arbitrary edits.
 PROTECTED_PARSERS = {
+    "0a26ce45b0408a1788f83c05fa1d7a81acf5b79a0c6fedbf5a961c701452cd98": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",
+    "14ee877c830f433aaedd93c163df68c935502379c00dc0dce21e95db0c5ffd42": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
     "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",
     "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
     "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082": "9bcbc78bd04064ed1557c6598974de3d7f8de082",

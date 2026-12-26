@@ -385,6 +385,82 @@ class Access(unittest.TestCase):
             self.assertIn(self.a,hub.load(self.path))
             self.assertNotIn(self.b,hub.load(self.path))
 
+    def test_expired_peer_does_not_hide_unexpected_loss_or_reassign_names(self):
+        self.apply(self.b, "merge")
+        self.apply("pause")
+        peer = self.root / "etc/amnezia/amneziawg/custom31.conf"
+        original = peer.read_text()
+        groups = hub.load(self.path)
+        group = groups[self.a]
+        ref = hub.fingerprint("awg31/antizapret", "BBB")
+        rules = []
+
+        def nft(*args, data=None):
+            if data:
+                rules.append(data)
+            return ""
+
+        peer.write_text("")
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+        self.assertEqual(hub.request(self.root, "show", self.a)["missing"], 1)
+        group["expired_awg"] = {ref: 1}
+        hub.save(self.path, groups)
+        self.assertFalse(access.sync(self.root, nft)["errors"])
+        self.assertIn("10.77.1.5 drop", rules[-1])
+        self.assertEqual(hub.request(self.root, "show", self.a)["missing"], 0)
+        self.apply("kept", "describe")
+        self.assertEqual(hub.load(self.path)[self.a]["expired_awg"], {ref: 1})
+        peer.write_text(original.replace("BBB", "CCC"))
+        cards = hub.cards(hub.inspect(self.root), hub.load(self.path))
+        replacement = next(c for c in cards.values() if c["name"] == "two")
+        self.assertNotEqual(replacement["id"], self.a)
+        self.assertNotIn("access", replacement)
+        self.assertFalse(access.sync(self.root, nft)["errors"])
+        self.assertNotIn("10.88.2.6 drop", rules[-1])
+        wg = self.root / "etc/wireguard/vpn.conf"
+        survivor = wg.read_bytes()
+        wg.unlink()
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+        peer.write_text(original)
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+        self.assertIn("10.88.2.6 drop", rules[-1])
+        self.assertNotIn("expired_awg", hub.load(self.path)[self.a])
+        wg.write_bytes(survivor)
+        self.assertFalse(access.sync(self.root, nft)["errors"])
+        peer.write_text("")
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+
+    def test_longer_card_does_not_extend_individual_ttl(self):
+        expiry = self.root / hub.STORE.parent / "expiry.tsv"
+        expiry.parent.mkdir(parents=True, exist_ok=True)
+        expiry.write_text("two\tantizapret31\t1800086400\n")
+        with patch("time.time", return_value=1800000000):
+            self.assertFalse(hub.request(self.root, "access", self.b, "1h")["warnings"])
+            plan = hub.request(self.root, "access", self.b, "7")
+            self.assertIn("отдельный срок", " ".join(plan["warnings"]))
+            hub.request(self.root, "access", self.b, "7", plan["confirm"])
+        self.assertEqual(expiry.read_text(), "two\tantizapret31\t1800086400\n")
+
+    def test_expiry_of_last_peer_preserves_history_and_allows_only_due_prune(self):
+        self.apply("temporary:1", key=self.b)
+        groups = hub.load(self.path)
+        g = groups[self.b]
+        ref, = g["refs"]
+        g["expired_awg"] = {ref: 1}
+        g["devices"] = {"f"*12: dict(label="phone", refs=[])}
+        hub.save(self.path, groups)
+        before = self.path.read_bytes()
+        p = self.root / "etc/amnezia/amneziawg/custom31.conf"
+        p.write_text(p.read_text().replace("BBB", "CCC"))
+        self.assertNotIn(self.b, hub.cards(hub.inspect(self.root), groups))
+        self.assertFalse(access.sync(self.root, lambda *args: "")["errors"])
+        self.assertEqual(access.prune(self.root)["removed"], 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        with patch("time.time", return_value=g["access"]["until"]+259200):
+            result = access.prune(self.root, lambda *args: self.fail("attempted to delete another key"))
+        self.assertEqual(result, dict(removed=1, errors=[]))
+        self.assertIn("CCC", p.read_text())
+
     def test_conflicts(self):
         self.apply("pause")
         def foreign(*args,data=None):

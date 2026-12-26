@@ -79,8 +79,10 @@ EARLIER_LOCAL_PARSE = "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bd
 PREVIOUS_PARSE = "91720483d85d3685f577563fec0fef5610d7e9e024db825e011f3f324d6c4415"
 PREVIOUS_LOCAL_PARSE = "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136"
 GUARDED_UPDATE = "99fc22ea323f3e24658b150b062f44640becd6a6d5b1e1de7764a3d2a6936d2d"
-GUARDED_INITIAL_PARSE = "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4"
-GUARDED_PARSE = "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a"
+PRIOR_GUARDED_INITIAL = "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4"
+PRIOR_GUARDED_PARSE = "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a"
+GUARDED_INITIAL_PARSE = "0a26ce45b0408a1788f83c05fa1d7a81acf5b79a0c6fedbf5a961c701452cd98"
+GUARDED_PARSE = "14ee877c830f433aaedd93c163df68c935502379c00dc0dce21e95db0c5ffd42"
 COMMON = {"up.sh": "03269e69693f3fe9cb233190665c81a08ad08ad9d3d7467f5f0fbe0e427df157",
           "down.sh": "207b12d1821ffecc2b75ae9cf262e5ca8d6cacfd6cd5f8cd6f0bad8361853a18",
           "doall.sh": "0aae03bf23ca959318eaabe58a6d656e4186e0fa9a4768286a0fea1337f85489"}
@@ -339,6 +341,10 @@ def guarded_update(data: bytes) -> bytes:
             + b'AZ_LIST_GUARD\n./custom-update.sh "$@" || true\n')
 
 
+def dns_helper() -> bytes:
+    return Path(__file__).with_name("az_dns_guard.py").read_bytes().replace(b"\r\n", b"\n")
+
+
 def guarded_parser(data: bytes) -> bytes:
     """Keep list generation and WARP intact. Publish all six zones after validation."""
     check(digest(data) in (PINS[PARSE][0], LOCAL[PARSE]))
@@ -348,16 +354,23 @@ def guarded_parser(data: bytes) -> bytes:
     data = re.sub(pattern, b"", data)
     start = data.rindex(b"\n\t# ", 0, data.index(b'\tif [[ "$CLEAR_DNS_CACHE"'))
     end = data.index(b"\nfi\n", start)
-    helper = Path(__file__).with_name("az_dns_guard.py").read_bytes().replace(b"\r\n", b"\n")
     return (data[:start] + b'\n\t/usr/bin/python3 -IB - "$CLEAR_DNS_CACHE" <<\'AZ_DNS_GUARD\' || exit 1\n'
-            + helper + b"\nmain(sys.argv[1])\nAZ_DNS_GUARD" + data[end:])
+            + dns_helper() + b"\nmain(sys.argv[1])\nAZ_DNS_GUARD" + data[end:])
 
 
 def verified_parser(data: bytes) -> bytes:
-    if digest(data) in (GUARDED_INITIAL_PARSE, GUARDED_PARSE):
+    sha = digest(data)
+    if sha in (GUARDED_INITIAL_PARSE, GUARDED_PARSE):
         return data
-    expected = GUARDED_INITIAL_PARSE if digest(data) == PINS[PARSE][0] else GUARDED_PARSE
-    result = guarded_parser(data)
+    expected = GUARDED_INITIAL_PARSE if sha in (PINS[PARSE][0], PRIOR_GUARDED_INITIAL) else GUARDED_PARSE
+    if sha in (PRIOR_GUARDED_INITIAL, PRIOR_GUARDED_PARSE):
+        # A reviewed script already contains the guard. Replace only its body.
+        marker = b"<<'AZ_DNS_GUARD' || exit 1\n"
+        start = data.index(marker) + len(marker)
+        end = data.index(b"\nmain(sys.argv[1])\nAZ_DNS_GUARD", start)
+        result = data[:start] + dns_helper() + data[end:]
+    else:
+        result = guarded_parser(data)
     check(digest(result) == expected, "Не совпала проверенная версия защиты DNS.")
     sp.run(["bash", "-n"], input=result, check=True, env=ENV, timeout=10)
     return result
@@ -438,7 +451,7 @@ def _review(root):
             if name == PARSE:
                 accepted += (EARLIER_PARSE, EARLIER_LOCAL_PARSE, PREVIOUS_PARSE, PREVIOUS_LOCAL_PARSE)
                 if guarded:
-                    accepted += (GUARDED_INITIAL_PARSE, GUARDED_PARSE)
+                    accepted += (PRIOR_GUARDED_INITIAL, PRIOR_GUARDED_PARSE, GUARDED_INITIAL_PARSE, GUARDED_PARSE)
             check(sha in accepted, "Неизвестная версия или локальная правка " + Path(name).name)
         if needs_update(name, raw[name], guarded=guarded):
             changed.append(name)
@@ -502,7 +515,7 @@ def prepare(root, raw, directory):
         if name == UPDATE and guarded:
             after[name] = verified_guard(before)
             continue
-        if name == PARSE and guarded and digest(before) == LOCAL[PARSE]:
+        if name == PARSE and guarded and digest(before) in (LOCAL[PARSE], PRIOR_GUARDED_PARSE):
             after[name] = verified_parser(before)
             continue
         data = before if digest(before) == PINS[name][1] else fetch(root, name, 1)

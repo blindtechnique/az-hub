@@ -168,6 +168,7 @@ def apply(root: Path, path: Path, groups: dict[str, Record], view: dict[str, Rec
             if ref in refs:
                 refs.remove(ref)
         group.get("wg_delivery", {}).pop(ref, None)
+        group.get("expired_awg", {}).pop(ref, None)
         grant = group.get("share")
         if grant:
             grant["items"] = [item for item in grant["items"] if item["ref"] != ref]

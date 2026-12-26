@@ -195,6 +195,66 @@ def restrict_feeds(c, data):
                 groups.pop(path, None)
 
 
+def _page_ref(user):
+    return hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _app_token(prefix, path, source, kind, mode):
+    return hashlib.sha256(encode([prefix, path, source, kind, mode])).hexdigest()
+
+
+def _page_grants(scope, modes):
+    if scope != "both":
+        return (scope,)
+    return ("both", *modes) if modes == p.MODES else modes
+
+
+def _issued_group(c, user, feed, path, grant):
+    source = mobile_path(c, user, "app-happ-" + grant)
+    group = feed["groups"][source]
+    page = feed["pages"][path]
+    if (group["target"] != "happ" or group["scope"] != grant or group["expires"] != page["expires"]
+            or source in feed.get("_bindings", {})):
+        return False
+    link = p.advertised(c)["base"] + source
+    listed = [entry for app, _, scope, url, files in page["combined"]
+              if app == "happ" and scope == grant and url == link for entry in files]
+    for mode in p.MODES if grant == "both" else (grant,):
+        for kind in p.inputs(c):
+            token = _app_token("app-download", path, source, kind, mode)
+            key = _app_token("amnezia-vpn", path, source, kind, mode)
+            if [kind, mode, token] not in listed or page["amneziaFiles"].get(token) != key:
+                return False
+            for target, native in ((token, False), (key, True)):
+                item = feed["downloads"]["/" + target]
+                if (item.get("amnezia", False) is not native or item["page"] != path
+                        or item["group"] != source or item["kind"] != kind or item["mode"] != mode):
+                    return False
+            spec = next((s for s in group["profiles"] if s["kind"] == kind and s["mode"] == mode), None)
+            if not spec or spec["uid"] != user[mode]:
+                return False
+    return True
+
+
+def issued_amnezia(c, name, user, feed, key_pages):
+    """Only the old alpha issued a key alongside each downloadable Happ profile."""
+    modes = p.enabled_modes(user)
+    paths = {scope: mobile_path(c, user, "page-" + scope) for scope in (*modes, "both")}
+    pages = feed.get("pages", {})
+    if not any(path in key_pages or pages.get(path, {}).get("amneziaFiles") for path in paths.values()):
+        return False
+    # A single profile-wide switch cannot represent a partially published set.
+    # Abort before switching releases rather than adding or dropping working URLs.
+    for scope, path in paths.items():
+        page = pages[path]
+        p.require(page["client"] == name and page["_ref"] == _page_ref(user) and page["_scope"] == scope
+                  and page["expires"] == p.deadline(user)
+                  and all(_issued_group(c, user, feed, path, grant) for grant in _page_grants(scope, modes)),
+                  "Не совпадают ранее выданные ссылки AmneziaVPN. Проверьте конфигурацию VLESS")
+    return True
+
+
 def connection_pages(c, feed):
     # Build the grant on the server. Never send a broader menu and hide it in JS.
     transports = sorted(p.inputs(c), key=lambda key: key != p.primary(c))
@@ -233,8 +293,7 @@ def connection_pages(c, feed):
             if modes == p.MODES and apps == list(p.PAGE_APPS) and (
                     not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed))):
                 continue
-            page = dict(_scope=scope, _ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
-                                                      separators=(",", ":")).encode()).hexdigest(),
+            page = dict(_scope=scope, _ref=_page_ref(user),
                         title=c.get("title") or urlsplit(c["base"]).hostname,
                         client=name, expires=p.deadline(user), choices=allowed)
             if "quota" in user:
@@ -243,9 +302,7 @@ def connection_pages(c, feed):
             pages[path] = page
             page["combined"] = []
             for app in ("happ", "v2rayng"):
-                for grant in (("both", "az", "vpn") if scope == "both" else (scope,)):
-                    if grant == "both" and modes != p.MODES:
-                        continue
+                for grant in _page_grants(scope, modes):
                     url = app_link(c, user, feed, app, grant).get(app)
                     source = mobile_path(c, user, f"app-{app}-{grant}")
                     if not url and not (app == "happ" and amnezia):
@@ -258,13 +315,13 @@ def connection_pages(c, feed):
                         kind, mode = spec["kind"], spec["mode"]
                         if mode not in modes or (scope != "both" and mode != scope):
                             continue
-                        token = hashlib.sha256(encode(["app-download", path, source, kind, mode])).hexdigest()
+                        token = _app_token("app-download", path, source, kind, mode)
                         if json_files and url:
                             files.append([kind, mode, token])
                             downloads["/" + token] = dict(page=path, group=source, kind=kind, mode=mode,
                                                           filename=f"{mode}-{app}-{kind}-{name}.json")
                         if app == "happ" and amnezia:
-                            key = hashlib.sha256(encode(["amnezia-vpn", path, source, kind, mode])).hexdigest()
+                            key = _app_token("amnezia-vpn", path, source, kind, mode)
                             if json_files and url:
                                 page.setdefault("amneziaFiles", {})[token] = key
                             elif grant != "both":

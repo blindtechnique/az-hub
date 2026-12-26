@@ -21,6 +21,7 @@ TRANSFER = ".state-transfer-v1"
 REGISTRY_MODULES = (
     "az_connections.py", "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
     "az_registry_devices.py", "az_registry_traffic.py", "az_registry_page.py",
+    "az_templates.py", "az_template_issue.py", "az_template_menu.py",
 )
 STATS_MODULES = (
     "awg_stats_wg.py", "awg_stats_ovpn.py", "awg_stats_vless.py", "awg_stats_views.py",
@@ -36,6 +37,7 @@ MT_DELIVERY_MODULES = (
 MTPROXYL_MODULES = (*MT_DELIVERY_MODULES, "az_mt_users.py", "az_mt_policy.py", "az_mt_selfmask.py",
                     "az_mt_status.py")
 FILES = {
+    "connection-templates.json",
     "clients", "client-registry.json", "client-registry.lock", "client-registry.actions.lock",
     "client-registry.access.lock", "access-status.json", "install-state.env", "bot.env", "expiry.tsv",
     ".bot-superadmins.json", ".release-alerts.json", ".backup-signing-key", ".hub-channel", ".kmod-blockers",

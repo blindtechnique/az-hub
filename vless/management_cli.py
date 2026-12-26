@@ -23,6 +23,9 @@ def parser() -> argparse.ArgumentParser:
             a.add_argument("--restore", type=Path)
             a.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат доступа из архива")
             a.add_argument("--download", action="store_true", help="Скачать проверенный Xray для Linux amd64")
+            # Keep the request fingerprint of interrupted standard installs unchanged.
+            a.add_argument("--disconnect", action="store_true", default=argparse.SUPPRESS,
+                           help="Собрать проверенную предварительную версию Xray для адресного отзыва")
     a = sub.add_parser("device-binding")
     a.add_argument("name")
     a.add_argument("value", choices=("bind","reset","off"))
@@ -33,6 +36,7 @@ def parser() -> argparse.ArgumentParser:
             a.description = ("Новый профиль разрешает подписки Happ и INCY. Скачивание JSON клиентом выключено. "
                              "Изменить приложения и доступ к файлам можно командой az-vless page-policy.")
             a.add_argument("--days", type=int, default=0)
+            a.add_argument("--initial-page-policy", help=argparse.SUPPRESS)
             a.add_argument("--quota", help="Общий лимит обоих режимов в ГБ, например 10 или 500MB")
         if cmd in ("renew", "quota"):
             a.add_argument("value", help="Дни" if cmd == "renew" else "Объём в ГБ. 0 снимает лимит")

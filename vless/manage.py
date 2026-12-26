@@ -550,6 +550,11 @@ def switch_release(release):
 
 def apply(c, release=None, fresh=False, recovering=False, periodic=False, *, resuming_install=False):
     old = None if fresh or recovering else read()
+    if release and old and c == old:
+        # Only an in-place upgrade can consult the previous publication. A failed
+        # switch may also rebuild the old feed while checkpointing quota usage.
+        for name in profile_delivery.legacy_key_users(c, feed=FEED):
+            c["users"][name]["page_amnezia"] = old["users"][name]["page_amnezia"] = True
     project_access(c)
     sample = None
     if old and any("quota" in u for cfg in (c, old) for u in cfg["users"].values()):
@@ -1017,7 +1022,12 @@ def install(a: argparse.Namespace) -> None:
         p.require(not a.xray and not a.sha256, "Выберите загрузку или локальный Xray")
         import setup_vless
         with tempfile.TemporaryDirectory() as tmp:
-            release = stage(setup_vless.download(Path(tmp)), setup_vless.BINARY)
+            if getattr(a, "disconnect", False):
+                check_install_role()
+                print("Собираю Xray для адресного отключения. Это может занять несколько минут.", flush=True)
+                release = stage(disconnect.build_server(Path(tmp)), disconnect.BINARY)
+            else:
+                release = stage(setup_vless.download(Path(tmp)), setup_vless.BINARY)
     else:
         p.require(a.xray and a.sha256, "Укажите --download или --xray и --sha256")
         release = stage(a.xray, a.sha256)
@@ -1208,6 +1218,9 @@ def main(a):
             # keeps its historical meaning during reads, restores and rotations.
             c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c),
                                       page_apps=["happ"], page_json=False)
+            if getattr(a, "initial_page_policy", None) is not None:
+                p.require(expected == "new", "Начальные права доступны при выпуске нового профиля")
+                change_access(c, a.name, "page-policy", a.initial_page_policy, int(time.time()))
             if a.quota:
                 change_access(c, a.name, "quota", a.quota, int(time.time()))
         elif cmd in ("renew", "quota", "reset-quota", "transport", "page-policy"):

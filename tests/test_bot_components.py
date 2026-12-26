@@ -247,13 +247,44 @@ class Components(unittest.TestCase):
             vl = c.plan(self.bundle, "vless", "entry.example.org 443")
             self.assertIn("https://example.org:8443/az", vl["commands"][0])
             self.assertNotIn("--plan", vl["commands"][0])
+            opt = c.plan(self.bundle, "vless", "entry.example.org 443 --disconnect")
+            self.assertEqual(opt["value"], "entry.example.org 443 --disconnect")
+            self.assertEqual(opt["commands"][0].count("--disconnect"), 1)
+            self.assertIn("--disconnect", cmd.call_args.args[0])
+            self.assertNotIn("--disconnect", vl["commands"][0])
+            self.assertNotEqual(opt["digest"], vl["digest"])
+            self.assertIn("Предварительная", opt["text"])
+            self.assertEqual(c.plan(self.bundle, "vless", opt["value"]), opt)
+            for value in ("--disconnect", "entry.example.org --disconnect --disconnect"):
+                with self.assertRaises(ValueError):
+                    c.plan(self.bundle, "vless", value)
             c.STATE.touch()
+            with self.assertRaises(ValueError):
+                c.plan(self.bundle, "vless", opt["value"])
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "vless", "entry.example.org")
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "page", "attacker.example.org")
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "awg2", "--help 22 23")
+
+    def test_vless_console_build_choice_is_explicit(self):
+        import az_console_components as cli
+        for choice, planned in ((0, None), (1, "edge.example"), (2, "edge.example --disconnect")):
+            with (self.subTest(choice=choice), patch("builtins.input", return_value="edge.example"),
+                  patch.object(cli.ui, "choose", return_value=choice),
+                  patch.object(cli.ui, "approve", return_value=False),
+                  patch.object(cli, "call", return_value={"text": "preview"}) as call):
+                cli.install(self.root, "vless", True)
+                if planned:
+                    call.assert_called_once_with(self.root, "plan", kind="vless", value=planned)
+                else:
+                    call.assert_not_called()
+        with (patch("builtins.input", return_value="edge.example --DISCONNECT"),
+              patch.object(cli.ui, "choose", return_value=1),
+              patch.object(cli, "call") as call, self.assertRaises(ValueError)):
+            cli.install(self.root, "vless", True)
+        call.assert_not_called()
 
     def test_legacy_background_job_keeps_code_read_only(self):
         with patch.object(bot, "unit_active", return_value=False), patch.object(bot, "run") as run:
@@ -709,7 +740,7 @@ class Components(unittest.TestCase):
                 self.assertEqual(call.await_count, 2)
                 call.reset_mock()
                 call.side_effect = [
-                    dict(kind="vless", value="example.org", digest="sha", text="plan"),
+                    dict(kind="vless", value="example.org --disconnect", digest="sha", text="plan"),
                     dict(job="id"),
                     dict(state="running", message="running"),
                     dict(state="ok", message="ok"),
@@ -719,11 +750,21 @@ class Components(unittest.TestCase):
                 self.assertIn("component:add:vless", buttons)
                 self.assertIn("component:status", buttons)
                 await click("component:add:vless")
-                state.set_state.assert_awaited_with(bot.Flow.component_input)
+                buttons = [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+                self.assertEqual(buttons, ["component:xray:stable", "component:xray:selective", "component:list"])
+                await click("component:xray:stable")
+                self.assertFalse(data["component_selective"])
+                self.assertEqual(show.await_args.args[2].inline_keyboard[-1][0].callback_data, "component:add:vless")
                 cb.message.from_user = owner
+                cb.message.text = "example.org --DISCONNECT"
+                await bot.component_input(cb.message, state)
+                call.assert_not_awaited()
+                await click("component:add:vless")
+                await click("component:xray:selective")
+                state.set_state.assert_awaited_with(bot.Flow.component_input)
                 cb.message.text = "example.org"
                 await bot.component_input(cb.message, state)
-                call.assert_awaited_once_with("plan", kind="vless", value="example.org")
+                call.assert_awaited_once_with("plan", kind="vless", value="example.org --disconnect")
                 action = "component:apply:" + data["component_pending"][0]
                 cb.from_user = cb.message.chat = SimpleNamespace(id=43, type="private")
                 await click(action)

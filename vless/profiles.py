@@ -35,9 +35,9 @@ def page_policy(user):
 
 
 def page_amnezia(user):
-    """Unmigrated profiles keep exactly the key access they had before the split."""
-    apps, files = page_policy(user)
-    return user.get("page_amnezia", files and "happ" in apps)
+    """Happ and JSON also existed before VLESS could issue AmneziaVPN keys."""
+    page_policy(user)
+    return user.get("page_amnezia", False)
 
 
 def allow_amnezia(user):

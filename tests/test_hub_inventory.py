@@ -936,6 +936,12 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(speed.identity(binding), speed.identity(card))
                 with self.assertRaises(ValueError):
                     queues.selectors(source, interfaces, {})
+            archived = hub.fingerprint("awg3/antizapret", "retired")
+            mixed = dict(refs=[active["ref"], archived], expired_awg={archived: 1})
+            binding, found, partial = queues.live_subset(dict(card, profiles=[active]), mixed, interfaces, {})
+            self.assertEqual(found, expected)
+            self.assertFalse(partial)
+            self.assertEqual({row["ref"] for row in binding["profiles"]}, set(mixed["refs"]))
             with self.assertRaises(ValueError):
                 queues.live_subset(card, dict(refs=[active["ref"], "f"*64]), interfaces, {})
             with self.assertRaises(ValueError):

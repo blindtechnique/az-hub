@@ -19,7 +19,7 @@ from az_registry_cards import (
 )
 from az_registry_devices import DEVICE_OPS, DEVICE_SERVICES, device_command
 from az_registry_inventory import SAFE_NAME, compare, fingerprint, inspect, summary
-from az_registry_store import STORE, access_module, load, quota_module, save, speed_module, validate_devices, writer
+from az_registry_store import STORE, access_module, load, missing_refs, quota_module, save, speed_module, validate_devices, writer
 from az_registry_traffic import mark_online, missing_peer_labels, stats_reader, traffic
 
 __all__ = [
@@ -27,7 +27,7 @@ __all__ = [
     "DEVICE_OPS", "DEVICE_SERVICES", "SAFE_NAME", "STORE", "access_module", "attach",
     "cards", "change", "check_profile_speed", "closed", "compare", "device_action",
     "device_command", "effective", "exhausted", "fingerprint", "identities", "inspect",
-    "label", "load", "main", "mark_online", "missing_peer_labels", "needs_speed",
+    "label", "load", "main", "mark_online", "missing_peer_labels", "missing_refs", "needs_speed",
     "profile_modes", "quota_module", "register_issued", "request", "save", "service", "set_initial_apps",
     "speed_module", "speed_sync", "stats_reader", "summary", "traffic", "validate_devices", "writer",
 ]
@@ -346,11 +346,11 @@ def identities(root):
     result = {}
     for key in sorted(view.keys() | groups.keys()):
         group = groups.get(key, {})
-        if group.get("retired"):
+        if group.get("retired") or (key not in view and not missing_refs(group, set())):
             continue
         result[key] = dict(client_id=az_identity.client_id(key, group),
                            devices={did: dev["device_id"] for did, dev in group.get("devices", {}).items()},
-                           missing=view[key]["missing"] if key in view else len(group["refs"]))
+                           missing=view[key]["missing"] if key in view else len(missing_refs(group, set())))
     return dict(server_id=az_identity.server_id(root), clients=result, issues=len(inventory["issues"]))
 
 

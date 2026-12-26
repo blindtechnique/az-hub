@@ -489,9 +489,30 @@ def create_profile(root, name, service, duration="", preset="default"):
 
 
 def create(root):
-    kind = choose("Новый клиент", ["Постоянный", "Временный"])
+    kinds = ["Постоянный", "Временный", "По шаблону"]
+    if (root / "var/lib/az-hub-requests/requests.db").is_file() and bot_installed(root):
+        kinds.append("По заявке Telegram")
+    kind = choose("Новый клиент", kinds)
     if not kind:
         return
+    if kind in (3, 4):
+        import az_template_menu
+        import az_templates
+        try:
+            request = None
+            if kind == 4:
+                from az_bot_decisions import pending
+                items = pending(root)
+                if not items:
+                    input("  Нет заявок на первый доступ. Enter · Назад ")
+                    return
+                n = choose("Первый доступ", [f"№{r['id'][:6]} · Telegram ID {r['uid']}" for r in items])
+                if not n:
+                    return
+                request = items[n - 1]
+            return az_template_menu.console(root, request=request)
+        except az_templates.Error as exc:
+            raise ValueError(str(exc)) from None
     name = input("  Имя клиента › ").strip()
     if not name:
         return

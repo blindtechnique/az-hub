@@ -55,6 +55,20 @@ def build():
             shutil.copyfileobj(stream, sys.stdout.buffer)
 
 
+def build_server(folder: Path) -> Path:
+    """Build as nobody. Only the parent owns the destination and checks the result."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise ValueError("Адресная сборка доступна на Linux amd64")
+    account = pwd.getpwnam("nobody")
+    binary = folder / "xray"
+    with binary.open("xb") as out:
+        subprocess.run([sys.executable, "-I", "-", "--build"], input=Path(__file__).read_bytes(),
+                       cwd="/", env={"PATH":"/usr/bin:/bin"}, stdout=out, check=True,
+                       user=account.pw_uid, group=account.pw_gid, extra_groups=[], umask=0o077)
+    verify(binary, BINARY)
+    return binary
+
+
 def update(args):
     if os.geteuid() or platform.system() != "Linux" or platform.machine() != "x86_64":
         raise SystemExit("Обновление доступно от root на Linux amd64")
@@ -70,12 +84,7 @@ def update(args):
             binary = current
         else:
             print("Собираю Xray для адресного отключения. Действующий сервер продолжает работать.", flush=True)
-            account = pwd.getpwnam("nobody")
-            binary = Path(folder)/"xray"
-            with binary.open("xb") as out:
-                subprocess.run([sys.executable, "-I", "-", "--build"], input=Path(__file__).read_bytes(),
-                               cwd="/", env={"PATH":"/usr/bin:/bin"}, stdout=out, check=True,
-                               user=account.pw_uid, group=account.pw_gid, extra_groups=[], umask=0o077)
+            binary = build_server(Path(folder))
         verify(binary, BINARY)
         print("Обновление один раз переподключит VLESS.", flush=True)
         result = subprocess.run([sys.executable, str(Path(__file__).with_name("manage.py")), "update",

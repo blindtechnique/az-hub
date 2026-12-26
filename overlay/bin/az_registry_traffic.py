@@ -8,12 +8,12 @@ from az_identity import Record
 
 from az_registry_cards import label
 from az_registry_inventory import fingerprint, inspect
-from az_registry_store import STORE
+from az_registry_store import STORE, missing_refs
 
 
 def missing_peer_labels(root: Path, card: Record, group: Record) -> list[str]:
     """Identify a historical peer by its original credential; names only narrow the search."""
-    missing = set(group.get("refs", [])) - {r["ref"] for r in card["profiles"]}
+    missing = missing_refs(group, {r["ref"] for r in card["profiles"]})
     names = card["names"]
     if not missing or not names:
         return []

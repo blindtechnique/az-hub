@@ -61,6 +61,17 @@ def install(root, kind, existing_https):
         value = input("  Параметры через пробел · Enter для отмены › ").strip()
         if not value:
             return
+    if kind == "vless":
+        choice = ui.choose("Отзыв доступа VLESS", ["Штатная сборка", "Адресное отключение"],
+                           "Штатная сборка запрещает новые подключения. Открытые потоки могут остаться.\n"
+                           "Адресная завершает и потоки отозванного клиента. "
+                           "Это предварительная версия, для сборки нужны время и место в /tmp.")
+        if not choice:
+            return
+        if "--disconnect" in value.lower().split():
+            raise ValueError("Укажите только адрес и порты. Сборка выбирается отдельно.")
+        if choice == 2:
+            value += " --disconnect"
     print("  Проверяю параметры установки…", flush=True)
     plan = call(root, "plan", kind=kind, value=value)
     lines = [ui.clean(s) for s in plan["text"].splitlines()]

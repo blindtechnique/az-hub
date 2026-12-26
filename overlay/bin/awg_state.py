@@ -60,6 +60,30 @@ def set_expiry(path, name, svc, end):
     atomic(path, b"".join(line + b"\n" for line in keep))
 
 
+def record_expiry(ledger: Path, name: str, svc: str, end: str, ref: str) -> None:
+    """Only invoked after the exact peer is gone from both disk and the live interface."""
+    path = ledger.with_name("client-registry.json")
+    if not path.exists():
+        return  # Standalone AWG installation.
+    if (not re.fullmatch(r"[a-f0-9]{64}", ref) or not re.fullmatch(r"[0-9]{1,12}", end)
+            or not 0 < int(end) <= time.time()):
+        raise ValueError("Не подтверждён срок AWG")
+    import az_registry_store as registry
+    # The caller already owns the AWG lock. Never wait here for a registry
+    # writer that may in turn be waiting for AWG. Keep the ledger for retry.
+    with registry.writer(path, blocking=False):
+        prefix = f"{name}\t{svc}\t".encode()
+        if [row for row in ledger.read_bytes().splitlines() if row.startswith(prefix)] != [prefix + end.encode()]:
+            raise ValueError("Изменился срок AWG")
+        groups = registry.load(path)
+        for group in groups.values():
+            if ref in group["refs"]:
+                if group.setdefault("expired_awg", {}).get(ref) != int(end):
+                    group["expired_awg"][ref] = int(end)
+                    registry.save(path, groups)
+                return
+
+
 def remove_peer(path, pub):
     text = path.read_bytes().decode("utf-8")
     blocks = re.split(r"(?m)(?=^[ \t]*\[Peer\][ \t]*(?:#.*)?\r?$)", text)
@@ -136,6 +160,8 @@ def main(cmd, *args):
                 protect(child)
     elif cmd == "expiry":
         set_expiry(path, *args[1:])
+    elif cmd == "expired":
+        record_expiry(path, *args[1:])
     elif cmd == "remove":
         remove_peer(path, args[1])
     elif cmd == "append":

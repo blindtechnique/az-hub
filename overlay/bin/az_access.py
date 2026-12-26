@@ -127,6 +127,13 @@ def change(root, groups, card, action, confirm, now=None):
                     selective_disconnect=any(r["source"] == "vless" for r in card["profiles"]) and selective_disconnect(root),
                     delete_at=rule["until"]+3*86400 if temporary else None, profiles=card["profiles"], missing=card["missing"],
                     warnings=warnings(root, card), closed=registry.closed(dict(access=rule,budget=card.get("budget",{})), now))
+        if rule["until"] != card.get("access", EMPTY)["until"]:
+            earlier = [r["expires"] for r in card["profiles"] if r["source"].startswith("awg")
+                       and r.get("expires") and (not rule["until"] or r["expires"] < rule["until"])]
+            if earlier:
+                date = dt.datetime.fromtimestamp(min(earlier), UTC).strftime("%d.%m.%Y %H:%M")
+                plan["warnings"].append("У AWG есть отдельный срок. Продление карточки его не меняет. "
+                                        f"Ближайшее удаление профиля {date} UTC.")
         if changes:
             plan["changes"] = changes
         if toggle and connections != card.get("connection_rules", {}):
@@ -658,6 +665,26 @@ def doctor(root, now, command=subprocess.run):
         return False, "не удалось проверить таймер или прочитать результат сверки"
 
 
+def _restored_peers(root, path, groups, rows):
+    """A later loss of a returned key must require a fresh revocation."""
+    expired = {ref for g in groups.values() for ref in g.get("expired_awg", {})}
+    if not expired or not any(r["ref"] in expired for r in rows):
+        return
+    with registry.writer(path, blocking=False):
+        latest = registry.load(path)
+        present = {r["ref"] for r in registry.inspect(root)["records"] if r["source"].startswith("awg")}
+        changed = False
+        for g in latest.values():
+            receipts = g.get("expired_awg", {})
+            for ref in receipts.keys() & present:
+                del receipts[ref]
+                changed = True
+            if not receipts:
+                g.pop("expired_awg", None)
+        if changed:
+            registry.save(path, latest)
+
+
 def sync(root, command=run):
     path = root / registry.STORE
     report = path.parent/"access-status.json"
@@ -690,8 +717,14 @@ def sync(root, command=run):
         kinds = {("openvpn" if r["source"] == "openvpn" else "vless" if r["source"] == "vless" else "wg")
                  for r in rows if r["ref"] in policies}
         errors = list(meter_errors)
-        in_progress = {r for g in active.values() if g.get("deleting") for r in g["refs"]}
-        if owners.keys() - in_progress - policies.keys():
+        try:
+            _restored_peers(root, path, groups, rows)
+        except (OSError, ValueError):
+            errors.append("Не удалось обновить отметки об истечении срока AWG")
+        # A receipt is only evidence for an absent key. Restored peers always
+        # take their original policy, even if a previous timer revoked them.
+        present = set(policies)
+        if any(registry.missing_refs(g, present) for g in active.values() if not g.get("deleting")):
             errors.append("Не все профили найдены")
         managed = sorted(previous | kinds)
         removed = (set(old.get("cards", {})) | set(old.get("pending", []))) - set(cards)
@@ -764,7 +797,7 @@ def removal_jobs(group, inventory):
     refs = set(group["refs"])
     if inventory["issues"] or any(d.get("pending") for d in group.get("devices",{}).values()):
         raise ValueError("Проверьте реестр и незавершённые операции устройств")
-    if not group.get("deleting") and refs - {r["ref"] for r in rows}:
+    if not group.get("deleting") and registry.missing_refs(group, {r["ref"] for r in rows}):
         raise ValueError("Не все исходные ключи найдены")
     jobs = {}
     for row in rows:

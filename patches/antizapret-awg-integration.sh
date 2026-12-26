@@ -285,6 +285,7 @@ OVERLAY_MODULES=(
     "$OVERLAY/bin/az_mt_docker.py" "$OVERLAY/bin/az_mt_selfmask.py" "$OVERLAY/bin/az_mt_status.py"
     "$OVERLAY/bin/az_registry_store.py" "$OVERLAY/bin/az_registry_inventory.py" "$OVERLAY/bin/az_connections.py" "$OVERLAY/bin/az_registry_cards.py"
     "$OVERLAY/bin/az_registry_devices.py" "$OVERLAY/bin/az_registry_traffic.py" "$OVERLAY/bin/az_registry_page.py"
+    "$OVERLAY/bin/az_templates.py" "$OVERLAY/bin/az_template_issue.py" "$OVERLAY/bin/az_template_menu.py"
     "$OVERLAY/bin/awg_stats_wg.py" "$OVERLAY/bin/awg_stats_ovpn.py" "$OVERLAY/bin/awg_stats_vless.py" "$OVERLAY/bin/awg_stats_views.py"
     "$OVERLAY/bin/awg-doctor-endpoints.sh" "$OVERLAY/bin/awg-doctor-profiles.sh" "$OVERLAY/bin/awg-doctor-kernel.sh"
 )

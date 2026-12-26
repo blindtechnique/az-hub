@@ -208,13 +208,21 @@ async def preview(message, state, kind, value, *, call):
 
 
 async def typed_input(message, state, *, call):
-    kind = (await state.get_data()).get("component_kind")
+    data = await state.get_data()
+    kind = data.get("component_kind")
     if kind in COMPONENTS:
-        return await preview(message, state, kind, message.text.strip(), call=call)
+        value = message.text.strip()
+        if kind == "vless":
+            if "--disconnect" in value.lower().split():
+                return await message.answer("Укажите только адрес и порты. Сборка выбирается отдельно.")
+            if data.get("component_selective"):
+                value += " --disconnect"
+        return await preview(message, state, kind, value, call=call)
 
 
 def install_action(action):
-    return action.startswith(("component:add:", "component:apply:")) or action == "component:status"
+    return action.startswith(("component:add:", "component:apply:")) or action in (
+        "component:status", "component:xray:stable", "component:xray:selective")
 
 
 async def install(c, state, action, *, owner, inventory, input_state, call, show):
@@ -224,8 +232,8 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
     await state.clear()
     nav = back("component:list")
     try:
-        if action.startswith("component:add:"):
-            kind = action.split(":")[-1]
+        if action.startswith("component:add:") or action in ("component:xray:stable", "component:xray:selective"):
+            kind = "vless" if action.startswith("component:xray:") else action.split(":")[-1]
             installed = inventory()
             if kind not in installed.missing():
                 raise ValueError("Компонент уже установлен или недоступен.")
@@ -238,6 +246,15 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
                     "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
                 )
             elif kind == "vless":
+                if action == "component:add:vless":
+                    return await show(c, "🧩 <b>Отзыв доступа VLESS</b>\n\n"
+                                      "Штатная сборка запрещает новые подключения. Открытые потоки могут остаться.\n\n"
+                                      "Адресная завершает и текущие потоки отозванного клиента. "
+                                      "Это предварительная версия, для сборки нужны время и место в /tmp.",
+                                      kb([[("Штатная сборка", "component:xray:stable")],
+                                          [("Адресное отключение", "component:xray:selective")], nav]))
+                await state.update_data(component_selective=action == "component:xray:selective")
+                nav = back("component:add:vless")
                 prompt = (
                     "Введите домен или IPv4 входа. Порт TCP REALITY по умолчанию 443. "
                     "Действующий HTTPS будет использован автоматически.\n\n"

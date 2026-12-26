@@ -256,6 +256,11 @@ add_client() {
         AWG_OBFUSCATION="$(python3 "$(dirname "$STATE_TOOL")/client_testa.py" "$4" <<<"$AWG_OBFUSCATION")" \
             || die "Не удалось подготовить $4"
     fi
+    if [ "${5:-}" = mobile ]; then
+        # Only the new peer. Keep a smaller administrator-selected MTU.
+        [[ "${MTU:-1320}" =~ ^[0-9]{3,5}$ ]] || die "Проверьте MTU слоя"
+        if (( 10#${MTU:-1320} > 1280 )); then MTU=1280; fi
+    fi
     # Всё, что создаётся дальше, — секрет: в .conf лежит приватный ключ клиента
     # и preshared-key, и то же самое целиком повторяется в QR-.png и в
     # vpn://-ссылке рядом. Без umask они получались 0644 в каталоге 0755, то
@@ -420,6 +425,13 @@ del_client() {
         fi
     fi
     local base="${outdir}/${svc}-$name"
+    if [ -n "${3:-}" ]; then
+        # expire-check only. Manual and registry-driven removals have their
+        # own confirmation and must never manufacture an expiry receipt.
+        local ref
+        ref="$(device_ref "$svc" "$cpub")" || return 1
+        python3 "$STATE_TOOL" expired "$EXPIRY_FILE" "$name" "$svc" "$3" "$ref" || return 1
+    fi
     python3 "$STATE_TOOL" expiry "$EXPIRY_FILE" "$name" "$svc" "" || return 1
     python3 "$STATE_TOOL" remove-exports "$base" || return 1
     log "Клиент удалён"
@@ -564,7 +576,7 @@ expire_check() {
             err "Повреждён срок клиента $name"
             rc=1
         elif [ "$now" -ge "$when" ]; then
-            ( del_client "$name" "$svc" ) </dev/null || rc=1
+            ( del_client "$name" "$svc" "$when" ) </dev/null || rc=1
         fi
     done < "$EXPIRY_FILE"
     return "$rc"
@@ -618,10 +630,11 @@ case "${1:-}" in
         activate_saved "$2" "$3" ;;
     add)
         [ $# -ge 2 ] || die "Укажи имя: add <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31] [--ttl 2h]"
-        name="$2"; svc="antizapret"; ttl=""; preset=""
+        name="$2"; svc="antizapret"; ttl=""; preset=""; mobile=""
         shift 2
         while [ $# -gt 0 ]; do
             case "$1" in
+                --mobile) [ -z "$mobile" ] || die "Повтор --mobile"; mobile=mobile; shift ;;
                 --client-preset)
                     [[ -z "$preset" && "${2:-}" =~ ^(default|quic|dns|random|testa|testb|testc)$ ]] || die "Укажите один --client-preset default|quic|dns|random"
                     case "$2" in
@@ -640,7 +653,7 @@ case "${1:-}" in
             esac
         done
         [ ! -e "$AWG_DIR/.restore-in-progress" ] || die "Сначала завершите восстановление"
-        add_client "$name" "$svc" "$ttl" "${preset:-default}" ;;
+        add_client "$name" "$svc" "$ttl" "${preset:-default}" "$mobile" ;;
     del)
         [ $# -ge 2 ] || die "Укажи имя: del <name> [antizapret|vpn|antizapret3|vpn3|antizapret31|vpn31]"
         del_client "$2" "${3:-antizapret}"

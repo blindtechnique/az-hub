@@ -298,6 +298,21 @@ class RegistryReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live.xray_online("alex@az")
 
+    def test_vless_reader_reports_key_grant_separately_for_old_links(self):
+        release = self.root/"opt/antizapret-vless/current"
+        release.mkdir(parents=True)
+        shutil.copyfile(ROOT/"vless/profiles.py", release/"profiles.py")
+        (release/"amnezia.py").touch()
+        old = dict(expires=0, page_apps=["happ"], page_json=True)
+        users = {"old": old, "denied": dict(old, page_amnezia=False),
+                 "allowed": dict(old, page_amnezia=True)}
+        state = self.root/"etc/antizapret-vless/state.json"
+        state.write_text(json.dumps(dict(port=443, base="https://example.test", users=users)))
+        view = service.read_view(self.root, json.dumps(dict(actor=42, op="vless")).encode())
+        self.assertTrue(all(info["native_apps"] for info in view.values()))
+        self.assertEqual({name: info["page_amnezia"] for name, info in view.items()},
+                         {"old":False, "denied":False, "allowed":True})
+
     def test_vless_reader_filters_modes_and_excludes_private_data(self):
         raw = json.dumps(dict(actor=42, op="vless")).encode()
         state = self.root/"etc/antizapret-vless/state.json"

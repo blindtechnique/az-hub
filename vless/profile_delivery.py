@@ -10,7 +10,7 @@ import feed as delivery
 import network as net
 import options
 import profiles as p
-from subscription_links import (app_groups, connection_pages, mobile_feed, mobile_path, ng_vpn,
+from subscription_links import (app_groups, connection_pages, issued_amnezia, mobile_feed, mobile_path, ng_vpn,
                                 ng_xhttp_feed, profile_options, protect_subscriptions, published_links,
                                 restrict_feeds)
 
@@ -46,6 +46,27 @@ def page_link(c: Config, name: str, scope: str, *, feed: Path) -> dict[str, str]
     if path not in json.loads(feed.read_bytes()).get("pages", {}):
         return {}
     return {"page": p.advertised(c)["base"] + path}
+
+
+def legacy_key_users(c: Config, *, feed: Path) -> list[str]:
+    """Verify every old grant before letting the updater commit any permission."""
+    candidates = {}
+    for name, user in c["users"].items():
+        if "page_amnezia" not in user and p.active(user):
+            apps, files = p.effective_page_policy(user)
+            if files and "happ" in apps:
+                candidates[name] = user
+    if not c["base"] or not candidates:
+        return []
+    try:
+        previous = json.loads(feed.read_bytes())
+        key_pages = {g["page"] for g in previous.get("downloads", {}).values() if g.get("amnezia")}
+        return [name for name, user in candidates.items()
+                if issued_amnezia(c, name, user, previous, key_pages)]
+    except FileNotFoundError:
+        return []
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+        raise ValueError("Не удалось сверить прежние ссылки AmneziaVPN. Проверьте данные VLESS") from exc
 
 
 def build(c: Config, nets: list[str], binary: Path,

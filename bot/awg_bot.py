@@ -1104,6 +1104,7 @@ def creation_flow():
         create=attach_create, deliver=send_created, input_state=Flow.hub_input,
         name_re=NAME_RE, presets=CLIENT_PRESETS, services=SVC_TITLE, version=primary_version,
         created=client_notice, isolated=registry_reader.isolated(),
+        mt_enabled=mt_card_available,
     )
 
 
@@ -1146,6 +1147,9 @@ async def hub_menu(c, state, action):
         import mt_card
         return await mt_card.menu(c, state, key, arg, call=component_call, show=show, manager=manager)
     data = await state.get_data()
+    if op == "tpl":
+        # A stale template button must not clear a newer draft or approval.
+        return await creation_flow().menu(c, state, op, key, arg, data)
     if "page_offer" in data and op in ("address", "apply", "toggle", "more", "issue", "awgapps"):
         # A pre-upgrade request draft was scoped to one profile and one account.
         raise ValueError("Подтверждение устарело. Откройте карточку заново.")

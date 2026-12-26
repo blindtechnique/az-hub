@@ -787,6 +787,24 @@ class Cases(unittest.TestCase):
                     self.assertEqual(rows(target) if target.path.exists() else [], expected)
         self.assertEqual(rows(source), original)
 
+    def test_connection_templates_only_into_empty_catalog(self):
+        import az_templates as t
+        self.page(self.a)
+        self.page(self.b)
+        item = t.draft("mobile", t.BUILTINS["mobile"])
+        arg = t.packed(dict(draft=item, title="Для телефона"))
+        _, stamp = t.edit(self.a.root, "template-save", arg, "", None)
+        t.edit(self.a.root, "template-save", arg, stamp, lambda: None)
+        self.cli(self.a, "backup", self.file)
+        self.migrate("--plan")
+        self.assertFalse(self.b.templates.exists())
+        self.migrate("--apply", "--accept-clients")
+        self.assertEqual(t.saved(self.b.root), t.saved(self.a.root))
+        existing = t.packed(dict(version=1, items={}))
+        self.b.templates.write_text(existing)
+        self.migrate("--apply", "--accept-clients")
+        self.assertEqual(self.b.templates.read_text(), existing)
+
     def test_speed_recovered_on_empty_registry_without_inheriting_by_name(self):
         hub = backup.registry
         self.page(self.a)
@@ -1036,6 +1054,99 @@ for name in backup.page_style.SITES:
                                   apply=lambda c: h.v.write_bytes(m.encode(c))))
         self.start(patch.object(m.net, "discover", return_value=["198.18.0.0/15"]))
 
+    def checkpoint(self, hub, state, counters=None):
+        import awg_stats
+        snapshot = m.traffic_snapshot(state, "1" * 32, counters or {})
+        awg_stats.ingest_vless(snapshot, staging=hub.db)
+
+    def vless_archive(self):
+        state = fixture()
+        self.vless(self.a, state)
+        self.checkpoint(self.a, state, {"user>>>alice@az>>>traffic>>>uplink": 123})
+        self.cli(self.a, "backup", self.file)
+        self.vless(self.b, dict(state, users={}))
+        return state
+
+    def test_retry_legacy_vless_checkpoint_only_for_same_migration(self):
+        state = self.vless_archive()
+        empty = m.read()
+        self.checkpoint(self.b, state)
+        with self.assertRaisesRegex(ValueError, "история статистики"):
+            self.migrate("--plan")  # Still active.
+        self.checkpoint(self.b, empty)
+        self.b.key.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.a.key, self.b.key)
+        with self.assertRaisesRegex(ValueError, "история статистики"):
+            self.cli(self.b, "restore", self.file, "--recover-stats", "--plan")
+        # An old rollback left only inactive accounts. Planning must not clean the database.
+        self.migrate("--plan", "--keep-links")
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT name,active FROM vless_clients").fetchall(), [("alice", 0)])
+            db.execute("INSERT INTO vless_cursor SELECT 'alice@vpn','run',identity,0,0 FROM vless_clients")
+            db.commit()
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertEqual(m.read()["users"], state["users"])
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(123, 0)])
+
+    def test_retry_refuses_unrelated_or_used_statistics(self):
+        state = self.vless_archive()
+        self.checkpoint(self.b, state)
+        self.checkpoint(self.b, m.read())
+        original = self.root / "inactive.db"
+        backup.db_copy(self.b.db, original)
+        for sql in (
+            "UPDATE vless_clients SET identity=lower(hex(randomblob(32)))",
+            "UPDATE vless_clients SET name='bob'",
+            "INSERT INTO vless_clients SELECT lower(hex(randomblob(32))),'bob',0,seen FROM vless_clients",
+            "INSERT INTO vless_cursor SELECT 'alice@az','run',identity,0,1 FROM vless_clients",
+            "INSERT INTO vless_cursor SELECT 'alice@vpn','run',identity,1,0 FROM vless_clients",
+            "INSERT INTO vless_cursor SELECT 'bob@az','run',identity,0,0 FROM vless_clients",
+            "INSERT INTO vless_daily SELECT identity,'az','2026-01-01',1,0,1 FROM vless_clients",
+            "INSERT INTO vless_last SELECT identity,'192.0.2.1',1,1 FROM vless_clients",
+            "INSERT INTO totals(pubkey,rx_life) VALUES('wg',1)",
+            "INSERT INTO ovpn_sessions(session,tx) VALUES('ovpn',1)",
+        ):
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.b.db)) as db:
+                backup.db_copy(original, self.b.db)
+                db.execute(sql)
+                db.commit()
+                before = list(db.iterdump())
+                with self.assertRaisesRegex(ValueError, "история статистики"):
+                    self.migrate("--apply", "--accept-clients")
+                self.assertEqual(list(db.iterdump()), before)
+
+    def test_traffic_during_vless_start_blocks_restore_and_survives_undo(self):
+        self.vless_archive()
+
+        def apply(config):
+            self.b.v.write_bytes(m.encode(config))
+            counters = {"user>>>alice@az>>>traffic>>>uplink": 11} if config["users"] else {}
+            self.checkpoint(self.b, config, counters)
+
+        with patch.object(m, "apply", apply), self.assertRaisesRegex(ValueError, "появилась статистика"):
+            self.migrate("--apply", "--accept-clients")
+        self.assertFalse(m.read()["users"])
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(11, 0)])
+
+    def test_rollback_keeps_new_vless_traffic(self):
+        state = self.vless_archive()
+
+        def apply(config):
+            if not config["users"]:
+                self.checkpoint(self.b, state, {"user>>>alice@vpn>>>traffic>>>downlink": 17})
+            self.b.v.write_bytes(m.encode(config))
+            self.checkpoint(self.b, config)
+
+        with patch.object(m, "apply", apply), patch.object(backup.Hub, "writer_state", side_effect=[1, 2]):
+            with self.assertRaisesRegex(ValueError, "изменились AWG"):
+                self.migrate("--apply", "--accept-clients")
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(0, 17)])
+        with self.assertRaisesRegex(ValueError, "история статистики"):
+            self.migrate("--plan")
+
     def test_vless_rollback_preserves_revocation_and_migration_rotates(self):
         c = fixture()
         self.vless(self.a, c)
@@ -1095,6 +1206,46 @@ for name in backup.page_style.SITES:
         self.assertTrue(g.call("link")["url"].endswith(token))
         self.assertIsNone(g.get(token))
         self.assertTrue(g.call("options")["needs_sync"])
+
+    def test_expired_awg_keeps_mixed_page_and_checks_surviving_download(self):
+        import awg_state
+        hub = backup.registry
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = self.b = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        peer = g.put("etc/amnezia/amneziawg/antizapret-awg.conf", "[Peer]\n# alex\nPublicKey = " + g.pub + "\n")
+        export = g.put("opt/antizapret-awg/clients/antizapret/antizapret-alex-am.conf", g.raw)
+        g.apply("merge", next(c["id"] for c in g.cards() if c["id"] != g.id))
+        token = g.issue()
+        group = hub.load(h.reg)[g.id]
+        items = {i["fmt"]: i for i in group["share"]["items"]}
+        self.assertEqual(set(items), {"wg", "awg"})
+        keep, drop = items["wg"]["file"], items["awg"]["file"]
+        original = g.get(keep)
+        self.assertTrue(original and g.get(drop))
+        ledger = g.put("opt/antizapret-awg/expiry.tsv", "alex\tantizapret\t1\n")
+        peer.unlink()
+        export.unlink()
+        with self.assertRaises(ValueError):
+            h.publish_cards({g.id: group})
+        awg_state.record_expiry(ledger, "alex", "antizapret", "1", items["awg"]["ref"])
+        ledger.write_text("")
+        self.assertEqual(g.call("show")["missing"], 0)
+        self.assertEqual(g.get(keep), original)
+        self.assertIsNone(g.get(drop))
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertEqual(group["share"], hub.load(h.reg)[g.id]["share"])
+        self.assertEqual(g.get(keep), original)
+        self.assertIsNone(g.get(drop))
+        self.assertEqual([i["file"] for i in g.page(token)["bundles"]], [keep])
+        g.wg.unlink()
+        with self.assertRaises(ValueError):
+            h.publish_cards(hub.load(h.reg))
 
     def test_restore_keeps_matrix_and_original_download(self):
         g = test_hub_share.Grants()
@@ -1294,7 +1445,15 @@ for name in backup.page_style.SITES:
         self.a.style.write_text('{"heading":"Target"}')
         self.a.v.write_bytes(m.encode(dict(c, users={})))
         self.b = self.a
-        with patch.object(backup.Hub, "publish_cards", side_effect=ValueError("injected")):
+
+        def apply(state):
+            # The live VLESS writer checkpoints both sides of each switch, including undo.
+            self.checkpoint(self.a, m.read())
+            self.a.v.write_bytes(m.encode(state))
+            self.checkpoint(self.a, state)
+
+        with patch.object(m, "apply", apply), patch.object(
+                backup.Hub, "publish_cards", side_effect=ValueError("injected")):
             # Simulate the final registry write failing after all transports and SQLite.
             with self.assertRaisesRegex(ValueError, "injected"):
                 self.migrate("--apply", "--accept-clients")

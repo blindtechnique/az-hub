@@ -56,6 +56,20 @@ def validate_devices(group: Record) -> None:
         seen.update(refs)
 
 
+def missing_refs(group: Record, present: set[str]) -> set[str]:
+    """Keep retired identities reserved, but only expect peers not revoked by the TTL timer."""
+    return set(group["refs"]).difference(present, group.get("expired_awg", {}))
+
+
+def _validate_expiry(group: Record) -> None:
+    if "expired_awg" not in group:
+        return
+    expired = group["expired_awg"]
+    if (not isinstance(expired, dict) or not expired.keys() <= set(group["refs"])
+            or any(type(end) is not int or not 0 < end < 10**12 for end in expired.values())):
+        raise ValueError("Повреждена отметка об истечении срока AWG")
+
+
 def load(path: Path) -> dict[str, Record]:
     if path.is_symlink():
         raise ValueError("Проверьте путь к реестру")
@@ -75,6 +89,7 @@ def load(path: Path) -> dict[str, Record]:
                 or not isinstance(group["description"], str)
                 or not isinstance(group["public"], list) or not set(group["public"]) <= set(refs)):
             raise ValueError("Повреждена карточка клиента")
+        _validate_expiry(group)
         if "connections" in group:
             az_connections.validate(group["connections"])
         if "access" in group:
@@ -134,6 +149,7 @@ def save(path: Path, groups: dict[str, Record]) -> None:
     for group in groups.values():
         import az_registry_page
         az_registry_page.validate(group)
+        _validate_expiry(group)
         if "connections" in group:
             az_connections.validate(group["connections"])
     az_identity.prepare(groups)
@@ -149,10 +165,11 @@ def save(path: Path, groups: dict[str, Record]) -> None:
 
 
 @contextlib.contextmanager
-def writer(path: Path) -> Iterator[TextIO]:
+def writer(path: Path, *, blocking: bool = True) -> Iterator[TextIO]:
     import fcntl
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(actions, fcntl.LOCK_EX)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        fcntl.flock(actions, flags)
+        fcntl.flock(lock, flags)
         yield lock

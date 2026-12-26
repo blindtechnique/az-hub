@@ -102,6 +102,7 @@ class AppExport(unittest.TestCase):
                         self.assertEqual(resolved.get("routing"), source.get("routing"))
 
     def test_cli_export_preserves_original_json_and_routing(self):
+        self.user["page_amnezia"] = True
         original = copy.deepcopy(self.c)
         self.assertTrue(self.cli("list", "--all")["alice"]["native_apps"])
         for transport, option in (("tcp", "--tcp"), ("xhttp", "--xhttp"), ("tls", "--xhttp-tls")):
@@ -116,7 +117,44 @@ class AppExport(unittest.TestCase):
                     self.check_key(key, before, mode)
         self.assertEqual(original, self.c)
 
+    def test_pre_key_release_keeps_68_downloads_until_explicit_opt_in(self):
+        # 1.5.1 could have all three transports, Happ and JSON, but no key grant.
+        original = self.build()
+        self.assertEqual((sum(k.startswith("/") for k in original), len(original["groups"]),
+                          len(original["pages"]), len(original["downloads"])), (19, 6, 3, 68))
+        self.assertFalse(self.cli("list", "--all")["alice"]["page_amnezia"])
+        self.assertFalse(any("amneziaFiles" in page or "amneziaKeys" in page
+                             for page in original["pages"].values()))
+        with self.assertRaises(ValueError):
+            self.cli("export", "alice", "--file-app", "amnezia")
+        # Neither the old CLI syntax nor disabling and re-enabling JSON is consent.
+        all_apps = "happ,v2rayng,singbox:on"
+        for policy in ("v2rayng:on", "happ:off", "happ:on", all_apps):
+            m.change_access(self.c, "alice", "page-policy", policy, 0)
+            self.assertFalse(any(g.get("amnezia") for g in self.build().get("downloads", {}).values()))
+        self.assertEqual(original, self.build())
+
+        m.change_access(self.c, "alice", "page-policy", all_apps + ":amnezia=on", 0)
+        enabled = self.build()
+        keys = set(enabled["downloads"]) - set(original["downloads"])
+        self.assertEqual(len(keys), 18)
+        for section in ("groups", "pages", "downloads"):
+            for path, grant in original[section].items():
+                if section == "pages":
+                    self.assertEqual({k:v for k,v in enabled[section][path].items() if k != "amneziaFiles"}, grant)
+                else:
+                    self.assertEqual(enabled[section][path], grant)
+        m.change_access(self.c, "alice", "page-policy", all_apps + ":amnezia=off", 0)
+        revoked = self.build()
+        self.assertEqual(revoked, original)
+        for path in keys:
+            self.assertIn(b"200 OK", fetch(enabled, path[1:])[0])
+            for data in (original, revoked):
+                for method in ("GET", "HEAD"):
+                    self.assertIn(b"404", fetch(data, path[1:], method)[0])
+
     def test_page_keys_match_only_issued_happ_files(self):
+        self.user["page_amnezia"] = True
         data = self.build()
         for page in data["pages"].values():
             mapping = page["amneziaFiles"]
@@ -140,6 +178,7 @@ class AppExport(unittest.TestCase):
         self.assertIn(b"404", fetch(self.build(), key)[0])
 
     def test_independent_amnezia_keeps_keys_without_json_or_subscription(self):
+        self.user["page_amnezia"] = True
         baseline = self.build()
         path = m.mobile_path(self.c, self.user, "page-az")
         legacy = baseline["pages"][path]["amneziaFiles"]
@@ -210,10 +249,11 @@ class AppExport(unittest.TestCase):
         self.assertNotIn("device_binding", self.user)
 
     def test_restrictions_revoke_keys_and_preserve_other_grants(self):
+        self.user["page_amnezia"] = True
         before = self.build()
         page = m.mobile_path(self.c, self.user, "page-az")
         key = next(iter(before["pages"][page]["amneziaFiles"].values()))
-        for rule in (dict(page_json=False), dict(page_apps=["v2rayng"]), dict(device_binding=dict(nonce="a"*64)),
+        for rule in (dict(page_amnezia=False), dict(device_binding=dict(nonce="a"*64)),
                      dict(hub_access=dict(disabled_modes=["az"])), dict(expires=1), dict(hub_access=dict(paused=True)),
                      dict(quota=dict(limit=3, up=1, down=2, raw=[0]*4, run="b"*32))):
             with self.subTest(rule=rule), patch.dict(self.user, rule):
@@ -222,7 +262,7 @@ class AppExport(unittest.TestCase):
                 self.assertNotIn("amneziaFiles", data.get("pages", {}).get(page, {}))
                 with self.assertRaises(ValueError):
                     self.cli("export", "alice", "--file-app", "amnezia")
-                if rule.get("page_json") is False:
+                if rule.get("page_amnezia") is False:
                     self.assertEqual(data["groups"], before["groups"])
                     self.assertEqual(data["pages"][page]["choices"], before["pages"][page]["choices"])
         self.assertEqual(before, self.build())
@@ -243,6 +283,7 @@ class AppExport(unittest.TestCase):
         self.assertEqual(m.app_link(self.c, self.user, data, "incy"), {})
 
     def test_existing_links_refresh_server_routes_without_widening_access(self):
+        self.user["page_amnezia"] = True
         data = self.build()
         page = m.mobile_path(self.c, self.user, "page-az")
         key = next(iter(data["pages"][page]["amneziaFiles"].values()))

@@ -816,6 +816,14 @@ esac''',
             self.assertNotIn("AWG_ENDPOINT3", p.read_state(self.services))
             self.assertIn("RandomTrailers = on", cfg.read_text())
             self.assertIn("DisableCookies = on", cfg.read_text())
+        before = {path: path.read_bytes() for path in clients}
+        shell(client, "add", "mobile31", "antizapret31", "--mobile")
+        mobile, = list(self.d.rglob("antizapret31-mobile31-am.conf"))
+        self.assertIn("MTU = 1280", mobile.read_text())
+        self.assertIsNone(p.client_testa.saved_preset(mobile.read_text().splitlines()))
+        shell(client, "regen-all", "awg31")
+        self.assertIn("MTU = 1280", mobile.read_text())
+        self.assertEqual(before, {path: path.read_bytes() for path in clients})
         for path, data in old.items():
             self.assertEqual(path.read_bytes(), data)
 

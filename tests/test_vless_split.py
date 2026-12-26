@@ -1,5 +1,6 @@
 """Offline contracts for the installed az-vless CLI used by the bot and restore."""
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -37,6 +38,82 @@ class VlessCommands(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             m.main(m.parser().parse_args(args))
         return json.loads(out.getvalue()) if out.getvalue() else None
+
+    def update(self):
+        def publish(c, *args, **kwargs):
+            for path, data in m.build(c, self.nets, m.XR, verify=False).items():
+                m.write(path, data)
+            (m.ETC/"pending.json").unlink(missing_ok=True)
+        with (patch.object(m, "stage", return_value=m.ETC/"release"),
+              patch.object(m.service_files, "order_legacy_recovery", return_value=False),
+              patch.object(m, "project_access"), patch.object(m, "_apply", side_effect=publish)):
+            self.cli("update", "--xray", "local", "--sha256", "test")
+        return json.loads(m.FEED.read_bytes())
+
+    def test_update_distinguishes_151_and_alpha_with_identical_happ_json_policy(self):
+        self.user["legacy_links"] = {"page-az":"d"*64, "app-happ-az":"e"*64}
+        bob = self.config["users"]["bob"] = m.p.new_user()
+        bob.update(page_apps=["happ"], page_json=True)
+        for disabled in ([], ["vpn"], ["az"]):
+            with self.subTest(disabled=disabled):
+                self.user["hub_access"] = dict(disabled_modes=disabled)
+                self.save()
+                before = json.loads(m.FEED.read_bytes())
+                self.assertEqual(self.update(), before)
+                self.assertFalse(self.cli("list", "--all")["alice"]["page_amnezia"])
+                # Alpha published these keys before storing a separate switch.
+                with patch.dict(self.user, page_amnezia=True):
+                    previous = m.profile_delivery.render_feed(self.config, self.nets)
+                m.write(m.FEED, m.encode(previous))
+                self.assertEqual(self.update(), previous)
+                self.assertEqual(self.update(), previous)
+                view = self.cli("list", "--all")
+                self.assertTrue(view["alice"]["page_amnezia"])
+                self.assertFalse(view["bob"]["page_amnezia"])
+                self.assertEqual(m.read()["users"]["bob"], bob)
+                self.assertEqual(m.read()["users"]["alice"], dict(self.user, page_amnezia=True))
+
+    def test_update_rejects_stale_incomplete_or_foreign_grants(self):
+        with patch.dict(self.user, page_amnezia=True):
+            issued = m.profile_delivery.render_feed(self.config, self.nets)
+        path = m.mobile_path(self.config, self.user, "page-az")
+        key = next(iter(issued["pages"][path]["amneziaFiles"].values()))
+        group = issued["downloads"]["/" + key]["group"]
+        for damage in ("foreign", "binding", "wrong-mode", "unlisted", "missing", "detached", "hidden", "corrupt"):
+            with self.subTest(damage=damage):
+                bad = copy.deepcopy(issued)
+                if damage == "foreign":
+                    bad["groups"][group]["profiles"][0]["uid"] = self.user["vpn"]
+                elif damage == "binding":
+                    bad["_bindings"] = {group: {}}
+                elif damage == "wrong-mode":
+                    bad["downloads"]["/" + key]["mode"] = "vpn"
+                elif damage == "unlisted":
+                    bad["pages"][path].pop("amneziaFiles")
+                elif damage == "missing":
+                    del bad["downloads"]["/" + key]
+                elif damage == "detached":
+                    bad["pages"][path]["combined"] = []
+                elif damage == "hidden":
+                    for page in bad["pages"].values():
+                        page.pop("amneziaFiles", None)
+                m.write(m.FEED, b"{" if damage == "corrupt" else m.encode(bad))
+                before = [f.read_bytes() for f in (m.FEED, m.STATE, m.SERVER)]
+                with self.assertRaises(ValueError):
+                    self.update()
+                self.assertEqual(before, [f.read_bytes() for f in (m.FEED, m.STATE, m.SERVER)])
+                self.assertFalse((m.ETC/"pending.json").exists())
+                self.assertFalse(self.cli("list", "--all")["alice"]["page_amnezia"])
+        m.FEED.unlink()
+        self.assertNotIn("/" + key, self.update()["downloads"])
+        for rule in (dict(page_amnezia=False), dict(page_json=False), dict(page_apps=["v2rayng"]),
+                     dict(device_binding=dict(nonce="a"*64)), dict(expires=1), dict(hub_access=dict(paused=True)),
+                     dict(token="a"*64)):
+            with self.subTest(rule=rule), patch.dict(self.user, rule):
+                m.write(m.STATE, m.encode(self.config))
+                m.write(m.FEED, m.encode(issued))
+                self.assertFalse(any(g.get("amnezia") for g in self.update().get("downloads", {}).values()))
+                self.assertFalse(self.cli("list", "--all")["alice"]["page_amnezia"])
 
     def test_staged_cli_runs_without_checkout(self):
         release = m.ETC / "release"

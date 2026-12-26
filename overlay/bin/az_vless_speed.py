@@ -22,16 +22,24 @@ def configured():
         return False
 
 
-def prepare(refs):
+def prepare(refs, *, retry_busy=None):
     from az_job_limits import vless_command
-    try:
-        subprocess.run(vless_command(["speed-prepare", *sorted(refs)]),
-                       capture_output=True, timeout=17, check=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        if (isinstance(exc, subprocess.TimeoutExpired) or
-                isinstance(exc, subprocess.CalledProcessError) and exc.returncode == os.EX_TEMPFAIL):
-            raise BlockingIOError("Не удалось дождаться подготовки адресов VLESS") from exc
-        raise ValueError("Не удалось подготовить адреса VLESS. Проверьте az-vless doctor.") from exc
+    command = vless_command(["speed-prepare", *sorted(refs)])
+    while True:
+        try:
+            subprocess.run(command, capture_output=True, timeout=17, check=True)
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            # Only EX_TEMPFAIL from the lock wait precedes all route changes.
+            # A timeout may leave a running systemd job. Never replay it.
+            busy = isinstance(exc, subprocess.CalledProcessError) and exc.returncode == os.EX_TEMPFAIL
+            if busy and retry_busy is not None:
+                retry_busy()
+                retry_busy = None
+                continue
+            if busy or isinstance(exc, subprocess.TimeoutExpired):
+                raise BlockingIOError("Не удалось дождаться подготовки адресов VLESS") from exc
+            raise ValueError("Не удалось подготовить адреса VLESS. Проверьте az-vless doctor.") from exc
 
 
 def prepare_once(refs, cache):

@@ -11,6 +11,8 @@ from az_bot_runtime import WORKERS
 from az_paths import REGISTRY_MODULES, STATS_MODULES
 
 MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "support", "decisions", "files", "hwid")]
+TEMPLATES = ("overlay/bin/az_templates.py", "overlay/bin/az_template_issue.py",
+             "overlay/bin/az_template_menu.py", "bot/client_templates.py")
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "overlay/bin/az_mtproxyl.py",
            "overlay/bin/az_mt_telemt.py", "overlay/bin/az_mt_store.py", "overlay/bin/az_mt_delivery.py", "overlay/bin/az_mt_users.py",
@@ -33,7 +35,7 @@ CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/acces
              "overlay/bin/az_install_checks.py")
 SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_support", "client_hwid", "bot_limits_service", "bot_profiles_service",
           "bot_archive_service", "bot_delivery_service", "bot_component_service",
-          "bot_settings_service", "bot_geo_service", "bot_maintenance", "registry_reader")
+          "bot_settings_service", "bot_geo_service", "bot_maintenance", "registry_reader", "connection_templates")
 
 
 def run(tool: str, *args: str) -> None:
@@ -84,7 +86,7 @@ def main() -> None:
             sys.exit("Нет проверки типов и покрытия для " + ", ".join(sorted(missing)))
         os.environ["COVERAGE_FILE"] = str(Path(work)/".coverage-workers")
         run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT,
-            "bot/quick_keyboard.py", "bot/dialog_storage.py", "bot/client_support.py")
+            "bot/quick_keyboard.py", "bot/dialog_storage.py", "bot/client_support.py", *TEMPLATES)
         for suite in (("registry_reader", "bot_admin_service") if support_only else SUITES):
             # Separate processes keep the Telegram and installed-module stubs isolated.
             run("coverage", "run", "--branch", "--append", f"tests/test_{suite}.py")
@@ -99,10 +101,10 @@ def main() -> None:
             return
         run("coverage", "report", "--fail-under=60",
             "--include=*/az_bot_admin.py,*/az_audit.py,*/bot_admins.py")
-        run("coverage", "report", "--precision=1", *MODULES)
+        run("coverage", "report", "--precision=1", *MODULES, *TEMPLATES)
         # A newly registered worker also needs its own tests. A high average
         # on other workers must not mask a missing or under-tested module.
-        for module in MODULES:
+        for module in (*MODULES, *TEMPLATES):
             run("coverage", "report", "--precision=1", "--fail-under=75", module)
 
 

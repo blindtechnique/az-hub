@@ -261,7 +261,11 @@ class Review(unittest.TestCase):
         self.assertEqual(base.NEW, runner.REVIEWED_COMMIT)
         self.assertEqual(set(runner.PROTECTED_PARSERS),
                          {base.EARLIER_LOCAL_PARSE, base.PREVIOUS_LOCAL_PARSE, base.LOCAL[base.PARSE],
+                          base.PRIOR_GUARDED_INITIAL, base.PRIOR_GUARDED_PARSE,
                           base.GUARDED_INITIAL_PARSE, base.GUARDED_PARSE})
+        for old, new in ((base.PRIOR_GUARDED_INITIAL, base.GUARDED_INITIAL_PARSE),
+                         (base.PRIOR_GUARDED_PARSE, base.GUARDED_PARSE)):
+            self.assertEqual(runner.PROTECTED_PARSERS[old], runner.PROTECTED_PARSERS[new])
         self.assertEqual(runner.PROTECTED_PARSERS[base.GUARDED_PARSE],
                          runner.PROTECTED_PARSERS[base.LOCAL[base.PARSE]])
         self.assertEqual(runner.MANAGED_CONNECT, base.LOCAL[base.CONNECT])
@@ -384,6 +388,31 @@ class Transaction(unittest.TestCase):
 
     def change(self, name):
         self.base.replace(self.root, name, self.meta[name], self.after[name])
+
+    def test_previous_dns_guard_upgrades_only_the_reviewed_body(self):
+        base = self.base
+        prefix = b"#!/bin/bash\npython3 - <<'AZ_DNS_GUARD' || exit 1\n"
+        suffix = b"\nmain(sys.argv[1])\nAZ_DNS_GUARD\necho keep-warp\n"
+        previous = prefix + b"old" + suffix
+        updated = prefix + base.dns_helper() + suffix
+        (self.root/base.AZ/"setup").write_text("setup")
+        base.register(self.root, "install")
+        for old, new in (("PRIOR_GUARDED_INITIAL", "GUARDED_INITIAL_PARSE"),
+                         ("PRIOR_GUARDED_PARSE", "GUARDED_PARSE")):
+            with (self.subTest(variant=old), patch.object(base, old, base.digest(previous)),
+                  patch.object(base, new, base.digest(updated)), patch.object(base, "fetch") as fetch):
+                self.assertEqual(base.verified_parser(previous), updated)
+                self.assertEqual(base.verified_parser(updated), updated)
+                with self.assertRaises(base.Stop):
+                    base.verified_parser(previous + b"# local edit\n")
+                with patch.object(base, "dns_helper", return_value=b"changed"), self.assertRaises(base.Stop):
+                    base.verified_parser(previous)
+                if new == "GUARDED_PARSE":
+                    self.assertTrue(base.needs_update(base.PARSE, previous, guarded=True))
+                    self.assertFalse(base.needs_update(base.PARSE, updated, guarded=True))
+                    self.assertEqual(base.prepare(self.root, {base.PARSE: previous}, self.root),
+                                     {base.PARSE: updated})
+                fetch.assert_not_called()
 
     def test_early_recovery_accepts_only_known_guard_definitions(self):
         base = self.base

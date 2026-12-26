@@ -7,7 +7,7 @@ import az_identity
 import az_connections
 from az_identity import Record
 from az_registry_inventory import fingerprint
-from az_registry_store import quota_module, speed_module
+from az_registry_store import missing_refs, quota_module, speed_module
 
 
 def exhausted(group: Record) -> bool:
@@ -91,6 +91,9 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
     # An expired last peer must not hide a device awaiting cleanup.
     for key, meta in groups.items():
         if (only is None or key == only) and meta.get("devices") and key not in result:
+            if not missing_refs(meta, set()) and not any(
+                    d.get("pending") or d["refs"] for d in meta["devices"].values()):
+                continue  # Only history and empty device slots remain.
             result[key] = dict(id=key, description=meta["description"], public=meta["public"],
                                shared=bool(meta.get("share")), profiles=[])
     quota = None
@@ -119,7 +122,7 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
         names = sorted({r["name"] for r in card["profiles"] if r["name"] and "device" not in r}, key=lambda s: (s.casefold(), s))
         card["names"] = names
         card["name"] = " / ".join(names) or meta.get("owner_name") or "Без имени"
-        card["missing"] = len(groups.get(key, {}).get("refs", card["profiles"])) - len(card["profiles"])
+        card["missing"] = len(missing_refs(meta, {row["ref"] for row in card["profiles"]})) if meta else 0
         budget = meta.get("budget", {})
         # Polling changes usage constantly. Only changes of policy or access
         # invalidate the administrator's pending confirmation.
@@ -150,7 +153,8 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
     refs = [r["ref"] for r in card["profiles"]]
     if card["missing"] and op not in ("describe", "hide", "forget"):
         raise ValueError("Часть профилей недоступна. Проверьте источники перед изменением")
-    if card["missing"] and op != "forget":
+    keep = op in ("describe", "publish", "hide")
+    if keep and (card["missing"] or groups.get(key, {}).get("expired_awg")):
         refs = groups[key]["refs"]
     note = card["description"]
     target = None
@@ -203,7 +207,6 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
         raise ValueError("Оставьте исходный профиль в карточке, пока в ней есть устройства")
     token = fingerprint(op, key, arg, card["revision"], target and target["revision"])[:24]
     share = groups.get(key, {}).get("share")
-    keep = op in ("describe", "publish", "hide")
     revoke = not keep and bool(share or target and target["shared"])
     plan: Record = dict(action=op, client=key, description=note, visible=bool(public), confirm=token,
                 revoke_shared=revoke, delete_at=card.get("delete_at"),

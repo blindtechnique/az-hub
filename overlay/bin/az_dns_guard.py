@@ -26,15 +26,52 @@ LABELS = {1: "AntiZapret", 2: "VPN", 3: "Proxy"}
 # completed table to the existing watcher, retaining its original action
 # (including the configured STUB address). Never throw from the watcher
 # on a bad candidate: that would break all subsequent reloads of this RPZ.
-ARM = """
+# Record counts alone do not bound a turn when the worker is throttled
+# or descheduled. Check elapsed time in small chunks, keeping the previous
+# maximum batch sizes even on older cqueues without a monotonic clock.
+PACE = """
+local cq = require('cqueues')
+local now = cq.monotime
+local deadline = now and now() + 0.003
+local function pace(n, batch)
+    if n % batch == 0 or (deadline and now() >= deadline) then
+        cq.sleep(0.001)
+        if now then deadline = now() + 0.003 end
+    end
+end
+"""
+
+# LuaJIT marks a whole table in a single GC step. Split large generated
+# zones by wire name length so a step need not traverse a million entries.
+# Knot's normal exact and wildcard lookups still use the full binary key.
+RULES = """
+local function new_rules(count)
+    if count <= 65536 then return require('table.new')(0, count) end
+    local buckets = {}
+    local function put(_, key, rule)
+        local length = #key
+        local bucket = buckets[length]
+        if not bucket then
+            bucket = {}
+            buckets[length] = bucket
+        end
+        bucket[key] = rule
+    end
+    local function get(_, key)
+        local bucket = buckets[#key]
+        if bucket then return bucket[key] end
+    end
+    return setmetatable({}, {__index=get, __newindex=put})
+end
+"""
+
+ARM = PACE + RULES + """
 local index = 1
 local name, parser = debug.getupvalue(policy.rpz, index)
 assert(name == 'rpz_parse' and type(parser) == 'function')
 local z = require('zonefile')
-local cq = require('cqueues')
 local ffi = require('ffi')
 local kres = require('kres')
-local alloc = require('table.new')
 local env = getfenv(parser)
 assert(type(z.new) == 'cdata' and type(cq.sleep) == 'function' and not env.az_loading)
 assert(worker.az_rpz and worker.az_rpz.status == 'ready')
@@ -43,14 +80,14 @@ local function build(action, file)
     local scan = z.new()
     local count = 0
     local fast = FAST
-    local rules = alloc(0, fast and math.min(RECORDS, 2097152) or 0)
+    local rules = new_rules(fast and RECORDS or 0)
     local pass = kres.str2dname('rpz-passthru.')
     local root = string.char(0)
     local reader = setmetatable({
         open = function(_, path) return scan:open(path) end,
         parse = function()
             while true do
-                if count % 1024 == 0 then cq.sleep(0.001) end
+                if count % 128 == 0 then pace(count, 1024) end
                 local ok, err = scan:parse()
                 if not ok then
                     assert(not err and scan.state == 'ZS_STATE_EOF' and count == RECORDS)
@@ -87,7 +124,7 @@ local function build(action, file)
     for key, rule in pairs(custom) do
         rules[key] = rule
         n = n + 1
-        if n % 1024 == 0 then cq.sleep(0.001) end
+        if n % 128 == 0 then pace(n, 1024) end
     end
     return rules
 end
@@ -120,14 +157,13 @@ return job.id
 
 # The stock scanner logs a syntax error and would install the parsed prefix.
 # Validate the actual staging file in the same resolver before publication.
-CHECK = """
+CHECK = PACE + """
 local name, parser = debug.getupvalue(policy.rpz, 1)
 assert(name == 'rpz_parse' and type(parser) == 'function' and not getfenv(parser).az_loading)
 assert(type(debug.setupvalue) == 'function' and type(require('table.new')) == 'function')
 local previous = worker.az_rpz
 assert(not previous or previous.status == 'ready' or previous.status == 'failed' or previous.status == 'expired')
 local z = require('zonefile')
-local cq = require('cqueues')
 assert(type(z.new) == 'cdata' and type(cq.sleep) == 'function')
 local job = {id='TOKEN', status='checking'}
 local function verify()
@@ -152,7 +188,7 @@ local function verify()
             local dest = ffi.string(scan.r_data, scan.r_data_length)
             if dest ~= pass then fast = false end
         end
-        if count % 4096 == 0 then cq.sleep(0.001) end
+        if count % 128 == 0 then pace(count, 4096) end
     end
     job.info = (fast and 'Y' or 'N') .. tostring(count)
 end

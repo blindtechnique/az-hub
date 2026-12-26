@@ -2,6 +2,8 @@
 import io
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -39,6 +41,64 @@ class DnsGuard(unittest.TestCase):
     def change(self, *zones):
         for zone in zones:
             (self.result / (zone + ".rpz")).write_bytes(b"new")
+
+    @unittest.skipUnless(shutil.which("luajit"), "requires LuaJIT")
+    def test_resolver_yields_on_elapsed_time_and_record_budget(self):
+        # Use the same single-line form sent through the Knot control socket.
+        program = """
+        local t, turns = 0, 0
+        local function sleep(delay)
+            assert(delay == 0.001)
+            turns = turns + 1
+            t = t + 0.1
+        end
+        for _, available in ipairs({true, false}) do
+            turns = 0
+            package.loaded.cqueues = {sleep=sleep, monotime=available and function() return t end}
+        """ + guard.PACE + """
+            pace(128, 1024)
+            assert(turns == 0)
+            t = t + 0.010
+            pace(256, 1024)
+            assert(turns == (available and 1 or 0))
+            pace(384, 1024)
+            assert(turns == (available and 1 or 0))
+            pace(1024, 1024)
+            pace(4096, 4096)
+            assert(turns == (available and 3 or 2))
+        end
+        """
+        for script in (guard.ARM, guard.CHECK):
+            self.assertIn(guard.PACE, script)
+        subprocess.run(["luajit", "-"], input=" ".join(program.splitlines()), text=True, check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("luajit"), "requires LuaJIT")
+    def test_large_rules_preserve_exact_wildcard_and_native_overrides(self):
+        program = guard.RULES + r"""
+        local a, b = '\1a\3net\0', '\1b\3net\0'
+        local wildcard = '\1*\3net\0'
+        local child = '\1x' .. a
+        local function lookup(rules, label)
+            local rule = rules[label]
+            while rule == nil and #label > 0 do
+                label = string.sub(label, string.byte(label) + 2)
+                rule = rules['\1*' .. label]
+            end
+            return rule
+        end
+        for _, count in ipairs({0, 65536, 65537, 1000000}) do
+            local rules = new_rules(count)
+            assert((getmetatable(rules) ~= nil) == (count > 65536))
+            rules[a], rules[b], rules[wildcard] = 'deny', 'pass', 'proxy'
+            collectgarbage()
+            assert(lookup(rules, a) == 'deny' and lookup(rules, b) == 'pass')
+            assert(lookup(rules, child) == 'proxy' and lookup(rules, '\1a\3org\0') == nil)
+            rules[a] = 'custom'
+            assert(lookup(rules, a) == 'custom' and lookup(rules, b) == 'pass')
+        end
+        """
+        self.assertIn(guard.RULES, guard.ARM)
+        subprocess.run(["luajit", "-"], input=" ".join(program.splitlines()), text=True, check=True, timeout=5)
 
     def test_unchanged_files_are_not_reloaded(self):
         with patch.object(guard, "control", side_effect=AssertionError):

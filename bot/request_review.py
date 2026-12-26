@@ -60,7 +60,8 @@ def detail(item, actor, page=0):
         if not item["valid"]:
             text += "\nДанные изменились. Попросите клиента отправить новую заявку."
         elif item["kind"] == "new":
-            text += "\n\nСверьте Telegram ID с клиентом. Выберите первый протокол."
+            text += "\n\nСверьте Telegram ID с клиентом. Выберите шаблон или первый протокол."
+            rows.append([("📋 По шаблону", "hub:tpl:rq:" + rid)])
             for svc, label in item["protocols"].items():
                 rows.append([(label, f"rq:term:{rid}:{svc}")])
             if not item["protocols"]:
@@ -82,10 +83,13 @@ def preview(data):
     plan = data["plan"]
     lines = [summary(data), ""]
     if data["kind"] == "new":
-        days = data["days"]
-        lines.append(escape(data["protocol"]) + " · " + DAYS[str(days)])
-        if days:
-            lines.append("Временная карточка будет удалена через 3 дня после истечения срока.")
+        if data.get("template"):
+            lines.append(escape(plan["text"]))
+        else:
+            days = data["days"]
+            lines.append(escape(data["protocol"]) + " · " + DAYS[str(days)])
+            if days:
+                lines.append("Временная карточка будет удалена через 3 дня после истечения срока.")
         lines.append("Карточка будет привязана к этому Telegram ID. После создания проверьте доступ в /my.")
     elif data["kind"] == "lost":
         lines += [escape(plan["title"]), "Будут отозваны · " + escape(", ".join(data["protocols"])),
@@ -121,6 +125,8 @@ async def write(actor, profiles, key, arg, confirm=""):
                                      (890 if profiles else 80) if confirm else 20)
     if bot_admins.request_actor() != actor:
         raise bot_admins.Revoked()
+    if result.get("error") == "validation" and isinstance(result.get("message"), str):
+        raise ValueError(result["message"])
     if result.get("id") != key or not result.get("saved" if confirm else "confirm"):
         raise ValueError
     return result
@@ -153,6 +159,9 @@ async def navigate(c, state, action, panel, pending):
                     [[("➕ Добавить устройство", "hub:dadd:" + result["card"])], *rows, back(HOME)])
         if result.get("issued"):
             await state.update_data(offer=dict(rid=rid, actor=actor, uid=result["notify"], key=result["card"]))
+            if (result.get("proxy") and actor in panel.managers()
+                    and registry_reader.features().get("mtproxyl_managed") is True):
+                rows.append([("Проверить MTProxyL", "hub:mtp:" + result["card"])])
             text = ("✅ <b>Заявка выполнена</b>\n👤 " + escape(result["issued"][0])
                     + "\n\nПроверьте доступ в /my. Подключения и приложения выбираются в карточке.")
             return text, [[("Доступ по карточке", "give:card:" + rid)], *rows, back(HOME)]

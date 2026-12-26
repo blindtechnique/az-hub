@@ -34,6 +34,7 @@ class CreationFlow:
     version: Callable
     created: Callable | None = None
     isolated: bool = False
+    mt_enabled: Callable | None = None
 
     async def menu(self, c, state, op, key, arg, data):
         if op == "new" and key and arg == "matrix":
@@ -44,9 +45,13 @@ class CreationFlow:
             return await self.attach_menu(c, state, key, device=arg)
         if op == "attach" or (op == "new" and key):
             return await self.attach_menu(c, state, key, arg, data.get("attach"))
+        if op == "tpl" and self.isolated:
+            import client_templates
+            return await client_templates.menu(self, c, state, key, arg, data)
         if op == "new":
             return await self.show(c, "Какой доступ нужен клиенту?", kb([
                 [("♾ Постоянный", "hub:begin:permanent"), ("⏳ Временный", "hub:begin:temporary")],
+                *([[("📋 По шаблону", "hub:tpl")]] if self.isolated else []),
                 back("clients:menu")]))
         if op == "begin" and key in ("permanent", "temporary"):
             await state.set_state(self.input_state)
@@ -61,6 +66,9 @@ class CreationFlow:
 
 
     async def typed_value(self, m, state, draft):
+        if self.isolated and "template" in draft:
+            import client_templates
+            return await client_templates.typed(self, m, state, draft["template"])
         draft = draft.copy()
         value = m.text.strip()
         if draft.get("custom"):

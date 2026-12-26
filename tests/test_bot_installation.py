@@ -79,6 +79,13 @@ class IsolatedInstall(unittest.TestCase):
         self.assertNotIn(self.dest / ".layer-rev", files)
         self.assertNotIn(self.dest / "bot.env", files)
 
+    def test_bot_only_includes_named_connection_templates(self):
+        files = {path: data for path, data, _ in self.edits}
+        self.assertEqual(files[self.dest / "bot/client_templates.py"], (ROOT / "bot/client_templates.py").read_bytes())
+        for name in ("az_templates.py", "az_template_issue.py", "az_template_menu.py"):
+            self.assertEqual(files[self.dest / name], (ROOT / "overlay/bin" / name).read_bytes())
+        self.assertNotIn(self.dest / "connection-templates.json", files)
+
     def test_bot_only_upgrade_replaces_legacy_worker_dependencies(self):
         # No checkout on sys.path in the child. Model an older layer with
         # stale modules and no router library, without touching live services.
