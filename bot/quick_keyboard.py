@@ -80,7 +80,7 @@ class Keyboard:
         markup = getattr(method, "reply_markup", None)
         rows = getattr(markup, "inline_keyboard", None)
         uid = getattr(method, "chat_id", None)
-        if (isinstance(uid, int) and rows and len(rows[-1]) == 1
+        if (markup is not None and isinstance(uid, int) and rows and len(rows[-1]) == 1
                 and rows[-1][0].callback_data in (ADMIN_SHOW, ADMIN_HIDE)):
             text, action = await self.button_for(uid)
             control = rows[-1][0].model_copy(update=dict(text=text, callback_data=action))
