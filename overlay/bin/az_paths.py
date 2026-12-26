@@ -82,6 +82,22 @@ def data(base: Path) -> Path:
     return dest
 
 
+BOT_RECEIPT = "az-update-status.json.safe"
+
+
+def late_receipt(base: Path, state: Path) -> bool:
+    """A running 1.5.1 installer can finish at its original path after the move."""
+    if base == state:
+        return False
+    try:
+        old, new = ((folder / BOT_RECEIPT).lstat() for folder in (base, state))
+        return old.st_mtime_ns >= new.st_mtime_ns and all(
+            stat.S_ISREG(s.st_mode) and not s.st_mode & 0o077 and s.st_uid == os.geteuid()
+            and s.st_nlink == 1 and 0 < s.st_size <= 8192 for s in (old, new))
+    except OSError:
+        return False
+
+
 def _sync(directory: Path) -> None:
     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
     try:

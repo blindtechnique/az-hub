@@ -178,7 +178,8 @@ def features(root: Path) -> Payload:
     resumable = [int(m[1]) for path in (root/"var/backups/az-hub").glob(".resume-*.tar.gz")
                  if (m := re.fullmatch(r"\.resume-([0-9]{1,16})\.tar\.gz", path.name))
                  and not path.is_symlink() and path.is_file()]
-    return dict(inputs=inputs, endpoints=endpoints, update_pending=(state_dir/".isolated-update-results.json").is_file(),
+    pending = (state_dir/".isolated-update-results.json").is_file() or az_paths.late_receipt(base, state_dir)
+    return dict(inputs=inputs, endpoints=endpoints, update_pending=pending,
                 selftest=(base/"awg-selftest.py").is_file(), resumable=resumable, bundle=(base/"components.pyz").is_file(), geo=(base/"az_geo.py").is_file(),
                 page=bool(page.get("enabled") and page.get("base")),
                 page_configured=(etc/"az-hub/page.json").is_file(),

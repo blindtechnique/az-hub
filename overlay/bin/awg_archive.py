@@ -451,7 +451,7 @@ def exports(root, dest, mode="--check-tree"):
     subprocess.run(cmd, check=True)
 
 
-def clients(folder, services):
+def clients(folder, services, *, expired=None):
     """Validate saved keys and remove expired access before restarting any service."""
     config, exports = folder / "amneziawg", folder / CLIENTS
     ledger = folder / STATE / "expiry.tsv"
@@ -486,16 +486,21 @@ def clients(folder, services):
             require(key and key not in matched, f"Повтор или ошибка ключа {path.name}")
             matched.add(key)
             checked.add((name, svc))
-            if deadlines.get((name, svc), float("inf")) <= time.time():
+            due = deadlines.get((name, svc), float("inf")) <= time.time()
+            if not due or expired is not None:
+                require(key in peers and field(data, "PublicKey") == public and
+                        field(data, "PresharedKey") == field(peers[key], "PresharedKey") and
+                        field(data, "Address") == field(peers[key], "AllowedIPs"),
+                        f"Ключи {path.name} не соответствуют серверу. Проверьте исходную копию.")
+            if due:
+                # The hub may need a receipt for a public card even if the
+                # client's deadline passed after the archive was created.
+                if expired is not None:
+                    expired[svc, key] = deadlines[name, svc]
                 remove_peer(server, key)
                 set_expiry(ledger, name, svc, "")
                 remove_exports(path.parent / (svc + "-" + name))
                 log(f"Истёк срок {svc}/{name}, доступ исключён из восстановления")
-                continue
-            require(key in peers and field(data, "PublicKey") == public and
-                    field(data, "PresharedKey") == field(peers[key], "PresharedKey") and
-                    field(data, "Address") == field(peers[key], "AllowedIPs"),
-                    f"Ключи {path.name} не соответствуют серверу. Проверьте исходную копию.")
         require(not (peers.keys() - matched), f"{iface}: в архиве не хватает клиентских ключей")
     require(deadlines.keys() <= checked, "Нет клиента для записи expiry.tsv")
     return ledger.exists() and bool(ledger.read_text().strip())
@@ -679,7 +684,7 @@ def apply(folder, etc, dest, args, *, finish=None):
         # Older installations may have never created the export directory.
         # clients() still requires every configured peer to have its private key.
         (folder / CLIENTS).mkdir(parents=True, exist_ok=True)
-    timed = clients(folder, services)
+    timed = clients(folder, services, expired=getattr(args, "expired_awg", None))
     saved_endpoints(folder, dest, plan, active, args)
     exports(folder / CLIENTS, dest, "--repair-tree")
     if timed:

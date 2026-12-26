@@ -87,7 +87,7 @@ def sample(root, *, checkpoint=True):
         raise ValueError("Нет свежего снимка трафика. Проверьте сборщик статистики") from None
 
 
-def totals(root, groups, inventory, *, starts=None, recent=None, database=None, cursors=None):
+def totals(root, groups, inventory, *, starts=None, recent=None, database=None, cursors=None, display_only=False):
     """Read one consistent snapshot. Resolve even recently removed keys from their saved identifiers."""
     wanted = {r for g in groups.values() for r in g["refs"]}
     identities = {r:uid for g in groups.values() for r,uid in g["budget"]["vless"].items()}
@@ -95,8 +95,13 @@ def totals(root, groups, inventory, *, starts=None, recent=None, database=None, 
     sums = {}
     path = database or root/hub.STORE.parent/"stats.db"
     try:
-        with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
-            db.execute("BEGIN")
+        # A read-only feed cannot create WAL sidecars for an idle database.
+        # Keep quota enforcement on its normal live transaction.
+        reader = (hub.stats_reader(path) if display_only else
+                  contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)))
+        with reader as db:
+            if not display_only:
+                db.execute("BEGIN")
             keys = inventory.get("peer_keys")
             if keys is None:
                 keys = hub.inspect(root, with_peer_keys=True)["peer_keys"]

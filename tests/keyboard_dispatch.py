@@ -58,7 +58,7 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
     async def telegram(self, bot, method, **kwargs):
         if method.__api_method__ == "answerCallbackQuery":
             return True
-        self.assertIn(method.__api_method__, ("editMessageText", "sendMessage"))
+        self.assertIn(method.__api_method__, ("editMessageText", "editMessageReplyMarkup", "sendMessage"))
         if isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
             self.assertTrue(method.protect_content and method.disable_notification)
             self.assertTrue(method.text.startswith("⌨️"))
@@ -107,16 +107,23 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
                 home = await self.feed(uid)
                 self.assertEqual((len(self.sent), len(self.keyboards)), (before[0]+1, before[1]))
                 self.assertEqual(buttons(home)[keys.SHOW], keys.CLIENT_SHOW if uid == 71 else keys.ADMIN_SHOW)
-                await self.show(uid, home)
+                edited = await self.feed(uid, callback=buttons(home)[keys.SHOW])
+                self.assertEqual(buttons(edited)[keys.HIDE], keys.CLIENT_HIDE if uid == 71 else keys.ADMIN_HIDE)
+                self.assertEqual(edited.message_id, self.sequence)
                 layout = [[keys.MINE, keys.SUPPORT]] if uid == 71 else [[keys.CLIENTS, keys.REQUESTS], [keys.HOME]]
                 self.assertEqual(self.layout(uid), layout)
-                self.assertEqual((len(self.sent), len(self.keyboards)), (before[0]+1, before[1]+1))
+                self.assertEqual((len(self.sent), len(self.keyboards)), (before[0]+2, before[1]+1))
                 await self.feed(uid, callback=buttons(home)[keys.SHOW], repeat=True)
-                await self.feed(uid)
+                self.assertIn(keys.HIDE, buttons(await self.feed(uid)))
                 self.assertEqual(len(self.keyboards), before[1]+1)
                 await self.show(uid, home)
                 self.assertEqual(self.layout(uid), layout)
                 self.assertFalse(await app.dp.fsm.storage.keyboard_hidden(BOT, uid))
+                for _ in range(2):
+                    restored = await self.feed(uid, callback=buttons(edited)[keys.HIDE])
+                    self.assertIn(keys.SHOW, buttons(restored))
+                    self.assertEqual(self.layout(uid), [])
+                self.assertIn(keys.SHOW, buttons(await self.feed(uid)))
 
     async def test_search_back_create_cancel_and_main_never_change_keyboard(self):
         menu = await self.feed(43)
@@ -136,10 +143,10 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             await self.feed(43)
             await self.feed(43, callback="menu:main")
             self.assertEqual(self.keyboards, original)
-        self.assertFalse(any("⌨️ /keyboard" in m.text for m in self.sent + self.keyboards))
+        self.assertFalse(any("⌨️ /keyboard" in getattr(m, "text", "") for m in self.sent + self.keyboards))
 
     async def test_no_keyboard_for_wrong_sender_or_forged_action(self):
-        for uid, action in ((43, keys.ADMIN_SHOW), (71, keys.CLIENT_SHOW)):
+        for uid, action in ((43, keys.ADMIN_SHOW), (71, keys.CLIENT_SHOW), (43, keys.ADMIN_HIDE), (71, keys.CLIENT_HIDE)):
             for bad in (dict(group=True), dict(source=7000), dict(attached=False)):
                 await self.feed(uid, callback=action, **bad)
         await self.feed(71, callback=keys.ADMIN_SHOW)
@@ -167,11 +174,16 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
                 normal = await self.feed(uid, callback=buttons(main)[label])
                 quick = await self.feed(uid, label)
                 self.assertEqual((normal.text, buttons(normal)), (quick.text, buttons(quick)))
-            self.assertEqual(buttons(await self.feed(uid, keys.HOME)), buttons(main))
+            expected = buttons(main)
+            del expected[keys.SHOW]
+            self.assertEqual(buttons(await self.feed(uid, keys.HOME)), {**expected, keys.HIDE: keys.ADMIN_HIDE})
         self.assertEqual(len(self.keyboards), 3)
         self.portal.bind(self.portal.b, 43)
         menu = await self.feed(43, keys.MINE)
-        self.assertEqual(list(buttons(menu)), ["boris", keys.SHOW])
+        self.assertEqual(list(buttons(menu)), ["boris", keys.HIDE])
+        menu = await self.feed(43, callback=keys.CLIENT_HIDE)
+        self.assertEqual(self.layout(43), [])
+        self.assertIn(keys.SHOW, buttons(await self.feed(43, keys.HOME)))
         await self.show(43, menu)
         self.assertEqual(self.layout(43), [[keys.CLIENTS, keys.REQUESTS], [keys.HOME, keys.MINE]])
         self.assertIn(keys.CLIENTS, buttons(await self.feed(43, keys.HOME)))
@@ -212,7 +224,7 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             await self.feed(uid, "/keyboard", repeat=True)
             self.assertEqual(self.layout(uid), [])
             original = len(self.keyboards)
-            self.assertIsNotNone(await self.feed(uid))
+            self.assertIn(keys.SHOW, buttons(await self.feed(uid)))
             self.assertEqual(len(self.keyboards), original)
             self.assertTrue(await app.dp.fsm.storage.keyboard_hidden(BOT, uid))
         await self.feed(42, "/keyboard")
@@ -220,7 +232,9 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
         await self.feed(71, "/keyboard")
         self.assertEqual(self.layout(71), [[keys.MINE, keys.SUPPORT]])
         self.assertEqual(self.layout(43), [])
-        self.assertIn("anna", buttons(await self.feed(71, "/my")))
+        self.assertEqual(list(buttons(await self.feed(71, "/my"))), ["anna", keys.HIDE])
+        self.assertIn(keys.HIDE, buttons(await self.feed(42)))
+        self.assertIn(keys.SHOW, buttons(await self.feed(43)))
 
     async def test_navigation_never_becomes_a_form_value(self):
         await self.show(43, await self.feed(43))

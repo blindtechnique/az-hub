@@ -275,7 +275,7 @@ class Hub:
         opts = SimpleNamespace(hub_only=True, file=args.file, plan=True, telegram=False,
                                accept_clients=args.migrate, preserve_clients=not args.migrate,
                                restore_bot=False, replace_layers=False, legacy_services=None,
-                               local_endpoints=False, rewrite_endpoints=False)
+                               local_endpoints=False, rewrite_endpoints=False, expired_awg={})
         awg.apply(stage, self.etc, self.dest, opts)
         if unchanged:
             log("AWG совпадает. Перезапуск не нужен.")
@@ -610,6 +610,16 @@ class Hub:
                             undo.callback(target.unlink, missing_ok=True)
                         else:
                             log("Сохранены прежние подсказки MTProxyL на сервере.")
+                    if cards and opts:
+                        # Both the plan and the final pass may prune expired
+                        # peers. Only retire their exact original references.
+                        for (service, pubkey), deadline in opts.expired_awg.items():
+                            match = re.fullmatch(r"(antizapret|vpn)(3|31)?", service)
+                            require(match and 0 < deadline <= time.time(), "Проверьте срок AWG в архиве")
+                            ref = registry.fingerprint(f"awg{match[2] or '2'}/{match[1]}", pubkey)
+                            for group in cards.values():
+                                if ref in group["refs"]:
+                                    group.setdefault("expired_awg", {})[ref] = deadline
                     if cards:
                         self.publish_cards(cards)
 

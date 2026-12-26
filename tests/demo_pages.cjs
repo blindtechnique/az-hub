@@ -126,6 +126,8 @@ async function check(browser){
   await startMenu();
   assert(await el('#shortcuts').isHidden());
   await button('⌨️ Показать клавиатуру');
+  await button('⌨️ Скрыть клавиатуру');
+  assert(await el('#shortcuts').isHidden());
   await button('⌨️ Показать клавиатуру');
   assert.deepEqual(await quickKeys(),['👥 Клиенты','📨 Заявки','🏠 Главное меню']);
   await shortcut('👥 Клиенты');await button('🔍 Найти');await silent();

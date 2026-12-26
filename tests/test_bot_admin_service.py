@@ -46,6 +46,64 @@ class Administration(unittest.TestCase):
         ticket = self.call(actor, op, target)["confirm"]
         return self.call(actor, op, target, ticket)
 
+    def test_late_151_update_receipt_matches_exact_operation_once(self):
+        import az_bot_reader as reader
+        import az_bot_updates as broker
+        import bot_updates as ui
+
+        name = service.az_paths.BOT_RECEIPT
+        self.enterContext(patch.multiple(ui, UPDATE_ROOT=self.base, UPDATE_STATUS=str(self.base/name)))
+        self.enterContext(patch.object(broker, "active", return_value=False))
+        (self.root/"run/az-hub").mkdir()
+        (self.base/".layer-branch").write_text("main")
+        (self.base/".layer-rev").write_text("a"*12)
+        task = dict(phase="tools", sha="a"*40, display="1.7.0", time=101, target="main",
+                    backup="/var/backups/az-hub/set-20261220-164404-8bf7232a")
+        service.store.write_json(self.base/name, task)
+        state = service.az_paths.activate(self.base)
+        receipt = dict(task, phase="ok", time=102)
+
+        def call(uid, op="pending", token=""):
+            return broker.respond(self.root, json.dumps(dict(actor=uid, op=op, value="", token=token)).encode())
+
+        self.assertFalse(reader.features(self.root)["update_pending"])
+        (self.base/name).symlink_to(state/name)
+        self.assertFalse(reader.features(self.root)["update_pending"])
+        for invalid in (dict(phase="unknown"), dict(time=99), dict(sha="a"*39+"b"),
+                        dict(backup=task["backup"][:-1]+"f"), dict(target="alpha")):
+            service.store.write_json(self.base/name, dict(receipt, **invalid))
+            self.assertEqual(call(42), {})
+            self.assertEqual(ui.read_update(), task)
+        service.store.write_json(self.base/name, receipt)
+        self.assertTrue(reader.features(self.root)["update_pending"])
+        with patch.object(broker, "active", return_value=True):
+            self.assertEqual(call(42), {})
+        pending = self.root / "var/lib/az-hub/update/pending.json"
+        pending.parent.mkdir()
+        pending.touch()
+        self.assertEqual(call(42), {})
+        pending.unlink()
+        self.assertEqual(ui.read_update(), task)
+        with self.assertRaises(PermissionError):
+            call(43, "result")
+        self.assertIn(ui.UPDATE_LABELS["ok"], call(42, "result")["text"])
+        for uid in (42, 44):
+            first = call(uid)
+            self.assertEqual(first, call(uid))
+            self.assertIn(ui.UPDATE_LABELS["ok"], first["text"])
+            self.assertEqual(call(uid, "ack", first["token"]), {})
+            self.assertEqual(call(uid), {})
+        self.assertFalse(reader.features(self.root)["update_pending"])
+        self.assertEqual(service.store.read_json(self.base/name), receipt)
+        self.assertEqual(ui.read_update(), receipt)
+
+        # A newly delegated manager must never receive a report from an old grant.
+        service.store.write_json(state/name, task)
+        service.store.write_json(self.base/name, receipt)
+        service.store.write_json(state/self.roles.name, dict(owner=42, ids=[43]))
+        self.assertEqual(call(43), {})
+        self.assertIn("token", call(42))
+
     def test_migrated_grants_notifications_and_update_results(self):
         import az_bot_clients as portal
         import az_bot_reader as reader

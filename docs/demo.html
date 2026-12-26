@@ -139,6 +139,8 @@ function setupKeyboard(personal){
     [[['👥 Клиенты','list'],...(state.portal?[['📨 Заявки','inbox']]:[])],[['🏠 Главное меню','main']]];
   function display(show,manual=false){
     state.keyboard[key]=show;
+    const control=screenEl.querySelector('[data-keyboard-control]');
+    if(control)control.textContent=label();
     toggle.setAttribute('aria-pressed',String(show));
     keys.hidden=!show;
     keys.replaceChildren();
@@ -156,9 +158,10 @@ function setupKeyboard(personal){
       keys.append(line);
     }
   }
+  function label(){return state.keyboard[key]?'⌨️ Скрыть клавиатуру':'⌨️ Показать клавиатуру'}
   display(state.keyboard[key]);
   toggle.onclick=()=>display(!state.keyboard[key],true);
-  return ()=>display(true,true);
+  return {label:label(),action:toggle.onclick,keyboardControl:true};
 }
 const modes={az:'AntiZapret',vpn:'Полный VPN'};
 const utc=stamp=>new Date(stamp).toLocaleString('ru-RU',
@@ -487,7 +490,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       row(go('🧩 Компоненты','components'));
       row(go('🔄 Обновление','updates'),go('🔔 Уведомления','alerts'));
       row(button('💾 Бэкап'),button('♻️ Восстановить'));
-      row(button('⌨️ Показать клавиатуру',showKeyboard));break;
+      row(showKeyboard);break;
     case 'components':
       text='🧩 <b>Компоненты</b>\nШтатные протоколы · WireGuard / AmneziaWG 1.5, OpenVPN\nВсе компоненты установлены.';
       row(go('⚙️ AntiZapret','stock'));
@@ -636,7 +639,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     case 'mine':
       text='👤 <b>Мой доступ</b>\n\nВыберите карточку.';
       row(go('Anna','myCard'));
-      row(button('⌨️ Показать клавиатуру',showKeyboard));break;
+      row(showKeyboard);break;
     case 'myCard':
       text='👤 <b>Anna</b>\n\n'+status()+'\n📅 '+duration()+'\n'+quota()+'\n🚦 '+speed()+'\n📱 Устройства · '+state.devices.size+'\n\n'+traffic;
       row(go('🔌 Протоколы','myProfiles'),go('📱 Устройства','myDevices'));
@@ -974,6 +977,7 @@ function draw(text,rows,announce){
     for(const entry of row){
       const el=document.createElement('button');
       el.textContent=entry.label;
+      if(entry.keyboardControl)el.dataset.keyboardControl='';
       if(entry.action)el.onclick=entry.action;
       else{el.disabled=true;el.title='Недоступно в демо'}
       line.append(el);

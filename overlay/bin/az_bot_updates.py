@@ -197,6 +197,48 @@ def lock(root: Path) -> TextIO:
     return handle
 
 
+def finish_legacy_update(root: Path) -> None:
+    """Under the notice lock, consume the last result from the pre-migration worker."""
+    code = root / BASE
+    state = az_paths.data(code)
+    if not az_paths.late_receipt(code, state):
+        return
+    current = state / az_paths.BOT_RECEIPT
+    legacy = code / az_paths.BOT_RECEIPT
+    progress = store.read_json(current)
+    result = store.read_json(legacy)
+    # Do not let a leftover success mask a later, incomplete or unrelated operation.
+    rev = hub.read(code / ".layer-rev")
+    if (progress.get("phase") != "tools" or result.get("phase") != "ok"
+            or not re.fullmatch("[a-f0-9]{12,40}", rev)
+            or not re.fullmatch("[a-f0-9]{40}", str(progress.get("sha", "")))
+            or not progress["sha"].startswith(rev)
+            or progress.get("target") not in hub.CHANNELS or progress["target"] != hub.channel(code, "")
+            or not re.fullmatch(r"/var/backups/az-hub/set-[a-zA-Z0-9-]+", str(progress.get("backup", "")))
+            or any(progress.get(k) != result.get(k) for k in ("sha", "backup", "target", "display"))
+            or type(result.get("time")) is not int or type(progress.get("time")) is not int
+            or result["time"] < progress["time"] or (root/"var/lib/az-hub/update/pending.json").exists()
+            or active(updates.UPDATE_UNIT)):
+        return
+    # The old broker re-reads bot.env from the now empty location and queues no
+    # recipients. Only notify unchanged managers, using the current grant epoch.
+    stamp = legacy.lstat().st_ctime_ns
+    ids = store.configured_ids(state) or []
+    items = store.read_json(state/PENDING)
+    for uid in hub.managers(state, ids[0], ids) if ids else ():
+        try:
+            epoch = manager(root, uid)
+        except PermissionError:
+            continue
+        if epoch[2] <= stamp and (uid == ids[0] or epoch[-1] <= stamp):
+            items.setdefault(str(uid), dict(token=secrets.token_hex(32), data=result, epoch=epoch))
+    if store.read_json(current) != progress:
+        return
+    if items:
+        store.write_json(state/PENDING, items)
+    store.write_json(current, result)
+
+
 def base_notices(root: Path, uid: int, op: str, value: str, token: str, epoch: list[int]) -> Payload:
     """Observe upstream separately from AZ Hub's locally reviewed transition."""
     import az_base_update as upgrade
@@ -259,6 +301,7 @@ def notices(root: Path, uid: int, op: str, value: str, token: str, epoch: list[i
     with lock(root):
         require(manager(root, uid) == epoch)
         if op in ("pending", "ack"):
+            finish_legacy_update(root)
             items = store.read_json(base/PENDING)
             # Drop deliveries invalidated by an ACL change even if the removed
             # account never connects again.
@@ -367,6 +410,8 @@ def respond(root: Path, raw: bytes) -> Payload:
             payload = {}
         result = dict(text=updates.versions_text(payload, True))
     elif op == "result":
+        with lock(root):
+            finish_legacy_update(root)
         result = dict(text=updates.result_text(active))
     else:
         from contextlib import nullcontext

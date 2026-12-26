@@ -1191,9 +1191,9 @@ def account_summary(root, group, inventory=None):
             inventory = registry.inspect(root, with_peer_keys=True)
         try:
             sums, _ = registry.quota_module().totals(
-                root, {"card": {"refs": group["refs"], "budget": {"vless": {}}}}, inventory)
+                root, {"card": {"refs": group["refs"], "budget": {"vless": {}}}}, inventory, display_only=True)
             summary["used"] = sum(sums.values())
-        except ValueError:
+        except (OSError, ValueError):
             pass  # The statistics database may still be initializing.
     return summary
 

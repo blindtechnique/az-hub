@@ -562,12 +562,15 @@ with socket.socket(socket.AF_UNIX) as conn:
         self.assertNotIn("sensitive", json.dumps(data))
 
     def test_active_wal_and_sealed_database(self):
+        import az_share
         import sqlite3
         from unittest.mock import MagicMock
         path = self.root/"demo.db"
         writer = sqlite3.connect(path)
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute("CREATE TABLE counter(value INTEGER)")
+        writer.execute("CREATE TABLE vless_daily(identity TEXT, up INTEGER, down INTEGER)")
+        writer.execute("INSERT INTO vless_daily VALUES('test', 21, 20)")
         writer.execute("CREATE TABLE peers(name TEXT, pubkey TEXT)")
         writer.execute("INSERT INTO peers VALUES('alex','historical')")
         writer.execute("INSERT INTO counter VALUES(41)")
@@ -598,7 +601,16 @@ with socket.socket(socket.AF_UNIX) as conn:
             card = dict(names=["alex"], profiles=[])
             group = dict(refs=[az_clients.fingerprint("awg2/antizapret", "historical")])
             self.assertEqual(az_clients.missing_peer_labels(self.root, card, group), ["AWG 2.0 · AntiZapret"])
+            page = dict(refs=["vl"])
+            inventory = dict(records=[dict(source="vless", ref="vl", traffic_id="test")], peer_keys={})
+            self.assertEqual(az_share.account_summary(self.root, page, inventory)["used"], 41)
+            with self.assertRaises(ValueError):
+                az_clients.quota_module().totals(
+                    self.root, {"card": dict(page, budget=dict(vless={}))}, inventory)
             Path(str(target)+"-wal").touch()
+            self.assertNotIn("used", az_share.account_summary(self.root, page, inventory))
+            limited = dict(page, budget=dict(limit=50, used=11))
+            self.assertEqual(az_share.account_summary(self.root, limited, inventory)["used"], 11)
             self.assertEqual(az_clients.missing_peer_labels(self.root, card, group), [])
             with self.assertRaises(sqlite3.OperationalError), az_clients.stats_reader(path):
                 Path(str(path)+"-wal").touch()

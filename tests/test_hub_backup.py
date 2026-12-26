@@ -1380,6 +1380,41 @@ for name in backup.page_style.SITES:
         self.assertTrue(profile.with_name(profile.name.removesuffix("-am.conf")+".vpn").stat().st_size)
         self.assertIn(b"old.example",f.profile.read_bytes())
 
+    def test_awg_expired_after_backup_preserves_card_without_reviving_peer(self):
+        f = self.awg()
+        self.b = self.a
+        key = backup.awg.pubkey(f.profile.read_text())
+        ref = backup.registry.fingerprint("awg2/vpn", key)
+        card = dict(refs=[ref], public=[ref], description="shared")
+        backup.registry.save(self.a.reg, {ref[:20]: card})
+        f.ledger.write_text(f"old\t{f.svc}\t1\n")
+        self.cli(self.a, "backup", self.file)
+        self.a.reg.unlink()
+        f.call(restore_cases.CLI, "del", "old", f.svc)
+        self.migrate("--plan", "--keep-links")
+        self.assertFalse(self.a.reg.exists())
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        saved = backup.registry.load(self.a.reg)[ref[:20]]
+        self.assertEqual(saved["expired_awg"], {ref: 1})
+        self.assertEqual(saved["public"], [ref])
+        self.assertFalse(f.profile.exists())
+        self.assertNotIn("[Peer]", f.conf.read_text())
+
+    def test_expiry_in_other_awg_layer_cannot_excuse_missing_public_profile(self):
+        f = self.awg()
+        self.b = self.a
+        key = backup.awg.pubkey(f.profile.read_text())
+        wrong = backup.registry.fingerprint("awg3/vpn", key)
+        backup.registry.save(self.a.reg, {wrong[:20]: dict(refs=[wrong], public=[wrong], description="old")})
+        f.ledger.write_text(f"old\t{f.svc}\t1\n")
+        self.cli(self.a, "backup", self.file)
+        self.a.reg.unlink()
+        f.call(restore_cases.CLI, "del", "old", f.svc)
+        with self.assertRaisesRegex(ValueError, "У публичной карточки отсутствуют"):
+            self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertFalse(self.a.reg.exists())
+        self.assertFalse(f.profile.exists())
+
     def test_awg_restore_scope_and_failure(self):
         f = self.awg()
         foreign = f.e / "foreign.conf"

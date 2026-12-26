@@ -226,7 +226,7 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
                                    proof=("mine", "", result["stamp"]))
         rows = [[(item["name"][:60], "mine:card:" + item["handle"])] for item in part]
         if shortcuts:
-            nav.append([(quick_keyboard.SHOW, quick_keyboard.CLIENT_SHOW)])
+            nav.append([await shortcuts.button_for(uid, page=int(match[2]))])
         return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите карточку.", rows + nav,
                                message_id=message_id, proof=("mine", "", result["stamp"]))
     match = re.fullmatch(r"mine:(card|page|profiles):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
@@ -261,8 +261,14 @@ async def _visit(bot, event, uid, claim, callback, start, *, shortcuts=None):
             if claim:
                 return await _claim(bot, uid, claim[1])
             text = "" if callback else (event.text or "").strip()
-            if shortcuts and (callback == quick_keyboard.CLIENT_SHOW or text == "/keyboard"):
-                return await shortcuts.request(uid, show=callback == quick_keyboard.CLIENT_SHOW)
+            if shortcuts and text == "/keyboard":
+                return await shortcuts.request(uid)
+            if shortcuts and (control := quick_keyboard.CLIENT_ACTION.fullmatch(callback or "")):
+                await shortcuts.request(uid, action=control[1])
+                if bot_jobs.current_visit():
+                    return await _client(bot, uid, "mine:list:" + (control[2] or "0"), message_id,
+                                         shortcuts=shortcuts)
+                return
             if shortcuts and text in (quick_keyboard.HOME, quick_keyboard.CLIENTS, quick_keyboard.REQUESTS):
                 return await shortcuts.unavailable(uid)
             action = "mine:help:0" if text == quick_keyboard.SUPPORT else "mine:list:0"
@@ -305,7 +311,7 @@ def install(dp, bot, is_admin, *, shortcuts=None, reset=None):
                 return
         elif not personal and not replying and text != "/my" and not claim and not (text == "/start" and not is_admin(uid)):
             if ((quick or callback or text.startswith("/")) and text != "/keyboard"
-                    and callback != quick_keyboard.ADMIN_SHOW):
+                    and callback not in (quick_keyboard.ADMIN_SHOW, quick_keyboard.ADMIN_HIDE)):
                 prompts.cancel(uid)
             if is_admin(uid):
                 return await handler(event, data)
@@ -313,7 +319,7 @@ def install(dp, bot, is_admin, *, shortcuts=None, reset=None):
         if (user.is_bot or getattr(message, "business_connection_id", None)
                 or getattr(message, "forward_origin", None) or getattr(message, "via_bot", None)):
             return
-        if not replying and text != "/keyboard" and callback != quick_keyboard.CLIENT_SHOW:
+        if not replying and text != "/keyboard" and not quick_keyboard.CLIENT_ACTION.fullmatch(callback or ""):
             prompts.cancel(uid)
         if callback and callback.startswith("rq:s:"):
             if is_admin(uid):

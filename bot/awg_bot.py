@@ -1258,7 +1258,7 @@ async def on_cb(c: CallbackQuery, state: FSMContext, shortcuts=None):
     if not is_admin(c.message.chat.id):
         return await c.answer("⛔️", show_alert=True)
     d = c.data or ""
-    if d == quick_keyboard.ADMIN_SHOW:
+    if d in (quick_keyboard.ADMIN_SHOW, quick_keyboard.ADMIN_HIDE):
         markup = getattr(c.message, "reply_markup", None)
         sender = getattr(c.message, "from_user", None)
         if (not shortcuts or not private_admin(c) or not sender or sender.id != bot.id
@@ -1269,7 +1269,12 @@ async def on_cb(c: CallbackQuery, state: FSMContext, shortcuts=None):
         except (TelegramNetworkError, TelegramBadRequest, TimeoutError):
             return
         if is_admin(c.from_user.id):
-            await shortcuts.request(c.from_user.id, show=True)
+            await shortcuts.request(c.from_user.id, action=d)
+            if is_admin(c.from_user.id) and bot_jobs.current_visit():
+                try:
+                    await c.message.edit_reply_markup(reply_markup=main_menu(c.from_user.id))
+                except TelegramBadRequest:
+                    pass  # The same action in an old message can leave its markup unchanged.
         return
     if not d.startswith(("archive:apply:", "archive:check:")):
         archives.drop_restore(c.message.chat.id)
@@ -1472,8 +1477,9 @@ archives = ArchiveHandler(bot=bot, run=run, show=show, component_bundle=componen
 def install_handlers():
     dp.message.filter(private_admin)
     dp.callback_query.filter(private_admin)
-    bot_admins.install_guards(dp, bot, is_admin)
     shortcuts = quick_keyboard.Keyboard(bot, dp.fsm.storage, is_admin, has_client_menu)
+    bot.session.middleware(shortcuts.admin_menu)
+    bot_admins.install_guards(dp, bot, is_admin)
     if registry_reader.isolated():
         import client_portal
         client_portal.install(dp, bot, is_admin, shortcuts=shortcuts, reset=reset_navigation)

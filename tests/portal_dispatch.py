@@ -150,7 +150,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(username="same_name")
             if method.__api_method__ == "answerCallbackQuery":
                 return True
-            self.assertIn(method.__api_method__, ("editMessageText", "sendMessage", "sendDocument", "sendPhoto"))
+            self.assertIn(method.__api_method__, ("editMessageText", "editMessageReplyMarkup",
+                                                  "sendMessage", "sendDocument", "sendPhoto"))
             if isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
                 self.assertEqual(method.__api_method__, "sendMessage")
                 self.assertTrue(method.protect_content and method.disable_notification)
@@ -194,7 +195,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         for uid in (42, 43, 44):
             home = await feed(uid)
             self.assertNotIn(uid, keyboards)
-            await feed(uid, callback=buttons(home)[quick_keyboard.SHOW])
+            edited = await feed(uid, callback=buttons(home)[quick_keyboard.SHOW])
+            self.assertEqual(buttons(edited)[quick_keyboard.HIDE], quick_keyboard.ADMIN_HIDE)
             self.assertEqual([[k.text for k in row] for row in keyboards[uid].keyboard],
                              [["👥 Клиенты"], ["🏠 Главное меню"]])
             self.assertIn("👥 Клиенты", buttons(home))
@@ -287,7 +289,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         revoked = True
         with self.assertRaises((ValueError, PermissionError)):
             await client_portal._reply_to(bot, 71, "should never leave", proof=("card", handle, view["stamp"]))
-        self.assertFalse(any("should never leave" in method.text for method in sent))
+        self.assertFalse(any("should never leave" in getattr(method, "text", "") for method in sent))
         self.assertNotIn("anna", (await feed(71, callback=open_card)).text)
         self.assertIn("Отвязать аккаунт", buttons(linked))
         self.assertEqual(app.ADMINS, {42, 43, 44})
@@ -508,7 +510,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Закрыть выдачу в /my", buttons(allowed))
         self.assertNotIn("📥 Файлы в /my", buttons(allowed))
         menu = await feed(43, "/my")
-        self.assertEqual(list(buttons(menu)), ["alex", quick_keyboard.SHOW])
+        self.assertEqual(list(buttons(menu)), ["alex", quick_keyboard.HIDE])
         home = await feed(43)
         self.assertIn("👥 Клиенты", buttons(home))
         self.assertIn("📨 Заявки", buttons(home))
