@@ -1,4 +1,5 @@
 """Shared, data-only recovery receipt and human-readable SSH instructions."""
+from collections.abc import Collection, Mapping
 from pathlib import Path
 import json
 import re
@@ -8,7 +9,11 @@ import time
 LABEL = {"hub": "AZ-Hub", "stock": "AntiZapret"}
 
 
-def validate(kind, name, digest, count):
+# File name, SHA-256 digest and number of delivered parts.
+Archive = tuple[str, str, int]
+
+
+def validate(kind: str, name: str, digest: str, count: int) -> None:
     pattern = {"stock": r"backup-[A-Za-z0-9._-]+[.]tar[.]gz(?:[.]enc)?|stock-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}[.]enc[.]tar[.]gz",
                "hub": r"hub-[A-Za-z0-9._-]+[.]tar[.]gz(?:[.]enc)?"}
     if (kind not in pattern or not re.fullmatch(pattern[kind], name) or len(name) > 220
@@ -16,7 +21,7 @@ def validate(kind, name, digest, count):
         raise ValueError("Неверная запись архива в restore.txt")
 
 
-def read(path):
+def read(path: Path) -> dict[str, Archive]:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
         raise ValueError("Нужен обычный файл restore.txt из доверенной копии")
     records = {}
@@ -34,7 +39,7 @@ def read(path):
     return records
 
 
-def render(records, missing, versions):
+def render(records: Mapping[str, Archive], missing: Collection[str], versions: str) -> str:
     lines = ["Восстановление AntiZapret и AZ-Hub", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
              versions, "", "Сохраните файлы вне VPS. В архивах есть приватные ключи.",
              "Токен бота сохраните отдельно вместе с ID администраторов, доступом к DNS и параметрами установки."]

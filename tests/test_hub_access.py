@@ -1,4 +1,6 @@
 import datetime
+import hashlib
+import json
 import subprocess
 from pathlib import Path
 import sys
@@ -62,7 +64,6 @@ class Access(unittest.TestCase):
         self.assertTrue(access.doctor(self.root, now+41, system)[0])
 
     def test_wait_for_xray_is_bounded_and_never_confirms_early(self):
-        import json
         self.apply("pause")
         report = self.path.parent/"access-status.json"
         report.write_text(json.dumps(dict(managed=["vless"], cards={}, errors=[])))
@@ -79,8 +80,99 @@ class Access(unittest.TestCase):
                 self.assertNotIn("waiting_since", result)
                 self.assertIn("access_checked", hub.request(self.root,"show",self.a))
 
+    def vless_runtime(self):
+        state = self.put("etc/antizapret-vless/state.json", json.dumps({
+            "users": {"test": dict(az="first", vpn="second", expires=0, hub_access=dict(paused=True, until=0))}
+        }))
+        key = hub.fingerprint("vless", ["first", "second"])[:20]
+        self.apply("pause", key=key)
+        server = self.put("etc/antizapret-vless/server.json", '{"inbounds":[{"settings":{"clients":[]}}]}')
+        self.put("etc/antizapret-vless/active.json",
+                 json.dumps({"config": hashlib.sha256(server.read_bytes()).hexdigest()}))
+        # Exercise the installed-system checks against the disposable root only.
+        self.enterContext(patch.object(access, "Path", return_value=self.root))
+        ctl = self.enterContext(patch.object(access, "run", return_value="active"))
+        return state.with_name("pending.json"), key, ctl
+
+    def test_scheduled_proxy_pauses_still_run_but_resume_waits_for_xray(self):
+        import az_mt_policy
+        pending, _, _ = self.vless_runtime()
+        self.put("var/lib/az-hub/components/mt-policies.json", "{}")
+        pending.touch()
+        with patch.object(az_mt_policy, "sync", return_value=[]) as policy:
+            result = access.scheduled_sync(self.root, lambda _: [])
+            self.assertIn("waiting_since", result)
+            self.assertFalse(result["errors"] or result["pending"])
+            policy.assert_called_once_with(self.root, allow_resume=False)
+            pending.unlink()
+            policy.reset_mock()
+            result = access.scheduled_sync(self.root, lambda _: [])
+            self.assertNotIn("waiting_since", result)
+            policy.assert_called_once_with(self.root, allow_resume=True)
+
+    def test_planned_xray_restart_keeps_last_success_and_rechecks_after_commit(self):
+        pending, key, ctl = self.vless_runtime()
+        now = 1800000000
+        with patch("time.time", return_value=now):
+            self.assertFalse(access.sync(self.root)["errors"])
+        pending.touch()
+        ctl.side_effect = ValueError("service stopped")
+        with patch("time.time", return_value=now+10):
+            result = access.sync(self.root)
+            self.assertFalse(result["errors"])
+            self.assertEqual(result["last_success"], now)
+            self.assertEqual(result["waiting_since"], now+10)
+            self.assertIn("access_warning", access.status(self.path, key))
+        with patch("time.time", return_value=now+55):
+            stalled = access.sync(self.root)
+            self.assertTrue(stalled["errors"])
+            self.assertEqual(stalled["last_success"], now)
+        pending.unlink()
+        ctl.side_effect = None
+        ctl.reset_mock()
+        with patch("time.time", return_value=now+60):
+            result = access.sync(self.root)
+            self.assertFalse(result["errors"])
+            self.assertNotIn("waiting_since", result)
+            self.assertEqual(access.status(self.path, key), dict(access_checked=now+60))
+        ctl.assert_any_call("systemctl", "is-active", "az-vless.service")
+
+    def test_xray_restart_during_active_probe_and_unplanned_stop(self):
+        pending, key, ctl = self.vless_runtime()
+
+        def stop(*args):
+            if args[-1] == "az-vless.service":
+                pending.touch()
+                raise ValueError("service stopped")
+
+        ctl.side_effect = stop
+        result = access.sync(self.root)
+        self.assertFalse(result["errors"])
+        self.assertIn("waiting_since", result)
+        pending.unlink()
+        ctl.side_effect = ValueError("service stopped")
+        result = access.sync(self.root)
+        self.assertTrue(result["errors"])
+        self.assertNotIn("access_checked", access.status(self.path, key))
+
+    def test_vless_wait_preserves_quota_and_firewall_failures(self):
+        self.apply("pause")
+        pending, _, ctl = self.vless_runtime()
+        groups = hub.load(self.path)
+        groups[self.a]["budget"] = dict(limit=1024, used=80, marks={}, vless={})
+        hub.save(self.path, groups)
+        pending.touch()
+        with patch.object(hub.quota_module(), "refresh", return_value=["quota unavailable"]) as meter, \
+                patch.object(access, "firewall", side_effect=ValueError("firewall unavailable")) as firewall:
+            result = access.sync(self.root)
+        meter.assert_called_once_with(self.root, self.path)
+        firewall.assert_called_once()
+        ctl.assert_not_called()
+        self.assertIn("waiting_since", result)
+        self.assertEqual(result["errors"], ["quota unavailable", "wg — firewall unavailable"])
+        self.assertEqual(hub.load(self.path)[self.a]["budget"]["used"], 80)
+
     def test_disconnect_marker_follows_binary(self):
-        import hashlib
         base = "opt/antizapret-vless/current/"
         binary = self.put(base+"xray", "verified")
         self.assertFalse(access.selective_disconnect(self.root))
@@ -192,7 +284,6 @@ class Access(unittest.TestCase):
             queues.boot_targets(groups, interfaces)
 
     def test_boot_release_is_scoped_retryable_and_respects_address_reuse(self):
-        import json
         import az_queues as q
         import az_speed
         d = self.root / "run/az-hub/speed"
@@ -241,7 +332,6 @@ class Access(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access.install_timer(self.root)
             self.assertEqual(unit.read_text(),"foreign")
-        import json
         args = [sys.executable,"-IB",hub.__file__,"--root",str(self.root),"access",self.a,"pause"]
         token = json.loads(subprocess.check_output(args))["confirm"]
         result = json.loads(subprocess.check_output(args+["--confirm",token]))
@@ -294,6 +384,82 @@ class Access(unittest.TestCase):
             self.assertEqual(access.prune(self.root,remove)["removed"],1)
             self.assertIn(self.a,hub.load(self.path))
             self.assertNotIn(self.b,hub.load(self.path))
+
+    def test_expired_peer_does_not_hide_unexpected_loss_or_reassign_names(self):
+        self.apply(self.b, "merge")
+        self.apply("pause")
+        peer = self.root / "etc/amnezia/amneziawg/custom31.conf"
+        original = peer.read_text()
+        groups = hub.load(self.path)
+        group = groups[self.a]
+        ref = hub.fingerprint("awg31/antizapret", "BBB")
+        rules = []
+
+        def nft(*args, data=None):
+            if data:
+                rules.append(data)
+            return ""
+
+        peer.write_text("")
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+        self.assertEqual(hub.request(self.root, "show", self.a)["missing"], 1)
+        group["expired_awg"] = {ref: 1}
+        hub.save(self.path, groups)
+        self.assertFalse(access.sync(self.root, nft)["errors"])
+        self.assertIn("10.77.1.5 drop", rules[-1])
+        self.assertEqual(hub.request(self.root, "show", self.a)["missing"], 0)
+        self.apply("kept", "describe")
+        self.assertEqual(hub.load(self.path)[self.a]["expired_awg"], {ref: 1})
+        peer.write_text(original.replace("BBB", "CCC"))
+        cards = hub.cards(hub.inspect(self.root), hub.load(self.path))
+        replacement = next(c for c in cards.values() if c["name"] == "two")
+        self.assertNotEqual(replacement["id"], self.a)
+        self.assertNotIn("access", replacement)
+        self.assertFalse(access.sync(self.root, nft)["errors"])
+        self.assertNotIn("10.88.2.6 drop", rules[-1])
+        wg = self.root / "etc/wireguard/vpn.conf"
+        survivor = wg.read_bytes()
+        wg.unlink()
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+        peer.write_text(original)
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+        self.assertIn("10.88.2.6 drop", rules[-1])
+        self.assertNotIn("expired_awg", hub.load(self.path)[self.a])
+        wg.write_bytes(survivor)
+        self.assertFalse(access.sync(self.root, nft)["errors"])
+        peer.write_text("")
+        self.assertIn("Не все профили найдены", access.sync(self.root, nft)["errors"])
+
+    def test_longer_card_does_not_extend_individual_ttl(self):
+        expiry = self.root / hub.STORE.parent / "expiry.tsv"
+        expiry.parent.mkdir(parents=True, exist_ok=True)
+        expiry.write_text("two\tantizapret31\t1800086400\n")
+        with patch("time.time", return_value=1800000000):
+            self.assertFalse(hub.request(self.root, "access", self.b, "1h")["warnings"])
+            plan = hub.request(self.root, "access", self.b, "7")
+            self.assertIn("отдельный срок", " ".join(plan["warnings"]))
+            hub.request(self.root, "access", self.b, "7", plan["confirm"])
+        self.assertEqual(expiry.read_text(), "two\tantizapret31\t1800086400\n")
+
+    def test_expiry_of_last_peer_preserves_history_and_allows_only_due_prune(self):
+        self.apply("temporary:1", key=self.b)
+        groups = hub.load(self.path)
+        g = groups[self.b]
+        ref, = g["refs"]
+        g["expired_awg"] = {ref: 1}
+        g["devices"] = {"f"*12: dict(label="phone", refs=[])}
+        hub.save(self.path, groups)
+        before = self.path.read_bytes()
+        p = self.root / "etc/amnezia/amneziawg/custom31.conf"
+        p.write_text(p.read_text().replace("BBB", "CCC"))
+        self.assertNotIn(self.b, hub.cards(hub.inspect(self.root), groups))
+        self.assertFalse(access.sync(self.root, lambda *args: "")["errors"])
+        self.assertEqual(access.prune(self.root)["removed"], 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        with patch("time.time", return_value=g["access"]["until"]+259200):
+            result = access.prune(self.root, lambda *args: self.fail("attempted to delete another key"))
+        self.assertEqual(result, dict(removed=1, errors=[]))
+        self.assertIn("CCC", p.read_text())
 
     def test_conflicts(self):
         self.apply("pause")
@@ -390,6 +556,80 @@ class Access(unittest.TestCase):
         self.assertEqual(mine.read_text(),"changed by operator")
         self.assertEqual(foreign.read_text(),"disable\n")
         self.assertTrue((directory/"link").is_symlink())
+
+
+class AccessTimer(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.units = self.root / "etc/systemd/system"
+        self.units.mkdir(parents=True)
+        self.policy = self.units / "az-hub-access.service.d/50-az-hub-code.conf"
+        self.boot = self.units / "az-hub-access.boot.service.d/50-az-hub-code.conf"
+
+    def test_existing_timer_gets_code_protection_once_and_can_roll_back(self):
+        import awg_rollback as rollback
+        import az_job_limits as jobs
+        original = {self.units / f"{access.UNIT}.{ext}": body.encode()
+                    for ext, body in access.timer_units().items()}
+        for path, data in original.items():
+            path.write_bytes(data)
+        dest = self.root / "opt"
+        with patch.object(rollback, "SYSTEM", self.units):
+            targets = rollback.targets(dest)
+        self.assertTrue({self.boot, self.policy}.issubset(targets))
+        state = self.root / rollback.archive.STATE
+        state.mkdir()
+        with patch.object(rollback, "targets", return_value=[self.boot, self.policy]), \
+                patch.object(access, "run") as run:
+            rollback.capture(state, dest)
+            access.install_timer(self.units)
+            run.assert_any_call("systemctl", "daemon-reload")
+            for path in (self.boot, self.policy):
+                lines = path.read_text().splitlines()
+                self.assertIn(jobs.code_paths(), lines)
+                self.assertIn("CapabilityBoundingSet=~CAP_SYS_ADMIN", lines)
+                self.assertIn("Environment=AZ_HUB_RESTRICTED_WORKER=access", lines)
+            run.reset_mock()
+            with patch.object(Path, "mkdir", side_effect=AssertionError("read-only /etc")):
+                access.install_timer(self.units)
+            self.assertTrue(all(c.args[1] in ("is-enabled", "is-active") for c in run.call_args_list))
+            for entry in rollback.load(self.root, dest):
+                rollback.put(*entry)
+        self.assertFalse(self.boot.exists() or self.policy.exists())
+        self.assertEqual(original, {p: p.read_bytes() for p in original})
+
+    def test_foreign_dropin_or_link_refused_before_any_changes(self):
+        self.boot.parent.mkdir()
+        self.boot.write_bytes(b"[Service]\nUser=other\n")
+        with patch.object(access, "run") as run:
+            with self.assertRaises(ValueError):
+                access.install_timer(self.units)
+            self.assertEqual(self.boot.read_bytes(), b"[Service]\nUser=other\n")
+            self.boot.unlink()
+            self.boot.parent.rmdir()
+            self.boot.parent.symlink_to(self.root, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                access.timer_edits(self.units)
+            run.assert_not_called()
+        self.assertFalse(self.policy.parent.exists() or (self.root / self.boot.name).exists())
+        self.assertFalse((self.units / "az-hub-access.timer").exists())
+
+    def test_new_scripts_refresh_only_intact_generated_policies(self):
+        import az_job_limits as jobs
+        old = "ReadOnlyPaths=-/opt/antizapret-awg/az_clients.py"
+        with patch.object(access, "run"):
+            with patch.object(jobs, "code_paths", return_value=old):
+                access.install_timer(self.units)
+            self.assertIn(old, self.policy.read_text().splitlines())
+            access.install_timer(self.units)
+            self.assertIn(jobs.code_paths(), self.policy.read_text().splitlines())
+            changed = self.boot.read_bytes().replace(b"ReadOnlyPaths=", b"ReadWritePaths=")
+            self.boot.write_bytes(changed)
+            with self.assertRaises(ValueError):
+                access.install_timer(self.units)
+            self.assertEqual(self.boot.read_bytes(), changed)
 
 
 if __name__ == "__main__":

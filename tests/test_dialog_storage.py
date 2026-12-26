@@ -1,6 +1,7 @@
 """Run with the real pinned aiogram runtime, without Telegram or live profiles."""
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -40,6 +41,36 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             await session.clear()
             self.assertIsNone(await session.get_state())
 
+    async def test_keyboard_preference_survives_restart_but_never_crosses_bots_or_users(self):
+        store = self.first.storage
+        self.assertTrue(await store.keyboard_hidden(18, 42))
+        self.assertFalse(await store.keyboard_hidden(18, 42, show=True))
+        self.assertFalse(await store.keyboard_hidden(18, 42, show=True))
+        self.assertFalse(await (await self.open()).storage.keyboard_hidden(18, 42))
+        await self.first.set_state("Flow:hub_input")
+        await self.first.update_data(search_prompt=True)
+        self.assertTrue(await store.keyboard_hidden(18, 42, toggle=True))
+        self.assertEqual(await (await self.open()).get_state(), "Flow:hub_input")
+        fresh = (await self.open(epoch="new")).storage
+        self.assertTrue(await fresh.keyboard_hidden(18, 42))
+        self.assertTrue(await fresh.keyboard_hidden(18, 43))
+        self.assertTrue(await fresh.keyboard_hidden(19, 42))
+        self.assertFalse(await fresh.keyboard_hidden(18, 42, toggle=True))
+        self.assertFalse(await store.keyboard_hidden(18, 42))
+        self.db.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            await store.keyboard_hidden(18, 42, toggle=True)
+
+    async def test_keyboard_preserves_legacy_opt_out_until_explicit_request(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TABLE hidden_keyboards (bot INTEGER, uid INTEGER, PRIMARY KEY(bot,uid))")
+            db.executemany("INSERT INTO hidden_keyboards VALUES(?,?)", [(18,42),(18,43)])
+        storage = self.first.storage
+        self.assertTrue(await storage.keyboard_hidden(18, 42))
+        self.assertFalse(await storage.keyboard_hidden(18, 42, toggle=True))
+        self.assertTrue(await storage.keyboard_hidden(18, 43))
+        self.assertTrue(await storage.keyboard_hidden(18, 42, toggle=True))
+
     async def test_real_restart_and_clear(self):
         for data in (dict(search_prompt=True), dict(hub_edit="client"),
                      dict(new_client=dict(temporary=True)), dict(budget_input=["card","+"]),
@@ -64,6 +95,19 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await (await self.open(admins=[43])).get_state())
         self.assertIsNone(await (await self.open(epoch="changed")).get_state())
         self.assertIsNone(await (await self.open()).get_state())
+
+    async def test_invalid_saved_data_does_not_block_a_different_admin(self):
+        await self.first.set_state("Flow:hub_input")
+        await self.first.update_data(hub_edit="client")
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO dialogs SELECT 43,epoch,expires,state,'{' FROM dialogs WHERE uid=42")
+        store = DialogStorage(self.db)
+        await store.activate(18, {42, 43}, "a")
+        self.assertEqual(await store.get_state(self.key), "Flow:hub_input")
+        self.assertIsNone(await store.get_state(StorageKey(bot_id=18, user_id=43, chat_id=43)))
+        await store.activate(18, {43}, "b")
+        self.assertIsNone(await store.get_state(self.key))
+        self.assertEqual(await store.get_data(self.key), {})
 
     async def test_expiry(self):
         await self.first.set_state("Flow:hub_input")

@@ -3,6 +3,7 @@ import asyncio
 import base64
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -54,12 +55,19 @@ STEPS = {"page_check": "Проверьте установку страницы �
          "tools": "Проверьте журнал обновления AWG и общих инструментов."}
 
 
+def status_path(path):
+    # A detached update can migrate data or roll back while this process lives.
+    # Preserve custom paths outside the installation.
+    path = Path(path)
+    return str(hub_update.state_dir(path.parent) / path.name)
+
+
 def save_update(data):
-    write_json(UPDATE_STATUS, dict(data, time=int(time.time())))
+    write_json(status_path(UPDATE_STATUS), dict(data, time=int(time.time())))
 
 
 def read_update():
-    return read_json(UPDATE_STATUS)
+    return read_json(status_path(UPDATE_STATUS))
 
 
 def update_text(data, unit_active):
@@ -91,7 +99,8 @@ def update_text(data, unit_active):
 def start_update(run, unit_active, plan=None):
     # A separate service keeps the running Python process alive when the bot
     # is replaced or rolled back. systemd also rejects concurrent starts.
-    if not (UPDATE_ROOT / "bot.env").is_file():
+    config = hub_update.state_dir(UPDATE_ROOT) / "bot.env"
+    if not config.is_file():
         return "Не найден bot.env. Сначала обновите сервер по SSH."
     if unit_active(UPDATE_UNIT):
         return "Обновление уже выполняется. Откройте результат через несколько минут."
@@ -110,7 +119,7 @@ def start_update(run, unit_active, plan=None):
         encoded = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode()
         extra.append("--setenv=AZ_HUB_UPDATE_PLAN=" + encoded)
     rc, _, _ = run(["systemd-run", "--collect", "--unit=" + UPDATE_UNIT, *extra, *hub_update.job_properties("update"),
-                    "-p", "Type=exec", "-p", f"EnvironmentFile={UPDATE_ROOT}/bot.env",
+                    "-p", "Type=exec", "-p", f"EnvironmentFile={config}",
                     "-p", "StandardOutput=append:" + UPDATE_LOG,
                     "-p", "StandardError=append:" + UPDATE_LOG,
                     "--", sys.executable, str(Path(__file__).resolve().with_name("awg_bot.py")), "--update-worker"], timeout=30)
@@ -134,7 +143,7 @@ def legacy_update_source():
 def run_update(*, authorize=None):
     # Credentials are read by systemd, never passed on the command line or to git.
     env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
-    env["AWG_UPDATE_RESULT"] = UPDATE_STATUS
+    env["AWG_UPDATE_RESULT"] = status_path(UPDATE_STATUS)
 
     def execute(args):
         if authorize is not None:
@@ -148,7 +157,7 @@ def run_update(*, authorize=None):
         env.pop("AWG_UPDATE_RESULT", None)
         env["GIT_TERMINAL_PROMPT"] = "0"
         return execute(["/usr/bin/python3", "-IB", str(Path(__file__).with_name("update_install.py")),
-                        json.dumps(plan), UPDATE_STATUS])
+                        json.dumps(plan), status_path(UPDATE_STATUS)])
     if INSTALL_SH_URL.startswith(OFFICIAL) and INSTALL_SH_URL.endswith("/install.sh"):
         # Prefer the channel recorded by the last installation over an old bot URL.
         branch_file = UPDATE_ROOT / ".layer-branch"
@@ -178,7 +187,7 @@ def managers(owner, admins):
         ctx = registry_reader.features()
         delegated = ctx.get("delegates", []) if owner and ctx.get("role_owner") == owner else []
         return {owner, *delegated}.intersection(admins)
-    return hub_update.managers(UPDATE_ROOT, owner, admins)
+    return hub_update.managers(hub_update.state_dir(UPDATE_ROOT), owner, admins)
 
 
 def configured_managers():
@@ -251,7 +260,11 @@ async def release_loop(bot, admins, owner):
 
 async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
     """Retry failed recipients only. A removed administrator loses pending delivery."""
+    # The update broker also imports this module without aiogram installed.
+    from aiogram.exceptions import TelegramAPIError
+
     pending = set(admins if pending is None else pending)
+    warned = False
     for attempt in range(30):
         for admin in sorted(pending):
             ids = await asyncio.to_thread(configured_ids)
@@ -261,7 +274,13 @@ async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
             if admin in admins and admin in allowed:
                 try:
                     await bot.send_message(admin, text, parse_mode="HTML")
-                except Exception:
+                except (TelegramAPIError, OSError):
+                    # Keep this recipient pending until the next permissions check.
+                    continue
+                except Exception as exc:
+                    if not warned:
+                        logging.getLogger(__name__).warning("Ошибка отправки отчёта об обновлении (%s)", type(exc).__name__)
+                        warned = True
                     continue
             pending.discard(admin)
             if checkpoint:
@@ -275,7 +294,7 @@ async def notify_update(bot, admins, text, *, pending=None, checkpoint=None):
 
 async def report_pending(bot, admins):
     """Finish reports written by older versions without duplicating successful sends."""
-    record = await asyncio.to_thread(read_json, STATUS_FILE)
+    record = await asyncio.to_thread(read_json, status_path(STATUS_FILE))
     messages = {
         "ok": "✅ <b>AZ-Hub обновлён</b>, бот перезапущен. Клиенты и обфускация не менялись.",
         "fail": "❌ <b>Обновление AZ-Hub не удалось.</b> Лог: /var/log/az-awg-update.log",
@@ -288,7 +307,7 @@ async def report_pending(bot, admins):
         pending = None
 
     def checkpoint(remaining):
-        current = read_json(STATUS_FILE)
+        current = read_json(status_path(STATUS_FILE))
         if current != record:
             return  # Do not overwrite another job's status.
         if remaining:
@@ -296,7 +315,7 @@ async def report_pending(bot, admins):
         else:
             record.pop("awg_pending", None)
             record.update(awg_reported=True, awg_upd=None)
-        write_json(STATUS_FILE, record)
+        write_json(status_path(STATUS_FILE), record)
 
     await notify_update(bot, admins, text, pending=pending, checkpoint=checkpoint)
 
@@ -356,6 +375,12 @@ def result_text(unit_active):
 _plans = {}
 
 
+def preview_back(action):
+    if action.startswith("upd:plan:"):
+        return "upd:channels"
+    return "menu:main" if action == "upd:menu" else "upd:menu"
+
+
 def default_channel():
     url = INSTALL_SH_URL
     if not url.startswith(OFFICIAL) or not url.endswith("/install.sh"):
@@ -377,7 +402,7 @@ def discover(run, need_refs, target=None):
 
 async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, show, is_admin, remote=None):
     from aiogram.types import InlineKeyboardButton
-    from bot_keyboard import back, kb
+    from bot_keyboard import approval_hint, back, kb
     actor = c.message.chat.id
     nav = kb([back("upd:menu")])
     if d == "upd:channels":
@@ -397,11 +422,13 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         if d.startswith("upd:review:"):
             apply = "upd:apply:" + secrets.token_hex(10)
             display = plan.get("display", plan["sha"][:12])
+            origin = plan.pop("origin", "upd:menu")
             _plans[actor] = (apply, expiry, plan)
             return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{display}</code>?\n\n'
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
-                              "Бот перезапустится, возможен краткий перерыв связи.",
-                              kb([[("✅ Подтвердить обновление", apply)], back("upd:menu")]))
+                              "Бот перезапустится, возможен краткий перерыв связи."
+                              + approval_hint(plan.get("approval")),
+                              kb([[("✅ Подтвердить обновление", apply)], back(origin)]))
         if remote is not None:
             message = (await remote_call(actor, "apply", plan["target"], plan["ticket"]))["text"]
         else:
@@ -446,8 +473,11 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             token = "upd:review:" + secrets.token_hex(10)
             plan = dict(actor=actor, branch=branch, target=target, sha=sha,
                         fingerprint=info["fingerprint"], display=info["available"])
+            if d.startswith("upd:plan:") or d == "upd:check":
+                plan["origin"] = d
             if remote is not None:
                 plan["ticket"] = remote["confirm"]
+                plan["approval"] = remote.get("approval")
             _plans[actor] = (token, time.monotonic() + 180, plan)
             label = "Переустановить текущую версию" if same else "Обновить с резервной копией"
             rows.append([("🛡 " + label, token)])
@@ -465,7 +495,7 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             rows.append([("🔄 Обновление AntiZapret", "upd:base")])
         rows.extend([[("🔎 Проверить код AntiZapret", "upd:upstream")],
                      [("📋 Обновить списки АнтиЗапрета", "upd:doall")]])
-    rows.append(back() if d == "upd:menu" else back("upd:menu"))
+    rows.append(back(preview_back(d)))
     return await show(c, "\n".join(lines), kb(rows))
 
 
@@ -500,15 +530,17 @@ async def menu(c, d, *, show, run, unit_active, start_bg_unit, watch_unit, pytho
         return await show(c, "Действие недоступно.", kb([back()]))
     if d not in ("upd:doall", "upd:result", "upd:upstream"):
         need_refs = d != "upd:channels" and not d.startswith(("upd:review:", "upd:apply:"))
+        if need_refs or d == "upd:channels":
+            _plans.pop(actor, None)
         if need_refs:
-            await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back("upd:menu")]))
+            await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back(preview_back(d))]))
         target = d.split(":")[-1] if d.startswith("upd:plan:") else None
         result = await bot_jobs.shared_read(asyncio.to_thread, discover, run, need_refs, target)
         if result:
             return await preview(c, d, *result, owner=owner, standalone=standalone, unit_active=unit_active,
                                  run=run, show=show, is_admin=is_admin)
         if d.startswith(("upd:plan:", "upd:review:", "upd:apply:")) or d == "upd:channels" or standalone:
-            return await show(c, "Проверьте источник обновления через SSH.", kb([back()]))
+            return await show(c, "Проверьте источник обновления через SSH.", kb([back(preview_back(d))]))
     if d == "upd:menu":
         return await show(c, "🔄 <b>Обновление</b>", upd_menu(owner if c.message.chat.id == owner else None))
 
@@ -598,7 +630,7 @@ async def remote_call(uid, op, value="", token=""):
 
 
 async def isolated_menu(c, d, *, show, is_admin, standalone):
-    from bot_keyboard import back, kb
+    from bot_keyboard import approval_hint, back, kb
     uid = c.message.chat.id
     if uid != c.from_user.id or not is_admin(uid):
         return
@@ -621,7 +653,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
                 result = await remote_call(uid, "base-apply", token=token)
             rows.extend([[("Результат AntiZapret", "upd:base-status")],
                          back("upd:menu" if d == "upd:base" else "upd:base")])
-            return await show(c, html.escape(result["text"]), kb(rows))
+            return await show(c, html.escape(result["text"]) + approval_hint(result.get("approval")), kb(rows))
         if d == "upd:result":
             result = await remote_call(uid, "result")
             return await show(c, result["text"], kb([[("🔄 Обновить статус", d)], back("upd:menu")]))
@@ -635,6 +667,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
                     if result["enabled"] else "Уведомления о релизах main выключены.")
             return await show(c, text, kb([alert_button(uid, result["enabled"]), back("upd:menu")]))
         if d == "upd:channels":
+            _plans.pop(uid, None)
             remote = await remote_call(uid, "channels")
             return await preview(c, d, remote["branch"], None, remote=remote, **args)
         if d.startswith(("upd:review:", "upd:apply:")):
@@ -645,13 +678,13 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
         # Old one-click confirmations reopen a fresh plan, never install blindly.
         target = d.split(":")[-1] if d.startswith("upd:plan:") else ""
         _plans.pop(uid, None)
-        await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", nav)
+        await show(c, "🔎 Проверяю версию AZ Hub и установленные компоненты…", kb([back(preview_back(d))]))
         remote = await remote_call(uid, "menu", target)
         branch = remote["branch"]
         if remote.get("mirror"):
             key = "upd:review:" + secrets.token_hex(10)
             _plans[uid] = (key, time.monotonic()+180, dict(target=branch, branch=branch, ticket=remote["confirm"],
-                                                           sha="", display="зеркало установки"))
+                                                           approval=remote.get("approval"), sha="", display="зеркало установки"))
             return await show(c, "🔄 <b>Обновление AZ Hub</b>\nИспользуется настроенное зеркало установки.",
                               kb([[("🛡 Безопасное обновление AZ-Hub", key)], alert_button(uid, remote["alerts"]),
                                   [("📋 Результат обновления", "upd:result")],
@@ -662,7 +695,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
         return await preview(c, d, branch, remote.get("data"), remote=remote, **args)
     except (OSError, ValueError, KeyError):
         return await show(c, "Действие не подтверждено. Проверьте права и результат обновления.",
-                          kb([[("📋 Результат обновления", "upd:result")], back("upd:menu" if d != "upd:menu" else "menu:main")]))
+                          kb([[("📋 Результат обновления", "upd:result")], back(preview_back(d))]))
 
 
 async def deliver_remote(bot, admins, uid, release=False):

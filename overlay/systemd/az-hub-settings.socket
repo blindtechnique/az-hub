@@ -4,6 +4,7 @@ StopWhenUnneeded=yes
 Description=AZ Hub protocol settings and lists socket
 
 [Socket]
+ExecStartPre=/usr/bin/touch /run/az-hub-components.lock
 ListenStream=/run/az-hub-bot-ipc/settings.sock
 Accept=yes
 SocketUser=root

@@ -296,7 +296,7 @@ esac
 head_ "10. --deep: настоящий доктор передаёт слой и сохраняет результат helper"
 # Copy only the entrypoint: its adjacent helper is a controlled test double.
 mkdir -p "$W/deep-doctor"
-cp "$STAND_REPO/overlay/bin/awg-doctor.sh" "$W/deep-doctor/"
+cp "$STAND_REPO/overlay/bin/awg-doctor"{,-endpoints,-profiles,-kernel}.sh "$W/deep-doctor/"
 cat > "$W/deep-doctor/awg-doctor-deep.py" <<'PY'
 import json
 import os

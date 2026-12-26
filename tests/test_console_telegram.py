@@ -49,6 +49,62 @@ class ConsoleTelegram(unittest.TestCase):
             ui.console(self.tasks, self.root)
         return self.output.getvalue()
 
+    def install_portal(self):
+        self.unit.write_text((ROOT / "bot/awg-bot.service").read_text())
+        self.env.chmod(0o600)
+        (self.base / "az_bot_clients.py").touch()
+        (self.base / "bot/client_portal.py").touch()
+
+    def test_portal_in_components_only_for_isolated_bot(self):
+        import az_console_components as cm
+        self.install_portal()
+        with patch.object(ui, "protocols", return_value={}), patch.object(cm.info, "units", return_value={}):
+            self.assertEqual(cm.inventory(self.root, {})[0]["portal"], "Клиентское меню")
+            text = self.menu(4, 1, 0, 0, 0)
+            self.assertIn("Включить клиентское меню", text)
+            self.assertNotIn("приём заявок на первый доступ", text)
+            for path in (self.unit, self.env, self.base/"bot/awg_bot.py",
+                         self.base/"bot/client_portal.py", self.base/"az_bot_clients.py"):
+                old = path.read_bytes()
+                path.unlink()
+                self.assertNotIn("portal", cm.inventory(self.root, {})[0])
+                with self.assertRaises(ValueError):
+                    cm.portal_policy(self.root)
+                path.write_bytes(old)
+                path.chmod(0o600)
+            self.unit.write_text("User=root\n")
+            self.assertNotIn("portal", cm.inventory(self.root, {})[0])
+        self.run.assert_not_called()
+
+    def test_portal_shared_policy_confirm_cancel_and_stale(self):
+        import az_bot_clients as portal
+        import az_console_components as cm
+        import az_audit
+        self.install_portal()
+        old = cm.portal_policy(self.root)
+        self.assertFalse(old["enabled"])
+        with patch("builtins.input", side_effect=["1","0","0"]):
+            cm.portal(self.root)
+        self.assertEqual(cm.portal_policy(self.root), old)
+        with patch("builtins.input", side_effect=["1","1","2","1","0"]):
+            cm.portal(self.root)
+        policy = portal.respond(self.root, 42, "settings", [123, "", ""])
+        self.assertTrue(policy["enabled"] and policy["intake"])
+        self.assertEqual(cm.portal_policy(self.root), policy)
+        with az_audit.database(self.root) as db:
+            self.assertEqual(db.execute("SELECT actor, action, status FROM actions ORDER BY id").fetchall(),
+                             [(0, "tg-enable", "ok"), (0, "tg-intake-on", "ok")])
+        with self.assertRaises(PermissionError):
+            portal.respond(self.root, 77, "settings", [123, "", ""])
+        portal.respond(self.root, 42, "intake-off", [123, "", policy["revision"]])
+        with self.assertRaisesRegex(ValueError, "изменились"):
+            cm.portal_policy(self.root, "disable", policy["revision"])
+        self.assertTrue(cm.portal_policy(self.root)["enabled"])
+        with patch("builtins.input", side_effect=["1","1","0"]):
+            cm.portal(self.root)
+        self.assertFalse(cm.portal_policy(self.root)["enabled"])
+        self.run.assert_not_called()
+
     def test_partial_or_removed_install_hides_every_dependent_item(self):
         for path in (self.unit, self.env, self.base/"bot/awg_bot.py"):
             content = path.read_bytes()
@@ -114,6 +170,18 @@ class ConsoleTelegram(unittest.TestCase):
         self.assertEqual(store.alerts(self.base, 77), dict(owner=77, enabled=False, last="v1.2.0"))
         self.assertTrue(store.alerts(self.base, 42)["enabled"])
 
+    def test_role_change_job_cannot_write_programs(self):
+        self.run.return_value.returncode = 0
+        with (patch.object(tg, "revision", return_value="offline"),
+              patch.object(tg, "validate_role"), patch.object(tg.os, "geteuid", return_value=0),
+              patch.object(ui, "approve", return_value=True), patch("builtins.input")):
+            tg.role(Path("/"), 99, "test", "promote")
+        command = self.run.call_args.args[0]
+        self.assertIn("--unit=az-hub-admin-change", command)
+        self.assertIn("--property=ReadOnlyPaths=/opt/antizapret-awg", command)
+        self.assertEqual(command[-1], "telegram-role")
+        self.assertEqual(json.loads(self.run.call_args.kwargs["input"])["uid"], 99)
+
     def test_owner_protected_and_stale_plan_refused(self):
         for op in ("add", "remove", "demote", "promote"):
             with self.assertRaises(ValueError):
@@ -157,6 +225,9 @@ class ConsoleTelegram(unittest.TestCase):
         self.assertEqual(self.tasks.describe("report", 77), "Выключено")
 
     def test_cancel_and_failure_to_resolve_address(self):
+        text = self.menu(11, 3, 3, 0, 0, 0, 0)
+        self.assertEqual(text.count("Назначить суперадмином"), 3)
+        self.assertEqual(tg.roster(self.root)[99], "admin")
         self.menu(11, 4, 555, 0, 0, 0)
         self.assertNotIn(555, tg.roster(self.root))
         self.run.assert_not_called()

@@ -279,6 +279,21 @@ class UpdateUI(unittest.TestCase):
             asyncio.run(updates.notify_update(b.bot, b.ADMINS, "done"))
         self.assertEqual(sorted(seen), [11, 22, 22])
 
+    def test_delivery_errors_log_once_and_checkpoint_only_success(self):
+        updates.write_json(self.root / ".bot-superadmins.json", dict(owner=11, ids=[22]))
+        self.sent.side_effect = [b.TelegramNetworkError("private"), None,
+                                 RuntimeError("private"), RuntimeError("private"), None]
+        checkpoints = []
+        with patch.object(asyncio, "sleep", AsyncMock()), self.assertLogs("bot_updates", "WARNING") as logs:
+            asyncio.run(updates.notify_update(b.bot, {11, 22}, "private result", checkpoint=checkpoints.append))
+        self.assertEqual([call.args[0] for call in self.sent.await_args_list], [11, 22, 11, 11, 11])
+        self.assertEqual(checkpoints, [[11], []])
+        line, = logs.output
+        self.assertIn("RuntimeError", line)
+        self.assertNotIn("private", line)
+        self.assertNotIn("11", line)
+        self.assertNotIn("22", line)
+
     def test_partial_legacy_report_survives_another_restart(self):
         updates.write_json(self.root / ".bot-superadmins.json", dict(owner=11, ids=[22]))
         updates.write_json(updates.STATUS_FILE, dict(awg_upd="ok", other=True))
@@ -370,7 +385,10 @@ class UpdateUI(unittest.TestCase):
 
     def test_installer_menu_propagates_rollback(self):
         name = "menu_existing" if AZ else "menu_installed"
-        text = (ROOT / "install.sh").read_text()
+        if AZ:
+            text = (ROOT / "overlay/bin/az_install_wizard.sh").read_text() + (ROOT / "overlay/bin/az_install_menu.sh").read_text()
+        else:
+            text = (ROOT / "install.sh").read_text()
         fn = text[text.index(name + "() {"):].split("\n}", 1)[0] + "\n}"
         (self.root / "update.sh").write_text('[[ $1 == beta ]] && exit 2\nexit 99\n')
         if AZ:

@@ -33,7 +33,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
 
     async def test_update_io_does_not_block_clients(self):
         loop = asyncio.get_running_loop()
-        for action in ("upd:check", "upd:result"):
+
+        async def check_update(action):
             started, release = asyncio.Event(), threading.Event()
 
             def slow(*args, **kwargs):
@@ -61,8 +62,15 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                     release.set()
                     await asyncio.gather(*tasks)
                 work.assert_called_once()
-                for event in display.await_args_list[-len(tasks):]:
+                replies = display.await_args_list[-len(tasks):]
+                self.assertCountEqual([event.args[0].from_user.id for event in replies],
+                                      [42, 43] if action == "upd:check" else [42])
+                for event in replies:
                     self.assertEqual(event.args[2].inline_keyboard[-1][0].callback_data, "upd:menu")
+
+        for action in ("upd:check", "upd:result"):
+            with self.subTest(action=action):
+                await check_update(action)
 
     async def test_vless_cards_share_parallel_reads_and_keep_separate_navigation(self):
         loop = asyncio.get_running_loop()
@@ -614,10 +622,11 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                 await bot.on_cb(cb, state)
 
             async def browse():
+                screens.pop(43, None)
                 start = time.perf_counter()
                 await click(43, "clients:menu")
                 listed = time.perf_counter()
-                buttons = [btn for row in screens[43][1] for btn in row]
+                buttons = [btn for row in screens.pop(43)[1] for btn in row]
                 card = next(btn.callback_data for btn in buttons if btn.callback_data.startswith("hub:card:"))
                 await click(43, card)
                 end = time.perf_counter()
@@ -627,11 +636,8 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
             def timing(label, times):
                 print(f"{label}: list {times[0]:.1f} ms, card {times[1]:.1f} ms")
 
-            timing("idle", await browse())
-            for action in ("doctor:deep", "archive:send", "vl:app-happ-az:client000",
-                           "obf:regen", "obf:show", "clinfo:vpn:client000",
-                           "style:menu", "azcfg:edit:include-hosts"):
-                with self.subTest(action=action), ExitStack() as active:
+            async def check_maintenance(action):
+                with ExitStack() as active:
                     loop = asyncio.get_running_loop()
                     started, release = asyncio.Event(), threading.Event()
 
@@ -711,6 +717,13 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(len(outgoing), 1)
                         self.assertFalse(outgoing[0].parent.exists())
                         self.assertFalse((hub.store / outgoing[0].name).exists())
+
+            timing("idle", await browse())
+            for action in ("doctor:deep", "archive:send", "vl:app-happ-az:client000",
+                           "obf:regen", "obf:show", "clinfo:vpn:client000",
+                           "style:menu", "azcfg:edit:include-hosts"):
+                with self.subTest(action=action):
+                    await check_maintenance(action)
 
 
 if __name__ == "__main__":

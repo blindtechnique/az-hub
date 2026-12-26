@@ -4,6 +4,7 @@ import argparse
 import signal
 import shutil
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -15,11 +16,13 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
+from functools import partial
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "obfuscation"))
 import awg3_obfuscate as gen
 import bot_upgrade
+import az_paths
 import host_guard
 import az_prompt
 from awg_state import protect
@@ -179,21 +182,24 @@ def ensure_client_dependencies(dest):
 
 
 def deploy(stack, dest, bindir):
+    from az_install_manifest import checkout_paths
+    modules = checkout_paths(ROOT.parent)
     ensure_client_dependencies(dest)
     deploy_updater(stack, dest, bindir)
     for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
-        path = dest / name
+        path = az_paths.data(dest) / name
         if path.exists() or path.is_symlink():
             protect(path)
     # Only management code. No package installation, kernel reload, global timers
     # or replacement of the running Go executable.
     names = [
-        "awg_archive.py", "awg_rollback.py", "az_kmod.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
-        "awg-doctor.sh",
+        "az_paths.py", "az_state_readers.py", "awg_archive.py", "awg_rollback.py", "az_kmod.py", "az_bot_runtime.py", "az_bot_envs.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh",
+        *modules.DOCTOR_MODULES, "awg-doctor.sh",
         "awg-export.py",
         "awg-obfuscation.sh",
         "awg-selftest.py",
-        "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_clients.py", "az_share.py", "az_router.py",
+        *modules.REGISTRY_MODULES, *modules.STATS_MODULES, *modules.MTPROXYL_MODULES,
+        "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py", "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py", "az_clients.py", "az_share.py", "az_incy.py", "az_router.py",
         "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py",
         "awg3-datapath.sh",
         "awg3-uapi.py",
@@ -204,7 +210,7 @@ def deploy(stack, dest, bindir):
         "awg-reintegrate.sh",
         "awg2-verify-profile.py",
         "awg-upstream-check.sh",
-        "az_setup_runner.py", "az_base_update.py",
+        "az_setup_runner.py", "az_base_update.py", "az_list_guard.py", "az_dns_guard.py", "az_warp.py",
     ]
     for name in names:
         replace(stack, dest / name, (ROOT / "bin" / name).read_bytes(), 0o755)
@@ -241,14 +247,26 @@ def stage_engine(stack, bindir):
             replace(stack, bindir / "amneziawg-go", candidate.read_bytes(), 0o755)
 
 
+def sync_template(stack, units, *, install=False):
+    """Refresh only the stock pre-hardening unit. Never restart a tunnel."""
+    template = units / "awg3@.service"
+    if template.is_symlink():
+        return
+    if template.exists():
+        legacy = "533a0a52af0026af5e46e5fa6d6b210687132b5879b0dbfe1542220ed8034163"
+        if not template.is_file() or hashlib.sha256(template.read_bytes()).hexdigest() != legacy:
+            return
+    elif not install:
+        return
+    stack.callback(run, "systemctl", "daemon-reload")
+    replace(stack, template, (ROOT / "systemd/awg3@.service").read_bytes(), 0o644)
+    run("systemctl", "daemon-reload")
+
+
 def prepare_runtime(stack, dest, units, bindir):
     # Keep running processes intact. Roll back the binary if either new unit fails.
     stage_engine(stack, bindir)
-    template = units / "awg3@.service"
-    if not template.exists():
-        stack.callback(run, "systemctl", "daemon-reload")
-        replace(stack, template, (ROOT / "systemd/awg3@.service").read_bytes(), 0o644)
-        run("systemctl", "daemon-reload")
+    sync_template(stack, units, install=True)
     doctor = bindir / "awg-doctor"
     if not os.path.lexists(doctor):
         doctor.symlink_to(dest / "awg-doctor.sh")
@@ -412,7 +430,7 @@ def configure_ports(args, etc=ETC, dest=DEST):
                 replace(stack, env, replace_number(env.read_bytes(), b"PORT", previous, new))
             fields[key + "_PORT"] = new
             client_endpoints.rewrite_clients(files, dest, stack, replace,
-                                             lambda data: client_endpoints.change_endpoint(data, port=new))
+                                             partial(client_endpoints.change_endpoint, port=new))
         replace(stack, services, merge_state(services.read_text(), fields).encode())
         refresh_client_tools(dest, stack)
         refresh_bot_code(dest, stack)
@@ -440,11 +458,11 @@ def refresh_bot_code(dest, stack):
 def refresh_client_tools(dest, stack):
     ensure_client_dependencies(dest)
     for name in ("clients", "bot.env", "install-state.env", "expiry.tsv"):
-        path = dest / name
+        path = az_paths.data(dest) / name
         if path.exists() or path.is_symlink():
             protect(path)
     # A VPS upgrading from main may still have a client generator that ignores overrides.
-    for name in ("client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", "awg-doctor.sh",
+    for name in ("az_paths.py", "az_state_readers.py", "client-awg.sh", "awg-export.py", "awg_archive.py", "client_endpoints.py", "bot_upgrade.py", "awg_state.py", "awg-backup.sh", *az_paths.DOCTOR_MODULES, "awg-doctor.sh",
                  "awg-doctor-deep.py", "awg-doctor-vless.py", "awg3-uapi.py", "client_testa.py"):
         source = ROOT / "bin" / name
         target = dest / name
@@ -633,7 +651,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
     for svc, iface, prefix, port, net in targets:
         state.update(settings(prefix, iface, port, net, old))
         paths.extend(etc / (iface + ext) for ext in (".conf", ".env", ".v3"))
-        paths.append(dest / "clients" / svc)
+        paths.append(az_paths.data(dest) / "clients" / svc)
         unit = "awg3@" + iface
         if run("systemctl", "is-enabled", unit, check=False).returncode == 0 or \
                 run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0:
@@ -725,7 +743,7 @@ def install(args, etc=ETC, dest=DEST, knot=KNOT, units=UNITS, bindir=BIN):
         replace(rollback, services, updated)
         client_endpoints.apply(rewrites, dest, rollback, replace)
         bot_upgrade.apply(edits, rollback, replace, run)
-        saved = dest / "install-state.env"
+        saved = az_paths.data(dest) / "install-state.env"
         if primary and saved.is_file():
             data = merge_state(saved.read_text(), dict(AWG_VER="both", AWG_PRESET3=preset,
                                                        AWG_TEMPLATE3=template))
@@ -792,9 +810,11 @@ def main():
                 if (Path("/var/lib/az-awg2-update/pending.json").exists()
                         and os.environ.get("AWG_RECOVERY_OWNER") != "az-awg2"):
                     raise ValueError("Сначала завершите откат обновления AWG")
+                az_paths.deploy()
                 if args.refresh_bot:
                     edits = bot_upgrade.prepare(DEST, UNITS, sys.stdin.isatty() and not args.defaults, branch_name())
                     with ExitStack() as stack:
+                        sync_template(stack, UNITS)
                         deploy_updater(stack, DEST, BIN)
                         bot_upgrade.apply(edits, stack, replace, run)
                         stack.pop_all()

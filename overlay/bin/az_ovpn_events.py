@@ -131,10 +131,12 @@ def configure(enable):
     return targets
 
 
-def pending():
-    """Read only complete regular files. The writer has no access to the DB."""
+def pending(*, audit=False):
+    """Audit the whole spool without cleanup, or drain one bounded batch per tunnel."""
     for tunnel in TUNNELS:
         folder = STATE / tunnel
+        if audit and (folder.is_symlink() or (folder.exists() and not folder.is_dir())):
+            raise ValueError("Проверьте каталог событий OpenVPN")
         if not folder.is_dir() or folder.is_symlink():
             continue
         count = 0
@@ -146,6 +148,8 @@ def pending():
                 try:
                     info = item.stat(follow_symlinks=False)
                     if not item.name.endswith(".done"):
+                        if audit:
+                            raise ValueError("Не завершена запись события OpenVPN")
                         if info.st_mtime < time.time() - 86400:
                             path.unlink(missing_ok=True)
                         continue
@@ -163,13 +167,15 @@ def pending():
                 except FileNotFoundError:
                     continue
                 except ValueError:
+                    if audit:
+                        raise
                     print(f"AZ Hub: invalid disconnect record for {tunnel}", file=sys.stderr)
                     if not item.is_dir(follow_symlinks=False):
                         path.unlink(missing_ok=True)
                     continue
                 yield path, event
                 count += 1
-                if count >= 128:
+                if not audit and count >= 128:
                     break
 
 

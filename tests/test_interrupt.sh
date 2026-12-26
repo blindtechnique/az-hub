@@ -21,7 +21,7 @@ fail=0
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-INTEG=patches/antizapret-awg-integration.sh
+INTEG=overlay/bin/az_awg_migration.sh
 WORK="$(mktemp -d)"
 export AWG_LOCK="$WORK/clients.lock"
 trap 'rm -rf "$WORK"' EXIT
@@ -244,7 +244,7 @@ head_ "3в. Установщик тоже знает про метку"
 # У install.sh своя проверка MODE. Пока она не знала о метке, штатный путь
 # `install.sh --migrate` коротил на «миграция не нужна», и до починки дело не
 # доходило вовсе — как бы хорошо ни вела себя сама интеграция.
-if grep -q 'migrate-in-progress' install.sh; then
+if grep -q 'migrate-in-progress' overlay/bin/az_install_awg.sh; then
     ok "install.sh проверяет метку перед своим коротким замыканием"
 else
     bad "install.sh коротит по MODE, не глядя на метку" "штатный путь миграции не чинится"
@@ -274,7 +274,7 @@ head_ "6. Серверный конфиг переписывается атом�
 # ближайшем перезапуске интерфейса, после чего доступ выданных клиентов
 # пропадал безвозвратно.
 trunc=""; noatomic=""
-for _f in overlay/bin/awg-obfuscation.sh patches/antizapret-awg-integration.sh; do
+for _f in overlay/bin/awg-obfuscation.sh overlay/bin/az_awg_interfaces.sh; do
     [ -f "$_f" ] || continue
     grep -q '} > "$conf"$' "$_f" && trunc="$trunc $_f"
     grep -q 'mv -f "$conf.new" "$conf"' "$_f" || noatomic="$noatomic $_f"

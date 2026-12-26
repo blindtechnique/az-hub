@@ -5,7 +5,7 @@ set -euo pipefail
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/boot"
-sed -n '/^kernel_flavour()/,/^kernel_warning=0$/p' patches/antizapret-awg-integration.sh |
+sed -n '/^kernel_flavour()/,/^kernel_warning=0$/p' overlay/bin/az_awg_kernel.sh |
     sed "s|/lib/modules/|$work/lib/modules/|g;s|/boot/|$work/boot/|g" >"$work/functions"
 # shellcheck disable=SC1090
 source "$work/functions"

@@ -16,7 +16,7 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Fetch the original AWG migration fixture
@@ -77,11 +77,14 @@ jobs:
       - name: Проверить ссылки и разделы руководства
         run: python3 tests/check_manual_links.py
 
-      - name: Проверить импорты и имена Python
+      - name: Проверить канал быстрого старта и подготовку README для main
+        run: python3 tests/test_main_readme.py
+
+      - name: Проверить импорты, имена, замыкания и обработку ошибок Python
         run: |
           python3 -m venv "$RUNNER_TEMP/az-lint"
           "$RUNNER_TEMP/az-lint/bin/python" -m pip install --only-binary=:all: --require-hashes -r tests/ruff.txt
-          "$RUNNER_TEMP/az-lint/bin/ruff" check --select F401,F821,F811,F601,F602,F631,F632,F704,F706,E9 bot overlay vless tests patches
+          "$RUNNER_TEMP/az-lint/bin/ruff" check --select F401,F821,F811,F601,F602,F631,F632,F704,F706,E9,B023,S110,S112,E722 .
 
       - name: Проверить типы и покрытие административных операций
         run: |
@@ -92,20 +95,13 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/az-download"
           export AZ_BOT_WHEELS="$RUNNER_TEMP/az-wheels"
           "$RUNNER_TEMP/az-download/bin/python" -m pip download --only-binary=:all: --require-hashes -d "$AZ_BOT_WHEELS" -r bot/requirements.txt
-          python3 tests/runtime122.py
+          /usr/bin/python3 tests/runtime122.py --coverage
 
       - name: Проверить QUIC Initial старого и новых TestA
         run: |
           python3 -m venv "$RUNNER_TEMP/testa"
           "$RUNNER_TEMP/testa/bin/pip" install 'aioquic==1.9.2'
           "$RUNNER_TEMP/testa/bin/python" tests/testa_quic.py
-
-      - name: Проверить команды стабильного канала
-        run: |
-          python3 tests/main_readme.py > "$RUNNER_TEMP/README.main.md"
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            diff -u README.md "$RUNNER_TEMP/README.main.md"
-          fi
 
       - name: Приёмка
         run: bash tests/run.sh

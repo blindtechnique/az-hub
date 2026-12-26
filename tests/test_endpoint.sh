@@ -26,7 +26,7 @@ head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-DOC=overlay/bin/awg-doctor.sh
+DOC=overlay/bin/awg-doctor-endpoints.sh
 CL=overlay/bin/client-awg.sh
 HOSTFN="$(sed -n '/^ep_host()/,/^}$/p;/^norm_host()/p;/^check_client_hosts()/,/^}$/p' "$DOC")"
 [ -n "$HOSTFN" ] || { bad "не нашли check_client_hosts в $DOC" "мерить нечего"; echo; exit 1; }

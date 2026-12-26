@@ -32,7 +32,8 @@ def restores_client(current: Config, restored: Config, name: str, user: Config) 
         return False
     old_apps, old_files = p.effective_page_policy(old)
     new_apps, new_files = p.effective_page_policy(user)
-    if set(new_apps) - set(old_apps) or (new_files and not old_files):
+    if (set(new_apps) - set(old_apps) or (new_files and not old_files)
+            or (p.allow_amnezia(user) and not p.allow_amnezia(old))):
         return True
     return current["base"] != restored["base"] or any(
         mobile_path(restored, user, t) != mobile_path(current, old, t)

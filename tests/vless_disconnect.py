@@ -243,8 +243,8 @@ def main(tmp, stack):
         ping(sock)
     legacy = os.getenv("AZ_TEST_LEGACY") == "1"
     channels = {k:datagram(v) for k,v in proxies.items()}
-    for reason in (("profile",) if legacy else ("vpn", "az", "pause", "deadline", "profile", "quota")):
-        def denied(k):
+    for reason in (("profile",) if legacy else ("vpn", "az", "pause", "deadline", "profile", "quota", "delete")):
+        def denied(k, reason=reason):
             return k[0] == "alice" and (reason not in p.MODES or k[2] == reason)
 
         with contextlib.ExitStack() as held:
@@ -262,6 +262,8 @@ def main(tmp, stack):
                 a["hub_access"] = dict(until=expired)
             elif reason == "profile":
                 a["expires"] = expired
+            elif reason == "delete":
+                del c["users"]["alice"]
             else:
                 a["quota"] = dict(limit=1, up=1)
             change()
@@ -297,6 +299,8 @@ def main(tmp, stack):
                 ready, _, _ = select.select([v for k,v in channels.items() if denied(k)], [], [], 1)
                 assert not ready, "revoked UDP still passed traffic"
             a.update(hub_access={}, expires=0, quota={})
+            if reason == "delete":
+                c["users"]["alice"] = a
             change()
             for k, sock in old.items():
                 if not denied(k):

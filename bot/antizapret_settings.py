@@ -183,7 +183,8 @@ async def input_lines(m, state, *, edits, header, main_menu, is_admin, remote=No
                                     [("⚙️ К настройкам", "azcfg:menu")]]))
 
 
-async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir, is_admin, remote=None):
+async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir, is_admin,
+               remote=None, warp=None):
     from bot_keyboard import back, kb
     uid = c.from_user.id
     request = edits.pop(uid, None)
@@ -204,6 +205,17 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
         ]
         note = ("⚙️ <b>Настройки AntiZapret</b>\n"
                 "Чтобы применить изменения, выберите «📋 Обновить списки».")
+        if warp:
+            if warp.get("protected"):
+                note += "\nЗащита загрузки списков включена."
+            else:
+                note += "\nДля защиты списков откройте «Обновление → Обновление AntiZapret»."
+            value = warp.get("reconnect")
+            if value in ("y", "n"):
+                mode, target = ("вкл.", "n") if value == "y" else ("выкл.", "y")
+                rows.insert(-2, [(f"🔄 Переподключение WARP · {mode}", "azcfg:warp:" + target)])
+                if value == "y":
+                    note += "\nПри пересборке WARP переподключится. Возможен короткий перерыв связи."
         return await show(c, note, kb(rows))
 
     if d == "azcfg:openvpn" or d.startswith(("azcfg:patch", "azcfg:dco")):

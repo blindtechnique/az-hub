@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "vless"), str(ROOT / "overlay/bin")]
@@ -58,6 +58,19 @@ class Speed(unittest.TestCase):
 
     def apply(self, *refs, boot=False):
         m.speed_routes(self.c, self.server, dict(invocation="invocation"), refs, boot=boot)
+
+    def test_prepare_separates_worker_namespace_access_from_local_cli(self):
+        args = ["/usr/local/bin/az-vless", "speed-prepare", self.ref]
+        with patch.dict(os.environ, {}, clear=True), patch.object(vl.subprocess, "run") as run:
+            vl.prepare([self.ref])
+            self.assertEqual(run.call_args.args[0], args)
+            os.environ["AZ_HUB_RESTRICTED_WORKER"] = "limits"
+            vl.prepare([self.ref])
+            job = run.call_args.args[0]
+            self.assertEqual(job[0], "/usr/bin/systemd-run")
+            self.assertIn("--property=IPAddressDeny=any", job)
+            self.assertEqual(job[-4:], ["--", *args])
+            self.assertNotIn(self.ref, " ".join(job[:-4]))
 
     def test_exact_identity_all_transports_and_unchanged_default(self):
         original = copy.deepcopy(self.server)
@@ -219,6 +232,35 @@ class Speed(unittest.TestCase):
                 run.side_effect = None
                 vl.prepare_many(rows, {})
                 self.assertEqual(run.call_count, 2)
+
+    def test_new_limit_only_retries_explicit_lock_contention(self):
+        busy = subprocess.CalledProcessError(os.EX_TEMPFAIL, "prepare")
+        for error in (busy, subprocess.TimeoutExpired("prepare", 17),
+                      subprocess.CalledProcessError(1, "prepare"), OSError("no process")):
+            with self.subTest(error=error), patch.object(vl.subprocess, "run") as run:
+                run.side_effect = [error, None]
+                verify = Mock()
+                if error is busy:
+                    vl.prepare([self.ref], retry_busy=verify)
+                    verify.assert_called_once_with()
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+                else:
+                    with self.assertRaises((ValueError, BlockingIOError)):
+                        vl.prepare([self.ref], retry_busy=verify)
+                    verify.assert_not_called()
+                    run.assert_called_once()
+
+    def test_new_limit_stops_on_second_busy_or_revoked_permission(self):
+        busy = subprocess.CalledProcessError(os.EX_TEMPFAIL, "prepare")
+        with patch.object(vl.subprocess, "run", side_effect=[busy, busy, None]) as run:
+            with self.assertRaises(BlockingIOError):
+                vl.prepare([self.ref], retry_busy=lambda: None)
+            self.assertEqual(run.call_count, 2)
+        with patch.object(vl.subprocess, "run", side_effect=busy) as run:
+            with self.assertRaises(PermissionError):
+                vl.prepare([self.ref], retry_busy=Mock(side_effect=PermissionError))
+            run.assert_called_once()
 
     def test_full_pool_stops_before_new_rules(self):
         slots = {str(i): i for i in range(3,255)}

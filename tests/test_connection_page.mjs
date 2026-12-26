@@ -30,7 +30,7 @@ class Element {
   removeAttribute(k){delete this[k]}
 }
 const base='https://example.test/az/'
-function render(page,fetch,agent='Android',storage=new Map(),signals={},source=html){
+function render(page,fetch,agent='Android',storage=new Map(),signals={},source=html,hash=''){
   const nodes=Object.fromEntries([...source.matchAll(/ id="([^"]+)"/g)].map(m=>[m[1],new Element()]))
   const listeners={}
   const document={documentElement:{},querySelector:id=>nodes[id.slice(1)],querySelectorAll:()=>[],getElementById:id=>nodes[id],createElement:()=>new Element(),
@@ -42,19 +42,38 @@ function render(page,fetch,agent='Android',storage=new Map(),signals={},source=h
   vm.runInNewContext(script.replace('/*@PAGE@*/null',()=>JSON.stringify(page)),
     {document,Option,URL,URLSearchParams,TextDecoder,TextEncoder,btoa,fetch,observed,navigator:{userAgent:agent,vibrate:ms=>nodes.pulse=ms,...signals},
      matchMedia:q=>({matches:agent==='Android'&&q==='(any-pointer: coarse)'}),
-     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},location:{href:base+'grant',hash:''}})
+     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},location:{href:base+'grant',hash}})
   nodes.observed=observed
   nodes.listeners=listeners
   return nodes
 }
 const vless={choices:[['happ','tcp','az',base+'sub']],files:{'happ-tcp-az':{az:'json'}}}
+const installLabels=group=>Array.from(group.children,a=>a.textContent)
 const legacy=render(vless)
 assert.equal(legacy.support.hidden,true)
 assert.match(legacy.install.children[0].href,/\/Happ\.apk$/)
+assert.deepEqual(installLabels(legacy.install),['Скачать APK'])
+for(const [format,installer] of [['wg',/\.exe$/],['ovpn',/\.msi$/]]){
+  const native=render({bundles:[{format,mode:'az',file:'example'}]},null,'Windows')
+  assert.deepEqual(installLabels(native.nativeInstall),['Скачать для Windows'])
+  const href=native.nativeInstall.children[0].href
+  assert.match(href,installer)
+  native.language.onclick()
+  assert.deepEqual(installLabels(native.nativeInstall),['Download for Windows'])
+  assert.equal(native.nativeInstall.children[0].href,href)
+}
+for(const [format,id] of [['wg','1441195209'],['ovpn','590379981'],['awg','6478942365']]){
+  const native=render({bundles:[{format,mode:'az',file:'example'}]},null,'iPhone')
+  assert.deepEqual(installLabels(native.nativeInstall),['App Store'])
+  const url=new URL(native.nativeInstall.children[0].href)
+  assert.equal(url.origin,'https://apps.apple.com')
+  assert(url.pathname.endsWith('/id'+id))
+}
 const branded=render({...vless,title:'Заголовок',support:'https://t.me/example_bot'},null,'iPhone')
 assert.equal(branded.support.href,'https://t.me/example_bot')
 assert.equal(branded.support.hidden,false)
 assert.deepEqual(Array.from(branded.install.children,a=>new URL(a.href).pathname.split('/')[1]),['ru','us'])
+assert.deepEqual(installLabels(branded.install),['App Store · RU (NetTrace Pro)','App Store · Global'])
 const iosImport=branded.open.href
 branded.language.onclick()
 assert.equal(branded.langCode.textContent,'EN')
@@ -64,6 +83,7 @@ assert.equal(branded.title.textContent,'Заголовок')
 branded.device.value='Windows'
 branded.device.onchange()
 assert.deepEqual(Array.from(branded.install.children,a=>a.href.split('/').pop()),['setup-Happ.x64.exe','setup-Happ.arm64.exe'])
+assert.deepEqual(installLabels(branded.install),['Download for Windows · x64','Download for Windows · ARM64'])
 branded.device.value='macOS'
 branded.device.onchange()
 assert.deepEqual(Array.from(branded.install.children,a=>a.href),['https://www.happ.su/main'])
@@ -101,7 +121,9 @@ assert.equal(nodes.nativeKey.hidden,true)
 assert.equal(nodes.nativeFiles.children[0].href,base+'alternative')
 assert.equal(nodes.nativeChoices.hidden,false)
 assert.equal(nodes.nativeSingle.hidden,true)
+assert.deepEqual(installLabels(nodes.nativeInstall),['Google Play','Скачать APK · Android 11+ ARM64','Скачать APK · Android 9–10 ARM64'])
 nodes.nativeChoices.children.find(b=>b.value==='AmneziaWG').onclick()
+assert.deepEqual(installLabels(nodes.nativeInstall),['Google Play','Скачать APK'])
 assert.equal(nodes.nativeChoices.children[1]['aria-pressed'],'true')
 const late=nodes.nativeToggle.onclick()
 await new Promise(resolve=>setImmediate(resolve))
@@ -130,16 +152,13 @@ const router=render({bundles:[
   {format:'ovpn',mode:'az',file:'normal',keenetic:'a'.repeat(64)},
   {format:'ovpn',mode:'vpn',file:'full',keenetic:'a'.repeat(64)},vless
 ]})
-assert.equal(router.keenetic.hidden,false)
-assert.equal(router.keeneticFile.href,base+'a'.repeat(64))
+assert.equal(router.keenetic,undefined)
 assert.equal(router.nativeFiles.children[0].href,base+'normal')
-router.keenetic.open=true
 for(const i of ['1','2']){
  router.bundle.value=i
  router.bundle.onchange()
- assert.equal(router.keenetic.hidden,true)
- assert.equal(router.keenetic.open,false)
- assert.equal(router.keeneticFile.href,undefined)
+ assert.equal(router.routerPage.hidden,true)
+ assert.equal(router.routerProfiles.children.length,0)
 }
 const dedicated={format:'keenetic',mode:'az',label:'Дом',keenetic:'b'.repeat(64)}
 const only=render({bundles:[dedicated]})
@@ -210,6 +229,394 @@ const onlyTLS=render({choices:[['happ','tls','both',base+'tls']],
 assert.equal(onlyTLS.transport.hidden,true)
 assert.equal(onlyTLS.open.href,'happ://add/'+base+'combined')
 assert.equal(onlyTLS.files.children.length,2)
+
+// A card-wide INCY subscription and the scoped VLESS group are distinct grants.
+const hex=n=>n.toString(16).padStart(64,'0')
+const appProfile={choices:[['happ','tcp','az',base+'legacy']],combined:[
+  ['happ','all','both',base+'pair', [['tcp','az',hex(1)],['tls','az',hex(2)],['xhttp','vpn',hex(3)]]],
+  ['happ','all','az',base+'limited', [['tcp','az',hex(4)]]],
+  ['happ','all','vpn',base+'full', [['xhttp','vpn',hex(5)]]]
+],amneziaFiles:{[hex(1)]:hex(11),[hex(2)]:hex(12),[hex(3)]:hex(13)}}
+const appCard={incy:hex(10),incyVless:true,bundles:[appProfile,{format:'awg',file:hex(15),mode:'az',routerWG:'3.1',keenetic:hex(23)}]}
+// An explicit card grant is independent of subscriptions, file access and router profiles.
+const mtSecret=hex(90).slice(-32)
+const mtLink='https://t.me/proxy?server=proxy.example.test&port=4443&secret=ee'+mtSecret+'746573742e6f7267'
+const mtPage={...appCard,client:'alex',mtproxy:{name:'alex',link:mtLink}}
+const mtCopies=[],mtPrefs=new Map()
+const mt=render(mtPage,undefined,'Android',mtPrefs,{clipboard:{writeText:async text=>mtCopies.push(text)}})
+assert.equal(mt.mtproxy.hidden,false)
+assert.equal(mt.mtOpen.href,mtLink)
+assert.equal(mt.incyUrl.value,base+hex(10))
+assert.notEqual(mt.url.value,mtLink)
+assert.equal(mt.bundle.children.length,2)
+assert.equal(mt.mtCode.src,undefined)
+await mt.mtCopy.onclick()
+assert.deepEqual(mtCopies,[mtLink])
+assert.equal(mt.mtStatus.textContent,'Ссылка скопирована')
+mt.mtToggle.onclick()
+assert.equal(mt.mtQR.hidden,false)
+assert.equal(mt.mtToggle['aria-expanded'],'true')
+assert.equal(mt.observed.at(-1),mtLink)
+mt.bundle.value='1'
+mt.bundle.onchange()
+assert.equal(mt.mtOpen.href,mtLink)
+assert.equal(mt.mtCode.src,undefined)
+assert.equal(mt.mtStatus.textContent,'')
+mt.language.onclick()
+assert.equal(mt.mtCode.alt,'Telegram proxy QR code')
+assert.equal(mt.mtCopy.textContent,'Copy link')
+for(const device of ['Windows','Linux','macOS','iOS','Android']){
+  mt.device.value=device
+  mt.device.onchange()
+  assert.equal(mt.mtproxy.hidden,false)
+  assert.equal(mt.mtOpen.href,mtLink)
+}
+mt.mtToggle.onclick()
+mt.mtproxy.open=true
+mt.device.value='router'
+mt.device.onchange()
+assert.equal(mt.mtproxy.hidden,true)
+assert.equal(mt.mtproxy.open,false)
+assert.equal(mt.mtOpen.href,undefined)
+assert.equal(mt.mtUrl.value,'')
+assert.equal(mt.mtCode.src,undefined)
+assert.equal(mt.mtCopy.onclick,null)
+assert.equal(mt.mtToggle.onclick,null)
+assert.ok(![...mtPrefs.values()].includes(mtLink))
+mt.device.value='Android'
+mt.device.onchange()
+assert.equal(mt.mtOpen.href,mtLink)
+assert.equal(mt.mtQR.hidden,true)
+const mtOnly=link=>({...mtPage,bundles:[vless],incy:null,mtproxy:{name:'alex',link}})
+for(const link of ['https://t.me/proxy?server=2001:db8::1&port=443&secret=dd'+mtSecret,
+                   'https://t.me/proxy?server=192.0.2.1&port=65535&secret='+mtSecret]){
+  const manual=render(mtOnly(link))
+  assert.equal(manual.mtOpen.href,link)
+  await manual.mtCopy.onclick()
+  assert.equal(manual.mtManual.hidden,false)
+  assert.equal(manual.mtUrl.selected,true)
+  assert.equal(manual.mtUrl.value,link)
+  manual.mtToggle.onclick()
+  assert.equal(manual.observed.at(-1),link)
+}
+assert.equal(legacy.mtproxy.hidden,true)
+const proxyAlone={client:'alex',bundles:[],mtproxy:{name:'alex',link:mtLink,only:true}}
+const solitary=render(proxyAlone)
+assert.equal(solitary.mtproxy.hidden,false)
+assert.equal(solitary.mtproxy.open,true)
+assert.equal(solitary.mtOpen.href,mtLink)
+for(const id of ['empty','panel','picker','native','incy','platformRow','routerPage']){
+  assert.equal(solitary[id].hidden,true,id)
+}
+solitary.mtToggle.onclick()
+assert.equal(solitary.observed.at(-1),mtLink)
+solitary.language.onclick()
+assert.equal(solitary.mtOpen.href,mtLink)
+assert.equal(solitary.empty.hidden,true)
+for(const invalid of [appCard,{...mtPage,bundles:[]},{...mtPage,client:'bob'},
+      {...proxyAlone,account:{until:1}},{...proxyAlone,client:'bob'},{...proxyAlone,incy:hex(9)},
+      {...proxyAlone,mtproxy:{name:'alex',link:'javascript:alert(1)',only:true}},
+      {...mtPage,account:{until:1}},{...vless,client:'alex',mtproxy:mtPage.mtproxy},
+      ...[null,{},'javascript:alert(1)',mtLink.replace('t.me','t.me.evil.test'),mtLink+'&server=evil.test',
+          mtLink.replace('4443','0'),mtLink.replace('4443','65536'),mtLink.replace('proxy.example.test','bad::ip'),
+          mtLink.replace('ee'+mtSecret,'x'),mtLink+'#other'].map(mtOnly)]){
+  const hidden=render(invalid)
+  assert.equal(hidden.mtproxy.hidden,true)
+  assert.equal(hidden.mtOpen.href,undefined)
+  assert.equal(hidden.mtUrl.value,'')
+  assert.equal(hidden.mtToggle.onclick,null)
+}
+const appButton=(page,value)=>page.apps.children.find(button=>button.value===value)
+const settle=()=>new Promise(resolve=>setImmediate(resolve))
+// INCY can be the only app allowed for an AWG profile. It uses the subscription
+// endpoint without exposing a standalone file, AmneziaVPN key or router.
+const awgIncy={label:'AWG 3.1 · AntiZapret',format:'awg',mode:'az',incyOnly:true}
+const incyRequests=[]
+const incyOnly=render({incy:hex(70),bundles:[awgIncy]},url=>incyRequests.push(url))
+function checkSubscriptionOnly(page){
+  assert.equal(page.incy.hidden,false)
+  assert.equal(page.incyOpen.href,'incy://add/'+base+hex(70))
+  assert.equal(page.incyUrl.value,base+hex(70))
+  assert.equal(page.empty.hidden,true)
+  assert.equal(page.picker.hidden,true)
+  assert.equal(page.native.hidden,true)
+  assert.equal(page.nativeOpen.href,undefined)
+  assert.equal(page.nativeFiles.children.length,0)
+  assert.equal(page.nativeChoices.children.length,0)
+  assert.equal(page.device.children.some(o=>o.value==='router'),false)
+}
+assert.equal(incyOnly.incy.open,true)
+assert.equal(incyOnly.platformRow.hidden,false)
+for(const os of ['Android','iOS','Windows','macOS','Linux']){
+  incyOnly.device.value=os
+  incyOnly.device.onchange()
+  checkSubscriptionOnly(incyOnly)
+  assert.equal(incyOnly.panel.hidden,true)
+  assert.ok(incyOnly.incyInstall.children.length)
+  incyOnly.incyToggle.onclick()
+  assert.equal(incyOnly.observed.at(-1),base+hex(70))
+}
+incyOnly.language.onclick()
+checkSubscriptionOnly(incyOnly)
+const oldAwg={format:'am',mode:'vpn',label:'AWG 1.5 · VPN',incyOnly:true}
+checkSubscriptionOnly(render({incy:hex(70),bundles:[awgIncy,oldAwg]}))
+const unavailableIncy=render({incy:'bad-token',bundles:[awgIncy]})
+assert.equal(unavailableIncy.incy.hidden,true)
+assert.equal(unavailableIncy.incyOpen.href,undefined)
+assert.equal(unavailableIncy.empty.hidden,false)
+// A mixed subscription retains its VLESS importer, in either profile order.
+const incyVless={label:'VLESS · AntiZapret',combined:[['happ','all','az',base+hex(71),[]]]}
+for(const bundles of [[awgIncy,incyVless],[incyVless,awgIncy]]){
+  const pair=render({incy:hex(70),incyVless:true,bundles},url=>incyRequests.push(url))
+  checkSubscriptionOnly(pair)
+  assert.match(pair.incySummary.textContent,/VLESS/)
+  assert.equal(pair.panel.hidden,false)
+  appButton(pair,'incy').onclick()
+  assert.equal(pair.open.href,'incy://add/'+base+hex(71))
+  assert.equal(pair.files.children.length,0)
+  assert.equal(pair.download.hidden,true)
+  assert.equal(appButton(pair,'amnezia'),undefined)
+}
+assert.deepEqual(incyRequests,[])
+const withKey=render({incy:hex(70),bundles:[{format:'awg',mode:'az',amnezia:{'':hex(72)},qr:false}]},
+  async()=>({ok:true,text:async()=>'vpn://test'}))
+await settle()
+assert.equal(withKey.incy.hidden,false)
+assert.equal(withKey.nativeSingle.textContent,'AmneziaVPN')
+assert.equal(withKey.nativeOpen.href,'vpn://test')
+assert.equal(withKey.nativeFiles.children.length,0)
+assert.equal(withKey.device.children.some(o=>o.value==='router'),false)
+// An AWG key alone does not grant INCY. The VLESS subscription remains
+// selectable when Happ is enabled, even if raw JSON downloads are forbidden.
+const restrictedCard=render({bundles:[
+  {label:'AWG 3.1 · AntiZapret',format:'awg',mode:'az',amnezia:{'':hex(75)},qr:false},
+  {label:'VLESS · AntiZapret',choices:[['happ','tls','az',base+'tls']],combined:[['happ','all','az',base+hex(76),[]]]}
+]},async()=>({ok:true,text:async()=>'vpn://test'}))
+assert.equal(restrictedCard.incy.hidden,true)
+assert.equal(restrictedCard.nativeSingle.textContent,'AmneziaVPN')
+assert.equal(restrictedCard.bundle.value,'0')
+assert.equal(restrictedCard.incyHint.hidden,false)
+assert.equal(restrictedCard.incyHint.textContent,'Для импорта в INCY выберите VLESS.')
+assert.deepEqual(Array.from(restrictedCard.bundle.children,o=>o.text),['AWG 3.1 · AntiZapret','VLESS · AntiZapret · INCY'])
+restrictedCard.language.onclick()
+assert.equal(restrictedCard.incyHint.textContent,'To import into INCY, select VLESS.')
+assert.equal(restrictedCard.bundle.value,'0')
+assert.equal(restrictedCard.bundle.children[1].text,'VLESS · AntiZapret · INCY')
+restrictedCard.bundle.value='1'
+restrictedCard.bundle.onchange()
+for(const platform of ['Android','iOS','Windows','macOS','Linux']){
+  restrictedCard.device.value=platform
+  restrictedCard.device.onchange()
+  assert.equal(restrictedCard.incy.hidden,true)
+  assert.equal(restrictedCard.incyHint.hidden,true)
+  assert.equal(restrictedCard.bundle.children[1].text,'VLESS · AntiZapret')
+  assert.equal(restrictedCard.panel.hidden,false)
+  assert.equal(appButton(restrictedCard,'amnezia'),undefined)
+  const incyButton=appButton(restrictedCard,'incy')
+  assert.equal(incyButton.textContent,'INCY')
+  incyButton.onclick()
+  assert.equal(restrictedCard.open.href,'incy://add/'+base+hex(76))
+  assert.equal(restrictedCard.files.children.length,0)
+}
+// Discovery only annotates the existing choices. It must not choose someone
+// else's group or full VPN, fetch a key, or synthesize a combined link.
+const firstNative={label:'WireGuard',format:'wg',mode:'az',file:hex(80),routerWG:'wg',keenetic:hex(81)}
+const multiple={bundles:[firstNative,
+  {label:'VLESS 1',combined:[['happ','all','vpn',base+'first']]},
+  {label:'VLESS 2',combined:[['happ','all','az',base+'second']]},
+  {label:'VLESS 3',...appProfile,hwid:true},
+  {label:'VLESS 4',...vless}]}
+const pickerRequests=[]
+const pickerPage=render(multiple,url=>pickerRequests.push(url))
+for(const platform of ['Android','iOS','Windows','macOS','Linux']){
+  pickerPage.device.value=platform
+  pickerPage.device.onchange()
+  assert.equal(pickerPage.bundle.value,'0')
+  assert.equal(pickerPage.incyHint.hidden,false)
+  assert.deepEqual(Array.from(pickerPage.bundle.children,o=>o.text),
+    ['WireGuard','VLESS 1 · INCY','VLESS 2 · INCY','VLESS 3','VLESS 4'])
+  assert.equal(pickerPage.open.href,undefined)
+}
+assert.deepEqual(pickerRequests,[])
+pickerPage.device.value='router'
+pickerPage.device.onchange()
+assert.equal(pickerPage.incyHint.hidden,true)
+pickerPage.device.value='Android'
+pickerPage.device.onchange()
+pickerPage.bundle.value='2'
+pickerPage.bundle.onchange()
+assert.equal(pickerPage.incyHint.hidden,true)
+appButton(pickerPage,'incy').onclick()
+assert.equal(pickerPage.open.href,'incy://add/'+base+'second')
+pickerPage.bundle.value='0'
+pickerPage.bundle.onchange()
+assert.equal(pickerPage.incyHint.hidden,false)
+assert.equal(pickerPage.open.href,undefined)
+for(const grant of [{...appProfile,hwid:true},vless,
+  {combined:[['v2rayng','all','az',base+'group']]},
+  {combined:[['happ','tls','az',base+'one']]},
+  {combined:[['happ','all','az','vless://denied']]}]){
+  const unavailable=render({bundles:[firstNative,{label:'VLESS',...grant}]})
+  assert.equal(unavailable.incyHint.hidden,true)
+  assert.equal(unavailable.bundle.children[1].text,'VLESS')
+}
+const unifiedPicker=render({...multiple,incy:hex(83),incyVless:true})
+assert.equal(unifiedPicker.incy.hidden,false)
+assert.equal(unifiedPicker.incyHint.hidden,true)
+assert.equal(unifiedPicker.bundle.children[1].text,'VLESS 1')
+assert.equal(render(appProfile).incyHint.hidden,true)
+const copied=[],requested=[]
+const appsPage=render(appCard,async (href,options)=>{
+  requested.push(href)
+  assert.equal(options.cache,'no-store')
+  assert.equal(options.redirect,'error')
+  assert.equal(options.referrerPolicy,'no-referrer')
+  return {ok:true,text:async()=>'vpn://test_'+href.at(-1)}
+},'Android',undefined,{clipboard:{writeText:async text=>copied.push(text)}})
+assert.equal(appsPage.incy.hidden,false)
+assert.match(appsPage.incySummary.textContent,/VLESS/)
+assert.doesNotMatch(render({...appCard,incyVless:false}).incySummary.textContent,/VLESS/)
+assert.equal(render({...appCard,bundles:[]}).incy.hidden,true)
+assert.equal(render({...appCard,bundles:[dedicated]}).incy.hidden,true)
+assert.equal(appsPage.incyOpen.href,'incy://add/'+base+hex(10))
+assert.equal(appsPage.incyDesktop.hidden,true)
+assert.equal(appsPage.incyInstall.children[0].href,'https://play.google.com/store/apps/details?id=llc.itdev.incy')
+assert.deepEqual(installLabels(appsPage.incyInstall),['Google Play','Скачать APK'])
+assert.equal(appsPage.open.href,'happ://add/'+base+'pair')
+appsPage.incyToggle.onclick()
+assert.equal(appsPage.observed.at(-1),base+hex(10))
+assert.equal(appsPage.incyQR.hidden,false)
+await appsPage.incyCopy.onclick()
+assert.equal(copied.at(-1),base+hex(10))
+appButton(appsPage,'incy').onclick()
+assert.deepEqual(installLabels(appsPage.install),installLabels(appsPage.incyInstall))
+assert.equal(appsPage.open.href,'incy://add/'+base+'pair')
+assert.equal(appsPage.transport.hidden,true)
+assert.equal(appsPage.download.hidden,true)
+appsPage.scope.value='az'
+appsPage.scope.onchange()
+assert.equal(appsPage.open.href,'incy://add/'+base+'limited')
+appsPage.toggle.onclick()
+assert.equal(appsPage.observed.at(-1),base+'limited')
+await appsPage.copy.onclick()
+assert.equal(copied.at(-1),base+'limited')
+assert.equal(appsPage.incyUrl.value,base+hex(10))
+assert.equal(requested.length,0)
+appButton(appsPage,'amnezia').onclick()
+assert.equal(appsPage.qr.hidden,true)
+assert.equal(appsPage.open.href,undefined)
+assert.equal(appsPage.url.value,'')
+assert.equal(appsPage.toggle.hidden,true)
+assert.deepEqual(Array.from(appsPage.scope.children,o=>o.value),['az','vpn'])
+assert.deepEqual(Array.from(appsPage.transport.children,o=>o.value),['tcp','tls'])
+assert.equal(appsPage.download.hidden,true)
+await settle()
+assert.equal(appsPage.open.href,'vpn://test_b')
+assert.equal(appsPage.install.children[0].href,'https://play.google.com/store/apps/details?id=org.amnezia.vpn')
+assert.deepEqual(installLabels(appsPage.install),['Google Play','Скачать APK · Android 11+ ARM64','Скачать APK · Android 9–10 ARM64'])
+assert.match(appsPage.help.textContent,/не обновляется/)
+await appsPage.copy.onclick()
+assert.equal(copied.at(-1),'vpn://test_b')
+appsPage.toggle.onclick()
+assert.equal(appsPage.observed.at(-1),'vpn://test_b')
+appsPage.transport.value='tls'
+await appsPage.transport.onchange()
+assert.equal(appsPage.open.href,'vpn://test_c')
+appsPage.scope.value='vpn'
+appsPage.scope.onchange()
+await settle()
+assert.equal(appsPage.transport.value,'xhttp')
+assert.equal(appsPage.open.href,'vpn://test_d')
+assert.deepEqual(requested,[11,12,13].map(n=>base+hex(n)))
+appsPage.language.onclick()
+await settle()
+assert.equal(appsPage.open.href,'vpn://test_d')
+assert.equal(appsPage.copy.textContent,'Copy key')
+assert.match(appsPage.help.textContent,/does not update/)
+for(const name of ['Android','iOS','Windows','macOS','Linux']){
+  appsPage.device.value=name
+  appsPage.device.onchange()
+  await settle()
+  assert.equal(appsPage.incyDesktop.hidden,['Android','iOS'].includes(name))
+  assert.ok(appsPage.incyInstall.children.length)
+  assert.ok(appsPage.incyInstall.children.every(a=>a.href.startsWith('https://')))
+  assert.ok(appsPage.install.children.every(a=>a.href.startsWith('https://')))
+  assert.deepEqual(installLabels(appsPage.incyInstall),{
+    Android:['Google Play','Download APK'],iOS:['App Store'],
+    Windows:['Download for Windows · x64','Download for Windows · ARM64'],
+    macOS:['Download for macOS · Apple Silicon','Download for macOS · Intel'],
+    Linux:['Download DEB · x64','Download RPM · x64','Download DEB · ARM64','Download RPM · ARM64']
+  }[name])
+  if(name==='iOS'){
+    assert.deepEqual(installLabels(appsPage.install),['App Store','Install in Russia (RU)'])
+    assert(appsPage.install.children[0].href.endsWith('/id1600529900'))
+    assert(appsPage.install.children[1].href.startsWith('https://docs.amnezia.org/ru/'))
+  }else if(name!=='Android')assert.deepEqual(installLabels(appsPage.install),['Download for '+name])
+  assert.equal(appsPage.open.href,'vpn://test_b')
+  assert.equal(appsPage.incyUrl.value,base+hex(10))
+}
+appsPage.bundle.value='1'
+appsPage.bundle.onchange()
+assert.equal(appsPage.open.href,undefined)
+assert.equal(appsPage.incyUrl.value,base+hex(10))
+appsPage.device.value='router'
+appsPage.device.onchange()
+assert.equal(appsPage.incy.hidden,true)
+assert.equal(appsPage.incyOpen.href,undefined)
+assert.equal(appsPage.incyUrl.value,'')
+assert.equal(appsPage.incyCode.src,undefined)
+assert.equal(appsPage.incyCopy.onclick,null)
+assert.equal(legacy.incy.hidden,true)
+assert.equal(appButton(legacy,'incy'),undefined)
+assert.equal(render({...appCard,incy:'https://other.invalid/'+hex(10)}).incy.hidden,true)
+assert.equal(appButton(render({...appProfile,hwid:true}),'incy'),undefined)
+assert.equal(appButton(render({...appProfile,hwid:true}),'amnezia'),undefined)
+assert.equal(appButton(render({...appProfile,amneziaFiles:{}}),'amnezia'),undefined)
+assert.equal(appButton(render({...appProfile,combined:[['happ','all','vpn','vless://denied']]}),'incy'),undefined)
+const badGrant=render({...appProfile,combined:[['happ','all','az',base+'az',[['tcp','vpn',hex(1)]]]]})
+assert.equal(appButton(badGrant,'amnezia'),undefined)
+// After a refresh, a prior app preference must not bring back revoked modes.
+const reissued=render({...appProfile,combined:[appProfile.combined[1]]},null,'Android',new Map([['az-page-app','incy']]))
+assert.equal(reissued.open.href,'incy://add/'+base+'limited')
+assert.deepEqual(Array.from(reissued.scope.children,o=>o.value),['az'])
+assert.equal(appButton(reissued,'amnezia'),undefined)
+console.log('INCY combined and scoped subscriptions, AmneziaVPN modes, platforms and permissions OK')
+
+// Keep file tokens local unless the server explicitly issued a separate HTTPS URL.
+const splitPage=url=>({...appProfile,combined:[['happ','all','az',base+'az',[['tcp','az',base+hex(1)]]]],
+                       amneziaFiles:{[hex(1)]:url}})
+for(const bad of ['http://other.invalid/'+hex(11),'//other.invalid/'+hex(11),'../'+hex(11),'vpn://unsafe','https://foo@example.test/'+hex(11)]){
+  assert.equal(appButton(render(splitPage(bad)),'amnezia'),undefined)
+}
+const remote='https://other.example.test/az/'+hex(11)
+let externalRequests=0
+const remotePage=render(splitPage(remote),async()=>{externalRequests++})
+appButton(remotePage,'amnezia').onclick()
+assert.equal(remotePage.open.href,remote)
+assert.equal(remotePage.open.textContent,'Скачать .vpn')
+assert.equal(remotePage.url.value,'')
+assert.equal(remotePage.copy.hidden,true)
+assert.equal(remotePage.toggle.hidden,true)
+assert.equal(externalRequests,0)
+let lateKey
+const delayed=render(splitPage(base+hex(11)),async()=>({ok:true,text:()=>new Promise(resolve=>{lateKey=resolve})}))
+appButton(delayed,'amnezia').onclick()
+await settle()
+appButton(delayed,'incy').onclick()
+lateKey('vpn://obsolete')
+await settle()
+assert.equal(delayed.open.href,'incy://add/'+base+'az')
+assert.equal(delayed.url.value,base+'az')
+for(const response of [{ok:false},{ok:true,text:async()=>'https://other.invalid/'},{ok:true,text:async()=>'<html>expired</html>'}]){
+  const unavailable=render(splitPage(hex(11)),async()=>response)
+  appButton(unavailable,'amnezia').onclick()
+  await settle()
+  assert.equal(unavailable.open.href,undefined)
+  assert.equal(unavailable.copy.hidden,true)
+  assert.equal(unavailable.url.value,'')
+  assert.match(unavailable.status.textContent,/Не удалось/)
+}
+console.log('AmneziaVPN HTTPS grants, stale responses, invalid and revoked keys OK')
 
 const sb='sing-box://import-remote-profile?url='+encodeURIComponent(base+'remote')+'#name'
 const account={limit:8*1024**3,used:3*1024**3,until:2e9}
@@ -353,6 +760,90 @@ console.log('Router platform, firmware, authorization and download routing OK')
 // Run the actual Pages demo, including its generated profile data.
 const demoHTML=readFileSync(new URL('../docs/connect.html',import.meta.url),'utf8')
 const demo=render(null,null,'Windows',undefined,{},demoHTML)
+assert.equal(demo.incy.hidden,false)
+assert.equal(demo.mtproxy.hidden,false)
+demo.mtToggle.onclick()
+assert.equal(demo.observed.at(-1),'https://demo.invalid/az-hub/telegram')
+assert.equal(demo.mtOpen.href,demo.observed.at(-1))
+assert.match(demo.incyUrl.value,/^https:\/\/demo\.invalid\/az-hub\/[a-f0-9]{64}$/)
+demo.incyToggle.onclick()
+assert.equal(demo.observed.at(-1),demo.incyUrl.value)
+appButton(demo,'incy').onclick()
+assert.match(demo.open.href,/^incy:\/\/add\/https:\/\/demo\.invalid\/az-hub\/happ-all-/)
+appButton(demo,'amnezia').onclick()
+await settle()
+assert.equal(demo.open.href,'vpn://DEMO_ONLY_tcp_az')
+demo.transport.value='tls'
+await demo.transport.onchange()
+assert.equal(demo.url.value,'vpn://DEMO_ONLY_tls_az')
+for(const mode of ['az','vpn']){
+  const hash=mode==='az'?'#vless=1&vpn=0':'#vless=1&az=0'
+  const limited=render(null,null,'Android',undefined,{},demoHTML,hash)
+  assert.equal(limited.incy.hidden,true)
+  appButton(limited,'incy').onclick()
+  assert.equal(limited.url.value,'https://demo.invalid/az-hub/happ-all-'+mode)
+  appButton(limited,'amnezia').onclick()
+  await settle()
+  assert.deepEqual(Array.from(limited.scope.children,o=>o.value),[mode])
+  assert.equal(limited.open.href,'vpn://DEMO_ONLY_tcp_'+mode)
+}
+console.log('Pages demo keeps INCY and AmneziaVPN local and respects VLESS-only links')
+const catalogue=render(null,null,'Android',undefined,{},demoHTML)
+for(const [app,scope,transports] of [
+  ['happ','vpn',['all','tcp']],
+  ['v2rayng','both',['all','xhttp','tls']],
+  ['happ','az',['all','tcp','xhttp','tls']],
+]){
+  appButton(catalogue,app).onclick()
+  catalogue.scope.value=scope
+  catalogue.scope.onchange()
+  assert.deepEqual(Array.from(catalogue.transport.children,o=>o.value),transports)
+  catalogue.transport.value=transports.at(-1)
+  catalogue.transport.onchange()
+  assert.equal(catalogue.files.children.length,scope==='both'?2:1)
+  assert(catalogue.files.children.every(a=>a.href.startsWith('https://demo.invalid/az-hub/')))
+}
+for(const vless of [0,1]){
+  for(const grant of ['limited','full']){
+    const shared=render(null,null,'Android',undefined,{},demoHTML,'#vless='+vless+'&az=0&vpn=1&awg31='+grant)
+    const restricted=grant==='limited'
+    assert.equal(shared.incy.hidden,restricted)
+    assert.equal(shared.device.children.some(o=>o.value==='router'),!restricted)
+    if(!restricted)assert.equal(shared.incySummary.textContent,vless?'VLESS и AmneziaWG по одной ссылке':'Профили AmneziaWG')
+    if(vless){
+      assert.deepEqual(Array.from(shared.scope.children,o=>o.value),['vpn'])
+      assert.equal(shared.bundle.children.length,2)
+      shared.bundle.value=shared.bundle.children.find(o=>o.text==='AmneziaWG 3.1 · AntiZapret').value
+      shared.bundle.onchange()
+    }else assert.equal(shared.picker.hidden,true)
+    await settle()
+    assert.equal(shared.nativeOpen.href,'vpn://DEMO_ONLY_awg31_default')
+    assert.equal(shared.nativeFiles.hidden,restricted)
+    assert.equal(shared.nativeToggle.hidden,restricted)
+    assert.equal(shared.nativeFiles.children.length,restricted?0:1)
+    shared.variant.value=shared.variant.children[1].value
+    shared.variant.onchange()
+    await settle()
+    assert.equal(shared.nativeOpen.href,'vpn://DEMO_ONLY_awg31_testa')
+  }
+}
+console.log('Bot snapshots keep AWG keys, downloads and INCY grants separate from VLESS modes')
+// The three AWG representations can be enabled in any non-empty combination.
+for(const grant of ['incy','amnezia','awg','amnezia,incy','awg,incy','awg,amnezia','awg,amnezia,incy']){
+  const allowed=grant.split(',')
+  const shared=render(null,null,'Android',undefined,{},demoHTML,'#vless=0&awg31='+encodeURIComponent(grant))
+  await settle()
+  const file=allowed.includes('awg'),key=allowed.includes('amnezia')
+  assert.equal(shared.mtproxy.hidden,true)
+  assert.equal(shared.empty.hidden,true)
+  assert.equal(shared.incy.hidden,!allowed.includes('incy'))
+  assert.equal(shared.native.hidden,!file&&!key)
+  assert.equal(shared.nativeFiles.children.length,file?1:0)
+  assert.equal(shared.nativeToggle.hidden,!file)
+  assert.equal(shared.nativeOpen.href,key?'vpn://DEMO_ONLY_awg31_default':undefined)
+  assert.equal(shared.device.children.some(o=>o.value==='router'),file)
+  if(!file&&!key)assert.equal(shared.incy.open,true)
+}
 for(const version of ['3.1','2.0','1.5','3.1']){
   demo.bundle.value=demo.bundle.children.find(o=>o.text==='AmneziaWG '+version+' · AntiZapret').value
   demo.bundle.onchange()
@@ -393,4 +884,9 @@ function checkRouterGuide(nodes, prefix) {
   }
 }
 checkRouterGuide(demo,'https://demo.invalid/az-hub/')
+checkRouterGuide(render({bundles:[
+  {label:'OpenVPN · AntiZapret',format:'ovpn',mode:'az',file:'sample.ovpn',
+    keenetic:'6'.padStart(64,'0'),routers:{openwrt:'7'.repeat(64)}},
+  {label:'OpenVPN · Полный VPN',format:'ovpn',mode:'vpn',file:'full.ovpn'}
+]}),base)
 console.log('OpenVPN setup for Keenetic / Netcraze stays in Router on all five app platforms')

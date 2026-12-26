@@ -98,7 +98,15 @@ class Guard:
         self.state = root / ("var/lib/az-hub-restore-" + kind)
         self.pending = self.state / "pending.json"
         self.etc = root / "etc/amnezia/amneziawg"
-        self.dest = root / "opt/antizapret-awg"
+        # The boot copy is a single file and cannot import the installed
+        # application. Route the undo vault using the same marker as az_paths.
+        self.code = root / "opt/antizapret-awg"
+        layout = self.code / ".state-v1"
+        self.dest = self.code
+        if os.path.lexists(layout):
+            check(layout.is_file() and not layout.is_symlink() and self.code.resolve() == self.code)
+            self.dest = root / "var/lib/az-hub/state"
+            check(self.dest.is_dir() and self.dest.resolve() == self.dest)
         self.marker = self.etc / ".restore-in-progress"
         self.pki = root / "etc/openvpn/easyrsa3"
         self.unit = root / "etc/systemd/system" / ("az-hub-restore-" + kind + ".service")
@@ -106,6 +114,7 @@ class Guard:
 
     def definition(self) -> bytes:
         folder = "/" + str(self.state.relative_to(self.root))
+        readonly = "ReadOnlyPaths=-/opt/antizapret-awg\n" if self.dest != self.code else ""
         return f"""[Unit]
 Description=AZ Hub - recover interrupted {self.kind} restore
 DefaultDependencies=no
@@ -125,7 +134,7 @@ ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID
-ExecStart=/usr/bin/python3 -IB {folder}/recover.py {self.kind}
+{readonly}ExecStart=/usr/bin/python3 -IB {folder}/recover.py {self.kind}
 """.encode()
 
     def prepare(self) -> None:
@@ -170,6 +179,7 @@ ExecStart=/usr/bin/python3 -IB {folder}/recover.py {self.kind}
 
     def arm_awg(self, vault: Path, undo: list, marker: bytes) -> None:
         self.prepare()
+        check(vault.parent == self.dest and vault.resolve() == vault)
         rows = []
         for i, (src, dst) in enumerate(undo):
             check(self.allowed(dst) and dst.parent.resolve() == dst.parent)

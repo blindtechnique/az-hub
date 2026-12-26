@@ -2,6 +2,7 @@
 Only the service manager is simulated. No host mounts are writable.
 """
 import base64
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -11,7 +12,9 @@ import subprocess
 import shutil
 import socket
 import sqlite3
+import sys
 import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 SYSTEMCTL = r"""#!/bin/bash
@@ -253,6 +256,10 @@ def exercise(tmp, ips, sessions, app_dns):
     print("Installed with empty iptables chains, rejected busy TCP 443, migrated to nft map", flush=True)
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
     run(ctl, "add", "alice", "--days", "1")
+    # These fixtures exercise all legacy mobile URLs and the generic subscription.
+    legacy_apps = "happ,v2rayng,singbox:on"
+    assert json.loads(run(ctl, "page-policy", "alice")) == {"apps": ["happ"], "json": False}
+    run(ctl, "page-policy", "alice", legacy_apps)
     run(ctl, "doctor", "--domain", "blocked.test", "--probe-port", "8080")
     invocation = Path("/tmp/vl-units/invocation")
     invocation.write_text("f" * 32)
@@ -317,6 +324,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert get().split(b"\r\n\r\n", 1)[1] == original
     before_export = invocation.read_text()
     run(ctl, "add", "dual", "--days", "1", "--quota", "0.001")
+    run(ctl, "page-policy", "dual", legacy_apps)
     plain = json.loads(run(ctl, "export", "dual"))
     dual = json.loads(run(ctl, "export", "dual", "--xhttp"))
     urls = json.loads(run(ctl, "subscriptions", "dual", "--xhttp"))
@@ -434,14 +442,16 @@ def exercise(tmp, ips, sessions, app_dns):
     assert b"dns-from-json-enable: true" in head
     assert get(keys["happ"], "HEAD").endswith(b"\r\n\r\n")
     assert b"404" in get("happ-" + token)
-    assert b"Profile-Title: sub.example\r\n" in head
+    def named(value):
+        return b"Profile-Title: base64:" + base64.b64encode(value.encode()) + b"\r\n"
+    assert named("sub.example · alice") in head + b"\r\n"
     restricted, = json.loads(body)
     assert first["vpn"]["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"].encode() not in body
     both = json.loads(run(ctl, "subscriptions", "alice", "--happ", "both"))
     full_key = both["happ"].rsplit("/", 1)[1]
     assert full_key != keys["happ"]
     combined = get(full_key)
-    assert b"Profile-Title: sub.example + VPN" in combined
+    assert named("sub.example · alice + VPN") in combined
     az, vpn = json.loads(combined.split(b"\r\n\r\n", 1)[1])
     assert restricted == az
     assert [az["remarks"], vpn["remarks"]] == ["AntiZapret", "VPN (full)"]
@@ -468,10 +478,10 @@ def exercise(tmp, ips, sessions, app_dns):
         assert json.loads(payload)["remarks"] == "AntiZapret"
     renamed, same = get(keys["happ"]).split(b"\r\n\r\n", 1)
     assert b"Profile-Update-Interval: 1" in renamed
-    assert b"Profile-Title: base64:" + base64.b64encode(title.encode()) in renamed and same == body
-    assert b"Profile-Title: base64:" + base64.b64encode((title + " + VPN").encode()) in get(full_key, "HEAD")
+    assert named(title[:16].rstrip() + "… · alice") in renamed + b"\r\n" and same == body
+    assert named(title[:10].rstrip() + "… · alice + VPN") in get(full_key, "HEAD")
     run(ctl, "settings", "--title", "", "--update-hours", "6")
-    assert b"Profile-Title: sub.example" in get(keys["happ"])
+    assert named("sub.example · alice") in get(keys["happ"])
     assert invocation.read_text() == before_export
     for mode, profile in (("az", az), ("vpn", vpn)):
         expected = copy.deepcopy(first[mode]["outbounds"][0])
@@ -538,12 +548,20 @@ def exercise(tmp, ips, sessions, app_dns):
                     # Install the real optional history writer only for this scenario.
                     writer = Path("/opt/antizapret-awg/awg_stats.py")
                     writer.parent.mkdir(exist_ok=True)
-                    assert not writer.exists()
-                    shutil.copyfile(root / "overlay/bin/awg_stats.py", writer)
+                    sources = root / "overlay/bin"
+                    with patch.object(sys, "path", [str(sources), *sys.path]):
+                        import az_paths
+                    writers = [writer, *(writer.parent / p.name for p in sources.glob("awg_stats_*.py"))]
+                    assert not any(os.path.lexists(path) for path in writers)
+                    for path in writers:
+                        shutil.copyfile(sources / path.name, path)
 
                     # The installed wrapper must forward stdin. Ignore mismatched credentials.
                     run(ctl, "stats", "--record")
-                    with sqlite3.connect(writer.parent / "stats.db") as db:
+                    # Managed TLS can already have moved state out of the code directory.
+                    # A missing writer database must never create a second, empty one.
+                    stats_uri = (az_paths.data(writer.parent) / "stats.db").as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(stats_uri, uri=True)) as db:
                         who, uid = db.execute("SELECT name,identity FROM vless_clients WHERE active=1 LIMIT 1").fetchone()
                     def observe(identity):
                         return json.loads(subprocess.check_output([ctl, "observe"], text=True,
@@ -552,12 +570,13 @@ def exercise(tmp, ips, sessions, app_dns):
 
                     def history():
                         run(ctl, "stats", "--record")
-                        with sqlite3.connect(writer.parent / "stats.db") as db:
+                        with closing(sqlite3.connect(stats_uri, uri=True)) as db:
                             return dict(db.execute(
                                 "SELECT mode, sum(up+down) FROM vless_daily JOIN vless_clients USING(identity) "
                                 "WHERE name='Bob' GROUP BY mode"))
 
                     run(ctl, "add", "Bob", "--days", "1")
+                    run(ctl, "page-policy", "Bob", legacy_apps)
 
                     def bob():
                         return json.loads(run(ctl, "list", "--all"))["Bob"]
@@ -623,6 +642,7 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(other["az"], False)
                     assert first == json.loads(run(ctl, "export", "alice"))
                     run(ctl, "add", "temporary")
+                    run(ctl, "page-policy", "temporary", legacy_apps)
                     temp = json.loads(run(ctl, "export", "temporary"))
                     temp_key = urlsplit(temp["subscription"]).path.rsplit("/", 1)[1]
                     assert b"200 OK" in get(temp_key, "HEAD")
@@ -646,7 +666,8 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(temp["vpn"], True)
                     print("Expired client renewed through the bot with original credentials and URL", flush=True)
                     run(ctl, "delete", "temporary")
-                    writer.unlink()
+                    for path in writers:
+                        path.unlink()
                     run(ctl, "doctor")
                     exchange()
             finally:

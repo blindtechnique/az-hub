@@ -14,6 +14,9 @@ import subscription_port
 
 
 def installation(a: Namespace) -> Config:
+    if getattr(a, "disconnect", False):
+        p.require(not a.xray and not a.sha256, "Для --disconnect не указывайте --xray и --sha256")
+        a.download = True
     if a.restore:
         p.require(a.xhttp_port is None and a.xhttp_tls_port is None and a.primary is None and a.port is None,
                   "При восстановлении входы берутся из архива")
@@ -53,6 +56,8 @@ def describe(c: Config, a: Namespace, report: Config) -> None:
     report.update(options.defaults(c), happ_flags=options.flags(c), update_hours=c.get("update_hours", 6),
                   titles=p.titles(dict(c, base=c.get("base", a.base))), sid_days=c.get("sid_days", 0),
                   key_days=c.get("key_days", 0), download=a.download)
+    if getattr(a, "disconnect", False):
+        report["selective_disconnect"] = True
 
 
 def settings(c: Config, a: Namespace, binary: Path,

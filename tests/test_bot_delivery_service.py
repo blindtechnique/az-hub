@@ -36,6 +36,36 @@ class Delivery(unittest.TestCase):
         result = worker.respond(self.root, json.dumps(data).encode())
         return result.get("payload", result)
 
+    def test_proxy_page_needs_manager_including_recheck_before_save(self):
+        with patch.object(worker.az_share, "proxy_rights", return_value=(True, False, "live")):
+            with self.assertRaises(PermissionError):
+                self.rpc("share", "card")
+            plan = self.rpc("share", "card", actor=42)
+            with patch.object(worker, "manager", side_effect=([42], [42], PermissionError)):
+                with self.assertRaises(PermissionError):
+                    self.rpc("share", "card", plan["confirm"], actor=42)
+            self.assertFalse(self.rpc("options")["shared"])
+            ticket = self.rpc("share", "card", actor=42)["confirm"]
+            url = self.rpc("share", "card", ticket, actor=42)["url"]
+        with patch.object(worker.az_share, "proxy_rights", return_value=(True, True, "live")):
+            with self.assertRaises(PermissionError):
+                self.rpc("link")
+            self.assertEqual(self.rpc("link", actor=42)["url"], url)
+        with patch.object(worker.az_share, "proxy_rights", side_effect=ValueError):
+            self.assertTrue(self.rpc("unshare", token=self.rpc("unshare")["confirm"])["saved"])
+
+    def assert_router_export(self, card, label, expected):
+        import az_console_files as console
+
+        def choose(_, options, *args):
+            self.assertEqual(options.count(label), 1)
+            return options.index(label) + 1
+
+        with patch.object(console.ui, "choose", side_effect=choose), patch.object(console, "output") as send:
+            console.local_file(self.root, card, card["profiles"][0])
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[2:], expected)
+
     def test_keenetic_udp_copies_only_the_authorized_antizapret_profile(self):
         import az_console_files as console
         index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t20990101000000Z\t\t01\tunknown\t/CN=alex\n")
@@ -80,7 +110,7 @@ class Delivery(unittest.TestCase):
         by_mode = {b["mode"]:b for b in self.page(token)["bundles"]}
         for vendor, title in worker.az_router.VENDORS.items():
             reply = self.rpc("files","ovpn:"+vendor,key="alex")["files"]
-            self.assertEqual(len(reply), 2)
+            self.assertCountEqual([row["mode"] for row in reply], ["az", "vpn"])
             for record in reply:
                 mode = record["mode"]
                 name, raw = self.get(by_mode[mode]["routers"][vendor])
@@ -94,12 +124,8 @@ class Delivery(unittest.TestCase):
                     self.assertTrue(raw.startswith(b"proto udp\nremote "))
                 if vendor == "openwrt":
                     self.assertTrue(raw.startswith(b"pull-filter ignore block-outside-dns"))
-                def pick_router(_, options, *args):
-                    return next(i for i,v in enumerate(options,1)
-                                if title in v and worker.az_share.MODES[mode] in v)
-                with patch.object(console.ui,"choose",side_effect=pick_router), patch.object(console,"output") as send:
-                    console.local_file(self.root,card,card["profiles"][0])
-                    self.assertEqual(send.call_args.args[2:],(name,raw))
+                label = f"{title} · OpenVPN · {worker.az_share.MODES[mode]} UDP"
+                self.assert_router_export(card, label, (name, raw))
         tp = by_mode["az"]["routers"]["tplink"]
         self.assertTrue(self.get(tp)[1].startswith(routes.encode()))
         for invalid in (routes+"up /bin/false\n",routes.replace("172.29.","10.29."),routes+"route 0.0.0.0 0.0.0.0\n"):
@@ -278,7 +304,6 @@ class Delivery(unittest.TestCase):
         self.assertEqual(fixture.Grants.http_status(self,link,"GET"),404)
 
     def test_vendor_wg_permissions_and_original_files(self):
-        import az_console_files as console
         self.wg.write_text(self.router_fixture())
         am = self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.router_fixture("1.5"))
         originals = self.wg.read_bytes(), am.read_bytes()
@@ -289,7 +314,7 @@ class Delivery(unittest.TestCase):
         card = self.call("show")
         for vendor,title in worker.az_router.VENDORS.items():
             reply = self.rpc("files","vanilla:"+vendor,key="alex")["files"]
-            self.assertEqual(len(reply),2 if vendor=="openwrt" else 1)
+            self.assertCountEqual([row["fmt"] for row in reply], ["wg", "am"] if vendor == "openwrt" else ["wg"])
             for record in reply:
                 fmt = record["fmt"]
                 name, raw = self.get(grants[fmt]["routers"][vendor])
@@ -297,12 +322,9 @@ class Delivery(unittest.TestCase):
                 self.assertEqual(b"MTU =" in raw,vendor!="tplink")
                 self.assertIn(b"PresharedKey =",raw)
                 self.assertEqual(b"Jc =" in raw, fmt=="am")
-                def select(_, choices, *args):
-                    proto = "WireGuard" if fmt=="wg" else "AmneziaWG"
-                    return next(i for i,v in enumerate(choices,1) if title in v and proto in v)
-                with patch.object(console.ui,"choose",side_effect=select), patch.object(console,"output") as send:
-                    console.local_file(self.root,card,card["profiles"][0])
-                    self.assertEqual(send.call_args.args[2:],(name,raw))
+                self.assertEqual(record["mode"], "az")
+                proto = "WireGuard" if fmt == "wg" else "AmneziaWG 1.5"
+                self.assert_router_export(card, f"{title} · {proto} · AntiZapret", (name, raw))
         self.assertEqual((self.wg.read_bytes(),am.read_bytes()),originals)
         forged = worker.hub.fingerprint("mikrotik", grants["am"]["file"])
         self.assertIsNone(self.get(forged))
@@ -341,6 +363,28 @@ class Delivery(unittest.TestCase):
             path.write_text(raw + "# new\n")
             self.assertIsNone(self.get(grant["keenetic"]))
 
+    def test_router_policy_disables_only_vendor_files_including_old_urls(self):
+        self.wg.write_text(self.router_fixture())
+        token = self.issue("card")
+        grant, = self.page(token)["bundles"]
+        self.assertTrue(self.call("show")["router_capable"])
+        files = [grant["keenetic"], *grant["routers"].values()]
+        self.assertTrue(all(self.get(f) for f in files))
+        self.assertTrue(self.rpc("router-policy")["router_files"])
+        plan = self.rpc("router-policy", "off")
+        self.assertTrue(plan["follows_card"])
+        self.assertTrue(self.rpc("router-policy", "off", plan["confirm"])["saved"])
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            self.rpc("router-policy", "off", plan["confirm"])
+        for url in files:
+            self.assertIsNone(self.get(url))
+        self.assertEqual(self.get(grant["file"])[1], self.wg.read_bytes())
+        after, = self.page(token)["bundles"]
+        self.assertFalse({"routers", "routerWG", "keenetic"} & after.keys())
+        self.assertFalse(self.call("show")["router_files"])
+        self.apply("router-policy", "on")
+        self.assertEqual(self.page(token)["bundles"], [grant])
+
     def test_router_awg_device_explicit_grant_and_revoke(self):
         token = self.issue()
         before = self.page(token)["bundles"]
@@ -370,6 +414,20 @@ class Delivery(unittest.TestCase):
         self.assertIsNone(self.get(item["routers"]["openwrt"]))
         self.assertEqual(self.page(token)["bundles"],before)
         self.assertEqual(conf.read_text(),raw)
+        self.apply("share-keep", "card")
+        policy = self.rpc("router-policy")
+        self.assertIn(choice, policy["router_options"])
+        self.assertEqual(policy["router_selected"], [])
+        self.assertEqual(self.page(token)["bundles"],before)
+        with self.assertRaises(ValueError):
+            self.call("router-policy", "on:"+"a"*20)
+        self.apply("router-policy", "on:"+choice)
+        one, = [b for b in self.page(token)["bundles"] if b["format"]=="keenetic"]
+        self.assertTrue(self.get(one["keenetic"]))
+        self.apply("router-policy", "off")
+        self.assertIsNone(self.get(one["keenetic"]))
+        self.apply("router-policy", "on")
+        self.assertEqual(self.page(token)["bundles"],before)
 
     def test_router_admin_document_and_caption(self):
         from types import SimpleNamespace
@@ -483,6 +541,62 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.rpc("files", "antizapret3:mobile", key="alex")
 
+    def test_incy_update_has_one_actor_bound_confirmation_and_preserves_url(self):
+        import test_incy
+        lab = test_incy.Incy()
+        self.addCleanup(lab.doCleanups)
+        lab.setUp()
+        self.root, self.id = lab.root, lab.lab.id
+        self.put("opt/antizapret-awg/bot.env", "AWG_BOT_ADMINS=42,43\n").chmod(0o600)
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        self.put("etc/antizapret-vless/active.json", json.dumps({"boot":test_incy.feed.boot_id()}))
+        lab.user.update(page_apps=["happ"], page_json=False)
+        lab.build()
+        key = self.issue(lab.awg+","+lab.az+":amnezia")
+        ref = next(r["ref"] for r in self.call("show")["profiles"] if r.get("wg_delivery"))
+        self.apply("wg-policy",ref+":amnezia:off")
+        options = self.rpc("options")
+        self.assertTrue(options["enable_incy"])
+        self.assertTrue(options["incy_independent"])
+        arg = ",".join(options["selected"])+":incy"
+        plan = self.rpc("share",arg)
+        self.assertTrue(plan["incy_independent"])
+        self.assertNotIn(key, json.dumps([options,plan]))
+        for op, token, actor in (("share-keep","keep_confirm",42), ("share","confirm",43)):
+            with self.assertRaises(FileNotFoundError if actor == 42 else ValueError):
+                self.rpc(op,arg,plan[token],actor)
+            self.assertTrue(self.rpc("options")["enable_incy"])
+            plan = self.rpc("share",arg)
+        self.assertTrue(self.rpc("share-keep",arg,plan["keep_confirm"])["url"].endswith(key))
+        with self.assertRaises(FileNotFoundError):
+            self.rpc("share-keep",arg,plan["keep_confirm"])
+        self.assertFalse(self.rpc("options")["enable_incy"])
+        policy = self.rpc("wg-policy", ref[:20])
+        self.assertEqual(set(policy["apps"]), {"amnezia", "incy"})
+        self.assertFalse(policy["conf"])
+
+        def landing():
+            return json.loads(fixture.share.resolve(self.root, key, standalone=True)[1])
+
+        before = landing()
+        self.assertTrue(before["incyVless"])
+        subscription = before["incy"]
+        for bundle in before["bundles"]:
+            self.assertFalse(bundle.get("file") or bundle.get("routers"))
+        arg = ref[:20] + ":incy:off:v2"
+        ticket = self.rpc("wg-policy", arg)["confirm"]
+        self.assertEqual(landing(), before)
+        self.rpc("wg-policy", arg, ticket)
+        self.assertEqual(landing()["incy"], subscription)
+        self.assertEqual(self.rpc("wg-policy", ref[:20])["apps"], ["incy"])
+        arg = ref[:20] + ":amnezia:off:v2"
+        self.rpc("wg-policy", arg, self.rpc("wg-policy", arg)["confirm"])
+        self.assertNotIn("incy", landing())
+        # A saved subscription still serves VLESS. Only the AWG grant was revoked.
+        remaining = json.loads(fixture.share.resolve(self.root, subscription, standalone=True)[1])["profiles"]
+        self.assertTrue(remaining)
+        self.assertTrue(all("outbounds" in item and item.get("type") != "amneziawg" for item in remaining))
+
     def test_existing_link_and_mutually_exclusive_tickets(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
         opts = self.rpc("options")["options"]
@@ -490,6 +604,11 @@ class Delivery(unittest.TestCase):
         old = self.issue(wg)
         original = self.page(old)["bundles"][0]["file"]
         self.assertTrue(self.rpc("link")["url"].endswith(old))
+        retained = wg + ":retain"
+        plan = self.rpc("share", retained)
+        self.assertIn("summary", plan)
+        self.assertTrue(self.rpc("share-keep", retained, plan["keep_confirm"])["url"].endswith(old))
+        self.assertEqual(self.page(old)["bundles"][0]["file"], original)
         both = ",".join(opts)
         plan = self.rpc("share", both)
         self.assertNotEqual(plan["keep_confirm"], plan["confirm"])
@@ -657,6 +776,37 @@ class Delivery(unittest.TestCase):
             with patch.object(worker, "current", side_effect=[[dict(ref="a")],[dict(ref="b")]]):
                 with self.assertRaises(ValueError):
                     self.rpc("export", "[]", key=name)
+
+    def test_vless_native_apps_narrow_rpc(self):
+        with patch.object(worker, "current", return_value=[dict(ref="identity")]), \
+                patch.object(worker, "vless") as cli:
+            for mode in ("az", "vpn", "both"):
+                args = ["--app", "incy", "--access", mode]
+                cli.return_value = {"incy": "https://example.test/one", "happ": "extra"}
+                reply = self.rpc("subscriptions", json.dumps(args), key="alice")
+                self.assertEqual(set(reply), {"incy", "_qr"})
+                cli.assert_called_with("subscriptions", "alice", *args)
+            for flag in worker.TRANSPORTS:
+                for mode in ("az", "vpn"):
+                    args = [flag, "--file-app", "amnezia", "--mode", mode]
+                    cli.return_value = "vpn://one"
+                    self.assertEqual(self.rpc("export", json.dumps(args), key="alice"), {"amnezia": "vpn://one"})
+                    cli.assert_called_with("export", "alice", *args)
+            for invalid in ("vless://wrong", "vpn://key\n", {"amnezia": "vpn://one"}, None):
+                cli.return_value = invalid
+                with self.assertRaises(ValueError):
+                    self.rpc("export", json.dumps(args), key="alice")
+            cli.reset_mock()
+            for op, invalid_args in (("export", ["--tcp", "--file-app", "amnezia", "--mode", "both"]),
+                                     ("export", ["--file-app", "amnezia", "--mode", "az"]),
+                                     ("subscriptions", ["--app", "amnezia", "--access", "az"]),
+                                     ("subscriptions", ["--app", "incy", "--access", "both", "--tcp"]),
+                                     ("export", ["--tcp", "--file-app", "incy", "--mode", "az"])):
+                with self.assertRaises(ValueError):
+                    self.rpc(op, json.dumps(invalid_args), key="alice")
+            with self.assertRaises(PermissionError):
+                self.rpc("export", json.dumps(args), key="alice", actor=999)
+            cli.assert_not_called()
 
     def test_vless_changes_validate_before_cli(self):
         bad = (("renew", "-1"), ("renew", "36501"), ("renew", "1\n"), ("renew", ""),

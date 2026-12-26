@@ -1,6 +1,6 @@
 #!/bin/bash
 # Приёмка ask_yn: функция берётся из боевого install.sh, не переписывается.
-SRC="${1:?путь к install.sh}"
+SRC="$(dirname "${1:?путь к install.sh}")/overlay/bin/az_install_wizard.sh"
 fail=0
 chk() { if [ "$2" = "$3" ]; then echo "  ✔ $1"; else echo "  ✘ $1 — ждали [$3], получили [$2]"; fail=1; fi; }
 

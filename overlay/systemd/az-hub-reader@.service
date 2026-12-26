@@ -1,6 +1,6 @@
 # Managed by AZ Hub Telegram
 [Unit]
-ConditionPathExists=/opt/antizapret-awg/bot.env
+ConditionPathExists=/var/lib/az-hub/state/bot.env
 Description=AZ Hub registry and activity reader
 
 [Service]
@@ -11,13 +11,17 @@ StandardOutput=null
 StandardError=journal
 NoNewPrivileges=yes
 CapabilityBoundingSet=
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
 RestrictNamespaces=yes
-InaccessiblePaths=-/root/.ssh -/root/.gnupg -/etc/shadow -/etc/gshadow
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 ProtectKernelModules=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
 IPAddressDeny=any
 IPAddressAllow=localhost
 UMask=0077

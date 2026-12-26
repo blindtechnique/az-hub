@@ -1,4 +1,5 @@
 """Build published links and filter subscription contents. No file or service access."""
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -78,6 +79,18 @@ def app_link(c, user, data, app, scope="az"):
     base = p.advertised(c)["base"]
     if not base:
         return {}
+    if app == "incy":
+        # A VLESS-only INCY import uses exactly the published Happ group.
+        # Never hand out a suspended dual-mode URL as a single-mode grant.
+        path = mobile_path(c, user, f"app-happ-{scope}")
+        group = data.get("groups", {}).get(path, {})
+        modes = set(p.MODES if scope == "both" else (scope,))
+        if (not p.active(user) or user.get("device_binding") or path in data.get("_bindings", {})
+                or "happ" not in p.effective_page_policy(user)[0] or not modes.issubset(p.enabled_modes(user))
+                or group.get("target") != "happ" or group.get("scope") != scope
+                or {(s["mode"], s["uid"]) for s in group.get("profiles", [])} != {(m, user[m]) for m in modes}):
+            return {}
+        return {app: base + path}
     if app == "singbox":
         if scope != "az" or not c["port"]:
             return {}
@@ -99,7 +112,7 @@ def app_groups(c, data):
         data["ng_vpn"] = ng_vpn(c, {"vpn": ""})
     if "mobile" not in data:
         data["happ_vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), options.flags(c)["vpn"])
-    for user in c["users"].values():
+    for name, user in c["users"].items():
         if not p.active(user):
             continue
         for app in ("happ", "v2rayng"):
@@ -112,6 +125,8 @@ def app_groups(c, data):
                     continue
                 group = dict(target=app, scope=modes[0] if len(modes) == 1 else scope, expires=p.deadline(user),
                              profiles=[], **profile_options(user))
+                if app == "happ":
+                    group["client"] = name
                 if "quota" in user:
                     group["usage"] = usage(user["quota"])
                 for mode in modes:
@@ -172,8 +187,72 @@ def restrict_feeds(c, data):
             path = mobile_path(c, user, key)
             item = groups.get(path) or data.get(path)
             if item and item["target"].removesuffix("-tun") not in apps:
+                # The Amnezia key needs the Xray render parameters, never a public
+                # subscription endpoint. Keep them out of the routable groups.
+                if path in groups and item["target"] == "happ" and p.allow_amnezia(user):
+                    data.setdefault("_amnezia_groups", {})[path] = item
                 data.pop(path, None)
                 groups.pop(path, None)
+
+
+def _page_ref(user):
+    return hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _app_token(prefix, path, source, kind, mode):
+    return hashlib.sha256(encode([prefix, path, source, kind, mode])).hexdigest()
+
+
+def _page_grants(scope, modes):
+    if scope != "both":
+        return (scope,)
+    return ("both", *modes) if modes == p.MODES else modes
+
+
+def _issued_group(c, user, feed, path, grant):
+    source = mobile_path(c, user, "app-happ-" + grant)
+    group = feed["groups"][source]
+    page = feed["pages"][path]
+    if (group["target"] != "happ" or group["scope"] != grant or group["expires"] != page["expires"]
+            or source in feed.get("_bindings", {})):
+        return False
+    link = p.advertised(c)["base"] + source
+    listed = [entry for app, _, scope, url, files in page["combined"]
+              if app == "happ" and scope == grant and url == link for entry in files]
+    for mode in p.MODES if grant == "both" else (grant,):
+        for kind in p.inputs(c):
+            token = _app_token("app-download", path, source, kind, mode)
+            key = _app_token("amnezia-vpn", path, source, kind, mode)
+            if [kind, mode, token] not in listed or page["amneziaFiles"].get(token) != key:
+                return False
+            for target, native in ((token, False), (key, True)):
+                item = feed["downloads"]["/" + target]
+                if (item.get("amnezia", False) is not native or item["page"] != path
+                        or item["group"] != source or item["kind"] != kind or item["mode"] != mode):
+                    return False
+            spec = next((s for s in group["profiles"] if s["kind"] == kind and s["mode"] == mode), None)
+            if not spec or spec["uid"] != user[mode]:
+                return False
+    return True
+
+
+def issued_amnezia(c, name, user, feed, key_pages):
+    """Only the old alpha issued a key alongside each downloadable Happ profile."""
+    modes = p.enabled_modes(user)
+    paths = {scope: mobile_path(c, user, "page-" + scope) for scope in (*modes, "both")}
+    pages = feed.get("pages", {})
+    if not any(path in key_pages or pages.get(path, {}).get("amneziaFiles") for path in paths.values()):
+        return False
+    # A single profile-wide switch cannot represent a partially published set.
+    # Abort before switching releases rather than adding or dropping working URLs.
+    for scope, path in paths.items():
+        page = pages[path]
+        p.require(page["client"] == name and page["_ref"] == _page_ref(user) and page["_scope"] == scope
+                  and page["expires"] == p.deadline(user)
+                  and all(_issued_group(c, user, feed, path, grant) for grant in _page_grants(scope, modes)),
+                  "Не совпадают ранее выданные ссылки AmneziaVPN. Проверьте конфигурацию VLESS")
+    return True
 
 
 def connection_pages(c, feed):
@@ -185,13 +264,11 @@ def connection_pages(c, feed):
         if not p.active(user):
             continue
         apps, json_files = p.effective_page_policy(user)
+        amnezia = p.allow_amnezia(user)
         modes = p.enabled_modes(user)
         choices = []
         for kind in transports:
-            opts = dict(xhttp=kind != "tcp", tls=kind == "tls")
-            def links(**kw):
-                return published_links(c, user, feed, **opts, **kw)
-
+            links = partial(published_links, c, user, feed, xhttp=kind != "tcp", tls=kind == "tls")
             limited = links()
             for app in ("happ", "v2rayng", "singbox"):
                 if app in limited:
@@ -216,8 +293,7 @@ def connection_pages(c, feed):
             if modes == p.MODES and apps == list(p.PAGE_APPS) and (
                     not allowed or (scope == "both" and not any(row[2] == "both" for row in allowed))):
                 continue
-            page = dict(_scope=scope, _ref=hashlib.sha256(json.dumps(["vless", [user["az"], user["vpn"]]],
-                                                      separators=(",", ":")).encode()).hexdigest(),
+            page = dict(_scope=scope, _ref=_page_ref(user),
                         title=c.get("title") or urlsplit(c["base"]).hostname,
                         client=name, expires=p.deadline(user), choices=allowed)
             if "quota" in user:
@@ -226,21 +302,34 @@ def connection_pages(c, feed):
             pages[path] = page
             page["combined"] = []
             for app in ("happ", "v2rayng"):
-                for grant in (("both", "az", "vpn") if scope == "both" else (scope,)):
-                    if grant == "both" and modes != p.MODES:
-                        continue
+                for grant in _page_grants(scope, modes):
                     url = app_link(c, user, feed, app, grant).get(app)
-                    if not url:
-                        continue
                     source = mobile_path(c, user, f"app-{app}-{grant}")
+                    if not url and not (app == "happ" and amnezia):
+                        continue
+                    group = feed.get("groups", {}).get(source) or feed.get("_amnezia_groups", {}).get(source)
+                    if not group:
+                        continue
                     files = []
-                    for spec in (feed["groups"][source]["profiles"] if json_files else ()):
+                    for spec in group["profiles"]:
                         kind, mode = spec["kind"], spec["mode"]
-                        token = hashlib.sha256(encode(["app-download", path, source, kind, mode])).hexdigest()
-                        files.append([kind, mode, token])
-                        downloads["/" + token] = dict(page=path, group=source, kind=kind, mode=mode,
-                                                      filename=f"{mode}-{app}-{kind}-{name}.json")
-                    page["combined"].append([app, "all", grant, url, files])
+                        if mode not in modes or (scope != "both" and mode != scope):
+                            continue
+                        token = _app_token("app-download", path, source, kind, mode)
+                        if json_files and url:
+                            files.append([kind, mode, token])
+                            downloads["/" + token] = dict(page=path, group=source, kind=kind, mode=mode,
+                                                          filename=f"{mode}-{app}-{kind}-{name}.json")
+                        if app == "happ" and amnezia:
+                            key = _app_token("amnezia-vpn", path, source, kind, mode)
+                            if json_files and url:
+                                page.setdefault("amneziaFiles", {})[token] = key
+                            elif grant != "both":
+                                page.setdefault("amneziaKeys", []).append([kind, mode, key])
+                            downloads["/" + key] = dict(page=path, group=source, kind=kind, mode=mode,
+                                                        amnezia=True, filename=f"{mode}-amnezia-{kind}-{name}.vpn")
+                    if url:
+                        page["combined"].append([app, "all", grant, url, files])
             page["files"] = {}
             if not json_files:
                 continue
@@ -280,7 +369,7 @@ def mobile_feed(c, classic, feed):
         return
     templates["vpn"] = android_profile.happ_vpn(p.client(c, {"vpn": ""}, "vpn", []), flags["vpn"])
     feed["mobile"] = templates
-    for user in c["users"].values():
+    for name, user in c["users"].items():
         if "/" + user["token"] not in feed:
             continue
         for target in SUBSCRIPTIONS:
@@ -290,6 +379,7 @@ def mobile_feed(c, classic, feed):
             if key in user.get("transport", {}):
                 item["transport"] = user["transport"][key]
             if target == "happ":
+                item["client"] = name
                 feed[happ_az_path(c, user)] = dict(item, happ_fingerprint=user.get("happ_fingerprint", "firefox"))
                 item["vpn"] = user["vpn"]
                 # Old accounts and their URLs retain their original TLS settings.

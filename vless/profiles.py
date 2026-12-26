@@ -27,10 +27,21 @@ PAGE_APPS = ("happ", "v2rayng", "singbox")
 def page_policy(user):
     apps = user.get("page_apps", list(PAGE_APPS))
     files = user.get("page_json", True)
-    require(isinstance(apps, list) and apps and all(a in PAGE_APPS for a in apps)
+    require(type(user.get("page_amnezia", False)) is bool and isinstance(apps, list)
+            and (apps or (user.get("page_amnezia") and not files)) and all(a in PAGE_APPS for a in apps)
             and len(set(apps)) == len(apps) and type(files) is bool,
             "Проверьте разрешённые приложения и настройку JSON")
     return [a for a in PAGE_APPS if a in apps], files
+
+
+def page_amnezia(user):
+    """Happ and JSON also existed before VLESS could issue AmneziaVPN keys."""
+    page_policy(user)
+    return user.get("page_amnezia", False)
+
+
+def allow_amnezia(user):
+    return not user.get("device_binding") and page_amnezia(user)
 
 
 def effective_page_policy(user):
@@ -86,12 +97,31 @@ def transports(u):
     return defaults
 
 
-def titles(c, *, xhttp=False, tls=False):
-    name = c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
+def title_name(c):
+    return c.get("title") or urlsplit(c.get("base", "")).hostname or c["host"]
+
+
+def titles(c, *, xhttp=False, tls=False, client=""):
+    name = title_name(c)
 
     def fit(suffix):
         limit = 25 - len(suffix)
-        return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
+        if not client:
+            return (name if len(name) <= limit else name[:limit-1].rstrip() + "…") + suffix
+        # The complete Profile-Title must fit in 25 characters. Keep the end
+        # of long client names so similarly named devices remain distinguishable.
+        if suffix == " + VPN" and limit < len(name) + 3 + len(client) <= limit + 2:
+            suffix = "+VPN"
+            limit = 25 - len(suffix)
+        room = limit - len(" · ")
+        client_room = room - min(len(name), room // 2, 6)
+        label = client
+        if len(client) > client_room:
+            head = client_room // 2
+            label = client[:head] + "…" + client[-(client_room - head - 1):]
+        width = room - len(label)
+        server = name if len(name) <= width else name[:width-1].rstrip() + "…"
+        return f"{server} · {label}{suffix}"
 
     suffix = " · TLS" if tls else " · XHTTP" if xhttp else ""
     return dict(az=fit(suffix), both=fit(" + VPN" + suffix), vpn=fit(" · VPN" + suffix))

@@ -9,6 +9,7 @@ import time
 
 import az_console as ui
 import az_console_info as info
+import az_mtproxyl as proxy
 
 LABELS = {"awg2": "AmneziaWG 2.0", "awg31": "AmneziaWG 3.1", "vless": "VLESS",
           "page": "Страница подключения", "home": "Заглушка"}
@@ -60,6 +61,17 @@ def install(root, kind, existing_https):
         value = input("  Параметры через пробел · Enter для отмены › ").strip()
         if not value:
             return
+    if kind == "vless":
+        choice = ui.choose("Отзыв доступа VLESS", ["Штатная сборка", "Адресное отключение"],
+                           "Штатная сборка запрещает новые подключения. Открытые потоки могут остаться.\n"
+                           "Адресная завершает и потоки отозванного клиента. "
+                           "Это предварительная версия, для сборки нужны время и место в /tmp.")
+        if not choice:
+            return
+        if "--disconnect" in value.lower().split():
+            raise ValueError("Укажите только адрес и порты. Сборка выбирается отдельно.")
+        if choice == 2:
+            value += " --disconnect"
     print("  Проверяю параметры установки…", flush=True)
     plan = call(root, "plan", kind=kind, value=value)
     lines = [ui.clean(s) for s in plan["text"].splitlines()]
@@ -168,6 +180,114 @@ def metadata(root, filename):
     return data
 
 
+def portal_installed(root):
+    base = root / ui.BASE.relative_to("/")
+    unit = root / "etc/systemd/system/awg-bot.service"
+    if not ui.bot_installed(root):
+        return False
+    try:
+        lines = unit.read_text().splitlines()
+        return ("User=az-hub-bot" in lines and "Environment=AZ_HUB_BOT_ISOLATED=1" in lines
+                and all(p.is_file() and not p.is_symlink() for p in
+                        (base / "az_bot_clients.py", base / "bot/client_portal.py")))
+    except (OSError, UnicodeError):
+        return False
+
+
+def portal_policy(root, op="settings", revision=""):
+    if not portal_installed(root):
+        raise ValueError("Проверьте установку изолированного Telegram-бота.")
+    try:
+        import az_bot_clients
+        return az_bot_clients.console_settings(root, op, revision)
+    except ImportError:
+        raise ValueError("Обновите модули Telegram-бота.") from None
+    except PermissionError:
+        raise ValueError("Настройки или права изменились. Откройте клиентское меню заново.") from None
+
+
+def portal(root):
+    note = ""
+    while True:
+        policy = portal_policy(root)
+        enabled, intake = policy["enabled"], policy["intake"]
+        rows = ["Выключить клиентское меню" if enabled else "Включить клиентское меню"]
+        lines = [ui.paint("Включено" if enabled else "Выключено", "32" if enabled else "33"),
+                 "В /my клиент видит только свои подтверждённые карточки."]
+        if enabled:
+            lines.append("Первый доступ без приглашения · " + ("включён" if intake else "выключен"))
+            rows.append(("Закрыть" if intake else "Открыть") + " приём заявок на первый доступ")
+        if note:
+            lines.append(note)
+        pos = ui.choose("Клиентское меню", rows, "\n".join(lines))
+        if not pos:
+            return
+        if pos == 1:
+            op = "disable" if enabled else "enable"
+            changes = [("Приглашения отменятся. Подтверждённые привязки сохранятся." if enabled else
+                        "Приглашения выдаются в карточках клиентов в Telegram."),
+                       "Работающий бот ненадолго перезапустится для обновления команд. VPN продолжат работать."]
+            if not enabled and intake:
+                changes.append("Возобновится приём заявок без приглашения.")
+        else:
+            op = "intake-off" if intake else "intake-on"
+            changes = [("Новые заявки без приглашения будут закрыты." if intake else
+                        "Любой пользователь сможет запросить доступ в личном чате через /start."),
+                       "Решение принимает администратор. Заявки привязанных клиентов доступны отдельно."]
+        if not ui.approve(rows[pos-1] + "?", changes):
+            continue
+        portal_policy(root, op, policy["revision"])
+        note = "Настройки сохранены."
+        if pos == 1 and root == Path("/"):
+            try:
+                subprocess.run(["systemctl", "try-restart", "awg-bot.service"], timeout=35,
+                               check=True, capture_output=True)
+            except (OSError, subprocess.SubprocessError):
+                note += " Проверьте awg-bot.service и обновите команды перезапуском бота."
+
+
+def mtproxyl(root):
+    def request(operation, *args):
+        try:
+            return operation(root, *args)
+        except proxy.Refused as exc:
+            raise ValueError(ui.clean(exc)) from None
+        except ui.ERRORS:
+            raise ValueError("Проверьте доступ и состояние MTProxyL.") from None
+
+    current = request(proxy.status)
+    note = ""
+    while True:
+        rows = ["Обновить статус"]
+        if current["can_adopt"]:
+            rows.insert(0, "Подключить к AZ Hub")
+        elif current["state"] == "managed":
+            rows.insert(0, "Selfmask · заглушка AZ Hub")
+        lines = [ui.clean(line) for line in current["text"].splitlines()]
+        if note:
+            lines.append(note)
+        pos = ui.choose("MTProxyL", rows, "\n".join(lines))
+        if not pos:
+            return
+        note = ""
+        if pos == 1 and current["state"] == "managed":
+            import az_mt_selfmask
+            try:
+                request(az_mt_selfmask.console)
+            except ValueError as exc:
+                note = ui.paint(ui.message(exc), "31")
+        elif pos == 1 and current["can_adopt"]:
+            try:
+                preview, stamp = request(proxy.plan)
+                lines = [ui.clean(line) for line in preview["text"].splitlines()]
+                if ui.approve("Подключить MTProxyL к AZ Hub?", lines):
+                    current = request(proxy.adopt, stamp)
+                    continue
+            except ValueError as exc:
+                note = ui.paint(ui.message(exc), "31")
+        current = request(proxy.status)
+
+
 def inventory(root, units):
     choices = ui.protocols(root)
     entries = {}
@@ -183,12 +303,16 @@ def inventory(root, units):
             entries["awg"+(suffix or "2")] = title.split(" · ")[0].replace("AmneziaWG", "AWG")
     if "vless" in choices or "VLESS" in units:
         entries["vless"] = "VLESS"
+    if proxy.present(root):
+        entries["mtproxyl"] = "MTProxyL"
     page_config = metadata(root, "page.json")
     appearance = metadata(root, "appearance.json")
     if page_config.get("base"):
         entries["page"] = LABELS["page"]
     if appearance.get("site") or appearance.get("public"):
         entries["home"] = LABELS["home"]
+    if portal_installed(root):
+        entries["portal"] = "Клиентское меню"
     for name in units:
         if name not in entries.values():
             entries["unit:"+name] = name
@@ -260,6 +384,10 @@ def show(root):
                 style(root, home=True)
             elif op == "stock":
                 protocols.stock(root)
+            elif op == "portal":
+                portal(root)
+            elif op == "mtproxyl":
+                mtproxyl(root)
             elif op == "ovpn":
                 protocols.openvpn(root)
             elif op.startswith("awg"):

@@ -16,6 +16,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients
 import az_bot_presence
+import az_mtproxyl
+import az_paths
 
 # Validated JSON objects have operation-specific fields. Keep transport,
 # identity, ACL revisions and callback signatures typed independently.
@@ -24,6 +26,7 @@ Payload = dict[str, Any]
 
 MAX_REQUEST = 256
 MAX_REPLY = 1024 * 1024
+CODE = Path("opt/antizapret-awg")
 
 
 def unique_fields(pairs: list[tuple[str, Any]]) -> Payload:
@@ -38,7 +41,7 @@ def unique_fields(pairs: list[tuple[str, Any]]) -> Payload:
 def grant(root: Path, actor: int) -> list[int]:
     # Telegram identifies the actor to the frontend. Independently require active
     # membership in the root-managed ACL and invalidate plans across ACL rewrites.
-    path = root / "opt/antizapret-awg/bot.env"
+    path = az_paths.data(root / CODE) / "bot.env"
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r", encoding="utf-8") as stream:
         info = os.fstat(fd)
@@ -83,7 +86,8 @@ def fields(obj: Payload, names: str) -> Payload:
 
 
 def card_view(card: Payload) -> Payload:
-    out = fields(card, "id name description missing shared mode_access delete_at deleting temporary speed_warning")
+    out = fields(card, "id name description missing shared follows_card router_capable router_files "
+                       "mode_access delete_at deleting temporary speed_warning")
     out["public"] = bool(card.get("public"))
     out["names"] = list(card["names"])
     if card.get("missing_labels"):
@@ -99,6 +103,10 @@ def card_view(card: Payload) -> Payload:
     rule = card.get("access", {})
     out["access"] = fields(rule, "until paused")
     out["access"]["disabled_modes"] = [m for m in ("az", "vpn") if m in rule.get("disabled_modes", ())]
+    if "connections" in card:
+        matrix = card["connections"]
+        out["connections"] = dict(revision=matrix["revision"],
+                                  rows=[fields(row, "id label az vpn") for row in matrix["rows"]])
     out["budget"] = fields(card.get("budget", {}), "limit used exhausted slowed throttle period base_limit next_reset")
     for field in ("speed", "normal_speed"):
         if card.get(field):
@@ -106,6 +114,8 @@ def card_view(card: Payload) -> Payload:
     profiles, traffic = [], {}
     for row in card["profiles"]:
         view = fields(row, "name label service version device expires certificate_record limit_bytes exhausted wg_delivery")
+        if "disabled_modes" in row:
+            view["disabled_modes"] = [m for m in ("az", "vpn") if m in row["disabled_modes"]]
         if row.get("source") in ("wg/antizapret", "wg/vpn"):
             view["router_mode"] = "vpn" if row["source"] == "wg/vpn" else "az"
         if row.get("hwid") in ("bound", "waiting"):
@@ -133,7 +143,8 @@ def config(path: Path) -> Payload:
 def features(root: Path) -> Payload:
     """Report capabilities and public AWG hosts only, never raw configs or URLs."""
     etc = root / "etc"
-    base = root / az_clients.STORE.parent
+    base = root / CODE
+    state_dir = az_paths.data(base)
     page = config(etc / "az-hub/page.json")
     style = config(etc / "az-hub/appearance.json")
     folder = etc / "amnezia/amneziawg"
@@ -151,7 +162,7 @@ def features(root: Path) -> Payload:
                       **{slot: layer.get("AWG_ENDPOINT" + slot) for slot in ("2", "3", "31")}}
         endpoints = {k: v for k, v in candidates.items() if v and re.fullmatch(r"[a-zA-Z0-9._:\[\]-]{1,253}", v)}
     third = settings(folder / "obfuscation3.env")
-    delegated = base / ".bot-superadmins.json"
+    delegated = state_dir / ".bot-superadmins.json"
     roles = {}
     if delegated.is_file() and not delegated.is_symlink() and not delegated.stat().st_mode & 0o077:
         roles = config(delegated)
@@ -167,12 +178,15 @@ def features(root: Path) -> Payload:
     resumable = [int(m[1]) for path in (root/"var/backups/az-hub").glob(".resume-*.tar.gz")
                  if (m := re.fullmatch(r"\.resume-([0-9]{1,16})\.tar\.gz", path.name))
                  and not path.is_symlink() and path.is_file()]
-    return dict(inputs=inputs, endpoints=endpoints, update_pending=(base/".isolated-update-results.json").is_file(),
+    pending = (state_dir/".isolated-update-results.json").is_file() or az_paths.late_receipt(base, state_dir)
+    return dict(inputs=inputs, endpoints=endpoints, update_pending=pending,
                 selftest=(base/"awg-selftest.py").is_file(), resumable=resumable, bundle=(base/"components.pyz").is_file(), geo=(base/"az_geo.py").is_file(),
                 page=bool(page.get("enabled") and page.get("base")),
                 page_configured=(etc/"az-hub/page.json").is_file(),
                 existing_https=bool(page.get("base") or (etc/"az-subscription/base").is_file()),
                 home=bool(style.get("site") or style.get("public")),
+                mtproxyl=az_mtproxyl.present(root),
+                mtproxyl_managed=(root/az_mtproxyl.MARKER).is_file(),
                 standalone=(base/".vless-tools").is_file() and not (base/".layer-branch").exists() and not layer,
                 awg2=bool(layer and layer.get("LAYER2", "1")=="1"),
                 third_version=("3.1" if third.get("AWG_RandomTrailers")=="on" else "3.0")
@@ -190,21 +204,24 @@ def vless_profiles(root: Path) -> Payload:
     # Pure builders from the installed release. Do not run manage.py or expose state.
     profiles = online_module(root/"opt/antizapret-vless/current/profiles.py")
     state = config(root/"etc/antizapret-vless/state.json")
+    native_apps = (root/"opt/antizapret-vless/current/amnezia.py").is_file()
     def modes(user: Payload) -> list[str]:
         disabled = user.get("hub_access", {}).get("disabled_modes", [])
         return [mode for mode in ("az", "vpn") if mode not in disabled]
 
     return {name: dict(profiles.status(user), transport=profiles.transports(user),
                        custom=list(user.get("transport", {})), pages=bool(state.get("base")),
-                       page_policy=profiles.page_policy(user), hwid=bool(user.get("device_binding")),
+                       page_policy=profiles.page_policy(user), hwid=bool(user.get("device_binding")), native_apps=native_apps,
                        file_transports=list(profiles.inputs(state)), enabled_modes=modes(user),
-                       primary=profiles.primary(state), tcp=bool(state["port"]))
+                       primary=profiles.primary(state), tcp=bool(state["port"]),
+                       **({"page_amnezia": profiles.page_amnezia(user)}
+                          if native_apps and hasattr(profiles, "page_amnezia") else {}))
             for name, user in state["users"].items()}
 
 
 def versions(root: Path) -> dict[str, str]:
     import subprocess
-    base = root / az_clients.STORE.parent
+    base = root / CODE
     # No release checks or GitHub lookups in the privileged reader.
     from datetime import datetime, timezone
     marker = base / (".layer-rev" if (root/"etc/amnezia/amneziawg/services.env").is_file() else ".hub-rev")
@@ -235,7 +252,7 @@ def report(root: Path, key: str) -> dict[str, str]:
     if root != Path("/"):
         raise ValueError
     import awg_stats
-    sys.path.insert(0, str(root/az_clients.STORE.parent/"bot"))
+    sys.path.insert(0, str(root / CODE / "bot"))
     import message_format
     if not key:
         return dict(text=awg_stats.server_info(view=message_format, readonly=True))

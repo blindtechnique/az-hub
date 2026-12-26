@@ -15,6 +15,7 @@ import time
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients
+import az_connections
 import az_approval
 from az_bot_reader import Payload, fields, grant, serve_request, unique_fields
 
@@ -27,7 +28,8 @@ Handler = Callable[[Path, Payload, Any, Authorize | None, Path], Outcome]
 
 MAX_REQUEST = 512
 ARGUMENTS = {
-    "access": r"pause|resume|unlimited|retain|mode-(az|vpn)-(on|off)|\+?[0-9]{1,5}[mh]?|[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    "rq-apply": r"[1-9][0-9]{0,15}:",
+    "access": az_connections.MATRIX_ACTION + r"|pause|resume|unlimited|retain|mode-(az|vpn)-(on|off)|\+?[0-9]{1,5}[mh]?|[0-9]{4}-[0-9]{2}-[0-9]{2}",
     "budget": r"reset|block|period-(day|week|month|off)|slow-[1-9][0-9]{0,4}|\+?[0-9]{1,10}(?:[.,][0-9]{1,9})?",
     "speed": r"0|[1-9][0-9]{0,4}(?:/[1-9][0-9]{0,4})?",
 }
@@ -60,27 +62,16 @@ def preview(op: str, plan: Payload) -> Payload:
     out["access"] = fields(plan["access"], "until paused")
     out["access"]["disabled_modes"] = [m for m in ("az", "vpn") if m in plan["access"].get("disabled_modes", ())]
     out["warnings"] = list(plan["warnings"])
+    if plan.get("changes"):
+        out["changes"] = list(plan["changes"])
     return out
-
-
-def wake_limited(directory: Path) -> None:
-    # The access timer also starts the oneshot every 10s. Leave room in
-    # systemd's start window for that tick and independent CLI operations.
-    with (directory / "wake").open("a+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        now = time.monotonic()
-        stream.seek(0)
-        recent = [float(t) for t in stream.read().split() if now - float(t) < 11]
-        if len(recent) >= 3:
-            return
-        az_clients.access_module().wake()
-        stream.seek(0)
-        stream.truncate()
-        stream.write(" ".join(map(str, recent + [now])))
 
 
 def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
+    if request["op"] == "rq-apply":
+        import az_bot_decisions
+        return az_bot_decisions.change(root, actor, request, token, "limits", limits_request)
     return confirmed(root, "limits", actor, request, token, limits_request)
 
 
@@ -90,8 +81,7 @@ def limits_request(
     if not confirm:
         plan = az_clients.request(root, **request)
         return preview(request["op"], plan), plan["confirm"]
-    saved = az_clients.request(root, **request, confirm=confirm, authorize=authorize,
-                               wake=lambda: wake_limited(directory))
+    saved = az_clients.request(root, **request, confirm=confirm, authorize=authorize)
     if not saved.get("saved") or saved["id"] != request["key"]:
         raise ValueError
     return dict(saved=True, id=request["key"])
@@ -104,6 +94,9 @@ def confirmed(
     """The endpoint chooses the namespace and handler, never the caller."""
     epoch = grant(root, actor)
     directory = root / "run/az-hub" / namespace
+    # The existing home toggle is not a component installation.
+    guarded = namespace in az_approval.SCOPES and not (
+        namespace == "components" and request.get("action") == "home")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -132,8 +125,10 @@ def confirmed(
                 record["alternative"] = dict(request=dict(request, op=other),
                                              confirm=result[field], ticket=secrets.token_hex(32))
                 result[field] = record["alternative"]["ticket"]
-            if namespace in az_approval.SCOPES:
-                az_approval.prepare(root, record, result)
+            actionable = ((namespace != "update-plans" or result.get("actionable"))
+                          and (namespace != "base-plans" or result.get("available")))
+            if guarded and actionable:
+                az_approval.prepare(root, namespace, record, result)
             path.unlink(missing_ok=True)
             with path.open("x", encoding="utf-8") as output:
                 os.fchmod(output.fileno(), 0o600)
@@ -144,8 +139,8 @@ def confirmed(
         choice = record if record["request"] == request else record.get("alternative", {})
         if choice.get("request") != request or not secrets.compare_digest(choice["ticket"], token):
             raise ValueError
-        if namespace in az_approval.SCOPES:
-            az_approval.check(root, record)
+        if guarded:
+            az_approval.check(root, namespace, record)
         path.unlink()
 
         def authorize() -> None:
@@ -153,8 +148,8 @@ def confirmed(
                 raise PermissionError
             # A role write can wait for SQLite and a restore can rebuild its
             # plan. The owner may have changed the CLI policy in the meantime.
-            if namespace in az_approval.SCOPES:
-                az_approval.check(root, record)
+            if guarded:
+                az_approval.check(root, namespace, record)
 
         import az_audit
         name = request.get("op", request.get("action"))
@@ -173,6 +168,9 @@ def confirmed(
 # Arbitrary CLI exceptions can contain private paths or identifiers.
 VALIDATION = frozenset({
     "Режим уже изменён. Обновите карточку.",
+    "Карточка изменилась. Откройте подключения заново",
+    "Проверьте выбранные подключения и обновите карточку",
+    "Часть профилей недоступна. Проверьте их перед включением",
     "Проверьте дату", "Укажите сегодняшнюю или будущую дату UTC",
     "Введите от 1 до 36500 дней или дату ГГГГ-ММ-ДД", "Слишком большой срок",
     "Допустимая скорость от 1 до 10000 Мбит/с", "Введите скорость от 1 до 10000 Мбит/с",

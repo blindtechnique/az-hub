@@ -51,6 +51,7 @@ class ClientPresets(unittest.TestCase):
         with patch.object(bot, "primary_version", return_value="3.1"), \
                 patch.object(bot, "show", new_callable=AsyncMock) as show, \
                 patch.object(bot, "run", return_value=(0, "", "")) as run, \
+                patch.object(bot.bot, "edit_message_text", AsyncMock(), create=True) as edit, \
                 patch.object(bot, "send_awg_files", new_callable=AsyncMock) as send, \
                 patch.object(bot, "menu_header", return_value="menu"), patch.object(bot, "main_menu"):
             await bot.on_cb(cb, state)
@@ -67,6 +68,8 @@ class ClientPresets(unittest.TestCase):
                 cmd += ["--client-preset", preset]
             run.assert_called_once_with(cmd)
             send.assert_awaited_once_with(42, svc, "phone")
+            self.assertEqual([call.args[1:] for call in edit.await_args_list], [(42, 1), (42, 1)])
+            msg.answer.assert_awaited_once()
 
     def test_legacy_and_unknown_callbacks(self):
         async def check():
@@ -250,12 +253,12 @@ class ClientPresets(unittest.TestCase):
                         self.assertTrue(api["write_qr"](raw.decode(), str(image)))
                         self.assertEqual(scan(image), expected)
                 sent, originals = [], []
-                async def document(chat, path, **kwargs):
+                async def document(chat, path, *, raw=raw, originals=originals, **kwargs):
                     if str(path).endswith(".conf"):
                         self.assertEqual(Path(path).read_bytes(), raw)
                     elif str(path).endswith(".png"):
                         originals.append(scan(path))
-                async def photo(chat, path, **kwargs):
+                async def photo(chat, path, *, sent=sent, **kwargs):
                     sent.append(scan(path))
                 with patch.object(bot, "CLIENT_DIR", tmp), patch.object(bot, "EXPORT_PY", str(exporter)), \
                         patch.object(bot.profile_files, "FSInputFile", side_effect=lambda p, **kw: p), \

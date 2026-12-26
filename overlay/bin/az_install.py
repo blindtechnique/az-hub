@@ -1,5 +1,6 @@
 """Interactive AWG draft. az_install_plan validates and publishes the selected settings."""
 from collections.abc import Collection
+from functools import partial
 import re
 import subprocess
 import sys
@@ -162,7 +163,8 @@ def wizard(version: str, previous: str, installed: str, bot: str, vless: str, re
                                         "Укажите домен без схемы, пути и порта.", auto=True)
             else:
                 others = {state[k] for k in PORTS if k != key}
-                state[key] = edit_field(labels[key], old, lambda v: udp(v, others, reserved.split()),
+                valid = partial(udp, others=others, reserved=reserved.split())
+                state[key] = edit_field(labels[key], old, valid,
                                         "Нужен свободный UDP-порт от 1 до 65535 без повторов.", auto=True)
         except ui.Cancelled:
             continue

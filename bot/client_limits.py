@@ -208,6 +208,8 @@ async def menu(op, key, arg, card, *, state, input_state, call):
             rows.append([("Обнулить расход квоты", prefix + "reset")])
         return body, kb(rows + [back("hub:card:" + key)])
 
+    if arg.startswith(("matrix:", "mode-")):
+        raise ValueError("Откройте подключения заново.")
     if arg == "custom":
         await state.set_state(input_state)
         await state.update_data(access_input=key)

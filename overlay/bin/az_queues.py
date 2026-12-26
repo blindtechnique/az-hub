@@ -475,16 +475,18 @@ def healthy(card, targets, cache=None):
 
 def live_subset(card, group, interfaces, cache):
     """Keep the saved membership digest separate from verified live addresses."""
+    from az_registry_store import missing_refs
     registered = set(group["refs"])
     present = {row["ref"] for row in card["profiles"]}
+    missing = missing_refs(group, present)
     if (not present or not present <= registered or card.get("deleting")
             or len(present) != len(card["profiles"])
-            or len(registered - present) != card.get("missing", 0)):
+            or len(missing) != card.get("missing", 0)):
         raise ValueError("Состав карточки изменился")
     # Only reconciliation may maintain a partial binding. New speed requests
     # still require the complete card, including a match against every key.
     live = dict(card, missing=0)
-    partial = present != registered
+    partial = bool(missing)
     try:
         targets = selectors(live, interfaces, cache)
     except ERRORS:
@@ -532,7 +534,8 @@ def sync(groups, cards, interfaces, *, only=None, lease=None):
     errors = set()
     cache = {}
     import az_clients
-    active = {k for k, g in groups.items() if az_clients.needs_speed(g) and not g.get("deleting")}
+    active = {k for k, g in groups.items() if az_clients.needs_speed(g) and not g.get("deleting")
+              and (cards.get(k, {}).get("profiles") or az_clients.missing_refs(g, set()))}
     owned = {f.stem for f in (directory / "owned").glob("*.json")}
     if only is None and len(active) > 1:
         rows = [r for key in active for r in cards.get(key, {}).get("profiles", [])

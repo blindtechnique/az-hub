@@ -284,6 +284,20 @@ def healthy(c):
             and owner.get("inner") == run("ip", "netns", "exec", NS, "nft", "list", "table", "inet", "azvl"))
 
 
+def namespace_mount(action: str) -> None:
+    """Only ip itself publishes or detaches the named mount in the host namespace."""
+    require(action in ("add", "del"), "Неизвестная операция с пространством имён")
+    if os.environ.get("AZ_HUB_HOST_NETNS") != "1":
+        run("ip", "netns", action, NS)
+        return
+    # ReadOnlyPaths hides mounts made inside the network lifecycle service.
+    # Use fixed argv and no AZ Hub scripts in the short-lived host process.
+    run("/usr/bin/systemd-run", "--wait", "--collect", "--quiet",
+        "--property=DefaultDependencies=no", "--property=NoNewPrivileges=yes",
+        "--property=CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN",
+        "--property=RuntimeMaxSec=20", "--", "/usr/sbin/ip", "netns", action, NS)
+
+
 def down():
     if not OWNER.exists():
         return
@@ -291,7 +305,7 @@ def down():
     if dev:
         run("ip", "link", "del", DEV)
     if ns:
-        run("ip", "netns", "del", NS)
+        namespace_mount("del")
     if table:
         run("nft", "delete", "table", "inet", "azvl")
     if fence:
@@ -311,7 +325,7 @@ def up(c):
     with OWNER.open("x") as f:
         json.dump(owner, f)
     try:
-        run("ip", "netns", "add", NS)
+        namespace_mount("add")
         owner["inode"] = Path("/run/netns", NS).stat().st_ino
         save_owner(owner, "create-veth")
         # Create inside the owned namespace, tag before publishing the host end.

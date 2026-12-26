@@ -9,7 +9,7 @@ import hub_update
 
 DEFAULT_REMAINING = 10
 PERSONAL = {"expiry":"До остановки · 24 ч", "deletion":"До удаления · 24 ч",
-            "warning":"Остаток трафика", "quota":"Квота исчерпана"}
+            "warning":"Остаток трафика", "quota":"Квота исчерпана", "hwid":"Сброс HWID клиентом"}
 AUDIT = {"created":"Создание клиентов", "deleted":"Удаление клиентов", "ssh":"Вход по SSH"}
 SERVER = {"services":"Службы", "sync":"Сверка доступа", "boot":"Перезагрузка",
           "disk":"Заполнение диска", "cert":"Срок сертификатов", "kernel":"Модуль AWG",
@@ -66,7 +66,7 @@ def write_json(path, data):
 def configured_ids(root):
     # The detached process cannot observe the polling process's in-memory set.
     try:
-        text = (root / "bot.env").read_text()
+        text = (hub_update.state_dir(root) / "bot.env").read_text()
     except (OSError, UnicodeError):
         return None
     ids = re.findall(r"""(?m)^AWG_BOT_ADMINS=(['"]?)([0-9, ]+)\1$""", text)
@@ -76,6 +76,7 @@ def configured_ids(root):
 
 
 def alert_path(root, uid):
+    root = hub_update.state_dir(root)
     ids = configured_ids(root)
     if not ids or uid != ids[0]:
         return root / f".release-alerts-{uid}.json"
@@ -97,6 +98,7 @@ def read_json(path):
 
 def persist(root, owner, admins, actor, target, add):
     """The first configured ID is the owner. Keep the installer's fallback in sync."""
+    root = hub_update.state_dir(root)
     managers = hub_update.managers(root, owner, admins)
     if actor not in managers or actor == target or target == owner or not 0 < target < 2**52:
         raise ValueError("Недопустимый администратор")

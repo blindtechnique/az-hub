@@ -3,6 +3,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 import importlib.util
 import ipaddress
 import json
+import logging
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -16,7 +17,8 @@ Payload = dict[str, Any]
 OpenVPN = tuple[list[Payload], bool]
 
 
-PROBE_BUDGET = 0.65
+PROBE_BUDGET = 1.5
+OPENVPN_BUDGET = 0.65
 MAX_SESSIONS = 8
 
 
@@ -151,10 +153,21 @@ def probe(root: Path, profiles: list[Payload]) -> dict[str, Payload]:
         for row in profiles:
             if row["service"] == "vless":
                 queries[row["ref"]] = pool.submit(sources[1], row["name"])
-        done, _ = wait(queries.values(), timeout=PROBE_BUDGET)
+        # A VLESS profile queries two modes through separate transient units.
+        # Give all profiles ONE shared deadline. A slow OpenVPN socket alone
+        # must not extend the wait, even on a mixed card.
+        end = time.monotonic() + PROBE_BUDGET
+        _, pending = wait(queries.values(), timeout=min(OPENVPN_BUDGET, PROBE_BUDGET))
+        if "ovpn" in queries:
+            pending.discard(queries["ovpn"])
+        if pending:
+            wait(pending, timeout=max(0.0, end - time.monotonic()))
+        # OpenVPN may have finished while waiting for Xray.
+        done = {job for job in queries.values() if job.done()}
         if not done:
             return {}
         bound = check_bindings(root, profiles)
+        warned: set[str] = set()
         for row in profiles:
             ref = row["ref"]
             ovpn = row["service"] == "ovpn"
@@ -164,9 +177,15 @@ def probe(root: Path, profiles: list[Payload]) -> dict[str, Payload]:
             try:
                 raw = future.result()
                 results[ref] = openvpn_result(raw, row["name"]) if ovpn else vless_result(raw)
-            except Exception:
+            except (ImportError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
                 # One unavailable backend must not hide another protocol or the card.
                 continue
+            except Exception as exc:
+                # All OpenVPN profiles share one future. Never log the payload or client.
+                source = "OpenVPN" if ovpn else "VLESS"
+                if source not in warned:
+                    logging.getLogger(__name__).warning("Ошибка проверки активности %s (%s)", source, type(exc).__name__)
+                    warned.add(source)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return results

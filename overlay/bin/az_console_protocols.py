@@ -71,13 +71,24 @@ def fields(s, group):
                 result["disable-reality"] = "Отключить REALITY, оставить XHTTP TLS"
         return result
     if group == "feed":
-        return {"title": "Название подписки", "update-hours": "Интервал обновления, ч",
+        return {"title": "Название сервера", "update-hours": "Интервал обновления, ч",
                 "happ-az-flag": "Значок AntiZapret", "happ-vpn-flag": "Значок полного VPN"}
     if group == "defaults":
         return {"fingerprint":"uTLS", "happ-fingerprint":"uTLS Happ", "sniffing":"Sniffing"}
     return {"sid-days":"Автосмена Short ID, дней", "key-days":"Автосмена ключей, дней",
             "rotate-sid":"Сменить Short ID", "rotate-keys":"Заменить ключи REALITY",
             "retire":"Отключить прежние значения"}
+
+
+def subscription_hint(s):
+    titles = s.get("titles", {})
+    current = titles.get("current") or titles.get("az")
+    if not current:
+        return ""
+    text = "  Сейчас · " + ui.clean(current) + (" (авто)" if s.get("automatic_title") else "")
+    if titles.get("example"):
+        text += "\n  Пример в Happ и INCY · " + ui.clean(titles["example"])
+    return text
 
 
 def arguments(s, key, title):
@@ -93,7 +104,11 @@ def arguments(s, key, title):
         hint = "0 отключает вход" if key.endswith("port") and key != "subscription-port" else ""
         if key.endswith("days"):
             hint = "0 отключает автосмену"
-        if key.endswith("flag") or key == "title":
+        if key == "title":
+            if details := subscription_hint(s):
+                print(details)
+            hint = "до 25 символов, «-» для домена"
+        elif key.endswith("flag"):
             hint = "минус для сброса"
         value = input("  " + title + (" · " + hint if hint else "") + " · Enter для отмены › ").strip()
     if not value:
@@ -122,7 +137,8 @@ def vless(root):
         group = list(groups)[pos-1]
         rows = fields(s, group)
         flags = s["happ_flags"]
-        hint = {"inputs":overview(s), "feed":[s["titles"]["az"], s["titles"]["both"],
+        hint = {"inputs":overview(s), "feed":["Happ и INCY · " + s["titles"]["az"] + " · имя клиента",
+                     "v2rayNG с полным VPN · " + s["titles"]["both"],
                      "Значки · " + (flags.get("az") or "—") + " / " + (flags.get("vpn") or "—")],
                 "defaults":[f'uTLS · {s["fingerprint"]}   Happ · {s["happ_fingerprint"]}', "Sniffing · " + s["sniffing"]],
                 "keys":[f'Автосмена через каждые N дней · Short ID {s["sid_days"]}, ключи {s["key_days"]}',
@@ -147,10 +163,20 @@ def job(unit, command):
               "az-hub-awg-profile": "awg"}[unit]
     # The worker finishes even if the SSH session goes away.
     print("  Выполняется…", flush=True)
+    outputs = ["--pipe"] if action == "refresh" else ["--property=StandardOutput=null", "--property=StandardError=null"]
     proc = subprocess.run(["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--unit=" + unit,
-                           *az_job_limits.properties(action), "--property=StandardOutput=null",
-                           "--property=StandardError=null", *command],
+                           *az_job_limits.properties(action), *outputs, *command],
                           stdin=subprocess.DEVNULL, capture_output=True, env={"PATH": PATH})
+    if action == "refresh":
+        outcome = az_job_limits.list_outcome(proc.returncode, proc.stdout + proc.stderr)
+        if outcome.get("cached"):
+            return "Использована предыдущая копия antifilter.download. Проверьте источник позже."
+        if outcome.get("download_failed"):
+            raise ValueError("Не удалось подготовить полный набор списков. Пересборка не запускалась.")
+        if outcome.get("dns_rollback_failed"):
+            raise ValueError("Откат правил DNS не подтверждён. До повтора проверьте зоны в /etc/knot-resolver.")
+        if outcome.get("dns_failed"):
+            raise ValueError("Загрузка правил DNS не подтверждена. Проверьте файлы RPZ и журнал Knot Resolver.")
     if proc.returncode:
         raise ValueError("Операция не подтверждена. Проверьте службы и журнал " + unit + ".")
     return "Готово."
@@ -280,6 +306,8 @@ def base_summary(root):
 
 
 def stock(root):
+    import az_warp
+
     base = root/"root/antizapret"
     entries = {**LISTS, "info":"Параметры AntiZapret"}
     script = base/"doall.sh"
@@ -287,7 +315,17 @@ def stock(root):
         entries["refresh"] = "Обновить списки"
     note = ""
     while True:
-        action = select("AntiZapret", entries, warp_modes(base_settings(root))+"\n"+note)
+        options = entries.copy()
+        info = az_warp.status(root)
+        current = info.get("reconnect")
+        hint = warp_modes(base_settings(root))
+        if info.get("protected"):
+            hint += "\nЗащита загрузки списков включена."
+        elif info:
+            hint += "\nДля защиты списков проверьте план обновления AntiZapret."
+        if current in ("y", "n"):
+            options["warp"] = "Переподключение WARP при пересборке · " + ("вкл." if current == "y" else "выкл.")
+        action = select("AntiZapret", options, hint+"\n"+note)
         if not action:
             return
         note = ""
@@ -295,7 +333,21 @@ def stock(root):
             note = edit_list(root,action)
         elif action == "info":
             ui.choose("Параметры AntiZapret", [], base_summary(root))
-        elif ui.approve("Обновить списки", ["Штатный doall.sh скачает списки и применит правила."]):
+        elif action == "warp" and current in ("y", "n"):
+            import az_audit
+            value, verb = ("n", "Выключить") if current == "y" else ("y", "Включить")
+            stamp = az_warp.plan(root, value)
+            effect = ("Все туннели WARP переподключатся. Возможен короткий перерыв связи." if value == "y"
+                      else "Туннели WARP останутся подключёнными.")
+            if ui.approve(verb + " переподключение WARP", [
+                    "Действует со следующей пересборки, в том числе ночной.", effect,
+                    "Сейчас соединения не изменятся."]):
+                with az_audit.console(root, "warp-reconnect"):
+                    az_warp.apply(root, value, stamp, lambda: None)
+                note = "Настройка сохранена. Текущие подключения не изменились."
+        elif action == "refresh" and ui.approve("Обновить списки", [
+                "Штатный doall.sh скачает списки и применит правила.",
+                *(["WARP переподключится. Возможен короткий перерыв связи."] if current == "y" else [])]):
             note = job("az-doall", ["/usr/bin/flock","-n","/run/az-hub-components.lock",
                                     "/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
                                     "--refresh-lists"])
@@ -317,6 +369,14 @@ def list_value(key, text):
 
 
 def edit_list(root, key):
+    while True:
+        result = _list_action(root, key)
+        if result is not None:
+            return result
+
+
+def _list_action(root, key):
+    """Reload the list before reopening its menu after a preview or cancellation."""
     if key not in LISTS:
         raise ValueError("Список недоступен.")
     directory = root / "root/antizapret/config"
@@ -339,7 +399,7 @@ def edit_list(root, key):
                 options[-10] = "Предыдущие"
             step = select(path.name, options, "\n".join(ui.clean(v.rstrip()) for v in lines[page:page+10]) or "Пусто")
             if not step:
-                return ""
+                return None
             page += step
     if pos == 4:
         if not raw:
@@ -349,7 +409,7 @@ def edit_list(root, key):
     else:
         value = input("  Одна запись · Enter для отмены › ").strip()
         if not value:
-            return ""
+            return None
         if pos == 1:
             value = list_value(key, value)
             if any(s.strip() == value for s in lines):
@@ -363,7 +423,7 @@ def edit_list(root, key):
         if key == "include-warp-hosts" and pos == 1 and value == ".":
             change = "Направлять все домены через WARP, кроме исключений?"
     if not ui.approve(path.name, [change, "Для применения отдельно выберите «Обновить списки»."]):
-        return ""
+        return None
     # Cooperate with the bot without creating a lockfile in AntiZapret.
     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
     try:

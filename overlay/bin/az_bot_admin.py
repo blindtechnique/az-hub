@@ -16,6 +16,7 @@ from az_bot_components import BASE, manager, require
 from az_bot_limits import Authorize, Outcome, confirmed, grant
 from az_bot_reader import Payload, serve_request, unique_fields
 import az_clients
+import az_paths
 import az_schedule
 import hub_update
 import notify_sources as sources
@@ -35,7 +36,19 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
     require(type(data) is dict and data.keys() == {"actor", "op", "value", "token"})
     uid, op, value, token = (data[k] for k in ("actor", "op", "value", "token"))
     require(valid_id(uid) and type(op) is str and type(token) is str)
-    if op in ACTIONS:
+    if op.startswith("tg-help-"):
+        import az_bot_support
+        require(not token)
+        az_bot_support.validate(op[8:], value)
+    elif op.startswith("tg-rq-"):
+        import az_bot_requests
+        require(not token)
+        az_bot_requests.validate(op[6:], value)
+    elif op.startswith("tg-"):
+        import az_bot_clients
+        require(not token)
+        az_bot_clients.validate(op[3:], value)
+    elif op in ACTIONS:
         require(valid_id(value) and (not token or re.fullmatch("[0-9a-f]{64}", token)))
     else:
         require(not token)
@@ -58,7 +71,7 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
 
 
 def roster(root: Path) -> Payload:
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     ids = store.configured_ids(base)
     require(ids and len(ids) == len(set(ids)) and all(valid_id(x) for x in ids))
     grant(root, ids[0])
@@ -85,7 +98,7 @@ def generation(base: Path) -> list[list[int] | None]:
 
 
 def roles(root: Path, tasks: az_schedule.Schedules, actor: int, op: str, target: int, ticket: str) -> Payload:
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     manager(root, actor)
 
     def commit(root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
@@ -139,6 +152,10 @@ def scan(root: Path, tasks: az_schedule.Schedules, uid: int, op: str) -> Payload
     if op == "clients":
         cards = az_clients.request(root, "list")["clients"]
         pending = sources.pending_cards(tasks, cards, current["admins"], now)
+        with tasks.connect() as db:
+            pending += [(r["uid"], "hwid", r["card"], r["stamp"]) for r in db.execute(
+                "SELECT uid,card,stamp FROM notice_queue WHERE kind='hwid' ORDER BY created")
+                        if r["uid"] in current["admins"]]
     else:
         recipients = set(current["managers"])
         if root == Path("/"):
@@ -152,7 +169,7 @@ def scan(root: Path, tasks: az_schedule.Schedules, uid: int, op: str) -> Payload
                                       "Если база уже была установлена, она продолжает использоваться.")
                 az_geo.write(az_geo.DATA/"alerted", incident)
         rows = sources.server_events(tasks, uid, now, recipients, root=root)
-        pending = [(r["uid"], r["kind"], "", r["stamp"]) for r in rows[:30]]
+        pending = [(r["uid"], r["kind"], "", r["stamp"]) for r in rows if r["kind"] != "hwid"][:30]
     # Queue entries carry no names, addresses or bodies before the last rights check.
     epochs = {}
     batch = []
@@ -169,13 +186,14 @@ def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -
     kind, key, stamp, expected = value
     require(epoch(root, uid, kind) == expected)
     minimum = None
-    queued = kind not in store.PERSONAL
+    queued = kind not in store.PERSONAL or kind == "hwid"
     if queued:
         with tasks.connect() as db:
             row = db.execute("SELECT body,card FROM notice_queue WHERE uid=? AND kind=? AND stamp=?",
                              (uid, kind, stamp)).fetchone()
             if not row:
                 return {}
+            require(kind != "hwid" or row["card"] == key)
             body, key = row
             require(not key or re.fullmatch("[0-9a-f]{20}", key))
     else:
@@ -194,13 +212,22 @@ def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -
 
 def respond(root: Path, raw: bytes) -> Payload:
     uid, op, value, token = decode(raw)
+    if op.startswith("tg-help-"):
+        import az_bot_support
+        return az_bot_support.respond(root, uid, op[8:], value, roster)
+    if op.startswith("tg-rq-"):
+        import az_bot_requests
+        return az_bot_requests.respond(root, uid, op[6:], value)
+    if op.startswith("tg-"):
+        import az_bot_clients
+        return az_bot_clients.respond(root, uid, op[3:], value)
     import az_audit
     tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
     if op == "history":
         access = manager(root, uid)
-        data = az_audit.page(root, value)
+        history = az_audit.page(root, value)
         require(manager(root, uid) == access)
-        return data
+        return dict(history)
     if op in ACTIONS:
         return roles(root, tasks, uid, op, value, token)
     if op == "take":

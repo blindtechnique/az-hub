@@ -5,6 +5,7 @@ import base64
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,6 +19,9 @@ VL_PAGES = {"az": "AntiZapret", "both": "AntiZapret + полный VPN", "vpn": 
 
 
 VL_APPS = {"happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box"}
+JSON_BIT = 8
+AMNEZIA_BIT = 16
+SUBSCRIPTION_APPS = {**VL_APPS, "incy": "INCY"}
 FILE_APPS = {**VL_APPS, "v2rayng-tun": "v2rayNG · TUN Xray"}
 TRANSPORTS = {"tcp": ("TCP REALITY", "--tcp"), "xhttp": ("XHTTP REALITY", "--xhttp"),
               "tls": ("XHTTP TLS", "--xhttp-tls")}
@@ -44,9 +48,18 @@ XHTTP_ACTIONS = {"xhttp", *VL_XHTTP_LINKS, *VL_XHTTP_FILES}
 
 
 def handles(op):
-    return (op in TCP_ACTIONS or op in XHTTP_ACTIONS or op in {"appfull", "download", "separate"}
+    return (op in TCP_ACTIONS or op in XHTTP_ACTIONS or op in {"appfull", "download", "separate", "amnezia"}
             or op.startswith("app-")
             or (op.startswith("tls-") and op[4:] in XHTTP_ACTIONS))
+
+
+def native_access(info):
+    """INCY uses Happ. On legacy servers only, a static key needs both Happ and JSON."""
+    apps, files = info.get("page_policy", ([], False))
+    available = (info.get("native_apps") and info.get("hwid") is False
+                 and not any(info.get(k) for k in ("paused", "expired", "exhausted")))
+    key = info.get("page_amnezia", "happ" in apps and files) is True
+    return bool(available and "happ" in apps and info.get("pages")), bool(available and key and info.get("file_transports"))
 
 
 def qr_png(value):
@@ -69,6 +82,9 @@ async def send_link(message, field, label, value, *, png=None):
     text = f"{html.escape(label)}\n<code>{html.escape(value)}</code>"
     if field == "page":
         text = f"{html.escape(label)}\n{html.escape(value)}"
+    if field == "incy":
+        text += ("\n\nДобавьте подписку в INCY из буфера обмена. Здесь только VLESS."
+                 " Для общей подписки с AWG откройте страницу подключения клиента.")
     if field == "singbox":
         url = parse_qs(urlsplit(value).query)["url"][0]
         text = f"{html.escape(label)}\n<code>{html.escape(url)}</code>\n\nОтсканируйте QR-код или добавьте подписку по ссылке."
@@ -91,6 +107,22 @@ async def send_document(message, filename, profile, caption):
         await message.answer_document(FSInputFile(str(path)), caption=caption, protect_content=False)
 
 
+async def send_amnezia(message, name, kind, mode, result):
+    # The isolated delivery service wraps the CLI string in its authenticated payload.
+    uri = result.get("amnezia") if isinstance(result, dict) else result
+    if not isinstance(uri, str) or not re.fullmatch(r"vpn://[A-Za-z0-9_-]+={0,2}", uri):
+        raise ValueError("Ключ AmneziaVPN недоступен.")
+    label = f"{name} · AmneziaVPN · {TRANSPORTS[kind][0]} · {VL_PAGES[mode]}"
+    note = "Скопируйте ключ целиком в AmneziaVPN. Для обновления получите новый ключ."
+    text = f"{html.escape(label)}\n<code>{uri}</code>\n\n{note}"
+    if len(text) <= 4096:
+        return await message.answer(text, parse_mode="HTML", disable_web_page_preview=True, protect_content=False)
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td, f"{mode}-amnezia-{kind}-{name}.txt")
+        path.write_text(uri, encoding="ascii")
+        await message.answer_document(FSInputFile(str(path)), caption=f"{label}\n{note}", protect_content=False)
+
+
 async def finish_delivery(message, home):
     try:
         await message.delete()
@@ -109,36 +141,91 @@ class Downloads:
         self.show = show
         self.home = home
 
-    async def policy(self, c, op, name, info):
+    async def policy(self, c, op, name, info, *, target=None):
+        nav = back(target or "vl:user:" + name)
         apps, files = info["page_policy"]
-        current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) + (8 if files else 0)
+        labels = dict(VL_APPS)
+        recommended = info.get("native_apps") and info.get("hwid") is False
+        separate = "page_amnezia" in info
+        can_select_key = separate and recommended
+        if recommended:
+            labels["happ"] = "Happ и INCY"
+
+        def amnezia_status(mask):
+            if not info.get("native_apps"):
+                return ""
+            if info.get("hwid"):
+                return "\nAmneziaVPN недоступен при привязке HWID."
+            if separate:
+                return "\nКлюч AmneziaVPN выдаётся отдельно от подписок и JSON." if mask & AMNEZIA_BIT else ""
+            missing = [label for bit, label in ((1, "Happ"), (JSON_BIT, "«Скачивание JSON»")) if not mask & bit]
+            if missing:
+                return "\nAmneziaVPN скрыт. Чтобы выдать ключ, включите " + " и ".join(missing) + "."
+            return "\nAmneziaVPN · разрешён импорт по ключу."
+
+        def selected_labels(mask):
+            names = [labels[a] for i, a in enumerate(VL_APPS) if mask & (1 << i)]
+            if can_select_key and mask & AMNEZIA_BIT:
+                names.append("AmneziaVPN")
+            return ", ".join(names) or "нет"
+
+        current = sum(1 << i for i, app in enumerate(VL_APPS) if app in apps) | (JSON_BIT if files else 0)
+        if info.get("page_amnezia") is True:
+            current |= AMNEZIA_BIT
+        # Old keyboards cannot express an independent key permission. Require a fresh
+        # preview after an upgrade or HWID change, even if the lower bits still match.
+        original = current
+        if separate:
+            original |= 32 if can_select_key else 64
         mask = current
         if op != "policy":
-            action, original, draft = op.split("-")
+            _, revision, draft = op.split("-")
             mask = int(draft)
-            if int(original) != current or not 0 <= mask < 16:
-                return await self.show(c, "Настройки изменились. Откройте их заново.", kb([back("vl:user:" + name)]))
-            if action == "savepolicy" and mask & 7:
-                selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
-                value = ",".join(selected) + (":on" if mask & 8 else ":off")
-                nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
-                text = (heading("📱", "Применить настройки выдачи?", name)
-                        + "\n\nПриложения · " + ", ".join(VL_APPS[a] for a in selected)
-                        + "\nСкачивание JSON: " + ("разрешено" if mask & 8 else "запрещено")
-                        + "\nПрежние ссылки на исключённые форматы перестанут работать.")
-                return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], back("vl:user:" + name)]))
+            if (int(revision) != original or not 0 <= mask < 32
+                    or (not can_select_key and (mask ^ current) & AMNEZIA_BIT)):
+                return await self.show(c, "Настройки изменились. Откройте их заново.", kb([nav]))
+        selected = [a for i, a in enumerate(VL_APPS) if mask & (1 << i)]
+        warning = ""
+        if not selected:
+            if not (can_select_key and mask & AMNEZIA_BIT):
+                warning = "Выберите хотя бы одно приложение."
+            elif mask & JSON_BIT:
+                warning = "Снимите отметку «Скачивание JSON» или выберите приложение для JSON."
+        if op.startswith("savepolicy-") and not warning and current != mask:
+            value = ",".join(selected) + (":on" if mask & JSON_BIT else ":off")
+            if separate:
+                value += ":amnezia=" + ("on" if mask & AMNEZIA_BIT else "off")
+            nonce = await self.call("prepare", "page-policy", name, str(c.from_user.id), value)
+            text = (heading("📱", "Применить настройки выдачи?", name)
+                    + "\n\nПриложения · " + selected_labels(mask)
+                    + "\nСкачивание JSON: " + ("разрешено" if mask & JSON_BIT else "запрещено")
+                    + amnezia_status(mask)
+                    + "\nИзменения затронут все действующие страницы этого профиля и /my."
+                    + "\nПрежние ссылки на исключённые форматы перестанут работать.")
+            return await self.show(c, text, kb([[("Применить", "vl:confirm:" + nonce)], nav]))
         rows = []
-        for i, label in enumerate([*VL_APPS.values(), "Скачивание JSON"]):
-            bit = 1 << i
-            rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{current}-{mask ^ bit}:{name}")])
-        text = heading("📱", "Приложения и JSON", name) + "\n\nВыберите приложения, доступные по ссылке клиента."
+        choices = {1 << i: label for i, label in enumerate(labels.values())}
+        if can_select_key:
+            choices[AMNEZIA_BIT] = "AmneziaVPN"
+        choices[JSON_BIT] = "Скачивание JSON"
+        for bit, label in choices.items():
+            rows.append([(("✅ " if mask & bit else "▫️ ") + label, f"vl:policy-{original}-{mask ^ bit}:{name}")])
+        text = (heading("📱", "VLESS · Приложения и JSON", name)
+                + "\n\nСохранено · " + selected_labels(current)
+                + "\nСкачивание JSON · " + ("разрешено" if files else "запрещено"))
+        text += "\nОграничения действуют на странице и в /my."
+        if recommended and mask != 1:
+            rows.insert(0, [("Рекомендуемые · Happ и INCY", f"vl:policy-{original}-1:{name}")])
+            text += "\nНабор «Рекомендуемые» снимет остальные отметки, включая скачивание."
         if info.get("hwid"):
             text += "\nПривязка HWID допускает только Happ и закрывает скачивание JSON."
-        if not mask & 7:
-            text += "\nВыберите хотя бы одно приложение."
+        text += amnezia_status(mask)
+        if warning:
+            text += "\n" + warning
         elif current != mask:
-            rows.append([("Сохранить", f"vl:savepolicy-{current}-{mask}:{name}")])
-        return await self.show(c, text, kb(rows + [back("vl:user:" + name)]))
+            text += "\nГалочками отмечен новый выбор. После сохранения потребуется подтверждение."
+            rows.append([("Сохранить", f"vl:savepolicy-{original}-{mask}:{name}")])
+        return await self.show(c, text, kb(rows + [nav]))
 
     async def admin_files(self, c, op, name, info):
         parts = op.split(".")
@@ -181,7 +268,13 @@ class Downloads:
             hint = "\n⏸ Файл можно скачать. Подключение выключено на сервере." if len(modes) < 2 else ""
             return await self.show(c, TRANSPORTS[kind][0] + " · " + name + hint, kb(rows + [back("vl:files:" + name)]))
         _, _, app, mode = parts
+        if app == "amnezia" and (not native_access(info)[1] or mode not in modes):
+            return await self.show(c, "Ключ AmneziaVPN недоступен. Проверьте права и режим доступа.",
+                                   kb([back("vl:download:" + name)]))
         profile = await self.call("export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
+        if app == "amnezia":
+            await send_amnezia(c.message, name, kind, mode, profile)
+            return await finish_delivery(c.message, self.home)
         await send_document(c.message, f"{mode}-{app}-{kind}-{name}.json", profile,
                             f"{name} · {FILE_APPS[app]} · {TRANSPORTS[kind][0]} · {VL_PAGES[mode]}")
         return await finish_delivery(c.message, self.home)
@@ -197,7 +290,13 @@ class Downloads:
         links = await self.call("subscriptions", name, "--app", app, "--access", scope)
         if not links.get(app):
             return False
-        await send_result(message, app, f"{name} · {VL_APPS[app]} · {VL_PAGES[scope]}", links)
+        if app == "incy":
+            # A bare VLESS URI loses the subscription's routing and DNS policy.
+            value = links[app]
+            parsed = urlsplit(value) if isinstance(value, str) and value.isprintable() else None
+            if not parsed or parsed.scheme != "https" or not parsed.hostname:
+                return False
+        await send_result(message, app, f"{name} · {SUBSCRIPTION_APPS[app]} · {VL_PAGES[scope]}", links)
         return True
 
     async def default(self, message, name):
@@ -255,6 +354,15 @@ class Downloads:
         modes = info.get("enabled_modes", ["az", "vpn"])
         if info.get("hwid"):
             apps = [app for app in apps if app == "happ"]
+        incy, amnezia = native_access(info)
+        if incy:
+            apps = [*apps, "incy"]
+        if op == "amnezia":
+            rows = [[(TRANSPORTS[k][0] + " · " + VL_PAGES[mode], f"vl:files.{k}.amnezia.{mode}:{name}")]
+                    for k in info.get("file_transports", ()) for mode in modes if amnezia]
+            hint = ("Выберите транспорт и режим. Ключ импортируется один раз и не обновляется автоматически."
+                    if rows else "Ключ недоступен. Проверьте права и режим доступа.")
+            return await self.show(c, f"AmneziaVPN · {name}\n{hint}", kb(rows + [back("vl:download:" + name)]))
         if op.startswith("tls-") and op[4:] in XHTTP_ACTIONS:
             return await self.xhttp(c, op[4:], name, tls=True)
         if op in XHTTP_ACTIONS:
@@ -263,14 +371,15 @@ class Downloads:
         if not info.get("tcp", True) and op in TCP_ACTIONS:
             return await self.show(c, "TCP Reality выключен. Откройте список доступных конфигов.", nav)
         if op == "appfull":
-            rows = [[(f"{VL_APPS[app]} · {VL_PAGES[scope]}", f"vl:app-{app}-{scope}:{name}")]
-                    for scope in ("both", "vpn") for app in ("happ", "v2rayng") if app in apps
+            rows = [[(f"{SUBSCRIPTION_APPS[app]} · {VL_PAGES[scope]}", f"vl:app-{app}-{scope}:{name}")]
+                    for scope in ("both", "vpn") for app in ("happ", "v2rayng", "incy") if app in apps
                     and "vpn" in modes and (scope == "vpn" or "az" in modes)]
             return await self.show(c, f"Полный VPN · {name}\nВыберите приложение и доступ.",
                               kb(rows + [back("vl:download:" + name)]))
         if op.startswith("app-"):
             app, _, scope = op[4:].partition("-")
-            if app not in VL_APPS or scope not in VL_PAGES or (app == "singbox" and scope != "az"):
+            if (app not in SUBSCRIPTION_APPS or scope not in VL_PAGES or (app == "singbox" and scope != "az")
+                    or app == "incy" and (not incy or not (scope in modes or scope == "both" and len(modes) == 2))):
                 return await self.show(c, "Выберите приложение заново.", nav)
             if not await self.app_link(c.message, name, app, scope):
                 return await self.show(c, "Подписка недоступна. Проверьте HTTPS и включённые входы.", nav)
@@ -289,10 +398,12 @@ class Downloads:
             if op == "download" and (info.get("file_transports") or (settings.get("app_subscriptions") and settings.get("base"))):
                 scope = "az" if "az" in modes else "vpn"
                 rows = [[(label + " · " + VL_PAGES[scope], f"vl:app-{app}-{scope}:{name}")]
-                        for app, label in VL_APPS.items() if modes and settings.get("base") and settings.get("app_subscriptions")
+                        for app, label in SUBSCRIPTION_APPS.items() if modes and settings.get("base") and settings.get("app_subscriptions")
                         and app in apps and (app != "singbox" or scope == "az" and settings.get("port"))]
                 if rows and len(modes) == 2 and ("happ" in apps or "v2rayng" in apps):
                     rows.append([("С полным VPN", "vl:appfull:" + name)])
+                if amnezia and modes:
+                    rows.append([("AmneziaVPN · ключ", "vl:amnezia:" + name)])
                 if info.get("file_transports"):
                     rows.append([("Все конфиги", "vl:files:" + name)])
                 elif len(apps) == len(VL_APPS):

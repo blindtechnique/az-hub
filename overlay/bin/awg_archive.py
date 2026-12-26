@@ -4,6 +4,7 @@ Only import trusted local backups. They can contain privileged service hooks.
 Telegram imports additionally require a signature from this installation.
 """
 import argparse
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -19,6 +20,7 @@ import tarfile
 import tempfile
 import time
 
+import az_paths
 from awg_state import atomic, protect, remove_exports, remove_peer, set_expiry
 
 PROJECT = "AntiZapret-AWG"
@@ -275,6 +277,7 @@ def include_legacy_bot(state, unit):
 
 
 def snapshot(folder, etc, dest, *, hub_only=False, include=None):
+    dest = az_paths.data(dest)
     config = folder / "amneziawg"
     state = folder / STATE
     for path in (config, state, folder / CLIENTS):
@@ -442,13 +445,13 @@ def pubkey(text):
 def exports(root, dest, mode="--check-tree"):
     if not any(root.glob("*/*-am.conf")):
         return
-    python = dest / "venv/bin/python"
+    python = az_paths.code(dest) / "venv/bin/python"
     cmd = [python if python.is_file() else sys.executable, Path(__file__).with_name("awg-export.py"),
            mode, root]
     subprocess.run(cmd, check=True)
 
 
-def clients(folder, services):
+def clients(folder, services, *, expired=None):
     """Validate saved keys and remove expired access before restarting any service."""
     config, exports = folder / "amneziawg", folder / CLIENTS
     ledger = folder / STATE / "expiry.tsv"
@@ -483,16 +486,21 @@ def clients(folder, services):
             require(key and key not in matched, f"Повтор или ошибка ключа {path.name}")
             matched.add(key)
             checked.add((name, svc))
-            if deadlines.get((name, svc), float("inf")) <= time.time():
+            due = deadlines.get((name, svc), float("inf")) <= time.time()
+            if not due or expired is not None:
+                require(key in peers and field(data, "PublicKey") == public and
+                        field(data, "PresharedKey") == field(peers[key], "PresharedKey") and
+                        field(data, "Address") == field(peers[key], "AllowedIPs"),
+                        f"Ключи {path.name} не соответствуют серверу. Проверьте исходную копию.")
+            if due:
+                # The hub may need a receipt for a public card even if the
+                # client's deadline passed after the archive was created.
+                if expired is not None:
+                    expired[svc, key] = deadlines[name, svc]
                 remove_peer(server, key)
                 set_expiry(ledger, name, svc, "")
                 remove_exports(path.parent / (svc + "-" + name))
                 log(f"Истёк срок {svc}/{name}, доступ исключён из восстановления")
-                continue
-            require(key in peers and field(data, "PublicKey") == public and
-                    field(data, "PresharedKey") == field(peers[key], "PresharedKey") and
-                    field(data, "Address") == field(peers[key], "AllowedIPs"),
-                    f"Ключи {path.name} не соответствуют серверу. Проверьте исходную копию.")
         require(not (peers.keys() - matched), f"{iface}: в архиве не хватает клиентских ключей")
     require(deadlines.keys() <= checked, "Нет клиента для записи expiry.tsv")
     return ledger.exists() and bool(ledger.read_text().strip())
@@ -613,13 +621,14 @@ def saved_endpoints(folder, dest, plan, slots, args):
             import client_endpoints as endpoints
             checked = endpoints.validate(host)
             require(checked, "Задайте конкретный адрес")
-            endpoints.rewrite_clients(different, dest, None, lambda _, path, data: atomic(path, data) if data is not None else path.unlink(missing_ok=True),
-                                      lambda data: endpoints.change_endpoint(data, host=checked, port=port))
+            endpoints.rewrite_clients(different, az_paths.code(dest), None, lambda _, path, data: atomic(path, data) if data is not None else path.unlink(missing_ok=True),
+                                      partial(endpoints.change_endpoint, host=checked, port=port))
             log(f"Подготовлена замена на {expected} в конфигурациях, ссылках и QR. "
                 "Раздайте файлы заново после восстановления.")
 
 
 def apply(folder, etc, dest, args, *, finish=None):
+    dest = az_paths.data(dest)
     require(not Path("/var/lib/az-awg2-update/pending.json").exists(),
             "Сначала завершите откат обновления AWG")
     config = folder / "amneziawg"
@@ -675,7 +684,7 @@ def apply(folder, etc, dest, args, *, finish=None):
         # Older installations may have never created the export directory.
         # clients() still requires every configured peer to have its private key.
         (folder / CLIENTS).mkdir(parents=True, exist_ok=True)
-    timed = clients(folder, services)
+    timed = clients(folder, services, expired=getattr(args, "expired_awg", None))
     saved_endpoints(folder, dest, plan, active, args)
     exports(folder / CLIENTS, dest, "--repair-tree")
     if timed:
@@ -847,7 +856,11 @@ def main():
     if args.action == "restore" and args.telegram:
         require(not (args.restore_bot or args.accept_clients or args.replace_layers),
                 "Изменение состава клиентов, слоёв и бота подтверждается через SSH")
-    key = args.dest / ".backup-signing-key"
+    # Keep the long-standing positional CLI argument. File snapshots use
+    # state, whereas rollback.capture inventories the installed application.
+    require(not os.path.lexists(az_paths.code(args.dest) / az_paths.TRANSFER),
+            "Сначала завершите перенос данных AZ Hub")
+    key = az_paths.data(args.dest) / ".backup-signing-key"
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "stage"
         if args.action == "backup":
@@ -860,7 +873,7 @@ def main():
             if args.for_update:
                 require(not args.telegram, "Копия для отката доступна только локально")
                 import awg_rollback
-                awg_rollback.capture(folder / STATE, args.dest)
+                awg_rollback.capture(folder / STATE, az_paths.code(args.dest))
             if args.include_legacy_bot and not args.telegram:
                 include_legacy_bot(folder / STATE, Path("/etc/systemd/system/awg-bot.service"))
             config = folder / "amneziawg"

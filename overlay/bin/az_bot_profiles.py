@@ -1,27 +1,28 @@
 """Confirmed profile and device operations for the unprivileged Telegram frontend."""
-from contextlib import contextmanager, nullcontext
-import fcntl
+from contextlib import nullcontext
 import json
 from pathlib import Path
-from typing import Iterator
+from typing import Any
 import pwd
 import re
 import secrets
 import socket
 import sqlite3
 import time
-import subprocess
 import sys
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import az_clients as hub
+import az_identity
+import az_templates
+from az_template_issue import issue, locked, STOCK
 from az_bot_limits import Authorize, Outcome, confirmed
-from az_bot_reader import Payload, fields, serve_request, unique_fields
+from az_bot_reader import CODE, Payload, fields, serve_request, unique_fields
 
 
 MAX_REQUEST = 2048
-STOCK = ("vanilla", "ovpn")
+TEMPLATES = {"template-view", "template-save", "template-delete", "template-new"}
 PRESETS = ("default", "testa", "testb", "testc")
 DEVICES = {"device-add", "device-limit", "device-rename", "device-revoke", "device-hwid",
            "device-issue", "device-recover", "device-clean"}
@@ -92,25 +93,28 @@ def decode(raw: bytes) -> tuple[int, Payload, str]:
     actor = data.pop("actor")
     require(type(actor) is int and 0 < actor < 2**52 and all(type(s) is str for s in data.values()))
     token = data.pop("confirm")
-    require(re.fullmatch("(?:[0-9a-f]{64})?", token))
     op, key, arg = data["op"], data["key"], data["arg"]
-    require(key == "" if op in ("profile-new", "profile-delete") else re.fullmatch("[0-9a-f]{20}", key))
-    if op in GROUPS:
+    require(not token or re.fullmatch("[0-9a-f]{20}" if op == "my-hwid" else "[0-9a-f]{64}", token))
+    require(key == "" if op in ("profile-new", "profile-delete", *TEMPLATES) else re.fullmatch("[0-9a-f]{20}", key))
+    if op in TEMPLATES:
+        require(op != "template-view" or not token)
+        az_templates.unpack(arg)
+    elif op == "my-hwid":
+        require(re.fullmatch("[1-9][0-9]{0,15}:[0-9a-f]{12}", arg))
+    elif op in GROUPS:
         require(arg == "" if op == "forget" else re.fullmatch("[0-9a-f]{20}", arg))
         require(op != "merge" or key != arg)
     elif op in DEVICES:
         validate_device(op, arg)
+    elif op == "rq-apply":
+        if re.fullmatch(r"[1-9][0-9]{0,15}:t\{.*\}", arg):
+            az_templates.unpack(arg.partition(":t")[2])
+        else:
+            require(re.fullmatch(r"[1-9][0-9]{0,15}:(?:[a-z0-9]{1,14}\.(?:7|30|90|0))?", arg))
     else:
         require(op in PROFILES)
         arguments(op, arg)
     return actor, data, token
-
-
-@contextmanager
-def locked(path: Path) -> Iterator[None]:
-    with path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
 
 
 def matches(view: Payload, name: str, svc: str) -> list[tuple[str, Payload]]:
@@ -145,6 +149,9 @@ def check(root: Path, op: str, key: str, name: str, svc: str) -> tuple[str, list
         for owner, _ in rows:
             group = groups.get(owner, {})
             require(not group.get("deleting"))
+            if all(p["ref"] in removed for p in view[owner]["profiles"]):
+                from az_registry_store import check_proxy_detach
+                check_proxy_detach(root, owner, view[owner]["client_id"])
             if group.get("devices"):
                 # Always leave a non-device profile to anchor the card.
                 bound = {ref for dev in group["devices"].values() for ref in dev["refs"]}
@@ -161,24 +168,6 @@ def check(root: Path, op: str, key: str, name: str, svc: str) -> tuple[str, list
     return hub.attach(groups, view, key, json.dumps([name, svc]), "")["confirm"], []
 
 
-def issue(root: Path, name: str, svc: str, duration: str, preset: str) -> str | None:
-    require(root == Path("/"))
-    if svc in STOCK:
-        args = ["4", name] if svc == "vanilla" else ["1", name, duration]
-        subprocess.run(["/root/antizapret/client.sh", *args], check=True, timeout=300,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return None
-    if svc == "vless":
-        cmd = ["az-vless", "add", name, "--days", duration]
-    else:
-        cmd = ["awg-client", "add", name, svc]
-        if duration and duration != "0":
-            cmd.extend(["--ttl", duration])
-        if preset != "default":
-            cmd.extend(["--client-preset", preset])
-    return hub.device_command(root, cmd)
-
-
 def register(
     root: Path, op: str, key: str, parts: list[str], digest: str, receipt: str | None,
 ) -> tuple[str, list[Payload]]:
@@ -192,22 +181,24 @@ def register(
     check_pair(rows, svc)
     require(all(owner not in groups and len(view[owner]["profiles"]) == 1 for owner, _ in rows))
     require(svc in STOCK or receipt == rows[0][1]["ref"])
+    issued = [row for _, row in rows]
     if op == "profile-attach":
         hub.attach(groups, view, key, json.dumps([name, svc]), digest)
     else:
         key = rows[0][0]
-        if svc == "vanilla":
-            other = rows[1][0]
-            plan = hub.change(groups, view, "merge", key, other, "")
-            hub.change(groups, view, "merge", key, other, plan["confirm"])
+        # check_pair verified both stock WG modes. All rows are fresh and unowned.
+        groups[key] = az_identity.issued([row["ref"] for row in issued])
         if term:
             access = hub.access_module()
             card = hub.cards(inventory, groups)[key]
             plan = access.change(root, groups, card, "temporary:" + term, "")
             access.change(root, groups, card, "temporary:" + term, plan["confirm"])
-    if key in groups:
-        hub.save(path, groups)
-    return key, [row for _, row in rows]
+    hub.set_initial_apps(root, groups[key], issued)
+    if op == "profile-attach" and groups[key].get("share", {}).get("follows_card"):
+        import az_share
+        az_share.extend_card(root, groups[key], issued)
+    hub.save(path, groups)
+    return key, issued
 
 
 def unregister(root: Path, rows: list[tuple[str, Payload]]) -> str:
@@ -231,6 +222,7 @@ def unregister(root: Path, rows: list[tuple[str, Payload]]) -> str:
         group["public"] = [ref for ref in group["public"] if ref not in removed]
         for ref in removed:
             group.get("wg_delivery", {}).pop(ref, None)
+            group.get("expired_awg", {}).pop(ref, None)
         group["generation"] = secrets.token_hex(12)
     # OpenVPN retains revoked certificates in the CA index. Preserve history
     # without creating an empty client in the list (same convention as prune).
@@ -315,6 +307,9 @@ def grouping(root: Path, request: Payload, confirm: str, authorize: Authorize | 
 
 
 def execute(root: Path, request: Payload, confirm: str, authorize: Authorize | None, directory: Path) -> Outcome:
+    if request["op"] == "template-new":
+        import az_template_issue
+        return az_template_issue.create(root, request["arg"], confirm, authorize)
     if request["op"] in GROUPS:
         return grouping(root, request, confirm, authorize)
     if request["op"] in PROFILES:
@@ -332,8 +327,9 @@ def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> Non
     """Use only the verified action and locally configured recipients."""
     import az_schedule
     base = root / hub.STORE.parent
-    if str(base / "bot") not in sys.path:
-        sys.path.insert(0, str(base / "bot"))
+    modules = str(root / CODE / "bot")
+    if modules not in sys.path:
+        sys.path.insert(0, modules)
     import telegram_store
     import hub_update
     ids = telegram_store.configured_ids(base)
@@ -342,8 +338,11 @@ def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> Non
     targets = hub_update.managers(base, ids[0], ids) - {actor}
     if not targets:
         return
-    name, svc = json.loads(request["arg"])[:2]
-    created = request["op"] == "profile-new"
+    if request["op"] == "template-new":
+        name, svc = az_templates.unpack(request["arg"])["name"], ""
+    else:
+        name, svc = json.loads(request["arg"])[:2]
+    created = request["op"] in ("profile-new", "template-new")
     kind = "created" if created else "deleted"
     text = ("Создан клиент · " + name if created else "Удалён профиль · " + name + " · " + svc)
     now = int(time.time())
@@ -356,20 +355,64 @@ def audit(root: Path, actor: int, request: Payload, token: str, key: str) -> Non
                            (uid, kind, stamp, text, key, now))
 
 
+def catalog(root: Path, actor: int, request: Payload, token: str) -> Payload:
+    from az_bot_components import manager
+    if request["op"] == "template-view":
+        from az_bot_reader import grant
+        import az_template_menu
+        epoch = grant(root, actor)
+        try:
+            manager(root, actor)
+            manage = True
+        except PermissionError:
+            manage = False
+        view = az_template_menu.view(root, request["arg"], manage)
+        require(epoch == grant(root, actor))
+        return view
+
+    def update(base: Path, action: Payload, proof: Any, permit: Authorize | None, directory: Path) -> Outcome:
+        authority = manager(root, actor)
+        op, arg = action["op"], action["arg"]
+        if permit is None:
+            plan, digest = az_templates.edit(root, op, arg, "", None)
+            return plan, [authority, digest]
+        def recheck() -> None:
+            if permit is None or manager(root, actor) != proof[0]:
+                raise PermissionError
+            permit()
+        recheck()
+        return az_templates.edit(root, op, arg, proof[1], recheck)
+
+    return confirmed(root, "profiles", actor, request, token, update)
+
+
 def change(root: Path, raw: bytes) -> Payload:
     actor, request, token = decode(raw)
+    if request["op"] in ("template-view", "template-save", "template-delete"):
+        return catalog(root, actor, request, token)
+    if request["op"] == "my-hwid":
+        import az_bot_hwid
+        bot, tag = request["arg"].split(":")
+        return az_bot_hwid.reset(root, int(bot), actor, request["key"], tag, token)
+    if request["op"] == "rq-apply":
+        import az_bot_decisions
+        return az_bot_decisions.change(root, actor, request, token, "profiles", execute)
     result = confirmed(root, "profiles", actor, request, token, execute)
-    if token and request["op"] in ("profile-new", "profile-delete"):
+    if token and request["op"] in ("profile-new", "profile-delete", "template-new"):
         try:
             audit(root, actor, request, token, result["id"])
         except (OSError, sqlite3.Error, ImportError, ValueError):
             print("Не удалось записать событие клиента", file=sys.stderr)
+    if token and request["op"] == "template-new":
+        return fields(result, "id saved proxy")
     return result
 
 
 def respond(root: Path, raw: bytes) -> Payload:
     try:
         return change(root, raw)
+    except az_templates.Error as exc:
+        return dict(error="validation", message=str(exc))
     except ValueError as exc:
         # Never pass CLI output or unexpected exception details to the frontend.
         if str(exc) in {

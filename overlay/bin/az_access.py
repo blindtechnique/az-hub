@@ -1,4 +1,4 @@
-"""Reversible card-wide restrictions. No protocol keys or stock units are edited."""
+"""Reversible card and connection restrictions. No keys or stock units are edited."""
 import datetime as dt
 import fcntl
 import hashlib
@@ -9,11 +9,13 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import tempfile
 import time
 
 import az_clients as registry
+import az_connections
 
 UTC = dt.timezone.utc
 UNIT = "az-hub-access"
@@ -68,17 +70,24 @@ def change(root, groups, card, action, confirm, now=None):
     duration = re.fullmatch(r"\+?([0-9]{1,5})([mh]?)", action)
     stamp = now
     toggle = re.fullmatch(r"mode-(az|vpn)-(on|off)", action)
-    if toggle:
+    connections = card.get("connection_rules", {})
+    changes = []
+    if original.startswith("matrix:"):
+        connections, changes = az_connections.edit(card, original)
+    elif toggle:
         if temporary and original.startswith("temporary:"):
             raise ValueError("Укажите срок временной карточки")
         mode, state = toggle.groups()
         disabled = set(rule.get("disabled_modes", []))
-        if (mode in disabled) == (state == "off"):
+        if (mode in disabled) == (state == "off") and not any(mode in row for row in connections.values()):
             raise ValueError("Режим уже изменён. Обновите карточку.")
+        # Explicit legacy CLI bulk operations also clear exceptions for this column.
+        connections = {p: {k: v for k, v in row.items() if k != mode}
+                       for p, row in connections.items() if row.keys() - {mode}}
         if state == "off":
             disabled.add(mode)
         else:
-            disabled.remove(mode)
+            disabled.discard(mode)
         if disabled:
             rule["disabled_modes"] = sorted(disabled)
         else:
@@ -114,14 +123,31 @@ def change(root, groups, card, action, confirm, now=None):
     if duration:
         token = str(stamp) + "." + token
     if not confirm:
-        return dict(confirm=token, access=rule,
+        plan = dict(confirm=token, access=rule,
                     selective_disconnect=any(r["source"] == "vless" for r in card["profiles"]) and selective_disconnect(root),
                     delete_at=rule["until"]+3*86400 if temporary else None, profiles=card["profiles"], missing=card["missing"],
                     warnings=warnings(root, card), closed=registry.closed(dict(access=rule,budget=card.get("budget",{})), now))
+        if rule["until"] != card.get("access", EMPTY)["until"]:
+            earlier = [r["expires"] for r in card["profiles"] if r["source"].startswith("awg")
+                       and r.get("expires") and (not rule["until"] or r["expires"] < rule["until"])]
+            if earlier:
+                date = dt.datetime.fromtimestamp(min(earlier), UTC).strftime("%d.%m.%Y %H:%M")
+                plan["warnings"].append("У AWG есть отдельный срок. Продление карточки его не меняет. "
+                                        f"Ближайшее удаление профиля {date} UTC.")
+        if changes:
+            plan["changes"] = changes
+        if toggle and connections != card.get("connection_rules", {}):
+            plan["warnings"].append("Общая команда заменит индивидуальные настройки столбца "
+                                    + az_connections.MODES[toggle[1]] + " для всех протоколов.")
+        return plan
     if not confirm.isascii() or not secrets.compare_digest(confirm, token):
         raise ValueError("Карточка изменилась. Повторите действие.")
     ensure_timer(root)
     group = groups.setdefault(key, dict(refs=[r["ref"] for r in card["profiles"]], description="", public=[]))
+    if connections:
+        group["connections"] = connections
+    else:
+        group.pop("connections", None)
     if temporary:
         group["temporary"] = True
     else:
@@ -185,20 +211,80 @@ WantedBy=timers.target
 """}
 
 
-def install_timer(directory):
-    units = timer_units()
-    installed = True
-    for ext, body in units.items():
-        path = directory / (UNIT + "." + ext)
-        if path.is_symlink() or (path.exists() and path.read_text() != body):
-            raise ValueError("Конфликт службы " + path.name)
-    for ext, body in units.items():
-        path = directory / (UNIT + "." + ext)
+def code_policy(paths: bytes, *, boot: bool = False) -> bytes:
+    # The script manifest can change between releases. Detect local edits
+    # before replacing an older generated policy, including edits to the list.
+    digest = hashlib.sha256(paths).hexdigest().encode()
+    # Let the existing isolated helpers collect VLESS and OpenVPN counters.
+    # Direct namespace entry no longer works without CAP_SYS_ADMIN.
+    return (b"# Managed by AZ Hub access " + digest
+            + b"\n[Service]\nCapabilityBoundingSet=~CAP_SYS_ADMIN\n"
+            + b"Environment=AZ_HUB_RESTRICTED_WORKER=access\n" + paths + b"\n"
+            + (b"[Unit]\nConditionPathExists=\nConditionPathExists=/var/lib/az-hub/state/client-registry.json\n"
+               b"ConditionPathExists=/etc/systemd/system/timers.target.wants/az-hub-access.timer\n"
+               if boot else b""))
+
+
+def existing_policy(path: Path) -> bytes | None:
+    if not path.is_symlink():
         if not path.exists():
-            installed = False
-            with path.open("x") as f:
-                f.write(body)
-    if installed:
+            return None
+        if path.is_file():
+            data = path.read_bytes()
+            lines = data.splitlines()
+            script = rb"-/opt/antizapret-awg/\w[\w.-]*"
+            if data == code_policy(b"ReadOnlyPaths=/opt/antizapret-awg", boot=".boot." in path.parent.name):
+                return data
+            if (len(lines) == 5 and data == code_policy(lines[-1])
+                    and re.fullmatch(rb"ReadOnlyPaths=" + script + rb"(?: " + script + rb")*", lines[-1])):
+                return data
+    raise ValueError("Конфликт настройки службы " + str(path))
+
+
+def code_dropins(directory: Path) -> dict[Path, bytes]:
+    # Older releases compare the unit bodies byte for byte, including during
+    # recovery. Keep the new mount policy separate from those definitions.
+    import az_job_limits
+    paths = az_job_limits.code_paths().encode()
+    result = {}
+    for ext in ("service", "boot.service"):
+        folder = directory / f"{UNIT}.{ext}.d"
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise ValueError("Конфликт каталога службы " + folder.name)
+        result[folder / "50-az-hub-code.conf"] = code_policy(paths, boot=ext == "boot.service" and paths == b"ReadOnlyPaths=/opt/antizapret-awg")
+    return result
+
+
+def timer_edits(directory: Path) -> list[tuple[Path, bytes, int]]:
+    edits = [(path, body, 0o644) for path, body in code_dropins(directory).items()
+             if existing_policy(path) != body]
+    for ext, body in timer_units().items():
+        path = directory / f"{UNIT}.{ext}"
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.read_bytes() != body.encode())):
+            raise ValueError("Конфликт службы " + str(path))
+        if not path.exists():
+            edits.append((path, body.encode(), 0o644))
+    # Validate both services before creating anything. The unprivileged
+    # /etc view of the limits worker must not require even a mkdir on retry.
+    for path, _, _ in edits:
+        if path.parent != directory and not path.parent.exists():
+            path.parent.mkdir(mode=0o755, exist_ok=True)
+    return edits
+
+
+def install_timer(directory):
+    edits = timer_edits(directory)
+    for path, data, mode in edits:
+        # Publish only complete definitions without replacing foreign files.
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".az-hub-access-") as tmp:
+            source = Path(tmp) / "new"
+            source.write_bytes(data)
+            source.chmod(mode)
+            if path.parent != directory and existing_policy(path) is not None:
+                os.replace(source, path)
+            else:
+                os.link(source, path)
+    if not edits:
         try:
             run("systemctl", "is-enabled", UNIT + ".boot.service")
             run("systemctl", "is-enabled", UNIT + ".timer")
@@ -213,6 +299,30 @@ def install_timer(directory):
 
 def wake():
     run("systemctl", "start", "--no-block", UNIT + ".service")
+
+
+def wake_limited(directory: Path = Path("/run/az-hub/limits")) -> None:
+    # CLI, Telegram and approved requests share the same oneshot. Leave slots
+    # for the 10s timer and recovery. The timer also picks up coalesced edits.
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError
+    fd = os.open(directory / "wake", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+", encoding="ascii") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        now = time.monotonic()
+        try:
+            recent = [t for t in map(float, stream.read().split()) if 0 <= now - t < 11]
+        except ValueError:
+            # A partial runtime record must not invalidate an already saved edit.
+            recent = []
+        if len(recent) >= 3:
+            return
+        wake()
+        stream.seek(0)
+        stream.truncate()
+        stream.write(" ".join(map(str, recent + [now])))
 
 
 def peer_networks(source, iface, text, blocked=()):
@@ -408,14 +518,25 @@ class AwaitingXray(ValueError):
 
 def check_vless(root, policies):
     directory = root / "etc/antizapret-vless"
+    pending = directory / "pending.json"
+    # VLESS journals intent before stopping Xray and clears it only after
+    # activation or rollback. Use the same bounded wait as an unapplied ACL.
+    if pending.exists():
+        raise AwaitingXray("Ожидается завершение применения VLESS")
     state = json.loads((directory/"state.json").read_bytes())
     raw = (directory/"server.json").read_bytes()
     server = json.loads(raw)
     if root == Path("/"):
-        run("systemctl", "is-active", "az-vless-sync.timer")
-        run("systemctl", "is-active", "az-vless.service")
+        try:
+            run("systemctl", "is-active", "az-vless-sync.timer")
+            run("systemctl", "is-active", "az-vless.service")
+        except ValueError:
+            # A restart may have begun during either systemctl call.
+            if pending.exists():
+                raise AwaitingXray("Ожидается завершение применения VLESS") from None
+            raise
         marker = json.loads((directory/"active.json").read_bytes())
-        if marker.get("config") != hashlib.sha256(raw).hexdigest() or (directory/"pending.json").exists():
+        if marker.get("config") != hashlib.sha256(raw).hexdigest() or pending.exists():
             raise AwaitingXray("Xray ещё не подтвердил применение")
     live = [{client.get("id") for client in inbound.get("settings", {}).get("clients", [])}
             for inbound in server["inbounds"]]
@@ -432,14 +553,24 @@ def check_vless(root, policies):
             raise AwaitingXray("Ожидается синхронизация VLESS")
 
 
+def tracked_policy(group):
+    return bool(registry.effective(group) or group.get("connections") or group.get("budget", {}).get("limit"))
+
+
+def policy_revision(group, now=None):
+    fields = (registry.effective(group), group.get("refs"), registry.closed(group, now))
+    if group.get("connections"):
+        return registry.fingerprint(*fields, group["connections"])
+    return registry.fingerprint(*fields)
+
+
 def status(path, key):
     try:
         report = json.loads((path.parent/"access-status.json").read_bytes())
         group = registry.load(path).get(key, {})
-        rule = registry.effective(group)
-        if not rule and not group.get("budget",{}).get("limit") and key not in report["cards"] and key not in report.get("pending", []):
+        if not tracked_policy(group) and key not in report["cards"] and key not in report.get("pending", []):
             return {}
-        expected = registry.fingerprint(rule, group.get("refs"), registry.closed(group))
+        expected = policy_revision(group)
         if report["errors"]:
             return dict(access_warning=" · ".join(report["errors"])[:350])
         if report.get("waiting_since") is not None:
@@ -461,6 +592,14 @@ def scheduled_sync(root, sync_speed):
         warnings = sync_speed(root)
         if warnings:
             result = dict(result, speed_warnings=warnings)
+        if (root / "var/lib/az-hub/components/mt-policies.json").is_file():
+            import az_mt_policy
+            # pending only tracks removed cards. A change to an existing one
+            # can still be awaiting Xray without errors during its grace period.
+            ready = result.get("waiting_since") is None and not (result.get("errors") or result.get("pending") or warnings)
+            notices = az_mt_policy.sync(root, allow_resume=ready)
+            if notices:
+                result = dict(result, mt_warnings=notices)
         if not (result.get("errors") or warnings) or not os.getenv("INVOCATION_ID"):
             return result
         if attempt == 10 or time.monotonic() + 2 >= deadline:
@@ -495,7 +634,7 @@ def doctor(root, now, command=subprocess.run):
         if not isinstance(report, dict):
             raise ValueError()
         if not any(report.get(k) for k in ("cards", "pending", "errors", "managed")):
-            if not any(registry.effective(g) or g.get("budget", {}).get("limit")
+            if not any(tracked_policy(g)
                        for g in registry.load(path).values()):
                 return None
         timer = command(["systemctl", "is-active", "--quiet", UNIT + ".timer"],
@@ -526,6 +665,26 @@ def doctor(root, now, command=subprocess.run):
         return False, "не удалось проверить таймер или прочитать результат сверки"
 
 
+def _restored_peers(root, path, groups, rows):
+    """A later loss of a returned key must require a fresh revocation."""
+    expired = {ref for g in groups.values() for ref in g.get("expired_awg", {})}
+    if not expired or not any(r["ref"] in expired for r in rows):
+        return
+    with registry.writer(path, blocking=False):
+        latest = registry.load(path)
+        present = {r["ref"] for r in registry.inspect(root)["records"] if r["source"].startswith("awg")}
+        changed = False
+        for g in latest.values():
+            receipts = g.get("expired_awg", {})
+            for ref in receipts.keys() & present:
+                del receipts[ref]
+                changed = True
+            if not receipts:
+                g.pop("expired_awg", None)
+        if changed:
+            registry.save(path, latest)
+
+
 def sync(root, command=run):
     path = root / registry.STORE
     report = path.parent/"access-status.json"
@@ -540,9 +699,9 @@ def sync(root, command=run):
         if not path.exists() and old.get("managed"):
             raise ValueError("Реестр недоступен. Сохраняю ранее применённые запреты")
         now = int(time.time())
-        active = {k:dict(g,access=registry.effective(g)) for k,g in groups.items() if registry.effective(g) or g.get("budget",{}).get("limit")}
-        cards = {k:registry.fingerprint(g["access"], g["refs"], registry.closed(g, now)) for k,g in active.items()}
-        policies = {r:g["access"] for g in active.values() for r in g["refs"]}
+        active = {k:g for k,g in groups.items() if tracked_policy(g)}
+        cards = {k:policy_revision(g, now) for k,g in active.items()}
+        owners = {r:g for g in active.values() for r in g["refs"]}
         blocked = {r for g in active.values() if registry.closed(g, now) for r in g["refs"]}
         previous = set(old.get("managed", []))
         if root != Path("/") and command is run:
@@ -554,11 +713,18 @@ def sync(root, command=run):
         interfaces = {}
         inventory = registry.inspect(root, interfaces=interfaces)
         rows = inventory["records"]
+        policies = {r["ref"]:registry.profile_access(owners[r["ref"]], r) for r in rows if r["ref"] in owners}
         kinds = {("openvpn" if r["source"] == "openvpn" else "vless" if r["source"] == "vless" else "wg")
                  for r in rows if r["ref"] in policies}
         errors = list(meter_errors)
-        in_progress = {r for g in active.values() if g.get("deleting") for r in g["refs"]}
-        if policies.keys() - in_progress - {r["ref"] for r in rows}:
+        try:
+            _restored_peers(root, path, groups, rows)
+        except (OSError, ValueError):
+            errors.append("Не удалось обновить отметки об истечении срока AWG")
+        # A receipt is only evidence for an absent key. Restored peers always
+        # take their original policy, even if a previous timer revoked them.
+        present = set(policies)
+        if any(registry.missing_refs(g, present) for g in active.values() if not g.get("deleting")):
             errors.append("Не все профили найдены")
         managed = sorted(previous | kinds)
         removed = (set(old.get("cards", {})) | set(old.get("pending", []))) - set(cards)
@@ -610,7 +776,7 @@ def sync(root, command=run):
                 import az_job_limits
                 run("systemd-run", "--quiet", "--collect", "--no-block", "--unit=az-hub-prune",
                     *az_job_limits.properties("prune"), "--",
-                    "/usr/bin/python3", "-IB", str(path.parent/"az_clients.py"), "access-prune")
+                    "/usr/bin/python3", "-IB", str(root/"opt/antizapret-awg/az_clients.py"), "access-prune")
             except ValueError:
                 errors.append("Проверьте удаление в az-hub-prune.service")
         tracked = managed if errors else kinds
@@ -631,7 +797,7 @@ def removal_jobs(group, inventory):
     refs = set(group["refs"])
     if inventory["issues"] or any(d.get("pending") for d in group.get("devices",{}).values()):
         raise ValueError("Проверьте реестр и незавершённые операции устройств")
-    if not group.get("deleting") and refs - {r["ref"] for r in rows}:
+    if not group.get("deleting") and registry.missing_refs(group, {r["ref"] for r in rows}):
         raise ValueError("Не все исходные ключи найдены")
     jobs = {}
     for row in rows:
@@ -739,6 +905,9 @@ def prune(root, remove=remove_one):
                 group = groups.get(key,{})
                 if not due(group,time.time()):
                     continue
+                from az_registry_store import check_proxy_detach
+                from az_identity import client_id
+                check_proxy_detach(root, key, client_id(key, group), pruning=True)
                 jobs = removal_jobs(group,registry.inspect(root))
                 if any(svc in ("vanilla","ovpn") for svc,_ in jobs):
                     lock(root/"run/antizapret-client.lock")

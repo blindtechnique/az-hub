@@ -3,8 +3,32 @@ Description=AntiZapret-AWG stats collector (one poll)
 After=awg-quick@antizapret.service
 
 [Service]
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+ProtectSystem=strict
+ReadOnlyPaths=/opt/antizapret-awg
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow -/run/credentials
+ReadOnlyPaths=/run/systemd -/run/udev -/run/dbus
+LimitCORE=0
+Environment=AZ_HUB_RESTRICTED_WORKER=stats
+ProtectHome=read-only
+ProtectKernelTunables=yes
+StateDirectory=az-hub-schedules az-hub/geo
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/az-hub/state /run -/var/lib/az-hub-hwid
 Type=oneshot
-Environment=AWG_STATS_DB=/opt/antizapret-awg/stats.db
+Environment=AWG_STATS_DB=/var/lib/az-hub/state/stats.db
 Environment=AWG_DIR=/etc/amnezia/amneziawg
 Environment=AWG_OVPN_STATUS_DIR=/etc/openvpn/server/logs
 Environment=WG_DIR=/etc/wireguard

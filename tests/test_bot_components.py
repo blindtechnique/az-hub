@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import runpy
 import subprocess as sp
 import sys
 import tempfile
@@ -142,6 +143,67 @@ class Components(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, first, "vpn.example.org")
 
+    def test_first_component_without_bot_uses_private_state(self):
+        dest = self.root / "opt/antizapret-awg"
+        with (patch.object(a.aw, "DEST", dest), patch.object(a.sp, "run"),
+              patch.object(a.component_bundle, "revision", return_value=None), patch.object(a.host_guard, "verify")):
+            plan = c.plan(self.bundle, "awg2", "vpn.example.org")["awg"]
+            self.assertFalse(dest.exists())
+            a.install(plan)
+            private = self.root / "var/lib/az-hub/state"
+            self.assertEqual(a.az_paths.data(dest), private)
+            self.assertIn("AWG_VER=2", (private / "install-state.env").read_text())
+            self.assertFalse((dest / "install-state.env").exists())
+            self.assertTrue((dest / "az_paths.py").is_file())
+            self.assertTrue((dest / ".layer-branch").is_file())
+
+    def test_external_panel_inventory_across_move_and_rollback(self):
+        adapter = runpy.run_path(str(ROOT / "tests/netlab/adminpanel_paths.py"))
+        profiles = adapter["profiles31"]
+        code = self.root / "opt/antizapret-awg"
+        code.mkdir(mode=0o700, parents=True)
+        state = self.root / "var/lib/az-hub/state"
+        protected = [self.root / p for p in ("root/antizapret/client.sh", "opt/AdminPanelAZ/adapter.py",
+                                              "etc/amnezia/amneziawg/services.env")]
+        for p in protected:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"untouched")
+        services = ("antizapret3", "vpn3", "antizapret31", "vpn31")
+        for svc in services:
+            folder = code / "clients" / svc
+            folder.mkdir(parents=True)
+            conf = folder / f"{svc}-same-am.conf"
+            conf.write_bytes(svc.encode())
+            conf.chmod(0o600)
+        (code / "expiry.tsv").write_bytes(b"old expiry")
+        for base in (code, state, code):
+            if base == state:
+                a.az_paths.activate(code)
+            elif a.az_paths.data(code) == state:
+                a.az_paths.revert(code)
+            self.assertEqual(adapter["data"](self.root), base)
+            self.assertEqual((base / "expiry.tsv").read_bytes(), b"old expiry")
+            for svc in services:
+                expected = base / "clients" / svc / f"{svc}-same-am.conf"
+                self.assertEqual(profiles(self.root, svc), [expected])
+                self.assertEqual(expected.read_bytes(), svc.encode())
+                self.assertEqual(expected.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(all(p.read_bytes() == b"untouched" for p in protected))
+            self.assertFalse((code / "clients").is_symlink())
+        with self.assertRaises(ValueError):
+            profiles(self.root, "../vpn3")
+        pending = code / ".state-transfer-v1"
+        pending.touch()
+        with self.assertRaises(ValueError):
+            profiles(self.root, "vpn3")
+        pending.unlink()
+        (code / "clients/vpn3/vpn3-link-am.conf").symlink_to(protected[0])
+        with self.assertRaises(ValueError):
+            profiles(self.root, "vpn3")
+        (code / ".state-v1").symlink_to(protected[0])
+        with self.assertRaises(ValueError):
+            profiles(self.root, "antizapret3")
+
     def test_lost_listener_undoes_new_component(self):
         plan = c.plan(self.bundle, "awg2", "vpn.example.org")["awg"]
         with patch.object(a.sp, "run"), patch.object(a.host_guard, "verify", side_effect=ValueError("ssh.socket")):
@@ -185,13 +247,51 @@ class Components(unittest.TestCase):
             vl = c.plan(self.bundle, "vless", "entry.example.org 443")
             self.assertIn("https://example.org:8443/az", vl["commands"][0])
             self.assertNotIn("--plan", vl["commands"][0])
+            opt = c.plan(self.bundle, "vless", "entry.example.org 443 --disconnect")
+            self.assertEqual(opt["value"], "entry.example.org 443 --disconnect")
+            self.assertEqual(opt["commands"][0].count("--disconnect"), 1)
+            self.assertIn("--disconnect", cmd.call_args.args[0])
+            self.assertNotIn("--disconnect", vl["commands"][0])
+            self.assertNotEqual(opt["digest"], vl["digest"])
+            self.assertIn("Предварительная", opt["text"])
+            self.assertEqual(c.plan(self.bundle, "vless", opt["value"]), opt)
+            for value in ("--disconnect", "entry.example.org --disconnect --disconnect"):
+                with self.assertRaises(ValueError):
+                    c.plan(self.bundle, "vless", value)
             c.STATE.touch()
+            with self.assertRaises(ValueError):
+                c.plan(self.bundle, "vless", opt["value"])
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "vless", "entry.example.org")
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "page", "attacker.example.org")
             with self.assertRaises(ValueError):
                 c.plan(self.bundle, "awg2", "--help 22 23")
+
+    def test_vless_console_build_choice_is_explicit(self):
+        import az_console_components as cli
+        for choice, planned in ((0, None), (1, "edge.example"), (2, "edge.example --disconnect")):
+            with (self.subTest(choice=choice), patch("builtins.input", return_value="edge.example"),
+                  patch.object(cli.ui, "choose", return_value=choice),
+                  patch.object(cli.ui, "approve", return_value=False),
+                  patch.object(cli, "call", return_value={"text": "preview"}) as call):
+                cli.install(self.root, "vless", True)
+                if planned:
+                    call.assert_called_once_with(self.root, "plan", kind="vless", value=planned)
+                else:
+                    call.assert_not_called()
+        with (patch("builtins.input", return_value="edge.example --DISCONNECT"),
+              patch.object(cli.ui, "choose", return_value=1),
+              patch.object(cli, "call") as call, self.assertRaises(ValueError)):
+            cli.install(self.root, "vless", True)
+        call.assert_not_called()
+
+    def test_legacy_background_job_keeps_code_read_only(self):
+        with patch.object(bot, "unit_active", return_value=False), patch.object(bot, "run") as run:
+            bot.start_bg_unit("az-doall", ["bash", "doall.sh"], self.root / "job.log")
+        command = run.call_args.args[0]
+        self.assertIn("--property=ReadOnlyPaths=/opt/antizapret-awg", command)
+        self.assertEqual(command[-3:], ["--", "bash", "doall.sh"])
 
     def test_component_units_have_bounded_rights(self):
         for kind in ("page", "home", "vless", "awg31", "awg2"):
@@ -640,7 +740,7 @@ class Components(unittest.TestCase):
                 self.assertEqual(call.await_count, 2)
                 call.reset_mock()
                 call.side_effect = [
-                    dict(kind="vless", value="example.org", digest="sha", text="plan"),
+                    dict(kind="vless", value="example.org --disconnect", digest="sha", text="plan"),
                     dict(job="id"),
                     dict(state="running", message="running"),
                     dict(state="ok", message="ok"),
@@ -650,11 +750,21 @@ class Components(unittest.TestCase):
                 self.assertIn("component:add:vless", buttons)
                 self.assertIn("component:status", buttons)
                 await click("component:add:vless")
-                state.set_state.assert_awaited_with(bot.Flow.component_input)
+                buttons = [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
+                self.assertEqual(buttons, ["component:xray:stable", "component:xray:selective", "component:list"])
+                await click("component:xray:stable")
+                self.assertFalse(data["component_selective"])
+                self.assertEqual(show.await_args.args[2].inline_keyboard[-1][0].callback_data, "component:add:vless")
                 cb.message.from_user = owner
+                cb.message.text = "example.org --DISCONNECT"
+                await bot.component_input(cb.message, state)
+                call.assert_not_awaited()
+                await click("component:add:vless")
+                await click("component:xray:selective")
+                state.set_state.assert_awaited_with(bot.Flow.component_input)
                 cb.message.text = "example.org"
                 await bot.component_input(cb.message, state)
-                call.assert_awaited_once_with("plan", kind="vless", value="example.org")
+                call.assert_awaited_once_with("plan", kind="vless", value="example.org --disconnect")
                 action = "component:apply:" + data["component_pending"][0]
                 cb.from_user = cb.message.chat = SimpleNamespace(id=43, type="private")
                 await click(action)
@@ -684,6 +794,174 @@ class Components(unittest.TestCase):
                     self.assertEqual(show.await_args.args[2].inline_keyboard[-1][0].callback_data, home)
 
         asyncio.run(exercise())
+
+
+class MTProxyL(unittest.IsolatedAsyncioTestCase):
+    target = "component:mtproxyl"
+    plan = target + ":plan"
+    ticket = "ab" * 32
+
+    async def test_selfmask_blocked_preview_can_only_refresh_or_go_back(self):
+        site = self.target + ":site"
+        self.exchange.return_value = dict(text="Переключение недоступно", mode="", button="Обновить статус")
+        for _ in range(2):
+            buttons = await self.click(site)
+            self.assertEqual(buttons, {"Обновить статус":site, "⬅️ Назад":self.target})
+            self.assertEqual(self.exchange.call_args.args[1],dict(op="mt_selfmask",actor=42,mode="",confirm=""))
+
+    async def test_selfmask_single_switch_preview_apply_and_return(self):
+        site = self.target + ":site"
+        self.exchange.return_value = dict(text="Docker", state="managed", can_adopt=False)
+        self.assertIn(site, (await self.click(self.target)).values())
+        for mode, label in (("on", "Включить Selfmask"), ("off", "Выключить Selfmask")):
+            self.exchange.return_value = dict(text="Selfmask", mode=mode, button=label)
+            buttons = await self.click(site)
+            self.assertEqual(buttons, {"⬅️ Назад": self.target, label: site + ":" + mode})
+            self.exchange.return_value = dict(text="Сменится домен", confirm=self.ticket)
+            plan = await self.click(buttons[label])
+            self.assertEqual(plan["Отмена"], site)
+            self.assertFalse(await self.click(plan["Подтвердить"], 43))
+            self.assertLessEqual(len(plan["Подтвердить"].encode()), 64)
+            self.exchange.return_value = dict(text="Готово")
+            done = await self.click(plan["Подтвердить"])
+            self.assertEqual(done["⬅️ Назад"], self.target)
+            self.assertEqual(self.exchange.call_args.args[1], dict(op="mt_selfmask", actor=42,
+                             mode=mode, confirm=self.ticket))
+            self.exchange.reset_mock()
+            await self.click(plan["Подтвердить"])
+            self.exchange.assert_not_called()
+            self.assertIn("устарело", self.text)
+        await self.click(site + ":home-stars")
+        self.exchange.assert_not_called()
+        self.assertIn("устарела", self.text)
+
+    def setUp(self):
+        self.features = dict(standalone=False, awg2=False, third_version="", parallel31=False, vless=False,
+                             hub=True, page=False, page_configured=False, home=False, wireguard=False, openvpn=False,
+                             bundle=True, role_owner=42, delegates=[44], mtproxyl=True)
+        self.enterContext(patch.dict(os.environ, AZ_HUB_BOT_ISOLATED="1"))
+        self.show = AsyncMock()
+        self.enterContext(patch.multiple(bot, ADMINS={42, 43, 44}, OWNER=42, show=self.show))
+        self.enterContext(patch.object(bot.registry_reader, "features", return_value=self.features))
+        self.actor = self.enterContext(patch.object(bot.bot_admins, "request_actor", return_value=42))
+        self.exchange = self.enterContext(patch.object(bot.registry_reader, "exchange"))
+        self.state, self.data = AsyncMock(), {}
+        self.state.get_data.side_effect = self.data.copy
+        self.state.update_data.side_effect = lambda **kw: self.data.update(kw)
+        self.state.clear.side_effect = self.data.clear
+
+    async def click(self, action, uid=42, chat_type="private"):
+        user = SimpleNamespace(id=uid, type=chat_type)
+        cb = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user, answer=AsyncMock(), data=action)
+        self.actor.return_value = uid
+        self.show.reset_mock()
+        await bot.on_cb(cb, self.state)
+        if not self.show.await_count:
+            return {}
+        _, self.text, markup = self.show.await_args.args
+        return {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
+
+    async def preview(self):
+        self.exchange.return_value = dict(text="План <проверить>", confirm=self.ticket, approval="12" * 8)
+        buttons = await self.click(self.plan)
+        self.assertIn("План &lt;проверить&gt;", self.text)
+        self.assertIn("az-hub --approval " + "12" * 8, self.text)
+        self.assertNotIn("12" * 8, str(buttons))
+        self.assertNotIn(self.ticket, self.text + str(buttons))
+        self.assertEqual(buttons["Отмена"], self.target)
+        self.assertLessEqual(len(buttons["Подтвердить"].encode()), 64)
+        return buttons["Подтвердить"]
+
+    async def test_roles_inventory_and_legacy_bot(self):
+        for uid in (42, 44):
+            self.assertEqual((await self.click("component:list", uid))["✈️ MTProxyL"], self.target)
+        self.assertNotIn(self.target, (await self.click("component:list", 43)).values())
+        for action in (self.target, self.plan, self.target + ":apply:old"):
+            self.assertFalse(await self.click(action, 43))
+            self.assertFalse(await self.click(action, 42, "group"))
+        self.features.pop("mtproxyl")
+        self.assertNotIn("MTProxyL", str(await self.click("component:list")))
+        self.assertEqual((await self.click(self.target))["⬅️ Назад"], "component:list")
+        with patch.dict(os.environ, AZ_HUB_BOT_ISOLATED="0"), patch.object(bot.bot_components, "call_installer") as local:
+            self.assertFalse(await self.click(self.target))
+            with self.assertRaises(bot.registry_reader.Restricted):
+                await bot.component_call("adopt_mtproxyl", confirm="")
+            local.assert_not_called()
+        self.exchange.assert_not_called()
+
+    async def test_status_and_confirm_once(self):
+        for mode in ("absent", "blocked", "changed", "managed", "external"):
+            allowed = mode in ("external", "changed")
+            self.exchange.return_value = dict(state=mode, text="Прокси & Telegram", can_adopt=allowed)
+            buttons = await self.click(self.target, 44)
+            self.assertEqual(self.exchange.call_args.args[:2],
+                             (bot.registry_reader.COMPONENT_SOCKET, dict(actor=44, op="mtproxyl")))
+            self.assertIn("Прокси &amp; Telegram", self.text)
+            self.assertEqual(self.plan in buttons.values(), allowed)
+            self.assertEqual(buttons["⬅️ Назад"], "component:list")
+            self.assertEqual(buttons["🔄 Обновить статус"], self.target)
+            self.assertFalse(any("Установить" in label for label in buttons))
+        self.assertEqual(buttons["Подключить к AZ Hub"], self.plan)
+        action = await self.preview()
+        self.assertEqual(self.exchange.call_args.args[1], dict(actor=42, op="adopt_mtproxyl", confirm=""))
+        self.exchange.reset_mock()
+        self.assertFalse(await self.click(action, 43))
+        self.exchange.return_value = dict(state="managed", text="Подключён", can_adopt=False)
+        self.assertNotIn(self.plan, (await self.click(action)).values())
+        self.assertIn("Подключён", self.text)
+        await self.click(action)
+        self.assertIn("устарело", self.text)
+        self.assertEqual(self.exchange.call_count, 1)
+        self.assertEqual(self.exchange.call_args.args[1], dict(actor=42, op="adopt_mtproxyl", confirm=self.ticket))
+
+    async def test_back_expiry_and_stale_preview(self):
+        for destination in (self.target, "component:list"):
+            action = await self.preview()
+            self.exchange.return_value = dict(state="external", text="Прокси", can_adopt=True)
+            await self.click(destination)
+            self.exchange.reset_mock()
+            await self.click(action)
+            self.exchange.assert_not_called()
+        action = await self.preview()
+        self.exchange.reset_mock()
+        with patch.object(bot.bot_components.time, "monotonic", return_value=time.monotonic() + 121):
+            await self.click(action)
+        self.exchange.assert_not_called()
+
+        async def late_preview(*args, **kwargs):
+            await self.click("component:list")
+            return dict(text="План", confirm=self.ticket)
+
+        with patch.object(bot, "component_call", side_effect=late_preview):
+            await self.click(self.plan)
+        self.assertIn("Компоненты", self.text)
+        self.assertNotIn("mtproxyl_pending", self.data)
+
+    async def test_double_click_while_worker_is_busy(self):
+        action = await self.preview()
+
+        async def apply(op, **params):
+            self.assertFalse(await self.click(action))
+            return dict(text="Подключён", state="managed", can_adopt=False)
+
+        with patch.object(bot, "component_call", side_effect=apply) as call:
+            await self.click(action)
+        call.assert_awaited_once_with("adopt_mtproxyl", confirm=self.ticket)
+        self.assertIn("Подключён", self.text)
+        self.assertNotIn(self.ticket, str(self.data))
+
+    async def test_invalid_ticket_and_worker_failure(self):
+        self.exchange.return_value = dict(text="План", confirm="")
+        self.assertNotIn("Подтвердить", await self.click(self.plan))
+        self.assertNotIn("mtproxyl_pending", self.data)
+        self.exchange.return_value = dict(error="validation", message="Изменился <порт>")
+        self.assertNotIn("Подтвердить", await self.click(self.plan))
+        self.assertIn("Изменился &lt;порт&gt;", self.text)
+        self.exchange.side_effect = OSError("private")
+        with patch.object(bot.bot_components, "call_installer") as local:
+            self.assertEqual((await self.click(self.target))["🔄 Обновить статус"], self.target)
+            self.assertNotIn("private", self.text)
+            local.assert_not_called()
 
 
 if __name__ == "__main__":

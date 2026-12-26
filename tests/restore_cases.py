@@ -1,7 +1,10 @@
 """Exercise actual CLI operations without root, network, mounts or a live systemd."""
 import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -13,6 +16,7 @@ AZ = (ROOT / "overlay").exists()
 BIN = (ROOT / "overlay" if AZ else ROOT) / "bin"
 DEST = "/opt/antizapret-awg" if AZ else "/opt/awg3"
 CLI = "client-awg.sh" if AZ else "awg-client.sh"
+REGISTRY_MODULES = runpy.run_path(str(BIN / "az_paths.py"))["REGISTRY_MODULES"] if AZ else ()
 
 
 class Restore(unittest.TestCase):
@@ -46,7 +50,10 @@ class Restore(unittest.TestCase):
                 text = text.replace(old, str(new))
             (self.d / name).write_text(text)
         if AZ:
-            shutil.copyfile(BIN / "az_kmod.py", self.d / "az_kmod.py")
+            # --for-update captures the access services as well as file state.
+            for name in ("az_kmod.py", "az_paths.py", "az_access.py", "az_job_limits.py",
+                         "az_clients.py", "az_identity.py", *REGISTRY_MODULES):
+                shutil.copyfile(BIN / name, self.d / name)
         shutil.copyfile(BIN / "awg-export.py", self.d / "awg-export.py")
         shutil.copyfile(BIN / "client_testa.py", self.d / "client_testa.py")
         (self.d / "awg-knot-view.sh").write_text("exit 0\n")
@@ -254,6 +261,41 @@ esac''')
         self.assertFalse(self.profile.exists())
         self.assertEqual(self.ledger.read_text(), "")
         self.assertNotIn("[Peer]", self.conf.read_text())
+
+    @unittest.skipUnless(AZ, "AZ Hub registry")
+    def test_timer_records_only_confirmed_expiry_and_retries_busy_registry(self):
+        private = next(line.split("=", 1)[1].strip() for line in self.profile.read_text().splitlines()
+                       if line.startswith("PrivateKey"))
+        ref = hashlib.sha256(json.dumps(["awg2/vpn", "pub-" + private], separators=(",", ":")).encode()).hexdigest()
+        key, other = ref[:20], "1" * 64
+        path = self.d / "client-registry.json"
+        card = dict(refs=[ref, other], public=[other], description="shared", access=dict(until=2010000000, paused=True),
+                    share=dict(token="kept", items=[dict(ref=other)]), telegram_anchor="bound")
+        path.write_text(json.dumps(dict(version=1, groups={key: card})))
+        previous = path.read_bytes()
+        self.call(CLI, "expire-check")  # not yet due
+        self.assertEqual(path.read_bytes(), previous)
+        self.ledger.write_text(f"old\t{self.svc}\t1\n")
+        self.env["FAIL"] = "remove"
+        self.call(CLI, "expire-check", fail=True)
+        self.assertEqual(path.read_bytes(), previous)
+        del self.env["FAIL"]
+        with path.with_suffix(".actions.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.call(CLI, "expire-check", fail=True)
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertTrue(self.profile.exists() and self.ledger.read_text())
+            self.assertNotIn("[Peer]", self.conf.read_text())
+        self.call(CLI, "expire-check")
+        after = json.loads(path.read_bytes())["groups"][key]
+        self.assertEqual(after.pop("expired_awg"), {ref: 1})
+        after.pop("client_id")
+        self.assertEqual(after, card)
+        self.assertFalse(self.profile.exists() or self.ledger.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        previous = path.read_bytes()
+        self.call(CLI, "expire-check")
+        self.assertEqual(path.read_bytes(), previous)
 
     def test_rollback_and_interrupt(self):
         self.s.write_text(self.s.read_text() + "AWG_ENDPOINT2=other.example\n")

@@ -8,7 +8,7 @@
 # слушается» в диагностике — следствие, а не причина, а лечится расхождение
 # переизданием клиентских конфигов, а не перезапуском сервиса.
 #
-# Функция вырезается из настоящего awg-doctor.sh и исполняется как есть.
+# Функция вырезается из настоящего awg-doctor-endpoints.sh и исполняется как есть.
 #
 #   bash tests/test_ports.sh
 fail=0
@@ -22,7 +22,7 @@ ok()  { printf '  ✔ %s\n' "$1"; }
 bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=1; }
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-DOC=overlay/bin/awg-doctor.sh
+DOC=overlay/bin/awg-doctor-endpoints.sh
 # check_ports зовёт valid_port и check_client_ports — режем все три, иначе
 # кусок не самодостаточен.
 FN="$(sed -n '/^valid_port()/,/^}$/p;/^check_client_ports()/,/^}$/p;/^check_ports()/,/^}$/p' "$DOC")"

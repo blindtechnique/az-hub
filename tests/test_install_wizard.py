@@ -261,13 +261,19 @@ else:
 """)
         script = self.root / "install.sh"
         src = script.read_text().split('\nawg_layer() { publish_choices;')[0]
-        src = src.replace("/run/az-hub-first-awg.lock", str(self.root / "lock"))
         src = src.replace("$REPO_DIR/overlay/bin/az_first_install.py", "$REPO_DIR/first.py")
         script.write_text(src + """
 report_stage() { :; }
 report_start() { :; }
 configure_endpoints() { :; }
-setup_stats() { :; }
+setup_stats() {
+    # Keep the actual data switch, but do not touch packages or systemd.
+    DATA_DIR="$(python3 -B -c 'import sys; from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import az_paths
+print(az_paths.activate(Path(sys.argv[2])))' "$REPO_DIR/overlay/bin" "$DEST")"
+    STATE="$DATA_DIR/install-state.env"
+}
 setup_bot() { test -n "$CLI_BOT_TOKEN" || test -n "$(bot_prev AWG_BOT_TOKEN)"; }
 after_first_awg() { echo "next $1" >> "$TRACE"; }
 main
@@ -280,6 +286,8 @@ main
         self.assertNotIn(token, out)
         self.assertNotIn(key, out)
         self.assertFalse(self.state.exists())
+        saved = self.root / "var/lib/az-hub/state/install-state.env"
+        self.assertFalse(saved.exists())
         self.assertEqual(checkpoint.read_bytes(), before)
         self.assertEqual(first_trace, ["1 --awg 3 --disable-cookies off --preset medium --template web "
                                        "--fp firefox --mtu 1280 --host local.example --preset3 high --template3 dns"])
@@ -289,8 +297,9 @@ main
         out, trace = self.terminal("1\n")
         self.assertNotIn("@BotFather", out)
         self.assertEqual(trace, first_trace + ["next 1"])
-        self.assertEqual(self.state.read_bytes(), draft.read_bytes())
-        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(saved.read_bytes(), draft.read_bytes())
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertFalse(checkpoint.exists())
         self.assertEqual(original, {p: p.read_bytes() for p in original})
 
@@ -323,6 +332,42 @@ main
         self.assertEqual(trace, ["choose both"])
         self.assertFalse(self.state.exists())
         self.assertFalse(list(self.root.glob("az-hub-install.*")))
+
+    def test_first_interactive_bot_offers_approval_but_cli_credentials_do_not(self):
+        # Exercise the actual parser and _deploy_bot after the wizard has
+        # populated CLI_BOT_TOKEN. Replace both privileged entry points.
+        script = self.root / "install.sh"
+        src = script.read_text().removesuffix("\nmain\n")
+        services = self.root / "overlay/bin/az_install_services.sh"
+        body = services.read_text()
+        for name in ("az_approval", "bot_upgrade"):
+            original = f'"$REPO_DIR/overlay/bin/{name}.py"'
+            self.assertIn(original, body)
+            body = body.replace(original, f'"$REPO_DIR/{name}.py"')
+        services.write_text(body)
+        (self.root / "etc").mkdir(exist_ok=True)
+        (self.root / "az_approval.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "assert sys.argv[1:] == ['--offer']\n"
+            "sys.path.insert(0, str(Path.cwd() / 'overlay/bin'))\n"
+            "import az_approval\naz_approval.offer(Path.cwd())\n")
+        (self.root / "bot_upgrade.py").write_text(
+            "import sys\nassert sys.argv[1]=='--install'\n"
+            "assert sys.stdin.read() == '123456:example_only\\n42\\n'\n")
+        script.write_text(src + '\nCLI_BOT_TOKEN=123456:example_only\n_deploy_bot "$CLI_BOT_TOKEN" 42\n')
+        policy = self.root / "etc/az-hub-approvals"
+        out, _ = self.terminal("", "--install-bot", "123456:example_only", "42")
+        self.assertNotIn("Подтверждение действий из Telegram", out)
+        self.assertFalse(policy.exists())
+        out, _ = self.terminal("2\n")
+        self.assertIn("Подтверждение действий из Telegram", out)
+        self.assertNotIn("123456:example_only", out)
+        self.assertRegex(policy.read_text(), "^v2-11111-[a-f0-9]{32}$")
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+        saved = policy.read_bytes()
+        out, _ = self.terminal("")
+        self.assertNotIn("Подтверждение действий из Telegram", out)
+        self.assertEqual(saved, policy.read_bytes())
 
     def test_explicit_version_and_no_bot(self):
         out, trace = self.terminal("8\n1\n", "--awg", "3.1", "--no-bot")
@@ -366,6 +411,18 @@ main
                 self.assertFalse(form.udp(value, {"123"}, {"22"}))
             self.assertTrue(form.udp("1001", set(), set()))
             self.assertEqual(check.call_count, 2)
+
+    def test_port_validators_keep_other_fields_at_edit_time(self):
+        # Edit AZ, then VPN. The first port must remain available to its own field.
+        with patch.object(ui, "menu", side_effect=[6, 7, 8]), patch.object(ui, "review", return_value=True), \
+                patch.object(form, "edit_field", side_effect=["41111", "41112"]) as edit:
+            form.wizard("2", "", "0", "skip", "skip", "22 443", "", "", "", "")
+        az, vpn = [call.args[2] for call in edit.call_args_list]
+        with patch.object(form.subprocess, "check_output", return_value=b"") as check:
+            self.assertTrue(az("41111"))
+            self.assertFalse(vpn("41111"))
+            self.assertFalse(az("443"))
+            check.assert_called_once()
 
     def test_decline_vless_runs_only_plan(self):
         with patch.object(ui, "interactive", return_value=True), \

@@ -16,6 +16,7 @@ import component_awg
 import profiles
 import manage
 import az_clients
+import az_paths
 from vless_warp import TLS_SITE
 
 D = Path("/opt/antizapret-awg")
@@ -231,7 +232,7 @@ def issue():
             outbound = cfg["outbounds"][0] if kind == "tcp" else profiles.xhttp_profile(cfg, c["xhttp_port"])["outbounds"][0]
             put(DATA / (kind + "-" + mode + ".json"), json.dumps(dict(inbounds=[
                 dict(protocol="socks", listen="127.0.0.1", port=10833)], outbounds=[outbound])))
-    for path in (D / "clients").glob("*/*-am.conf"):
+    for path in (az_paths.data(D) / "clients").glob("*/*-am.conf"):
         shutil.copyfile(path, DATA / path.name)
     assert len(list(DATA.glob("*-am.conf"))) == 4
     print("issued", len(selection.split(",")), "page options")
@@ -254,6 +255,10 @@ def traffic():
     import base64
     import socket
     import awg3_obfuscate as gen
+
+    def raw(value):
+        return base64.b64decode(value).hex()
+
     for i, path in enumerate(sorted(DATA.glob("*-am.conf"))):
         values = {k.strip().lower(): v.strip() for line in path.read_text().splitlines()
                   for k, sep, v in [line.partition("=")] if sep}
@@ -273,12 +278,10 @@ def traffic():
             run("ip", "-n", ns, "link", "set", iface, "up")
             run("ip", "-n", ns, "route", "add", target+"/32", "dev", iface)
             params = {k: values[k.lower()] for k in gen.IFACE_KEYS if k.lower() in values}
-            def raw(k):
-                return base64.b64decode(values[k]).hex()
             if "headerprotectionkey" in values:
-                params["_HeaderProtectionKeyHex"] = raw("headerprotectionkey")
-            fields = ["set=1", "private_key="+raw("privatekey"), gen.to_uapi(params),
-                      "public_key="+raw("publickey"), "preshared_key="+raw("presharedkey"),
+                params["_HeaderProtectionKeyHex"] = raw(values["headerprotectionkey"])
+            fields = ["set=1", "private_key="+raw(values["privatekey"]), gen.to_uapi(params),
+                      "public_key="+raw(values["publickey"]), "preshared_key="+raw(values["presharedkey"]),
                       "endpoint="+values["endpoint"], "allowed_ip="+target+"/32", "", ""]
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.connect("/run/amneziawg/"+iface+".sock")
@@ -315,7 +318,7 @@ def traffic():
 
 def totals():
     import sqlite3
-    with sqlite3.connect(D / "stats.db") as db:
+    with sqlite3.connect(az_paths.data(D) / "stats.db") as db:
         return [db.execute("SELECT coalesce(sum(rx_life+tx_life),0) FROM totals").fetchone()[0],
                 db.execute("SELECT coalesce(sum(up+down),0) FROM vless_daily").fetchone()[0]]
 
@@ -342,7 +345,7 @@ def save():
     poll()
     assert min(totals()) > 0
     put(DATA / "totals", json.dumps(totals()))
-    put(DATA / "expiry", (D / "expiry.tsv").read_text())
+    put(DATA / "expiry", (az_paths.data(D) / "expiry.tsv").read_text())
     put(DATA / "sha", bundle("backup", "/tmp/hub.tar.gz", "--encrypt").splitlines()[0].split()[1])
     shutil.move("/tmp/hub.tar.gz.enc", DATA / "archive.enc")
 
@@ -363,7 +366,7 @@ def restore():
 
 def verify():
     assert baseline() == Path("/tmp/baseline").read_text()
-    assert (D / "expiry.tsv").read_text() == (DATA / "expiry").read_text()
+    assert (az_paths.data(D) / "expiry.tsv").read_text() == (DATA / "expiry").read_text()
     groups = az_clients.load(Path("/") / az_clients.STORE)
     card, = groups.values()
     if card.get("devices"):
@@ -444,10 +447,10 @@ def restart():
 
 def first_poll():
     import sqlite3
-    with sqlite3.connect(D / "stats.db") as db:
+    with sqlite3.connect(az_paths.data(D) / "stats.db") as db:
         initial = dict((k, (rx, tx)) for k, rx, tx in db.execute("SELECT pubkey,rx_life,tx_life FROM totals"))
     verify()
-    with sqlite3.connect(D / "stats.db") as db:
+    with sqlite3.connect(az_paths.data(D) / "stats.db") as db:
         rows = db.execute("SELECT pubkey,rx_life,tx_life,last_rx,last_tx FROM totals").fetchall()
         assert len(rows) == 4
         for key, rx, tx, raw_rx, raw_tx in rows:

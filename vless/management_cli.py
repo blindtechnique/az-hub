@@ -23,6 +23,9 @@ def parser() -> argparse.ArgumentParser:
             a.add_argument("--restore", type=Path)
             a.add_argument("--accept-clients", action="store_true", help="Подтвердить возврат доступа из архива")
             a.add_argument("--download", action="store_true", help="Скачать проверенный Xray для Linux amd64")
+            # Keep the request fingerprint of interrupted standard installs unchanged.
+            a.add_argument("--disconnect", action="store_true", default=argparse.SUPPRESS,
+                           help="Собрать проверенную предварительную версию Xray для адресного отзыва")
     a = sub.add_parser("device-binding")
     a.add_argument("name")
     a.add_argument("value", choices=("bind","reset","off"))
@@ -30,14 +33,18 @@ def parser() -> argparse.ArgumentParser:
         a = sub.add_parser(cmd)
         a.add_argument("name")
         if cmd == "add":
+            a.description = ("Новый профиль разрешает подписки Happ и INCY. Скачивание JSON клиентом выключено. "
+                             "Изменить приложения и доступ к файлам можно командой az-vless page-policy.")
             a.add_argument("--days", type=int, default=0)
+            a.add_argument("--initial-page-policy", help=argparse.SUPPRESS)
             a.add_argument("--quota", help="Общий лимит обоих режимов в ГБ, например 10 или 500MB")
         if cmd in ("renew", "quota"):
             a.add_argument("value", help="Дни" if cmd == "renew" else "Объём в ГБ. 0 снимает лимит")
         if cmd == "transport":
             a.add_argument("value", help="Формат:uTLS:on|off или формат:default. Форматы happ, v2rayng, singbox, vpn")
         if cmd == "page-policy":
-            a.add_argument("value", nargs="?", help="Например happ,v2rayng:off. on/off разрешает или запрещает клиентское скачивание JSON")
+            a.add_argument("value", nargs="?", help="Например happ,v2rayng:off или :off:amnezia=on. "
+                           "Первый on/off управляет скачиванием JSON, amnezia=on/off отдельно управляет ключом AmneziaVPN.")
         if cmd in ("subscriptions", "export"):
             transport = a.add_mutually_exclusive_group()
             transport.add_argument("--xhttp", action="store_true", default=None, help="Профили XHTTP Reality")
@@ -45,7 +52,7 @@ def parser() -> argparse.ArgumentParser:
             transport.add_argument("--xhttp-tls", action="store_true", help="XHTTP с собственным сертификатом")
         if cmd == "subscriptions":
             scope = a.add_mutually_exclusive_group()
-            scope.add_argument("--app", choices=("happ", "v2rayng", "singbox"), help="Одна подписка со всеми совместимыми транспортами")
+            scope.add_argument("--app", choices=("happ", "v2rayng", "singbox", "incy"), help="Одна подписка со всеми совместимыми транспортами")
             a.add_argument("--access", choices=("az", "both", "vpn"), help="Для --app по умолчанию только AntiZapret")
             scope.add_argument("--page", choices=("az", "both", "vpn"),
                                help="Страница подключения для всех включённых входов")
@@ -58,8 +65,8 @@ def parser() -> argparse.ArgumentParser:
             formats = a.add_mutually_exclusive_group()
             formats.add_argument("--android", choices=android_profile.TARGETS,
                            help="Только экспериментальный JSON AntiZapret с локальным FakeDNS")
-            formats.add_argument("--file-app", choices=(*p.PAGE_APPS, "v2rayng-tun"),
-                                 help="Файл для администратора, независимо от публичной выдачи")
+            formats.add_argument("--file-app", choices=(*p.PAGE_APPS, "v2rayng-tun", "amnezia"),
+                                 help="Файл для администратора. Для amnezia разрешите AmneziaVPN без HWID")
             a.add_argument("--mode", choices=p.MODES, help="Режим для --file-app")
     for cmd in ("backup", "restore"):
         a = sub.add_parser(cmd)

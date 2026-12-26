@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 log() { :; }
 err() { :; }
-eval "$(sed -n '/^check_base_script()/,/^}$/p; /^verify_base_checkout()/,/^}$/p' install.sh)"
+eval "$(sed -n '/^check_base_script()/,/^}$/p; /^verify_base_checkout()/,/^}$/p' overlay/bin/az_install_base.sh)"
 (
     set -eu
     cd "$tmp"
@@ -31,7 +31,7 @@ for cmd in reboot '  /sbin/reboot' 'systemctl reboot' 'shutdown -r now'; do
     if check_base_script "$tmp/setup.sh"; then exit 1; fi
 done
 # Exercise real installer helpers with mock package metadata, without root.
-eval "$(sed -n '/^record_kmod_version()/,/^}$/p; /^kmod_pkg_rev()/,/^}$/p; /^resolve_host()/,/^}$/p' "$src")"
+eval "$(sed -n '/^record_kmod_version()/,/^}$/p; /^kmod_pkg_rev()/,/^}$/p; /^resolve_host()/,/^}$/p' "$src" overlay/bin/az_awg_kernel.sh)"
 AWG_KMOD_STAMP=$tmp/stamp
 dpkg-query() {
     case "${!#}" in
@@ -59,7 +59,7 @@ resolve_host
 unset HOME GOPATH GOCACHE GOMODCACHE
 eval "$(sed -n '/^    export HOME=/,/^    export GOMODCACHE=/p' "$src")"
 [[ $HOME == /root && $GOCACHE == /root/.cache/go-build && $GOMODCACHE == /root/go/pkg/mod ]]
-! grep -q 'trusted=yes' install.sh
+! grep -q 'trusted=yes' install.sh overlay/bin/az_install_*.sh
 grep -q 'ExecStart=openvpn ' patches/base-install.patch
 # Exercise the actual Knot edits in the pinned upstream patch, in a private tree.
 sed -n '/^+policy_file=/,/^+sed -i -z /{s/^+//;s|/usr/lib/|usr/lib/|g;p;}' \
@@ -68,16 +68,38 @@ sed -n '/^+policy_file=/,/^+sed -i -z /{s/^+//;s|/usr/lib/|usr/lib/|g;p;}' \
     cd "$tmp"
     standard=usr/lib/knot-resolver/kres_modules/policy.lua
     multi=usr/lib/aarch64-linux-gnu/knot-resolver/kres_modules/policy.lua
+    fallback=$(dirname "$standard")/fallback.lua
+    module=$(dirname "$multi")/fallback.lua
     mkdir -p "$(dirname "$standard")" "$(dirname "$multi")"
+    printf 'return {}\n' >"$fallback"
     printf 'function policy.PASS(state, _)\nreturn state\nend\n' >"$multi"
     cp "$multi" "$standard"
     dpkg-query() { printf '%s\n' "$multi"; }
     . ./policy.sh
     grep -q 'return nil' "$standard"
     grep -q 'return state' "$multi"
+    [[ ! -e "$module" && ! -L "$module" ]]
     mv "$standard" old.lua
     . ./policy.sh
     grep -q 'return nil' "$multi"
+    [[ -L "$module" && "$module" -ef "$fallback" ]]
+    . ./policy.sh
+    mv "$module" saved-link
+    cp "$fallback" "$module"
+    . ./policy.sh
+    [[ -f "$module" && ! -L "$module" ]]
+    printf 'custom\n' >"$module"
+    if ( . ./policy.sh ) 2>/dev/null; then exit 1; fi
+    grep -qx custom "$module"
+    mv "$module" saved-custom
+    ln -s missing "$module"
+    if ( . ./policy.sh ) 2>/dev/null; then exit 1; fi
+    [[ $(readlink "$module") == missing && ! -e missing ]]
+    mv "$module" broken-link
+    mv "$fallback" saved-fallback
+    if ( . ./policy.sh ) 2>/dev/null; then exit 1; fi
+    [[ ! -L "$module" ]]
+    mv saved-fallback "$fallback"
     dpkg-query() { printf '%s\n' "$multi" "$multi"; }
     if ( . ./policy.sh ) 2>/dev/null; then exit 1; fi
     dpkg-query() { return 1; }

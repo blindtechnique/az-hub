@@ -133,6 +133,23 @@ class ComponentsService(unittest.TestCase):
         self.invoke.assert_not_called()
         self.assertEqual(self.call(42, "status")["state"], "idle")
 
+    def test_component_requires_independent_approval_of_exact_ports(self):
+        import az_approval
+        (self.root/"etc").mkdir(exist_ok=True)
+        az_approval.cli(self.root, "components:on")
+        plan = self.plan(44)
+        with self.assertRaises(PermissionError):
+            self.call(44, "start", confirm=plan["confirm"])
+        self.assertFalse(self.started)
+        with patch("builtins.input", return_value=plan["approval"]), patch("builtins.print") as output:
+            az_approval.cli(self.root, plan["approval"])
+        self.assertIn(self.previews[-1]["value"], str(output.call_args_list))
+        self.assertIn(self.previews[-1]["digest"], str(output.call_args_list))
+        self.assertTrue(self.call(44, "start", confirm=plan["confirm"])["started"])
+        with self.assertRaises(FileNotFoundError):
+            self.call(44, "start", confirm=plan["confirm"])
+        self.assertEqual(len(self.started), 1)
+
     def test_canonical_awg_ports_and_single_use(self):
         for actor, kind in ((42,"awg2"),(44,"awg31")):
             info = self.plan(actor,kind)
@@ -233,6 +250,9 @@ class ComponentsService(unittest.TestCase):
         self.assertFalse(self.started)
 
     def test_home_requires_existing_site_boolean_and_matching_preview(self):
+        import az_approval
+        (self.root/"etc").mkdir(exist_ok=True)
+        az_approval.cli(self.root, "components:on")
         with self.assertRaises(worker.Refused):
             self.call(42,"home",enabled=True,confirm="")
         with patch.object(worker,"present",return_value=True):
@@ -240,6 +260,7 @@ class ComponentsService(unittest.TestCase):
             self.invoke.return_value = dict(revision="first", managed=False, root="https://example.org/",
                                             settings=dict(public=False,icon="private"))
             plan = self.call(44,"home",enabled=False,confirm="")
+            self.assertNotIn("approval", plan)
             self.assertEqual(plan["settings"],{"public":False})
             with self.assertRaises(ValueError):
                 self.call(44,"home",enabled=True,confirm=plan["confirm"])
@@ -251,7 +272,8 @@ class ComponentsService(unittest.TestCase):
     def test_settings_views_are_scoped_and_do_not_return_keys(self):
         state = dict(vless=True, awg2=True, third_version="3.1", parallel31=True)
         data = dict(port=443, private="secret", users=["secret"], sid="secret",
-                    titles=dict(az="example", extra="secret"), happ_flags=dict(az="DE", other="secret"))
+                    titles=dict(az="example", current="example", example="example · alex", extra="secret"),
+                    happ_flags=dict(az="DE", other="secret"))
         with patch.object(worker, "features", return_value=state), patch.object(worker.subprocess, "run") as call:
             call.return_value.stdout = json.dumps(data).encode()
             with self.assertRaises(PermissionError):
@@ -260,6 +282,7 @@ class ComponentsService(unittest.TestCase):
             info = self.call(42,"view",kind="vless")
             self.assertEqual(call.call_args.args[0],["/usr/local/bin/az-vless","settings"])
             self.assertEqual(info["port"],443)
+            self.assertEqual(info["titles"], dict(az="example", current="example", example="example · alex"))
             self.assertNotIn("secret",json.dumps(info))
             call.return_value.stdout = b"profile"
             for kind,flags in (("2",[]), ("3",["--v3"]), ("31",["--v31"])):
@@ -271,6 +294,20 @@ class ComponentsService(unittest.TestCase):
             self.assertFalse(registry_reader.needs_worker(action))
         for action in ("azcfg:dcoset:y","azcfg:clear:include-hosts","obf:regen:3","parallel31:apply:keep"):
             self.assertTrue(registry_reader.needs_worker(action))
+
+    def test_preview_keeps_approval_out_of_callback_and_worker_arguments(self):
+        async def test():
+            state, message, data = AsyncMock(), AsyncMock(), {}
+            state.clear.side_effect = data.clear
+            state.get_data.side_effect = lambda: dict(data)
+            state.update_data.side_effect = lambda **kw: data.update(kw)
+            code = "ab" * 8
+            call = AsyncMock(return_value=dict(text="AWG 3.1", confirm="cd"*32, approval=code))
+            await fixture.bot.bot_components.preview(message, state, "awg31", "", call=call)
+            self.assertIn("az-hub --approval " + code, message.answer.await_args.args[0])
+            self.assertNotIn(code, str(message.answer.await_args.kwargs))
+            self.assertEqual(data["component_pending"][2], dict(confirm="cd"*32))
+        asyncio.run(test())
 
     def test_back_during_preview_keeps_next_screen(self):
         async def test():

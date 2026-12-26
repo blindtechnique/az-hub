@@ -15,8 +15,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str((ROOT / "overlay" if (ROOT / "overlay").exists() else ROOT) / "bin"))
 import safe_update as su
+import az_paths
 
 ar = su.archive
+UPGRADE_MODULES = (*az_paths.DOCTOR_MODULES, *az_paths.MTPROXYL_MODULES, "bot/mt_card.py",
+                   "az_connections.py", "az_console_connections.py", "bot/client_connections.py")
 
 
 class Update(unittest.TestCase):
@@ -101,6 +104,11 @@ class Update(unittest.TestCase):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             (su.DEST / "awg-doctor.sh").write_text("new doctor")
             (su.DEST / "awg-doctor.sh").chmod(0o755)
+            if self.fault == "doctor":
+                for name in UPGRADE_MODULES:
+                    source = ROOT if name.startswith("bot/") else ROOT / "overlay/bin"
+                    (su.DEST / name).parent.mkdir(exist_ok=True)
+                    (su.DEST / name).write_bytes((source / name).read_bytes())
             (self.local / "awg-client").unlink()
             (self.local / "awg-client").symlink_to("new")
             (self.local / "amneziawg-go").write_text("new binary")
@@ -719,6 +727,16 @@ class Update(unittest.TestCase):
 
     def test_doctor_failure(self):
         self.fails("doctor", ["backup", "update", "doctor"])
+        for name in UPGRADE_MODULES:
+            self.assertFalse((su.DEST / name).exists())
+
+    def test_doctor_failure_restores_existing_modules(self):
+        for name in UPGRADE_MODULES:
+            (su.DEST / name).parent.mkdir(exist_ok=True)
+            (su.DEST / name).write_text("old " + name)
+        self.fails("doctor", ["backup", "update", "doctor"])
+        for name in UPGRADE_MODULES:
+            self.assertEqual((su.DEST / name).read_text(), "old " + name)
 
     def test_changed_client(self):
         self.fails("client", ["backup", "update", "doctor"])

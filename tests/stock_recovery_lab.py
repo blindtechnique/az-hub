@@ -38,6 +38,8 @@ def lab(root, script):
                  "etc/amnezia/amneziawg/antizapret-awg.conf","etc/antizapret-vless/state.json"]
     for name in fixtures+protected:
         put(root,name,"original")
+    ca = "etc/openvpn/easyrsa3/pki/ca.crt"
+    (root/ca).chmod(0o600)
     sp.run([sys.executable,ROOT/"overlay/bin/component_bundle.py",root/"components.pyz"],check=True)
 
     def invoke(*args, fail=False):
@@ -103,6 +105,7 @@ def lab(root, script):
             assert az_stock.checksum(received)==digest
             received.unlink()
             assert all((stage/name).read_text()=="original" for name in fixtures)
+            assert (stage/ca).stat().st_mode & 0o7777 == 0o600
             with tempfile.TemporaryDirectory() as private:
                 plain = az_stock.open_stock(sealed, Path(private), "native-lab-password")
                 assert az_recover.info.hashes(stage)==az_recover.stock_keys(plain)
@@ -123,6 +126,7 @@ def lab(root, script):
         invoke("restore",digest)
         assert (root/"events").read_text().split()==["doall",*commands]
         assert all((root/name).read_text()=="original" for name in fixtures+protected)
+        assert (root/ca).stat().st_mode & 0o7777 == 0o600
         assert len(list((root/"var/backups/az-hub").glob("backup-*.tar.gz.enc")))==2
         print("Stock export, trust check, collision refusal, safety copy and restore OK")
     finally:

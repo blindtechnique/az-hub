@@ -12,7 +12,7 @@ installed = Path("/run/az-hub-frontend/bot")
 code = installed if installed.exists() else Path("/usr/lib/az-hub-bot/bot")
 sys.path.insert(0, str(code))
 from aiogram.client.session.base import BaseSession
-from aiogram.types import Update, User
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, User
 import awg_bot as app
 import registry_reader
 
@@ -26,6 +26,7 @@ def limits():
     for name in ("CapEff","CapBnd","CapAmb","CapPrm"):
         assert not int(status[name], 16), name
     for path in ("/root/az-lab-secret", "/run/az-hub/isolated-lab.env", "/opt/antizapret-awg/bot.env", "/opt/antizapret-awg/stats.db",
+                 "/var/lib/az-hub/state/bot.env", "/var/lib/az-hub/state/stats.db", "/var/lib/az-hub/state/client-registry.json",
                  "/etc/wireguard/antizapret.conf","/etc/antizapret-vless/state.json", "/run/az-hub-root-marker"):
         try:
             with open(path, "rb"):
@@ -108,6 +109,9 @@ class Offline(BaseSession):
             return True
         if api == "sendMessage" and method.text.startswith("🖥 <b>AZ Hub ·"):
             self.notices.append(method)
+            return True
+        if api == "sendMessage" and isinstance(method.reply_markup, (ReplyKeyboardMarkup, ReplyKeyboardRemove)):
+            assert method.protect_content and method.disable_notification and method.text.startswith("⌨️")
             return True
         if api in ("sendMessage", "editMessageText"):
             self.output.append(method)
@@ -337,22 +341,28 @@ class Walk:
             menu = f"hub:{op}:{key}"
             assert menu in self.buttons, (self.seq, op)
             await self.visit(menu, uid)
-            action = menu + ":" + value
+            action = (next(v for v in self.buttons if v.endswith(":awg2.vpn"))
+                      if op == "matrix" else menu + ":" + value)
             assert action in self.buttons, (self.seq, op, value)
             await self.visit(action, uid)
+            if op == "matrix":
+                await self.visit(next(v for v in self.buttons if v.endswith(":review")), uid)
             if custom:
                 await self.visit("//"+custom, uid)
             confirm = self.button("hub:apply:")
-            assert menu in self.buttons
+            if op == "matrix":
+                assert any(v.endswith(":resume") for v in self.buttons)
+            else:
+                assert menu in self.buttons
             if cancel:
                 await self.visit(menu, uid)
                 assert card in self.buttons
                 await self.visit(card, uid)
             else:
                 await self.visit(confirm, uid)
-                if op == "modes":
-                    assert card in self.buttons and ("mode-vpn-on" if value.endswith("off")
-                            else "mode-vpn-off") in " ".join(self.buttons)
+                if op == "matrix":
+                    label = next(label for cb, label in self.buttons.items() if cb.endswith(":awg2.vpn"))
+                    assert card in self.buttons and label.startswith("⏸" if value == "off" else "✅")
                     await self.visit(card, uid)
                 assert "hub:protocols:"+key in self.buttons, (self.seq, op, self.text[:72])
             if replay or cancel:
@@ -360,7 +370,7 @@ class Walk:
                 assert "устарело" in self.text
                 await self.visit(card, uid)
             data = await registry_reader.snapshot("show", key)
-            if value == "pause" or op == "modes":
+            if value == "pause" or op == "matrix":
                 for _ in range(16):
                     if not data.get("access_warning"):
                         break
@@ -375,9 +385,11 @@ class Walk:
         assert not (await change("access", "resume"))["access"]["paused"]
         assert not (await change("access", "unlimited"))["access"].get("until")
         print("PASS admin term, cancellation, pause, resume, unlimited", flush=True)
-        assert (await change("modes", "mode-vpn-off"))["access"]["disabled_modes"] == ["vpn"]
-        assert not (await change("modes", "mode-vpn-on"))["access"]["disabled_modes"]
-        print("PASS mode changes, return to modes and card", flush=True)
+        for value in ("off", "on"):
+            result = await change("matrix", value)
+            row = next(r for r in result["connections"]["rows"] if r["id"] == "awg2")
+            assert row["vpn"] is (value == "on") and not result["access"]["disabled_modes"]
+        print("PASS AWG 2.0 mode changes, return to connections and card", flush=True)
         assert (await change("budget", "10"))["budget"]["limit"] == 10 * 1024**3
         assert (await change("budget", "add", "2,5", replay=True))["budget"]["limit"] == 25 * 1024**3 // 2
         assert not (await change("budget", "0"))["budget"].get("limit")
@@ -420,6 +432,7 @@ class Walk:
         await self.back(protocols)
         await self.back(card)
         print("PASS four Back transitions", flush=True)
+        await hit("hub:give:")
         await hit("hub:sharing:")
         assert "Полный VPN" not in self.text
         await sent(self.button("hub:link:"), "sendPhoto")
@@ -433,14 +446,18 @@ class Walk:
             await hit("vl:confirm:")
             assert "vl:download:labxt" in self.buttons
 
+        initial = (await registry_reader.snapshot("vless"))["labxt"]["page_policy"]
+        if not initial[1]:
+            await change_json()
         assert (await registry_reader.snapshot("vless"))["labxt"]["page_policy"][1]
         await change_json()
         assert not (await registry_reader.snapshot("vless"))["labxt"]["page_policy"][1]
         await self.visit("vl:files:labxt")
         await hit("vl:files.")
         await sent(self.button("vl:files."), "sendDocument")
-        await change_json()
-        assert (await registry_reader.snapshot("vless"))["labxt"]["page_policy"][1]
+        if initial[1]:
+            await change_json()
+        assert (await registry_reader.snapshot("vless"))["labxt"]["page_policy"] == initial
         print("PASS JSON off, admin JSON, restore", flush=True)
         for svc, name in (("vpn3","labthree"), ("vpn","labawg"), ("ovpn","antizapret-client"),
                           ("vanilla","antizapret-client")):
@@ -470,10 +487,7 @@ class Walk:
                 assert ("sendPhoto", 42) in self.session.files
             print("PASS verified delivery", svc, flush=True)
         await self.visit("hub:sharing:" + client)
-        await hit("hub:choose:")
-        await hit("hub:toggle:")
-        await hit("hub:issue:")
-        await hit("hub:address:")
+        await hit("hub:preplace:")
         assert "hub:apply:" in " ".join(self.buttons)
         await self.visit(card)
         print("PASS preview without changing existing grants", self.seq, flush=True)
@@ -619,6 +633,7 @@ class Walk:
         await self.visit("clients:menu",43)
         assert card in self.buttons
         await self.visit(card,43)
+        await self.visit(self.button("hub:extra:"),43)
         await self.visit(self.button("hub:pick:"),43)
         assert "Совпадает имя" in self.buttons[merge]
         await self.visit(merge,43)
@@ -633,24 +648,33 @@ class Walk:
         await self.visit(confirm,44)
         assert "устарело" in self.text
         await self.visit(confirm,43)
-        assert "hub:split:"+first in self.buttons and "hub:protocols:"+first in self.buttons
+        assert "hub:protocols:"+first in self.buttons
+        await self.visit(self.button("hub:extra:"),43)
+        assert "hub:split:"+first in self.buttons
         print("PASS matching names, outsider, cancel, cross-user replay and admin merge", flush=True)
         await self.visit(card,44)
+        await self.visit(self.button("hub:extra:"),44)
         await self.visit(self.button("hub:split:"),44)
         action = "hub:detach:"+first+":"+ref
         assert action in self.buttons and card in self.buttons
         await self.visit(action,44)
         assert "→ отдельная карточка" in self.text and card in self.buttons
         await self.visit(self.button("hub:apply:"),44)
-        assert "hub:split:"+first not in self.buttons and "hub:protocols:"+first in self.buttons
+        assert "hub:protocols:"+first in self.buttons
+        await self.visit(self.button("hub:extra:"),44)
+        assert "hub:split:"+first not in self.buttons
         print("PASS superadmin detach by short ID and return to source card", flush=True)
         await self.visit("hub:card:"+incomplete)
+        await self.visit(self.button("hub:extra:"))
         await self.visit(self.button("hub:forget:"))
         assert "только найденные" in self.text
         await self.back("hub:card:"+incomplete)
+        await self.visit(self.button("hub:extra:"))
         await self.visit(self.button("hub:forget:"))
         await self.visit(self.button("hub:apply:"))
-        assert "hub:forget:"+incomplete not in self.buttons and "hub:protocols:"+incomplete in self.buttons
+        assert "hub:protocols:"+incomplete in self.buttons
+        await self.visit(self.button("hub:extra:"))
+        assert "hub:forget:"+incomplete not in self.buttons
         await self.visit("hub:forget:"+incomplete)
         assert "больше нет" in self.text and "hub:card:"+incomplete in self.buttons
         print("PASS owner forget, cancellation, stale button and return", flush=True)
@@ -1107,8 +1131,12 @@ class Walk:
         card = "hub:card:"+key
         await self.visit(card)
         assert "labxt" in self.text and "Трафик" in self.text and "Офлайн" in self.text
-        assert "hub:sharing:"+key in self.buttons
-        for op in ("access","budget","modes","speed","devices","stats","edit"):
+        await self.visit(self.button("hub:give:"))
+        assert "hub:sharing:"+key+":give" in self.buttons
+        await self.back(card)
+        for op in ("access","budget","matrix","speed","devices","stats","edit"):
+            if op == "edit":
+                await self.visit(self.button("hub:extra:"))
             cb = f"hub:{op}:{key}"
             assert cb in self.buttons, op
             await self.visit(cb)

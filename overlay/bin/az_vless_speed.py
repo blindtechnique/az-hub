@@ -22,15 +22,24 @@ def configured():
         return False
 
 
-def prepare(refs):
-    try:
-        subprocess.run(["/usr/local/bin/az-vless", "speed-prepare", *sorted(refs)],
-                       capture_output=True, timeout=17, check=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        if (isinstance(exc, subprocess.TimeoutExpired) or
-                isinstance(exc, subprocess.CalledProcessError) and exc.returncode == os.EX_TEMPFAIL):
-            raise BlockingIOError("Не удалось дождаться подготовки адресов VLESS") from exc
-        raise ValueError("Не удалось подготовить адреса VLESS. Проверьте az-vless doctor.") from exc
+def prepare(refs, *, retry_busy=None):
+    from az_job_limits import vless_command
+    command = vless_command(["speed-prepare", *sorted(refs)])
+    while True:
+        try:
+            subprocess.run(command, capture_output=True, timeout=17, check=True)
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            # Only EX_TEMPFAIL from the lock wait precedes all route changes.
+            # A timeout may leave a running systemd job. Never replay it.
+            busy = isinstance(exc, subprocess.CalledProcessError) and exc.returncode == os.EX_TEMPFAIL
+            if busy and retry_busy is not None:
+                retry_busy()
+                retry_busy = None
+                continue
+            if busy or isinstance(exc, subprocess.TimeoutExpired):
+                raise BlockingIOError("Не удалось дождаться подготовки адресов VLESS") from exc
+            raise ValueError("Не удалось подготовить адреса VLESS. Проверьте az-vless doctor.") from exc
 
 
 def prepare_once(refs, cache):
@@ -63,6 +72,7 @@ def confirmed_routes(active):
 
 
 def snapshot():
+    from az_job_limits import vless_addresses
     from az_queues import index
 
     owner = json.loads(OWNER.read_bytes())
@@ -74,7 +84,7 @@ def snapshot():
             or Path("/sys/class/net", DEV, "ifalias").read_text().strip() != owner["tag"]
             or not run or run != marker["invocation"]):
         raise ValueError("Изменился запуск или сеть VLESS")
-    link, = json.loads(speed.run("ip", "-n", "az-vless", "-j", "-4", "addr", "show", "dev", "azvl-peer"))
+    link, = json.loads(speed.run(*vless_addresses()))
     addresses = {a["local"] for a in link["addr_info"] if a["prefixlen"] == 32}
     net = json.loads((ETC / "reserved.json").read_bytes())
     pools = [ipaddress.IPv4Network(n) for n in net]

@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bot"))
 import hub_update
 import az_job_limits
+import az_paths
 
 STORE = Path("/var/lib/az-hub/components")
 LOCK = Path("/run/az-hub-components.lock")
@@ -156,11 +157,19 @@ def plan(bundle, kind, value):
             "Найден VLESS или его сохранённое состояние. Повторная установка запрещена.",
         )
         check(platform.machine() == "x86_64", "Для этой архитектуры установите Xray через CLI.")
+        selective = args[-1:] == ["--disconnect"]
+        if selective:
+            args.pop()
         check(1 <= len(args) <= 3, "Введите адрес, порт REALITY и при необходимости порт HTTPS.")
         host = profiles.hostname(args[0])
         tcp = port(args[1] if len(args) > 1 else "443")
         free_tcp(tcp)
-        lines.append(f"Вход TCP REALITY · {host}:{tcp}. Xray загрузится с проверкой SHA-256.")
+        lines.append(f"Вход TCP REALITY · {host}:{tcp}. Проверка SHA-256.")
+        if selective:
+            lines.append("Xray · адресное отключение. Предварительная сборка из исходников. "
+                         "Нужны доступ к GitHub, go.dev и прокси Go, время и место в /tmp.")
+        else:
+            lines.append("Xray · штатная сборка. При отзыве уже открытые потоки могут сохраниться.")
         if len(args) == 3:
             check(not base, "Уже есть HTTPS. Укажите только адрес и порт REALITY.")
             tls = port(args[2])
@@ -178,6 +187,10 @@ def plan(bundle, kind, value):
             "--port",
             tcp,
         ]
+        if selective:
+            # Bind the build to the canonical request, including worker revalidation.
+            args.append("--disconnect")
+            cmd.append("--disconnect")
         if base:
             cmd += ["--base", base]
             lines.append("Подписки · " + base)
@@ -296,8 +309,8 @@ def worker(bundle, job):
                 PAGE.with_name("appearance.json"),
                 BASE,
                 awg.aw.ETC / "services.env",
-                awg.aw.DEST / "install-state.env",
-                awg.aw.DEST / "client-registry.json",
+                az_paths.data(awg.aw.DEST) / "install-state.env",
+                az_paths.data(awg.aw.DEST) / "client-registry.json",
             ):
                 if path.is_file():
                     target = folder / "before" / path.relative_to("/")

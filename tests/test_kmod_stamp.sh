@@ -25,7 +25,8 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 SRCF=patches/antizapret-awg-integration.sh
-DOC=overlay/bin/awg-doctor.sh
+KERNEL=overlay/bin/az_awg_kernel.sh
+DOC=overlay/bin/awg-doctor-kernel.sh
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "1. AWG_KMOD_STAMP объявлена ПОСЛЕ SRC"
@@ -59,9 +60,9 @@ fi
 
 # ═══════════════════════════════════════════════════════════════════════════
 head_ "2. Ревизия достаётся из НАСТОЯЩИХ версий PPA"
-REV="$(sed -n '/^kmod_pkg_rev()/,/^}$/p' "$SRCF")"
+REV="$(sed -n '/^kmod_pkg_rev()/,/^}$/p' "$KERNEL")"
 if [ -z "$REV" ]; then
-    bad "не нашли kmod_pkg_rev в $SRCF" "мерить нечего"
+    bad "не нашли kmod_pkg_rev в $KERNEL" "мерить нечего"
     printf '\n'; echo "═══ ЕСТЬ ПАДЕНИЯ ═══"; exit 1
 fi
 rev() { ( eval "$REV"; kmod_pkg_rev "$1" ); }
@@ -90,9 +91,9 @@ head_ "3. Расхождение с объявленной ревизией не
 # ПРЕДЕЛ НАЗВАН ВСЛУХ: проверки этого раздела статические. Ветка живёт внутри
 # install_awg, а та делает apt-get, add-apt-repository и modprobe — на стенде
 # её не запустить, и притворяться, что запустили, здесь незачем.
-FN="$(sed -n '/^record_kmod_version()/,/^}$/p' "$SRCF")"
+FN="$(sed -n '/^record_kmod_version()/,/^}$/p' "$KERNEL")"
 if [ -z "$FN" ]; then
-    bad "не нашли record_kmod_version в $SRCF" "мерить нечего"
+    bad "не нашли record_kmod_version в $KERNEL" "мерить нечего"
 else
     # Ищем САМО СРАВНЕНИЕ, а не упоминание имени. Проверка «есть ли где-то
     # строка AWG_KMOD_EXPECT» оказалась пустой: при замене условия на `if

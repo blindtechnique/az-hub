@@ -106,7 +106,8 @@ async def card_statuses(card, card_presence, timeout):
     tasks = [asyncio.create_task(presence(row)) for row in profiles]
     try:
         if tasks:
-            await asyncio.wait(tasks, timeout=timeout)
+            await asyncio.wait(tasks, timeout=timeout if any(p["service"] == "vless" for p in profiles)
+                               else min(timeout, 0.65))
         statuses = []
         for row, task in zip(profiles, tasks):
             if task.done():

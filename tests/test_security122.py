@@ -35,7 +35,7 @@ class Security(unittest.TestCase):
 
     def test_invalid_key_generation_preserves_both_configs(self):
         # No real tools or key material. Exercise the exact installer functions.
-        source = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
+        source = (ROOT / "overlay/bin/az_awg_interfaces.sh").read_text()
         for func in ("build_iface", "build_iface3"):
             section = source.split(func + "() {", 1)[1].split("\n}", 1)[0]
             script = """set -euo pipefail

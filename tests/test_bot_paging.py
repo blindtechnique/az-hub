@@ -161,6 +161,41 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             m.edit_text.assert_awaited_once()
             m.answer.assert_not_awaited()
 
+    async def test_failed_fallback_is_private_and_never_replays_callback(self):
+        message = self.cb.message
+        self.cb.data = "admins:apply:nonce"
+        markup = bot.kb([bot.back()])
+
+        async def change(c, state, data):
+            return await bot.show(c, "private result", markup)
+
+        for error in (bot.TelegramNetworkError("private token"), RuntimeError("private token")):
+            message.edit_text = AsyncMock(side_effect=bot.TelegramBadRequest())
+            message.answer = AsyncMock(side_effect=error)
+            with (patch.object(bot, "_dispatch_callback", side_effect=change) as dispatch,
+                  patch.object(bot.registry_reader, "isolated", return_value=False),
+                  self.assertLogs("awg_bot", "WARNING") as logs):
+                self.assertIsNone(await bot.on_cb(self.cb, self.state))
+            dispatch.assert_awaited_once()
+            message.edit_text.assert_awaited_once()
+            message.answer.assert_awaited_once_with("private result", parse_mode="HTML",
+                                                    reply_markup=markup, disable_web_page_preview=True)
+            line, = logs.output
+            self.assertNotIn("private", line)
+            self.assertNotIn("42", line)
+
+    async def test_stale_bad_request_does_not_replace_new_screen(self):
+        async def switch_screen(*args, **kwargs):
+            async with bot.bot_jobs.navigation(42):
+                raise bot.TelegramBadRequest()
+
+        message = self.cb.message
+        message.edit_text = AsyncMock(side_effect=switch_screen)
+        message.answer = AsyncMock()
+        async with bot.bot_jobs.navigation(42):
+            self.assertIsNone(await bot.show(self.cb, "old", None))
+        message.answer.assert_not_awaited()
+
     async def test_lost_ack_read_only_and_duplicate_update(self):
         self.cb.answer.side_effect = bot.TelegramNetworkError("timeout")
         with (patch.object(bot, "_dispatch_callback", AsyncMock()) as dispatch,

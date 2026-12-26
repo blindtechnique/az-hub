@@ -1,4 +1,5 @@
 """Per-layer client endpoints. An empty override follows the live AntiZapret host."""
+from functools import partial
 import ipaddress
 from pathlib import Path
 import re
@@ -119,6 +120,9 @@ def choose(args, state, slot31, dest, interactive):
 
 
 def client_files(dest, service):
+    if (dest / ".state-v1").is_file():
+        import az_paths
+        dest = az_paths.data(dest)
     folder = dest / "clients" / service
     if folder.is_symlink():
         raise ValueError(f"Проверьте ссылку {folder}")
@@ -155,7 +159,7 @@ def apply(rewrites, dest, stack, replace):
             host = validate(result.stdout.strip())
             if not host:
                 raise ValueError("Не удалось определить адрес AntiZapret")
-        changed = rewrite_clients(clients, dest, stack, replace, lambda data: change_endpoint(data, host=host))
+        changed = rewrite_clients(clients, dest, stack, replace, partial(change_endpoint, host=host))
         print(f"Подготовлено конфигов на VPS для {host} — {changed}. На устройствах адрес сам не изменится.")
 
 

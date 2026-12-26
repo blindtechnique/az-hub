@@ -2,10 +2,12 @@
 import asyncio
 import json
 import html
+import logging
 import secrets
 import subprocess
 import time
 
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 import bot_jobs
 from bot_keyboard import back, kb
 from message_format import heading
@@ -149,19 +151,29 @@ async def enter_name(m, state, *, bot, is_admin, name_re, services, create_profi
     data = await state.get_data()
     await state.clear()
     mid = data.get("_mid")
+    logger = logging.getLogger(__name__)
     try:
         await m.delete()                     # убрать введённое имя — меньше сообщений
-    except Exception:  # noqa: BLE001
-        pass
+    except (TelegramAPIError, OSError):
+        logger.debug("Telegram не подтвердил удаление сообщения с именем")
+    except Exception as exc:
+        logger.warning("Ошибка удаления сообщения с именем (%s)", type(exc).__name__)
 
     async def upd(text, markup=None):        # редактируем исходное сообщение диалога
         if mid:
             try:
                 return await bot.edit_message_text(text, m.chat.id, mid,
                                                    parse_mode="HTML", reply_markup=markup)
-            except Exception:  # noqa: BLE001
-                pass
-        await m.answer(text, parse_mode="HTML", reply_markup=markup)
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.debug("Исходное сообщение диалога нельзя изменить")
+            except (TelegramAPIError, OSError):
+                logger.debug("Telegram не подтвердил изменение сообщения диалога")
+            except Exception as exc:
+                logger.warning("Ошибка изменения сообщения диалога (%s)", type(exc).__name__)
+        if is_admin(m.chat.id):
+            await m.answer(text, parse_mode="HTML", reply_markup=markup)
 
     kind = data.get("kind")
     duration, preset = "", "default"
@@ -198,7 +210,8 @@ async def enter_name(m, state, *, bot, is_admin, name_re, services, create_profi
 
 async def isolated_delete(c, state, d, *, show, hub_call, private_admin, client_notice, services):
     """Keep the secret service ticket in private FSM storage, never callback_data."""
-    pending = (await state.get_data()).get("profile_delete")
+    data = await state.get_data()
+    pending = data.get("profile_delete")
     nav = kb([back("clients:menu")])
     if not private_admin(c):
         return
@@ -215,12 +228,21 @@ async def isolated_delete(c, state, d, *, show, hub_call, private_admin, client_
             return
         token = "clconfirm:" + secrets.token_hex(8)
         await state.clear()
-        await state.update_data(profile_delete=(token, time.monotonic()+120, arg, plan["confirm"]))
+        # Carry only navigation for this message. Never reuse a previous operation or ticket.
+        route = data.get("vl_profile" if svc == "vless" else "profile_back") or {}
+        target = "vl:user:" + name if svc == "vless" else "clients:menu"
+        extra = {}
+        message = getattr(c.message, "message_id", None)
+        if message and route.get("message") == message and route.get("name") == name:
+            if svc == "vless":
+                extra["vl_profile"] = route
+            elif route.get("service") == svc:
+                target = route["target"]
+        await state.update_data(profile_delete=(token, time.monotonic()+120, arg, plan["confirm"]), **extra)
         title = {"vanilla":"WireGuard / AWG 1.5 · оба режима", "ovpn":"OpenVPN",
                  "vless":"VLESS · оба режима"}.get(svc, services.get(svc, svc))
         return await show(c, heading("🗑", name, title) + "\n\nУдалить доступ?",
-                          kb([[("Удалить в течение 2 минут", token)],
-                              back("vl:user:"+name if svc == "vless" else "clients:menu")]))
+                          kb([[("Удалить в течение 2 минут", token)], back(target)]))
     if not pending or pending[0] != d or pending[1] <= time.monotonic() or len(pending) != 4:
         return await show(c, "Подтверждение устарело.", nav)
     await state.clear()

@@ -3,6 +3,7 @@
 import io
 import os
 import re
+import runpy
 import subprocess
 import time
 import sys
@@ -142,17 +143,92 @@ def build(root, installed=""):
         "vless/*.html",
     ):
         paths.extend(root.glob(pattern))
-    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in paths}
+    files = {}
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Неполная копия установщика AZ-Hub — {name}")
+        files[name] = path.read_bytes()
     for name in (
         "vless/components.py",
         "vless/https_socket.py",
         "vless/manage.py",
+        "vless/management.py",
+        "vless/management_confirm.py",
+        "vless/profile_delivery.py",
+        "vless/speed_routes.py",
+        "vless/xray_runtime.py",
         "vless/page_setup.py",
+        "vless/home_site.py",
+        "vless/home.html",
+        "vless/home-stars.html",
+        "vless/home-clouds.html",
+        "vless/home-coffee.html",
         "overlay/bin/parallel31.py",
+        "overlay/bin/az_install_manifest.py",
+        "overlay/bin/az_state_readers.py",
+        "overlay/bin/az_identity.py",
+        "overlay/bin/az_job_limits.py",
+        "overlay/bin/az_incy.py",
+        "overlay/bin/az_access.py",
+        "overlay/bin/az_bot_runtime.py",
+        "overlay/bin/bot_upgrade.py",
+        "overlay/bin/az_console_protocols.py",
+        "overlay/bin/az_approval.py",
+        "overlay/bin/az_audit.py",
+        "overlay/bin/az_list_guard.py",
+        "overlay/bin/az_dns_guard.py",
+        "overlay/bin/az_base_update.py",
+        "overlay/bin/az_warp.py",
+        "overlay/bin/az_mtproxyl.py",
+        "overlay/bin/az_mt_telemt.py",
+        "overlay/bin/az_mt_store.py",
+        "overlay/bin/az_mt_delivery.py",
+        "overlay/bin/az_mt_users.py",
+        "overlay/bin/az_mt_policy.py",
+        "overlay/bin/az_mt_docker.py",
+        "overlay/bin/az_mt_selfmask.py",
+        "overlay/bin/az_mt_status.py",
+        "overlay/bin/az_paths.py",
+        "overlay/bin/az_clients.py",
+        "overlay/bin/az_registry_store.py",
+        "overlay/bin/az_registry_inventory.py",
+        "overlay/bin/az_connections.py",
+        "overlay/bin/az_templates.py",
+        "overlay/bin/az_template_issue.py",
+        "overlay/bin/az_template_menu.py",
+        "overlay/bin/az_console_connections.py",
+        "overlay/bin/az_registry_cards.py",
+        "overlay/bin/az_registry_devices.py",
+        "overlay/bin/az_registry_traffic.py",
+        "overlay/bin/az_registry_page.py",
+        "overlay/bin/awg_stats.py",
+        "overlay/bin/awg_stats_wg.py",
+        "overlay/bin/awg_stats_ovpn.py",
+        "overlay/bin/awg_stats_vless.py",
+        "overlay/bin/awg_stats_views.py",
+        "overlay/bin/az_install_base.sh",
+        "overlay/bin/az_install_wizard.sh",
+        "overlay/bin/az_install_services.sh",
+        "overlay/bin/az_install_awg.sh",
+        "overlay/bin/az_install_menu.sh",
+        "overlay/bin/az_awg_kernel.sh",
+        "overlay/bin/az_awg_interfaces.sh",
+        "overlay/bin/az_awg_migration.sh",
+        "overlay/bin/awg-doctor.sh",
+        "overlay/bin/awg-doctor-endpoints.sh",
+        "overlay/bin/awg-doctor-profiles.sh",
+        "overlay/bin/awg-doctor-kernel.sh",
         "overlay/systemd/awg3@.service",
     ):
-        if name not in files:
-            raise ValueError("Неполная копия установщика AZ-Hub")
+        if not files.get(name):
+            raise ValueError(f"Неполная копия установщика AZ-Hub — {name}")
+    # Compile public-only exports once. The broker never executes a template,
+    # copies a live page directory or extracts an archive supplied by a user.
+    portable = runpy.run_path(str(root / "vless/home_site.py"))["portable"]
+    for theme in ("home", "home-stars", "home-clouds", "home-coffee"):
+        for item, data in portable(files[f"vless/{theme}.html"]).items():
+            files[f"selfmask/{theme}/{item}"] = data
     files["__main__.py"] = ENTRY.encode()
     label = revision(root)
     if label:
@@ -181,6 +257,7 @@ if __name__ == "__main__":
         print(checkout_channel(root))
         sys.exit()
     dest = Path(sys.argv[1])
+    payload = build(root)
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
-        f.write(build(Path(__file__).resolve().parents[2]))
+        f.write(payload)
     os.replace(f.name, dest)

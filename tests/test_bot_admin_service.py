@@ -24,7 +24,7 @@ class Administration(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.base = self.root/service.BASE
-        self.base.mkdir(parents=True)
+        self.base.mkdir(mode=0o700, parents=True)
         (self.root/"run").mkdir()
         self.tasks = service.az_schedule.Schedules(self.root/"var/lib/az-hub-schedules")
         self.env = self.base/"bot.env"
@@ -45,6 +45,141 @@ class Administration(unittest.TestCase):
     def change(self, actor, op, target):
         ticket = self.call(actor, op, target)["confirm"]
         return self.call(actor, op, target, ticket)
+
+    def test_late_151_update_receipt_matches_exact_operation_once(self):
+        import az_bot_reader as reader
+        import az_bot_updates as broker
+        import bot_updates as ui
+
+        name = service.az_paths.BOT_RECEIPT
+        self.enterContext(patch.multiple(ui, UPDATE_ROOT=self.base, UPDATE_STATUS=str(self.base/name)))
+        self.enterContext(patch.object(broker, "active", return_value=False))
+        (self.root/"run/az-hub").mkdir()
+        (self.base/".layer-branch").write_text("main")
+        (self.base/".layer-rev").write_text("a"*12)
+        task = dict(phase="tools", sha="a"*40, display="1.7.0", time=101, target="main",
+                    backup="/var/backups/az-hub/set-20261220-164404-8bf7232a")
+        service.store.write_json(self.base/name, task)
+        state = service.az_paths.activate(self.base)
+        receipt = dict(task, phase="ok", time=102)
+
+        def call(uid, op="pending", token=""):
+            return broker.respond(self.root, json.dumps(dict(actor=uid, op=op, value="", token=token)).encode())
+
+        self.assertFalse(reader.features(self.root)["update_pending"])
+        (self.base/name).symlink_to(state/name)
+        self.assertFalse(reader.features(self.root)["update_pending"])
+        for invalid in (dict(phase="unknown"), dict(time=99), dict(sha="a"*39+"b"),
+                        dict(backup=task["backup"][:-1]+"f"), dict(target="alpha")):
+            service.store.write_json(self.base/name, dict(receipt, **invalid))
+            self.assertEqual(call(42), {})
+            self.assertEqual(ui.read_update(), task)
+        service.store.write_json(self.base/name, receipt)
+        self.assertTrue(reader.features(self.root)["update_pending"])
+        with patch.object(broker, "active", return_value=True):
+            self.assertEqual(call(42), {})
+        pending = self.root / "var/lib/az-hub/update/pending.json"
+        pending.parent.mkdir()
+        pending.touch()
+        self.assertEqual(call(42), {})
+        pending.unlink()
+        self.assertEqual(ui.read_update(), task)
+        with self.assertRaises(PermissionError):
+            call(43, "result")
+        self.assertIn(ui.UPDATE_LABELS["ok"], call(42, "result")["text"])
+        for uid in (42, 44):
+            first = call(uid)
+            self.assertEqual(first, call(uid))
+            self.assertIn(ui.UPDATE_LABELS["ok"], first["text"])
+            self.assertEqual(call(uid, "ack", first["token"]), {})
+            self.assertEqual(call(uid), {})
+        self.assertFalse(reader.features(self.root)["update_pending"])
+        self.assertEqual(service.store.read_json(self.base/name), receipt)
+        self.assertEqual(ui.read_update(), receipt)
+
+        # A newly delegated manager must never receive a report from an old grant.
+        service.store.write_json(state/name, task)
+        service.store.write_json(self.base/name, receipt)
+        service.store.write_json(state/self.roles.name, dict(owner=42, ids=[43]))
+        self.assertEqual(call(43), {})
+        self.assertIn("token", call(42))
+
+    def test_migrated_grants_notifications_and_update_results(self):
+        import az_bot_clients as portal
+        import az_bot_reader as reader
+        import az_bot_updates as broker
+        import bot_updates as ui
+
+        # A long-lived update process can outlive the change of directory.
+        status = "az-update-status.json.safe"
+        self.enterContext(patch.multiple(ui, UPDATE_ROOT=self.base, UPDATE_STATUS=str(self.base / status)))
+        (self.base / ".layer-branch").write_text("alpha")
+        (self.base / "components.pyz").touch()
+        (self.base / "awg-selftest.py").touch()
+        ui.save_update({"phase": "starting"})
+        self.env.write_text(self.env.read_text().replace("secret-fixture", "123:fixture"))
+        data = service.az_paths.activate(self.base)
+        self.assertEqual(data, self.root / "var/lib/az-hub/state")
+        before = {p.name: p.read_bytes() for p in self.base.iterdir()}
+
+        self.assertEqual(portal.configured_bot(self.root), (42, 123))
+        self.assertEqual(self.call(42, "roster")["managers"], [42, 44])
+        self.assertEqual(self.change(44, "add", 45)["admins"], [42, 43, 44, 45])
+        self.assertIn(45, ui.configured_ids())
+        self.assertIn("42,43,44,45", (data / self.state.name).read_text())
+        self.assertEqual(self.change(42, "promote", 45)["managers"], [42, 44, 45])
+        info = reader.features(self.root)
+        self.assertEqual(info["delegates"], [44, 45])
+        self.assertTrue(info["bundle"] and info["selftest"])
+        self.assertEqual(broker.source(self.base)[0], "alpha")
+
+        (self.root / "run/az-hub").mkdir(exist_ok=True)
+        for op in ("alerts", "base-alerts"):
+            request = json.dumps(dict(actor=45, op=op, value="off", token="")).encode()
+            self.assertFalse(broker.respond(self.root, request)["enabled"])
+        self.assertEqual(ui.alert_path(45), data / ".release-alerts-45.json")
+        self.assertFalse(ui.alerts(45)["base_enabled"])
+        self.assertFalse(ui.alerts(45)["enabled"])
+        self.assertEqual(ui.read_update()["phase"], "starting")
+        ui.save_update({"phase": "ok"})
+        self.assertEqual(json.loads((data / status).read_text())["phase"], "ok")
+        service.store.write_json(data / broker.PENDING, {})
+        self.assertTrue(reader.features(self.root)["update_pending"])
+        self.change(42, "remove", 45)
+        with self.assertRaises(PermissionError):
+            reader.grant(self.root, 45)
+        self.assertFalse((data / ".release-alerts-45.json").exists())
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.base.iterdir()})
+        service.az_paths.revert(self.base)
+        self.assertEqual(portal.configured_bot(self.root), (42, 123))
+        self.assertEqual(ui.read_update()["phase"], "ok")
+        self.assertEqual(self.call(42, "roster")["managers"], [42, 44])
+
+    def test_installer_preserves_policy_and_all_five_categories(self):
+        import az_approval
+        import az_prompt
+        (self.root/"etc").mkdir(exist_ok=True)
+        with patch.object(az_prompt, "interactive", return_value=False), patch.object(az_prompt, "menu") as menu:
+            az_approval.offer(self.root)
+            menu.assert_not_called()
+        with patch.object(az_prompt, "interactive", return_value=True), patch.object(az_prompt, "menu", side_effect=[0, 1]):
+            az_approval.offer(self.root)
+            self.assertEqual(az_approval.policy(self.root), "")
+            az_approval.offer(self.root)
+            before = az_approval.policy(self.root)
+            az_approval.offer(self.root)
+            self.assertEqual(az_approval.policy(self.root), before)
+            self.assertEqual(az_approval.enabled(before), {"admin-roles", "archives"})
+        for scope, (alias, _) in az_approval.SCOPES.items():
+            active = az_approval.enabled(az_approval.policy(self.root))
+            az_approval.cli(self.root, alias + ":off")
+            self.assertEqual(az_approval.enabled(az_approval.policy(self.root)), active - {scope})
+            az_approval.cli(self.root, alias + ":on")
+            self.assertEqual(az_approval.enabled(az_approval.policy(self.root)), active | {scope})
+        with self.assertRaises(ValueError):
+            az_approval.cli(self.root, "unknown:on")
+        az_approval.cli(self.root, "off")
+        self.assertFalse(az_approval.enabled(az_approval.policy(self.root)))
 
     def test_independent_approval_once_and_stale_challenge(self):
         import az_approval
@@ -69,6 +204,27 @@ class Administration(unittest.TestCase):
             self.call(42,"promote",43,second["confirm"])
         service.az_schedule.main(["--approval","off"], self.root)
         self.assertNotIn("approval", self.call(42,"demote",43))
+
+    def test_console_reply_cannot_approve_replaced_or_expired_plan(self):
+        import az_approval
+        (self.root / "etc").mkdir()
+        az_approval.cli(self.root, "roles:on")
+        old = self.call(42, "promote", 43)
+        new = {}
+
+        def reissue(_):
+            new.update(self.call(42, "promote", 43))
+            return old["approval"]
+
+        with patch("builtins.input", side_effect=reissue), self.assertRaises(ValueError):
+            az_approval.cli(self.root, old["approval"])
+        with self.assertRaises(PermissionError):
+            self.call(42, "promote", 43, new["confirm"])
+        with patch.object(time, "monotonic", return_value=time.monotonic() + 121), \
+                patch("builtins.input") as prompt, self.assertRaises(ValueError):
+            az_approval.cli(self.root, new["approval"])
+        prompt.assert_not_called()
+        self.assertEqual(self.call(42,"roster")["managers"], [42, 44])
 
     def test_require_console_approval_if_policy_changes_before_role_write(self):
         import az_approval
@@ -193,6 +349,45 @@ class Administration(unittest.TestCase):
         self.assertNotIn(b"secret-fixture", file.read_bytes())
         with self.assertRaises(ValueError), az_audit.action(self.root, 42, "secret-fixture"):
             self.fail("unexpected action")
+
+    def test_approval_summary_shows_only_the_reviewed_target(self):
+        import az_approval
+        sha = "a" * 40
+        plan = dict(branch="main", target="v1.5.1", sha=sha)
+        record = dict(request={"token": "private-token"}, confirm={"plan": plan})
+        pinned = az_approval.summary(42, record, "update-plans")
+        self.assertIn("42", pinned)
+        self.assertIn("main → v1.5.1", pinned)
+        self.assertIn(sha, pinned)
+        plan["mirror"] = "https://example.test/private"
+        mirror = az_approval.summary(42, record, "update-plans")
+        self.assertIn("версия не закреплена", mirror)
+        self.assertNotIn(sha, mirror)
+        self.assertNotIn("private", pinned + mirror)
+        record["confirm"] = dict(revision="release", stamp="b" * 64)
+        self.assertIn("b" * 64, az_approval.summary(42, record, "base-plans"))
+        record["confirm"] = dict(kind="vless", value="1\n2", digest="c" * 64)
+        component = az_approval.summary(42, record, "components")
+        self.assertIn(r"1\n2", component)
+        self.assertIn("c" * 64, component)
+        with self.assertRaises(ValueError):
+            az_approval.summary(42, record, "unknown")
+
+    def test_failed_final_audit_write_does_not_replay_the_change(self):
+        import az_audit
+        import contextlib
+        import io
+        log = io.StringIO()
+        change = Mock()
+        initial = az_audit.database(self.root)
+        with patch.object(az_audit, "database", side_effect=[initial, OSError("private-error")]), \
+                contextlib.redirect_stderr(log):
+            with az_audit.action(self.root, 42, "speed", self.key, value="20"):
+                change()
+        change.assert_called_once()
+        self.assertIn("статус", log.getvalue())
+        self.assertNotIn("private-error", log.getvalue())
+        self.assertEqual(self.call(42, "history", 0)["rows"][0][-1], "начато")
 
     def test_cli_audit_keeps_only_safe_arguments(self):
         import az_audit

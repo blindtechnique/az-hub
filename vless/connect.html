@@ -12,12 +12,12 @@
 html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
 main{max-width:660px;margin:auto;padding:clamp(14px,5vw,32px) 15px}
-header,footer{padding:0 5px}
+header{padding:0 5px}
 header{display:flex;align-items:center;gap:14px;margin-bottom:20px}
 .mark{flex:none;display:flex}
 .page-icon{flex:none;border-radius:30%;object-fit:cover}
 h1{font-size:clamp(21px,5.6vw,28px);line-height:1.2;overflow-wrap:anywhere;margin:3px 0}
-small,footer,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
+small,p{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
 small{font-weight:600}
 section{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:clamp(15px,4vw,25px)}
 dl{margin:0 0 20px;padding-bottom:18px;border-bottom:1px solid var(--line);font-size:14px}
@@ -49,19 +49,28 @@ summary{cursor:pointer;font-weight:600;padding:12px 0}
 .router-profile .native-choice::before{width:36px;height:36px;border-radius:10px}
 @media(max-width:450px){.connection .setup:has(#device option[value="router"]:checked){display:grid;grid-template-columns:minmax(0,1fr)}
  .connection .setup:has(#device option[value="router"]:checked) select{width:100%;max-width:none}}
-#keenetic{border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0 18px}
-#keenetic summary{cursor:pointer;font-weight:600}
 #native h2{margin:0;font-size:20px}
 #nativeApp .open{margin-bottom:9px}
 #nativeApp:not([hidden])+#nativeFiles .open{margin-top:9px;background:var(--paper);color:inherit;border:1px solid var(--line)}
 #nativeKey{font-size:16px;margin-top:8px}
 #nativeQR{text-align:center;margin-top:15px}
 #nativeCode{width:min(100%,300px);height:auto;image-rendering:pixelated}
-#qr{text-align:center;margin-top:16px}
-#code{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
+#qr,#incyQR,#mtQR{text-align:center;margin-top:16px}
+#code,#incyCode,#mtCode{width:min(100%,272px);height:auto;image-rendering:pixelated;border-radius:8px}
 p{margin:10px 0 0}
-footer{margin-top:16px}
-#status{color:var(--green)}
+#privacyNotice{width:min(390px,calc(100% - 32px));max-height:calc(100% - 40px);max-height:calc(100dvh - 40px);
+ margin:auto;padding:clamp(18px,5vw,26px);border:1px solid var(--line);border-radius:20px;
+ color:var(--fg);background:var(--paper);box-shadow:0 18px 70px #080c2638;overflow:auto;overscroll-behavior:contain}
+#privacyNotice::backdrop{background:#0b0f23a3}
+html:has(#privacyNotice[open]){overflow:hidden}
+main>#privacyText{margin:18px 4px}
+#privacyText h2{display:flex;align-items:center;gap:12px;margin:0;font-size:20px;line-height:1.25;overflow-wrap:anywhere}
+#privacyText svg{flex:none;padding:9px;color:var(--brand);background:var(--soft);border-radius:13px}
+#privacyMessage{font-size:16px;margin:14px 0}
+#privacyNotice label{display:flex;align-items:center;gap:10px;min-height:44px;margin:0;font-weight:500;cursor:pointer}
+#privacySkip{appearance:auto;accent-color:var(--button);width:20px;height:20px;min-height:0;flex:none;margin:0;padding:0;cursor:pointer}
+#privacyAccept{margin:14px 0 0}
+#status,#incyStatus,#mtStatus{color:var(--green)}
 #description{white-space:pre-wrap}
 #manual input{font-size:16px}
 .hero{position:relative;isolation:isolate;overflow:hidden;color:white;border:0;background:#262243;background:linear-gradient(114deg,#191932 2%,#30296b 65%,var(--button));margin-bottom:15px;box-shadow:0 6px 20px #11183b18}
@@ -81,6 +90,16 @@ footer{margin-top:16px}
 .setup label{font-size:20px;font-weight:700;margin:0}.setup select{width:auto;max-width:60%;min-width:0}
 .connection section{background:none;border:0;border-radius:0;padding:0}
 .connection .setup{padding-bottom:14px;border-bottom:1px solid var(--line)}
+.quick{border-radius:14px;border:1px solid var(--line);margin:16px 0;background:linear-gradient(120deg,var(--soft),transparent)}
+.quick summary{display:flex;align-items:center;gap:12px;padding:13px;list-style:none}
+.quick summary::-webkit-details-marker{display:none}
+.quick summary::after{content:"";flex:none;margin:0 6px 0 auto;width:8px;height:8px;border:solid var(--brand);border-width:0 2px 2px 0;transform:rotate(45deg)}
+.quick[open] summary::after{transform:rotate(225deg)}
+.quick small{display:block;color:var(--dim);font-size:13px;font-weight:400}
+.quick .guide,#mtActions{margin:0;padding:14px;border-top:1px solid var(--line);background:var(--paper);border-radius:0 0 14px 14px}
+#incy .open{margin-top:10px}
+#mtOpen{margin-top:0}
+#mtproxy svg{flex:none}
 .guide{margin:20px 0 0;padding:0;counter-reset:guide;list-style:none}
 .guide>li{position:relative;counter-increment:guide;padding:0 0 23px 42px}
 .guide>li:last-child{padding-bottom:0}
@@ -91,6 +110,8 @@ footer{margin-top:16px}
 #apps button,#nativeChoices button{display:inline-flex;justify-content:center;align-items:center;gap:8px;min-height:54px}
 #apps button[aria-pressed=true],#nativeChoices button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--brand)}
 #apps button::before,.native-choice::before{content:"";display:inline-block;flex:none;width:30px;height:30px;border-radius:8px;background:var(--app-icon) center/cover no-repeat}
+#apps button[value="incy"]::before,.incy-mark{content:"IN";display:inline-grid;flex:none;width:30px;height:30px;border-radius:8px;place-items:center;background:#b9da42;color:#111512;font-weight:900;font-size:15px}
+#apps:has(button[value="amnezia"]) button{flex-direction:column;gap:4px;flex-basis:104px}
 .native-choice{display:flex;align-items:center;gap:10px}
 .native-choice{font-weight:600}
 #nativeSingle{margin:8px 0 12px}
@@ -180,20 +201,56 @@ header h1{min-width:0}
 </ol>
 </div>
 </section>
+<details id="incy" class="quick" hidden>
+<summary><span class="incy-mark" aria-hidden="true">IN</span>
+<span><span data-en="INCY subscription">Единая подписка INCY</span>
+<small id="incySummary"></small></span></summary>
+<ol class="guide"><li><h3 class="step" data-en="Install INCY">Установите INCY</h3>
+<div id="incyInstall" class="row shops"></div>
+<p id="incyDesktop" hidden data-en="For AmneziaWG, use Android or iOS. Desktop support depends on the app version.">Для AmneziaWG рекомендуем Android или iOS. На компьютере поддержка зависит от версии INCY.</p>
+</li><li><h3 class="step" data-en="Add the subscription">Добавьте подписку</h3>
+<a class="open" id="incyOpen" data-en="Open in INCY">Открыть в INCY</a>
+<div class="row"><button id="incyCopy" data-en="Copy link">Скопировать ссылку</button><button id="incyToggle" aria-controls="incyQR" aria-expanded="false" data-en="Show QR">Показать QR</button></div>
+<div id="incyStatus" role="status"></div>
+<div id="incyManual" hidden><label for="incyUrl" data-en="Manual import link">Ссылка для ручного импорта</label><input id="incyUrl" autocomplete="off" readonly></div>
+<div id="incyQR" hidden><img id="incyCode" alt="QR-код подписки INCY"><p data-en="Scan the code in INCY.">Отсканируйте код в INCY.</p></div>
+<p data-en="If INCY did not open, copy the link and paste it into the app.">Если INCY не открылся, скопируйте ссылку и вставьте её в приложение.</p>
+</li><li><h3 class="step" data-en="Select a profile and connect">Выберите профиль и подключитесь</h3>
+<p data-en="Keep the DNS and routes supplied by the profile. Refresh this subscription in INCY after changes.">Оставьте DNS и маршруты из профиля. После изменений обновите эту же подписку в INCY.</p>
+</li></ol></details>
+<details id="mtproxy" class="quick" hidden>
+<summary>
+<!-- Telegram Logo.svg from https://telegram.org/tour/screenshots -->
+<svg width="30" height="30" viewBox="0 0 1000 1000" aria-hidden="true">
+<defs>
+<linearGradient x1="50%" y1="0%" x2="50%" y2="99.2583404%" id="mtTelegramBlue">
+<stop stop-color="#2AABEE" offset="0%"></stop>
+<stop stop-color="#229ED9" offset="100%"></stop>
+</linearGradient>
+</defs>
+<g stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
+<circle fill="url(#mtTelegramBlue)" cx="500" cy="500" r="500"></circle>
+<path d="M226.328419,494.722069 C372.088573,431.216685 469.284839,389.350049 517.917216,369.122161 C656.772535,311.36743 685.625481,301.334815 704.431427,301.003532 C708.567621,300.93067 717.815839,301.955743 723.806446,306.816707 C728.864797,310.92121 730.256552,316.46581 730.922551,320.357329 C731.588551,324.248848 732.417879,333.113828 731.758626,340.040666 C724.234007,419.102486 691.675104,610.964674 675.110982,699.515267 C668.10208,736.984342 654.301336,749.547532 640.940618,750.777006 C611.904684,753.448938 589.856115,731.588035 561.733393,713.153237 C517.726886,684.306416 492.866009,666.349181 450.150074,638.200013 C400.78442,605.66878 432.786119,587.789048 460.919462,558.568563 C468.282091,550.921423 596.21508,434.556479 598.691227,424.000355 C599.00091,422.680135 599.288312,417.758981 596.36474,415.160431 C593.441168,412.561881 589.126229,413.450484 586.012448,414.157198 C581.598758,415.158943 511.297793,461.625274 375.109553,553.556189 C355.154858,567.258623 337.080515,573.934908 320.886524,573.585046 C303.033948,573.199351 268.692754,563.490928 243.163606,555.192408 C211.851067,545.013936 186.964484,539.632504 189.131547,522.346309 C190.260287,513.342589 202.659244,504.134509 226.328419,494.722069 Z" fill="#FFFFFF"></path>
+</g>
+</svg>
+<span><span data-en="Telegram proxy">Прокси для Telegram</span>
+<small data-en="Works independently of your VPN">Работает независимо от VPN</small></span></summary>
+<div id="mtActions">
+<a class="open" id="mtOpen" target="_blank" rel="noopener noreferrer" data-en="Open in Telegram">Открыть в Telegram</a>
+<div class="row"><button id="mtCopy" data-en="Copy link">Скопировать ссылку</button><button id="mtToggle" aria-controls="mtQR" aria-expanded="false" data-en="Show QR">Показать QR</button></div>
+<div id="mtStatus" role="status"></div>
+<div id="mtManual" hidden><label for="mtUrl" data-en="Proxy link">Ссылка на прокси</label><input id="mtUrl" autocomplete="off" spellcheck="false" readonly></div>
+<div id="mtQR" hidden><img id="mtCode" alt="QR-код прокси для Telegram"></div>
+<p data-en="Confirm the connection in Telegram. Keep your link and QR code private.">Подтвердите подключение в Telegram. Не пересылайте ссылку и QR-код.</p>
+</div></details>
 <section id="picker" hidden>
-<label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle"></select>
+<label for="bundle" data-en="Choose a connection">Выберите подключение</label><select id="bundle" aria-describedby="incyHint"></select>
+<p id="incyHint" hidden></p>
 </section>
 <section id="native" hidden>
 <h2 id="nativeTitle"></h2>
 <p id="nativeMode"></p>
 <p id="nativeExpiry"></p>
-<details id="keenetic" hidden>
-<summary data-en="Set up Keenetic / Netcraze">Настроить Keenetic / Netcraze</summary>
-<p data-en="Enable the OpenVPN component. Paste the file contents into the OpenVPN configuration and enable receiving routes from the remote side.">Включите компонент OpenVPN. Скопируйте содержимое файла в «Конфигурация OpenVPN» и включите «Получать маршруты от удалённой стороны».</p>
-<p data-en="Use 1.1.1.1 and 8.8.8.8 as DNS servers on any interface. Check ISP DNS, DNS forwarding and IPv6 settings before connecting.">Укажите DNS 1.1.1.1 и 8.8.8.8 на любом интерфейсе. Проверьте DNS провайдера, транзит запросов и IPv6 перед подключением.</p>
-<p data-en="This copy shares your existing key. Use one device at a time.">У копии тот же ключ. Используйте его только на одном устройстве одновременно.</p>
-<a id="keeneticFile" class="open" download data-en="Keenetic / Netcraze · Download UDP .ovpn">Keenetic / Netcraze · Скачать UDP .ovpn</a>
-</details>
 <div class="label" id="nativeLabel" data-en="Application">Приложение</div>
 <div class="row" id="nativeChoices" role="group" aria-labelledby="nativeLabel"></div>
 <ol class="guide"><li><h3 class="step" data-en="Install the app">Установите приложение</h3>
@@ -222,14 +279,14 @@ header h1{min-width:0}
 <div class="row" id="apps" role="group" aria-labelledby="appLabel"></div>
 <ol class="guide"><li><h3 class="step" data-en="Install the app">Установите приложение</h3>
 <div id="install" class="row shops"></div>
-</li><li><h3 class="step" data-en="Add the subscription">Добавьте подписку</h3>
+</li><li><h3 class="step" id="importTitle"></h3>
 <label id="scopeLabel" for="scope" data-en="Profiles">Профили</label><select id="scope"></select>
 <label id="transportLabel" for="transport" data-en="Transport">Транспорт</label><select id="transport"></select>
 <p id="hint"></p>
 <a class="open" id="open" data-en="Add subscription">Добавить подписку</a>
 <div class="row"><button id="copy" data-en="Copy link">Скопировать ссылку</button><button id="toggle" aria-controls="qr" aria-expanded="false" data-en="Show QR">Показать QR</button></div>
 <div id="status" role="status"></div>
-<div id="manual" hidden><label for="url" data-en="Manual import link">Ссылка для ручного импорта</label><input id="url" readonly></div>
+<div id="manual" hidden><label id="manualLabel" for="url"></label><input id="url" autocomplete="off" spellcheck="false" readonly></div>
 <div id="qr" hidden><img id="code" alt="QR-код выбранной подписки"><p id="scan"></p></div>
 <p id="help"></p></li><li><h3 class="step" data-en="Connect">Подключитесь</h3><p id="connectHint"></p></li></ol>
 <div id="download" hidden>
@@ -240,7 +297,14 @@ header h1{min-width:0}
 </section>
 <section id="empty" role="status" hidden></section>
 </section>
-<footer data-en="Keep this link private. Anyone who has it can use your access.">Это личная ссылка. Каждый, у кого она есть, может пользоваться вашим доступом.</footer>
+<div id="privacyText">
+<h2><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></svg><span id="privacyTitle" data-en="Keep this link private">Это личная ссылка</span></h2>
+<p id="privacyMessage" data-en="Anyone who has it can use your access.">Каждый, у кого она есть, может пользоваться вашим доступом.</p>
+</div>
+<dialog id="privacyNotice" hidden aria-labelledby="privacyTitle" aria-describedby="privacyMessage">
+<label><input id="privacySkip" type="checkbox" autocomplete="off"><span data-en="Don’t show again">Не показывать больше</span></label>
+<button id="privacyAccept" type="button" class="open" autofocus data-en="Got it">Понятно</button>
+</dialog>
 </main>
 <script nonce="@NONCE@">
 const qrLibrary=(()=>{
@@ -253,7 +317,7 @@ const qrLibrary=(()=>{
 (()=>{
  const page=/*@PAGE@*/null
  const el=id=>document.getElementById(id)
- const appNames={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box'}
+ const appNames={happ:'Happ',v2rayng:'v2rayNG',singbox:'sing-box',incy:'INCY',amnezia:'AmneziaVPN'}
  const entries=()=>({all:tr('Все доступные · выбор в приложении','All available · choose in the app'),tcp:'TCP REALITY',xhttp:'XHTTP REALITY',tls:'XHTTP TLS'})
  const modes=()=>({az:'AntiZapret',both:tr('AntiZapret + полный VPN','AntiZapret + full VPN'),vpn:tr('Только полный VPN','Full VPN only')})
  const hints=()=>({az:tr('Через VPN идут только выбранные сайты.','Only selected sites use the VPN.'),both:tr('В приложении можно переключаться между AntiZapret и полным VPN.','Switch between AntiZapret and full VPN in the app.'),vpn:tr('Весь трафик внутри VPN идёт через сервер.','All VPN traffic goes through the server.')})
@@ -270,13 +334,17 @@ const qrLibrary=(()=>{
   el('client').hidden=false
  }
  const allBundles=page.bundles||[page]
- const bundles=allBundles.filter(b=>b.format!=='keenetic')
+ const proxyOnly=page.mtproxy?.only===true&&Array.isArray(page.bundles)&&!page.bundles.length&&!page.incy
+ const grants=allBundles.filter(b=>b.format!=='keenetic')
+ // Subscription-only profiles belong in the INCY section, not in the individual app picker.
+ const bundles=grants.filter(b=>!b.incyOnly)
  // Derive the catalogue exclusively from downloads granted to this page.
  const routerLevels=new Map([['wg',0],['1.5',1],['2.0',1],['3.1',2]])
  const vendors=[['keenetic','Keenetic / Netcraze'],['mikrotik','MikroTik / RouterOS'],
   ['openwrt','OpenWrt'],['tplink','TP-Link']].map(([id,name])=>{
    const profiles=[]
    for(const b of allBundles){
+    if(b.incyOnly)continue
     const token=id==='keenetic'?b.keenetic:b.routers?.[id]
     if(!/^[a-f0-9]{64}$/.test(token)||!['az','vpn'].includes(b.mode))continue
     if(b.routerWG){
@@ -293,7 +361,7 @@ const qrLibrary=(()=>{
    return {id,name,profiles}
  }).filter(v=>v.profiles.length)
  const accountInfo=page.account
- const displayedUntil=accountInfo?.until??(bundles.length===1&&bundles[0].format!=='ovpn'?bundles[0].expires:null)
+ const displayedUntil=accountInfo?.until??(grants.length===1&&grants[0].format!=='ovpn'?grants[0].expires:null)
  const picker=el('bundle')
  const device=el('device')
  const systems=['Android','iOS','Windows','macOS','Linux']
@@ -303,6 +371,27 @@ const qrLibrary=(()=>{
  const tr=(ru,en)=>lang==='en'?en:ru
  let lastApp=preference('app')
  function remember(key,value){try{localStorage.setItem('az-page-'+key,value)}catch{}}
+ function privacyNotice(){
+  const note=el('privacyText'),dialog=el('privacyNotice')
+  if(!el('empty').hidden||(displayedUntil&&displayedUntil<=Date.now()/1000)||preference('privacy')==='1'){
+   note.hidden=true
+   return
+  }
+  // Without modal support the original warning remains readable in the page.
+  if(typeof dialog.showModal!=='function')return
+  const skip=el('privacySkip')
+  skip.checked=false
+  el('privacyAccept').onclick=()=>{
+   if(skip.checked)remember('privacy','1')
+   dialog.close()
+  }
+  dialog.prepend(note)
+  dialog.hidden=false
+  try{dialog.showModal()}catch{
+   dialog.hidden=true
+   dialog.before(note)
+  }
+ }
  function tap(){
   if(!globalThis.matchMedia?.('(any-pointer: coarse)').matches||
      globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches)return
@@ -327,8 +416,8 @@ const qrLibrary=(()=>{
  }
  const deadline=n=>n?tr('До ','Until ')+new Date(n*1000).toLocaleString((lang==='en'?'en-US':'ru-RU'),{dateStyle:'medium',timeStyle:'short'}):tr('Бессрочно','No expiry')
  function showAccount(){
-  const individual=!page.account&&bundles.length===1
-  const profile=allBundles[0],q=profile.usage
+  const individual=!page.account&&grants.length===1
+  const q=allBundles[0]?.usage
   const account=page.account||(individual?{until:displayedUntil,limit:q?.limit,used:q?q.up+q.down:null}:{})
   const {until,limit,used}=account
   el('deadline').textContent=until==null?'':deadline(until)
@@ -347,36 +436,68 @@ const qrLibrary=(()=>{
    }
   }
  }
+ const allSystems=url=>Object.fromEntries(systems.map(os=>[os,url]))
  const installers={
+  incy:allSystems('https://github.com/INCY-DEV/incy-platforms/releases/tag/latest'),
+  amnezia:allSystems('https://amnezia.org/downloads'),
   happ:{Android:'https://play.google.com/store/apps/details?id=com.happproxy',iOS:'https://www.happ.su/main',macOS:'https://www.happ.su/main',Windows:'https://github.com/Happ-proxy/happ-desktop/releases/latest',Linux:'https://github.com/Happ-proxy/happ-desktop/releases/latest'},
   v2rayng:{Android:'https://github.com/2dust/v2rayNG/releases/latest'},
   singbox:{Android:'https://sing-box.sagernet.org/clients/android/',iOS:'https://sing-box.sagernet.org/clients/apple/',macOS:'https://sing-box.sagernet.org/clients/apple/',Windows:'https://sing-box.sagernet.org/clients/desktop/',Linux:'https://sing-box.sagernet.org/clients/desktop/'}
  }
  const awgDownloads={Android:'amneziawg-android',iOS:'amneziawg-apple',macOS:'amneziawg-apple',Windows:'amneziawg-windows',Linux:'amneziawg-tools'}
  const happAssets='https://github.com/Happ-proxy/happ-desktop/releases/latest/download/'
+ const incyAssets='https://github.com/INCY-DEV/incy-platforms/releases/download/latest/'
  const sbAssets='https://github.com/SagerNet/sing-box/releases/download/v1.14.9/'
  const amAssets='https://github.com/amnezia-vpn/amnezia-client/releases/download/5.1.1.10/AmneziaVPN_5.1.1.10_'
  const play=id=>'https://play.google.com/store/apps/details?id='+id
  const packages={
+  incy:{
+   Android:[['Google Play',play('llc.itdev.incy')],['APK',incyAssets+'Incy.apk']],
+   iOS:[['App Store','https://apps.apple.com/ru/app/incy/id6756943388']],
+   Windows:[['x64',incyAssets+'incy-windows-setup.exe'],['ARM64',incyAssets+'incy-windows-arm64-setup.exe']],
+   macOS:[['Apple Silicon',incyAssets+'incy-macos-arm64.dmg'],['Intel',incyAssets+'incy-macos-intel.dmg']],
+   Linux:[['DEB · x64',incyAssets+'incy-linux-x64.deb'],['RPM · x64',incyAssets+'incy-linux-x64.rpm'],['DEB · ARM64',incyAssets+'incy-linux-arm64.deb'],['RPM · ARM64',incyAssets+'incy-linux-arm64.rpm']]},
   happ:{
    iOS:[['App Store · RU (NetTrace Pro)','https://apps.apple.com/ru/app/nettrace-pro/id6836293671'],['App Store · Global','https://apps.apple.com/us/app/happ-proxy-utility/id6504287215']],
    Android:[['APK','https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk']],
-   Windows:[['EXE · x64',happAssets+'setup-Happ.x64.exe'],['EXE · ARM64',happAssets+'setup-Happ.arm64.exe']],
+   Windows:[['x64',happAssets+'setup-Happ.x64.exe'],['ARM64',happAssets+'setup-Happ.arm64.exe']],
    Linux:[['DEB · x64',happAssets+'Happ.linux.x64.deb'],['RPM · x64',happAssets+'Happ.linux.x64.rpm'],['DEB · ARM64',happAssets+'Happ.linux.arm64.deb'],['RPM · ARM64',happAssets+'Happ.linux.arm64.rpm']]},
-  v2rayng:{Android:[['APK · Universal','https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_universal.apk'],['GitHub Releases',installers.v2rayng.Android]]},
-  singbox:{Android:[['Google Play',play('io.nekohasekai.sfa')],['APK · Universal',sbAssets+'SFA-1.14.9-universal.apk']],
+  v2rayng:{Android:[['APK','https://github.com/2dust/v2rayNG/releases/download/2.3.15/v2rayNG_2.3.15_universal.apk'],['GitHub',installers.v2rayng.Android]]},
+  singbox:{Android:[['Google Play',play('io.nekohasekai.sfa')],['APK',sbAssets+'SFA-1.14.9-universal.apk']],
    iOS:[['App Store','https://apps.apple.com/app/sing-box-mt/id6785326793']],
-   Windows:[['EXE · x64',sbAssets+'SFW-1.14.9-x64.exe'],['EXE · ARM64',sbAssets+'SFW-1.14.9-arm64.exe']]},
-  AmneziaVPN:{Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],Windows:[['EXE · x64',amAssets+'windows_x64.exe']]},
+   Windows:[['x64',sbAssets+'SFW-1.14.9-x64.exe'],['ARM64',sbAssets+'SFW-1.14.9-arm64.exe']]},
+  AmneziaVPN:{
+   iOS:[['App Store','https://apps.apple.com/app/amneziavpn/id1600529900'],['ruGuide','https://docs.amnezia.org/ru/documentation/instructions/installing-amneziavpn-on-ios/']],
+   Android:[['Google Play',play('org.amnezia.vpn')],['APK · Android 11+ ARM64',amAssets+'android11+_arm64-v8a.apk'],['APK · Android 9–10 ARM64',amAssets+'android9-10_arm64-v8a.apk']],
+   Windows:[['x64',amAssets+'windows_x64.exe']]},
   AmneziaWG:{Android:[['Google Play',play('org.amnezia.awg')],['APK','https://github.com/amnezia-vpn/amneziawg-android/releases/download/v3.1.20260814/AmneziaWG-3.1.202060814.apk']],iOS:[['App Store','https://apps.apple.com/app/id6478942365']]},
-  WireGuard:{Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],Windows:[['EXE','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
-  'OpenVPN Connect':{Android:[['Google Play',play('net.openvpn.openvpn')]],Windows:[['MSI','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
+  WireGuard:{
+   iOS:[['App Store','https://apps.apple.com/app/wireguard/id1441195209']],
+   Android:[['Google Play',play('com.wireguard.android')],['APK','https://download.wireguard.com/android-client/com.wireguard.android-1.0.20260315.apk']],
+   Windows:[['','https://download.wireguard.com/windows-client/wireguard-installer.exe']]},
+  'OpenVPN Connect':{
+   iOS:[['App Store','https://apps.apple.com/app/openvpn-connect/id590379981']],
+   Android:[['Google Play',play('net.openvpn.openvpn')]],
+   Windows:[['','https://openvpn.net/downloads/openvpn-connect-v3-windows.msi']]}
+ }
+ function installLabel(app,platform,variant,links){
+  if(!links){
+   if(app==='AmneziaWG')return tr('Версия для ','Version for ')+platform+tr(' на GitHub',' on GitHub')
+   if(['OpenVPN','WireGuard','singbox'].includes(app))return tr('Установка для ','Install on ')+platform
+  }
+  if(variant==='GitHub')return tr('Другие версии на GitHub','Other versions on GitHub')
+  if(variant==='ruGuide')return tr('Установка в России','Install in Russia (RU)')
+  if(variant==='Google Play'||variant.startsWith('App Store'))return variant
+  if(variant&&(platform==='Linux'||platform==='Android'))return tr('Скачать ','Download ')+variant
+  return tr('Скачать для ','Download for ')+platform+(links?.length>1?' · '+variant:'')
  }
  function showInstall(id,app,fallback){
-  const links=packages[app]?.[device.value]||[[tr('Скачать ','Download ')+(appNames[app]||app)+tr(' для ',' for ')+device.value,fallback]]
-  el(id).replaceChildren(...links.map(([label,href])=>{
+  const platform=device.value,links=packages[app]?.[platform]
+  el(id).replaceChildren(...(links||[['',fallback]]).map(([variant,href])=>{
    const a=document.createElement('a')
-   a.className='install';a.textContent=label;a.href=href;a.target='_blank';a.rel='noopener noreferrer'
+   a.className='install';a.textContent=installLabel(app,platform,variant,links)
+   a.title=(appNames[app]||app)+' · '+a.textContent+(links?.length===1&&variant==='x64'?' · x64':'')
+   a.href=href;a.target='_blank';a.rel='noopener noreferrer'
    return a
   }))
  }
@@ -390,15 +511,16 @@ const qrLibrary=(()=>{
   el('support').title=tr('Поддержка','Support')
   el('support').setAttribute('aria-label',el('support').title)
   for(const [id,ru,en] of [['totalMeter','Расход квоты','Quota usage'],['nativeKey','Ключ AmneziaVPN','AmneziaVPN key']])el(id).setAttribute('aria-label',tr(ru,en))
-  el('code').alt=tr('QR-код выбранной подписки','QR code for the selected subscription')
+  el('incyCode').alt=tr('QR-код подписки INCY','INCY subscription QR code')
+  el('mtCode').alt=tr('QR-код прокси для Telegram','Telegram proxy QR code')
   el('nativeCode').alt=tr('QR-код конфигурации','Configuration QR code')
  }
  function platformOptions(value){
-  const options=bundles.length?systems.map(s=>new Option(s,s)):[]
+  const options=grants.length?systems.map(s=>new Option(s,s)):[]
   if(vendors.length)options.push(new Option(vendors.length===1?vendors[0].name:tr('Роутер','Router'),'router'))
   device.replaceChildren(...options)
-  device.value=bundles.length?value:'router'
-  el('platformRow').hidden=!bundles.length
+  device.value=grants.length?value:'router'
+  el('platformRow').hidden=!grants.length
  }
  function showRouter(){
   const vendor=vendors.find(v=>v.name===el('vendor').value)||vendors[0]
@@ -493,7 +615,7 @@ const qrLibrary=(()=>{
   }
   document.addEventListener('change',event=>{if(event.target.matches('select'))tap()})
   document.addEventListener('click',event=>{
-   if(event.target.closest('#apps button,#nativeChoices button,#toggle,#nativeToggle,#open,#nativeOpen'))tap()
+   if(event.target.closest('#apps button,#nativeChoices button,#toggle,#nativeToggle,#open,#nativeOpen,#incyOpen,#incyToggle,#mtOpen,#mtToggle'))tap()
   })
   const saved=preference('os')
   platformOptions(detectOS()||(systems.includes(saved)?saved:systems[0]))
@@ -600,38 +722,187 @@ const qrLibrary=(()=>{
    if(current===keyRevision)el('nativeHelp').textContent=hasFile?tr('Ключ AmneziaVPN недоступен. Скачайте файл .conf.','AmneziaVPN key unavailable. Download the .conf file.'):tr('Не удалось загрузить ключ AmneziaVPN. Обновите страницу.','Could not load the AmneziaVPN key. Refresh the page.')
   }
  }
+ // Keep each page-wide grant separate from the selected VPN profile.
+ function importControls(...ids){
+  const [open,copy,toggle,manual,url,qr,code,status]=ids.map(el)
+  function hideQR(){
+   qr.hidden=true
+   code.removeAttribute('src')
+   toggle.setAttribute('aria-expanded','false')
+   toggle.textContent=tr('Показать QR','Show QR')
+  }
+  function clear(){
+   hideQR()
+   open.removeAttribute('href')
+   open.hidden=copy.hidden=toggle.hidden=manual.hidden=true
+   copy.onclick=toggle.onclick=null
+   url.value=status.textContent=''
+  }
+  function show(deep,raw,scan=raw,key=false){
+   open.href=deep
+   open.hidden=copy.hidden=toggle.hidden=false
+   url.value=raw
+   copy.textContent=key?tr('Скопировать ключ','Copy key'):tr('Скопировать ссылку','Copy link')
+   copy.onclick=async function copyValue(){
+    try{
+     await navigator.clipboard.writeText(raw)
+     if(copy.onclick!==copyValue)return
+     status.textContent=key?tr('Ключ скопирован','Key copied'):tr('Ссылка скопирована','Link copied')
+     tap()
+    }catch{
+     if(copy.onclick!==copyValue)return
+     manual.hidden=false;url.select()
+     status.textContent=key?tr('Скопируйте выделенный ключ','Copy the selected key'):tr('Скопируйте выделенную ссылку','Copy the selected link')
+    }
+   }
+   toggle.onclick=()=>{
+    if(!qr.hidden){hideQR();return}
+    try{code.src=qrLibrary.generate(scan).toDataURL({scale:8,off:[255,255,255,255]})}
+    catch{
+     status.textContent=key?tr('QR недоступен. Скопируйте ключ.','QR unavailable. Copy the key.'):tr('QR недоступен. Скопируйте ссылку.','QR unavailable. Copy the link.')
+     return
+    }
+    qr.hidden=false
+    toggle.setAttribute('aria-expanded','true')
+    toggle.textContent=tr('Скрыть QR','Hide QR')
+   }
+  }
+  return {clear,show}
+ }
+ const subscription=importControls('open','copy','toggle','manual','url','qr','code','status')
+ const unified=importControls('incyOpen','incyCopy','incyToggle','incyManual','incyUrl','incyQR','incyCode','incyStatus')
+ const proxy=importControls('mtOpen','mtCopy','mtToggle','mtManual','mtUrl','mtQR','mtCode','mtStatus')
+ function showProxy(){
+  const panel=el('mtproxy'), grant=page.mtproxy
+  proxy.clear()
+  panel.hidden=true
+  if((!proxyOnly&&(!systems.includes(device.value)||!page.bundles?.length))||!page.client||grant?.name!==page.client||
+     typeof grant.link!=='string'||(page.account?.until&&page.account.until<=Date.now()/1000)){
+   panel.open=false
+   return
+  }
+  // Only accept the canonical URL issued by Telemt. Its IPv6 query value has no brackets.
+  const parsed=/^https:\/\/t\.me\/proxy\?server=([A-Za-z0-9.:-]{1,253})&port=([1-9]\d{0,4})&secret=([a-fA-F0-9]{32}|dd[a-fA-F0-9]{32}|ee[a-fA-F0-9]{32}(?:[a-fA-F0-9]{2}){1,253})$/.exec(grant.link)
+  if(!parsed||Number(parsed[2])>65535)return
+  const host=parsed[1]
+  if(host.includes(':')){
+   try{new URL('https://['+host+']')}catch{return}
+  }else if(!host.includes('.')||!host.split('.').every(part=>/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(part)))return
+  proxy.show(grant.link,grant.link)
+  panel.hidden=false
+  if(proxyOnly)panel.open=true
+ }
+ const isToken=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)
+ function showUnified(){
+  unified.clear()
+  el('incy').hidden=true
+  if(!systems.includes(device.value)||!isToken(page.incy))return
+  const link=new URL(page.incy,location.href)
+  if(link.protocol!=='https:')return
+  el('incy').hidden=false
+  if(!bundles.length)el('incy').open=true
+  el('incySummary').textContent=page.incyVless?tr('VLESS и AmneziaWG по одной ссылке','VLESS and AmneziaWG in one link'):tr('Профили AmneziaWG','AmneziaWG profiles')
+  el('incyDesktop').hidden=['Android','iOS'].includes(device.value)
+  showInstall('incyInstall','incy',installers.incy[device.value])
+  unified.show('incy://add/'+link.href,link.href)
+ }
+ function resource(value){
+  if(!isToken(value)&&!(typeof value==='string'&&value.startsWith('https://')))return
+  try{
+   const url=new URL(value,location.href)
+   if(url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&!url.hash&&isToken(url.pathname.split('/').pop()))return url
+  }catch{}
+ }
+ function incyGroups(bundle){
+  if(bundle.hwid||bundle.file||bundle.amnezia?.[''])return []
+  return (bundle.combined||[]).filter(([app,transport,scope,link])=>
+   app==='happ'&&transport==='all'&&['az','both','vpn'].includes(scope)&&typeof link==='string'&&/^https:\/\//.test(link))
+ }
+ function showPicker(active){
+  const hidden=device.value==='router'||bundles.length<2
+  el('picker').hidden=hidden
+  const suggest=!hidden&&installers.incy[device.value]&&(el('incy').hidden||!page.incyVless)&&!incyGroups(active).length
+  let found=false
+  if(bundles.length>1)bundles.forEach((bundle,i)=>{
+   const available=suggest&&incyGroups(bundle).length
+   picker.children[i].text=available?bundle.label+' · INCY':bundle.label
+   if(available)found=true
+  })
+  el('incyHint').hidden=!found
+  el('incyHint').textContent=found?tr('Для импорта в INCY выберите VLESS.','To import into INCY, select VLESS.'):''
+ }
+ function appChoices(bundle){
+  const choices=[...(bundle.combined||[]),...(bundle.choices||[])]
+  if(!bundle.hwid)for(const [kind,grant,file] of bundle.amneziaKeys||[]){
+   if(!['tcp','xhttp','tls'].includes(kind)||!['az','vpn'].includes(grant))continue
+   const key=resource(file)
+   if(key)choices.push(['amnezia',kind,grant,key])
+  }
+  for(const [,,scope,link,files] of incyGroups(bundle)){
+   // INCY understands full Xray JSON. Never substitute a plain VLESS URI.
+   choices.push(['incy','all',scope,link])
+   for(const [kind,grant,file] of files||[]){
+    if(!['tcp','xhttp','tls'].includes(kind)||!['az','vpn'].includes(grant)||(scope!=='both'&&scope!==grant))continue
+    const source=resource(file)
+    if(!source)continue
+    const key=resource(bundle.amneziaFiles?.[source.pathname.split('/').pop()])
+    if(key)choices.push(['amnezia',kind,grant,key])
+   }
+  }
+  return choices
+ }
+ async function loadXrayKey(url,current){
+  if(url.origin!==new URL(location.href).origin){
+   // The page can live on a different host. Do not fetch a secret across origins.
+   el('open').href=url.href
+   el('open').textContent=tr('Скачать .vpn','Download .vpn')
+   el('open').hidden=false
+   el('help').textContent=tr('Импортируйте файл в AmneziaVPN. После изменения настроек скачайте его заново.','Import the file into AmneziaVPN. Download it again after changing settings.')
+   return
+  }
+  el('status').textContent=tr('Загрузка ключа…','Loading key…')
+  try{
+   const response=await fetch(url.href,{cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'})
+   if(!response.ok)throw Error()
+   const key=await response.text()
+   if(current!==revision)return
+   if(!/^vpn:\/\/[A-Za-z0-9_-]+$/.test(key))throw Error()
+   el('status').textContent=''
+   subscription.show(key,key,key,true)
+  }catch{
+   if(current===revision)el('status').textContent=tr('Не удалось загрузить ключ AmneziaVPN. Обновите страницу.','Could not load the AmneziaVPN key. Refresh the page.')
+  }
+ }
  function select(page,selected={}){
   clearKey()
   revision++
+  showUnified()
+  showProxy()
+  subscription.clear()
   el('panel').hidden=true
   el('native').hidden=true
-  el('keenetic').open=false
-  el('keenetic').hidden=true
-  el('keeneticFile').removeAttribute('href')
   el('nativeToggle').setAttribute('aria-expanded','false')
   el('nativeQR').hidden=true
   el('nativeCode').removeAttribute('src')
-  el('code').removeAttribute('src')
-  el('qr').hidden=true
-  el('url').value=''
-  el('open').removeAttribute('href')
   el('files').replaceChildren()
   el('apps').replaceChildren()
   el('empty').hidden=true
   el('routerPage').hidden=true
   el('routerProfiles').replaceChildren()
-  el('picker').hidden=device.value==='router'||bundles.length<2
+  showPicker(page)
   if(device.value==='router'&&vendors.length)return showRouter()
+  if(!page){
+   if(!el('incy').hidden||!el('mtproxy').hidden)return
+   el('empty').textContent=tr('Нет доступных подключений. Обновите страницу.','No connections available. Refresh the page.')
+   el('empty').hidden=false
+   return
+  }
   if(page.file||page.amnezia?.['']){
    el('native').hidden=false
    el('nativeTitle').hidden=bundles.length>1
    el('nativeTitle').textContent=page.label
    el('nativeMode').textContent=hints()[page.mode]
    const openvpn=page.format==='ovpn'
-   if(openvpn&&page.mode==='az'&&page.file&&/^[a-f0-9]{64}$/.test(page.keenetic)){
-    el('keeneticFile').href=new URL(page.keenetic,location.href).href
-    el('keenetic').hidden=false
-   }
    el('nativeExpiry').textContent=!openvpn&&page.expires&&(!displayedUntil||page.expires<displayedUntil)?tr('Срок подключения · ','Connection expiry · ')+deadline(page.expires):''
    const help=openvpn?tr('Импортируйте файл .ovpn в приложение OpenVPN.','Import the .ovpn file into OpenVPN.'):tr('Импортируйте файл .conf в ','Import the .conf file into ')+(page.format==='wg'?'WireGuard.':'AmneziaWG.')
    el('nativeHelp').textContent=help
@@ -736,21 +1007,21 @@ const qrLibrary=(()=>{
    }
    return
   }
-  const choices=[...(page.combined||[]),...page.choices]
+  const choices=appChoices(page)
   const apps=Object.keys(appNames).filter(a=>installers[a][device.value]&&(!page.hwid||a==='happ')&&choices.some(row=>row[0]===a))
   if(!apps.length){
    el('empty').textContent=tr('Для этой платформы в выданной ссылке нет подходящих приложений. Выберите другую платформу.','This link has no compatible apps for the selected platform. Choose another platform.')
    el('empty').hidden=false
    return
   }
-  let app=apps.includes(lastApp)?lastApp:apps[0],scan=''
+  let app=apps.includes(lastApp)?lastApp:apps[0]
   el('apps').replaceChildren()
   mode.replaceChildren()
   entry.replaceChildren()
   const rules=[]
   if(page.hwid)rules.push(tr('включена привязка устройства (HWID)','device binding (HWID) enabled'))
   if(page.expires&&(!displayedUntil||page.expires<displayedUntil))rules.push(deadline(page.expires))
-  if(page.usage?.limit&&(bundles.length>1||accountInfo))rules.push(tr('остаток ','remaining data: ')+size(Math.max(0,page.usage.limit-page.usage.up-page.usage.down)))
+  if(page.usage?.limit&&(grants.length>1||accountInfo))rules.push(tr('остаток ','remaining data: ')+size(Math.max(0,page.usage.limit-page.usage.up-page.usage.down)))
   el('profileRule').textContent=tr('Для этого подключения · ','For this connection · ')+rules.join(' · ')
   el('profileRule').hidden=!rules.length
   function options(select,values,names,preferred){
@@ -758,18 +1029,11 @@ const qrLibrary=(()=>{
    select.value=values.includes(preferred)?preferred:values[0]
    select.disabled=values.length===1
   }
-  function hideQR(){
-   el('qr').hidden=true
-   el('code').removeAttribute('src')
-   el('toggle').setAttribute('aria-expanded','false')
-   el('toggle').textContent=tr('Показать QR','Show QR')
-  }
   function update(){
    revision++
-   hideQR()
-   el('manual').hidden=true
-   el('status').textContent=''
+   subscription.clear()
    const row=choices.find(([a,t,s])=>a===app&&t===entry.value&&s===mode.value)
+   const key=app==='amnezia'
    const files=page.files?.[row.slice(0,3).join('-')]||{}
    const downloads=row[4]||Object.entries(files).map(([scope,token])=>[null,scope,token])
    el('files').replaceChildren(...downloads.map(([kind,scope,token])=>{
@@ -781,24 +1045,35 @@ const qrLibrary=(()=>{
    }))
    el('download').hidden=!el('files').children.length
    const link=row[3]
+   el('importTitle').textContent=key?tr('Добавьте профиль','Add the profile'):tr('Добавьте подписку','Add the subscription')
+   el('manualLabel').textContent=key?tr('Ключ AmneziaVPN','AmneziaVPN key'):tr('Ссылка для ручного импорта','Manual import link')
+   el('code').alt=key?tr('QR-код ключа AmneziaVPN','AmneziaVPN key QR code'):tr('QR-код выбранной подписки','QR code for the selected subscription')
+   el('open').textContent=tr('Открыть в ','Open in ')+appNames[app]
+   showInstall('install',key?'AmneziaVPN':app,installers[app][device.value])
+   el('connectHint').textContent=tr('В ','In ')+appNames[app]+tr(' выберите добавленный профиль и включите подключение.',', select the new profile and connect.')
+   el('hint').textContent=hints()[mode.value]+(entry.value==='all'&&!entry.hidden?tr(' Выберите транспорт в приложении после импорта.',' Choose a transport in the app after importing.'):'')
+   el('scan').textContent=tr('Отсканируйте код в ','Scan the code in ')+appNames[app]+'.'
+   if(key){
+    el('help').textContent=tr('Вставьте ключ в AmneziaVPN. Профиль не обновляется автоматически. После изменений импортируйте новый ключ.','Paste the key into AmneziaVPN. This profile does not update automatically. Import a new key after changes.')
+    return loadXrayKey(link,revision)
+   }
    let raw=link,deep
    if(app==='singbox'){
     deep=link
     raw=new URL(link).searchParams.get('url')
+   }else if(app==='incy'){
+    deep='incy://add/'+raw
    }else if(app==='happ'){
     deep='happ://add/'+raw
    }else{
     // v2rayNG 2.4.5 decodes the URL twice. Preserve the encoded group name.
     deep='v2rayng://install-config?url='+encodeURIComponent(raw.replaceAll('%','%25'))
    }
-   scan=app==='singbox'?deep:raw
-   el('url').value=raw
-   el('open').href=deep
-   el('open').textContent=tr('Открыть в ','Open in ')+appNames[app]
-   showInstall('install',app,installers[app][device.value])
-   el('connectHint').textContent=tr('В ','In ')+appNames[app]+tr(' выберите добавленный профиль и включите подключение.',', select the new profile and connect.')
-   el('hint').textContent=hints()[mode.value]+(entry.value==='all'&&!entry.hidden?tr(' Выберите транспорт в приложении после импорта.',' Choose a transport in the app after importing.'):'')
-   el('scan').textContent=tr('Отсканируйте код в ','Scan the code in ')+appNames[app]+'.'
+   subscription.show(deep,raw,app==='singbox'?deep:raw)
+   if(app==='incy'){
+    el('help').textContent=tr('Здесь только VLESS. Вставьте ссылку в INCY и обновите подписку. Оставьте DNS и маршруты из профиля.','VLESS only. Paste the link into INCY and refresh the subscription. Keep the DNS and routes supplied by the profile.')
+    return
+   }
    el('help').textContent=app==='singbox'?tr('Если приложение не открылось, создайте удалённый профиль по ссылке или отсканируйте QR.','If the app did not open, add a remote profile using the link or scan the QR code.'):tr('Если приложение не открылось, добавьте подписку по ссылке. После импорта обновите её в приложении.','If the app did not open, add the subscription using the link, then refresh it in the app.')
   }
   function chooseTransport(preferred){
@@ -825,33 +1100,17 @@ const qrLibrary=(()=>{
   }
   for(const a of apps){
    const b=document.createElement('button')
+   if(a==='amnezia'){b.className='native-choice';b.setAttribute('data-app','AmneziaVPN')}
+   if(a==='incy')b.setAttribute('aria-label','INCY')
    b.textContent=appNames[a];b.value=a;b.onclick=()=>{remember('app',a);chooseApp(a)}
    el('apps').append(b)
   }
   entry.onchange=update
   mode.onchange=()=>chooseTransport()
-  el('copy').onclick=async()=>{
-   const current=revision
-   try{
-    await navigator.clipboard.writeText(el('url').value)
-    if(current===revision){el('status').textContent=tr('Ссылка скопирована','Link copied');tap()}
-   }catch{
-    if(current!==revision)return
-    el('manual').hidden=false;el('url').select()
-    el('status').textContent=tr('Скопируйте выделенную ссылку','Copy the selected link')
-   }
-  }
-  el('toggle').onclick=()=>{
-   if(!el('qr').hidden){hideQR();return}
-   try{el('code').src=qrLibrary.generate(scan).toDataURL({scale:8,off:[255,255,255,255]})}
-   catch{el('status').textContent=tr('QR недоступен. Скопируйте ссылку.','QR unavailable. Copy the link.');return}
-   el('qr').hidden=false
-   el('toggle').setAttribute('aria-expanded','true')
-   el('toggle').textContent=tr('Скрыть QR','Hide QR')
-  }
   chooseApp(app,selected)
   el('panel').hidden=false
  }
  init()
+ privacyNotice()
 })()
 </script>

@@ -9,11 +9,19 @@ import re
 import json
 import subprocess
 import sys
+import os
+
+# Also loaded directly by path, without the overlay on sys.path.
+_BIN = str(Path(__file__).resolve().parent)
+if _BIN not in sys.path:
+    sys.path.insert(0, _BIN)
+from az_base_update import AZ_SERVERS, ovpn_template
 
 LAYER_REPO = "https://github.com/blindtechnique/az-hub.git"
 LAYER_REV_FILE = "/opt/antizapret-awg/.layer-rev"
 LAYER_BRANCH_FILE = "/opt/antizapret-awg/.layer-branch"
-BOT_ENV = "/opt/antizapret-awg/bot.env"
+BOT_ENV = ("/var/lib/az-hub/state/bot.env" if os.path.isfile("/opt/antizapret-awg/.state-v1")
+           else "/opt/antizapret-awg/bot.env")
 
 
 def sh(cmd, timeout=60):
@@ -41,14 +49,31 @@ def _write(path, data):
 BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
 # The latest reviewed transition is distinct from the initial install pin.
-REVIEWED_COMMIT = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
-REVIEWED_TREE = "a53a8a802f2a724fe1c0bfe1586245307d019cf2"
+REVIEWED_COMMIT = "52666ec856656ab6be36fa7147116dd1b8fd2dd1"
+REVIEWED_TREE = "82b6cfb71b9e02e452d439d14651ed31c055dfaa"
 LIST_PATH = re.compile(r"setup/root/antizapret/download/[A-Za-z0-9._-]+\.txt")
+DOC_PATH = re.compile(r"(?:[^/]+\.(?:md|markdown|rst)|docs/(?:[^/]+/)*[^/]+\.(?:md|markdown|rst|txt))", re.I)
 API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
 OID = re.compile("[0-9a-f]{40}")
 WATCHDOG = "setup/root/antizapret/watchdog.sh"
 UNIT = "setup/etc/systemd/system/antizapret.service"
-SAMPLES = ("setup/root/antizapret/client.sh", "setup/root/antizapret/parse.sh",
+PARSER = "setup/root/antizapret/parse.sh"
+CONNECT = "setup/etc/openvpn/server/scripts/client-connect.sh"
+MANAGED_CONNECT = "9b442d5133f9a0a69e208bd567d32a48f76e0a061223bd474eed1f69f1f0eaef"
+STOCK_CONNECT_BLOB = "f6974e511d2faa462ae3888c7e4d9f58e0decebf"
+# Read-only identification: exact SHA256 of each MTU-preserving variant
+# maps to its own upstream Git blob. Never normalize arbitrary edits.
+PROTECTED_PARSERS = {
+    "0a26ce45b0408a1788f83c05fa1d7a81acf5b79a0c6fedbf5a961c701452cd98": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",
+    "14ee877c830f433aaedd93c163df68c935502379c00dc0dce21e95db0c5ffd42": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
+    "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",
+    "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
+    "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082": "9bcbc78bd04064ed1557c6598974de3d7f8de082",
+    "b482dc439dd5bb720d17dd835764f77b52e2ab61612805823cd3c81248908136": "418e1f3327ffdaa2f7c6380134e520a7a29737be",
+    "a7f3aa8d2ed1c030635922b612ed82f229c371ad369698e041bf085b6a04a0cd": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
+}
+OVPN_SAMPLES = tuple("setup/" + name for name in AZ_SERVERS)
+SAMPLES = ("setup/root/antizapret/client.sh", PARSER, CONNECT, *OVPN_SAMPLES,
            "setup/root/antizapret/proxy.py", UNIT, WATCHDOG)
 LIMIT = 2 * 1024 * 1024
 
@@ -128,26 +153,37 @@ def _section(path):
 
 
 def _code_files(files):
-    """Exclude only regular list data. A script, symlink or mode change still matters."""
+    """Ignore ordinary documentation and list data, never executables or symlinks."""
     return {path: entry for path, entry in files.items()
-            if entry[1:] != ("100644", "blob") or not LIST_PATH.fullmatch(path)}
+            if entry[1:] != ("100644", "blob") or not (LIST_PATH.fullmatch(path) or DOC_PATH.fullmatch(path))}
 
 
 def code_change(previous):
-    """Compare complete trees between successful polls, even across several commits."""
+    """Return the new poll cursor and whether unreviewed code changed."""
     main = _github("commits/main")
     head = _oid(main["sha"])
     if not previous or previous == head:
         return head, False
     current = _oid(main["commit"]["tree"]["sha"])
-    prior = {BASE_COMMIT: BASE_TREE, REVIEWED_COMMIT: REVIEWED_TREE}.get(_oid(previous))
+    previous = _oid(previous)
+    if current == REVIEWED_TREE:
+        return head, False
+    prior = {BASE_COMMIT: BASE_TREE, REVIEWED_COMMIT: REVIEWED_TREE}.get(previous)
     if not prior:
         old = _github("commits/" + previous)
         if old["sha"] != previous:
             raise ValueError("Ошибка исходной ревизии")
         prior = _oid(old["commit"]["tree"]["sha"])
-    changed = current != prior and _code_files(_tree(current)) != _code_files(_tree(prior))
-    return head, changed
+    if current == prior:
+        return head, False
+    code = _code_files(_tree(current))
+    if code == _code_files(_tree(prior)):
+        return head, False
+    # A poll can span a reviewed update followed by a list or documentation
+    # commit. The reviewed update has its own per-server notice.
+    if prior != REVIEWED_TREE and code == _code_files(_tree(REVIEWED_TREE)):
+        return head, False
+    return head, True
 
 
 def _compare(reference, target):
@@ -187,8 +223,7 @@ def _local(root):
     script = root / WATCHDOG.removeprefix("setup/")
     parser = settings.parent/"parse.sh"
     if parser.is_file() and not parser.is_symlink() and parser.stat().st_size <= LIMIT:
-        result["protected_mtu"] = hashlib.sha256(parser.read_bytes()).hexdigest() == (
-            "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082")
+        result["protected_mtu"] = hashlib.sha256(parser.read_bytes()).hexdigest() in PROTECTED_PARSERS
     result["watchdog"] = (script.is_file() and unit.is_file() and
                           "ExecStartPost=/root/antizapret/watchdog.sh" in unit.read_text(errors="replace").splitlines())
     return result
@@ -223,6 +258,13 @@ def _sample(root, reference, target, settings=None):
             raw = path.read_bytes()
             if name == "setup/root/antizapret/proxy.py":
                 local = _proxy_blob(raw, settings if settings is not None else _local(root))
+            elif name == PARSER:
+                local = PROTECTED_PARSERS.get(hashlib.sha256(raw).hexdigest(), _blob_id(raw))
+            elif name == CONNECT and hashlib.sha256(raw).hexdigest() == MANAGED_CONNECT:
+                local = STOCK_CONNECT_BLOB
+            elif name in OVPN_SAMPLES:
+                # The two IPv6 revisions have the same client-connect hook.
+                local = _blob_id(ovpn_template(name, raw))
             else:
                 local = _blob_id(raw)
             examined += 1

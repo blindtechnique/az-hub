@@ -20,6 +20,7 @@ import archive_core as core
 import az_schedule
 import az_audit
 import az_reports
+import az_paths
 import hub_update
 import message_format
 import restore_guide
@@ -97,6 +98,8 @@ def run(
     proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                           text=True, env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                                           "HOME":"/root", "AWG_CLIENT_SH_LOCK":LOCK,
+                                          **({"AZ_HUB_RESTRICTED_WORKER":"archive"}
+                                             if os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive" else {}),
                                           **({"AZ_HUB_JOB_ROLE":role} if role is not None else {}),
                                           **({"BACKUP_PASS":password} if password else {})})
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
@@ -107,7 +110,8 @@ class Worker:
         validate(req)
         self.root, self.req = root, req
         self.uid, self.op, self.kind = req["actor"], req["op"], req["kind"]
-        self.base = root/"opt/antizapret-awg"
+        self.code = root / "opt/antizapret-awg"
+        self.base = az_paths.data(self.code)
         self.store = root/"var/backups/az-hub"
         self.boot = root/"proc/sys/kernel/random/boot_id"
         self.resume = self.store/f".resume-{self.uid}.tar.gz"
@@ -134,7 +138,7 @@ class Worker:
             self.job()
 
     def bundle(self, *args: object) -> list[str]:
-        return ["/usr/bin/python3", "-IB", str(self.base/"components.pyz"), *map(str, args)]
+        return ["/usr/bin/python3", "-IB", str(self.code/"components.pyz"), *map(str, args)]
 
     def key(self) -> bytes | None:
         with self.tasks.connect() as db:
@@ -368,6 +372,9 @@ class Worker:
             else:
                 cmd = (self.bundle("hub-backup","restore",paths["hub"],"--apply") if "hub" in paths else
                        [LEGACY, "restore", str(paths["awg"]), "--telegram"])
+                if "hub" in paths and os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive":
+                    from az_job_limits import restore_command
+                    cmd = restore_command(paths["hub"])
                 check()
                 rc, _, _ = run(cmd, timeout=900, role=role)
                 if rc:
@@ -385,7 +392,11 @@ class Worker:
 
     def execute(self, conn: socket.socket) -> None:
         paths = {}
-        with tempfile.TemporaryDirectory(prefix="az-recovery-") as tmp:
+        # A separate job cannot see this unit's PrivateTmp. Share only a new
+        # root-only scratch directory, never a path supplied by the frontend.
+        shared = (self.op == "apply" or (self.op == "make" and self.kind == "stock"))
+        scratch = self.root / "run/az-hub" if shared and os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive" else None
+        with tempfile.TemporaryDirectory(prefix="az-recovery-", dir=scratch) as tmp:
             self.tmp = Path(tmp)
             for kind in SOURCES[self.kind] if self.op in ("plan","apply") else ():
                 path = Path(tmp)/(kind+".tar.gz")

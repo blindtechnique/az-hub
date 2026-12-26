@@ -11,6 +11,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 from client_card import remaining_text
+from hub_update import state_dir
 from message_format import number, utc, volume as card_bytes
 
 from telegram_store import DEFAULT_REMAINING, allowed, threshold, write_json
@@ -131,7 +132,7 @@ def units(now):
         failed = job.get("Result", "success") != "success"
         if int(job.get("ExecMainExitTimestampMonotonic") or 0):
             failed |= age > 300
-        report = Path("/opt/antizapret-awg/access-status.json")
+        report = state_dir(Path("/opt/antizapret-awg")) / "access-status.json"
         if report.is_file():
             last = json.loads(report.read_bytes())
             if last.get("cards") or last.get("pending") or last.get("errors"):

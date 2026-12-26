@@ -1,6 +1,8 @@
 # AZ Hub quick start
 
-AZ Hub manages OpenVPN, WireGuard, AmneziaWG and VLESS clients on an AntiZapret server. The console and Telegram bot use Russian. The default commands use the stable `main` branch.
+AZ Hub manages OpenVPN, WireGuard, AmneziaWG and VLESS clients on an AntiZapret server. The console and Telegram bot use Russian. The commands in this guide and on the [website](index.html#start) install `main`. The repository README follows the branch you are reading.
+
+Try AZ Hub **1.7.0** in the [bot](demo.html), [console](console.html) and [connection page](connect.html) demos. Keep both backups and the recovery instructions off the server. Once the data directory has migrated, the updater blocks switching back to 1.5.1 or earlier.
 
 ## Before you start
 
@@ -41,5 +43,13 @@ Keep both archives, all parts and `restore.txt` off the server. Store the passwo
 ## First client
 
 Run `az-hub` as root. Select **Клиенты** (Clients) → **Создать клиента** (Create client). In Telegram, use `/start` if you installed the optional bot. **Назад** means Back, **Отмена** means Cancel. Treat configuration files, subscription URLs and QR codes as credentials.
+
+## Client access and support
+
+- **Telegram self-service** is off by default. As the bot owner, enable **Компоненты → Клиентское меню**. Invite an existing client from their card and verify their numeric Telegram ID before confirming. Enable public requests for first access separately. Once sharing is confirmed, `/my` and the connection page follow the same card permissions. Older links retain narrower permissions until you review and confirm the change. [Client menu guide](client-menu.md).
+- **Keyboard and support.** In `/start` or `/my`, press **Показать клавиатуру** for role-specific shortcuts. Use `/keyboard` to toggle them. Clients can ask for help in `/my`. One administrator handles each conversation at a time and can refer it to a senior administrator or the owner.
+- **INCY** can import VLESS and AmneziaWG as one subscription. Allow Happ and INCY for VLESS without HWID binding and INCY for AWG on the same connection page. You can leave `.conf` and JSON downloads off. The subscription itself contains the AWG key. Select one profile at a time and keep its DNS and routes. **AmneziaVPN** imports keys separately and has its own permission. [App and sharing settings](clients.md#incy-и-amneziavpn).
+- **Telegram proxy.** Install and maintain MTProxyL yourself. Connect the existing installation from [Components](console.md#подключить-существующий-mtproxyl), then grant access on the client card. Review the domain warning before changing Selfmask.
+- **AntiZapret updates.** Compare the [AZ Hub installation](console.html) and an [adopted installation](console.html?base=adopt) under **Обновление и канал → Обновление AntiZapret**. Download protection, staged DNS rules and the WARP reconnect switch are available only for bases installed by AZ Hub.
 
 [Russian manual](README.md) · [Backup and recovery](hub-backup.md) · [Private security reports](https://github.com/blindtechnique/az-hub/security/advisories/new)

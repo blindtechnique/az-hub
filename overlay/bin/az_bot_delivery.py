@@ -17,7 +17,7 @@ import az_share
 import az_router
 from az_bot_components import manager
 from az_bot_limits import Authorize, Outcome, confirmed, grant
-from az_bot_reader import Payload, fields, serve_request, unique_fields
+from az_bot_reader import CODE, Payload, fields, serve_request, unique_fields
 
 
 NO_VENDOR = "Нет совместимого файла. Проверьте протокол, UDP-профиль, DNS и маршруты сервера."
@@ -29,8 +29,10 @@ KEY = "[0-9a-f]{20}"
 PAGE_ARGS = {
     "options": "", "link": "", "unshare": "", "publish": "", "hide": "",
     "describe": r"[\s\S]{0,400}",
-    "share": KEY + "(?:," + KEY + "){0,31}(?::(?:both|awg|amnezia))?",
-    "wg-policy": KEY + "(?::(?:(?:wg|awg|amnezia)(?:,(?:wg|awg|amnezia)){0,2})?:(?:on|off))?",
+    "share": (KEY + "(?:," + KEY + "){0,31}(?::(?:both|(?:only-)?(?:awg|amnezia)|retain|incy))?"
+              "|card"),
+    "router-policy": "(?:off|on(?::" + KEY + "(?:," + KEY + "){0,31})?)?",
+    "wg-policy": KEY + "(?::(?:(?:wg|awg|amnezia|incy)(?:,(?:wg|awg|amnezia|incy)){0,3})?:(?:on|off)(?::v2)?)?",
 }
 PAGE_ARGS["share-keep"] = PAGE_ARGS["share"]
 APPS = ("happ", "v2rayng", "singbox")
@@ -50,7 +52,8 @@ def validate_change(op: str, arg: str) -> None:
     if op in ("rotate", "reset-quota"):
         require(not arg)
     elif op == "page-policy":
-        require(re.fullmatch("(?:happ|v2rayng|singbox)(?:,(?:happ|v2rayng|singbox)){0,2}:(?:on|off)", arg))
+        require(arg == ":off:amnezia=on" or re.fullmatch(
+            "(?:happ|v2rayng|singbox)(?:,(?:happ|v2rayng|singbox)){0,2}:(?:on|off)(?::amnezia=(?:on|off))?", arg))
     elif op == "renew":
         require(re.fullmatch("[0-9]{1,5}", arg) and int(arg) <= 36500)
     elif op == "quota":
@@ -72,14 +75,14 @@ def flags(op: str, arg: str) -> list[str]:
         ok = (not args or
               (transport in TRANSPORTS[1:] and args in (["--android", "happ"], ["--android", "v2rayng"])) or
               (transport and len(args) == 4 and args[0] == "--file-app" and args[2] == "--mode"
-               and (args[1] in (*APPS, "v2rayng-tun") and args[3] == "az"
-                    or args[1] in APPS[:2] and args[3] == "vpn")))
+               and (args[1] in (*APPS, "v2rayng-tun", "amnezia") and args[3] == "az"
+                    or args[1] in (*APPS[:2], "amnezia") and args[3] == "vpn")))
     else:
         ok = (not args or (not transport and args == ["--vpn-only"]) or
               (len(args) == 2 and args[0] == "--happ" and args[1] in ("az", "both")) or
               (transport in TRANSPORTS[1:] and len(args) == 2 and args[0] == "--v2rayng"
                and args[1] in ("both", "vpn")) or
-              (not transport and len(args) == 4 and args[0] == "--app" and args[1] in APPS
+              (not transport and len(args) == 4 and args[0] == "--app" and args[1] in (*APPS, "incy")
                and args[2] == "--access" and args[3] in ("az", "vpn", "both")))
     require(ok)
     return ([transport] if transport else []) + args
@@ -143,7 +146,8 @@ def qr(text: str) -> str | None:
 
 
 def vless(*args: str) -> Payload | str | None:
-    proc = subprocess.run(["/usr/local/bin/az-vless", *args], check=True, timeout=60, env=ENV,
+    from az_job_limits import vless_command
+    proc = subprocess.run(vless_command(list(args)), check=True, timeout=60, env=ENV,
                           stdin=subprocess.DEVNULL, capture_output=True)
     return json.loads(proc.stdout) if proc.stdout.strip() else None
 
@@ -200,7 +204,15 @@ def export(root: Path, op: str, key: str, arg: str) -> Payload:
         result = initial_vless(key)
     else:
         args = flags(op, arg)
-        result = vless_data(op, key, *args)
+        if args[1:3] == ["--file-app", "amnezia"]:
+            # The CLI returns a JSON string for this one-shot key. Keep the
+            # authenticated socket's payload a mapping, as for other exports.
+            uri = vless(op, key, *args)
+            if not isinstance(uri, str) or not re.fullmatch(r"vpn://[A-Za-z0-9_-]+={0,2}", uri):
+                raise ValueError
+            result = {"amnezia": uri}
+        else:
+            result = vless_data(op, key, *args)
         if op == "subscriptions":
             names = (args[1],) if args[:1] == ["--app"] else (*APPS, "v2rayng-tun", "vpn")
             result = {k:result[k] for k in names if isinstance(result.get(k), str)}
@@ -214,6 +226,22 @@ def export(root: Path, op: str, key: str, arg: str) -> Payload:
 
 def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
     op, key, arg = request["op"], request["key"], request["arg"]
+
+    def proxy_scope() -> object:
+        if op not in ("share", "share-keep", "link"):
+            return None
+        group = hub.load(root / hub.STORE).get(key, {})
+        enabled, visible, revision = az_share.proxy_rights(root, key, group)
+        if visible or (enabled and arg == "card"):
+            return manager(root, actor), revision, visible, group.get("share", {}).get("token")
+        return None
+
+    scope = proxy_scope()
+
+    def check_proxy() -> None:
+        if scope != proxy_scope():
+            raise PermissionError
+
     if op == "wg-policy":
         short, sep, policy = arg.partition(":")
         card = hub.request(root, "show", key)
@@ -224,12 +252,21 @@ def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
             policy = hub.request(root, **request)
             policy["draft"] = hub.fingerprint("delivery", card["revision"])[:20]
             return policy
-    if op in ("options", "link"):
+    if op in ("options", "link") or (op == "router-policy" and not arg):
         require(not token)
-        return hub.request(root, **request)
+        result = hub.request(root, **request)
+        check_proxy()
+        return result
 
     def perform(root: Path, intent: Payload, digest: Any, authorize: Authorize | None, directory: Path) -> Outcome:
-        result = hub.request(root, **intent, confirm=digest, authorize=authorize)
+        def verify() -> None:
+            if authorize:
+                authorize()
+            check_proxy()
+
+        result = hub.request(root, **intent, confirm=digest, authorize=verify if authorize else None)
+        if not digest:
+            check_proxy()
         if digest:
             require(result.get("saved") is True and result["id"] == key)
             saved = fields(result, "saved id name url")
@@ -325,7 +362,7 @@ def appearance(root: Path, actor: int, request: Payload, token: str) -> Payload:
 
     def call(**params: object) -> Payload:
         check()
-        bundle = root / hub.STORE.parent / "components.pyz"
+        bundle = root / CODE / "components.pyz"
         proc = subprocess.run(["/usr/bin/python3", "-IB", str(bundle)], env=ENV, check=True, timeout=40,
                               input=json.dumps(dict(params, op=request["op"])).encode(), capture_output=True)
         check()
@@ -402,6 +439,8 @@ def public_reply(root: Path, raw: bytes) -> Payload:
             "Приложение отключено в настройках выдачи профиля", "План изменился. Проверьте его заново",
             "Общая ссылка уже отключена", "Выдача новых страниц отключена", "Сначала создайте страницу",
             "Нет действующей страницы по этому адресу. Создайте новую ссылку.",
+            "Откройте страницу заново и проверьте доступность INCY.",
+            "Приложения профиля и ссылки не совпадают. Проверьте раздел «Приложения».",
         }:
             return dict(error="validation", message=str(exc))
         raise

@@ -71,7 +71,7 @@ class Cases(unittest.TestCase):
         h.page.write_text('{"enabled":true,"base":"https://example.org"}')
         return self.start(patch.object(page_style, "CONFIG", h.style))
 
-    def recovery_pair(self):
+    def recovery_pair(self, *, ca_mode=None):
         import tarfile
         import az_recover as r
         home = self.root / "fresh/root"
@@ -82,6 +82,8 @@ class Cases(unittest.TestCase):
                 path = self.a.root / r.info.IDENTITY.get(name, "fixture/" + name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(name.encode())
+                if name == r.CA_CERT and ca_mode is not None:
+                    path.chmod(ca_mode)
                 tar.add(path, arcname=name)
         setup = self.a.root / "root/antizapret/setup"
         setup.parent.mkdir(parents=True)
@@ -297,10 +299,70 @@ class Cases(unittest.TestCase):
             installer.finish(target, expected)
         self.assertFalse((target/installer.base.RECEIPT).exists())
         key.write_bytes(b"wireguard/key")
-        installer.finish(target, expected)
+        with self.assertRaisesRegex(ValueError, "update.sh"):
+            installer.finish(target, expected)
+        self.assertFalse((target/installer.base.RECEIPT).exists())
+        updater = target / installer.base.UPDATE
+        updater.write_bytes(b"fixture")
+        parser = target / installer.base.PARSE
+        parser.write_bytes(b"fixture-parser")
+        with patch.object(installer.base, "verified_guard", return_value=b"guarded") as verify, \
+                patch.object(installer.base, "verified_parser", return_value=b"guarded-parser") as check_parser:
+            installer.finish(target, expected)
+            verify.assert_called_once_with(b"fixture")
+            check_parser.assert_called_once_with(b"fixture-parser")
+        self.assertEqual(updater.read_bytes(), b"guarded")
+        self.assertEqual(parser.read_bytes(), b"guarded-parser")
         self.assertTrue((target/installer.base.RECEIPT).is_file())
         self.assertEqual(backup.digest(restored), expected)
         self.assertEqual(backup.digest(native), expected)
+
+    def test_native_ca_permissions_survive_import_and_resume(self):
+        import az_base_install as installer
+        import az_recover as recovery
+        self.page(self.a)
+        root, native, _ = self.recovery_pair(ca_mode=0o600)
+        stage = root/"staging"
+        stage.mkdir()
+        installer.stage(root, installer.preview(root), stage)
+        cert = stage / installer.destination(recovery.CA_CERT)
+        self.assertEqual(cert.stat().st_mode & 0o7777, 0o600)
+        self.assertEqual(cert.read_bytes(), recovery.CA_CERT.encode())
+        recovery.verify_peers(stage, native)
+        cert.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "ca.crt"):
+            recovery.verify_peers(stage, native)
+        other = cert.rename(cert.with_suffix(".original"))
+        other.chmod(0o600)
+        cert.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "ca.crt"):
+            recovery.verify_peers(stage, native)
+        self.assertEqual(other.stat().st_mode & 0o7777, 0o600)
+
+    def test_native_ca_modes_are_scoped_to_the_public_certificate(self):
+        import az_base_install as installer
+        import az_recover as recovery
+        import tarfile
+        self.page(self.a)
+        root, native, _ = self.recovery_pair()
+        for mode in (0o400, 0o440, 0o444, 0o600, 0o640, 0o644, 0o666, 0o755, 0o777):
+            with self.subTest(mode=oct(mode)):
+                with tarfile.open(native, "w:gz") as tar:
+                    for name in sorted(recovery.REQUIRED):
+                        path = self.a.root / recovery.info.IDENTITY.get(name, "fixture/" + name)
+                        path.chmod(mode)
+                        tar.add(path, arcname=name)
+                expected = installer.preview(root)
+                stage = root / str(mode)
+                stage.mkdir()
+                installer.stage(root, expected, stage)
+                for name in recovery.REQUIRED:
+                    dest = stage / installer.destination(name)
+                    want = mode if name == recovery.CA_CERT and mode <= 0o644 else 0o600
+                    self.assertEqual(dest.stat().st_mode & 0o7777, want)
+                    self.assertEqual(dest.read_bytes(), name.encode())
+                recovery.verify_peers(stage, native)
+                self.assertEqual(backup.digest(native), expected)
 
     def test_native_install_refuses_ambiguous_or_replaced_archive(self):
         import az_base_install as installer
@@ -563,6 +625,92 @@ class Cases(unittest.TestCase):
         self.assertTrue(encrypted.read_bytes().startswith(backup.awg.MAGIC))
         self.assertFalse(self.file.exists())
 
+    def test_encrypted_proxy_hints_never_import_rights_keys_or_change_external_install(self):
+        import az_mt_store as mt
+        self.page(self.a)
+        self.page(self.b)
+        source = self.a.root / mt.BINDINGS
+        source.parent.mkdir(parents=True)
+        client = "017f5877-105f-4835-9773-f50eae704ac8"
+        row = dict(id="1"*16, client=client, identity="2"*64, owned=True, named=True)
+        mt.replace(source, json.dumps(dict(alice=row)))
+        vendor = self.b.root / mt.DB
+        vendor.parent.mkdir(parents=True)
+        vendor.write_text("external-only")
+        target = self.b.root / mt.HINTS
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.file = self.cli(self.a, "backup", self.file, "--encrypt")
+        self.assertTrue(self.file.read_bytes().startswith(backup.awg.MAGIC))
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.migrate()
+        self.assertFalse(target.exists())
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertEqual(mt.references(target), {mt.reference(client, "alice", row["identity"])})
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.b.root / mt.BINDINGS).exists())
+        self.assertFalse((self.b.root / mt.POLICIES).exists())
+        self.assertFalse((self.b.root / mt.proxy.MARKER).exists())
+        self.assertEqual(vendor.read_text(), "external-only")
+
+    def test_encrypted_restore_across_layouts_preserves_ledger_key_and_version(self):
+        f = self.awg()
+        code = self.a.dest
+        state = self.a.root / "var/lib/az-hub/state"
+        state.mkdir(mode=0o700, parents=True)
+        (code / ".layer-branch").write_text("alpha\n")
+        (code / ".layer-rev").write_text("abcdef012345\n")
+        (code / "bot.env").write_text("AWG_BOT_ADMINS=42\n")
+        (code / "install-state.env").write_text("AWG_BOT_ADMINS=42\n")
+        with closing(sqlite3.connect(self.a.db)) as db:
+            db.executescript("CREATE TABLE totals(n); INSERT INTO totals VALUES(5);")
+        key = (code / ".backup-signing-key").read_bytes()
+        profile, expiry = f.profile.read_bytes(), f.ledger.read_bytes()
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        encrypted = self.cli(self.a, "backup", self.file, "--encrypt", "--include-bot")
+
+        # A previous installation was backed up before moving the data.
+        for name in ("clients", "expiry.tsv", "stats.db", "bot.env", "install-state.env", ".backup-signing-key"):
+            (code / name).rename(state / name)
+        marker = code / ".state-v1"
+        marker.write_bytes(b"1\n")
+        marker.chmod(0o600)
+        before = backup.contents(code)
+        target = backup.Hub(self.a.root)
+        self.assertEqual(target.dest, state)
+        self.assertEqual(target.db, state / "stats.db")
+        self.assertEqual(target.reg, state / "client-registry.json")
+        os.environ["BACKUP_PASS"] = "disposable test password"
+        self.cli(target, "restore", encrypted, "--apply")
+        self.assertEqual((state / f.profile.relative_to(code)).read_bytes(), profile)
+        self.assertEqual((state / "expiry.tsv").read_bytes(), expiry)
+        stage = self.root / "split-archive"
+        with target.locked():
+            target.snapshot(stage, credentials=True)
+        self.assertEqual((stage / "hub/.layer-branch").read_text(), "alpha\n")
+        self.assertEqual((stage / "hub/.layer-rev").read_text(), "abcdef012345\n")
+        self.assertEqual((stage / "hub/bot.env").read_bytes(), (state / "bot.env").read_bytes())
+        with closing(sqlite3.connect(stage / "hub/stats.db")) as db:
+            self.assertEqual(db.execute("SELECT n FROM totals").fetchone(), (5,))
+
+        f.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        f.call("awg-backup.sh", "backup", f.file)
+        native = self.root / "native"
+        backup.awg.unpack(f.file, native, state / ".backup-signing-key")
+        for name in ("bot.env", "install-state.env", "expiry.tsv", f.profile.relative_to(code)):
+            self.assertEqual((native / backup.awg.STATE / name).read_bytes(), (state / name).read_bytes())
+        self.assertFalse((native / backup.awg.STATE / ".state-v1").exists())
+        self.assertEqual((state / ".backup-signing-key").read_bytes(), key)
+        self.assertEqual(backup.contents(code), before)
+        with self.assertRaisesRegex(ValueError, "перенос"):
+            with self.a.locked():
+                self.fail("a stale backup object should not write to the old tree")
+        (code / backup.az_paths.TRANSFER).touch()
+        with self.assertRaisesRegex(ValueError, "перенос"):
+            with target.locked():
+                self.fail("a partial transfer must not produce an archive")
+        self.assertIn("перенос", f.call("awg-backup.sh", "backup", f.file, fail=True).stderr)
+
     def test_signed_encrypted_and_bundle(self):
         self.page(self.a)
         (self.a.dest / "bot.env").write_text("private")
@@ -639,6 +787,24 @@ class Cases(unittest.TestCase):
                     self.assertEqual(rows(target) if target.path.exists() else [], expected)
         self.assertEqual(rows(source), original)
 
+    def test_connection_templates_only_into_empty_catalog(self):
+        import az_templates as t
+        self.page(self.a)
+        self.page(self.b)
+        item = t.draft("mobile", t.BUILTINS["mobile"])
+        arg = t.packed(dict(draft=item, title="Для телефона"))
+        _, stamp = t.edit(self.a.root, "template-save", arg, "", None)
+        t.edit(self.a.root, "template-save", arg, stamp, lambda: None)
+        self.cli(self.a, "backup", self.file)
+        self.migrate("--plan")
+        self.assertFalse(self.b.templates.exists())
+        self.migrate("--apply", "--accept-clients")
+        self.assertEqual(t.saved(self.b.root), t.saved(self.a.root))
+        existing = t.packed(dict(version=1, items={}))
+        self.b.templates.write_text(existing)
+        self.migrate("--apply", "--accept-clients")
+        self.assertEqual(self.b.templates.read_text(), existing)
+
     def test_speed_recovered_on_empty_registry_without_inheriting_by_name(self):
         hub = backup.registry
         self.page(self.a)
@@ -670,6 +836,39 @@ class Cases(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cli(self.b, "restore", self.file, "--recover-cards", "--apply")
         self.assertEqual(groups, hub.load(self.b.reg))
+
+    def test_identity_across_encrypted_migration_does_not_clone_the_server(self):
+        hub = backup.registry
+        self.page(self.a)
+        self.page(self.b)
+        for host in (self.a, self.b):
+            wg = host.root / "etc/wireguard/antizapret.conf"
+            wg.parent.mkdir(parents=True)
+            wg.write_text("# Client = guest\n[Peer]\nPublicKey = fixturekey\n")
+        card, = hub.request(self.a.root, "list")["clients"]
+        hub.register_issued(self.a.root, card)
+        key = card["id"]
+        add = (self.a.root, "device-add", key, "Phone")
+        did = hub.request(*add, hub.request(*add)["confirm"])["device"]
+        groups = hub.load(self.a.reg)
+        groups[key].update(access=dict(until=2050000000, paused=False),
+                           budget=dict(limit=10000, used=999, marks={}, vless={}))
+        hub.save(self.a.reg, groups)
+        source = hub.identities(self.a.root)
+        target = hub.identities(self.b.root)["server_id"]
+        self.assertNotEqual(source["server_id"], target)
+        os.environ["BACKUP_PASS"] = "test-archive"
+        self.file = self.cli(self.a, "backup", self.file, "--encrypt")
+        with patch.object(hub.access_module(), "ensure_timer"):
+            for flags in (("--plan",), ("--apply", "--accept-clients")):
+                os.environ["BACKUP_PASS"] = "test-archive"
+                self.migrate("--keep-links", *flags)
+                self.assertEqual(hub.identities(self.b.root)["server_id"], target)
+        self.assertEqual(hub.identities(self.b.root)["clients"], source["clients"])
+        restored = hub.load(self.b.reg)[key]
+        self.assertEqual(restored["devices"][did], groups[key]["devices"][did])
+        self.assertEqual(restored["budget"], groups[key]["budget"])
+        self.assertEqual(restored["access"], groups[key]["access"])
 
     def quota_archive(self):
         import az_quota
@@ -855,6 +1054,99 @@ for name in backup.page_style.SITES:
                                   apply=lambda c: h.v.write_bytes(m.encode(c))))
         self.start(patch.object(m.net, "discover", return_value=["198.18.0.0/15"]))
 
+    def checkpoint(self, hub, state, counters=None):
+        import awg_stats
+        snapshot = m.traffic_snapshot(state, "1" * 32, counters or {})
+        awg_stats.ingest_vless(snapshot, staging=hub.db)
+
+    def vless_archive(self):
+        state = fixture()
+        self.vless(self.a, state)
+        self.checkpoint(self.a, state, {"user>>>alice@az>>>traffic>>>uplink": 123})
+        self.cli(self.a, "backup", self.file)
+        self.vless(self.b, dict(state, users={}))
+        return state
+
+    def test_retry_legacy_vless_checkpoint_only_for_same_migration(self):
+        state = self.vless_archive()
+        empty = m.read()
+        self.checkpoint(self.b, state)
+        with self.assertRaisesRegex(ValueError, "история статистики"):
+            self.migrate("--plan")  # Still active.
+        self.checkpoint(self.b, empty)
+        self.b.key.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.a.key, self.b.key)
+        with self.assertRaisesRegex(ValueError, "история статистики"):
+            self.cli(self.b, "restore", self.file, "--recover-stats", "--plan")
+        # An old rollback left only inactive accounts. Planning must not clean the database.
+        self.migrate("--plan", "--keep-links")
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT name,active FROM vless_clients").fetchall(), [("alice", 0)])
+            db.execute("INSERT INTO vless_cursor SELECT 'alice@vpn','run',identity,0,0 FROM vless_clients")
+            db.commit()
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertEqual(m.read()["users"], state["users"])
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(123, 0)])
+
+    def test_retry_refuses_unrelated_or_used_statistics(self):
+        state = self.vless_archive()
+        self.checkpoint(self.b, state)
+        self.checkpoint(self.b, m.read())
+        original = self.root / "inactive.db"
+        backup.db_copy(self.b.db, original)
+        for sql in (
+            "UPDATE vless_clients SET identity=lower(hex(randomblob(32)))",
+            "UPDATE vless_clients SET name='bob'",
+            "INSERT INTO vless_clients SELECT lower(hex(randomblob(32))),'bob',0,seen FROM vless_clients",
+            "INSERT INTO vless_cursor SELECT 'alice@az','run',identity,0,1 FROM vless_clients",
+            "INSERT INTO vless_cursor SELECT 'alice@vpn','run',identity,1,0 FROM vless_clients",
+            "INSERT INTO vless_cursor SELECT 'bob@az','run',identity,0,0 FROM vless_clients",
+            "INSERT INTO vless_daily SELECT identity,'az','2026-01-01',1,0,1 FROM vless_clients",
+            "INSERT INTO vless_last SELECT identity,'192.0.2.1',1,1 FROM vless_clients",
+            "INSERT INTO totals(pubkey,rx_life) VALUES('wg',1)",
+            "INSERT INTO ovpn_sessions(session,tx) VALUES('ovpn',1)",
+        ):
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.b.db)) as db:
+                backup.db_copy(original, self.b.db)
+                db.execute(sql)
+                db.commit()
+                before = list(db.iterdump())
+                with self.assertRaisesRegex(ValueError, "история статистики"):
+                    self.migrate("--apply", "--accept-clients")
+                self.assertEqual(list(db.iterdump()), before)
+
+    def test_traffic_during_vless_start_blocks_restore_and_survives_undo(self):
+        self.vless_archive()
+
+        def apply(config):
+            self.b.v.write_bytes(m.encode(config))
+            counters = {"user>>>alice@az>>>traffic>>>uplink": 11} if config["users"] else {}
+            self.checkpoint(self.b, config, counters)
+
+        with patch.object(m, "apply", apply), self.assertRaisesRegex(ValueError, "появилась статистика"):
+            self.migrate("--apply", "--accept-clients")
+        self.assertFalse(m.read()["users"])
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(11, 0)])
+
+    def test_rollback_keeps_new_vless_traffic(self):
+        state = self.vless_archive()
+
+        def apply(config):
+            if not config["users"]:
+                self.checkpoint(self.b, state, {"user>>>alice@vpn>>>traffic>>>downlink": 17})
+            self.b.v.write_bytes(m.encode(config))
+            self.checkpoint(self.b, config)
+
+        with patch.object(m, "apply", apply), patch.object(backup.Hub, "writer_state", side_effect=[1, 2]):
+            with self.assertRaisesRegex(ValueError, "изменились AWG"):
+                self.migrate("--apply", "--accept-clients")
+        with closing(sqlite3.connect(self.b.db)) as db:
+            self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(0, 17)])
+        with self.assertRaisesRegex(ValueError, "история статистики"):
+            self.migrate("--plan")
+
     def test_vless_rollback_preserves_revocation_and_migration_rotates(self):
         c = fixture()
         self.vless(self.a, c)
@@ -892,6 +1184,120 @@ for name in backup.page_style.SITES:
             g.get(token)
         g.apply("access", "resume")
         self.assertTrue(g.get(token))
+
+    def test_restore_preserves_dormant_router_address_after_last_key_revoked(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        g.apply("router-policy", "off")
+        # A legacy page had only one dedicated key. Revocation kept its URL.
+        groups = backup.registry.load(h.reg)
+        groups[g.id]["share"]["items"] = []
+        backup.registry.save(h.reg, groups)
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertFalse(g.call("router-policy")["router_files"])
+        self.assertTrue(g.call("link")["url"].endswith(token))
+        self.assertIsNone(g.get(token))
+        self.assertTrue(g.call("options")["needs_sync"])
+
+    def test_expired_awg_keeps_mixed_page_and_checks_surviving_download(self):
+        import awg_state
+        hub = backup.registry
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = self.b = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        peer = g.put("etc/amnezia/amneziawg/antizapret-awg.conf", "[Peer]\n# alex\nPublicKey = " + g.pub + "\n")
+        export = g.put("opt/antizapret-awg/clients/antizapret/antizapret-alex-am.conf", g.raw)
+        g.apply("merge", next(c["id"] for c in g.cards() if c["id"] != g.id))
+        token = g.issue()
+        group = hub.load(h.reg)[g.id]
+        items = {i["fmt"]: i for i in group["share"]["items"]}
+        self.assertEqual(set(items), {"wg", "awg"})
+        keep, drop = items["wg"]["file"], items["awg"]["file"]
+        original = g.get(keep)
+        self.assertTrue(original and g.get(drop))
+        ledger = g.put("opt/antizapret-awg/expiry.tsv", "alex\tantizapret\t1\n")
+        peer.unlink()
+        export.unlink()
+        with self.assertRaises(ValueError):
+            h.publish_cards({g.id: group})
+        awg_state.record_expiry(ledger, "alex", "antizapret", "1", items["awg"]["ref"])
+        ledger.write_text("")
+        self.assertEqual(g.call("show")["missing"], 0)
+        self.assertEqual(g.get(keep), original)
+        self.assertIsNone(g.get(drop))
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertEqual(group["share"], hub.load(h.reg)[g.id]["share"])
+        self.assertEqual(g.get(keep), original)
+        self.assertIsNone(g.get(drop))
+        self.assertEqual([i["file"] for i in g.page(token)["bundles"]], [keep])
+        g.wg.unlink()
+        with self.assertRaises(ValueError):
+            h.publish_cards(hub.load(h.reg))
+
+    def test_restore_keeps_matrix_and_original_download(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        token = g.issue()
+        file = g.page(token)["bundles"][0]["file"]
+        original = g.get(file)
+        def mode(value):
+            g.apply("access", "matrix:" + g.call("show")["connections"]["revision"] + ":wg.az." + value)
+        mode("off")
+        self.cli(h, "backup", self.file)
+        h.reg.unlink()
+        self.b = h
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertFalse(g.call("show")["connections"]["rows"][0]["az"])
+        self.assertIsNone(g.get(file))
+        mode("on")
+        self.assertEqual(token, g.call("link")["url"].split("/")[-1])
+        self.assertEqual(original, g.get(file))
+
+    def test_independent_incy_right_survives_encrypted_restore(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = self.b = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        self.vless(h, dict(fixture(), base="https://example.org/az", users={}))
+        g.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", g.raw)
+        ref = g.call("show")["profiles"][0]["ref"]
+        g.apply("wg-policy", ref + ":incy:off:v2")
+        token = g.issue()
+        page = g.page(token)
+        profiles = g.get(page["incy"])
+        group = backup.registry.load(h.reg)[g.id]
+        self.assertEqual(group["wg_delivery"][ref], dict(apps=[], conf=False, incy=True))
+        item, = group["share"]["items"]
+        self.assertEqual(item["issued_policy"], group["wg_delivery"][ref])
+        os.environ["BACKUP_PASS"] = "offline-test-archive"
+        self.file = self.cli(h, "backup", self.file, "--encrypt")
+        h.reg.unlink()
+        os.environ["BACKUP_PASS"] = "offline-test-archive"
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        restored = backup.registry.load(h.reg)[g.id]
+        self.assertEqual(restored["wg_delivery"], group["wg_delivery"])
+        self.assertEqual(restored["share"], group["share"])
+        self.assertEqual(g.page(token), page)
+        self.assertEqual(g.get(page["incy"]), profiles)
+        self.assertIsNone(g.get(item["file"]))
 
     def test_disabled_conf_stays_disabled_after_restore(self):
         g = test_hub_share.Grants()
@@ -974,6 +1380,41 @@ for name in backup.page_style.SITES:
         self.assertTrue(profile.with_name(profile.name.removesuffix("-am.conf")+".vpn").stat().st_size)
         self.assertIn(b"old.example",f.profile.read_bytes())
 
+    def test_awg_expired_after_backup_preserves_card_without_reviving_peer(self):
+        f = self.awg()
+        self.b = self.a
+        key = backup.awg.pubkey(f.profile.read_text())
+        ref = backup.registry.fingerprint("awg2/vpn", key)
+        card = dict(refs=[ref], public=[ref], description="shared")
+        backup.registry.save(self.a.reg, {ref[:20]: card})
+        f.ledger.write_text(f"old\t{f.svc}\t1\n")
+        self.cli(self.a, "backup", self.file)
+        self.a.reg.unlink()
+        f.call(restore_cases.CLI, "del", "old", f.svc)
+        self.migrate("--plan", "--keep-links")
+        self.assertFalse(self.a.reg.exists())
+        self.migrate("--apply", "--accept-clients", "--keep-links")
+        saved = backup.registry.load(self.a.reg)[ref[:20]]
+        self.assertEqual(saved["expired_awg"], {ref: 1})
+        self.assertEqual(saved["public"], [ref])
+        self.assertFalse(f.profile.exists())
+        self.assertNotIn("[Peer]", f.conf.read_text())
+
+    def test_expiry_in_other_awg_layer_cannot_excuse_missing_public_profile(self):
+        f = self.awg()
+        self.b = self.a
+        key = backup.awg.pubkey(f.profile.read_text())
+        wrong = backup.registry.fingerprint("awg3/vpn", key)
+        backup.registry.save(self.a.reg, {wrong[:20]: dict(refs=[wrong], public=[wrong], description="old")})
+        f.ledger.write_text(f"old\t{f.svc}\t1\n")
+        self.cli(self.a, "backup", self.file)
+        self.a.reg.unlink()
+        f.call(restore_cases.CLI, "del", "old", f.svc)
+        with self.assertRaisesRegex(ValueError, "У публичной карточки отсутствуют"):
+            self.migrate("--apply", "--accept-clients", "--keep-links")
+        self.assertFalse(self.a.reg.exists())
+        self.assertFalse(f.profile.exists())
+
     def test_awg_restore_scope_and_failure(self):
         f = self.awg()
         foreign = f.e / "foreign.conf"
@@ -1039,7 +1480,15 @@ for name in backup.page_style.SITES:
         self.a.style.write_text('{"heading":"Target"}')
         self.a.v.write_bytes(m.encode(dict(c, users={})))
         self.b = self.a
-        with patch.object(backup.Hub, "publish_cards", side_effect=ValueError("injected")):
+
+        def apply(state):
+            # The live VLESS writer checkpoints both sides of each switch, including undo.
+            self.checkpoint(self.a, m.read())
+            self.a.v.write_bytes(m.encode(state))
+            self.checkpoint(self.a, state)
+
+        with patch.object(m, "apply", apply), patch.object(
+                backup.Hub, "publish_cards", side_effect=ValueError("injected")):
             # Simulate the final registry write failing after all transports and SQLite.
             with self.assertRaisesRegex(ValueError, "injected"):
                 self.migrate("--apply", "--accept-clients")
@@ -1122,10 +1571,12 @@ for name in backup.page_style.SITES:
             self.cli(self.a, "restore", self.file, "--apply")
 
     def test_bot_backup_for_all_admins_in_private_only(self):
-        path = "/var/backups/az-hub/hub-example.tar.gz.enc"
-        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, path, "")),
+        path = self.root / "hub-example.tar.gz.enc"
+        path.write_bytes(backup_restore.core.MAGIC)
+        with patch.multiple(bot.archives, show=AsyncMock(), run=unittest.mock.Mock(return_value=(0, str(path), "")),
                             component_bundle=lambda: Path(__file__), standalone_vless=lambda: False), \
-                patch.object(backup_restore, "kb", lambda rows: rows), \
+                patch.multiple(backup_restore, kb=lambda rows: rows, HUB_ARCHIVES=path.parent), \
+                patch.object(bot.bot_updates, "UPDATE_ROOT", self.a.code), \
                 patch.multiple(bot, ADMINS={42, 99}, OWNER=99):
             def callback(sender, chat, kind="private"):
                 message = SimpleNamespace(chat=SimpleNamespace(id=chat, type=kind))
@@ -1138,12 +1589,11 @@ for name in backup.page_style.SITES:
                     self.assertTrue(bot.requires_manager(action))
                     self.assertEqual(action in str(bot.archives.show.await_args.args[2]), uid == 99)
                 self.assertIn("archive:send", str(bot.archives.show.await_args.args[2]))
-                with patch.object(Path, "is_file", return_value=True), patch.object(backup_restore.core, "sealed", return_value=True):
-                    asyncio.run(bot.archives.archive_menu(event, "archive:create"))
+                asyncio.run(bot.archives.archive_menu(event, "archive:create"))
                 if uid == 42:
                     bot.archives.run.assert_not_called()
                     continue
-                self.assertIn(path, bot.archives.show.await_args.args[1])
+                self.assertIn(str(path), bot.archives.show.await_args.args[1])
                 self.assertEqual(bot.archives.run.call_args.args[0][-2:], ["hub-backup", "backup"])
             self.assertEqual(bot.archives.run.call_count, 1)
             bot.archives.run.return_value = (1, "", "private")

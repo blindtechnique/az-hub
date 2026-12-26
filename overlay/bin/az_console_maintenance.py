@@ -13,7 +13,7 @@ import update_install as installer
 import update_recovery as recovery
 
 BUNDLE = hub.DEST / "components.pyz"
-STATUS = hub.DEST / ".console-update.json"
+STATUS = hub.state_dir(hub.DEST) / ".console-update.json"
 UNIT = "az-awg-update"
 PHASE = {"page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
          "checkout": "Проверка версии", "backup": "Создание резервных копий",

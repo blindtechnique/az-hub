@@ -223,7 +223,7 @@ with open('finished', 'a') as f:
         events.configure(False)
         return
 
-    for i in (1, 2):
+    def run_session(i):
         before = sample()
         client = connect("fixture")
         live = wait(lambda: next((r for r in rows() if r["cn"] == "alice"), None))
@@ -258,6 +258,9 @@ with open('finished', 'a') as f:
         assert replay() == "saved 0"
         assert sample() == before + expected
         print("Card and quota match disconnect, replay added 0 bytes", flush=True)
+
+    for i in (1, 2):
+        run_session(i)
     if SYSTEMD:
         assert events.configure(False) == [tunnel]
         assert not events.dropin(tunnel).exists()

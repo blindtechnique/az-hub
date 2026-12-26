@@ -15,9 +15,31 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1] / "overlay"
 sys.path.insert(0, str(ROOT / "bin"))
 import parallel31 as p
+import awg_archive
 
 
 class Independent(unittest.TestCase):
+    def test_refresh_managed_template_without_restart_and_undo(self):
+        from contextlib import ExitStack
+        current = (ROOT / "systemd/awg3@.service").read_bytes()
+        original = current[:current.index(b"NoNewPrivileges=")] + current[current.index(b"Type=exec"):]
+        path = self.units / "awg3@.service"
+        with patch.object(p, "run") as run:
+            with ExitStack() as stack:
+                p.sync_template(stack, self.units)
+                self.assertFalse(path.exists())
+                path.write_bytes(original + b"# local\n")
+                p.sync_template(stack, self.units)
+                self.assertEqual(path.read_bytes(), original + b"# local\n")
+                run.assert_not_called()
+                path.write_bytes(original)
+                p.sync_template(stack, self.units)
+                p.sync_template(stack, self.units)
+                self.assertEqual(path.read_bytes(), current)
+                run.assert_called_once_with("systemctl", "daemon-reload")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual([x.args for x in run.call_args_list], [("systemctl", "daemon-reload")]*2)
+
     def test_follow_inherited_dns_only_while_managed(self):
         from ipaddress import ip_network
         old = dict(VPN3_DNS="1.1.1.1,1.0.0.1", VPN3_DNS_AUTO="1.1.1.1,1.0.0.1")
@@ -91,7 +113,7 @@ class Independent(unittest.TestCase):
         self.engine = patch.object(p, "stage_engine")
         self.engine.start()
         self.addCleanup(self.engine.stop)
-        self.fail = False
+        self.fail_start = False
         for guard in (patch.object(p.host_guard, "check_targets"),
                       patch.object(p.host_guard, "snapshot", return_value={"units": [], "ports": {}})):
             guard.start()
@@ -144,7 +166,7 @@ class Independent(unittest.TestCase):
                 rc = int(unit not in self.active)
         else:
             self.assertEqual(a[2], "verify")
-            if self.fail and len(self.active) == len(p.TARGETS):
+            if self.fail_start and len(self.active) == len(p.TARGETS):
                 raise subprocess.CalledProcessError(1, a)
         if rc and kw.get("check", True):
             raise subprocess.CalledProcessError(rc, a)
@@ -303,8 +325,10 @@ class Independent(unittest.TestCase):
         (repo / "patches").mkdir()
         (repo / "patches/antizapret-awg-integration.sh").write_text('[[ "$1" == --prepare-go31 && -n "$AWG_STAGE_ENGINE" ]] || exit 93\n')
         (repo / "bot").mkdir()
-        for name in ("awg_bot.py", "client_card.py", "client_creation.py", "archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "bot_jobs.py", "client_devices.py", "bot_keyboard.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py",
-                     "awg-expire.service", "awg-expire.timer"):
+        # Stage all bot modules so the installed-file check below also covers new ones.
+        for module in (ROOT.parent / "bot").glob("*.py"):
+            shutil.copy(module, repo / "bot")
+        for name in ("awg-expire.service", "awg-expire.timer", "awg-bot.service"):
             shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("kmod-udp-tunnel-sig.py", "base-install.patch"):
@@ -312,18 +336,24 @@ class Independent(unittest.TestCase):
         (self.d / "up.sh").touch()
         shutil.copyfile(ROOT.parent / "update.sh", repo / "update.sh")
         installer = repo / "install.sh"
-        installer.write_text((ROOT.parent / "install.sh").read_text()
-                             .replace("/root/antizapret/", str(self.d) + "/")
-                             .replace("/etc/amnezia/amneziawg", str(self.d))
-                             .replace("/etc/systemd/system", str(self.units))
-                             .replace("/opt/antizapret-awg", str(self.dest))
-                             .replace('$(id -u)', '0'))
-        shutil.copy(ROOT.parent / "bot/awg-bot.service", repo / "bot")
+        for path in [installer, *(repo / "overlay/bin").glob("az_install_*.sh")]:
+            path.write_text((ROOT.parent / path.relative_to(repo)).read_text()
+                            .replace("/root/antizapret/", str(self.d) + "/")
+                            .replace("/etc/amnezia/amneziawg", str(self.d))
+                            .replace("/etc/systemd/system", str(self.units))
+                            .replace("/opt/antizapret-awg", str(self.dest))
+                            .replace('$(id -u)', '0'))
         # No user creation or pip access in the PTY fixture.
         with (repo / "overlay/bin/az_bot_runtime.py").open("a") as out:
             out.write("\ndef account(): pass\ndef prepare(dest): return dest / 'venv/bin/python'\n"
                       "def frontend(dest, edits): return 'frontend-' + '0'*64\n"
                       "def verify_frontend(dest, edits): pass\n")
+        # This PTY fixture uses the legacy layout. The global deployer ignores
+        # parallel31.DEST and would migrate the host instead (see test_state_layout).
+        layout = repo / "overlay/bin/az_paths.py"
+        helpers, entry, _ = layout.read_text().partition("\ndef deploy(")
+        self.assertTrue(entry)
+        layout.write_text(helpers + '\ndef deploy(branch=""): pass\n')
         helper = repo / "overlay/bin/parallel31.py"
         data = helper.read_text().replace("if os.geteuid():", "if False:")
         for key, path in {"ETC": self.d, "DEST": self.dest, "UNITS": self.units,
@@ -380,6 +410,9 @@ esac''',
             os.close(master)
             os.close(slave)
         self.assertEqual(proc.returncode, 0, output)
+        for module in (*p.az_paths.DOCTOR_MODULES, "awg-doctor.sh", *p.az_paths.MTPROXYL_MODULES,
+                       *p.az_paths.REGISTRY_MODULES):
+            self.assertEqual((self.dest / module).read_bytes(), (repo / "overlay/bin" / module).read_bytes())
         updater = self.bindir / "az-awg2-update"
         self.assertEqual(updater.read_bytes(), (repo / "update.sh").read_bytes())
         self.assertTrue(os.access(updater, os.X_OK))
@@ -424,6 +457,33 @@ esac''',
                     "vpn name", "$(id)", "host\nX=y", "x';id"):
             with self.assertRaises(ValueError, msg=bad):
                 validate(bad)
+
+    def test_deferred_endpoint_rewrites_keep_layer_hosts(self):
+        rewrites = [(["antizapret"], "two.example"), (["vpn3"], "three.example")]
+        with patch.object(p.client_endpoints, "rewrite_clients", return_value=1) as rewrite:
+            p.client_endpoints.apply(rewrites, self.dest, None, None)
+        original = b"[Peer]\r\nEndpoint = old.example:41111 # keep\r\n"
+        self.assertEqual([call.args[-1](original) for call in rewrite.call_args_list],
+                         [original.replace(b"old.example", host.encode()) for _, host in rewrites])
+
+    def test_deferred_restore_keeps_layer_hosts_and_service_ports(self):
+        plan = dict(AWG_ENDPOINT2="two.example", AZ_IFACE="az", AZ_PORT="41111", VPN_IFACE="vpn", VPN_PORT="41112",
+                    AWG_ENDPOINT3="three.example", AZ3_IFACE="az3", AZ3_PORT="42131", VPN3_IFACE="vpn3", VPN3_PORT="42132")
+        original = b"[Peer]\nEndpoint = old.example:12345\n"
+        for service in ("antizapret", "vpn", "antizapret3", "vpn3"):
+            directory = self.d / awg_archive.CLIENTS / service
+            directory.mkdir(parents=True)
+            (directory / (service + "-test-am.conf")).write_bytes(original)
+        args = SimpleNamespace(telegram=False, rewrite_endpoints=True)
+        with patch.object(p.client_endpoints, "rewrite_clients") as rewrite:
+            awg_archive.saved_endpoints(self.d, self.dest, plan, ("2", "3"), args)
+        actual = {call.args[0][0].parent.name: call.args[-1](original) for call in rewrite.call_args_list}
+        self.assertEqual(actual, {
+            "antizapret": b"[Peer]\nEndpoint = two.example:41111\n",
+            "vpn": b"[Peer]\nEndpoint = two.example:41112\n",
+            "antizapret3": b"[Peer]\nEndpoint = three.example:42131\n",
+            "vpn3": b"[Peer]\nEndpoint = three.example:42132\n",
+        })
 
     def test_issue_and_readdress(self):
         self.legacy()
@@ -621,7 +681,12 @@ esac''',
         self.assertEqual(live, original)
         self.assertEqual(self.snapshot(), before)
         failure = False
-        change("да")
+        with patch.object(p.client_endpoints, "rewrite_clients", wraps=p.client_endpoints.rewrite_clients) as rewrite:
+            change("да")
+        # Replay each transform after both interfaces have switched ports.
+        for call in rewrite.call_args_list:
+            path, = call.args[0]
+            self.assertEqual(call.args[-1](before[path]), path.read_bytes())
         after = p.read_state(self.services)
         for key, path, number in (("AZ", two, "45131"), ("VPN3", three, "45132")):
             iface = old[key+"_IFACE"]
@@ -684,7 +749,7 @@ esac''',
             with self.assertRaises(ValueError):
                 self.install()
         self.args.ports31 = None
-        self.fail = True
+        self.fail_start = True
         with self.assertRaises(subprocess.CalledProcessError):
             self.install()
         self.assertFalse(self.active)
@@ -753,6 +818,14 @@ esac''',
             self.assertNotIn("AWG_ENDPOINT3", p.read_state(self.services))
             self.assertIn("RandomTrailers = on", cfg.read_text())
             self.assertIn("DisableCookies = on", cfg.read_text())
+        before = {path: path.read_bytes() for path in clients}
+        shell(client, "add", "mobile31", "antizapret31", "--mobile")
+        mobile, = list(self.d.rglob("antizapret31-mobile31-am.conf"))
+        self.assertIn("MTU = 1280", mobile.read_text())
+        self.assertIsNone(p.client_testa.saved_preset(mobile.read_text().splitlines()))
+        shell(client, "regen-all", "awg31")
+        self.assertIn("MTU = 1280", mobile.read_text())
+        self.assertEqual(before, {path: path.read_bytes() for path in clients})
         for path, data in old.items():
             self.assertEqual(path.read_bytes(), data)
 

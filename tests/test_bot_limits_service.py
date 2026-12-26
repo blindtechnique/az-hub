@@ -75,6 +75,29 @@ class Limits(unittest.TestCase):
         self.assertEqual(self.change(op, arg, plan["confirm"]), {"saved":True, "id":self.key})
         return hub.request(self.root, "show", self.key)
 
+    def test_matrix_requires_current_rights_and_one_use_ticket(self):
+        card = hub.request(self.root, "show", self.key)
+        arg = "matrix:" + card["connections"]["revision"] + ":wg.az.off"
+        preview = self.change("access", arg)
+        self.assertEqual(preview["changes"], ["Отключить WireGuard / AWG 1.5 · AntiZapret"])
+        self.assertFalse(self.registry.exists())
+        self.acl("42")
+        with self.assertRaises(PermissionError):
+            self.change("access", arg, preview["confirm"])
+        self.assertFalse(self.registry.exists())
+        self.acl("42,43")
+        token = self.change("access", arg)["confirm"]
+        self.assertTrue(self.change("access", arg, token)["saved"])
+        before = self.registry.read_bytes()
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            self.change("access", arg, token)
+        self.assertEqual(before, self.registry.read_bytes())
+        self.assertEqual(hub.disabled_modes(hub.load(self.registry)[self.key], "wg"), ["az"])
+        import az_audit
+        event = az_audit.page(self.root, 0)["rows"][0]
+        self.assertIn("−wg.az", event[3])
+        self.assertNotIn(card["connections"]["revision"], event[3])
+
     def test_only_exact_commands(self):
         with patch.object(hub, "request") as call:
             for raw in [self.raw("access-prune"), self.raw("device-revoke"), self.raw("share"),
@@ -252,13 +275,60 @@ class Limits(unittest.TestCase):
         self.assertFalse(self.registry.exists())
 
     def test_wake_budget(self):
-        with (patch.object(writer.time, "monotonic", side_effect=[1, 2, 3, 5, 13]),
-              patch.object(hub.access_module(), "wake") as wake):
+        access = hub.access_module()
+        with (patch.object(access.time, "monotonic", side_effect=[1, 2, 3, 5, 12]),
+              patch.object(access, "wake") as wake):
             for _ in range(4):
-                writer.wake_limited(self.root)
+                access.wake_limited(self.root)
             self.assertEqual(wake.call_count, 3)
-            writer.wake_limited(self.root)
+            access.wake_limited(self.root)
             self.assertEqual(wake.call_count, 4)
+
+    def test_cli_and_bot_share_wakes_after_confirmation_only(self):
+        access = hub.access_module()
+        limited = access.wake_limited
+        directory = self.root / "run/az-hub/limits"
+        # Exercise the installed-system branch with all state inside the fixture.
+        with (patch.object(hub, "Path", side_effect=lambda path: self.root if path == "/" else Path(path)),
+              patch.object(access, "wake_limited", side_effect=lambda: limited(directory)) as notify,
+              patch.object(access, "wake") as wake):
+            for _ in range(2):
+                args = self.root, "access", self.key, "pause"
+                token = hub.request(*args)["confirm"]
+                hub.request(*args, token)
+                plan = self.change("access", "resume")
+                self.assertTrue(self.change("access", "resume", plan["confirm"])["saved"])
+            self.assertEqual(notify.call_count, 4)
+            self.assertEqual(wake.call_count, 3)
+        self.assertFalse(hub.load(self.registry)[self.key].get("access", {}).get("paused"))
+
+    def test_concurrent_wakes_preserve_the_timer_slot(self):
+        access = hub.access_module()
+        directory = self.root / "limits"
+        with patch.object(access, "wake") as wake, ThreadPoolExecutor(8) as pool:
+            list(pool.map(access.wake_limited, [directory] * 16))
+            self.assertEqual(wake.call_count, 3)
+        self.assertEqual(len((directory / "wake").read_text().split()), 3)
+
+    def test_wake_recovers_after_interrupted_record_and_failed_start(self):
+        access = hub.access_module()
+        path = self.root / "wake"
+        path.write_bytes(b"1.0 broken")
+        with patch.object(access, "wake", side_effect=[ValueError, None, None, None]) as wake:
+            with self.assertRaises(ValueError):
+                access.wake_limited(self.root)
+            for _ in range(4):
+                access.wake_limited(self.root)
+            self.assertEqual(wake.call_count, 4)
+
+    def test_wake_rejects_symlink(self):
+        destination = self.root / "unrelated"
+        destination.write_text("unchanged")
+        (self.root / "wake").symlink_to(destination)
+        with patch.object(hub.access_module(), "wake") as wake, self.assertRaises(OSError):
+            hub.access_module().wake_limited(self.root)
+        wake.assert_not_called()
+        self.assertEqual(destination.read_text(), "unchanged")
 
 
 if __name__ == "__main__":

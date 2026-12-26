@@ -81,13 +81,14 @@ def qr(payload):
     return list(symbol.matrix_iter(border=4)), buf.getvalue()
 
 
-def display(matrix):
+def display(matrix, *, allow_save=True):
     width, height = shutil.get_terminal_size((80, 24))
     n = len(matrix)
     rows = (n+1)//2
     if width <= n or height < rows+1:
+        tip = "Уменьшите шрифт терминала и повторите показ"
         return (f"Окно {width} × {height}. Для QR нужно {n+1} × {rows+1}.\n"
-                "Уменьшите шрифт терминала и повторите показ или сохраните PNG.")
+                + tip + (" или сохраните PNG." if allow_save else "."))
     blank = [0]*n
     lines = []
     for i in range(0, n, 2):
@@ -106,6 +107,8 @@ def output(root, title, filename, raw, *, address=False, show_qr=False):
     opts = {"show": "Показать ссылку"} if address else {"save": "Сохранить файл"}
     if address or filename.endswith(".conf") or (filename.endswith(".vpn") and raw.startswith(b"vpn://")):
         opts.update(qr="Показать QR", png="Сохранить QR в PNG")
+    if filename.endswith(".vpn") and raw.startswith(b"vpn://"):
+        opts["show"] = "Показать ключ"
     hint = "Ссылка даёт доступ к конфигам. Показывайте её только в личном терминале." if address else (
         "Файлы с ключами останутся в /root до удаления.")
     pos = 1
@@ -144,6 +147,17 @@ def link(root, title, url):
     output(root, title, "az-hub-link", url.encode(), address=True)
 
 
+def native_access(state, app="incy"):
+    if not state.get("native_apps") or state.get("hwid") is not False:
+        return False
+    if any(state.get(k) for k in ("paused", "expired", "exhausted")):
+        return False
+    apps, files = state["page_policy"]
+    if app == "amnezia" and "page_amnezia" in state:
+        return state["page_amnezia"] is True
+    return bool("happ" in apps and (app != "amnezia" or files))
+
+
 def subscriptions(root, card, row):
     name = row["name"]
     state = info(root, name)
@@ -152,10 +166,14 @@ def subscriptions(root, card, row):
     items = [(app, mode) for app in VL if app in allowed and (not state["hwid"] or app == "happ")
              for mode in ("az", "both", "vpn") if (mode in modes or mode == "both" and len(modes) == 2)
              and (app != "singbox" or mode == "az" and state["tcp"])]
+    if native_access(state):
+        items.extend(("incy", mode) for app, mode in tuple(items) if app == "happ")
     if not items or not state["pages"]:
         raise ValueError("Нет доступных подписок. Проверьте права клиента и режимы.")
-    pos = ui.choose("Подписки · " + name, [APPS[a] + " · " + share.MODES[m] for a,m in items],
-                    "Все совместимые транспорты." + (" Включена привязка HWID." if state["hwid"] else ""))
+    hint = "Все совместимые транспорты." + (" Включена привязка HWID." if state["hwid"] else "")
+    if native_access(state):
+        hint += "\nВ INCY здесь только VLESS. Для общей подписки с AWG откройте страницу подключения."
+    pos = ui.choose("Подписки · " + name, [APPS[a] + " · " + share.MODES[m] for a,m in items], hint)
     if pos:
         app, mode = items[pos-1]
         result = vless(root, "subscriptions", name, "--app", app, "--access", mode)
@@ -167,24 +185,42 @@ def vless_file(root, card, row):
     name = row["name"]
     state = info(root, name)
     transports = [k for k in TRANSPORTS if k in state["file_transports"]]
-    pos = ui.choose("Все конфиги · " + name, [TRANSPORTS[k][0] for k in transports],
-                    "Файл для администратора. Права страницы не изменятся.")
-    if not pos:
-        return
-    kind = transports[pos-1]
+    while True:
+        pos = ui.choose("Все конфиги · " + name, [TRANSPORTS[k][0] for k in transports],
+                        "Файл для администратора. Права страницы не изменятся.")
+        if not pos:
+            return
+        kind = transports[pos-1]
+        selected = vless_format(state, kind)
+        if selected:
+            break
+    app, mode = selected
+    data = vless(root, "export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
+    if app == "amnezia":
+        if not isinstance(data, str) or not re.fullmatch(r"vpn://[A-Za-z0-9_-]+={0,2}", data):
+            raise ValueError("Не удалось подготовить ключ AmneziaVPN.")
+        fresh(root, card)
+        filename = f"{mode}-{kind}-{app}-{name}.vpn"
+        return output(root, filename, filename, data.encode("ascii"))
+    if not isinstance(data, (dict, list)) or not data:
+        raise ValueError("Не удалось подготовить JSON.")
+    fresh(root, card)
+    filename = f"{mode}-{kind}-{app}-{name}.json"
+    output(root, filename, filename, (json.dumps(data, ensure_ascii=False, indent=2)+"\n").encode())
+
+
+def vless_format(state, kind):
     items = [(a, m) for a in (*VL, "v2rayng-tun") if a != "singbox" or kind == "tcp"
              for m in (("az", "vpn") if a in ("happ", "v2rayng") else ("az",))]
+    if native_access(state, "amnezia"):
+        items.extend(("amnezia", m) for m in state["enabled_modes"])
     labels = [FILES[a] + " · " + share.MODES[m] + ("" if m in state["enabled_modes"] else " · выключен")
               for a,m in items]
-    pos = ui.choose(TRANSPORTS[kind][0], labels, "Экспорт JSON не включает отключённый режим.")
-    if pos:
-        app, mode = items[pos-1]
-        data = vless(root, "export", name, TRANSPORTS[kind][1], "--file-app", app, "--mode", mode)
-        if not isinstance(data, (dict, list)) or not data:
-            raise ValueError("Не удалось подготовить JSON.")
-        fresh(root, card)
-        filename = f"{mode}-{kind}-{app}-{name}.json"
-        output(root, filename, filename, (json.dumps(data, ensure_ascii=False, indent=2)+"\n").encode())
+    hint = "Экспорт JSON не включает отключённый режим."
+    if any(a == "amnezia" for a, _ in items):
+        hint += "\nКлюч AmneziaVPN импортируется один раз и не обновляется автоматически."
+    pos = ui.choose(TRANSPORTS[kind][0], labels, hint)
+    return items[pos-1] if pos else None
 
 
 def local_file(root, card, row, *, mobile=False, show_qr=False):
@@ -240,15 +276,25 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
     title = "Мобильный профиль" if mobile else "Все конфиги"
     hint = ("MTU до 1280. Ключ общий с исходным профилем. Включайте только один."
             if mobile else "Только для администратора. Доступ клиента не изменится.")
+    preset = None
     if show_qr:
         items = [item for item in items if item[1] == "awg" and item[3] == "conf"]
         if len(items) != 1:
             raise ValueError("Откройте «Все конфиги» и выберите нужный файл.")
         pos = 1
     else:
-        pos = ui.choose(title + " · " + row["name"], [i[0] for i in items], hint)
-    if not pos:
-        return
+        while True:
+            pos = ui.choose(title + " · " + row["name"], [i[0] for i in items], hint)
+            if not pos:
+                return
+            label, fmt = items[pos-1][:2]
+            if mobile or fmt != "awg" or row.get("version") != "3.1":
+                break
+            n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
+                          "Варианты используют один ключ. Подключайте только один.")
+            if n:
+                preset = [None, *PRESETS][n-1]
+                break
     label, fmt, mode, ext, raw = items[pos-1]
     vendor, _, original_fmt = fmt.partition("-")
     if vendor in az_router.VENDORS:
@@ -267,16 +313,8 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
     if router_wg:
         name += "-keenetic"
         label += " · тот же ключ · проверьте DNS и маршруты из AllowedIPs"
-    preset = None
     if vendor:
         name += "-" + vendor + ("-udp" if fmt == "ovpn" else "")
-    if not vendor and not mobile and not router_wg and not show_qr and row.get("version") == "3.1":
-        presets = [None, *PRESETS]
-        n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
-                      "Варианты используют один ключ. Подключайте только один.")
-        if not n:
-            return
-        preset = presets[n-1]
     fresh(root, card)
     current_raw = share.source(root, row, "ovpn" if fmt == "keenetic" else fmt, mode, {})[1]
     if fmt == "keenetic":
@@ -317,7 +355,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
 
 
 def profile(root, card, row, title, hint):
-    from az_console_delivery import policy
+    from az_console_delivery import configurable, policy
     if not row.get("name"):
         ui.choose(title, [], hint + "\nПроверьте имя профиля.")
         return
@@ -326,8 +364,8 @@ def profile(root, card, row, title, hint):
         options["mobile"] = "Мобильный профиль · MTU до 1280"
     if row["source"] == "vless":
         options["link"] = "Подписки и QR"
-    if row.get("wg_delivery") or row["source"] == "vless":
-        options["policy"] = "Выбор приложений для клиента"
+    if "connections" not in card and configurable(row):
+        options["policy"] = "Приложения на странице подключения"
     if row["source"].startswith("awg"):
         options["qr"] = "Показать QR · текущий .conf"
     note = ""

@@ -23,6 +23,7 @@ CARD_WINDOW = 60.0
 class _Visit:
     uid: int
     task: asyncio.Task | None = None
+    checking_until: float | None = None
 
 
 _visits: dict[int, _Visit] = {}
@@ -50,6 +51,13 @@ async def navigation(uid: int):
 def current_visit(allowed=None):
     visit = _visit.get()
     return visit is None or (_visits.get(visit.uid) is visit and (allowed is None or allowed(visit.uid)))
+
+
+def checking_activity():
+    """Only show a pending status if the live card will be checked again."""
+    visit = _visit.get()
+    return visit is not None and (visit.checking_until is None or
+                                  asyncio.get_running_loop().time() < visit.checking_until)
 
 
 async def edit_screen(message, text, markup, allowed):
@@ -84,6 +92,8 @@ def watch_card(message, text, read, allowed):
 
     async def refresh(previous):
         try:
+            # Leave time for a final snapshot without a permanent progress label.
+            visit.checking_until = asyncio.get_running_loop().time() + CARD_WINDOW - 2 * CARD_INTERVAL
             async with asyncio.timeout(CARD_WINDOW):
                 while True:
                     await asyncio.sleep(CARD_INTERVAL)

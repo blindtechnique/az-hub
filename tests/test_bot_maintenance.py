@@ -51,6 +51,72 @@ class Maintenance(unittest.TestCase):
     def report(self, op, domain="", uid=43):
         return doctor.respond(self.root,json.dumps(dict(actor=uid,op=op,domain=domain)).encode())
 
+    def test_approval_is_specific_to_actor_channel_and_plan(self):
+        import az_approval
+        (self.root/"etc").mkdir()
+        az_approval.cli(self.root, "hub:on")
+        self.info["stable"] = "same"
+        self.assertNotIn("approval", self.call("menu"))
+        ticket = self.call("menu", 44, "alpha")
+        with self.assertRaises(PermissionError):
+            self.call("apply", 44, "alpha", ticket["confirm"])
+        with patch("builtins.input", return_value=ticket["approval"]), patch("builtins.print") as output:
+            az_approval.cli(self.root, ticket["approval"])
+        self.assertIn("b"*40, str(output.call_args_list))
+        for actor, branch in ((42, "alpha"), (44, "main")):
+            with self.assertRaises((ValueError, OSError)):
+                self.call("apply", actor, branch, ticket["confirm"])
+        self.start.assert_not_called()
+        self.call("apply", 44, "alpha", ticket["confirm"])
+        self.assertEqual([c.args[0][0] for c in self.start.call_args_list], ["systemctl", "systemd-run"])
+        with self.assertRaises(FileNotFoundError):
+            self.call("apply", 44, "alpha", ticket["confirm"])
+        self.assertEqual(self.start.call_count, 2)
+
+    def test_approval_changes_during_inventory_and_legacy_settings(self):
+        import az_approval
+        (self.root/"etc").mkdir()
+        az_approval.store(self.root/az_approval.POLICY, "on-" + "0"*32)
+        self.assertNotIn("approval", self.call("menu"))
+        az_approval.cli(self.root, "hub:on")
+        ticket = self.call("menu")
+        with patch("builtins.input", return_value=ticket["approval"]):
+            az_approval.cli(self.root, ticket["approval"])
+        def reconfigure(*_):
+            az_approval.cli(self.root, "hub:off")
+            return dict(fingerprint="initial")
+        service.hub.inventory.side_effect = reconfigure
+        with self.assertRaises(PermissionError):
+            self.call("apply", 42, "main", ticket["confirm"])
+        self.start.assert_called_once_with(["systemctl", "is-active", "az-awg-update"], 10)
+        self.assertEqual(az_approval.enabled(az_approval.policy(self.root)), {"admin-roles", "archives"})
+
+    def test_independent_base_plan_offers_no_approval_for_lists_or_no_update(self):
+        import az_base_update as base
+        import az_approval
+        (self.root/"etc").mkdir()
+        self.stub(service, "features", return_value={"standalone": False})
+        launch = self.stub(base, "launch", return_value=0)
+        plan = self.stub(base, "plan", return_value=(None, ["Нет обновлений"]))
+        az_approval.cli(self.root, "base:on")
+        self.assertNotIn("approval", self.call("base-plan"))
+        self.assertNotIn("approval", self.call("menu"))
+        plan.return_value = ("b"*64, ["Обновление"])
+        ticket = self.call("base-plan", 44)
+        with self.assertRaises(PermissionError):
+            self.call("base-apply", 44, token=ticket["confirm"])
+        with patch("builtins.input", return_value=ticket["approval"]):
+            az_approval.cli(self.root, ticket["approval"])
+        plan.return_value = ("a"*64, ["Другой план"])
+        with self.assertRaises(ValueError):
+            self.call("base-apply", 44, token=ticket["confirm"])
+        launch.assert_not_called()
+        ticket = self.call("base-plan", 44)
+        with patch("builtins.input", return_value=ticket["approval"]):
+            az_approval.cli(self.root, ticket["approval"])
+        self.call("base-apply", 44, token=ticket["confirm"])
+        launch.assert_called_once()
+
     def test_base_update_ticket_and_actor(self):
         import az_base_update as base
         self.stub(service, "features", return_value={"standalone": False})
@@ -96,6 +162,36 @@ class Maintenance(unittest.TestCase):
             base.cli(self.root,"status")
         output.assert_called_once_with(status)
 
+    def test_review_approval_for_release_and_configured_mirror(self):
+        user = SimpleNamespace(id=42)
+        callback = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user)
+        show = AsyncMock()
+        rpc = self.stub(ui, "remote_call")
+        code = "dc" * 8
+        self.addCleanup(ui._plans.pop, 42, None)
+
+        async def first(action):
+            await ui.isolated_menu(callback, action, show=show, is_admin=lambda _: True, standalone=False)
+            return show.await_args.args[2].inline_keyboard[0][0].callback_data
+
+        for mirror in (False, True):
+            with self.subTest(mirror=mirror):
+                info = dict(self.info, rev="1234567", installed="1.5.0", parts=["AWG"])
+                rpc.return_value = dict(branch="main", confirm="ef"*32, approval=code, mirror=mirror,
+                                        data=[info, {"main":"a"*40}, {}], alerts=True)
+                review = asyncio.run(first("upd:menu"))
+                self.assertTrue(review.startswith("upd:review:"))
+                action = asyncio.run(first(review))
+                self.assertIn("az-hub --approval " + code, show.await_args.args[1])
+                self.assertTrue(action.startswith("upd:apply:"))
+                self.assertNotIn(code, action)
+                rpc.return_value = dict(text="ok")
+                asyncio.run(first(action))
+                rpc.assert_awaited_with(42, "apply", "main", "ef"*32)
+                count = rpc.await_count
+                asyncio.run(first(action))
+                self.assertEqual(rpc.await_count, count)
+
     def test_base_keyboard_and_status(self):
         user = SimpleNamespace(id=42)
         callback = SimpleNamespace(message=SimpleNamespace(chat=user), from_user=user)
@@ -103,8 +199,9 @@ class Maintenance(unittest.TestCase):
         async def open_menu(action):
             await ui.isolated_menu(callback, action, show=show, is_admin=lambda _: True, standalone=False)
             return [b.callback_data for row in show.await_args.args[2].inline_keyboard for b in row]
-        rpc = self.stub(ui, "remote_call", return_value={"text":"план", "confirm":"ff"*32})
+        rpc = self.stub(ui, "remote_call", return_value={"text":"план", "confirm":"ff"*32, "approval":"a"*16})
         keys = asyncio.run(open_menu("upd:base"))
+        self.assertIn("az-hub --approval " + "a"*16, show.await_args.args[1])
         self.assertTrue(keys[0].startswith("upd:base-go:"))
         self.assertLessEqual(len(keys[0].encode()), 64)
         self.assertEqual(keys[-1], "upd:menu")
@@ -322,6 +419,46 @@ class Maintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("apply",44,"alpha",ticket)
         self.assertNotIn("systemd-run",str(self.start.call_args_list))
+
+    def test_base_notices_advance_silently_across_docs_and_domain_lists(self):
+        import az_base_update as base
+        import az_setup_runner as upstream
+
+        self.stub(service, "features", return_value={"standalone": False})
+        plan = self.stub(base, "plan", return_value=(None, []))
+        self.stub(ui, "exchange", side_effect=lambda uid, op, value="", token="": self.call(op, uid, value, token))
+        bot = SimpleNamespace(send_message=AsyncMock())
+        trees = {}
+        heads = {}
+
+        def github(endpoint):
+            ref = endpoint.removeprefix("commits/")
+            return heads[ref]
+
+        self.stub(upstream, "_github", side_effect=github)
+        self.stub(upstream, "_tree", side_effect=trees.__getitem__)
+        for i, (doc, hosts, parser) in enumerate((
+            ("one", "a", "initial"), ("two", "a", "initial"), ("two", "b", "initial"),
+            ("three", "c", "initial"), ("four", "d", "new"), ("five", "d", "new"),
+        )):
+            head = str(i+1)*40
+            tree = format(i+10, "x")*40
+            heads["main"] = heads[head] = dict(sha=head, commit=dict(tree=dict(sha=tree)))
+            files = {"setup.sh": "setup", "README.md": doc, upstream.PARSER: parser,
+                     "setup/root/antizapret/download/include-hosts.txt": hosts}
+            trees[tree] = {path: (upstream._blob_id(data.encode()), "100644", "blob") for path, data in files.items()}
+            if i == 0:
+                trees[upstream.REVIEWED_TREE] = trees[tree]
+            asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+            self.assertEqual(service.store.alerts(self.base, 42)["base_head"], head)
+            self.assertEqual(bot.send_message.await_count, int(i >= 4))
+        self.assertIn("не проверена", bot.send_message.await_args.args[1])
+        # A newly applicable reviewed transition has its own one-shot notice.
+        plan.return_value = ("stamp", [])
+        asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+        asyncio.run(ui.deliver_base_release(bot, {42}, 42))
+        self.assertEqual(bot.send_message.await_count, 2)
+        self.assertIn(base.NEW[:12], bot.send_message.await_args.args[1])
 
     def test_base_notifications(self):
         import az_base_update as base

@@ -16,12 +16,14 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE/"bot" if (HERE/"bot").is_dir() else HERE.parents[1]/"bot"))
 import hub_update
 import telegram_store
+import az_paths
+import az_mtproxyl
 from az_bot_limits import Authorize, Outcome, confirmed, grant
-from az_bot_reader import Payload, features, fields, serve_request, unique_fields
+from az_bot_reader import CODE, Payload, features, fields, serve_request, unique_fields
 
 MAX_REQUEST = 4096
 KINDS = {"awg2", "awg31", "vless", "page", "home"}
-BASE = Path("opt/antizapret-awg")
+BASE = CODE
 HEX = re.compile("[0-9a-f]{64}")
 
 
@@ -47,6 +49,19 @@ def decode(raw: bytes) -> tuple[int, Payload]:
         require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
+    elif op == "mt_selfmask":
+        require(data.keys() == {"op", "mode", "confirm"} and type(data["confirm"]) is str)
+        require(type(data["mode"]) is str and (data["mode"] in ("on", "off") or not data["mode"] and not data["confirm"]))
+        require(not data["confirm"] or HEX.fullmatch(data["confirm"]))
+    elif op == "adopt_mtproxyl":
+        require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str)
+        require(data["confirm"] == "" or HEX.fullmatch(data["confirm"]))
+    elif op == "mtproxyl":
+        require(data.keys() == {"op"})
+    elif op == "mt_user":
+        from az_mt_users import validate
+        require(data.keys() == {"op", "key", "command", "user", "confirm"})
+        validate(data["key"], data["command"], data["user"], data["confirm"])
     elif op == "start":
         require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str and HEX.fullmatch(data["confirm"]))
     elif op == "home":
@@ -59,7 +74,7 @@ def decode(raw: bytes) -> tuple[int, Payload]:
 
 def manager(root: Path, actor: int) -> list[int]:
     """Check both the permanent owner and the exact generation of a delegation."""
-    base = root/BASE
+    base = az_paths.data(root / BASE)
     epoch = grant(root, actor)
     ids = telegram_store.configured_ids(base)
     if not ids or actor not in ids:
@@ -181,13 +196,93 @@ def vless_summary(data: Payload) -> Payload:
                     "advertised_tls_port automatic_title sid_label old_ids reserve update_hours "
                     "public_key key_days next_keys sid_days next_rotation clients fingerprint "
                     "happ_fingerprint sniffing can_disable_reality")
-    result["titles"] = fields(data["titles"], "az both")
+    result["titles"] = fields(data["titles"], "az both current example")
     result["happ_flags"] = fields(data.get("happ_flags", {}), "az vpn")
     for key in ("old_ports", "old_sni"):
         items = data.get(key, [])
         require(type(items) is list and all(type(v) in (str,int) for v in items))
         result[key] = items
     return result
+
+
+def mt_user(root: Path, actor: int, data: Payload, epoch: list[int],
+            check: Callable[[], None]) -> Payload:
+    import az_audit
+    import az_mt_users as users
+
+    key, command, user = data["key"], data["command"], data["user"]
+    if command == "view":
+        return users.perform(root, key, command, user, check)
+    if command == "link":
+        with az_audit.action(root, actor, "mt-link", key):
+            return users.perform(root, key, command, user, check)
+
+    request = dict(action="mt-" + command, epoch=epoch, key=key, user=user)
+
+    def perform(base: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
+        if not saved:
+            plan = users.perform(base, key, command, user, check)
+            return dict(text=plan["text"]), plan
+
+        def approve() -> None:
+            if authorize is None:
+                raise PermissionError
+            authorize()
+            check()
+
+        return users.perform(base, key, command, user, approve, saved["digest"])
+
+    return confirmed(root, "components", actor, request, data["confirm"], perform)
+
+
+def _mt_apply(raw: bytes, actor: int, token: str) -> Payload:
+    # Only an existing manager with an outstanding ticket can start this short job.
+    # The job itself checks the full request, consumes the ticket and checks
+    # the current role and independent approval again at commit.
+    import secrets
+    manager(Path("/"), actor)
+    ticket = Path("/run/az-hub/components") / str(actor)
+    if not secrets.compare_digest(json.loads(az_mtproxyl._read(ticket, 16384))["ticket"], token):
+        raise PermissionError
+    # Atomic replacement of secrets.conf needs its parent. Keep the manager's
+    # program and the Hub read-only. mkdir /run/mtproxyl.lock is its native lock.
+    rules = (
+        "CapabilityBoundingSet=", "NoNewPrivileges=yes", "PrivateTmp=yes", "PrivateDevices=yes",
+        "ProtectSystem=strict", "ProtectHome=read-only", "ProtectKernelModules=yes",
+        "ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProtectKernelLogs=yes", "ProtectClock=yes",
+        "SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap",
+        "SystemCallErrorNumber=EPERM",
+        "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6", "RestrictNamespaces=yes",
+        "IPAddressDeny=any", "IPAddressAllow=localhost", "LockPersonality=yes", "RestrictSUIDSGID=yes",
+        "ReadWritePaths=/var/lib/az-hub/components /var/lib/az-hub-audit /opt/mtproxyl /run /run/az-hub/components",
+        "ReadOnlyPaths=/opt/antizapret-awg -/opt/mtproxyl/engine -/opt/mtproxyl/.telemt_version -/opt/mtproxyl/lib "
+        "-/opt/mtproxyl/mtproxyl.sh /opt/mtproxyl/settings.conf -/opt/mtproxyl/selfmask-manager.conf "
+        "/opt/mtproxyl/version /run/az-hub -/run/systemd -/run/dbus -/run/az-hub-bot-ipc",
+        "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow",
+        "UMask=0077", "LimitCORE=0", "TasksMax=32", "MemoryMax=192M", "RuntimeMaxSec=40",
+    )
+    result = subprocess.run(
+        ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+         *("--property=" + rule for rule in rules), "--", "/usr/bin/python3", "-IB",
+         "/opt/antizapret-awg/az_bot_components.py", "--mt-confirm"],
+        input=raw, check=True, capture_output=True, timeout=44,
+        env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C.UTF-8"})
+    payload = json.loads(result.stdout, object_pairs_hook=unique_fields)
+    require(isinstance(payload, dict) and "link" not in payload)
+    return dict(payload)
+
+
+def _write_request(data: Payload) -> bool:
+    return bool(data["op"] == "mt_user" and data["confirm"]
+                and data["command"] in ("create", "disable", "enable", "delete"))
+
+
+def broker(root: Path, raw: bytes) -> Payload:
+    if root == Path("/"):
+        actor, data = decode(raw)
+        if _write_request(data):
+            return _mt_apply(raw, actor, data["confirm"])
+    return reply(root, raw)
 
 
 def respond(root: Path, raw: bytes) -> Payload:
@@ -198,6 +293,20 @@ def respond(root: Path, raw: bytes) -> Payload:
     def check() -> None:
         if manager(root, actor) != epoch:
             raise PermissionError
+
+    if op == "mt_user":
+        result = mt_user(root, actor, data, epoch, check)
+        check()
+        return result
+    if op == "mtproxyl":
+        result = az_mtproxyl.status(root)
+        check()
+        return result
+    if op == "mt_selfmask" and not data["mode"]:
+        import az_mt_selfmask as site
+        result = site.menu(root)
+        check()
+        return result
 
     if op == "view":
         result = view(root, data["kind"])
@@ -215,6 +324,10 @@ def respond(root: Path, raw: bytes) -> Payload:
     request = dict(action="install" if op != "home" else "home", epoch=epoch)
     if op == "home":
         request["enabled"] = data["enabled"]
+    elif op == "adopt_mtproxyl":
+        request["action"] = op
+    elif op == "mt_selfmask":
+        request.update(action=op, mode=data["mode"])
 
     def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         def approve() -> None:
@@ -223,6 +336,19 @@ def respond(root: Path, raw: bytes) -> Payload:
             authorize()
             check()
 
+        if op == "mt_selfmask":
+            import az_mt_selfmask as site
+            if saved:
+                return site.apply(root, data["mode"], saved["digest"], approve)
+            site_plan = site.preview(root, data["mode"])
+            check()
+            return dict(text=site_plan["text"]), site_plan
+        if op == "adopt_mtproxyl":
+            if saved:
+                return az_mtproxyl.adopt(root, saved["digest"], approve)
+            preview, digest = az_mtproxyl.plan(root)
+            check()
+            return preview, dict(digest=digest, text=preview["text"])
         if op == "home":
             result, stamp = home(root, data["enabled"], saved, approve)
             check()
@@ -253,14 +379,19 @@ def respond(root: Path, raw: bytes) -> Payload:
 def reply(root: Path, raw: bytes) -> Payload:
     try:
         return respond(root, raw)
-    except Refused as exc:
+    except (Refused, az_mtproxyl.Refused) as exc:
         return dict(error="validation", message=str(exc))
 
 
 def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
-    serve_request(conn, uid, root, reply, MAX_REQUEST)
+    serve_request(conn, uid, root, broker, MAX_REQUEST)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--mt-confirm"]:
+        content = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        require(os.geteuid() == 0 and _write_request(decode(content)[1]))
+        print(json.dumps(reply(Path("/"), content)))
+        sys.exit()
     with socket.socket(fileno=0) as accepted:
         serve(accepted, pwd.getpwnam("az-hub-bot").pw_uid)

@@ -57,6 +57,37 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_pending_proxy_does_not_hide_vpn_summary_or_prevent_revocation(self):
+        self.issue()
+        options = self.call("options")
+        self.put("var/lib/az-hub/components/mt-users.pending", "{}")
+        pending = self.call("options")
+        self.assertTrue(pending["proxy_unavailable"])
+        self.assertEqual(pending["summary"], options["summary"])
+        self.assertNotEqual(pending["selection_revision"], options["selection_revision"])
+        with self.assertRaises(ValueError):
+            self.call("share", "card")
+        self.assertTrue(self.apply("unshare")["saved"])
+
+    def test_equal_legacy_selection_needs_explicit_card_sync_and_proxy_review(self):
+        old = self.issue()
+        with patch.object(share, "proxy_rights", return_value=(True, False, "first")):
+            options = self.call("options")
+            self.assertTrue(options["needs_sync"])
+            self.assertNotIn("Прокси для Telegram", options["summary"])
+            plan = self.call("share", "card")
+            self.assertIn("Прокси для Telegram", plan["summary"])
+        with patch.object(share, "proxy_rights", return_value=(True, False, "changed")):
+            with self.assertRaises(ValueError):
+                self.call("share-keep", "card", plan["keep_confirm"])
+            self.assertFalse(self.call("options")["follows_card"])
+            self.assertTrue(self.apply("share-keep", "card")["url"].endswith(old))
+        with patch.object(share, "proxy_rights", return_value=(True, True, "changed")):
+            options = self.call("options")
+            self.assertEqual(options["hidden"], 0)
+            self.assertFalse(options["needs_sync"])
+            self.assertIn("Прокси для Telegram", options["summary"])
+
     def test_page_only_cli_confirms_share_and_records_audit(self):
         import sqlite3
         from contextlib import closing
@@ -89,26 +120,27 @@ class Grants(unittest.TestCase):
         def perform(fn, keys):
             with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect=keys.split()):
                 card = self.call("show")
-                fn(self.root, card, *([] if fn == delivery.page else [card["profiles"][0]]))
+                fn(self.root, card, *([card["profiles"][0]] if fn == files.local_file else []))
             self.assertNotIn("https://", out.getvalue())
             self.assertNotIn("PrivateKey", out.getvalue())
 
-        perform(delivery.page, "1 2 0")
+        perform(delivery.page, "1 0 0")
         self.assertFalse(self.call("show")["shared"])
-        perform(delivery.page, "1 2 1 0")
+        perform(delivery.page, "1 1 0")
+        self.assertTrue(self.call("show")["follows_card"])
         address = self.call("link")["url"]
         token = address.split("/")[-1]
         resolve = lambda value: share.resolve(self.root, value, standalone=True)
         self.assertTrue(resolve(token))
-        perform(delivery.page, "2 1 2 1 1 0")
+        perform(delivery.page, "2 0 0")
         self.assertEqual(self.call("link")["url"], address)
-        perform(delivery.page, "2 1 2 2 1 0")
+        perform(delivery.page, "2 1 0")
         self.assertIsNone(resolve(token))
         new = self.call("link")["url"].split("/")[-1]
         self.assertTrue(resolve(new))
-        perform(delivery.policy, "2 3 0")
+        perform(delivery.applications, "1 2 3 0 0")
         self.assertTrue(resolve(new))
-        perform(delivery.policy, "2 3 1")
+        perform(delivery.applications, "1 2 3 1 0")
         self.assertIsNone(resolve(new))
         perform(files.local_file, "1 1 0")
         path, = (self.root / "root").glob("az-hub-*/*.conf")
@@ -116,10 +148,138 @@ class Grants(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertIsNone(resolve(new))
-        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="8 3 1 0".split()):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="3 1 1 1 0".split()):
             ui.card_menu(self.root, self.id)
+        self.assertIn("Страница подключения", out.getvalue())
         self.assertIn("Ссылка отозвана", out.getvalue())
         self.assertFalse(self.call("show")["shared"])
+
+    def test_console_openvpn_alone_has_router_menu_and_can_cancel_without_publication(self):
+        import az_console as ui
+        self.openvpn_files()
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        card = self.call("show")
+        self.assertTrue(card["router_capable"])
+        self.assertTrue(card["router_files"])
+        # Card → Apps → Router → toggle → cancel → Apps → card.
+        with patch.object(ui, "choose", side_effect=[2, 1, 1, 0, 0, 0]) as choose:
+            ui.card_menu(self.root, self.id)
+        menus = [call.args for call in choose.call_args_list]
+        self.assertEqual(menus[0][1][1], "Приложения")
+        self.assertEqual(menus[1][1], ["Роутер"])
+        self.assertEqual(menus[2][1], ["✓  Файлы для роутеров", "Сохранить"])
+        self.assertEqual(menus[3][1][0], "·  Файлы для роутеров")
+        self.assertEqual(menus[4], menus[1])
+        self.assertEqual(menus[5][0], menus[0][0])
+        self.assertTrue(self.call("show")["router_files"])
+        self.assertFalse(self.call("show")["shared"])
+
+    def test_console_page_creates_after_restoring_disabled_apps_and_profile_returns(self):
+        import az_console_delivery as delivery
+        import az_console_files as files
+        import contextlib
+        import io
+        self.put("etc/az-hub/page.json", json.dumps(dict(enabled=True, base="https://example.org/connect")))
+        ref = self.call("show")["profiles"][0]["ref"]
+        self.apply("wg-policy", ref + "::off")
+        self.assertFalse(self.call("options")["options"])
+        # A page with no options points back to the card's one editor.
+        with (contextlib.redirect_stdout(io.StringIO()) as out,
+              patch("builtins.input", side_effect="0 1 0 1 1 2 3 1 0 1 1 0".split())):
+            self.assertEqual(delivery.page(self.root, self.call("show")), "")
+            self.assertIn("«Приложения» в карточке клиента", out.getvalue())
+            self.assertEqual(delivery.applications(self.root, self.call("show")), "")
+            self.assertIn("Права выдачи сохранены.", out.getvalue())
+            self.assertEqual(delivery.page(self.root, self.call("show")), "Страница сохранена.")
+        address = self.call("link")["url"]
+        token = address.rsplit("/", 1)[1]
+        self.assertTrue(share.resolve(self.root, token, standalone=True))
+        self.assertNotIn(token, out.getvalue())
+        # Administrative files no longer expose a second editor. The card's
+        # application menu can still restrict a previously published profile.
+        card = self.call("show")
+        with (contextlib.redirect_stdout(io.StringIO()) as out,
+              patch("builtins.input", side_effect="0 1 2 3 1 0".split())):
+            files.profile(self.root, card, card["profiles"][0], "WG", "")
+            self.assertEqual(delivery.applications(self.root, card), "")
+            self.assertIn("Права выдачи сохранены.", out.getvalue())
+        self.assertNotIn("Приложения на странице подключения", out.getvalue())
+        self.assertIn("Изменения увидят все, у кого есть ссылка", out.getvalue())
+        self.assertNotIn("Карточка изменилась", out.getvalue())
+        self.assertFalse(self.call("wg-policy", ref)["conf"])
+        self.assertIsNone(share.resolve(self.root, token, standalone=True))
+        self.assertEqual(self.call("link")["url"], address)
+
+    def test_console_old_awg_grant_expands_only_on_confirmed_sync(self):
+        import az_console_delivery as delivery
+        import contextlib
+        import io
+        token, _, conf = self.legacy_awg_page()
+        original = conf.read_bytes()
+        address = self.call("link")["url"]
+
+        def bundle():
+            self.assertEqual(self.call("link")["url"], address)
+            item, = json.loads(share.resolve(self.root, token, standalone=True)[1])["bundles"]
+            return item
+
+        def perform(keys):
+            with (contextlib.redirect_stdout(io.StringIO()) as out,
+                  patch("client_testa.new_initial", return_value=b"packet"),
+                  patch("builtins.input", side_effect=keys.split())):
+                result = delivery.page(self.root, self.call("show"))
+            self.assertNotIn(token, out.getvalue())
+            self.assertNotIn("PrivateKey", out.getvalue())
+            return out.getvalue() + result
+
+        options = self.call("options")
+        self.assertTrue(options["retain_grants"])
+        self.assertTrue(options["sync_apps"])
+        self.assertFalse(options["shared_incy_awg"])
+        self.assertNotIn("file", bundle())
+        self.assertTrue(options["needs_sync"])
+        self.assertFalse(options["follows_card"])
+        # Viewing and cancelling a sync must preserve the older AmneziaVPN-only grant.
+        output = perform("0")
+        self.assertNotIn("Приложения AWG для этой ссылки", output)
+        self.assertNotIn("Изменить подключения", output)
+        self.assertIn("AmneziaVPN", output)
+        self.assertNotIn("file", bundle())
+        self.assertIn("Синхронизировать с карточкой", perform("2 0 0"))
+        self.assertNotIn("file", bundle())
+        self.assertTrue(self.call("options")["sync_apps"])
+        output = perform("2 1")
+        self.assertIn("Адрес сохранён", output)
+        self.assertIn("file", bundle())
+        self.assertFalse(self.call("options")["sync_apps"])
+        self.assertTrue(self.call("show")["follows_card"])
+        self.assertNotIn("Синхронизировать с карточкой", perform("0"))
+        self.assertEqual(conf.read_bytes(), original)
+
+    def test_optional_link_limit_and_disjoint_rule_need_explicit_sync(self):
+        token, _, _ = self.legacy_awg_page()
+        options = self.call("options")
+        key, = options["selected"]
+        row, = [r for r in self.call("show")["profiles"] if r.get("wg_delivery")]
+        before = self.call("wg-policy", row["ref"])
+        with self.assertRaises(ValueError):
+            self.call("share",key+":only-awg")
+        self.apply("share-keep",key+":both")
+        self.assertEqual(self.call("options")["restrict_apps"], ["amnezia", "awg"])
+        self.apply("share-keep",key+":only-amnezia")
+        self.assertEqual(self.call("options")["restrict_apps"], [])
+        self.assertEqual(self.call("wg-policy",row["ref"])["apps"],before["apps"])
+        self.apply("wg-policy",row["ref"]+":awg:on")
+        opts = self.call("options")
+        self.assertFalse(opts["selected"])
+        self.assertTrue(opts["sync_apps"])
+        self.assertEqual(opts["sync_selection"], [key])
+        self.assertIsNone(share.resolve(self.root, token, standalone=True))
+        with self.assertRaises(ValueError):
+            self.call("share", key+":retain")
+        self.apply("share-keep",key+":both")
+        self.assertTrue(self.call("options")["shared_incy_awg"])
+        self.assertTrue(self.call("link")["url"].endswith(token))
 
     def test_console_stale_selection_and_changed_key(self):
         import az_console_delivery as delivery
@@ -285,6 +445,8 @@ class Grants(unittest.TestCase):
             self.assertEqual([s for s in opts["visible"] if "VLESS" in s],
                              ["alex · VLESS · " + share.MODES[other]])
             self.assertFalse(any("+" in s for s in opts["options"].values()))
+            self.assertEqual([opts["options"][k] for k in opts["selected"] if "VLESS" in opts["options"][k]],
+                             ["alex · VLESS · " + share.MODES[other]])
             self.assertEqual(len(opts["visible"]), len(page["bundles"]))
             vl, = [b for b in page["bundles"] if "choices" in b]
             self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
@@ -292,6 +454,16 @@ class Grants(unittest.TestCase):
             m.project_access(c,self.root/hub.STORE)
             save()
             self.assertEqual(before,self.page(token))
+
+    def test_narrowed_vless_bundle_rejects_stale_file_maps(self):
+        combined = [["happ", "all", "az", "sub", [["tls", "az", "https://example.org/az/good"]]]]
+        narrow = dict(combined=combined, amneziaFiles={"good": "key"}, files={"happ-tls-az": {"az": "json"}})
+        self.assertEqual(share.vless_mode(narrow, "both", ["vpn"]), "az")
+        for invalid in [dict(files={"happ-tls-both": {"vpn": "bad"}}),
+                        dict(combined=[["happ", "all", "az", "sub", [["tls", "vpn", "good"]]]]),
+                        dict(amneziaFiles={"bad": "vpn-key"})]:
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(share.vless_mode(dict(narrow, **invalid), "both", ["vpn"]))
 
     def test_vless_bundle_uses_issued_scope_after_app_restriction(self):
         row = dict(name="alex", source="vless", ref="ref")
@@ -306,6 +478,34 @@ class Grants(unittest.TestCase):
             digest, content, _ = share.source(self.root, row, "vless", scope[1:], pages)
             self.assertEqual(digest, hub.fingerprint(scope))
             self.assertEqual(content, pages[scope])
+
+    def test_wg_sibling_is_never_an_incy_profile(self):
+        ref = self.call("show")["profiles"][0]["ref"]
+        with self.assertRaises(ValueError):
+            self.call("wg-policy", ref + ":incy:off:v2")
+        self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
+        token = self.issue("card")
+        initial = self.page(token)
+        first = {b["format"]: b["file"] for b in initial["bundles"]}
+        self.assertEqual(self.call("wg-policy", ref)["supported"], ["awg", "incy", "wg"])
+        self.apply("wg-policy", ref + ":incy:off:v2")
+        page = self.page(token)
+        self.assertEqual(page["incy"], initial["incy"])
+        awg, = page["bundles"]
+        self.assertEqual(awg["format"], "am")
+        self.assertTrue(awg["incyOnly"])
+        self.assertFalse(awg.get("qr"))
+        self.assertFalse(awg.get("file") or awg.get("routers") or awg.get("amnezia"))
+        for key in first.values():
+            self.assertIsNone(self.get(key))
+        conf, = json.loads(self.get(page["incy"])[1])["profiles"]
+        self.assertEqual(conf["type"], "amneziawg")
+        self.apply("wg-policy", ref + ":wg:on:v2")
+        restored, = self.page(token)["bundles"]
+        self.assertEqual(restored["file"], first["wg"])
+        self.assertIsNone(self.get(first["am"]))
+        self.assertIsNone(self.get(page["incy"]))
+        self.assertNotIn("incy", self.page(token))
 
     def test_keep_url_with_explicit_grant_and_revoke_excluded_files(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)
@@ -357,6 +557,21 @@ class Grants(unittest.TestCase):
         cfg.write_text('{"base":"https://example.org/connect","enabled":false}')
         with self.assertRaises(ValueError):
             self.call("share-keep", key)
+
+    def test_router_ban_survives_merge_from_either_side_and_detach(self):
+        self.put("etc/wireguard/vpn.conf",self.server.read_text())
+        self.put("root/antizapret/client/wireguard/vpn/vpn-alex.conf",self.raw.replace("10.29.0.0/16","0.0.0.0/0"))
+        peer = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        digest = hub.request(self.root, "router-policy", peer, "off")["confirm"]
+        hub.request(self.root, "router-policy", peer, "off", digest)
+        self.apply("merge", peer)
+        self.assertFalse(self.call("router-policy")["router_files"])
+        self.apply("detach", self.cards()[0]["profiles"][-1]["ref"])
+        self.assertEqual(len(self.cards()), 2)
+        for card in self.cards():
+            self.assertFalse(hub.request(self.root, "router-policy", card["id"])["router_files"])
+        self.apply("merge", next(c["id"] for c in self.cards() if c["id"] != self.id))
+        self.assertFalse(self.call("router-policy")["router_files"])
 
     def test_selection_replacement_and_detach(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf",self.raw)
@@ -561,7 +776,7 @@ class Grants(unittest.TestCase):
         with patch("client_testa.new_initial",return_value=b"old"):
             token = self.issue()
         # Even if the current policy is later relaxed, this URL remains capped.
-        self.apply("wg-policy",ref+":awg,amnezia:on")
+        self.apply("wg-policy",ref+":awg,amnezia,incy:on:v2")
         path = self.root/hub.STORE
         groups = hub.load(path)
         item, = groups[self.id]["share"]["items"]
@@ -709,7 +924,10 @@ class Grants(unittest.TestCase):
         item, = hub.load(self.root / hub.STORE)[self.id]["share"]["items"]
         self.assertIsNone(get(item["file"]))
         original_page = token
-        ids = self.call("options")["awg_options"]
+        opts = self.call("options")
+        self.assertEqual(opts["awg_apps"], "amnezia")
+        self.assertFalse(opts["shared_incy_awg"])
+        ids = opts["awg_options"]
         for app in ("amnezia","awg"):
             option = ",".join(ids) + ":" + app
             with patch("client_testa.new_initial",return_value=b"packet"):
@@ -729,7 +947,7 @@ class Grants(unittest.TestCase):
         self.apply("unshare")
         self.assertIsNone(get(link))
 
-    def test_openvpn_certificate_and_revocation(self):
+    def openvpn_files(self):
         index = self.put("etc/openvpn/easyrsa3/pki/index.txt","V\t20990101000000Z\t\t01\tunknown\t/CN=alex\n")
         ca = index.with_name("ca.crt")
         cakey, key = self.root/"cakey", self.root/"key"
@@ -739,6 +957,35 @@ class Grants(unittest.TestCase):
         cert = ssl("x509","-req","-CA",ca,"-CAkey",cakey,"-set_serial","1","-days","1",data=csr)
         config = f"client\n<ca>\n{ca.read_text()}</ca>\n<cert>\n{cert.decode()}</cert>\n<key>\n{key.read_text()}</key>\n"
         path = self.put("root/antizapret/client/openvpn/antizapret/antizapret-alex.ovpn",config)
+        return index, path
+
+    def test_matrix_blocks_only_one_openvpn_mode_including_its_router_download(self):
+        _, az = self.openvpn_files()
+        az.write_text(az.read_text() + "dev tun\nremote vpn.example 1194 udp\n")
+        self.put("root/antizapret/client/openvpn/antizapret-udp/antizapret-alex-udp.ovpn", az.read_text())
+        vpn = self.put("root/antizapret/client/openvpn/vpn/vpn-alex.ovpn",
+                       az.read_text() + "redirect-gateway def1\n")
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        token = self.issue()
+        original = self.page(token)
+        bundles = {item["mode"]: item for item in original["bundles"]}
+        direct, router = bundles["az"]["file"], bundles["az"]["keenetic"]
+        before = self.get(router)
+        self.assertTrue(before)
+        for state in ("off", "on"):
+            revision = self.call("show")["connections"]["revision"]
+            self.apply("access", f"matrix:{revision}:openvpn.az.{state}")
+            self.assertEqual(self.get(bundles["vpn"]["file"])[1], vpn.read_bytes())
+            if state == "off":
+                self.assertEqual(self.page(token)["bundles"], [bundles["vpn"]])
+                self.assertIsNone(self.get(direct))
+                self.assertIsNone(self.get(router))
+        self.assertEqual(self.get(router), before)
+        self.assertEqual(self.get(direct)[1], az.read_bytes())
+        self.assertEqual(self.page(token), original)
+
+    def test_openvpn_certificate_and_revocation(self):
+        index, path = self.openvpn_files()
         self.id = next(c["id"] for c in self.cards() if c["id"]!=self.id)
         token = self.issue()
         file = self.page(token)["bundles"][0]["file"]

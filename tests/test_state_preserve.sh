@@ -36,7 +36,7 @@ bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 # Run the real collector and Python planner, redirect only the host probes.
-CC="$(sed -n '/^install_plan()/,/^}$/p;/^pending_choices()/,/^}$/p;/^collect_choices()/,/^}$/p;/^publish_choices()/,/^}$/p' install.sh)"
+CC="$(sed -n '/^install_plan()/,/^}$/p;/^pending_choices()/,/^}$/p;/^collect_choices()/,/^}$/p;/^publish_choices()/,/^}$/p' overlay/bin/az_install_wizard.sh)"
 CC="${CC//\/run\/az-hub-install./$WORK/az-hub-install.}"
 [ -n "$CC" ] || exit 1
 
@@ -62,6 +62,7 @@ run_cc() {  # run_cc <строки прежнего state или ""> <CLI_PRESET
         set -euo pipefail
         CLI_TRAILERS="" CLI_COOKIES="" CLI_MTU3="" RESERVED_PORTS=""
         REPO_DIR="$PWD"
+        DATA_DIR="$WORK"
         STATE="$st"
         RECONFIGURE="$rec"
         NO_BOT=1                       # бот в этом тесте не участвует

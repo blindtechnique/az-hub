@@ -15,7 +15,18 @@ from urllib.parse import urlsplit
 
 
 ETC = Path("/etc/antizapret-vless")
-REGISTRY = Path("/opt/antizapret-awg/client-registry.json")
+TOOLS = Path("/opt/antizapret-awg")
+
+
+def registry_path(root):
+    # VLESS can run without the management package. Never import from the
+    # registry's writable directory, even when both services use the same DB.
+    code = root / "opt/antizapret-awg"
+    data = root / "var/lib/az-hub/state" if (code / ".state-v1").is_file() else code
+    return data / "client-registry.json"
+
+
+REGISTRY = registry_path(Path("/"))
 
 
 def boot_id():
@@ -261,7 +272,7 @@ class Response(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def send_profile(self, profile, target, expires, titles=None, usage=None, scope=None):
+    def send_profile(self, profile, target, expires, titles=None, usage=None, scope=None, *, client="", kind=""):
         plain = target == "vpn"
         body = base64.b64encode(profile.encode()) if plain else json.dumps(profile).encode()
         self.send_response(200)
@@ -271,6 +282,9 @@ class Response(BaseHTTPRequestHandler):
         if target or titles:
             both = target == "happ" and len(profile) > 1
             names = titles or {"az": "AntiZapret", "both": "AntiZapret + VPN", "vpn": "VPN"}
+            if client and target in ("happ", "incy"):
+                from profiles import titles as client_titles
+                names = client_titles({"title": names["az"]}, client=client, xhttp=kind == "xhttp", tls=kind == "tls")
             title = names[scope or ("vpn" if plain else "both" if both else "az")]
             if not title.isascii() or title.lower().startswith("base64:"):
                 title = "base64:" + base64.b64encode(title.encode()).decode("ascii")
@@ -283,12 +297,19 @@ class Response(BaseHTTPRequestHandler):
             fields.append(f"expire={expires}")
         if fields:
             self.send_header("Subscription-Userinfo", "; ".join(fields))
-        if target == "happ":
+        if target in ("happ", "incy"):
             self.send_header("Content-Disposition", 'attachment; filename="antizapret.json"')
             self.send_header("dns-from-json-enable", "true")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def retry_later(self):
+        self.send_response(503)
+        self.send_header("Retry-After", "3")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 class Starting(Response):
@@ -297,11 +318,7 @@ class Starting(Response):
         # change. Acknowledge only that negative check, without opening feed.json.
         if self.server.get("_boot_checked") and self.path == "/" + "0" * 64:
             return self.send_error(404)
-        self.send_response(503)
-        self.send_header("Retry-After", "3")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        return self.retry_later()
 
 
 class Feed(Response):
@@ -314,11 +331,15 @@ class Feed(Response):
         # No external scripts, fonts, analytics, remote QR service or referrers.
         root = Path(__file__).resolve().parent
         nonce = secrets.token_hex(16)
-        public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files", "combined", "bundles", "account") if k in page}
+        public = {k: page[k] for k in ("title", "client", "expires", "choices", "usage", "description", "files",
+                                       "combined", "bundles", "account", "incy", "incyVless", "amneziaFiles",
+                                       "amneziaKeys", "mtproxy") if k in page}
         bindings = self.server.get("_bindings", {})
         if bindings and any("/" + urlsplit(row[3]).path.split("/")[-1] in bindings
                             for rows in ("choices", "combined") for row in page.get(rows, []) if row[0] == "happ"):
             public["hwid"] = True
+            public.pop("amneziaFiles", None)
+            public.pop("amneziaKeys", None)
         template = root.joinpath("connect.html").read_text(encoding="utf-8")
         if "_appearance" in self.server:
             import page_style
@@ -334,7 +355,7 @@ class Feed(Response):
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
-        connect = "connect-src 'self'; " if "bundles" in public else ""
+        connect = "connect-src 'self'; " if public.keys() & {"bundles", "amneziaFiles", "amneziaKeys"} else ""
         self.send_header("Content-Security-Policy", connect + "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'; "
                          f"form-action 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'")
         self.end_headers()
@@ -345,6 +366,8 @@ class Feed(Response):
         page = self.server["pages"].get(grant["page"])
         grouped = "group" in grant
         item = self.server.get("groups", {}).get(grant["group"]) if grouped else self.server.get(grant["source"])
+        if grouped and grant.get("amnezia") and not item:
+            item = self.server.get("_amnezia_groups", {}).get(grant["group"])
         if not page or not item or any(x["expires"] and x["expires"] <= time.time() for x in (page, item)):
             return self.send_error(404)
         if grouped:
@@ -359,9 +382,17 @@ class Feed(Response):
             profile = render(self.server, item)
             if isinstance(profile, list):
                 profile = profile[grant["index"]]
-        body = json.dumps(profile, ensure_ascii=False, indent=2).encode()
+        if grant.get("amnezia"):
+            if not grouped or item.get("target") != "happ":
+                return self.send_error(404)
+            from amnezia import export_uri
+            body = export_uri(profile, grant["filename"].removesuffix(".vpn")).encode("ascii")
+            mime = "text/plain; charset=utf-8"
+        else:
+            body = json.dumps(profile, ensure_ascii=False, indent=2).encode()
+            mime = "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", mime)
         self.send_header("Content-Disposition", 'attachment; filename="' + grant["filename"] + '"')
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "private, no-store")
@@ -380,7 +411,7 @@ class Feed(Response):
             if not authorized(self):
                 return self.send_error(404)
             return self.send_profile(render(self.server, group), group["target"], group["expires"],
-                                     self.server["titles"], group.get("usage"), group["scope"])
+                                     self.server["titles"], group.get("usage"), group["scope"], client=group.get("client", ""))
         download = self.server.get("downloads", {}).get(self.path)
         if download:
             if download.get("group", download.get("source")) in self.server.get("_bindings", {}):
@@ -407,10 +438,20 @@ class Feed(Response):
             with channel.makefile("rb") as stream:
                 name = stream.readline(256)
                 body = stream.read()
+            if name == b"retry\n":
+                return self.retry_later()
             if not body:
                 return self.send_error(404)
             if name == b"page\n":
                 return self.send_page(json.loads(body))
+            if name == b"incy\n":
+                result = json.loads(body)
+                if not result["profiles"] or (result["expires"] and result["expires"] <= time.time()):
+                    return self.send_error(404)
+                return self.send_profile(result["profiles"], "incy", result["expires"],
+                                         {"az": result.get("server") or "AZ Hub · INCY",
+                                          "update_hours": result["update_hours"]},
+                                         result["usage"], result.get("scope"), client=result.get("client", ""))
             if not re.fullmatch(rb"[A-Za-z0-9_.@-]+(?:\.(?:conf|ovpn|vpn)|-mikrotik-routes\.txt)\n", name):
                 return self.send_error(404)
             self.send_response(200)
@@ -432,9 +473,12 @@ class Feed(Response):
             return
         if not authorized(self):
             return self.send_error(404)
-        titles = self.server.get("tls_titles" if item.get("tls_host") else "xhttp_titles" if item.get("xhttp_port") else "titles")
+        kind = "tls" if item.get("tls_host") else "xhttp" if item.get("xhttp_port") else ""
+        client = item.get("client", "") if item.get("target") == "happ" else ""
+        titles = self.server.get("titles" if client or not kind else kind + "_titles")
+        scope = "vpn" if item.get("target") == "happ" and "uid" not in item else item.get("scope")
         self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles,
-                          item.get("usage"), "vpn" if item.get("target") == "happ" and "uid" not in item else item.get("scope"))
+                          item.get("usage"), scope, client=client, kind=kind)
 
 
 def preview(path):
@@ -526,7 +570,7 @@ def share_worker(channel, standalone=False, bindings=None, shared=True, pages=No
                     page = (pages or {}).get("/" + stream.read(64).decode("ascii"))
                     if not page or not page.get("_ref") or (page["expires"] and page["expires"] <= time.time()):
                         return
-                    sys.path.insert(0, str(REGISTRY.parent))
+                    sys.path.insert(0, str(TOOLS))
                     import az_share
                     groups = az_share.registry.load(REGISTRY)
                     ref = page["_ref"]
@@ -542,7 +586,7 @@ def share_worker(channel, standalone=False, bindings=None, shared=True, pages=No
             if not re.fullmatch(b"[a-f0-9]{64}", raw):
                 return
             if not standalone:
-                sys.path.insert(0, str(REGISTRY.parent))
+                sys.path.insert(0, str(TOOLS))
             import az_share
             result = az_share.resolve(Path("/"), raw.decode("ascii"), standalone=standalone)
             if result:

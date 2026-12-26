@@ -4,11 +4,12 @@ from dataclasses import dataclass
 import html
 import json
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import time
 
-from bot_keyboard import back, kb
+from bot_keyboard import approval_hint, back, kb
 
 
 COMPONENTS = {
@@ -49,6 +50,7 @@ class Inventory:
     wireguard: bool
     openvpn: bool
     existing_https: bool = False
+    mtproxyl: bool = False
 
     def buttons(self):
         entries = []
@@ -64,6 +66,8 @@ class Inventory:
             entries.append(("🛡 AmneziaWG 3.1", "parallel31:show"))
         if self.vless:
             entries.append(("🔐 VLESS", "vl:settings" if self.hub else "vl:menu"))
+        if self.mtproxyl is True:
+            entries.append(("✈️ MTProxyL", "component:mtproxyl"))
         if self.page or self.page_configured:
             entries.append(("🌐 Страница подключения", "component:page"))
         if self.home:
@@ -74,6 +78,80 @@ class Inventory:
         present = dict(awg2=self.awg2, awg31=self.parallel31 or self.third_version == "3.1",
                        vless=self.vless, page=self.page, home=self.home)
         return [kind for kind in COMPONENTS if not present[kind]]
+
+
+_mtproxyl_claim = asyncio.Lock()
+
+
+async def mtproxyl(c, state, action, installed, *, call, show):
+    target = "component:mtproxyl"
+    nav = back("component:list")
+    title = "✈️ <b>MTProxyL</b>\n\n"
+    if installed.mtproxyl is not True:
+        await state.clear()
+        return await show(c, title + "Компонент недоступен.", kb([nav]))
+    refresh = [("🔄 Обновить статус", target)]
+    site = target + ":site"
+    mode = ""
+    nonce = secrets.token_hex(12)
+    applying = action.startswith(target + ":apply:")
+    # Consume the previous ticket before starting any I/O with the worker.
+    async with _mtproxyl_claim:
+        data = await state.get_data()
+        if applying and data.get("mtproxyl_applying") == action:
+            return
+        pending = data.get("mtproxyl_pending")
+        await state.clear()
+        await state.update_data(mtproxyl_visit=nonce, mtproxyl_applying=action if applying else None)
+
+    try:
+        if action == target:
+            result = await call("mtproxyl")
+        elif action in (site, site + ":on", site + ":off"):
+            mode = action[len(site) + 1:]
+            result = await call("mt_selfmask", mode=mode, confirm="")
+        elif action == target + ":plan":
+            result = await call("adopt_mtproxyl", confirm="")
+        elif applying:
+            if (not pending or len(pending) != 5 or pending[0] != c.from_user.id or action != target + ":apply:" + pending[1]
+                    or time.monotonic() >= pending[2]):
+                raise ValueError("Подтверждение устарело. Откройте план заново.")
+            mode = pending[4]
+            if mode:
+                result = await call("mt_selfmask", mode=mode, confirm=pending[3])
+            else:
+                result = await call("adopt_mtproxyl", confirm=pending[3])
+        else:
+            raise ValueError("Кнопка устарела. Обновите статус.")
+        if (await state.get_data()).get("mtproxyl_visit") != nonce:
+            return
+        text = html.escape(result["text"])
+        if action == site:
+            dest = site + ":" + result["mode"] if result["mode"] else site
+            rows = [[(result["button"], dest)], back(target)]
+        elif applying and mode:
+            rows = [back(target)]
+        elif action == target + ":plan" or mode:
+            ticket = result.get("confirm")
+            if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{64}", ticket):
+                raise ValueError("План недоступен. Обновите статус.")
+            text += "\n\nПодтверждение действует 2 минуты." + approval_hint(result.get("approval"))
+            await state.update_data(mtproxyl_pending=(c.from_user.id, nonce, time.monotonic() + 120, ticket, mode))
+            rows = [[("Подтвердить", target + ":apply:" + nonce)],
+                    [("Отмена", site if mode else target)]]
+        else:
+            rows = [refresh, nav]
+            if result.get("can_adopt") is True:
+                rows.insert(0, [("Подключить к AZ Hub", target + ":plan")])
+            elif result.get("state") == "managed":
+                rows.insert(0, [("🌐 Selfmask · заглушка AZ Hub", site)])
+    except ValueError as exc:
+        if (await state.get_data()).get("mtproxyl_visit") != nonce:
+            return
+        text, rows = html.escape(str(exc)), [refresh, nav]
+    if applying:
+        await state.clear()
+    return await show(c, title + text, kb(rows))
 
 
 async def call_installer(bundle, op, **params):
@@ -112,11 +190,13 @@ async def preview(message, state, kind, value, *, call):
     if (await state.get_data()).get("component_preview") != nonce:
         return
     text = plan.pop("text")
+    hint = approval_hint(plan.pop("approval", None))
     await state.update_data(component_pending=(nonce, int(time.time()), plan))
     return await message.answer(
         "🧩 <b>План установки</b>\n\n"
         + html.escape(text)
-        + "\n\nДействующие профили сохранятся. При ошибке установленные пакеты и выпущенный сертификат могут остаться.",
+        + "\n\nДействующие профили сохранятся. При ошибке установленные пакеты и выпущенный сертификат могут остаться."
+        + hint,
         parse_mode="HTML",
         reply_markup=kb(
             [
@@ -128,13 +208,21 @@ async def preview(message, state, kind, value, *, call):
 
 
 async def typed_input(message, state, *, call):
-    kind = (await state.get_data()).get("component_kind")
+    data = await state.get_data()
+    kind = data.get("component_kind")
     if kind in COMPONENTS:
-        return await preview(message, state, kind, message.text.strip(), call=call)
+        value = message.text.strip()
+        if kind == "vless":
+            if "--disconnect" in value.lower().split():
+                return await message.answer("Укажите только адрес и порты. Сборка выбирается отдельно.")
+            if data.get("component_selective"):
+                value += " --disconnect"
+        return await preview(message, state, kind, value, call=call)
 
 
 def install_action(action):
-    return action.startswith(("component:add:", "component:apply:")) or action == "component:status"
+    return action.startswith(("component:add:", "component:apply:")) or action in (
+        "component:status", "component:xray:stable", "component:xray:selective")
 
 
 async def install(c, state, action, *, owner, inventory, input_state, call, show):
@@ -144,8 +232,8 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
     await state.clear()
     nav = back("component:list")
     try:
-        if action.startswith("component:add:"):
-            kind = action.split(":")[-1]
+        if action.startswith("component:add:") or action in ("component:xray:stable", "component:xray:selective"):
+            kind = "vless" if action.startswith("component:xray:") else action.split(":")[-1]
             installed = inventory()
             if kind not in installed.missing():
                 raise ValueError("Компонент уже установлен или недоступен.")
@@ -158,6 +246,15 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
                     "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
                 )
             elif kind == "vless":
+                if action == "component:add:vless":
+                    return await show(c, "🧩 <b>Отзыв доступа VLESS</b>\n\n"
+                                      "Штатная сборка запрещает новые подключения. Открытые потоки могут остаться.\n\n"
+                                      "Адресная завершает и текущие потоки отозванного клиента. "
+                                      "Это предварительная версия, для сборки нужны время и место в /tmp.",
+                                      kb([[("Штатная сборка", "component:xray:stable")],
+                                          [("Адресное отключение", "component:xray:selective")], nav]))
+                await state.update_data(component_selective=action == "component:xray:selective")
+                nav = back("component:add:vless")
                 prompt = (
                     "Введите домен или IPv4 входа. Порт TCP REALITY по умолчанию 443. "
                     "Действующий HTTPS будет использован автоматически.\n\n"
@@ -193,7 +290,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
         return await show(c, html.escape(str(exc)), kb([nav]))
 
 
-async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None):
+async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None, portal_settings=False):
     entries = installed.buttons()
     if not owner:
         if action != "component:list":
@@ -213,6 +310,8 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
         if stock:
             text.append("Штатные протоколы · " + ", ".join(stock))
         rows = [[entry] for entry in entries]
+        if portal_settings:
+            rows.append([("👤 Клиентское меню", "admins:portal")])
         if available is None:
             available = bundle.is_file()
         if available:
@@ -236,7 +335,7 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
         text = (
             "🌐 <b>Страница подключения</b>\n"
             + status
-            + "\n\nОткройте карточку клиента и выберите «Протоколы страницы подключения». "
+            + "\n\nВ карточке клиента выберите «Выдать доступ» → «Страница подключения». "
             "В ссылку войдут только выбранные подключения."
             "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
             "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"

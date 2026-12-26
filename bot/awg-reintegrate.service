@@ -4,6 +4,26 @@ After=antizapret.service network-online.target
 Wants=network-online.target
 
 [Service]
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow -/run/credentials
+ReadOnlyPaths=/run/systemd -/run/udev -/run/dbus
+LimitCORE=0
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ReadWritePaths=/usr/local/bin /run -/root/antizapret -/etc/knot-resolver -/etc/systemd/system
 Type=oneshot
 ExecStart=/opt/antizapret-awg/awg-reintegrate.sh
 RemainAfterExit=no
