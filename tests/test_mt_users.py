@@ -4,6 +4,7 @@ import os
 import secrets
 from pathlib import Path
 import subprocess
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -368,18 +369,23 @@ class Users(unittest.TestCase):
                 fcntl.flock(busy, fcntl.LOCK_UN)
 
             fcntl.flock(busy, fcntl.LOCK_EX)
-            with patch("time.sleep", side_effect=finish) as wait:
+            # Only the delivery retry should release this lock. Other code (e.g.
+            # subprocess.wait) may also sleep while the page is being rendered.
+            with patch.object(users.delivery, "time", monotonic=time.monotonic) as clock:
+                clock.sleep.side_effect = finish
                 self.assertEqual(grant.page(token)["mtproxy"], link)
-                wait.assert_called_once()
+                clock.sleep.assert_called_once_with(0.025)
 
             def pause(delay):
                 finish(delay)
                 grant.apply("access", "pause")
 
             fcntl.flock(busy, fcntl.LOCK_EX)
-            with patch("time.sleep", side_effect=pause):
+            with patch.object(users.delivery, "time", monotonic=time.monotonic) as clock:
+                clock.sleep.side_effect = pause
                 with self.assertRaises(ValueError):
                     grant.get(token)
+                clock.sleep.assert_called_once_with(0.025)
 
     def test_proxy_page_never_waits_for_a_component_or_an_unbounded_edit(self):
         import fcntl
@@ -389,13 +395,15 @@ class Users(unittest.TestCase):
         self.apply("create")
         with (self.root / "run/az-hub-components.lock").open("a") as busy:
             fcntl.flock(busy, fcntl.LOCK_EX)
-            with patch("time.sleep", side_effect=AssertionError):
+            with patch.object(users.delivery, "time", monotonic=time.monotonic) as clock:
                 self.assertEqual(grant.page(token), original)
+                clock.sleep.assert_not_called()
         with (self.root / users.registry.STORE).with_suffix(".lock").open("a") as busy:
             fcntl.flock(busy, fcntl.LOCK_EX)
-            with patch("time.monotonic", side_effect=[10, 10.1, 10.5]), patch("time.sleep") as wait:
+            with patch.object(users.delivery, "time") as clock:
+                clock.monotonic.side_effect = [10, 10.1, 10.5]
                 self.assertEqual(grant.page(token), original)
-                wait.assert_called_once()
+                clock.sleep.assert_called_once_with(0.025)
 
     def test_name_collision_cannot_claim_existing_user_or_replace_keys(self):
         self.wg.write_text(self.wg.read_text().replace("alice", LEGACY))
