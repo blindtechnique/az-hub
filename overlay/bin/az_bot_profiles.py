@@ -260,7 +260,7 @@ def execute(root: Path, request: Payload, confirm: str, authorize: Authorize | N
     result = hub.request(root, **request, confirm=confirm, authorize=authorize)
     if request["op"] == "client-delete":
         if not confirm:
-            return fields(result, "text"), result["confirm"]
+            return fields(result, "text proxy"), result["confirm"]
         require(result.get("deleted") is True and result["id"] == request["key"])
         return fields(result, "id saved deleted name")
     if not confirm:
@@ -347,6 +347,12 @@ def change(root: Path, raw: bytes) -> Payload:
         import az_bot_decisions
         return az_bot_decisions.change(root, actor, request, token, "profiles", execute)
     result = confirmed(root, "profiles", actor, request, token, execute)
+    if request["op"] == "client-delete" and result.get("proxy"):
+        from az_bot_components import manager
+        try:
+            manager(root, actor)
+        except PermissionError:
+            raise ValueError(az_registry_delete.MANAGER) from None
     if token and request["op"] in ("profile-new", "profile-delete", "template-new", "client-delete"):
         try:
             audit(root, actor, request, token, result["id"], result.get("name", ""))

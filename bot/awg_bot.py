@@ -1155,6 +1155,8 @@ async def hub_menu(c, state, action):
         raise ValueError("Подтверждение устарело. Откройте карточку заново.")
     if op == "address":
         return await sharing_panel().address(c, state, data.get("share_address"), key, arg)
+    if op == "client-delete":
+        return await show(c, *await client_groups.delete_menu(key, arg, state, hub_call, component_call))
     if op in ("matrix", "modes"):
         card = await hub_call("show", key)
         if op == "matrix" or card.get("connections"):
@@ -1196,12 +1198,10 @@ async def hub_menu(c, state, action):
         card = await bot_jobs.shared_read(hub_call, "show", key)
         return await show(c, *await hub_card(card, view=view))
     if op == "apply":
-        saved = await hub_call(*pending[2:])
         if pending[2] == "client-delete":
-            if saved.get("deleted") is not True or saved.get("id") != pending[3]:
-                raise ValueError("Удаление не подтверждено. Проверьте список клиентов.")
-            return await show(c, "✅ Клиент удалён · " + html.escape(saved["name"]),
-                              kb([[("👥 К списку клиентов", "clients:menu")]]))
+            text = await client_groups.apply_delete(pending, hub_call, component_call)
+            return await show(c, text, kb([[("👥 К списку клиентов", "clients:menu")]]))
+        saved = await hub_call(*pending[2:])
         if pending[2] == "router-policy" and data.get("router_apps", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["router_apps"], "✅ Настройки роутера сохранены.")
         if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:

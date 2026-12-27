@@ -5,6 +5,8 @@ const {pathToFileURL}=require('node:url');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 const docs=path.resolve(__dirname,'../docs');
+const stable=require('node:fs').readFileSync(path.resolve(docs,'../CHANGELOG.md'),'utf8')
+  .match(/^## (\d+\.\d+\.\d+) — /m)[1];
 const write=process.argv.includes('--screenshots');
 const menusOnly=process.argv.includes('--menus-only');
 async function checkVlessAmnezia(browser){
@@ -275,7 +277,11 @@ async function check(browser){
   assert.match(await chat(),/Опубликовать описание/);await button('Подтвердить в течение 2 минут');
   await button('⚙️ Дополнительно');await button('Скрыть на странице');await button('Подтвердить в течение 2 минут');
   await button('⚙️ Дополнительно');await button('🗑 Удалить клиента');
-  assert.match(await chat(),/Привязан MTProxyL/);await button('⬅️ Назад');
+  await button('Сохранить прокси');assert.match(await chat(),/отвязан/);await button('⬅️ Назад');
+  await button('⚙️ Дополнительно');await button('🗑 Удалить клиента');
+  await button('Удалить вместе с MTProxyL');assert.match(await chat(),/ссылка перестанет работать/);
+  await button('🗑 Удалить в течение 2 минут');assert.match(await chat(),/Пользователь MTProxyL удалён/);
+  await button('Вернуться к примеру');
   await button('📅 Доступ и срок');
   await button('+7 дн.');
   await button('Подтвердить в течение 2 минут');
@@ -550,8 +556,8 @@ async function check(browser){
     await key('Escape');assert.doesNotMatch(await el('#items').innerText(),/Установить/);
   }
   await el('#reset').click();
-  assert.match(await el('#name').innerText(),/v1\.7\.0 · main/);
-  assert.match(await el('.bar').innerText(),/Демо · 1\.7\.0\b/);
+  assert.ok((await el('#name').innerText()).includes('v'+stable+' · main'));
+  assert.ok((await el('.bar').innerText()).includes('Демо · '+stable));
   await cli(4);await cli(7);
   assert.match(await el('#hint').innerText(),/владельца сервера/);
   assert.match(await el('#items').innerText(),/Обновить статус/);
@@ -594,7 +600,10 @@ async function check(browser){
   await cli(11);assert.match(await el('#items').innerText(),/Отделить профиль/);await cli(4);await approveCli();
   await cli(11);assert.match(await el('#items').innerText(),/Скрыть на странице/);await cli(4);await approveCli();
   await cli(11);await cli(5);
-  assert.match(await el('#hint').innerText(),/Привязан MTProxyL/);
+  assert.match(await el('#items').innerText(),/Сохранить прокси[\s\S]*Удалить вместе с MTProxyL/);
+  await cli(2);assert.match(await el('#hint').innerText(),/ссылка перестанет работать/);await key('Escape');
+  await cli(11);await cli(5);await cli(1);assert.match(await el('#hint').innerText(),/отвязан/);
+  await approveCli();assert.match(await el('#hint').innerText(),/Прокси сохранён/);await key('Escape');
   await cli(4);assert.doesNotMatch(await el('#items').innerText(),/Добавить протокол/);
   await key('Escape');await cli(5);await cli(1);
   assert.match(await el('#items').innerText(),/Добавить протокол устройству/);
@@ -718,7 +727,7 @@ async function check(browser){
   assert.match(await cliHint(),/VLESS/);
   await key('Escape');await key('Escape');
   await key('ArrowLeft');await key('Escape');
-  assert.match(await el('#name').innerText(),/v1\.7\.0 · main/);
+  assert.ok((await el('#name').innerText()).includes('v'+stable+' · main'));
   await el('#reset').click();await cli(4);await cli(10);
   assert.match(await el('#hint').innerText(),/Выключено/);
   if(menusOnly){

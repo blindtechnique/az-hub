@@ -152,6 +152,7 @@ class State:
         row = self.rows.get(name)
         lines = [self.card["name"]]
         actions: list[str] = []
+        reason = ""
         legacy = False
         choices = []
         allowed = not (cards.closed(self.card) or self.card.get("missing"))
@@ -166,6 +167,7 @@ class State:
                     actions.append("bind")
         elif not row or current["identity"] != row.identity:
             lines.append(store.OWNER)
+            reason = "Запись MTProxyL изменилась или отсутствует. Можно только снять привязку."
             actions.append("unbind")
         else:
             if name != self.card["name"]:
@@ -209,10 +211,14 @@ class State:
                 actions.append("policy-on")
             if not current["owned"] or not row.plain():
                 lines.append(EXTERNAL)
+                reason = ("Пользователь создан вне AZ Hub. Можно только отвязать его."
+                          if not current["owned"] else "Свои настройки MTProxyL. Можно только отвязать пользователя.")
             elif connections:
                 lines.append("Отключение и удаление доступны после завершения соединений.")
+                reason = "Есть активные соединения. Для удаления прокси дождитесь отключения."
             elif row.enabled and len(self.online) <= 1:
-                lines.append("Нельзя выключить последнюю активную запись MTProxyL.")
+                reason = "Нельзя выключить последнюю активную запись MTProxyL."
+                lines.append(reason)
             else:
                 if row.enabled:
                     actions.append("disable")
@@ -224,8 +230,11 @@ class State:
         lines.extend(("", FOLLOWS if current.get("policy") else SEPARATE))
         if note:
             lines.extend(("", note))
-        return dict(text="\n".join(lines), binding=current.get("id", ""), actions=actions,
-                    choices=choices, legacy=legacy)
+        result = dict(text="\n".join(lines), binding=current.get("id", ""), actions=actions,
+                      choices=choices, legacy=legacy)
+        if name:
+            result["removal"] = "MTProxyL · " + name + ("\n" + reason if reason else "")
+        return result
 
     def select(self, command: str, user: str) -> str:
         view = self.view()
@@ -276,7 +285,13 @@ class State:
                              self.card["_follows"], host, self.online.get(name, {}).get("link", ""))
         follows = (command == "policy-on" or (bool(self.bindings.get(name, {}).get("policy"))
                    and command not in ("policy-off", "unbind", "delete")))
-        return dict(text=self.card["name"] + "\n" + text + "\n" + (FOLLOWS if follows else SEPARATE), digest=digest)
+        plan = dict(text=self.card["name"] + "\n" + text + "\n" + (FOLLOWS if follows else SEPARATE), digest=digest)
+        if command in ("unbind", "delete"):
+            effect = ("Пользователь прокси будет удалён. Его ссылка перестанет работать." if command == "delete"
+                      else "Пользователь прокси будет отвязан. Ключ и текущее состояние сохранятся. "
+                           "Правила карточки перестанут действовать.")
+            plan["effect"] = f"MTProxyL · {name}\n{effect}"
+        return plan
 
     def recheck(self, root: Path, authorize: Permit) -> None:
         card = _card(root, self.card["id"])
@@ -414,6 +429,10 @@ def discard_plan(root: Path) -> None:
     _plan(root).unlink(missing_ok=True)
 
 
+def public_preview(plan: Payload) -> Payload:
+    return {key: plan[key] for key in ("text", "effect") if key in plan}
+
+
 def console(root: Path, key: str, command: str = "view", user: str = "", confirm: str = "") -> Payload:
     """One local preview per interactive console process. No secret in the plan."""
     validate(key, command, user, confirm)
@@ -429,7 +448,7 @@ def console(root: Path, key: str, command: str = "view", user: str = "", confirm
         preview = perform(root, key, command, user, lambda: None)
         ticket = secrets.token_hex(32)
         az_approval.store(path, json.dumps([fingerprint(ticket), time.monotonic() + 120, preview["digest"]]))
-        return dict(text=preview["text"], confirm=ticket)
+        return dict(public_preview(preview), confirm=ticket)
     try:
         token, deadline, digest = json.loads(proxy._read(path, 512))
         if not secrets.compare_digest(token, fingerprint(confirm)):
