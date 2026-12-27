@@ -4,11 +4,12 @@ import secrets
 import subprocess
 import time
 
-from bot_keyboard import back, kb, match_button
+from bot_keyboard import approval_hint, back, kb, match_button
 from client_card import budget_text, deletion_date, hub_profile, speed_text
 
 PREVIEWS = {"merge", "publish", "hide", "forget"}
-ACTIONS = PREVIEWS | {"edit", "split", "detach", "client-delete"}
+ACTIONS = PREVIEWS | {"edit", "split", "detach"}
+STALE = "Подтверждение устарело. Откройте карточку заново."
 
 
 async def preview(state, op, key, arg, call):
@@ -50,19 +51,66 @@ async def preview(state, op, key, arg, call):
     return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)], back("hub:card:" + key)])
 
 
-async def menu(op, key, arg, *, state, input_state, call):
-    if op == "client-delete":
-        if arg:
-            raise ValueError("Откройте карточку заново")
-        plan = await call(op, key)
-        text = html.escape(plan["text"])
-        if len(text) > 3900:
-            raise ValueError("Слишком много профилей для просмотра. Используйте CLI.")
-        nonce = secrets.token_hex(8)
+async def delete_menu(key, arg, state, call, component):
+    """Keep the two worker tickets private and bind the choice to this exact account."""
+    nav = back("hub:card:" + key)
+    proxy = None
+    if arg:
+        choice = (await state.get_data()).get("delete_choice")
+        nonce, _, command = arg.partition(".")
+        if (not choice or choice[0] != nonce or choice[1] < time.monotonic()
+                or choice[2] != key or command not in choice[4]):
+            raise ValueError(STALE)
+        binding = choice[3]
+        proxy = await component("mt_user", key=key, command=command, user=binding, confirm="")
+    plan = await call("client-delete", key)
+    nonce = secrets.token_hex(8)
+    deadline = time.monotonic() + 120
+    if arg and plan.get("proxy") != binding:
+        raise ValueError(STALE)
+    if not arg and plan.get("proxy"):
+        view = await component("mt_user", key=key, command="view", user="", confirm="")
+        if view.get("binding") != plan["proxy"] or "unbind" not in view["actions"]:
+            raise ValueError(STALE)
+        choices = {"unbind": "Сохранить прокси"}
+        if "delete" in view["actions"]:
+            choices["delete"] = "Удалить вместе с MTProxyL"
         await state.clear()
-        await state.update_data(hub_pending=(nonce, time.monotonic()+120, op, key, "", plan["confirm"]))
-        return text, kb([[("🗑 Удалить в течение 2 минут", "hub:apply:" + nonce)],
-                         back("hub:card:" + key)])
+        await state.update_data(delete_choice=(nonce, deadline, key, plan["proxy"], list(choices)))
+        rows = [[(label, f"hub:client-delete:{key}:{nonce}.{cmd}")] for cmd, label in choices.items()]
+        return "Удаление клиента\n\n" + html.escape(view["removal"]), kb(rows + [nav])
+    text = html.escape(plan["text"])
+    pending = (nonce, deadline, "client-delete", key, "", plan["confirm"])
+    if proxy is not None:
+        text += "\n\n" + html.escape(proxy["effect"]) + approval_hint(proxy.get("approval"))
+        pending += ((command, binding, proxy["confirm"]),)
+    if len(text) > 3900:
+        raise ValueError("Слишком много профилей для просмотра. Используйте CLI.")
+    await state.clear()
+    await state.update_data(hub_pending=pending)
+    return text, kb([[("🗑 Удалить в течение 2 минут", "hub:apply:" + nonce)], nav])
+
+
+async def apply_delete(pending, call, component):
+    note = ""
+    if len(pending) == 7:
+        command, binding, ticket = pending[6]
+        result = await component("mt_user", key=pending[3], command=command, user=binding, confirm=ticket)
+        if result.get("binding") != "":
+            raise ValueError("MTProxyL не подтвердил снятие привязки. Карточка сохранена.")
+        note = "\nПрокси сохранён." if command == "unbind" else "\nПользователь MTProxyL удалён."
+    try:
+        saved = await call(*pending[2:6])
+        if saved.get("deleted") is not True or saved.get("id") != pending[3]:
+            raise ValueError("Удаление не подтверждено. Проверьте список клиентов.")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if note:
+            raise ValueError(note.strip() + " Проверьте карточку и оставшиеся профили.") from exc
+        raise
+    return "✅ Клиент удалён · " + html.escape(saved["name"]) + note
+
+
+async def menu(op, key, arg, *, state, input_state, call):
     if op in PREVIEWS:
         return await preview(state, op, key, arg, call)
     card = await call("show", key)

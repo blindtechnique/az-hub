@@ -144,7 +144,7 @@ fixture = r"""
  const fetch=async url=>({ok:true,text:async()=>demoKeys.get(url)||'AZ Hub · DEMO · '+el('bundle').value+' · '+el('variant').value})
 """
 banner = """<aside class="sample"><div><a href="index.html">← AZ Hub</a>
-<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.7.0</b></div>
+<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.7.1</b></div>
 <span id="sampleScope"></span> Ссылки, ключи и QR учебные. Файлы и приложения не открываются.</aside>
 <div id="demoNotice" role="status" hidden></div>
 <main>"""

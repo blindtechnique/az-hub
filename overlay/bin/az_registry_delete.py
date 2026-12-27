@@ -16,18 +16,19 @@ from az_registry_inventory import fingerprint, inspect
 from az_registry_store import access_module, load, save
 
 CHANGED = "Карточка изменилась или подтверждение устарело. Откройте удаление заново."
-PROXY = "Привязан MTProxyL. Сначала удалите пользователя прокси или отвяжите его, если доступ нужно сохранить."
+PROXY = "Привязан MTProxyL. В карточке откройте «Дополнительно → Удалить клиента» и выберите, что сделать с прокси."
+MANAGER = "Привязан MTProxyL. Удалить карточку может владелец или суперадминистратор."
 BUSY = "Проверьте состояние MTProxyL перед удалением клиента."
 INCOMPLETE = "Удаление не завершено. Проверьте оставшиеся профили и откройте «Продолжить удаление»."
 INVALID = "Не удалось сверить все ключи. Проверьте отсутствующие профили и незавершённый выпуск устройств."
-ERRORS = {CHANGED, PROXY, BUSY, INCOMPLETE, INVALID, "Штатная пара WG неполна",
+ERRORS = {CHANGED, PROXY, MANAGER, BUSY, INCOMPLETE, INVALID, "Штатная пара WG неполна",
           "Проверьте префикс имени штатного клиента", "Имя требует ручной проверки",
           "Одноимённый ключ принадлежит другой карточке", "Неоднозначный профиль"}
 
 
-def check_proxy(root: Path, client: str) -> None:
-    # Binding changes take the registry action lock. Never detach or delete
-    # a vendor account from the profiles worker (even a paused account).
+def proxy_binding(root: Path, client: str) -> str:
+    # Only the components worker may change a proxy. The profiles worker
+    # needs the opaque binding ID, never a secret or a vendor write path.
     import az_mt_store as mt
     if os.path.lexists(root / mt.PENDING):
         raise ValueError(BUSY)
@@ -36,8 +37,15 @@ def check_proxy(root: Path, client: str) -> None:
             rows = mt.bindings(mt.read(root, mt.BINDINGS))
         except (ValueError, OSError, TypeError, KeyError) as exc:
             raise ValueError(BUSY) from exc
-        if any(row["client"] == client for row in rows.values()):
-            raise ValueError(PROXY)
+        for row in rows.values():
+            if row["client"] == client:
+                return str(row["id"])
+    return ""
+
+
+def check_proxy(root: Path, client: str) -> None:
+    if proxy_binding(root, client):
+        raise ValueError(PROXY)
 
 
 def save_unlinked(root: Path, path: Path, groups: dict[str, Record], previous: dict[str, Record]) -> None:
@@ -60,7 +68,7 @@ def save_unlinked(root: Path, path: Path, groups: dict[str, Record], previous: d
         raise ValueError("Проверьте хранилище привязок Telegram") from exc
 
 
-def profile_plan(root: Path, name: str, svc: str) -> tuple[str, list[tuple[str, Record]]]:
+def profile_plan(root: Path, name: str, svc: str, *, preview_card: bool = False) -> tuple[str, list[tuple[str, Record]]]:
     """The CLI and Telegram must agree on every identity a protocol command touches."""
     import az_clients as hub
     import az_console
@@ -83,7 +91,9 @@ def profile_plan(root: Path, name: str, svc: str) -> tuple[str, list[tuple[str, 
             raise ValueError(INVALID)
         remaining = [p for p in view[owner]["profiles"] if p["ref"] not in removed
                      and p.get("certificate_record", "V") == "V"]
-        if not remaining:
+        # The interactive CLI hands the last profile to the whole-card flow.
+        # A standalone profile delete must still refuse any linked proxy.
+        if not remaining and not preview_card:
             from az_registry_store import check_proxy_detach
             check_proxy_detach(root, owner, view[owner]["client_id"])
             check_proxy(root, view[owner]["client_id"])
@@ -203,7 +213,9 @@ def apply(root: Path, path: Path, groups: dict[str, Record], inventory: Record, 
             or (card["missing"] and not card.get("delete_pending")) or inventory["issues"]
             or any(d.get("pending") for d in card["devices"].values())):
         raise ValueError(INVALID)
-    check_proxy(root, card["client_id"])
+    binding = proxy_binding(root, card["client_id"])
+    if confirm and binding:
+        raise ValueError(PROXY)
     access = access_module()
     jobs = access.removal_jobs(group, inventory)
     now = int(time.time())
@@ -212,7 +224,10 @@ def apply(root: Path, path: Path, groups: dict[str, Record], inventory: Record, 
                                       group["refs"], group.get("share"), group.get("telegram_anchor"),
                                       group.get("devices"), group.get("wg_delivery"), group.get("router_policy"))
     if not confirm:
-        return dict(text=preview(card, group), confirm=token)
+        plan = dict(text=preview(card, group), confirm=token)
+        if binding:
+            plan["proxy"] = binding
+        return plan
     if (lock is None or token != confirm or len(stamp) > 12 or not stamp.isdecimal()
             or not 0 <= now - int(stamp) <= 120):
         raise ValueError(CHANGED)

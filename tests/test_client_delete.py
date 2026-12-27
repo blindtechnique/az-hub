@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import az_bot_profiles
 import az_bot_reader
 import az_clients as hub
 import az_console as ui
+import az_console_card
 import az_registry_delete as deletion
 from test_vless import bot
 
@@ -241,9 +243,25 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
             ui.clients(self.root)
         self.verify()
 
-    async def test_bot_list_card_extra_preview_cancel_confirm_and_replay(self):
+    def proxy(self, external=False):
+        from test_mt_users import Users
+        mt = Users()
+        self.addCleanup(mt.doCleanups)
+        mt.setUp()
+        shutil.copytree(self.root, mt.root, dirs_exist_ok=True)
+        self.stock = [mt.root / f.relative_to(self.root) for f in self.stock]
+        for field in ("path", "env", "vless", "awg", "index"):
+            setattr(self, field, mt.root / getattr(self, field).relative_to(self.root))
+        self.root, mt.key, mt.other = mt.root, self.key, self.other
+        if external:
+            mt.apply("bind", mt.cli()["choices"][0]["id"])
+        else:
+            mt.apply("create")
+        return mt
+
+    def bot_menu(self, uid=43):
         reader = bot.registry_reader
-        actor = SimpleNamespace(type="private", id=43)
+        actor = SimpleNamespace(type="private", id=uid)
         cb = SimpleNamespace(message=SimpleNamespace(chat=actor, message_id=7), from_user=actor, answer=AsyncMock())
         state, data = AsyncMock(), {}
         state.get_data.side_effect = lambda: dict(data)
@@ -253,6 +271,9 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
             raw = json.dumps(payload).encode()
             if socket == reader.SOCKET:
                 return az_bot_reader.read_view(self.root, raw)
+            if socket == reader.COMPONENT_SOCKET:
+                import az_bot_components
+                return az_bot_components.reply(self.root, raw)
             self.assertEqual(socket, reader.PROFILES_SOCKET)
             return az_bot_profiles.respond(self.root, raw)
         self.enterContext(patch.dict(os.environ, AZ_HUB_BOT_ISOLATED="1"))
@@ -260,6 +281,7 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
         self.enterContext(reader.reading_as(actor.id))
         self.enterContext(patch.object(bot.bot_admins, "request_actor", return_value=actor.id))
         self.enterContext(patch.object(bot, "is_admin", side_effect=lambda uid: uid == actor.id))
+        self.enterContext(patch.object(bot, "manager", side_effect=lambda uid: uid == 42))
         show = self.enterContext(patch.object(bot, "show", new=AsyncMock(return_value=None)))
         async def click(action):
             cb.data = action
@@ -272,6 +294,10 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
             links = {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
             self.assertTrue(any(label in title for title in links), (text, list(links)))
             return next(v for title, v in links.items() if label in title)
+        return click, button, show
+
+    async def test_bot_list_card_extra_preview_cancel_confirm_and_replay(self):
+        click, button, show = self.bot_menu()
         await click("clients:menu")
         await click(button("alex"))
         await click(button("Дополнительно"))
@@ -290,6 +316,134 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(button("other"), "hub:card:" + self.other)
         self.assertNotIn("alex", [b.text for row in show.await_args.args[2].inline_keyboard for b in row])
         self.assertIn("устарело", await click(confirm))
+        self.verify()
+
+    async def test_bot_proxy_choice_bound_to_account_and_preview(self):
+        mt = self.proxy()
+        click, button, _ = self.bot_menu(42)
+        start = "hub:client-delete:" + self.key
+        before = mt.files()
+        self.assertIn("MTProxyL", await click(start))
+        old = button("Удалить вместе")
+        self.assertLessEqual(len(old.encode()), 64)
+        preview = await click(button("Сохранить прокси"))
+        self.assertIn("отвязан", preview)
+        self.check_preview(preview)
+        cancel = button("Удалить в течение")
+        await click(button("Назад"))
+        self.assertEqual(mt.files(), before)
+        await click(start)
+        delete = button("Удалить вместе")
+        self.assertIn("устарело", await click(old))
+        preview = await click(delete)
+        self.check_preview(preview)
+        self.assertIn("ссылка перестанет работать", preview)
+        confirm = button("Удалить в течение")
+        self.assertIn("устарело", await click(cancel))
+        self.assertIn("Пользователь MTProxyL удалён", await click(confirm))
+        self.assertIn("устарело", await click(confirm))
+        self.assertEqual(mt.files()[:2], mt.baseline[:2])
+        self.verify()
+
+    async def test_bot_external_proxy_only_unbind_even_with_forged_choice(self):
+        mt = self.proxy(external=True)
+        click, button, show = self.bot_menu(42)
+        self.assertIn("вне AZ Hub", await click("hub:client-delete:" + self.key))
+        self.assertNotIn("Удалить вместе", str(show.await_args.args[2]))
+        keep = button("Сохранить прокси")
+        self.assertIn("устарело", await click(keep.replace(".unbind", ".delete")))
+        self.assertIn("отвязан", await click(keep))
+        self.assertIn("Прокси сохранён", await click(button("Удалить в течение")))
+        self.assertEqual(mt.files()[:2], mt.baseline[:2])
+        self.verify()
+
+    async def test_bot_proxy_ordinary_admin_blocked_before_changes(self):
+        mt = self.proxy()
+        before = mt.files()
+        click, _, _ = self.bot_menu()
+        self.assertIn("суперадминистратор", await click("hub:client-delete:" + self.key))
+        self.assertEqual(mt.files(), before)
+        self.assertFalse(self.calls)
+
+    async def test_bot_proxy_rebound_before_confirmation_keeps_both_accounts(self):
+        mt = self.proxy()
+        click, button, _ = self.bot_menu(42)
+        await click("hub:client-delete:" + self.key)
+        await click(button("Удалить вместе"))
+        ticket = button("Удалить в течение")
+        mt.apply("unbind", mt.cli()["binding"])
+        mt.apply("bind", next(row["id"] for row in mt.cli()["choices"] if "private_client" in str(row)))
+        before = mt.files()
+        self.assertNotIn("Клиент удалён", await click(ticket))
+        self.assertEqual(mt.files(), before)
+        self.assertFalse(self.calls)
+
+    def test_cli_last_profile_routes_to_card_choice_without_bypassing_direct_guard(self):
+        mt = self.proxy()
+        mt.key = self.other
+        mt.apply("create")
+        before = mt.files()
+        card = hub.request(self.root, "show", self.other)
+        with patch.object(ui, "protocols", return_value={"vless"}), patch.object(ui, "choose", return_value=0) as choose:
+            with self.assertRaisesRegex(ValueError, "Привязан MTProxyL"):
+                deletion.profile_plan(self.root, "other", "vless")
+            self.assertEqual(az_console_card.delete_profile(self.root, card, card["profiles"][0]), (False, ""))
+            self.assertEqual(choose.call_args.args[1], ["Сохранить прокси", "Удалить вместе с MTProxyL"])
+        self.assertEqual(mt.files(), before)
+        self.assertFalse(self.calls)
+
+    def test_cli_interrupted_after_proxy_step_never_deletes_the_proxy_twice(self):
+        mt = self.proxy()
+        card = hub.request(self.root, "show", self.key)
+        with patch.object(ui, "choose", return_value=2), patch.object(ui, "approve", return_value=True), \
+                patch.object(az_access, "remove_one", side_effect=OSError):
+            with self.assertRaisesRegex(ValueError, "MTProxyL уже обработан"):
+                az_console_card.delete_client(self.root, card)
+        self.assertEqual(mt.files()[:2], mt.baseline[:2])
+        again = self.request()
+        self.assertNotIn("proxy", again)
+        self.request(again["confirm"])
+        self.verify()
+
+    def test_cli_proxy_choices_cancel_new_connection_then_keep(self):
+        mt = self.proxy()
+        before = mt.files()
+        card = hub.request(self.root, "show", self.key)
+        def approve(title, lines):
+            self.assertIn("ссылка перестанет работать", "\n".join(lines))
+            mt.active["alex"] = 1
+            return True
+        with patch.object(ui, "choose", return_value=2) as choose, patch.object(ui, "approve", return_value=False) as ok:
+            self.assertFalse(az_console_card.delete_client(self.root, card))
+            self.assertEqual(choose.call_args.args[1], ["Сохранить прокси", "Удалить вместе с MTProxyL"])
+            ok.side_effect = approve
+            with self.assertRaises(ValueError):
+                az_console_card.delete_client(self.root, card)
+        self.assertEqual(mt.files(), before)
+        self.assertFalse(self.calls)
+        with patch.object(ui, "choose", return_value=1) as choose, patch.object(ui, "approve", return_value=True):
+            self.assertTrue(az_console_card.delete_client(self.root, card))
+            self.assertEqual(choose.call_args.args[1], ["Сохранить прокси"])
+            self.assertIn("активные соединения", choose.call_args.args[2])
+        self.assertEqual(mt.files()[:2], before[:2])
+        self.verify()
+
+    def test_cli_external_proxy_detach_only(self):
+        mt = self.proxy(external=True)
+        card = hub.request(self.root, "show", self.key)
+        with patch.object(ui, "choose", return_value=1) as choose, patch.object(ui, "approve", return_value=True):
+            self.assertTrue(az_console_card.delete_client(self.root, card))
+            self.assertEqual(choose.call_args.args[1], ["Сохранить прокси"])
+            self.assertIn("вне AZ Hub", choose.call_args.args[2])
+        self.assertEqual(mt.files()[:2], mt.baseline[:2])
+        self.verify()
+
+    def test_cli_owned_proxy_delete(self):
+        mt = self.proxy()
+        card = hub.request(self.root, "show", self.key)
+        with patch.object(ui, "choose", return_value=2), patch.object(ui, "approve", return_value=True):
+            self.assertTrue(az_console_card.delete_client(self.root, card))
+        self.assertEqual(mt.files()[:2], mt.baseline[:2])
         self.verify()
 
     def test_cli_preview_no_side_effect_and_stale_or_changed_credential(self):

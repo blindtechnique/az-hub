@@ -222,7 +222,7 @@ def mt_user(root: Path, actor: int, data: Payload, epoch: list[int],
     def perform(base: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         if not saved:
             plan = users.perform(base, key, command, user, check)
-            return dict(text=plan["text"]), plan
+            return users.public_preview(plan), plan
 
         def approve() -> None:
             if authorize is None:
