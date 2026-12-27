@@ -91,7 +91,7 @@ def select(card: Record, draft: dict[Cell, bool], changes: dict[Cell, bool],
     return pos, list(cells)[pos - 1] if pos else ("", "")
 
 
-def edit(root: Path, card: Record) -> None:
+def edit(root: Path, card: Record) -> str | None:
     pos, note = 1, ""
     while True:
         rows = card["connections"]["rows"]
@@ -101,7 +101,7 @@ def edit(root: Path, card: Record) -> None:
             changes = {key: on for key, on in draft.items() if on != original[key]}
             pos, cell = select(card, draft, changes, pos, note)
             if not pos:
-                return
+                return None
             note = ""
             action, mode = cell
             if action == "*":
@@ -129,7 +129,10 @@ def edit(root: Path, card: Record) -> None:
                 note = "Сохранено. Проверьте применение после синхронизации."
                 pos = 1
             elif action == "profiles":
-                profiles(root, card["id"], back="К подключениям")
+                deleted = profiles(root, card["id"], back="К подключениям")
+                if deleted:
+                    return deleted
+                pos = 1
             elif action == "add":
                 note = add_profile(root, fresh(root, card))
             break

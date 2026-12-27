@@ -90,8 +90,9 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
         card["profiles"].append(dict(row, service=service(row), label=label(row)))
     # An expired last peer must not hide a device awaiting cleanup.
     for key, meta in groups.items():
-        if (only is None or key == only) and meta.get("devices") and key not in result:
-            if not missing_refs(meta, set()) and not any(
+        manual = meta.get("deleting") == "manual"
+        if (only is None or key == only) and (meta.get("devices") or manual) and key not in result:
+            if not manual and not missing_refs(meta, set()) and not any(
                     d.get("pending") or d["refs"] for d in meta["devices"].values()):
                 continue  # Only history and empty device slots remain.
             result[key] = dict(id=key, description=meta["description"], public=meta["public"],
@@ -108,6 +109,8 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
             card["delete_at"] = meta["access"]["until"] + 3*86400
         if meta.get("deleting"):
             card["deleting"] = True
+            if meta["deleting"] == "manual":
+                card["delete_pending"] = True
         # Preserve the digest of plans issued by a pre-UUID bot or CLI.
         devices = meta.get("devices", {})
         card["devices"] = {did: {k: v for k, v in device.items() if k != "device_id"}
@@ -122,6 +125,8 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
         names = sorted({r["name"] for r in card["profiles"] if r["name"] and "device" not in r}, key=lambda s: (s.casefold(), s))
         card["names"] = names
         card["name"] = " / ".join(names) or meta.get("owner_name") or "Без имени"
+        if card.get("delete_pending"):
+            card["name"] = meta.get("owner_name") or card["name"]
         card["missing"] = len(missing_refs(meta, {row["ref"] for row in card["profiles"]})) if meta else 0
         budget = meta.get("budget", {})
         # Polling changes usage constantly. Only changes of policy or access
@@ -139,6 +144,8 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
                 card["revision"] = fingerprint(card["revision"], *(budget.get(k) for k in
                                                 ("period","next_reset","base_limit","throttle")))
         client = card["client_id"] = standalone.get(key) or az_identity.client_id(key, meta)
+        if meta.get("share", {}).get("follows_card") is True:
+            card["follows_card"] = True
         for did, device in card["devices"].items():
             device["device_id"] = az_identity.device_id(client, did, devices[did])
     return result
@@ -205,12 +212,16 @@ def change(groups: dict[str, Record], view: dict[str, Record], op: str, key: str
     managed = {ref for d in metadata.get("devices", {}).values() for ref in d["refs"]}
     if not set(refs) - managed:
         raise ValueError("Оставьте исходный профиль в карточке, пока в ней есть устройства")
-    token = fingerprint(op, key, arg, card["revision"], target and target["revision"])[:24]
+    anchors = [(k, groups[k]["telegram_anchor"]) for k in ([key, arg] if target else [key])
+               if not keep and groups.get(k, {}).get("telegram_anchor")]
+    token = fingerprint(op, key, arg, card["revision"], target and target["revision"], *anchors)[:24]
     share = groups.get(key, {}).get("share")
     revoke = not keep and bool(share or target and target["shared"])
     plan: Record = dict(action=op, client=key, description=note, visible=bool(public), confirm=token,
                 revoke_shared=revoke, delete_at=card.get("delete_at"),
                 profiles=card["profiles"] + (target["profiles"] if target else []))
+    if anchors:
+        plan["relink_telegram"] = True
     rate = groups.get(key, {}).get("speed")
     other = groups.get(arg, {}).get("speed") if target else None
     if rate and other and rate != other:

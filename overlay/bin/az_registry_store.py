@@ -99,9 +99,15 @@ def load(path: Path) -> dict[str, Record]:
                     or type(rule["paused"]) is not bool or type(rule["until"]) is not int
                     or not 0 <= rule["until"] <= 253402300799):
                 raise ValueError("Повреждён срок доступа")
+        if group.get("deleting") == "manual":
+            if (group.get("temporary") or not group.get("access", {}).get("paused")
+                    or group.get("share") or group.get("telegram_anchor")):
+                raise ValueError("Повреждено незавершённое удаление клиента")
+        elif ("delete_binding" in group or type(group.get("deleting", False)) is not bool
+              or group.get("deleting") and not group.get("temporary")):
+            raise ValueError("Повреждён срок удаления")
         if (type(group.get("temporary", False)) is not bool
-                or group.get("temporary") and not group.get("access", {}).get("until")
-                or group.get("deleting") and not group.get("temporary")):
+                or group.get("temporary") and not group.get("access", {}).get("until")):
             raise ValueError("Повреждён срок удаления")
         if "speed" in group:
             if speed is None:

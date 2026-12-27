@@ -66,7 +66,9 @@ def overview(card, recent):
         lines.append(ui.paint("Проверьте ограничитель скорости", "33"))
     elif card.get("speed"):
         lines.append("Скорость   " + ui.speed_label(card["speed"]))
-    if card.get("delete_at"):
+    if card.get("delete_pending"):
+        lines.append(ui.paint("Удаление не завершено. Проверьте оставшиеся профили.", "31"))
+    elif card.get("delete_at"):
         lines.append(ui.paint("Автоудаление всей карточки " + ui.when(card["delete_at"]), "31"))
     if card.get("missing"):
         lines.append(ui.paint(f"Не найдено профилей · {card['missing']}", "33"))
@@ -98,7 +100,7 @@ def profile_problem(row):
     return ""
 
 
-def profile_info(root, card, row, recent):
+def profile_info(root, card, row, recent, *, manage=False):
     lines = [ui.clean(row["name"])]
     disabled = ui.disabled_modes(card, row)
     lines += [MODES[m] + (" · выключен" if m in disabled else " · включён") for m in hub.profile_modes(row)]
@@ -117,7 +119,9 @@ def profile_info(root, card, row, recent):
     counters = [card.get("traffic", {}).get(row["ref"], {})]
     lines += traffic_lines(counters) + addresses(counters, 3)
     from az_console_files import profile
-    profile(root, card, row, profile_label(card, row), "\n".join(lines))
+    can_remove = (manage and not card.get("deleting") and not card.get("missing")
+                  and not row.get("device") and row.get("certificate_record", "V") == "V")
+    return profile(root, card, row, profile_label(card, row), "\n".join(lines), can_remove=can_remove)
 
 
 def fresh(root, card):
@@ -213,6 +217,8 @@ def grouping(root, card, op):
         fresh(root, target)
     if plan["revoke_shared"]:
         lines.append("Общие ссылки на страницы подключения перестанут работать.")
+    if plan.get("relink_telegram"):
+        lines.append("Прежний доступ через /my закроется. Понадобится новая привязка Telegram.")
     if plan["description"]:
         lines.append("Описание будет видно только администраторам.")
     if plan.get("delete_at"):
@@ -311,6 +317,36 @@ def profile_title(card):
     return "Профили и файлы" if "connections" in card else "Протоколы"
 
 
+def delete_profile(root, card, row):
+    """Return whether the entire card was removed and the message for the next screen."""
+    import az_registry_delete as deletion
+    key, svc, name = card["id"], row["service"], row["name"]
+    digest, targets = deletion.profile_plan(root, name, svc)
+    refs = {item["ref"] for owner, item in targets if owner == key}
+    if (row["ref"] not in refs or card["missing"] or card.get("deleting")
+            or any(owner != key or item.get("device") for owner, item in targets)):
+        raise ValueError(deletion.CHANGED)
+    fresh(root, card)
+    left = [p for p in card["profiles"] if p["ref"] not in refs and p.get("certificate_record", "V") == "V"]
+    if not left:
+        removed = delete_client(root, card, last=True)
+        return removed, "Клиент удалён · " + ui.clean(card["name"]) if removed else ""
+    scope = {"vanilla": "WireGuard / AWG 1.5 · оба режима",
+             "vless": "VLESS · оба режима и подписки", "ovpn": "OpenVPN · сертификат и все режимы"}
+    lines = ["Клиент · " + ui.clean(card["name"]), "Профиль · " + ui.clean(name),
+             scope.get(svc, ui.clean(row["label"])), "Прежние ключи этого профиля перестанут работать.",
+             "Останутся · " + ", ".join(dict.fromkeys(profile_label(card, p) for p in left))]
+    if card.get("shared"):
+        lines.append("Профиль исчезнет со страницы. Адрес страницы сохранится.")
+    lines.append("Отменить удаление нельзя.")
+    if not ui.approve("Удалить профиль", lines):
+        return False, ""
+    with az_audit.console(root, "profile-delete", key, svc):
+        if deletion.remove_profile(root, name, svc, digest) != key:
+            raise ValueError("Проверьте результат удаления в списке клиентов.")
+    return False, "Профиль удалён · " + ui.clean(name) + " · " + ui.clean(row["label"])
+
+
 def profiles(root, key, stats=False, *, back="К карточке", files_only=False):
     pos, note = 1, ""
     while True:
@@ -349,7 +385,13 @@ def profiles(root, key, stats=False, *, back="К карточке", files_only=F
             return
         note = ""
         if pos <= len(rows):
-            profile_info(root, card, rows[pos-1], recent)
+            row = rows[pos-1]
+            if profile_info(root, card, row, recent, manage=not stats and not files_only) == "delete":
+                removed, note = delete_profile(root, card, row)
+                if removed:
+                    return note
+                if note:
+                    pos = 1
         elif can_add:
             note = add_profile(root, card)
             pos = 1
@@ -529,6 +571,22 @@ def mtproxyl(root, card):
             mt.discard_plan(root)
 
 
+def delete_client(root, card, *, last=False):
+    key = card["id"]
+    plan = hub.request(root, "client-delete", key)
+    fresh(root, card)
+    lines = [ui.clean(line) for line in plan["text"].splitlines()]
+    if last:
+        lines.insert(0, "Это последний профиль. Вместе с ним будет удалена вся карточка.")
+    if not ui.approve("Удаление клиента", lines):
+        return False
+    with az_audit.console(root, "client-delete", key):
+        result = hub.request(root, "client-delete", key, confirm=plan["confirm"])
+        if result.get("deleted") is not True or result.get("id") != key:
+            raise ValueError("Удаление не подтверждено. Проверьте список клиентов.")
+    return True
+
+
 def additional(root, card):
     options = {"describe": "Описание"}
     if card["missing"]:
@@ -537,6 +595,13 @@ def additional(root, card):
         options["merge"] = "Объединить"
         if sum(not r.get("device") for r in card["profiles"]) > 1:
             options["detach"] = "Отделить профиль"
+    if card["public"]:
+        options["hide"] = "Скрыть на странице"
+    elif (not card["missing"] and card["description"]
+          and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
+        options["publish"] = "Показать на странице"
+    if not card.get("deleting"):
+        options["client-delete"] = "Удалить клиента"
     pos = 1
     while True:
         pos = ui.choose("Дополнительно · " + card["name"], list(options.values()),
@@ -544,6 +609,17 @@ def additional(root, card):
         if not pos:
             return ""
         op = list(options)[pos-1]
+        if op == "client-delete":
+            if delete_client(root, card):
+                return None
+            continue
+        if op in ("publish", "hide"):
+            lines = [ui.clean(card["description"]),
+                     "Описание увидят на общей странице и отдельных страницах VLESS этой карточки."
+                     if op == "publish" else "Описание останется видно только администраторам."]
+            if apply(root, card, op, "", options[op], lines):
+                return "Изменения сохранены."
+            continue
         if op == "describe":
             value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
             if not value:
@@ -605,6 +681,8 @@ def show(root, key):
         if mt.available(root):
             options["mtproxyl"] = "MTProxyL"
         options.update(more="Дополнительно", refresh="Обновить")
+        if card.get("delete_pending"):
+            options = {"client-delete": "Продолжить удаление"}
         hint = overview(card, ui.recent_activity(root, card))
         pos = ui.choose(card["name"], list(options.values()), hint + ("\n" + note if note else ""),
                         "К списку", default=list(options).index(previous)+1 if previous in options else 1)
@@ -617,7 +695,9 @@ def show(root, key):
                 note = ui.policy(root, card, op)
             elif op == "connections":
                 import az_console_connections
-                az_console_connections.edit(root, card)
+                deleted = az_console_connections.edit(root, card)
+                if deleted:
+                    return deleted
             elif op == "apps":
                 note = delivery.applications(root, card)
             elif op == "issue":
@@ -626,8 +706,15 @@ def show(root, key):
                 mtproxyl(root, card)
             elif op == "more":
                 note = additional(root, card)
+                if note is None:
+                    return "Клиент удалён · " + ui.clean(card["name"])
+            elif op == "client-delete":
+                if delete_client(root, card):
+                    return "Клиент удалён · " + ui.clean(card["name"])
             elif op in ("profiles", "stats"):
-                profiles(root, key, op == "stats")
+                deleted = profiles(root, key, op == "stats")
+                if deleted:
+                    return deleted
             elif op == "devices":
                 devices(root, key)
             elif op == "modes":

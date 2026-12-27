@@ -428,6 +428,34 @@ class Console(unittest.TestCase):
     def card(self):
         return hub.request(self.root, "show", self.key)
 
+    def test_description_visibility_from_card_matches_bot_and_requires_consent(self):
+        from client_card import extra_actions
+        def describe(note):
+            token = hub.request(self.root, "describe", self.key, note)["confirm"]
+            hub.request(self.root, "describe", self.key, note, token)
+        def visibility(label, approve):
+            choices = iter(["Дополнительно", label, "Подтвердить" if approve else None, None, None])
+            def select(title, options, hint="", *args, **kwargs):
+                pick = next(choices)
+                if pick == label:
+                    self.assertIn(label, [t for row in extra_actions(self.card()) for t, _ in row])
+                if title == label:
+                    self.assertIn("admin note", hint)
+                    self.assertEqual(kwargs["default"], 0)
+                return options.index(pick)+1 if pick else 0
+            with patch.object(ui, "choose", side_effect=select):
+                ui.card_menu(self.root, self.key)
+        before = self.v.read_bytes()
+        describe("admin note")
+        visibility("Показать на странице", False)
+        self.assertFalse(self.card()["public"])
+        visibility("Показать на странице", True)
+        self.assertTrue(self.card()["public"])
+        visibility("Скрыть на странице", True)
+        self.assertFalse(self.card()["public"])
+        self.assertEqual(self.card()["description"], "admin note")
+        self.assertEqual(self.v.read_bytes(), before)
+
     def test_happ_policy_label_includes_incy_only_for_unbound_profiles(self):
         import az_console_delivery as delivery
         card = self.card()

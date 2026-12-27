@@ -32,6 +32,7 @@ LABELS = {
     "template-new": "Создание клиента по шаблону", "template-save": "Сохранение шаблона подключений",
     "template-delete": "Удаление шаблона подключений",
     "profile-delete": "Удаление профиля", "merge": "Объединение", "detach": "Отделение профиля",
+    "client-delete": "Удаление клиента",
     "forget": "Исключение профиля", "device-add": "Добавление устройства", "device-limit": "Лимит устройств",
     "device-rename": "Имя устройства", "device-revoke": "Отзыв устройства", "device-hwid": "HWID",
     "device-issue": "Выдача устройства", "device-recover": "Восстановление устройства",

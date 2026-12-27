@@ -732,8 +732,15 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     case 'extra':
       text='⚙️ <b>Дополнительно</b> · Anna';
       row(go('📝 Описание','note'));
-      row(button('Показать на странице'));
+      row(button(state.notePublic?'Скрыть на странице':'Показать на странице',()=>confirm(
+        state.notePublic?'Скрыть описание?':'Опубликовать описание?',
+        'Анна · телефон и ноутбук\n'+(state.notePublic?'Описание останется видно только администраторам.':'Описание увидят на общей странице и отдельных страницах VLESS этой карточки.'),
+        ()=>{state.notePublic=!state.notePublic},'home')));
       row(button('Объединить'),button('Отделить профиль'));
+      row(go('🗑 Удалить клиента','deleteClient'));
+      back();break;
+    case 'deleteClient':
+      text='Привязан MTProxyL. Сначала удалите пользователя прокси или отвяжите его, если доступ нужно сохранить.';
       back();break;
     case 'note':
       text='Введите описание до 400 символов. Минус очищает текст. После изменения публикацию нужно подтвердить заново.';
