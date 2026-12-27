@@ -33,7 +33,8 @@ CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/acces
              "vless/restore_policy.py", "vless/service_files.py", "bot/client_routes.py",
              "overlay/bin/az_connections.py", "overlay/bin/az_console_connections.py", "bot/client_connections.py",
              "overlay/bin/az_install_checks.py")
-SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_support", "client_hwid", "bot_limits_service", "bot_profiles_service",
+SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_support", "client_hwid", "client_delete",
+          "bot_limits_service", "bot_profiles_service",
           "bot_archive_service", "bot_delivery_service", "bot_component_service",
           "bot_settings_service", "bot_geo_service", "bot_maintenance", "registry_reader", "connection_templates")
 

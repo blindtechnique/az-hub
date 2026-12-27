@@ -20,7 +20,7 @@ TRANSFER = ".state-transfer-v1"
 # The standalone page needs only the registry. Install dependencies before entry points.
 REGISTRY_MODULES = (
     "az_connections.py", "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
-    "az_registry_devices.py", "az_registry_traffic.py", "az_registry_page.py",
+    "az_registry_devices.py", "az_registry_delete.py", "az_registry_traffic.py", "az_registry_page.py",
     "az_templates.py", "az_template_issue.py", "az_template_menu.py",
 )
 STATS_MODULES = (

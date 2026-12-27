@@ -283,6 +283,41 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             create.assert_not_called()
         self.assertFalse(self.calls)
 
+    async def test_attachment_from_matrix_discloses_only_synchronized_page(self):
+        path = self.root / az_clients.STORE
+        groups = az_clients.load(path)
+        with patch.object(bot, "installed_profiles", return_value={"antizapret": "AWG 2.0 · AntiZapret"}), \
+                patch.object(bot.registry_reader, "change_profile", return_value={"confirm":"t"*64}):
+            for follows in (True, False):
+                groups[self.key]["share"] = dict(token="TEST-PAGE", follows_card=follows)
+                az_clients.save(path, groups)
+                menu = await self.click(self.matrix)
+                menu = await self.click(menu["➕ AWG 2.0 · AZ"])
+                menu = await self.click(menu["Стандартный"])
+                menu = await self.click(menu["По сроку карточки"])
+                self.assertIn("✅ Добавить", menu)
+                self.assertEqual("Новый профиль получат все" in self.text, follows)
+
+    async def test_split_only_offers_main_profiles(self):
+        card = self.read("show", self.key)
+        first, device = card["profiles"]
+        device["device"] = "b"*12
+        card["devices"][device["device"]] = dict(label="Телефон", profile_count=1, pending=False)
+        with patch.object(bot.registry_reader, "snapshot", return_value=card):
+            buttons = await self.click(self.card)
+            self.assertIn("⚙️ Дополнительно", buttons, self.text)
+            extra = await self.click(buttons["⚙️ Дополнительно"])
+            self.assertNotIn("Отделить профиль", extra)
+            card["profiles"].append(dict(first, name="second", ref="c"*20))
+            extra = await self.click("hub:extra:" + self.key)
+            split = await self.click(extra["Отделить профиль"])
+            targets = [v for v in split.values() if v.startswith("hub:detach:")]
+            self.assertEqual(len(targets), 2)
+            self.assertFalse(any(v.endswith(device["ref"][:20]) for v in targets))
+            await self.click("hub:detach:" + self.key + ":" + device["ref"][:20])
+            self.assertIn("Профиль изменился", self.text)
+            self.assertNotIn("hub_pending", self.data)
+
     async def test_stale_revision_expired_draft_and_private_menu(self):
         buttons = await self.click(self.matrix)
         changed = await self.click(buttons["✅ VLESS · AZ"])

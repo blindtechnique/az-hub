@@ -208,7 +208,7 @@ def component(actor: int, op: str, **params: Any) -> Payload:
 
 PROFILE_OPS = {
     "template-view", "template-save", "template-delete", "template-new",
-    "merge", "detach", "forget",
+    "merge", "detach", "forget", "client-delete",
     "profile-new", "profile-attach", "profile-delete", "device-add", "device-limit", "device-rename",
     "device-issue", "device-hwid", "device-revoke", "device-clean", "device-recover",
 }

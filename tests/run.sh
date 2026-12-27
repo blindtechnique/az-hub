@@ -138,6 +138,7 @@ run "AZ Hub: перенос счётчиков WG, AWG и OpenVPN" "$PY" tests/t
 run "AZ Hub: смешанная карточка, INCY и возврат на исходную ВМ" "$PY" tests/test_move_mixed.py
 run "AZ Hub: формат сообщений и направления трафика" "$PY" tests/test_message_format.py
 run "AZ Hub: создание и отзыв профилей в Telegram" "$PY" tests/test_profile_actions.py
+run "AZ Hub: удаление карточки из меню Telegram и CLI" "$PY" tests/test_client_delete.py
 run "AZ Hub: два администратора во время Доктора и бэкапа" "$PY" tests/test_bot_concurrency.py
 run "AZ Hub: отдельная установка страницы и откат" "$PY" -u tests/test_page_setup.py
 run "Страница 404 и служебные ответы nginx" "$PY" tests/test_home_http.py

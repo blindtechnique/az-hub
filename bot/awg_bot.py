@@ -867,7 +867,7 @@ async def hub_call(op, key="", arg="", confirm=""):
         python = "/usr/bin/python3" if op in ("share", "share-keep", "repair-quic") else sys.executable
         proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
                               input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
-                              capture_output=True, text=True, timeout=900 if op.startswith("device-") else 75 if op in ("access","budget","speed") else 15, env=env)
+                              capture_output=True, text=True, timeout=900 if op.startswith("device-") or op == "client-delete" else 75 if op in ("access","budget","speed") else 15, env=env)
         data = json.loads(proc.stdout)
         if proc.returncode:
             raise ValueError(data.get("error", "Реестр недоступен"))
@@ -1127,7 +1127,7 @@ async def registry_screen(c, state, action):
         else:
             if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices", "tg", "matrix", "give", "extra"):
                 rows.append([("🔄 Повторить", f"hub:{op}:{key}")])
-            if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget", "matrix", "give", "extra")):
+            if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget", "client-delete", "matrix", "give", "extra")):
                 rows.append([("👤 К карточке", "hub:card:" + key)])
             rows.append([("👥 Клиенты", "clients:menu")])
         msg = str(exc) if type(exc) is ValueError else "Реестр временно недоступен"
@@ -1172,7 +1172,7 @@ async def hub_menu(c, state, action):
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
     if op == "apply" and pending[2] == "access" and pending[4].startswith("matrix:"):
         await client_connections.claim_confirmation(c.from_user.id, state, pending)
-    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy", "wg-policy"):
+    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy", "wg-policy", "client-delete"):
         await client_sharing.claim_confirmation(state, pending)
     else:
         await state.clear()
@@ -1197,6 +1197,11 @@ async def hub_menu(c, state, action):
         return await show(c, *await hub_card(card, view=view))
     if op == "apply":
         saved = await hub_call(*pending[2:])
+        if pending[2] == "client-delete":
+            if saved.get("deleted") is not True or saved.get("id") != pending[3]:
+                raise ValueError("Удаление не подтверждено. Проверьте список клиентов.")
+            return await show(c, "✅ Клиент удалён · " + html.escape(saved["name"]),
+                              kb([[("👥 К списку клиентов", "clients:menu")]]))
         if pending[2] == "router-policy" and data.get("router_apps", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["router_apps"], "✅ Настройки роутера сохранены.")
         if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:

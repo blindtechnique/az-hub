@@ -188,6 +188,33 @@ class Users(unittest.TestCase):
         self.assertNotIn("mtproxy", grant.page(new))
         self.assertEqual(self.files()[:2], self.baseline[:2])
 
+    def test_empty_page_after_profile_removal_requires_card_grant_and_disabled_siblings(self):
+        import az_incy
+        grant = self.page_fixture()
+        token = grant.issue("card")
+        binding = self.apply("create")["binding"]
+        path = self.root / users.registry.STORE
+        groups = users.registry.load(path)
+        share = groups[self.key]["share"]
+        old_file = share["items"][0]["file"]
+        sub = az_incy.token(share)
+        share["items"] = []
+        users.registry.save(path, groups)
+        self.assertIsNone(grant.get(token))  # An enabled profile without its grant is not a proxy-only page.
+        grant.apply("access", "matrix:" + grant.call("show")["connections"]["revision"] + ":wg.az.off")
+        page = grant.page(token)
+        self.assertEqual(page["bundles"], [])
+        self.assertTrue(page["mtproxy"]["only"])
+        self.assertIsNone(grant.get(old_file))
+        self.assertIsNone(grant.get(sub))
+        self.apply("card-off", binding)
+        self.assertIsNone(grant.get(token))
+        self.apply("card-on", binding)
+        groups = users.registry.load(path)
+        groups[self.key]["share"]["follows_card"] = False
+        users.registry.save(path, groups)
+        self.assertIsNone(grant.get(token))
+
     def test_proxy_does_not_revive_a_legacy_or_broken_page(self):
         grant = self.page_fixture()
         token = grant.issue()

@@ -264,7 +264,7 @@ function reports(selected=1){
 function clients(){show('Клиенты · 1 · стр. 1','',[['Anna  ·  '+status(),()=>card()],['Поиск'],['Создать клиента']],()=>home())}
 const saved='Сохранено. Проверьте применение после синхронизации.';
 function change(lines,patch,index){
-  confirmPlan('Anna',['Профилей в карточке · '+protocols.length,...lines],()=>{
+  confirmPlan('Anna',['Профилей в карточке · '+profileIds().length,...lines],()=>{
     Object.assign(account,patch);card(index,index===9?'Скорость изменена.':saved);
   },()=>card(index));
 }
@@ -332,6 +332,7 @@ const offers={
   az:'Anna · VLESS · AntiZapret',vpn:'Anna · VLESS · Полный VPN',vlBoth:'Anna · VLESS · AntiZapret + полный VPN'
 };
 const protocolsByCell=[['wg'],['router'],['awg'],['openAz','openVpn'],['az','vpn']];
+const profileIds=()=>protocolsByCell.flatMap(([id],i)=>Object.hasOwn(account.access,id)?[i]:[]);
 const isVless=id=>['az','vpn','vlBoth'].includes(id);
 function modes(draft={...account.access},pos=1){
   const changed=Object.keys(draft).filter(id=>draft[id]!==account.access[id]);
@@ -340,16 +341,18 @@ function modes(draft={...account.access},pos=1){
   for(const [i,ids] of protocolsByCell.entries()){
     const name=['WG / 1.5','AWG 2.0','AWG 3.1','OpenVPN','VLESS'][i];
     for(const [col,mode] of ['AZ','VPN'].entries()){
-      const id=ids[col],next=rows.length+1;
+      const id=Object.hasOwn(draft,ids[col])?ids[col]:null,next=rows.length+1;
       rows.push([(id?(draft[id]?'✓ ':'× '):'+ ')+name+' · '+mode+(changed.includes(id)?' *':''),
         id?()=>{draft[id]=!draft[id];modes(draft,next)}:null]);
     }
   }
   for(const [col,label] of ['AZ','VPN'].entries()){
-    const group=protocolsByCell.map(ids=>ids[col]).filter(Boolean),on=group.every(id=>draft[id]);
+    const group=protocolsByCell.map(ids=>ids[col]).filter(id=>Object.hasOwn(draft,id)),on=group.every(id=>draft[id]);
+    if(group.length<2)continue;
+    const position=rows.length+1;
     rows.push([(on?'Отключить все · ':'Включить все · ')+label,()=>{
       for(const id of group)draft[id]=!on;
-      modes(draft,11+col);
+      modes(draft,position);
     }]);
   }
   if(changed.length){
@@ -456,7 +459,9 @@ function vlessPolicy(previous){
     },previous);
 }
 function applications(note=''){
-  const rows=[[protocols[2],awgPolicy],['VLESS',()=>vlessPolicy(applications)]];
+  const rows=[];
+  if(profileIds().includes(2))rows.push([protocols[2],awgPolicy]);
+  if(profileIds().includes(4))rows.push(['VLESS',()=>vlessPolicy(applications)]);
   const lines=['Выберите профиль. Запреты действуют и на старые ссылки.'];
   const ids=grants();
   const {enable,lines:details}=summary(ids);
@@ -565,13 +570,34 @@ function connectionPage(note=''){
 }
 const traffic='Всего   ↓ 35 ГБ    ↑ 3 ГБ\nСегодня   ↓ 1,4 ГБ   ↑ 92 МБ';
 const address=()=>'192.0.2.24 · Москва · '+(online()?'сейчас':'2 мин назад');
-function profiles(stats=false,files=false,previous=null){
+function profiles(stats=false,files=false,previous=null,note=''){
   const totals=['1 ГБ','0 Б','10 ГБ','4 ГБ','23 ГБ'];
-  const rows=protocols.map((title,i)=>{
+  const ids=profileIds();
+  const list=()=>profiles(stats,files,previous);
+  const rows=ids.map(i=>{
+    const title=protocols[i];
     const dot=stopped()||!protocolsByCell[i].some(id=>account.access[id])?'Пауза · ':i===4?'● ':'○ ';
-    return [dot+title+(stats?' · '+totals[i]:'')];
+    return [dot+title+(stats?' · '+totals[i]:''),()=>{
+      const actions=[['Все конфиги']];
+      if(i===1||i===2)actions.push(['Мобильный профиль · MTU до 1280'],['Показать QR · текущий .conf']);
+      if(i===4)actions.push(['Подписки и QR']);
+      if(!stats&&!files&&i>=2)actions.push(['Удалить профиль',()=>{
+        const keep=ids.filter(j=>j!==i);
+        if(!keep.some(j=>j>=2))return info(title,'Сначала отзовите устройства или добавьте основной профиль.',list);
+        const lines=['Клиент · Anna','Профиль · Anna',i===4?'VLESS · оба режима и подписки':
+          i===3?'OpenVPN · сертификат и все режимы':title,'Прежние ключи этого профиля перестанут работать.',
+          'Останутся · '+keep.map(j=>protocols[j]).join(', ')];
+        if(account.page)lines.push('Профиль исчезнет со страницы. Адрес страницы сохранится.');
+        lines.push('Отменить удаление нельзя.');
+        confirmPlan('Удалить профиль',lines,()=>{
+          for(const id of protocolsByCell[i])delete account.access[id];
+          profiles(false,false,previous,'Профиль удалён · Anna · '+title);
+        },list);
+      }]);
+      show(title,'Anna\n'+totals[i],actions,list);
+    }];
   });
-  const hint=stats?traffic+'\n'+address()+'\nСегодня по UTC · ↓ скачано   ↑ отправлено':'Выберите профиль для просмотра.';
+  const hint=stats?traffic+'\n'+address()+'\nСегодня по UTC · ↓ скачано   ↑ отправлено':'Выберите профиль для просмотра.'+(note?'\n'+note:'');
   if(stats)rows.push(['Обновить',()=>profiles(true)]);
   show((stats?'Статистика':'Профили и файлы')+' · Anna',hint,rows,previous||(files?issue:()=>card(stats?7:4)),1,previous?'К подключениям':files?'К выдаче':'К карточке');
 }
@@ -620,10 +646,15 @@ function card(index=1,note=''){
   if(note)lines.push(note);
   show('Anna',lines.join('\n'),[
     ['Подключения',modes],['Приложения',applications],['Выдать доступ',issue],
-    ['Профили и файлы · '+protocols.length,profiles],['Устройства · 2',devices],
+    ['Профили и файлы · '+profileIds().length,profiles],['Устройства · 2',devices],
     ['Доступ и срок',access],['Статистика',()=>profiles(true)],['Общая квота',budget],['Скорость',rates],
     ['MTProxyL',proxyCard],['Дополнительно',()=>show('Дополнительно · Anna','Анна · ноутбук и роутер',[
-      ['Описание'],['Объединить'],['Отделить профиль']
+      ['Описание'],['Объединить'],['Отделить профиль'],
+      [account.notePublic?'Скрыть на странице':'Показать на странице',()=>confirmPlan(
+        account.notePublic?'Скрыть на странице':'Показать на странице',
+        ['Анна · ноутбук и роутер',account.notePublic?'Описание останется видно только администраторам.':'Описание увидят на общей странице и отдельных страницах VLESS этой карточки.'],
+        ()=>{account.notePublic=!account.notePublic;card(11,'Изменения сохранены.')},()=>card(11))],
+      ['Удалить клиента',()=>card(11,'Привязан MTProxyL. Сначала удалите пользователя прокси или отвяжите его, если доступ нужно сохранить.')]
     ],()=>card(11),1,'К карточке')],['Обновить',()=>card(12)]
   ],clients,index,'К списку');
 }

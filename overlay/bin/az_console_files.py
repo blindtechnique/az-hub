@@ -354,7 +354,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
     output(root, label, name + "." + ext, raw, show_qr=show_qr)
 
 
-def profile(root, card, row, title, hint):
+def profile(root, card, row, title, hint, *, can_remove=False):
     from az_console_delivery import configurable, policy
     if not row.get("name"):
         ui.choose(title, [], hint + "\nПроверьте имя профиля.")
@@ -368,6 +368,8 @@ def profile(root, card, row, title, hint):
         options["policy"] = "Приложения на странице подключения"
     if row["source"].startswith("awg"):
         options["qr"] = "Показать QR · текущий .conf"
+    if can_remove:
+        options["delete"] = "Удалить профиль"
     note = ""
     pos = 1
     while True:
@@ -378,6 +380,8 @@ def profile(root, card, row, title, hint):
         note = ""
         try:
             fresh(root, card)
+            if action == "delete":
+                return "delete"
             if action == "policy":
                 note = policy(root, card, row)
                 card = hub.request(root, "show", card["id"])

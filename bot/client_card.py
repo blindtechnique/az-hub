@@ -260,7 +260,9 @@ def render_card(card, presence, *, page_available, view="card", checking=False, 
         lines.append("⚠️ " + html.escape(card["access_warning"]))
     if rule.get("until"):
         lines.append("📅 До " + deletion_date(rule["until"]))
-    if card.get("delete_at"):
+    if card.get("delete_pending"):
+        lines.append("🗑 Удаление не завершено. Проверьте оставшиеся профили.")
+    elif card.get("delete_at"):
         lines.append("🗑 " + ("Удаление началось. Проверьте журнал." if card.get("deleting") else
                               "Удаление без продления · " + deletion_date(card["delete_at"])))
     if hold:
@@ -332,6 +334,8 @@ def render_card(card, presence, *, page_available, view="card", checking=False, 
 def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
     """Only show a speed control when the caller provides a working action."""
     key = card["id"]
+    if card.get("delete_pending"):
+        return [[("🗑 Продолжить удаление", "hub:client-delete:" + key)], [("⬅️ К списку", "clients:menu")]]
     devices = ("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)
     matrix = bool(card.get("connections"))
     rows = []
@@ -379,15 +383,19 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
 def extra_actions(card):
     key = card["id"]
     rows = []
-    if card["public"] or card["description"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
+    if card["public"] or (not card["missing"] and card["description"] and
+                          (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
         rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
                      ("Показать на странице", "hub:publish:" + key)])
-    grouping = [("Объединить", "hub:pick:" + key + ":0")]
-    if len(card["profiles"]) > 1:
-        grouping.append(("Отделить профиль", "hub:split:" + key))
-    rows.append(grouping)
     if card["missing"]:
         rows.append([("Отвязать отсутствующие профили", "hub:forget:" + key)])
+    else:
+        grouping = [("Объединить", "hub:pick:" + key + ":0")]
+        if sum(not r.get("device") for r in card["profiles"]) > 1:
+            grouping.append(("Отделить профиль", "hub:split:" + key))
+        rows.append(grouping)
+    if not card.get("deleting"):
+        rows.append([("🗑 Удалить клиента", "hub:client-delete:" + key)])
     return rows
 
 

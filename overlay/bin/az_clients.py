@@ -136,6 +136,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
     def execute(lock=None):
         nonlocal sync_access
         quotas = {}
+        previous = {}
         interfaces = {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None
         inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
                             with_peer_keys=(op == "show" or bool(confirm) or (op == "list" and list_presence)))
@@ -157,7 +158,12 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             else:
                 if changed:
                     save(path,groups)
-        view = cards(inventory, groups, only=key) if op == "show" else cards(inventory, groups)
+        view = cards(inventory, groups, only=key) if op in ("show", "client-delete") else cards(inventory, groups)
+        if op == "client-delete":
+            import az_registry_delete
+            if arg or key not in view:
+                raise ValueError(az_registry_delete.CHANGED)
+            return az_registry_delete.apply(root, path, groups, inventory, view[key], confirm, lock, authorize)
         if op == "list":
             if list_presence:
                 mark_online(root, view.values(), inventory["peer_keys"])
@@ -167,8 +173,6 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             if key not in view:
                 raise ValueError("Карточка недоступна")
             view[key]["connections"] = connection_matrix(view[key])
-            if groups.get(key, {}).get("share", {}).get("follows_card") is True:
-                view[key]["follows_card"] = True
             if any(r["source"] == "openvpn" or r["source"].startswith(("wg/", "awg"))
                    for r in view[key]["profiles"]):
                 view[key]["router_capable"] = True
@@ -185,6 +189,9 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             if view[key]["missing"]:
                 info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
             return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
+        if groups.get(key, {}).get("deleting") == "manual":
+            import az_registry_delete
+            raise ValueError(az_registry_delete.INCOMPLETE)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
         def save_policy():
@@ -310,6 +317,9 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             if op == "merge" and arg in view and arg != key:
                 from az_registry_store import check_proxy_detach
                 check_proxy_detach(root, arg, view[arg]["client_id"])
+            if confirm and op in ("merge", "detach", "forget"):
+                previous = {k: groups[k] for k in ([key, arg] if op == "merge" else [key])
+                            if groups.get(k, {}).get("telegram_anchor")}
             plan = change(groups, view, op, key, value, confirm)
             if confirm and op in ("merge", "detach") and (
                     groups[key].get("connections") or view[key].get("connection_rules")):
@@ -319,7 +329,11 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         if confirm:
             if authorize:
                 authorize()
-            save(path, groups)
+            if previous:
+                import az_registry_delete
+                az_registry_delete.save_unlinked(root, path, groups, previous)
+            else:
+                save(path, groups)
         return plan
     if op=="merge" and confirm and any(g.get("budget",{}).get("limit") for k,g in load(path).items() if k in (key,arg)):
         quota_module().sample(root)
@@ -329,7 +343,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         return execute()
     with writer(path) as lock:
         result = execute(lock)
-    if root == Path("/") and op in ("merge","detach","forget","attach","device-clean","device-revoke","device-issue","device-recover"):
+    if root == Path("/") and op in ("merge","detach","forget","attach","client-delete","device-clean","device-revoke","device-issue","device-recover"):
         warnings = speed_sync(root)
         if warnings:
             result["speed_warnings"] = warnings
@@ -357,7 +371,7 @@ def identities(root):
 def main():
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
-    parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "options", "share", "share-keep", "link", "unshare", "wg-policy", "router-policy", "request", *DEVICE_OPS])
+    parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "client-delete", "options", "share", "share-keep", "link", "unshare", "wg-policy", "router-policy", "request", *DEVICE_OPS])
     parser.add_argument("id", nargs="?", default="")
     parser.add_argument("value", nargs="?", default="", help="speed: Мбит/с, например 20, 20/5 (скачивание/отдача), 0 (без лимита). budget: ГБ, +ГБ, reset, 0 (без лимита), period-day, period-week, period-month, period-off, slow-2, block. access: matrix:REV:vless.vpn.off (REV из show → connections.revision), mode-vpn-off, mode-vpn-on, mode-az-off, mode-az-on, pause, resume, unlimited, temporary:7 (удаление через 3 дня после срока), retain (отменить удаление), 30m, 6h, +30 (дни) или ГГГГ-ММ-ДД включительно, UTC")
     parser.add_argument("--confirm", default="")

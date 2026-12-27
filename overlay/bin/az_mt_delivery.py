@@ -29,7 +29,10 @@ _LINK = re.compile(r"https://t\.me/proxy\?server=([a-zA-Z0-9.:-]{1,253})&port=\d
 def targets(group: Payload) -> dict[str, str]:
     result = {}
     share = group.get("share") or {}
-    if share.get("items") and re.fullmatch("[0-9a-f]{64}", share.get("token", "")):
+    # Removing a profile can leave a synchronized page with only its proxy.
+    # _read still verifies ownership, the card grant and proxy_only_ready.
+    has_page = share.get("items") or (share.get("items") == [] and share.get("follows_card") is True)
+    if has_page and re.fullmatch("[0-9a-f]{64}", share.get("token", "")):
         result["page"] = share["token"]
     handle = group.get("telegram_anchor", "")
     if re.fullmatch("[0-9a-f]{20}", handle):
