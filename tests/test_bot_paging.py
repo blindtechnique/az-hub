@@ -360,13 +360,15 @@ class Lists(unittest.IsolatedAsyncioTestCase):
 
     async def test_detach_uses_full_identity_and_warns(self):
         row = dict(name="A&B", label="OpenVPN", ref="f"*64)
-        call = AsyncMock(side_effect=[dict(profiles=[row]),dict(profiles=[row]),
+        other = dict(name="A&B", label="VLESS", ref="d"*64)
+        card = dict(profiles=[row, other], missing=0)
+        call = AsyncMock(side_effect=[card, card,
             dict(profiles=[row], description="<private>", visible=False, pause_detached=True,
                  revoke_shared=True, confirm="signed")])
         with patch.object(bot, "hub_call", call), patch.object(bot, "show", AsyncMock()) as show:
             await bot.hub_menu(self.cb, self.state, "split:abc")
             data = buttons(show.await_args.args[2])
-            self.assertEqual(data[-1], "hub:card:abc")
+            self.assertEqual(data, ["hub:detach:abc:" + r["ref"][:20] for r in card["profiles"]] + ["hub:card:abc"])
             await bot.hub_menu(self.cb, self.state, data[0].removeprefix("hub:"))
             call.assert_awaited_with("detach", "abc", row["ref"])
             text, markup = show.await_args.args[1:]
@@ -377,8 +379,20 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.state.update_data.await_args.kwargs["hub_pending"][2:],
                              ("detach", "abc", row["ref"], "signed"))
 
+    async def test_split_and_stale_detach_require_two_main_profiles_and_no_missing_keys(self):
+        row = dict(name="alex", label="OpenVPN", ref="f"*64)
+        other = dict(name="alex", label="VLESS", ref="d"*64)
+        for profiles, missing in (([row], 0), ([row, dict(other, device="a"*12)], 0), ([row, other], 1)):
+            for action in ("split:abc", "detach:abc:" + row["ref"][:20]):
+                with self.subTest(action=action, profiles=profiles, missing=missing):
+                    call = AsyncMock(return_value=dict(profiles=profiles, missing=missing))
+                    with patch.object(bot, "hub_call", call), self.assertRaises(ValueError):
+                        await bot.hub_menu(self.cb, self.state, action)
+                    call.assert_awaited_once_with("show", "abc")
+                    self.state.update_data.assert_not_awaited()
+
     async def test_ambiguous_detach_has_no_confirmation(self):
-        call = AsyncMock(return_value={"profiles":[{"ref":"a"*64},{"ref":"a"*63+"b"}]})
+        call = AsyncMock(return_value={"missing":0, "profiles":[{"ref":"a"*64},{"ref":"a"*63+"b"}]})
         with patch.object(bot,"hub_call",call):
             with self.assertRaisesRegex(ValueError,"изменился"):
                 await bot.hub_menu(self.cb, self.state, "detach:abc:"+"a"*20)
