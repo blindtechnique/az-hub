@@ -19,7 +19,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 **Попробовать без установки** · [Бот](https://blindtechnique.github.io/az-hub/demo.html) · [Консоль](https://blindtechnique.github.io/az-hub/console.html) · [Страница подключения](https://blindtechnique.github.io/az-hub/connect.html)
 
-[Стабильная версия 1.7.0](https://github.com/blindtechnique/az-hub/releases/tag/v1.7.0) · [История изменений](CHANGELOG.md)
+[Стабильная версия 1.7.1](https://github.com/blindtechnique/az-hub/releases/tag/v1.7.1) · [История изменений](CHANGELOG.md)
 
 </div>
 

@@ -321,7 +321,7 @@ def delete_profile(root, card, row):
     """Return whether the entire card was removed and the message for the next screen."""
     import az_registry_delete as deletion
     key, svc, name = card["id"], row["service"], row["name"]
-    digest, targets = deletion.profile_plan(root, name, svc)
+    digest, targets = deletion.profile_plan(root, name, svc, preview_card=True)
     refs = {item["ref"] for owner, item in targets if owner == key}
     if (row["ref"] not in refs or card["missing"] or card.get("deleting")
             or any(owner != key or item.get("device") for owner, item in targets)):
@@ -575,15 +575,64 @@ def delete_client(root, card, *, last=False):
     key = card["id"]
     plan = hub.request(root, "client-delete", key)
     fresh(root, card)
+    if plan.get("proxy"):
+        return delete_with_proxy(root, card, plan["proxy"], last)
+    return confirm_delete(root, card, plan, last)
+
+
+def delete_with_proxy(root, card, binding, last):
+    import az_mt_users as mt
+
+    def request(command, ticket=""):
+        fresh(root, card)
+        try:
+            return mt.console(root, card["id"], command, "" if command == "view" else binding, ticket)
+        except mt.Refused as exc:
+            raise ValueError(ui.clean(exc)) from None
+        except Exception:
+            raise ValueError("Проверьте состояние MTProxyL перед повтором.") from None
+
+    view = request("view")
+    if view.get("binding") != binding or "unbind" not in view["actions"]:
+        raise ValueError(mt.REOPEN)
+    choices = ["Сохранить прокси"]
+    if "delete" in view["actions"]:
+        choices.append("Удалить вместе с MTProxyL")
+    pos = ui.choose("Удаление клиента · " + ui.clean(card["name"]), choices,
+                    "\n".join(ui.clean(s) for s in view["removal"].splitlines()),
+                    "Отмена", default=0)
+    if not pos:
+        return False
+    command = ("unbind", "delete")[pos - 1]
+    try:
+        proxy = request(command)
+        plan = hub.request(root, "client-delete", card["id"])
+        if plan.get("proxy") != binding:
+            raise ValueError(mt.REOPEN)
+        plan["text"] += "\n\n" + proxy["effect"]
+        return confirm_delete(root, card, plan, last, lambda: request(command, proxy["confirm"]))
+    finally:
+        mt.discard_plan(root)
+
+
+def confirm_delete(root, card, plan, last, proxy_action=None):
+    key = card["id"]
     lines = [ui.clean(line) for line in plan["text"].splitlines()]
     if last:
         lines.insert(0, "Это последний профиль. Вместе с ним будет удалена вся карточка.")
     if not ui.approve("Удаление клиента", lines):
         return False
-    with az_audit.console(root, "client-delete", key):
-        result = hub.request(root, "client-delete", key, confirm=plan["confirm"])
-        if result.get("deleted") is not True or result.get("id") != key:
-            raise ValueError("Удаление не подтверждено. Проверьте список клиентов.")
+    if proxy_action and proxy_action().get("binding") != "":
+        raise ValueError("MTProxyL не подтвердил снятие привязки. Карточка сохранена.")
+    try:
+        with az_audit.console(root, "client-delete", key):
+            result = hub.request(root, "client-delete", key, confirm=plan["confirm"])
+            if result.get("deleted") is not True or result.get("id") != key:
+                raise ValueError("Удаление не подтверждено. Проверьте список клиентов.")
+    except (ValueError, OSError) as exc:
+        if proxy_action:
+            raise ValueError("MTProxyL уже обработан. Проверьте карточку и оставшиеся профили.") from exc
+        raise
     return True
 
 

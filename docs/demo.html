@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>AZ Hub 1.7.0 · Демо Telegram-бота</title>
+<title>AZ Hub 1.7.1 · Демо Telegram-бота</title>
 <link rel="icon" href="assets/az-hub.svg">
 <style>
 :root{color-scheme:light dark;--bg:#fafbf8;--card:#fff;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9}
@@ -88,7 +88,7 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" height="36" alt="">AZ Hub</a><button id="reset">↺ Сбросить</button></header>
 <main>
 <section>
-<div class="kicker">Telegram · AZ Hub 1.7.0</div>
+<div class="kicker">Telegram · AZ Hub 1.7.1</div>
 <h1>Клиент и администратор</h1>
 <p>В <strong>/my → Anna</strong> запросите ещё 5 ГБ или напишите администратору. В <strong>/start → Заявки</strong> проверьте новую квоту или ответьте Анне.</p>
 <nav aria-label="Сценарии">
@@ -740,8 +740,21 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       row(go('🗑 Удалить клиента','deleteClient'));
       back();break;
     case 'deleteClient':
-      text='Привязан MTProxyL. Сначала удалите пользователя прокси или отвяжите его, если доступ нужно сохранить.';
+      text='Удаление клиента\n\nMTProxyL · Anna';
+      row(go('Сохранить прокси','keepProxy'));
+      row(go('Удалить вместе с MTProxyL','deleteProxy'));
       back();break;
+    case 'keepProxy':
+    case 'deleteProxy':{
+      const drop=page==='deleteProxy',until=Date.now()+120000;
+      text='Удалить клиента «Anna»?\n'+profileNames.join('\n')+'\nСтраница подключения и подписки перестанут работать. Карточка исчезнет из /my. Отменить удаление нельзя.\n\nMTProxyL · Anna\n'+
+        (drop?'Пользователь прокси будет удалён. Его ссылка перестанет работать.':
+          'Пользователь прокси будет отвязан. Ключ и текущее состояние сохранятся. Правила карточки перестанут действовать.');
+      row(button('🗑 Удалить в течение 2 минут',()=>draw(Date.now()>=until?'Подтверждение устарело.':
+        '✅ Клиент удалён · Anna\n'+(drop?'Пользователь MTProxyL удалён.':'Прокси сохранён.')+
+        '\n\nВ демо можно снова открыть пример.',[[go('Вернуться к примеру','home')]],true)));
+      back();break;
+    }
     case 'note':
       text='Введите описание до 400 символов. Минус очищает текст. После изменения публикацию нужно подтвердить заново.';
       guide.textContent='В демо пример описания «Анна · телефон и ноутбук» можно только просмотреть. Текст не отправляется.';
