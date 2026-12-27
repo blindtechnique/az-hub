@@ -350,6 +350,12 @@ def _state_consumers(directory: Path, base: Path) -> list[Path]:
     return sources
 
 
+def system_stats_unit(template: bytes) -> bytes:
+    """Render the standalone collector from the shipped AWG unit."""
+    return template.replace(b"ExecStart=/opt/antizapret-awg/venv/bin/python ",
+                            b"ExecStart=/usr/bin/python3 ", 1)
+
+
 def deploy(branch: str = "") -> None:
     """Switch helpers, systemd policies and state together on the first update."""
     import az_access
@@ -386,7 +392,7 @@ def deploy(branch: str = "") -> None:
                 if (units / name).exists():
                     unit = (repo / "bot" / name).read_bytes()
                     if name == "awg-stats.service" and not (base / "venv/bin/python").is_file():
-                        unit = unit.replace(b"/opt/antizapret-awg/venv/bin/python", b"/usr/bin/python3")
+                        unit = system_stats_unit(unit)
                     replace(stack, units / name, unit, 0o644)
             if (base / "hub_update.py").is_file():
                 replace(stack, base / "hub_update.py", (repo / "bot/hub_update.py").read_bytes(), 0o644)
