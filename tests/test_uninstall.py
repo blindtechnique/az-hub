@@ -26,6 +26,86 @@ class Uninstall(unittest.TestCase):
         self.plan = u.Plan()
         self.args = SimpleNamespace(rollback=False, plan=False)
 
+    def common_plan(self):
+        plan = u.Plan()
+        with patch.object(u, "SYSTEM", self.root), patch.object(u.events, "SYSTEM", self.root), \
+                patch.multiple(u.speed, SYSTEM=self.root, HOOK=self.root / "no-hook"):
+            plan.common()
+        return plan
+
+    def test_stats_service_both_installers_and_missing_unit(self):
+        path = self.root / "awg-stats.service"
+        timer = self.root / "awg-stats.timer"
+        timer.write_bytes((ROOT / "bot" / timer.name).read_bytes())
+        self.assertEqual(self.common_plan().units, {timer.name: str(timer)})
+        template = (ROOT / "bot" / path.name).read_bytes()
+        for python in (b"/opt/antizapret-awg/venv/bin/python", b"/usr/bin/python3"):
+            with self.subTest(python=python):
+                data = template.replace(b"/opt/antizapret-awg/venv/bin/python", python)
+                self.assertIn(b"ExecStart=" + python + b" /opt/antizapret-awg/awg_stats.py poll\n", data)
+                path.write_bytes(data)
+                plan = self.common_plan()
+                self.assertEqual(plan.units, {p.name: str(p) for p in (path, timer)})
+                self.assertEqual(plan.files[str(path)], u.backup.digest(path))
+                u.relocate(self.files, plan.files)
+                u.restore_files(self.files, plan.files)
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_stats_never_trust_execstart_alone_or_follow_a_link(self):
+        path = self.root / "awg-stats.service"
+        template = (ROOT / "bot" / path.name).read_bytes()
+        system = template.replace(b"/opt/antizapret-awg/venv/bin/python", b"/usr/bin/python3")
+        for body in (system.replace(b"/usr/bin/python3", b"/usr/local/bin/python3"),
+                     system.replace(b"/stats.db", b"/other.db"), system + b"ExecStartPost=/bin/true\n",
+                     template.replace(b"ProtectSystem=strict", b"ProtectSystem=no")):
+            path.write_bytes(body)
+            with self.assertRaisesRegex(ValueError, "awg-stats.service"):
+                self.common_plan()
+            self.assertEqual(path.read_bytes(), body)
+        path.write_bytes(system)
+        path.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "владельца и права"):
+            self.common_plan()
+        target = self.root / "other.service"
+        path.rename(target)
+        target.chmod(0o644)
+        path.symlink_to(target)
+        for missing in (False, True):
+            if missing:
+                target.unlink()
+            with self.assertRaisesRegex(ValueError, "ссылк.*awg-stats.service"):
+                self.common_plan()
+            self.assertEqual(path.readlink(), target)
+
+    def test_generated_common_units_and_local_edits(self):
+        import az_bot_runtime as bot
+        runtime = u.DEST / "bot-envs" / ("cpython-312-" + "0" * 64 + "-isolated") / "bin/python"
+        with patch.multiple(bot, account=lambda: None, frontend=lambda *_: "frontend-" + "1" * 64, _plans={}), \
+                patch.object(u.az_paths, "data", return_value=Path("/var/lib/az-hub/state")):
+            edits = bot.deployment(u.DEST, self.root, [], runtime)
+        for path, body, _ in edits:
+            if path.is_relative_to(self.root):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+        for name in ("awg-expire.service", "awg-expire.timer", "awg-reintegrate.service"):
+            (self.root / name).write_bytes((ROOT / "bot" / name).read_bytes())
+        for legacy in (False, True):
+            watch = u.safe_update.recovery_units(legacy=legacy)
+            for ext, text in zip((".service", ".timer"), watch):
+                (self.root / (u.safe_update.WATCH + ext)).write_text(text)
+            (self.root / (u.speed.UNIT + ".socket")).write_text(u.speed.OLD_LISTENER if legacy else u.speed.LISTENER)
+            (self.root / (u.speed.UNIT + "@.service")).write_text(u.speed.OLD_WORKER if legacy else u.speed.WORKER)
+            plan = self.common_plan()
+            self.assertEqual(set(plan.files), {str(p) for p in self.root.rglob("*") if p.is_file()})
+        for name in ("awg-bot.service", "awg-expire.timer", "az-hub-reader@.service", "az-hub-reader.socket"):
+            with self.subTest(name=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"# local\n")
+                with self.assertRaisesRegex(ValueError, name):
+                    self.common_plan()
+                path.write_bytes(original)
+
     def test_legacy_modes_explain_migration_before_service_inspection(self):
         hub = u.RemovalHub(self.root)
         hub.etc.mkdir(parents=True)
@@ -310,8 +390,48 @@ class Uninstall(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "foreign port"):
                 u.apply(self.plan, folder, hub)
             check.assert_not_called()
+            self.assertFalse(pending.exists())
+            # A second failure during rollback must not hide the first error.
+            folder.mkdir()
+            with patch.object(u, "refresh", side_effect=[ValueError("foreign port"), OSError("restart failed")]), \
+                    self.assertRaisesRegex(ValueError, "(?s)foreign port.*restart failed"):
+                u.apply(self.plan, folder, hub)
+            self.assertTrue(pending.is_dir())
+            u.recover(pending, u.backup.read(pending / "journal.json"))
         self.assertEqual(path.read_text(), "previous")
         self.assertFalse(pending.exists())
+
+    def test_post_check_retires_only_planned_vless_listeners(self):
+        import host_guard as guard
+        import units
+        config = dict(port=38443, old_ports=[34443], xhttp_port=24443, transit="10.202.0.0/30")
+        entry = ["tcp 0.0.0.0:38443", "tcp 0.0.0.0:34443"]
+        xhttp, feed = "tcp 0.0.0.0:24443", "tcp " + guard.FEED_ADDRESS
+        request = "az-vless-feed@7-127.0.0.1:18089-127.0.0.1:54510.service"
+        other = "az-vless-feed@other.service"
+        keep = {"tcp 192.0.2.1:18089": "foreign", "tcp 0.0.0.0:22": "sshd"}
+        after = dict(units=["ssh.service", other], ports=keep, dns=["127.1.1.1"])
+        with patch.object(u, "SYSTEM", self.root):
+            for name, body in units.units(config).items():
+                (self.root / name).write_text(body)
+                self.plan.unit(name, body)
+            before = dict(units=[*self.plan.units, request, *after["units"]], entry=entry,
+                          xhttp=xhttp, feed="verified", dns=after["dns"],
+                          ports={**keep, **dict.fromkeys([*entry, xhttp, feed], "systemd")})
+            with patch.object(guard, "snapshot", return_value=before):
+                protected = u.protected(self.plan)
+        with patch.object(guard, "snapshot", return_value=after):
+            guard.verify(protected, 1)
+        for lost in (dict(units=[other]), dict(units=["ssh.service"]), dict(dns=[]),
+                     dict(ports={"tcp 0.0.0.0:22": "sshd"})):
+            with patch.object(guard, "snapshot", return_value=after | lost), self.assertRaises(ValueError):
+                guard.verify(protected, 1)
+        # A concurrent listener outside this removal must still be checked.
+        unplanned = dict(units=[guard.XHTTP_SOCKET], ports={xhttp: "systemd"}, xhttp=xhttp)
+        with patch.object(guard, "snapshot", return_value=unplanned):
+            protected = u.protected(u.Plan())
+        with patch.object(guard, "snapshot", return_value=after), self.assertRaisesRegex(ValueError, "xhttp"):
+            guard.verify(protected, 1)
 
     def test_reject_foreign_dependency_and_overrides(self):
         self.plan.units["awg-stats.timer"] = "/etc/systemd/system/awg-stats.timer"
@@ -379,6 +499,45 @@ class Uninstall(unittest.TestCase):
                 patch.object(u.time, "monotonic", side_effect=[1, 10]):
             with self.assertRaisesRegex(ValueError, "Сервер занят"), hub.locked():
                 self.fail("unlocked")
+
+    def test_managed_home_and_connection_page_use_different_nginx_files(self):
+        import https_socket
+        import page_setup as page
+        hub = SimpleNamespace(v=self.root / "state.json", page=self.root / "page.json")
+        base = "https://test.example:8443/az"
+        hub.page.write_text('{"managed":true,"enabled":false}')
+        with patch.multiple(page, APP=self.root / "app", BASE=self.root / "base",
+                            LOCATION=self.root / "az-hub.conf", UNITS=self.root / "units"), \
+                patch.object(page.page_style, "front_plan", return_value=(None, None)), \
+                patch.object(page.https, "SITE", self.root / "az-tls.conf"), \
+                patch.object(https_socket, "HELPER", self.root / "https_socket.py"), \
+                patch.multiple(u, SYSTEM=page.UNITS, run=lambda *args: ""):
+            page.APP.mkdir()
+            page.UNITS.mkdir()
+            page.BASE.write_text(base)
+            page.https.SITE.write_bytes(page.https.render("test.example", [8443]))
+            extra = page.APP / "nginx.conf"
+            assets = page.managed_guide(dict(base=base, managed=True))
+            for path in (page.LOCATION, extra):
+                path.write_bytes(assets[path])
+            self.plan.https(hub)
+            self.assertIn(str(page.LOCATION), self.plan.files)
+            (page.UNITS / page.SOCKET).write_bytes(page.SOCKET_UNIT)
+            (page.UNITS / "az-hub-page@.service").write_bytes(page.SERVICE)
+            for full in (False, True):
+                if full:
+                    files = page.files(dict(base=base, managed=True))
+                    for path in (page.LOCATION, extra):
+                        path.write_bytes(files[path][0])
+                plan = u.Plan()
+                plan.https(hub)
+                for path in (page.LOCATION, extra):
+                    self.assertIn(str(path), plan.files)
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"# local\n")
+                    with self.assertRaisesRegex(ValueError, "чужой"):
+                        u.Plan().https(hub)
+                    path.write_bytes(original)
 
     def test_https_restart_guard_owned_files_only(self):
         import https_socket

@@ -289,7 +289,7 @@ def install_tools(files, start, original, runtime):
             # writable path or its AWG_STATS_DB setting active after migration.
             raw = (ROOT / "bot/awg-stats.service").read_bytes()
             if f"{DEST}/venv/bin/python" not in stats_unit.read_text():
-                raw = raw.replace(b"/opt/antizapret-awg/venv/bin/python", b"/usr/bin/python3")
+                raw = az_paths.system_stats_unit(raw)
             files[stats_unit] = (raw.replace(b"/opt/antizapret-awg", os.fsencode(DEST)), 0o644)
         if stats_unit in files:
             data, mode = files[stats_unit]
@@ -356,7 +356,8 @@ def install(args, *, setup_speed=False):
         unit = UNITS / name
         if not unit.exists():
             data = (ROOT / "bot" / name).read_bytes()
-            data = data.replace(b"/opt/antizapret-awg/venv/bin/python", b"/usr/bin/python3")
+            if name == "awg-stats.service":
+                data = az_paths.system_stats_unit(data)
             files[unit] = (data.replace(b"/opt/antizapret-awg", os.fsencode(DEST)), 0o644)
         elif name.endswith(".service"):
             require(f"{DEST}/awg_stats.py poll" in unit.read_text(), f"Проверьте {unit}")
