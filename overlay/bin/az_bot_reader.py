@@ -87,7 +87,7 @@ def fields(obj: Payload, names: str) -> Payload:
 
 def card_view(card: Payload) -> Payload:
     out = fields(card, "id name description missing shared follows_card router_capable router_files "
-                       "mode_access delete_at deleting temporary speed_warning")
+                       "mode_access delete_at deleting delete_pending temporary speed_warning")
     out["public"] = bool(card.get("public"))
     out["names"] = list(card["names"])
     if card.get("missing_labels"):
@@ -288,7 +288,7 @@ def view(root: Path, op: str, key: str) -> Payload:
         def summary(row: Payload) -> Payload:
             profiles = [dict(service=p["service"], name=p["name"], ref=p["ref"][:20])
                         for p in row["profiles"] if p.get("certificate_record", "V") == "V"]
-            return dict(fields(row, "id name description missing revision temporary delete_at online"),
+            return dict(fields(row, "id name description missing revision temporary delete_at online follows_card"),
                         access=fields(row.get("access", {}), "until paused"),
                         budget=fields(row.get("budget", {}), "exhausted slowed"),
                         devices={did: fields(dev, "label") for did, dev in row.get("devices", {}).items()},

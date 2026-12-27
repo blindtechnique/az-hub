@@ -804,8 +804,13 @@ def removal_jobs(group, inventory):
         if row["ref"] not in refs or row.get("certificate_record") in ("R","E"):
             continue
         name, svc = row["name"], registry.service(row)
-        if not name or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}",name):
+        if not name or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}",name):
             raise ValueError("Имя требует ручной проверки")
+        if svc in ("vanilla", "ovpn") and (name.startswith(("vpn-", "antizapret-")) or any(
+                r["name"] != name and registry.service(r) == svc and r.get("certificate_record", "V") == "V"
+                and (r["name"] or "").removeprefix("antizapret-").removeprefix("vpn-") == name
+                for r in rows)):
+            raise ValueError("Проверьте префикс имени штатного клиента")
         matches = [r for r in rows if r["name"] == name and registry.service(r) == svc
                    and r.get("certificate_record","V") == "V"]
         if not all(r["ref"] in refs for r in matches):
@@ -885,6 +890,20 @@ def remove_one(root, svc, name, row):
         registry.device_command(root,cmd,row["ref"])
 
 
+def retire_card(root, groups, key, inventory):
+    """Keep EasyRSA history hidden, without reserving any other client's serials."""
+    group = groups[key]
+    if removal_jobs(group, inventory):
+        raise ValueError("Остались действующие ключи")
+    from az_registry_delete import save_unlinked
+    archived = [r["ref"] for r in inventory["records"] if r["ref"] in group["refs"]
+                and r.get("certificate_record") in ("R", "E")]
+    del groups[key]
+    if archived:
+        groups[key] = dict(refs=archived, description="", public=[], retired=True)
+    save_unlinked(root, root / registry.STORE, groups, {key: group})
+
+
 def prune(root, remove=remove_one):
     """Serialize with renew/merge. Re-read under lock before irreversible work."""
     import contextlib
@@ -919,16 +938,7 @@ def prune(root, remove=remove_one):
                     if not fresh or fresh["ref"] != row["ref"]:
                         raise ValueError("Ключ изменился")
                     remove(root,svc,name,row)
-                inventory = registry.inspect(root)
-                if removal_jobs(group,inventory):
-                    raise ValueError("Остались действующие ключи")
-                # EasyRSA retains revoked serials. Hide only these exact records.
-                archived = [r["ref"] for r in inventory["records"] if r["ref"] in group["refs"]
-                            and r.get("certificate_record") in ("R","E")]
-                del groups[key]
-                if archived:
-                    groups[key] = dict(refs=archived,description="",public=[],retired=True)
-                registry.save(path,groups)
+                retire_card(root, groups, key, registry.inspect(root))
                 removed += 1
         except (ValueError,OSError,subprocess.SubprocessError) as exc:
             detail = str(exc) if type(exc) is ValueError else "проверьте команды протоколов и блокировки"

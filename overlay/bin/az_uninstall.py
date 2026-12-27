@@ -130,8 +130,10 @@ class Plan:
         if not exists(path):
             return
         value = stamp(path)
-        require(not path.is_symlink() and (not expected or path.read_bytes() in [
-            e.encode() if isinstance(e, str) else e for e in expected]), f"Файл изменён или чужой {path}")
+        require(not path.is_symlink(), f"Вместо файла обнаружена символьная ссылка {path}")
+        require(not expected or path.read_bytes() in [
+            e.encode() if isinstance(e, str) else e for e in expected],
+            f"Файл изменён или чужой {path}. Не удаляйте его вручную. Сверьте с версией установки.")
         if mutable:
             self.mutable.append(str(path))
         else:
@@ -158,10 +160,15 @@ class Plan:
         for path in sorted((SRC / "bot").glob("awg-*.*")):
             if path.suffix in (".service", ".timer"):
                 current = SYSTEM / path.name
-                if path.name == "awg-bot.service" and current.is_file():
-                    require(az_bot_runtime.matches(path.read_text(), current.read_text()),
+                if path.name == "awg-stats.service":
+                    # The AWG layer uses its venv. Standalone tools use system Python.
+                    template = path.read_bytes()
+                    self.unit(path.name, template, az_paths.system_stats_unit(template))
+                elif path.name == "awg-bot.service" and not current.is_symlink() and current.is_file():
+                    service = current.read_bytes()
+                    require(az_bot_runtime.matches(path.read_text(), service.decode("utf-8", "replace")),
                             f"Проверьте изменённую службу {current}")
-                    self.unit(path.name, current.read_bytes())
+                    self.unit(path.name, service)
                 else:
                     self.unit(path.name, path.read_bytes())
         for ext, text in az_access.timer_units().items():
@@ -300,7 +307,7 @@ class Plan:
                 if path.suffix == ".conf" and not managed:
                     continue  # An external nginx may still include the snippets.
                 if managed and path.name == "nginx.conf":
-                    self.add(path, content, content + b"\n" + page.GUIDE_INCLUDE)
+                    self.add(path, content, page.GUIDE_INCLUDE, content + b"\n" + page.GUIDE_INCLUDE)
                 elif path.read_bytes() == content:
                     self.add(path, content)
         if not (hub.page.exists() or self.vless or (page.BASE.exists() and page.SOCKET in self.units)):
@@ -318,8 +325,9 @@ class Plan:
             self.add(page.BASE)
             self.add(page.https.SITE.with_name("az-http.conf"),
                      *page.http_sites(host))
-            self.add(page.LOCATION, (SRC / "vless/page-nginx.conf").read_bytes() + b"\n" +
-                     (SRC / "vless/home-nginx.conf").read_bytes())
+            # managed_guide also installs a standalone home page without /connect/.
+            home = (SRC / "vless/home-nginx.conf").read_bytes()
+            self.add(page.LOCATION, home, (SRC / "vless/page-nginx.conf").read_bytes() + b"\n" + home)
             self.add(page.BASE.parent / "guard/standalone.conf",
                      "if (!-f /etc/systemd/system/az-vless-feed.socket) { return 404; }\n")
             self.add(Path("/etc/letsencrypt/renewal-hooks/deploy/az-nginx"),
@@ -618,8 +626,20 @@ def recover(folder, state):
 def protected(plan):
     import host_guard
     before = host_guard.snapshot()
-    before["units"] = [u for u in before["units"] if u not in plan.units and
-                       not u.startswith("az-vless-feed@")]
+    feed = (host_guard.FEED_SOCKET in plan.units and before.get("feed")
+            and str(SYSTEM / "az-vless-feed@.service") in plan.files)
+    if feed:
+        before["ports"].pop("tcp " + host_guard.FEED_ADDRESS, None)
+    before["units"] = [name for name in before["units"] if name not in plan.units
+                       and not (feed and host_guard.FEED_REQUEST.fullmatch(name))]
+    # verify() also checks socket activation independently of the unit and port
+    # lists. Keep those checks for every listener outside the verified plan.
+    for field, unit, _ in host_guard.ACTIVATED:
+        if unit in plan.units:
+            keys = before.pop(field, None)
+            if keys:
+                for key in ([keys] if isinstance(keys, str) else keys):
+                    before["ports"].pop(key, None)
     # Preserve stock DNS, SSH, WG/OpenVPN and other applications. The web
     # listeners of the managed server, Xray and AWG may legitimately disappear.
     ports = {"tcp": set(), "udp": set()}
@@ -631,9 +651,6 @@ def protected(plan):
             path = Path("/etc/nginx/conf.d") / name
             if str(path) in plan.files:
                 ports["tcp"].update(re.findall(r"(?m)^\s*listen (\d+)\b", path.read_text()))
-    for unit in plan.units:
-        if unit.endswith(".socket"):
-            ports["tcp"].update(re.findall(r"(?m)^ListenStream=(?:[\d.]+:)?(\d+)$", Path(plan.units[unit]).read_text()))
     before["ports"] = {k: v for k, v in before["ports"].items()
                        if k.rsplit(":", 1)[-1] not in ports.get(k.split()[0], set())}
     return before
@@ -698,11 +715,14 @@ def apply(plan, folder, hub):
             safe_update.sync_dir(PENDING)
         for name, digest in plan.stock_files.items():
             require(backup.digest(Path(name)) == digest, f"Изменились данные AntiZapret {name}")
-    except BaseException:
+    except BaseException as error:
         if not PENDING.exists():
             raise
         print("Удаление прервано. Возвращаю перемещённые файлы и службы.")
-        recover(PENDING, state)
+        try:
+            recover(PENDING, state)
+        except Exception as failure:
+            raise ValueError(f"{error}\nНе удалось завершить откат. {failure}") from failure
         raise
     finish(PENDING, "uninstall")
     print("AZ Hub отключён и удалён. Проверены штатные службы, порты и DNS.")

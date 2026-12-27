@@ -76,6 +76,13 @@ class Tools(unittest.TestCase):
     def apply(self, **kw):
         m.install(SimpleNamespace(**({"yes": True, "bot": False, "plan": False} | kw)))
 
+    def assert_standalone_stats(self):
+        # Strip only the fixture root. Removal compares the full installed unit.
+        actual = (m.UNITS / "awg-stats.service").read_bytes().replace(os.fsencode(self.r), b"")
+        shipped = (m.ROOT / "bot/awg-stats.service").read_bytes()
+        self.assertIn(b"ExecStart=/usr/bin/python3 /opt/antizapret-awg/awg_stats.py poll\n", actual)
+        self.assertEqual(actual, m.az_paths.system_stats_unit(shipped))
+
     def legacy(self, branch, active="active"):
         m.AWG.write_text("LAYER2=1\n")
         (m.DEST/".layer-branch").write_text(branch)
@@ -178,6 +185,7 @@ class Tools(unittest.TestCase):
             stats = (m.UNITS / "awg-stats.service").read_text()
             self.assertIn(f"AWG_STATS_DB={state}/stats.db", stats)
             self.assertIn(f"ReadOnlyPaths={m.DEST}", stats)
+            self.assert_standalone_stats()
             self.assertFalse(any(m.az_paths.managed(p.name) for p in m.DEST.iterdir()))
 
     def test_page_only_initialization_and_old_reader(self):
@@ -240,6 +248,7 @@ class Tools(unittest.TestCase):
         state = self.r / "var/lib/az-hub/state"
         self.assertEqual((state / "bot.env").read_bytes(), old)
         self.assertIn(f"AWG_STATS_DB={state}/stats.db", unit.read_text())
+        self.assert_standalone_stats()
         self.assertFalse(self.db.exists())
         with closing(sqlite3.connect(state / "stats.db")) as db:
             self.assertEqual(db.execute("SELECT rx_life,tx_life FROM totals").fetchall(), [(1234, 5678)])

@@ -1213,7 +1213,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
         policies = group.get("wg_delivery", {})
         items = grant["items"] if landing else [
             i for i in grant["items"] if token in downloads(i, standalone, policies.get(i["ref"]))]
-        if not items:
+        if not items and not (landing and not subscription and grant.get("follows_card") is True):
             continue
         require(not registry.closed(group))
         snapshot = {}

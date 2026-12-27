@@ -573,11 +573,12 @@ def message(exc):
 
 def card_menu(root, key):
     from az_console_card import show
-    show(root, key)
+    return show(root, key)
 
 
 def clients(root):
     query, page, pos = "", 0, 1
+    notice = ""
     while True:
         data = hub.request(root, "list")
         items = [c for c in data["clients"] if query in c["name"].casefold()]
@@ -594,19 +595,22 @@ def clients(root):
         hint = "Часть профилей недоступна" if data["issues"] else ("Нет клиентов" if not items else "")
         if query:
             hint += "\nПоиск · " + clean(query)
+        if notice:
+            hint = (notice + "\n" + hint).strip()
+            notice = ""
         pos = choose(f"Клиенты · {len(items)} · стр. {page + 1}", rows + actions, hint, default=pos,
                      colors={i: access(card)[1] for i, card in enumerate(section, 1)})
         if not pos:
             return
         if pos <= len(section):
-            card_menu(root, section[pos - 1]["id"])
+            notice = card_menu(root, section[pos - 1]["id"])
             continue
         action = actions[pos - len(section) - 1]
         pos = 1
         if action == "Создать клиента":
             key = create(root)
             if key:
-                card_menu(root, key)
+                notice = card_menu(root, key)
         elif action in ("Поиск", "Сбросить поиск"):
             query = input("  Имя или его часть › ").strip().casefold() if action == "Поиск" else ""
             page = 0

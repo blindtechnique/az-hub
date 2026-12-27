@@ -200,6 +200,7 @@ def build(root, installed=""):
         "overlay/bin/az_console_connections.py",
         "overlay/bin/az_registry_cards.py",
         "overlay/bin/az_registry_devices.py",
+        "overlay/bin/az_registry_delete.py",
         "overlay/bin/az_registry_traffic.py",
         "overlay/bin/az_registry_page.py",
         "overlay/bin/awg_stats.py",

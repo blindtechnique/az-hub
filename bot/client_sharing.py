@@ -33,6 +33,8 @@ async def claim_confirmation(state, pending):
     """Consume the exact preview once, even if two callbacks read it before either writes."""
     async with _claim:
         if (await state.get_data()).get("hub_pending") != pending or pending[1] < time.monotonic():
+            if pending[2] == "client-delete":
+                raise ValueError("Подтверждение устарело. Откройте карточку заново.")
             raise ValueError("Подтверждение устарело. Откройте страницу подключения заново.")
         await state.clear()
 
