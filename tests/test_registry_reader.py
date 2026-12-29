@@ -400,6 +400,7 @@ class RegistryReader(unittest.TestCase):
             self.assertEqual(live.xray_online("alex@az"), {})
 
     def test_simultaneous_callbacks_and_socket_failure(self):
+        from types import SimpleNamespace
         from unittest.mock import AsyncMock
         full = self.merged()
         calls = []
@@ -413,10 +414,12 @@ class RegistryReader(unittest.TestCase):
             time.sleep(.35)
             return xray(name)
         async def exercise(bot):
+            message = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), message_id=1)
             async def visit(op):
                 state = AsyncMock()
                 state.get_data.return_value = {}
-                return await bot.hub_menu(None, state, op)
+                event = SimpleNamespace(from_user=SimpleNamespace(id=42), message=message)
+                return await bot.hub_menu(event, state, op)
             outputs = []
             async def show(_, text, markup):
                 outputs.append(text)

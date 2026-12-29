@@ -134,6 +134,26 @@ def install_component(root, tmp, port, binary_args):
     print("VLESS component installed via confirmed bundle", flush=True)
 
 
+def feed_response(command, method, key):
+    # Read concurrently with the writer. A page may exceed both a single
+    # recv and the socket buffer. HTTP/1.0 closes the connection after it.
+    server, client = socket.socketpair()
+    with server, client:
+        client.settimeout(5)
+        client.sendall(f"{method} /{key} HTTP/1.0\r\n\r\n".encode())
+        with subprocess.Popen(command, stdin=server, stdout=server) as process:
+            server.close()
+            try:
+                with client.makefile("rb") as stream:
+                    response = stream.read()
+                if process.wait(timeout=5):
+                    raise subprocess.CalledProcessError(process.returncode, command)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                process.kill()
+                raise
+    return response
+
+
 def exercise(tmp, ips, sessions, app_dns):
     import network as n
     if not Path("/.dockerenv").exists() or os.getenv("AZ_DISPOSABLE_LAB") != "1":
@@ -295,12 +315,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert first == json.loads(run(ctl, "export", "alice"))
     token = first["subscription"].rsplit("/", 1)[1]
     def get(key=token, method="GET"):
-        a, b = socket.socketpair()
-        with a, b:
-            b.sendall((method + " /" + key + " HTTP/1.0\r\n\r\n").encode())
-            subprocess.run(["python3", "-I", "/opt/antizapret-vless/current/feed.py"],
-                           stdin=a, stdout=a, check=True, timeout=5)
-            return b.recv(65536)
+        return feed_response(["python3", "-I", "/opt/antizapret-vless/current/feed.py"], method, key)
     assert json.loads(get().split(b"\r\n\r\n", 1)[1]) == first["az"]
     # Enable the optional listener on a populated installation. Existing links
     # and JSON must survive both transitions byte for byte.
@@ -341,7 +356,9 @@ def exercise(tmp, ips, sessions, app_dns):
     ng_pair, ng_vpn = [json.loads(get(k).split(b"\r\n\r\n", 1)[1]) for k in ng_links]
     assert ng_pair[1] == ng_vpn == dual["vpn"]
     page = key_for(json.loads(run(ctl, "subscriptions", "dual", "--page", "both"))["page"])
-    assert b'"usage"' in get(page)
+    headers, page_body = get(page).split(b"\r\n\r\n", 1)
+    assert b"200 OK" in headers and b'"usage"' in page_body
+    assert f"Content-Length: {len(page_body)}".encode() in headers.splitlines()
     assert ng_pair[0] == json.loads(get(key_for(urls["v2rayng"])).split(b"\r\n\r\n", 1)[1])
     login(mobile, True)
     login(plain["az"], True, download=True)
