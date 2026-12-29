@@ -79,6 +79,12 @@ class Incy(unittest.TestCase):
         expanded = self.lab.page(self.page)
         vl, = (b for b in expanded["bundles"] if "combined" in b)
         keys = vl.pop("amneziaFiles")
+        # The guide may add just the newly permitted AntiZapret import.
+        offer, = (o for o in expanded["guide"] if o not in original["guide"])
+        self.assertEqual((offer["proto"], offer["app"], offer["kind"], offer["mode"], offer["scope"]),
+                         ("vless", "amnezia", "tls", "az", "az"))
+        self.assertIs(expanded["bundles"][offer["slot"]], vl)
+        expanded["guide"].remove(offer)
         self.assertEqual(expanded, original)
         self.assertEqual(len(keys), 3)
         for key in keys.values():
