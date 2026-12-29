@@ -167,6 +167,7 @@ class InstallerModules(unittest.TestCase):
             (self.host / entry).touch()
             order = [p.name for p in az_paths._state_consumers(self.lib, self.host)]
             self.assertTrue(names.issubset(order[:order.index(entry)]))
+            self.assertTrue(set(az_paths.CALL_MODULES).issubset(order[:order.index(entry)]))
             if entry == "az_console_card.py":
                 self.assertLess(order.index("az_console_connections.py"), order.index(entry))
                 self.assertLess(order.index("az_connections.py"), order.index(entry))

@@ -761,6 +761,9 @@ def main(args):
             return
         raise ValueError("Откат отменён")
     require(not args.rollback, "Нет незавершённого удаления")
+    for marker in ("whatsapp.json", "whatsapp-pending.json"):
+        require(not exists(Path("/var/lib/az-hub/components") / marker),
+                "Сначала отключите «Звонки WhatsApp» в Компонентах или завершите откат")
     hub = RemovalHub(Path("/"))
     plan = discover(hub)
     summary(plan)

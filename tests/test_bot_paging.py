@@ -27,8 +27,9 @@ def buttons(markup):
 
 class Lists(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict(bot.client_list._positions, clear=True))
         chat = SimpleNamespace(type="private", id=42)
-        self.cb = SimpleNamespace(message=SimpleNamespace(chat=chat), from_user=chat, answer=AsyncMock())
+        self.cb = SimpleNamespace(message=SimpleNamespace(chat=chat, message_id=77), from_user=chat, answer=AsyncMock())
         self.state = AsyncMock()
         self.state.get_data.return_value = {}
         self.items = [("vpn31", "test" + str(i)) for i in range(87)]
@@ -235,6 +236,60 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.state.clear.await_count, 4)
             features.assert_called_once_with()
 
+    async def test_card_returns_to_its_own_list_even_after_refresh_and_removal(self):
+        from client_card import card_actions
+
+        clients = [dict(id=str(n), name=f"user{n}", description="", names=[], public=False,
+                        missing=[], profiles=[]) for n in range(41)]
+
+        async def card(key, **kwargs):
+            return key, card_actions(clients[int(key)], page_available=False)
+
+        async def click(action, message=77, uid=42):
+            self.cb.message.message_id = message
+            self.cb.message.chat.id = uid
+            self.cb.data = action
+            await bot.on_cb(self.cb, self.state)
+            markup = show.await_args.args[2]
+            buttons(markup)
+            return {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
+
+        with (patch.object(bot, "is_admin", return_value=True),
+              patch.object(bot, "has_registry", return_value=True),
+              patch.object(bot, "page_enabled", return_value=False),
+              patch.object(bot.registry_reader, "enabled", return_value=True),
+              patch.object(bot.registry_reader, "card", side_effect=card),
+              patch.object(bot, "menu_list", return_value=dict(clients=clients, issues=[])),
+              patch.object(bot, "show", AsyncMock(return_value=None)) as show):
+            page = await click("clients:menu")
+            for _ in range(4):
+                page = await click(page["➡️"])
+            opened = await click(page["user40"])
+            opened = await click(opened["🔄 Обновить"])
+            # A second open message in this chat has a different filter.
+            chat = self.cb.from_user
+            msg = SimpleNamespace(chat=chat, from_user=chat, text="user3",
+                                  answer=AsyncMock(return_value=SimpleNamespace(chat=chat, message_id=78)))
+            await bot.hub_input(msg, self.state)
+            msg.answer.assert_awaited_once()
+            filtered = await click("hub:page:1", message=78)
+            self.assertIn("2/2", filtered)
+            other = await click(filtered["user39"], message=78)
+            await click("hub:page:1", uid=43)
+            page = await click(opened["⬅️ К списку"])
+            self.assertIn("5/5", page)
+            filtered = await click(other["⬅️ К списку"], message=78)
+            self.assertIn("2/2", filtered)
+            self.assertNotIn("user40", filtered)
+            prompt = await click(page["🔍 Найти"])
+            page = await click(prompt["⬅️ Назад"])
+            opened = await click(page["user40"])
+            clients.pop()
+            page = await click(opened["⬅️ К списку"])
+            self.assertIn("4/4", page)
+            self.assertIn("user39", page)
+            self.assertIn("1/4", await click("clients:menu"))
+
     async def test_old_buttons_and_wrapping(self):
         with (patch.object(bot, "is_admin", return_value=True),
               patch.object(bot, "standalone_vless", return_value=False),
@@ -252,6 +307,9 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             await bot.on_cb(self.cb, self.state)
             self.assertEqual(buttons(show.await_args.args[2]), [
                 "clinfo:vpn31:test80","cldl:vpn31:test80","cldel:vpn31:test80","clients:list"])
+            self.cb.data = "clients:list"
+            await bot.on_cb(self.cb, self.state)
+            self.assertEqual(buttons(show.await_args.args[2])[0], "cli:vpn31:test80")
 
     async def test_mobile_button_preserves_navigation_and_delivery(self):
         for version, svc in (("2.0", "vpn"), ("3.1", "antizapret3"), ("3.1", "vpn31"),

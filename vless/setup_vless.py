@@ -144,6 +144,9 @@ def choose_xray():
 
 
 def install():
+    first_service = (sys.stdin.isatty() and not Path("/usr/local/bin/az-vless").exists()
+                     and (os.environ.get("AZ_VLESS_TOOLS_INSTALLED") == "1"
+                          or not Path("/opt/antizapret-awg/az_console.py").exists()))
     if os.environ.get("AZ_VLESS_TOOLS_INSTALLED") != "1":
         report.mark("vless")
     host = p.hostname(ask("Публичный домен или IPv4 сервера")).lower()
@@ -280,6 +283,10 @@ def install():
     report.mark("guard")
     host_guard.verify(protected)
     report.mark("guard", "ok")
+    if first_service and Path("/opt/antizapret-awg/az_calls.py").is_file():
+        result = subprocess.run([sys.executable, "-IB", str(ROOT.parent / "overlay/bin/az_calls.py"), "--first"])
+        if result.returncode:
+            print("Звонки WhatsApp не настроены. Проверьте раздел «Компоненты».")
     print("Готово. Создайте клиента в боте или командой az-vless add ИМЯ.")
 
 

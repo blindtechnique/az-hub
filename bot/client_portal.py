@@ -177,6 +177,7 @@ def _card(data, view, index):
         if "today_down" in totals and "today_up" in totals:
             lines.append("Сегодня    " + traffic(totals["today_down"], totals["today_up"]))
     rows = [[("🔌 Протоколы", "mine:profiles:" + handle + ":0"), ("📱 Устройства", "mine:devices:" + handle + ":0")]]
+    rows.append([("🧭 Помочь подключиться", "mine:g:" + handle)])
     if data["page"]:
         rows.append([("🔗 Страница подключения", "mine:page:" + handle)])
     if data.get("downloads"):
@@ -190,6 +191,9 @@ def _card(data, view, index):
 
 
 async def _client(bot, uid, action, message_id, *, start=False, sender_name="", shortcuts=None):
+    if action.startswith("mine:g:"):
+        import client_guide
+        return await client_guide.client(bot, uid, action, message_id)
     if action.startswith("mine:s:"):
         import client_support
         return await client_support.menu(bot, uid, action, message_id, staff=False)
@@ -486,7 +490,7 @@ async def admin_card(c, key, arg, panel, *, approved_uid=None):
                          "Уже полученные ссылки и ключи продолжат работать.")
             button("Подтвердить закрытие", "unfollow")
         elif info.get("can_follow") and not info.get("follows_card"):
-            lines.append("\n<b>Доступ по карточке</b>")
+            lines.append("\n<b>Что получит клиент</b>")
             if candidate:
                 lines.append("Сверьте Telegram ID с клиентом перед привязкой.")
             if current:

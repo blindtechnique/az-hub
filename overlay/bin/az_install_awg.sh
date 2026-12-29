@@ -188,6 +188,10 @@ after_first_awg() {
     fi
     report_stage vless skip
     bash "$REPO_DIR/install.sh" --page --first
+    if [ ! -x /usr/local/bin/az-vless ] && [ ! -f "$DEST/.vless-tools" ] && [ -t 0 ]; then
+        python3 -IB "$REPO_DIR/overlay/bin/az_calls.py" --first ||
+            log "Звонки WhatsApp не настроены. Проверьте раздел «Компоненты»."
+    fi
 }
 
 resume_first_awg() {

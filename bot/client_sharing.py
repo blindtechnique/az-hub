@@ -33,7 +33,7 @@ async def claim_confirmation(state, pending):
     """Consume the exact preview once, even if two callbacks read it before either writes."""
     async with _claim:
         if (await state.get_data()).get("hub_pending") != pending or pending[1] < time.monotonic():
-            if pending[2] == "client-delete":
+            if pending[2] in ("client-delete", "describe", "publish", "hide"):
                 raise ValueError("Подтверждение устарело. Откройте карточку заново.")
             raise ValueError("Подтверждение устарело. Откройте страницу подключения заново.")
         await state.clear()
@@ -145,6 +145,8 @@ def card_page_menu(options, key, origin):
         if options["shared"]:
             rows.append([("Отозвать общую ссылку", "hub:unshare:" + key + suffix)])
         return "\n".join(lines), kb(rows + [back(f"hub:{origin or 'card'}:{key}")])
+    if options.get("delivery_note"):
+        lines.append("\n" + html.escape(options["delivery_note"]))
     if options["shared"]:
         prefix = options["client"] + " · "
         if options["summary"]:
@@ -154,7 +156,7 @@ def card_page_menu(options, key, origin):
                 lines.append("\n" + html.escape(options["incy_hint"]))
             rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
         else:
-            lines.append("\nНа странице пока нет доступных подключений.")
+            lines.append("\n" + html.escape(options.get("blocked_reason", "На странице пока нет доступных подключений.")))
         if options["needs_sync"]:
             lines.append("\nПрава ссылки отличаются от карточки. Перед синхронизацией проверьте, что получит клиент.")
         elif options["follows_card"]:
@@ -164,13 +166,13 @@ def card_page_menu(options, key, origin):
         if can_enable_incy(options):
             lines.append(f"В карточке выберите «Приложения → {ADD_AWG_INCY}».")
     else:
-        lines.append("\nСтраница получит доступные подключения и приложения из карточки.")
+        lines.append("\n" + html.escape(options.get("blocked_reason", "Страница получит доступные подключения и приложения из карточки.")))
     if options["card_ready"]:
         if not options["shared"]:
             rows.append([("Создать страницу", f"hub:pnew:{key}:{revision}{suffix}")])
         elif options["needs_sync"]:
             rows.append([("Синхронизировать с карточкой", f"hub:psync:{key}:{revision}{suffix}")])
-    else:
+    elif not options.get("blocked_reason"):
         lines.append("Проверьте доступ, наличие профилей и разрешённые приложения.")
     if options["shared"]:
         if options["card_ready"]:
@@ -505,6 +507,8 @@ class Sharing:
             on_card = (via_give or arg == "card") and options.get("configurable")
             text = heading("🔗", "Страница подключения", options["client"])
             rows = []
+            if options.get("delivery_note"):
+                text += "\n\n" + html.escape(options["delivery_note"])
             if options["summary"]:
                 prefix = options["client"] + " · "
                 text += "\n\n<b>Что видит клиент</b>\n" + "\n".join(
@@ -513,7 +517,7 @@ class Sharing:
                     text += "\n\n" + html.escape(options["incy_hint"])
                 rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
             elif options["shared"]:
-                text += "\n\nНа странице пока нет доступных подключений."
+                text += "\n\n" + html.escape(options.get("blocked_reason", "На странице пока нет доступных подключений."))
             else:
                 text += "\n\nВыберите подключения, которые получит клиент по одной ссылке."
             if on_card and can_enable_incy(options):

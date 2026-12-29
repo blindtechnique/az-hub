@@ -10,10 +10,11 @@ import time
 from typing import Any
 
 import az_clients as hub
+import az_guide
 import az_share as share
 from az_bot_reader import Payload
 
-APPS = {"happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box"}
+APPS = az_guide.JSON_APPS
 KINDS = {"tcp": "TCP", "xhttp": "XHTTP", "tls": "XHTTP TLS"}
 MAX_FILE = 700 * 1024  # base64 payload and header must fit a 1 MiB IPC response
 
@@ -104,7 +105,7 @@ def render_json(module: Any, data: Payload, user: Payload, variant: Payload) -> 
 
 
 def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
-            requested: str = "") -> tuple[Payload, Payload, Payload]:
+            requested: str = "", *, guide: Payload | None = None) -> tuple[Payload, Payload, Payload]:
     """Opaque option IDs are shared with the page picker, grants are independent."""
     options: Payload = {}
     defaults: Payload = {}
@@ -132,7 +133,7 @@ def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
         label = choice["label"]
         if fmt in share.WG_FORMATS:
             rule = group.get("wg_delivery", {}).get(row["ref"])
-            if not share.delivery_apps(choice, True, rule).intersection({"wg", "awg"}):
+            if not az_guide.permits_conf(share.delivery_apps(choice, True, rule)):
                 continue
         try:
             if fmt == "vless":
@@ -152,6 +153,10 @@ def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
                 caption = label + (" · " + variant["label"] if variant else "")
                 options[code] = label + " (." + ext + ")"
                 files[fid] = dict(option=code, label=caption)
+                if guide is not None:
+                    app = variant["app"] if variant else az_guide.NATIVE[fmt]
+                    guide[fid] = az_guide.offer(fmt, mode, app, version=row.get("version", ""),
+                                                kind=variant.get("kind", ""), file=fid)
                 if variant:
                     files[fid]["app"] = APPS[variant["app"]]
                 if requested == fid:
@@ -205,7 +210,8 @@ def edit(root: Path, db: sqlite3.Connection, row: sqlite3.Row, group: Payload, c
 
 
 def personal(root: Path, db: sqlite3.Connection, binding: sqlite3.Row, group: Payload, card: Payload,
-             issues: Any, epoch: str, file: str = "", *, follows_card: bool = False) -> Payload:
+             issues: Any, epoch: str, file: str = "", *, follows_card: bool = False,
+             guide: list[Payload] | None = None) -> Payload:
     handle = binding["handle"]
     stamp = [epoch, binding["uid"], handle, binding["revision"], card["revision"]]
     grants: set[str] = set()
@@ -217,11 +223,14 @@ def personal(root: Path, db: sqlite3.Connection, binding: sqlite3.Row, group: Pa
         grants = saved(db, handle)
         require(grants and (not file or file in grants))
         scope = handle
-    _, _, files = catalog(root, group, card, issues, scope, file)
+    methods: Payload = {}
+    _, _, files = catalog(root, group, card, issues, scope, file, guide=methods if guide is not None else None)
     if file:
         data = files.get(file, {})
         require(data.get("content"))
         return dict(filename=data["filename"], content=data["content"], label=data["label"],
                     stamp=hub.fingerprint(*stamp, file, data["digest"]))
     choices = {k: v["label"] for k, v in files.items() if follows_card or k in grants}
+    if guide is not None:
+        guide.extend(methods[k] for k in choices)
     return dict(name=card["name"], files=choices, stamp=hub.fingerprint(*stamp, choices))

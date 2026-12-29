@@ -987,6 +987,10 @@ class ClientPortal(unittest.TestCase):
                     self.tg(71, "page", handle)
                 self.assertEqual(page()["incy"], original["incy"])
                 self.assertTrue(page()["bundles"][0]["incyOnly"])
+                guide = self.tg(72, "card", handle)["guide"]
+                self.assertEqual(guide, page()["guide"])
+                self.assertEqual([o["app"] for o in guide], ["unified"])
+                self.assertNotIn(original["incy"], str(guide))
                 kind, raw = test_hub_share.share.resolve(self.root, original["incy"], standalone=True)
                 self.assertEqual(kind, "incy")
                 profile, = json.loads(raw)["profiles"]
@@ -1031,6 +1035,10 @@ class ClientPortal(unittest.TestCase):
         self.tg(43, "follow", key, preview["revision"])
         granted = self.tg(71, "files", handle)["files"]
         self.assertTrue(granted)
+        offers = self.tg(71, "card", handle)["guide"]
+        self.assertEqual({o["file"] for o in offers}, set(granted))
+        self.assertEqual({(o["mode"], o["app"]) for o in offers}, {("az", "happ")})
+        self.assertNotIn(user["az"], str(offers))
         for fid, label in granted.items():
             self.assertIn("Happ", label)
             self.assertIn("AntiZapret", label)
@@ -1041,6 +1049,7 @@ class ClientPortal(unittest.TestCase):
             conf["users"]["alice"] = {**user, **policy}
             state.write_text(json.dumps(conf))
             self.assertFalse(self.tg(71, "card", handle)["downloads"])
+            self.assertEqual(self.tg(71, "card", handle)["guide"], [])
             with self.assertRaises(PermissionError):
                 self.tg(71, "file", handle, next(iter(granted)))
 
@@ -1125,6 +1134,11 @@ class ClientPortal(unittest.TestCase):
         fid, = self.tg(71, "files", handle)["files"]
         old = self.tg(71, "file", handle, fid)
         direct = fixture.page(token)["bundles"][0]["file"]
+        active = self.tg(71, "card", handle)
+        self.assertEqual([o for o in active["guide"] if "slot" in o], fixture.page(token)["guide"])
+        self.assertEqual([o["file"] for o in active["guide"] if "file" in o], [fid])
+        self.assertNotIn(token, str(active))
+        self.assertNotIn(direct, str(active))
         path = self.root / hub.STORE
         groups = hub.load(path)
         original = groups[key]["share"]
@@ -1133,6 +1147,8 @@ class ClientPortal(unittest.TestCase):
         view = self.tg(71, "card", handle)
         self.assertIn("az", view["profiles"][0]["disabled_modes"])
         self.assertFalse(view["page"] or view["downloads"])
+        self.assertEqual(view["guide"], [])
+        self.assertNotEqual(view["stamp"], active["stamp"])
         self.assertFalse(self.tg(71, "files", handle)["files"])
         self.assertFalse(self.tg(43, "grants", key)["options"])
         self.assertFalse(fixture.call("options")["visible"])
@@ -1149,6 +1165,7 @@ class ClientPortal(unittest.TestCase):
         view = self.tg(71, "card", handle)
         self.assertNotIn("az", view["profiles"][0]["disabled_modes"])
         self.assertTrue(view["page"] and view["downloads"])
+        self.assertEqual(view["guide"], active["guide"])
         self.assertTrue(self.tg(71, "page", handle)["url"].endswith("/" + token))
         self.assertEqual(self.tg(71, "file", handle, fid)["content"], old["content"])
         self.assertEqual(fixture.get(direct)[1], fixture.wg.read_bytes())
@@ -1159,15 +1176,18 @@ class ClientPortal(unittest.TestCase):
             self.act("allow", key)
         token = fixture.issue()
         self.assertFalse(self.tg(71, "card", handle)["page"])
+        self.assertEqual(self.tg(71, "card", handle)["guide"], [])
         with self.assertRaises(PermissionError):
             self.tg(71, "page", handle)
         rev = self.tg(43, "status", key)["revision"]
         self.tg(43, "allow", key, rev)
         self.assertTrue(self.tg(71, "card", handle)["page"])
+        self.assertEqual(self.tg(71, "card", handle)["guide"], fixture.page(token)["guide"])
         self.assertEqual(self.tg(71, "page", handle)["url"], "https://example.org/az/" + token)
         with self.assertRaises(PermissionError):
             self.tg(72, "page", handle)
         self.act("deny", key)
+        self.assertFalse(self.tg(71, "card", handle)["guide"])
         with self.assertRaises(PermissionError):
             self.tg(43, "allow", key, rev)
         self.act("allow", key)

@@ -1,5 +1,6 @@
 // Optional: node tests/demo_pages.cjs [--screenshots] [--menus-only] [--support-only] with Playwright and local Chrome.
 // --amnezia-only renders the server template locally with synthetic grants and no network.
+// --guide-only also exercises the private assistant on the demo client's card.
 const {chromium}=require('playwright');
 const {pathToFileURL}=require('node:url');
 const path=require('node:path');
@@ -65,7 +66,10 @@ async function checkVlessAmnezia(browser){
   await el('#toggle').click();
   assert(await el('#qr').isVisible());
   const bundle={label:'VLESS',amneziaKeys:[['tcp','az',az],['tls','az',base+tls],['xhttp','vpn',vpn]]};
-  grant={title:'AZ Hub',bundles:[bundle]};
+  grant={title:'AZ Hub',bundles:[bundle],guide:[
+    {slot:0,proto:'vless',app:'amnezia',scope:'az',mode:'az',kind:'tls',wifi:41,mobile:1},
+    {slot:0,proto:'vless',app:'amnezia',scope:'vpn',mode:'vpn',kind:'xhttp',wifi:41,mobile:1}
+  ]};
   await page.goto(url);
   assert(await popup.isHidden());
   assert(await el('#privacyText').isHidden());
@@ -75,6 +79,21 @@ async function checkVlessAmnezia(browser){
   await onlyKey(tls);
   await el('#scope').selectOption('vpn');
   await onlyKey(vpn);
+  const beforeHelp=requested.length;
+  await el('#assist summary').click();
+  await el('#assistMobile').click();
+  assert.equal(await el('#assistMode').inputValue(),'az');
+  assert(await el('#assistNext').isHidden());
+  assert.equal(requested.length,beforeHelp);
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await el('#assistApply').click();
+  await onlyKey(tls);
+  await el('#assistSave').click();
+  assert.equal(await el('#assistSave').innerText(),'Забыть выбор');
+  assert(!await page.evaluate(()=>JSON.stringify(localStorage).includes(location.pathname)));
+  await el('#assistMode').selectOption('vpn');
+  await el('#assistApply').click();
+  await onlyKey(vpn);
   const count=requested.length;
   await page.evaluate(()=>localStorage.removeItem('az-page-privacy'));
   grant={title:'AZ Hub',bundles:[{...bundle,hwid:true}]};
@@ -82,12 +101,18 @@ async function checkVlessAmnezia(browser){
   assert(await el('#empty').isVisible());
   assert(await popup.isHidden());
   assert.equal(await el('#apps button').count(),0);
+  await el('#assist summary').click();
+  assert(await el('#assistApply').isHidden());
   assert.equal(requested.length,count);
   grant={title:'AZ Hub',client:'Demo',amneziaKeys:[['tcp','az',az]]};
   await page.addInitScript(()=>Object.defineProperty(window,'localStorage',{get(){throw new DOMException('Denied','SecurityError')}}));
   await page.reload();
   await el('#privacySkip').check();
   await el('#privacyAccept').click();
+  await onlyKey(az);
+  await el('#assist summary').click();
+  await el('#assistSave').click();
+  assert.match(await el('#assistTip').innerText(),/Браузер не разрешил/);
   await onlyKey(az);
   await page.reload();
   assert(await popup.isVisible());
@@ -125,6 +150,15 @@ async function check(browser){
   const quickKeys=()=>el('#shortcuts button').allTextContents();
   const toggleKeys=()=>el('#keyboard').click();
   const silent=async()=>assert.equal(await el('#keyboardStatus').textContent(),'');
+  await myMenu();await button('Anna');await button('🧭 Помочь подключиться');
+  await button('Android');await button('Мобильная сеть');
+  assert.match(await chat(),/VLESS · Happ/);
+  assert.doesNotMatch(await chat(),/Полный VPN|Скачать конфиг/);
+  await button('Попробовать другой вариант');await button('Получилось · запомнить');
+  assert.match(await chat(),/Ранее получилось/);
+  await button('Забыть выбор');await button('⬅️ Назад');await button('⬅️ Назад');await button('⬅️ Назад');
+  assert.match(await chat(),/Протоколы/);
+  if(process.argv.includes('--guide-only')){assert.deepEqual(errors,[]);return}
   await startMenu();
   assert(await el('#shortcuts').isHidden());
   await button('⌨️ Показать клавиатуру');
@@ -272,11 +306,19 @@ async function check(browser){
   await myMenu();await button('Anna');await button('📱 Устройства');
   assert.doesNotMatch(await chat(),/Телефон/);assert.match(await chat(),/Ноутбук/);
   await el('#reset').click();
-  await button('⚙️ Дополнительно');await button('📝 Описание');await button('⬅️ Назад');
-  assert.match(await chat(),/Отделить профиль/);await button('Показать на странице');
+  await button('⚙️ Дополнительно');
+  assert.doesNotMatch(await chat(),/на странице/);
+  await button('📝 Описание');
+  assert.match(await chat(),/Анна · телефон и ноутбук[\s\S]*только администраторам/);
+  await button('☐ Показывать описание на странице');await button('⬅️ Назад');
+  await button('☐ Показывать описание на странице');
   assert.match(await chat(),/Опубликовать описание/);await button('Подтвердить в течение 2 минут');
-  await button('⚙️ Дополнительно');await button('Скрыть на странице');await button('Подтвердить в течение 2 минут');
-  await button('⚙️ Дополнительно');await button('🗑 Удалить клиента');
+  await button('☑ Показывать описание на странице');await button('Подтвердить в течение 2 минут');
+  await button('✏️ Изменить описание');await el('#editNote textarea').fill('<тест> & телефон');
+  await button('Проверить');await button('Подтвердить в течение 2 минут');
+  assert.match(await chat(),/<тест> & телефон[\s\S]*☐ Показывать описание/);
+  await button('⬅️ Назад');assert.match(await chat(),/Отделить профиль/);
+  await button('🗑 Удалить клиента');
   await button('Сохранить прокси');assert.match(await chat(),/отвязан/);await button('⬅️ Назад');
   await button('⚙️ Дополнительно');await button('🗑 Удалить клиента');
   await button('Удалить вместе с MTProxyL');assert.match(await chat(),/ссылка перестанет работать/);
@@ -597,12 +639,17 @@ async function check(browser){
   await cli(3);await approveCli();
   assert.match(await el('#hint').innerText(),/Для прежней страницы нужна синхронизация/);
   await cli(3);await approveCli();await key('Escape');
-  await cli(11);assert.match(await el('#items').innerText(),/Отделить профиль/);await cli(4);await approveCli();
-  await cli(11);assert.match(await el('#items').innerText(),/Скрыть на странице/);await cli(4);await approveCli();
-  await cli(11);await cli(5);
+  await cli(11);assert.match(await el('#items').innerText(),/Отделить профиль/);
+  assert.doesNotMatch(await el('#items').innerText(),/на странице/);await cli(1);
+  assert.match(await el('#hint').innerText(),/Анна · ноутбук и роутер/);
+  await cli(2);await approveCli();assert.match(await el('#items').innerText(),/☑ Показывать описание/);
+  await key('ArrowDown');await key('Space');await approveCli();
+  await cli(1);await el('#hint input').fill('Телефон, ноутбук');await key('Enter');await approveCli();
+  assert.match(await el('#hint').innerText(),/Телефон, ноутбук[\s\S]*только администраторам/);
+  await key('Escape');await cli(4);
   assert.match(await el('#items').innerText(),/Сохранить прокси[\s\S]*Удалить вместе с MTProxyL/);
   await cli(2);assert.match(await el('#hint').innerText(),/ссылка перестанет работать/);await key('Escape');
-  await cli(11);await cli(5);await cli(1);assert.match(await el('#hint').innerText(),/отвязан/);
+  await cli(11);await cli(4);await cli(1);assert.match(await el('#hint').innerText(),/отвязан/);
   await approveCli();assert.match(await el('#hint').innerText(),/Прокси сохранён/);await key('Escape');
   await cli(4);assert.doesNotMatch(await el('#items').innerText(),/Добавить протокол/);
   await key('Escape');await cli(5);await cli(1);

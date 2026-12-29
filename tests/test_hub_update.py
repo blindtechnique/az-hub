@@ -98,6 +98,7 @@ import manage, page_setup, management, bot_upgrade
 paths = management.az_paths
 helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
 helpers.update(paths.MTPROXYL_MODULES)
+helpers.update(paths.CALL_MODULES)
 assert helpers <= set(management.SCRIPTS)
 page_setup.APP = Path.cwd() / "isolated-page"
 page_setup.TOOLS = Path.cwd() / "isolated-tools"

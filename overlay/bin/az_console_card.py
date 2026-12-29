@@ -636,25 +636,51 @@ def confirm_delete(root, card, plan, last, proxy_action=None):
     return True
 
 
+def description_menu(root, card):
+    while True:
+        note = card["description"]
+        public = bool(card["public"])
+        text = [ui.clean(line) for line in note.splitlines()]
+        lines = text.copy() if note else ["Описания пока нет."]
+        options = ["Изменить описание" if note else "Добавить описание"]
+        if note:
+            lines.append("Видно на странице подключения." if public else "Видно только администраторам.")
+        if public or (note and not card["missing"] and
+                      (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
+            options.append(("☑" if public else "☐") + " Показывать описание на странице")
+        elif note:
+            lines.append("Для публикации проверьте отсутствующие профили." if card["missing"] else
+                         "Для публикации нужна страница подключения.")
+        pos = ui.choose("Описание · " + card["name"], options, "\n".join(lines), toggles=(2,))
+        if not pos:
+            return card
+        if pos == 1:
+            value = input("  Описание до 400 символов · минус для удаления, Enter для отмены › ").strip()
+            if not value:
+                continue
+            ui.edit(root, fresh(root, card), "describe", "" if value == "-" else value)
+        else:
+            title = "Скрыть описание?" if public else "Опубликовать описание?"
+            effect = ("Описание останется видно только администраторам." if public else
+                      "Текст увидят все, у кого есть ссылка на общую страницу или страницу VLESS этого клиента.")
+            apply(root, card, "hide" if public else "publish", "", title, text + [effect])
+        card = hub.request(root, "show", card["id"])
+
+
 def additional(root, card):
-    options = {"describe": "Описание"}
-    if card["missing"]:
-        options["forget"] = "Отвязать отсутствующие профили"
-    else:
-        options["merge"] = "Объединить"
-        if sum(not r.get("device") for r in card["profiles"]) > 1:
-            options["detach"] = "Отделить профиль"
-    if card["public"]:
-        options["hide"] = "Скрыть на странице"
-    elif (not card["missing"] and card["description"]
-          and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
-        options["publish"] = "Показать на странице"
-    if not card.get("deleting"):
-        options["client-delete"] = "Удалить клиента"
     pos = 1
     while True:
+        options = {"describe": "Описание"}
+        if card["missing"]:
+            options["forget"] = "Отвязать отсутствующие профили"
+        else:
+            options["merge"] = "Объединить"
+            if sum(not r.get("device") for r in card["profiles"]) > 1:
+                options["detach"] = "Отделить профиль"
+        if not card.get("deleting"):
+            options["client-delete"] = "Удалить клиента"
         pos = ui.choose("Дополнительно · " + card["name"], list(options.values()),
-                        ui.clean(card["description"]), "К карточке", default=pos)
+                        exit_text="К карточке", default=pos)
         if not pos:
             return ""
         op = list(options)[pos-1]
@@ -662,20 +688,10 @@ def additional(root, card):
             if delete_client(root, card):
                 return None
             continue
-        if op in ("publish", "hide"):
-            lines = [ui.clean(card["description"]),
-                     "Описание увидят на общей странице и отдельных страницах VLESS этой карточки."
-                     if op == "publish" else "Описание останется видно только администраторам."]
-            if apply(root, card, op, "", options[op], lines):
-                return "Изменения сохранены."
-            continue
         if op == "describe":
-            value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
-            if not value:
-                continue
-            result = ui.edit(root, card, "describe", "" if value == "-" else value)
-        else:
-            result = grouping(root, card, op)
+            card = description_menu(root, card)
+            continue
+        result = grouping(root, card, op)
         if result:
             return result
 

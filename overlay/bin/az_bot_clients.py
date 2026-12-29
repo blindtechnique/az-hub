@@ -1,6 +1,7 @@
 """Client-only projections and one-use invitations, served by the isolated admin worker."""
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -290,13 +291,17 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         return _proxy(root, row, card, epoch, file, follows_card=follows)
     page = page_id(root, group) if available and row["page"] else ""
     shared = _card_page(group, page) if follows else bool(page and row["page"] == page)
+    landing: Payload = {}
     if shared:
         # A retained grant may currently have no permitted connections. Check the
         # same live profiles on the card and the button without a second scan.
         share = group["share"]
         try:
-            shared = bool(az_share.resolve(root, share["token"], bool(share.get("standalone")),
-                                           groups={card["id"]: group}, inventory=inventory))
+            resolved = az_share.resolve(root, share["token"], bool(share.get("standalone")),
+                                        groups={card["id"]: group}, inventory=inventory)
+            if resolved and resolved[0] == "":
+                landing = json.loads(resolved[1])
+            shared = bool(landing)
         except az_share.ERRORS:
             shared = False
     if op == "page":
@@ -306,14 +311,23 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         result = dict(url=url)
     else:
         result = projection(root, card, group, inventory, quotas, key, shared)
+        # The landing page can be narrower than this card, and the menu can have
+        # an independent legacy grant. Never put a page capability in card IPC.
+        guide: list[Payload] = []
+        if result["page"]:
+            guide.extend(landing.get("guide", []))
+            result["page_proxy"] = bool(landing.get("mtproxy"))
+            result["page_router"] = any(b.get("routers") or b.get("keenetic") for b in landing.get("bundles", []))
         if available:
             result.update(_proxy(root, row, card, epoch, "", follows_card=follows))
         if available and (follows or az_bot_files.saved(db, key)):
             permitted = az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch,
-                                              follows_card=follows)
+                                              follows_card=follows, guide=guide)
             result["downloads"] = bool(permitted["files"])
+        result["guide"] = guide
     result["stamp"] = registry.fingerprint(epoch, uid, key, row["revision"], card["revision"], shared,
-                                           result.get("url"), result.get("downloads"), result.get("mtproxy"))
+                                           result.get("url"), result.get("downloads"), result.get("mtproxy"),
+                                           result.get("guide"), result.get("page_proxy"), result.get("page_router"))
     return result
 
 
@@ -387,7 +401,11 @@ def _preview(root: Path, groups: Payload, card: Payload, inventory: Payload,
         # Show the common proxy once, with its own legacy/recipient warning below.
         summary.extend("Страница · " + label for label in selection.get("summary", [])
                        if label != az_share.PROXY_LABEL)
-        if not selection.get("summary"):
+        if selection.get("delivery_note"):
+            summary.append(selection["delivery_note"])
+        if selection.get("blocked_reason"):
+            summary.append(selection["blocked_reason"])
+        elif not selection.get("summary"):
             summary.append("На странице сейчас нет доступных подключений.")
     elif sync:
         summary.append("Старая ссылка сохранится, но в /my появится только после синхронизации с карточкой.")

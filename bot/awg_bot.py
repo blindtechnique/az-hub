@@ -277,7 +277,9 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
         if not bot_jobs.current_visit(is_admin) or not is_admin(c.message.chat.id):
             return
         try:
-            return await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+            sent = await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+            client_list.remember(sent, client_list.position(c.message))
+            return sent
         except (TelegramAPIError, OSError):
             # Delivery may have succeeded. Do not send again or replay the callback.
             logging.getLogger(__name__).warning("Telegram не подтвердил отправку экрана")
@@ -390,13 +392,13 @@ async def component_call(op, **params):
         actor = bot_admins.request_actor()
         if not actor or not manager(actor):
             raise registry_reader.Restricted()
-        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user")
+        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp")
                 or (op == "appearance" and params.get("key") == "public")):
             result = await asyncio.to_thread(registry_reader.component, actor, op, **params)
             if bot_admins.request_actor() != actor or not manager(actor):
                 raise registry_reader.Restricted()
             if (op == "start" or (op == "status" and result["state"] in ("ok", "error"))
-                    or (op in ("adopt_mtproxyl", "mt_selfmask", "mt_user") and params.get("confirm"))):
+                    or (op in ("adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp") and params.get("confirm"))):
                 bot_jobs.invalidate_reads()
             return result
         if op not in ("appearance", "icon"):
@@ -408,7 +410,7 @@ async def component_call(op, **params):
         if not manager(actor):
             raise registry_reader.Restricted()
         return result
-    if op in ("mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user"):
+    if op in ("mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp"):
         raise registry_reader.Restricted()
     return await bot_components.call_installer(component_bundle(), op, **params)
 
@@ -956,6 +958,7 @@ async def hub_input(m: Message, state: FSMContext):
         return
     data = await state.get_data()
     key = data.get("hub_edit")
+    cursor = client_list.position(m, prompt=True)
     try:
         if data.get("new_client"):
             return await creation_flow().typed_value(m, state, data["new_client"])
@@ -965,12 +968,19 @@ async def hub_input(m: Message, state: FSMContext):
             text, markup = await client_devices.typed_value(m.text, data["device_input"], state, hub_call)
         elif key:
             value = m.text.strip()
+            if not value or len(value) > 400:
+                raise ValueError("Введите от 1 до 400 символов. Для удаления отправьте минус (-).")
             text, markup = await hub_plan(state, "describe", key, "" if value == "-" else value)
         else:
-            text, markup = await client_list.search(m.text, state, menu_list)
+            cursor = (0, m.text.strip()[:100])
+            text, markup = await client_list.search(cursor[1], state, menu_list)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return await m.answer(str(exc) if type(exc) is ValueError else "Реестр недоступен", reply_markup=kb([back("clients:menu")]))
-    await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+        target = "hub:edit:" + key if key else "clients:menu"
+        sent = await m.answer(str(exc) if type(exc) is ValueError else "Реестр недоступен", reply_markup=kb([back(target)]))
+        client_list.remember(sent, cursor)
+        return sent
+    sent = await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    client_list.remember(sent, cursor)
 
 
 def sharing_panel():
@@ -1115,6 +1125,7 @@ async def profile_info(c, svc, name, refresh, target):
 async def registry_screen(c, state, action):
     if not private_admin(c):
         return
+    client_list.remember(c.message, client_list.position(c.message), prompt=True)
     try:
         return await hub_menu(c, state, action)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -1123,13 +1134,13 @@ async def registry_screen(c, state, action):
         key = rest.partition(":")[0]
         rows = []
         if op == "page":
-            rows.append([("🔄 Повторить", "clients:menu")])
+            rows.append([("🔄 Повторить", "clients:list" if key == "back" else "clients:menu")])
         else:
             if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices", "tg", "matrix", "give", "extra"):
                 rows.append([("🔄 Повторить", f"hub:{op}:{key}")])
             if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget", "client-delete", "matrix", "give", "extra")):
                 rows.append([("👤 К карточке", "hub:card:" + key)])
-            rows.append([("👥 Клиенты", "clients:menu")])
+            rows.append([("👥 Клиенты", "clients:list")])
         msg = str(exc) if type(exc) is ValueError else "Реестр временно недоступен"
         return await show(c, html.escape(msg), kb(rows + [back()]))
 
@@ -1174,13 +1185,14 @@ async def hub_menu(c, state, action):
             raise ValueError("Подтверждение устарело. Откройте карточку заново.")
     if op == "apply" and pending[2] == "access" and pending[4].startswith("matrix:"):
         await client_connections.claim_confirmation(c.from_user.id, state, pending)
-    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy", "wg-policy", "client-delete"):
+    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy", "wg-policy",
+                                          "client-delete", "describe", "publish", "hide"):
         await client_sharing.claim_confirmation(state, pending)
     else:
         await state.clear()
     if op in ("page", "search", "pick"):
         return await show(c, *await client_list.menu(
-            op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=menu_list))
+            op, key, arg, message=c.message, state=state, input_state=Flow.hub_input, call=menu_list))
     if op == "card":
         return await show_client_card(c, key)
     if op in ("give", "extra"):
@@ -1200,7 +1212,7 @@ async def hub_menu(c, state, action):
     if op == "apply":
         if pending[2] == "client-delete":
             text = await client_groups.apply_delete(pending, hub_call, component_call)
-            return await show(c, text, kb([[("👥 К списку клиентов", "clients:menu")]]))
+            return await show(c, text, kb([[("👥 К списку клиентов", "clients:list")]]))
         saved = await hub_call(*pending[2:])
         if pending[2] == "router-policy" and data.get("router_apps", "").partition(":")[0] == pending[3]:
             return await sharing_panel().applications(c, data["router_apps"], "✅ Настройки роутера сохранены.")
@@ -1372,6 +1384,10 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
     if d.startswith("component:"):
         if not private_admin(c):
             return
+        if d == "component:whatsapp" or d.startswith("component:whatsapp:"):
+            if not registry_reader.isolated() or not manager(c.from_user.id):
+                return
+            return await bot_components.whatsapp(c, state, d, call=component_call, show=show)
         if d == "component:mtproxyl" or d.startswith("component:mtproxyl:"):
             if not registry_reader.isolated() or not manager(c.from_user.id):
                 return
@@ -1384,6 +1400,7 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
         return await bot_components.menu(c, d, component_inventory(), owner=manager(c.message.chat.id),
                                          bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu,
                                          portal_settings=registry_reader.isolated() and c.from_user.id == OWNER,
+                                         calls_available=registry_reader.isolated(),
                                          available=bundle_available())
 
     if d.startswith(("rq:", "give:")) and registry_reader.isolated():

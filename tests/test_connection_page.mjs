@@ -42,7 +42,7 @@ function render(page,fetch,agent='Android',storage=new Map(),signals={},source=h
   vm.runInNewContext(script.replace('/*@PAGE@*/null',()=>JSON.stringify(page)),
     {document,Option,URL,URLSearchParams,TextDecoder,TextEncoder,btoa,fetch,observed,navigator:{userAgent:agent,vibrate:ms=>nodes.pulse=ms,...signals},
      matchMedia:q=>({matches:agent==='Android'&&q==='(any-pointer: coarse)'}),
-     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},location:{href:base+'grant',hash}})
+     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},location:{href:base+'grant',hash}})
   nodes.observed=observed
   nodes.listeners=listeners
   return nodes
@@ -756,6 +756,90 @@ assert.equal(matrix.firmware.value,'0')
 assert.equal(matrix.vendorOVPN.hidden,true)
 assert.deepEqual(files(),['e'.repeat(64)])
 console.log('Router platform, firmware, authorization and download routing OK')
+
+// Real page controls are authoritative even if a recommendation has gone stale.
+{
+ const settings=new Map()
+ const profile={label:'AmneziaWG 3.1 · AntiZapret',format:'awg',mode:'az',amnezia:{'':'c'.repeat(64)},qr:false}
+ const multi={...vless,choices:[...vless.choices,['happ','tls','vpn',base+'only-full']]}
+ const grant={support:'https://t.me/support',bundles:[multi,profile],guide:[
+  {slot:0,proto:'vless',app:'happ',mode:'az',scope:'az',kind:'tcp',wifi:40,mobile:0},
+  {slot:0,proto:'vless',app:'happ',mode:'vpn',scope:'vpn',kind:'tls',wifi:40,mobile:0},
+  {slot:1,proto:'awg31',app:'amnezia',mode:'az',kind:'',wifi:21,mobile:21},
+  {slot:1,proto:'awg31',app:'awg',mode:'az',kind:'',wifi:22,mobile:22}, // forbidden .conf
+  {slot:0,proto:'vless',app:'v2rayng',mode:'az',kind:'tcp',wifi:0,mobile:0} // no matching grant
+ ]}
+ const assist=(page,os='Android')=>{
+  const n=render(page,async()=>({ok:true,text:async()=>'vpn://DEMO'}),os,settings)
+  n.assist.open=true;n.assist.ontoggle()
+  return n
+ }
+ const a=assist(grant)
+ assert.equal(a.assistSupport.href,grant.support)
+ assert.equal(a.assistMode.value,'az')
+ assert.match(a.assistPick.textContent,/AmneziaVPN.*AntiZapret/)
+ a.assistApply.onclick()
+ assert.equal(a.nativeFiles.hidden,true)
+ assert.equal(a.bundle.value,'1')
+ a.assistNext.onclick()
+ assert.match(a.assistPick.textContent,/Happ.*AntiZapret/)
+ a.assistApply.onclick()
+ assert.equal(a.open.href,'happ://add/'+base+'sub')
+ assert.equal(a.bundle.value,'0')
+ assert.equal(settings.has('az-page-guide-Android-az-wifi'),false)
+ a.assistSave.onclick()
+ const store=settings.get('az-page-guide-Android-az-wifi')
+ assert.match(store,/^\d+\|vless\/happ\/tcp$/)
+ assert.match(assist(grant).assistPick.textContent,/Ранее получилось.*Happ/)
+ assert.doesNotMatch(assist(grant,'iPhone').assistPick.textContent,/Ранее получилось/)
+ a.assistMobile.onclick()
+ assert.match(a.assistPick.textContent,/^Happ/)
+ a.assistMode.value='vpn';a.assistMode.onchange()
+ assert.equal(a.assistNext.hidden,true)
+ a.assistApply.onclick()
+ assert.equal(a.open.href,'happ://add/'+base+'only-full')
+ const old=assist({...grant,guide:grant.guide.slice(2)})
+ assert.match(old.assistPick.textContent,/AmneziaVPN/)
+ assert.equal(old.assistNext.hidden,true)
+ assert.equal(old.assistModeRow.hidden,true)
+ const forget=assist(grant)
+ forget.assistSave.onclick()
+ assert.equal(settings.get('az-page-guide-Android-az-wifi'),'')
+ settings.set('az-page-guide-Android-az-wifi','1|vless/happ/tcp')
+ assert.match(assist(grant).assistPick.textContent,/AmneziaVPN/)
+ assert.equal(settings.has('az-page-guide-Android-az-wifi'),false)
+ for(const account of [{until:1},{limit:4,used:4}]){
+   assert.equal(assist({...grant,account}).assistApply.hidden,true)
+ }
+ assert.equal(assist({...grant,account:{limit:4,used:4,throttle:1}}).assistApply.hidden,false)
+ const solo=assist({incy:'e'.repeat(64),bundles:[{...profile,amnezia:{},incyOnly:true}],
+   guide:[{slot:0,proto:'awg31',app:'unified',mode:'az',scope:'az',kind:'',wifi:20,mobile:20}]})
+ assert.match(solo.assistPick.textContent,/INCY/)
+ solo.assistApply.onclick()
+ assert.equal(solo.incy.open,true)
+ assert.equal(solo.native.hidden,true)
+ assert.equal(solo.assistNext.hidden,true)
+ const locked=assist({...vless,hwid:true,amneziaKeys:[['tls','az','c'.repeat(64)]]})
+ assert.match(locked.assistPick.textContent,/Happ/)
+ assert.equal(locked.assistNext.hidden,true)
+ const android={choices:[['v2rayng','tls','az',base+'android']]}
+ assert.equal(assist(android,'iPhone').assistApply.hidden,true)
+ assert.equal(assist(android).assistApply.hidden,false)
+ const am=assist({amneziaKeys:[['tls','az','c'.repeat(64)]]})
+ am.assistApply.onclick()
+ assert.match(am.assistPick.textContent,/AmneziaVPN/)
+ assert.equal(am.files.children.length,0)
+ const r=assist({bundles:[{mode:'az',format:'keenetic',keenetic:'c'.repeat(64),routerWG:'3.1'}]})
+ assert.equal(r.assistApply.hidden,true)
+ assert.equal(r.routerProfiles.children.length,0)
+ assert.match(r.assistPick.textContent,/роутер/)
+ const proxy=assist({client:'Anna',bundles:[],mtproxy:{name:'Anna',only:true,
+    link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)}})
+ assert.equal(proxy.assistApply.hidden,true)
+ assert.match(proxy.assistPick.textContent,/Прокси для Telegram/)
+ assert.equal(proxy.mtproxy.open,true)
+}
+console.log('Guided import, exact ACL, network, platform, saved choice, quota and expiry OK')
 
 // Run the actual Pages demo, including its generated profile data.
 const demoHTML=readFileSync(new URL('../docs/connect.html',import.meta.url),'utf8')

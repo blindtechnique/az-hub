@@ -18,6 +18,7 @@ import hub_update
 import telegram_store
 import az_paths
 import az_mtproxyl
+import az_calls_linux
 from az_bot_limits import Authorize, Outcome, confirmed, grant
 from az_bot_reader import CODE, Payload, features, fields, serve_request, unique_fields
 
@@ -49,7 +50,7 @@ def decode(raw: bytes) -> tuple[int, Payload]:
         require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
-    elif op == "mt_selfmask":
+    elif op in ("mt_selfmask", "whatsapp"):
         require(data.keys() == {"op", "mode", "confirm"} and type(data["confirm"]) is str)
         require(type(data["mode"]) is str and (data["mode"] in ("on", "off") or not data["mode"] and not data["confirm"]))
         require(not data["confirm"] or HEX.fullmatch(data["confirm"]))
@@ -277,9 +278,49 @@ def _write_request(data: Payload) -> bool:
                 and data["command"] in ("create", "disable", "enable", "delete"))
 
 
+def _calls_job(raw: bytes, actor: int, data: Payload) -> Payload:
+    """Only this installed worker reads the kernel inventory. Reauthorize in the job."""
+    import secrets
+    manager(Path("/"), actor)
+    apply = bool(data["confirm"])
+    driver = False
+    if apply:
+        path = Path("/run/az-hub/components") / str(actor)
+        ticket = json.loads(az_mtproxyl._read(path, 16384))
+        require(ticket["request"].get("action") == "whatsapp" and ticket["request"].get("mode") == data["mode"]
+                and secrets.compare_digest(ticket["ticket"], data["confirm"]))
+        driver = ticket["confirm"].get("driver") is True
+    rules = [
+        "CapabilityBoundingSet=CAP_NET_ADMIN" + (" CAP_SYS_MODULE" if driver else ""),
+        "NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=read-only",
+        "ProtectControlGroups=yes",
+        "ProtectKernelTunables=yes", "ProtectKernelLogs=yes", "RestrictNamespaces=yes",
+        "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6", "IPAddressDeny=any",
+        "ReadWritePaths=/run/az-hub /var/lib/az-hub/components /var/lib/az-hub-audit -/run/xtables.lock",
+        "InaccessiblePaths=-/root/.ssh -/root/.gnupg -/root/.aws -/etc/shadow -/etc/gshadow",
+        "ReadOnlyPaths=/opt/antizapret-awg", "LimitCORE=0", "UMask=0077",
+        "TasksMax=48", "MemoryMax=384M", "RuntimeMaxSec=235s",
+    ]
+    if not driver:
+        # modinfo needs read-only access to the stock module during preview.
+        rules.append("SystemCallFilter=~@module")
+    if apply:
+        rules.append("ReadWritePaths=/etc/systemd/system")
+    proc = subprocess.run(
+        ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+         *("--property=" + rule for rule in rules), "--", "/usr/bin/python3", "-IB",
+         "/opt/antizapret-awg/az_bot_components.py", "--whatsapp"],
+        input=raw, check=True, capture_output=True, timeout=246, env={"PATH": "/usr/sbin:/usr/bin"})
+    result = json.loads(proc.stdout, object_pairs_hook=unique_fields)
+    require(isinstance(result, dict))
+    return dict(result)
+
+
 def broker(root: Path, raw: bytes) -> Payload:
     if root == Path("/"):
         actor, data = decode(raw)
+        if data["op"] == "whatsapp":
+            return _calls_job(raw, actor, data)
         if _write_request(data):
             return _mt_apply(raw, actor, data["confirm"])
     return reply(root, raw)
@@ -302,6 +343,11 @@ def respond(root: Path, raw: bytes) -> Payload:
         result = az_mtproxyl.status(root)
         check()
         return result
+    if op == "whatsapp" and not data["mode"]:
+        import az_calls
+        result = az_calls.preview(root, "")
+        check()
+        return dict(text=result["text"], mode=result["mode"])
     if op == "mt_selfmask" and not data["mode"]:
         import az_mt_selfmask as site
         result = site.menu(root)
@@ -326,7 +372,7 @@ def respond(root: Path, raw: bytes) -> Payload:
         request["enabled"] = data["enabled"]
     elif op == "adopt_mtproxyl":
         request["action"] = op
-    elif op == "mt_selfmask":
+    elif op in ("mt_selfmask", "whatsapp"):
         request.update(action=op, mode=data["mode"])
 
     def perform(root: Path, intent: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:
@@ -336,6 +382,13 @@ def respond(root: Path, raw: bytes) -> Payload:
             authorize()
             check()
 
+        if op == "whatsapp":
+            import az_calls
+            if saved:
+                return az_calls.apply(root, data["mode"], saved["digest"], approve)
+            proposed = az_calls.preview(root, data["mode"])
+            check()
+            return dict(text=proposed["text"]), proposed
         if op == "mt_selfmask":
             import az_mt_selfmask as site
             if saved:
@@ -379,7 +432,7 @@ def respond(root: Path, raw: bytes) -> Payload:
 def reply(root: Path, raw: bytes) -> Payload:
     try:
         return respond(root, raw)
-    except (Refused, az_mtproxyl.Refused) as exc:
+    except (Refused, az_mtproxyl.Refused, az_calls_linux.Refused) as exc:
         return dict(error="validation", message=str(exc))
 
 
@@ -388,6 +441,11 @@ def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--whatsapp"]:
+        content = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        require(os.geteuid() == 0 and decode(content)[1]["op"] == "whatsapp")
+        print(json.dumps(reply(Path("/"), content)))
+        sys.exit()
     if sys.argv[1:] == ["--mt-confirm"]:
         content = sys.stdin.buffer.read(MAX_REQUEST + 1)
         require(os.geteuid() == 0 and _write_request(decode(content)[1]))

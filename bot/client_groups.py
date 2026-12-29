@@ -5,7 +5,7 @@ import subprocess
 import time
 
 from bot_keyboard import approval_hint, back, kb, match_button
-from client_card import budget_text, deletion_date, hub_profile, speed_text
+from client_card import budget_text, deletion_date, description_panel, hub_profile, speed_text
 
 PREVIEWS = {"merge", "publish", "hide", "forget"}
 ACTIONS = PREVIEWS | {"edit", "split", "detach"}
@@ -41,14 +41,15 @@ async def preview(state, op, key, arg, call):
         lines.append("Общие страницы этих карточек и ссылки на файлы WG, AWG и OpenVPN будут отключены.")
     if plan.get("relink_telegram"):
         lines.append("Прежний доступ через /my закроется. Понадобится новая привязка Telegram.")
-    lines.append("Текст увидят владельцы общей страницы и отдельных страниц VLESS этой карточки."
+    lines.append("Текст увидят все, у кого есть ссылка на общую страницу или страницу VLESS этого клиента."
                  if plan["visible"] else "На страницах подключения описание будет скрыто.")
     text = "\n".join(lines)
     if len(text) > 3900:
         raise ValueError("Слишком много профилей для просмотра. Используйте CLI.")
     await state.clear()
     await state.update_data(hub_pending=(nonce, time.monotonic()+120, op, key, arg, plan["confirm"]))
-    return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)], back("hub:card:" + key)])
+    target = "hub:edit:" if op in ("describe", "publish", "hide") else "hub:card:"
+    return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)], back(target + key)])
 
 
 async def delete_menu(key, arg, state, call, component):
@@ -116,10 +117,11 @@ async def menu(op, key, arg, *, state, input_state, call):
     card = await call("show", key)
     nav = back("hub:card:" + key)
     if op == "edit":
-        await state.set_state(input_state)
-        await state.update_data(hub_edit=key)
-        return ("Введите описание до 400 символов. Минус очищает текст. "
-                "После изменения публикацию нужно подтвердить заново.", kb([nav]))
+        if arg == "text":
+            await state.set_state(input_state)
+            await state.update_data(hub_edit=key)
+        text, rows = description_panel(card, editing=arg == "text")
+        return text, kb(rows)
     if op == "split":
         rows = [r for r in card["profiles"] if not r.get("device")]
         if card["missing"] or len(rows) < 2:

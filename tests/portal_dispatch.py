@@ -30,6 +30,8 @@ import bot_admins
 import bot_jobs
 import client_portal
 import client_downloads
+import client_guide
+import az_guide
 import client_hwid
 import test_client_hwid
 import client_requests
@@ -83,6 +85,56 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[-2][0][1], "mine:devices:" + data["handle"] + ":0")
         with self.assertRaises(ValueError):
             client_hwid.listing(devices, data["handle"], 2)
+
+    def test_assistant_choices_are_scoped_revocable_and_do_not_mix_modes(self):
+        key = "e"*20
+        prefix = "mine:g:" + key
+        data = dict(name="A&B", guide=[
+            az_guide.offer("awg", "az", "amnezia", version="3.1", slot=0),
+            az_guide.offer("vless", "az", "happ", slot=1),
+            az_guide.offer("vless", "vpn", "v2rayng", file="1"*20)],
+            profiles=[], stamp="first", handle=key, budget={})
+
+        def screen(action, uid=81):
+            text, rows = client_guide.screen(data, uid, client_guide.ACTION.fullmatch(action))
+            keys = {label: cb for row in rows for label, cb in row}
+            self.assertTrue(all(len(cb.encode()) <= 64 for cb in keys.values()))
+            return text, keys
+
+        modes = screen(prefix + ":0")[1]
+        self.assertIn("Полный VPN", modes)
+        self.assertNotIn("Полный VPN", screen(prefix + ":1")[1])
+        self.assertEqual(screen(prefix + ":0:vpn:w")[1]["📥 Скачать конфиг"], f"mine:file:{key}:"+"1"*20)
+        self.assertRaises(ValueError, screen, prefix + ":1:vpn:w")
+        wifi, buttons = screen(prefix + ":0:az:w")
+        self.assertIn("AmneziaVPN", wifi)
+        mobile = prefix + ":0:az:m"
+        self.assertIn("Happ", screen(mobile)[0])
+        alternative, keys = screen(buttons["Попробовать другой вариант"])
+        self.assertIn("Happ", alternative)
+        self.assertNotIn("VPN ·", alternative)
+        save = keys["Получилось · запомнить"]
+        self.assertIn("Забыть выбор", screen(save)[1])
+        self.assertIn("Ранее получилось", screen(prefix + ":0:az:w")[0])
+        self.assertNotIn("Ранее получилось", screen(mobile)[0])
+        self.assertNotIn("Ранее получилось", screen(prefix + ":0:az:w", 82)[0])
+        self.assertNotIn("Ранее получилось", screen(prefix + ":1:az:w")[0])
+        self.assertIn("AmneziaVPN", screen(screen(save)[1]["Забыть выбор"])[0])
+        screen(save)
+        data["stamp"] = "changed"
+        self.assertRaises(ValueError, screen, save)
+        data["budget"] = dict(exhausted=True)
+        txt, denied = screen(mobile)
+        self.assertIn("квота исчерпана", txt)
+        self.assertIn("💬 Написать администратору", denied)
+        self.assertNotIn("🔗 Страница подключения", denied)
+        data["budget"]["slowed"] = True
+        self.assertIn("Happ", screen(mobile)[0])
+        data["guide"] = []
+        data["mtproxy"] = "c"*20
+        self.assertIn("✈️ Прокси для Telegram", screen(prefix)[1])
+        data["until"] = 1
+        self.assertNotIn("✈️ Прокси для Telegram", screen(prefix)[1])
 
     async def test_real_private_routes_and_delivery_guards(self):
         temp = tempfile.TemporaryDirectory()
@@ -523,16 +575,30 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(cb.startswith("mine:") for cb in buttons(mine).values()))
         self.assertIn("📥 Скачать конфиги", buttons(mine))
         get_page = buttons(mine)["🔗 Страница подключения"]
+        guide_button = buttons(mine)["🧭 Помочь подключиться"]
+        self.assertEqual((await feed(72, callback=guide_button)).text, client_portal.UNAVAILABLE)
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 4, time=time.time)
+        self.enterContext(patch.object(client_portal, "time", clock))
+        platforms = await feed(43, callback=guide_button)
+        network = await click(43, platforms, "Android")
+        recommendation = await click(43, network, "Wi-Fi")
+        self.assertIn("WireGuard", recommendation.text)
+        self.assertNotIn(token, str(recommendation))
+        self.assertEqual(buttons(recommendation)["🔗 Страница подключения"], get_page)
+        self.assertEqual(buttons(await click(43, recommendation, "⬅️ Назад")), buttons(network))
+        stale = buttons(recommendation)["Получилось · запомнить"]
         link = await feed(43, callback=get_page)
         self.assertTrue(link.protect_content and link.link_preview_options.is_disabled)
         self.assertIn("https://example.org/az/" + token, link.text)
         self.assertNotIn(token, (await feed(72, callback=get_page)).text)
         close = await click(42, allowed, "Закрыть выдачу в /my")
         hidden = await click(42, close, "Подтвердить закрытие")
+        refused = await feed(43, callback=stale)
+        self.assertNotIn("🔗 Страница подключения", buttons(refused))
+        self.assertNotIn("📥 Скачать конфиг", buttons(refused))
         self.assertNotIn(token, (await feed(43, callback=get_page)).text)
         # A separate visit after the client's 3-second rate limit window.
-        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 4, time=time.time)
-        self.enterContext(patch.object(client_portal, "time", clock))
+        clock.monotonic = lambda: time.monotonic() + 8
         mine = await click(43, mine, "🔄 Обновить")
         self.assertNotIn("🔗 Страница подключения", buttons(mine))
         self.assertNotIn("📥 Скачать конфиги", buttons(mine))
@@ -604,7 +670,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
 
             # Revoke while the file is in memory. The actual outbound middleware
             # must fail closed even if the request and its first proof were valid.
-            clock.monotonic = lambda: time.monotonic() + 8
+            clock.monotonic = lambda: time.monotonic() + 12
             original_read = client_portal._read
             async def revoke_after_read(bot, uid, op, *args):
                 result = await original_read(bot, uid, op, *args)
@@ -620,7 +686,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
 
         # A device is selectable only inside its current binding. The administrative callback
         # namespace stays inaccessible even to a user who has the personal reset button.
-        clock.monotonic = lambda: time.monotonic() + 12
+        clock.monotonic = lambda: time.monotonic() + 16
         phone = test_client_hwid.add_device(root, fixture.id, "Phone <1>")
         devices = await click(81, mine, "📱 Устройства")
         detail = await click(81, devices, "📱 Phone <1>")
@@ -646,7 +712,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Сбросить HWID", buttons(applied))
             await click(81, check, "Подтвердить сброс")
             writes.assert_called_once()
-            clock.monotonic = lambda: time.monotonic() + 16
+            clock.monotonic = lambda: time.monotonic() + 20
             loss = await click(81, applied, "Сообщить о потере устройства")
             self.assertIn("все ключи", loss.text)
             await click(81, loss, "Отправить заявку")

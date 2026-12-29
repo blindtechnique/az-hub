@@ -1,0 +1,64 @@
+--- a/relay.c
++++ b/relay.c
+@@ -6,0 +7 @@
++#include <linux/inetdevice.h>
+@@ -28 +29,2 @@
+-	struct az_lane lane[1024];
++	unsigned int capacity;
++	struct az_lane lane[];
+@@ -36 +38 @@
+-	int i;
++	unsigned int capacity, i;
+@@ -50 +52,3 @@
+-	pool = kvzalloc_obj(*pool);
++	capacity = !strcmp(name, "antizapret-udp") || !strcmp(name, "vpn-udp") ?
++		   2048U : 1024U;
++	pool = kvzalloc(struct_size(pool, lane, capacity), GFP_KERNEL);
+@@ -54 +58,2 @@
+-	for (i = 0; i < ARRAY_SIZE(pool->lane); ++i)
++	pool->capacity = capacity;
++	for (i = 0; i < capacity; ++i)
+@@ -57,0 +63,31 @@
++}
++
++/* UDP has either the full /21 or the first /22. The second /22 is
++ * reserved for TCP in split deployments. Use the live address of this
++ * interface, including when a server restarts with a different pool.
++ */
++static bool az_valid_slot(const struct net_device *dev, const struct az_pool *pool,
++			  u32 slot)
++{
++	const struct in_device *in_dev;
++	const struct in_ifaddr *ifa;
++	bool valid = false;
++
++	if (slot < 2 || slot >= pool->capacity - 1)
++		return false;
++	if (pool->capacity == 1024)
++		return true;
++
++	rcu_read_lock();
++	in_dev = __in_dev_get_rcu(dev);
++	if (in_dev) {
++		in_dev_for_each_ifa_rcu(ifa, in_dev) {
++			if (ifa->ifa_local != htonl(pool->subnet + 1))
++				continue;
++			valid = ifa->ifa_prefixlen == 21 ||
++				(ifa->ifa_prefixlen == 22 && slot < 1023);
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return valid;
+@@ -96 +132 @@
+-	u32 own, remote;
++	u32 own, remote, slot;
+@@ -111,2 +147,3 @@
+-	if ((own & ~1023U) != pool->subnet ||
+-	    (own & 1023) < 2 || (own & 1023) == 1023)
++	/* Subtraction preserves all 11 host bits and both middle addresses. */
++	slot = own - pool->subnet;
++	if (!az_valid_slot(peer->ovpn->dev, pool, slot))
+@@ -156 +193 @@
+-	lane = &pool->lane[own & 1023];
++	lane = &pool->lane[slot];

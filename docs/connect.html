@@ -101,6 +101,15 @@ main>#privacyText{margin:18px 4px}
 #incy .open{margin-top:10px}
 #mtOpen{margin-top:0}
 #mtproxy svg{flex:none}
+#assist summary{color:var(--brand)}
+#assist .guide{overflow-wrap:anywhere}
+#assistModeRow{margin-top:0}
+#assistTip{font-size:14px;color:var(--dim);margin:7px 0 12px}
+#assistPick{display:block;margin-top:16px}
+#assistApply{margin:0 0 8px}
+#assistSupport{display:block;margin-top:14px;text-align:center;color:var(--brand)}
+#assistNetwork{margin-top:10px}
+#assistNetwork button{flex-basis:108px}
 .guide{margin:20px 0 0;padding:0;counter-reset:guide;list-style:none}
 .guide>li{position:relative;counter-increment:guide;padding:0 0 23px 42px}
 .guide>li:last-child{padding-bottom:0}
@@ -167,6 +176,23 @@ header h1{min-width:0}
 <progress id="totalMeter" aria-label="Расход квоты" hidden></progress>
 </section>
 <section class="connection"><div class="setup" id="platformRow"><label for="device" data-en="Platform">Платформа</label><select id="device"></select></div>
+<details class="quick" id="assist">
+<summary><span data-en="Help me connect">Помочь подключиться</span></summary>
+<div class="guide">
+<label id="assistModeRow" hidden><span data-en="Traffic routing">Что направлять через VPN</span><select id="assistMode"></select></label>
+<div class="row" id="assistNetwork" hidden>
+<button id="assistWifi" type="button">Wi-Fi</button>
+<button id="assistMobile" data-en="Mobile data" type="button">Мобильная сеть</button>
+</div>
+<div role="status" aria-live="polite"><strong id="assistPick"></strong><p id="assistTip"></p></div>
+<button id="assistApply" class="open" type="button" hidden data-en="Show setup steps">Показать шаги подключения</button>
+<div class="row">
+<button id="assistNext" type="button" hidden data-en="Try another option">Другой вариант</button>
+<button id="assistSave" type="button" hidden></button>
+</div>
+<a id="assistSupport" target="_blank" rel="noopener noreferrer" data-en="Contact administrator" hidden>Написать администратору</a>
+</div>
+</details>
 <section id="routerPage" hidden>
 <div id="vendorRow" hidden><label for="vendor" data-en="Router platform">Платформа роутера</label><select id="vendor"></select></div>
 <div class="router-title">
@@ -402,7 +428,8 @@ SOFTWARE.
  const versions=catalogue?(az?['3.1','2.0','1.5']:[]):grants.size?['3.1']:[]
  for(const [i,version] of versions.entries()){
      const prefix=base+'awg-'+version
-     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',mode:'az'}
+     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',mode:'az',
+       incyGranted:grants.has('incy')}
      bundles.push(bundle)
      if(!grants.has('awg')&&!grants.has('amnezia')){
        bundle.incyOnly=true
@@ -516,7 +543,7 @@ SOFTWARE.
  let lang=['ru','en'].includes(savedLanguage)?savedLanguage:(/^en\b/i.test(globalThis.navigator?.language||'')?'en':'ru')
  const tr=(ru,en)=>lang==='en'?en:ru
  let lastApp=preference('app')
- function remember(key,value){try{localStorage.setItem('az-demo-'+key,value)}catch{}}
+ function remember(key,value){try{localStorage.setItem('az-demo-'+key,value);return true}catch{return false}}
  function privacyNotice(){
   const note=el('privacyText'),dialog=el('privacyNotice')
   if(!el('empty').hidden||(displayedUntil&&displayedUntil<=Date.now()/1000)||preference('privacy')==='1'){
@@ -775,10 +802,12 @@ SOFTWARE.
    platformOptions(device.value)
    showAccount()
    select(bundles[Number(picker.value)||0],selected)
+   refreshGuide()
   }
   device.onchange=()=>{
    if(device.value!=='router')remember('os',device.value)
    select(bundles[Number(picker.value)||0])
+   refreshGuide()
   }
   showAccount()
   select(bundles[0])
@@ -786,7 +815,7 @@ SOFTWARE.
  if(bundles.length>1){
   picker.replaceChildren(...bundles.map((b,i)=>new Option(b.label,String(i))))
   el('picker').hidden=false
-  picker.onchange=()=>select(bundles[Number(picker.value)])
+  picker.onchange=()=>{el('assist').open=false;select(bundles[Number(picker.value)])}
  }
  // Match the native AWG exporter's compact QR. Only the hex digits of
  // I1 may change case. Keep DNS, packet syntax, base64 keys and every route.
@@ -1071,7 +1100,7 @@ SOFTWARE.
    const nativeApps=[]
    if(page.amnezia?.[''])nativeApps.push('AmneziaVPN')
    if(page.file)nativeApps.push(fileApp)
-   const savedNative=preference('native')
+   const savedNative=selected.app?(selected.app==='amnezia'?'AmneziaVPN':fileApp):preference('native')
    let nativeApp=nativeApps.includes(savedNative)?savedNative:nativeApps[0]
    const single=nativeApps.length===1
    const choices=el('nativeChoices')
@@ -1160,7 +1189,7 @@ SOFTWARE.
    el('empty').hidden=false
    return
   }
-  let app=apps.includes(lastApp)?lastApp:apps[0]
+  let app=apps.includes(selected.app)?selected.app:apps.includes(lastApp)?lastApp:apps[0]
   el('apps').replaceChildren()
   mode.replaceChildren()
   entry.replaceChildren()
@@ -1255,6 +1284,161 @@ SOFTWARE.
   mode.onchange=()=>chooseTransport()
   chooseApp(app,selected)
   el('panel').hidden=false
+ }
+ // A suggestion can select an existing control, never supply its own URL.
+ const assist=el('assist'),scopePicker=el('assistMode')
+ let network='wifi',suggestion
+ const nativeNames=()=>({wg:'WireGuard',awg:'AmneziaWG',ovpn:device.value==='Linux'?'OpenVPN':'OpenVPN Connect'})
+ function candidateList(){
+  const result=[]
+  const now=Date.now()/1000
+  if(accountInfo?.until&&accountInfo.until<=now||
+     accountInfo?.limit&&accountInfo.used>=accountInfo.limit&&!accountInfo.throttle)return result
+  for(const [slot,b] of allBundles.entries()){
+   if(b.format==='keenetic'||b.expires&&b.expires<=now||
+      b.usage?.limit&&b.usage.up+b.usage.down>=b.usage.limit)continue
+   const native=b.format==='am'?'awg':b.format
+   const methods=native?[]:appChoices(b)
+   // Older and individual pages have no shared catalogue. Use their existing
+   // app controls and exact scopes. Never derive an INCY grant from a file.
+   const rows=page.guide?.filter(item=>item.slot===slot)??legacyMethods(b,native,methods)
+   for(const item of rows){
+    if(!['az','vpn'].includes(item.mode))continue
+    if(item.platforms&&!item.platforms.includes(device.value))continue
+    const scope=item.scope||item.mode
+    if(scope!=='both'&&scope!==item.mode)continue
+    if(item.app==='unified'){
+     if(el('incy').hidden||b.hwid)continue
+     if(native?b.mode!==item.mode:!incyGroups(b).some(r=>[item.mode,'both'].includes(r[2])))continue
+    }else if(b.incyOnly)continue
+    else if(native){
+     if(item.mode!==b.mode||!(item.app==='amnezia'?b.amnezia?.['']:item.app===native&&b.file))continue
+    }else if((b.hwid&&item.app!=='happ')||!installers[item.app]?.[device.value]||
+             !methods.some(([a,k,s])=>a===item.app&&k===item.kind&&s===scope))continue
+    result.push({...item,scope,slot})
+   }
+  }
+  return result
+ }
+ function legacyMethods(b,native,methods){
+  const rows=[]
+  function add(app,scope,kind=''){
+   for(const mode of scope==='both'?['az','vpn']:[scope]){
+    if(app==='unified'&&!['Android','iOS'].includes(device.value))continue
+    rows.push({app,scope,mode,kind,proto:native||'vless',wifi:native?10:20,mobile:native?20:10})
+   }
+  }
+  if(native){
+   if(b.amnezia?.[''])add('amnezia',b.mode)
+   if(b.file)add(native,b.mode)
+   if(b.incyOnly||b.incyGranted)add('unified',b.mode)
+  }else for(const [app,kind,scope] of methods)add(app,scope,kind)
+  return rows
+ }
+ const methodKey=o=>[o.proto,o.app,o.kind].join('/')
+ const preferenceKey=()=>['guide',device.value,scopePicker.value,network].join('-')
+ function successful(){
+  const saved=preference(preferenceKey())
+  if(!saved)return
+  const [expires,key]=saved.split('|')
+  if(Number(expires)>Date.now()&&Number(expires)<=Date.now()+86400000)return key
+  try{localStorage.removeItem('az-demo-'+preferenceKey())}catch{}
+ }
+ function candidates(){
+  const choices=candidateList().filter(o=>o.mode===scopePicker.value)
+  choices.sort((a,b)=>a[network]-b[network]||Number(a.scope==='both')-Number(b.scope==='both'))
+  const result=[]
+  for(const item of choices){
+   if(!result.some(o=>o.app===item.app&&o.proto===item.proto))result.push(item)
+  }
+  const first=[],more=[]
+  for(const item of result){
+   if(first.some(o=>o.proto===item.proto))more.push(item)
+   else first.push(item)
+  }
+  return [...first,...more]
+ }
+ function refreshGuide(){
+  if(!assist.open)return
+  const support=el('assistSupport')
+  support.hidden=el('support').hidden
+  if(!support.hidden)support.href=el('support').href
+  const router=device.value==='router'&&vendors.length
+  const available=router?[]:candidateList()
+  const scopes=['az','vpn'].filter(m=>available.some(o=>o.mode===m))
+  const old=scopePicker.value
+  scopePicker.replaceChildren(...scopes.map(m=>new Option(modes()[m],m)))
+  scopePicker.value=scopes.includes(old)?old:scopes[0]||''
+  el('assistModeRow').hidden=scopes.length<2
+  el('assistNetwork').hidden=!scopes.length
+  renderPick()
+ }
+ function renderPick(next=false){
+  const available=candidates()
+  const saved=successful()
+  const index=available.findIndex(o=>sameMethod(o,suggestion))
+  suggestion=next&&index>=0?available[(index+1)%available.length]:
+    available.find(o=>methodKey(o)===saved)||available[0]
+  const apply=el('assistApply'),save=el('assistSave'),pick=el('assistPick'),tip=el('assistTip')
+  el('assistWifi').setAttribute('aria-pressed',String(network==='wifi'))
+  el('assistMobile').setAttribute('aria-pressed',String(network==='mobile'))
+  el('assistNext').hidden=available.length<2
+  apply.hidden=save.hidden=!suggestion
+  if(!suggestion){
+   pick.textContent=tr('Нет подходящего подключения','No compatible connection')
+   tip.textContent=tr('Обновите страницу, проверьте срок и квоту или обратитесь к администратору.','Refresh this page, check your expiry and quota or contact the administrator.')
+   if(device.value==='router'&&vendors.length){
+    pick.textContent=tr('Подключение роутера','Router setup')
+    tip.textContent=tr('Ниже выберите модель и возможности прошивки. Используйте подходящий файл из списка. Если его нет, обратитесь к администратору.','Choose the model and firmware capabilities below. Use a matching file from the list. If none appears, contact your administrator.')
+   }else if(!el('mtproxy').hidden&&proxyOnly){
+    pick.textContent=tr('Прокси для Telegram','Telegram proxy')
+    tip.textContent=tr('Ниже нажмите «Подключить прокси» и подтвердите в Telegram. Другие приложения останутся без VPN.','Choose Connect proxy below and confirm in Telegram. Other apps will stay outside the VPN.')
+   }
+   return
+  }
+  const o=suggestion,b=allBundles[o.slot]
+  const app=o.app==='unified'?tr('Единая подписка INCY','Unified INCY subscription'):appNames[o.app]||nativeNames()[o.app]
+  const protocol=b.format?b.label?.split(' · ')[0]||nativeNames()[o.proto]:'VLESS'
+  const remembered=methodKey(o)===saved
+  pick.textContent=(remembered?tr('Ранее получилось · ','Worked before · '):'')+
+   unique([app,protocol,modes()[o.mode]].filter(Boolean)).join(' · ')
+  tip.textContent=(o.scope==='both'?tr('В подписке оба режима. Выберите в приложении ','Both modes are included. In the app choose ')+modes()[o.mode]+'. ':hints()[o.mode]+' ')+
+   tr('Сохраните DNS и маршруты из профиля. Отключите другие VPN и проверьте нужный сайт.','Keep the supplied DNS and routes. Turn off other VPNs and test the site you need.')
+  if(el('support').hidden&&available.length===1)tip.textContent+=tr(' Если не помогло, напишите администратору.',' If it fails, contact the administrator.')
+  save.textContent=remembered?tr('Забыть выбор','Forget choice'):tr('Получилось · запомнить','It worked · remember')
+ }
+ function sameMethod(a,b){
+  return b&&a.slot===b.slot&&a.mode===b.mode&&a.scope===b.scope&&methodKey(a)===methodKey(b)
+ }
+ assist.ontoggle=refreshGuide
+ scopePicker.onchange=()=>renderPick()
+ el('assistWifi').onclick=()=>{network='wifi';renderPick()}
+ el('assistMobile').onclick=()=>{network='mobile';renderPick()}
+ el('assistNext').onclick=()=>renderPick(true)
+ el('assistSave').onclick=()=>{
+  if(!candidates().some(o=>sameMethod(o,suggestion)))return refreshGuide()
+  const key=methodKey(suggestion)
+  if(!remember(preferenceKey(),successful()===key?'':(Date.now()+86400000)+'|'+key)){
+   el('assistTip').textContent=tr('Браузер не разрешил сохранить выбор. Подключение доступно и без сохранения.','The browser blocked storage. You can still connect without saving your choice.')
+   return
+  }
+  renderPick()
+ }
+ el('assistApply').onclick=()=>{
+  const o=candidates().find(o=>sameMethod(o,suggestion))
+  if(!o)return refreshGuide()
+  const b=allBundles[o.slot]
+  const group=o.app==='unified'
+  if(!group){
+   picker.value=String(bundles.indexOf(b))
+   select(b,{app:o.app,scope:o.scope,transport:o.kind})
+  }
+  el('incy').open=group
+  el('mtproxy').open=false
+  const target=el(group?'incy':b.format?'native':'panel')
+  target.setAttribute('tabindex','-1')
+  target.focus?.({preventScroll:true})
+  target.scrollIntoView?.({block:'start'})
  }
  init()
  privacyNotice()

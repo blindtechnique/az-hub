@@ -71,6 +71,8 @@ def can_enable_incy(data) -> bool:
 
 
 def page_summary(data, *, card_apps=False):
+    if data.get("blocked_reason"):
+        return data["blocked_reason"]
     if not data["shared"]:
         return "Страница ещё не создана."
     rows = data.get("summary")
@@ -79,6 +81,10 @@ def page_summary(data, *, card_apps=False):
     if rows is None:
         rows = data["current"]
     lines = [ui.clean(label) for label in rows] or ["Сейчас на странице нет доступных подключений."]
+    if rows:
+        lines.insert(0, "Что получит клиент")
+    if data.get("delivery_note"):
+        lines.append(ui.clean(data["delivery_note"]))
     if data.get("incy_hint"):
         lines.append(ui.clean(data["incy_hint"]))
     if data.get("card_page"):
@@ -229,9 +235,9 @@ def card_page_menu(data):
         if data["card_ready"]:
             choices["replace"] = "Заменить ссылку"
         choices["revoke"] = "Отозвать ссылку"
-    if not data["card_ready"]:
+    if not data["card_ready"] and not data.get("blocked_reason"):
         preview += "\nПроверьте доступ, сроки и раздел «Приложения» в карточке клиента."
-    elif not data["shared"]:
+    elif data["card_ready"] and not data["shared"]:
         preview += "\nСтраница получит подключения и приложения из карточки клиента."
     return choices, preview
 

@@ -71,6 +71,8 @@ async def run_job(c, show, op, value, target, title, *, token=""):
     if op=="awg":
         version = {"2":"2.0","3":"awg3","31":"3.1"}[value[0]]
         text = awg_settings.obf_result_note(result["outcome"],version,"/var/log/awg-obf-reconf.log")
+    elif op == "dco" and result.get("calls_guard"):
+        text = "DCO используется для звонков WhatsApp. Сначала проверьте «Компоненты → Звонки WhatsApp»."
     elif op == "refresh" and result.get("cached") and result.get("ok"):
         text = "⚠️ Списки обновлены с предыдущей копией antifilter.download. Проверьте источник позже."
     elif op == "refresh" and result.get("download_failed"):

@@ -305,6 +305,8 @@ def inventory(root, units):
         entries["vless"] = "VLESS"
     if proxy.present(root):
         entries["mtproxyl"] = "MTProxyL"
+    if (root / ui.BASE.relative_to("/") / "az_calls.py").is_file():
+        entries["whatsapp"] = "Звонки WhatsApp"
     page_config = metadata(root, "page.json")
     appearance = metadata(root, "appearance.json")
     if page_config.get("base"):
@@ -388,6 +390,9 @@ def show(root):
                 portal(root)
             elif op == "mtproxyl":
                 mtproxyl(root)
+            elif op == "whatsapp":
+                import az_calls
+                az_calls.console(root)
             elif op == "ovpn":
                 protocols.openvpn(root)
             elif op.startswith("awg"):

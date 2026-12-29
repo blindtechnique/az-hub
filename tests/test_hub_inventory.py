@@ -675,7 +675,8 @@ class Inventory(unittest.TestCase):
         state.update_data.side_effect = lambda **kw: data.update(kw)
         state.clear.side_effect = data.clear
         sender = SimpleNamespace(id=42)
-        message = SimpleNamespace(chat=SimpleNamespace(id=42, type="private"), from_user=sender, answer=AsyncMock())
+        message = SimpleNamespace(chat=SimpleNamespace(id=42, type="private"), from_user=sender,
+                                  message_id=100, answer=AsyncMock())
         callback = SimpleNamespace(message=message, from_user=sender, answer=AsyncMock())
         buttons = {}
 
@@ -693,7 +694,9 @@ class Inventory(unittest.TestCase):
 
         async def enter(value):
             message.text = value
+            message.answer.return_value = SimpleNamespace(chat=message.chat, message_id=message.message_id + 2)
             await bot.hub_input(message, state)
+            message.message_id = message.answer.return_value.message_id
             reply = message.answer.await_args
             return screen(reply.args[0], reply.kwargs["reply_markup"])
         return buttons, data, click, enter
@@ -748,7 +751,9 @@ class Inventory(unittest.TestCase):
                 await enter(value)
                 self.assertIn("office12", await click(buttons["Подтвердить в течение 2 минут"]))
                 self.assertEqual(buttons[label].split(":")[-1], key)
-                self.assertEqual(buttons["⬅️ К списку"], "clients:menu")
+                self.assertIn("Результаты поиска", await click(buttons["⬅️ К списку"]))
+                self.assertIn("2/2", buttons)
+                await click(buttons["office12"])
             card = self.call("show", key)
             self.assertEqual(card["budget"]["limit"], 25 * 1024**3 // 2)
             self.assertEqual(time.gmtime(card["access"]["until"]).tm_year, 2091)
@@ -783,6 +788,10 @@ class Inventory(unittest.TestCase):
             self.assertEqual((policy["period"],policy["throttle"]), ("week",3))
             await click("hub:card:" + key)
             await click(buttons["⬅️ К списку"])
+            self.assertIn("2/2", buttons)
+            self.assertNotIn("guest", buttons)
+            await click(buttons["Все клиенты"])
+            self.assertIn("1/2", buttons)
             self.assertIn("guest", buttons)
 
         with patch.object(bot, "hub_script", return_value=Path(__file__)), \

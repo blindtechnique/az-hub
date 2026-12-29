@@ -335,7 +335,7 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
     """Only show a speed control when the caller provides a working action."""
     key = card["id"]
     if card.get("delete_pending"):
-        return [[("🗑 Продолжить удаление", "hub:client-delete:" + key)], [("⬅️ К списку", "clients:menu")]]
+        return [[("🗑 Продолжить удаление", "hub:client-delete:" + key)], [("⬅️ К списку", "clients:list")]]
     devices = ("📱 Устройства · " + str(len(card.get("devices", {}))), "hub:devices:" + key)
     matrix = bool(card.get("connections"))
     rows = []
@@ -376,17 +376,41 @@ def card_actions(card, *, page_available, speed_action=None, mtproxyl=False):
         if page_available or card.get("shared"):
             rows.append([("🔗 Страница подключения", "hub:sharing:" + key)])
         rows.extend(extra_actions(card))
-    rows.append([("🔄 Обновить", "hub:card:" + key), ("⬅️ К списку", "clients:menu")])
+    rows.append([("🔄 Обновить", "hub:card:" + key), ("⬅️ К списку", "clients:list")])
     return rows
+
+
+def description_panel(card, *, editing=False):
+    key = card["id"]
+    note = card["description"]
+    lines = [heading("📝", "Описание", card["name"][:120]), ""]
+    if note:
+        lines.append("<blockquote>" + html.escape(note) + "</blockquote>")
+        lines.append("Видно на странице подключения." if card["public"] else "Видно только администраторам.")
+    else:
+        lines.append("Описания пока нет.")
+    if editing:
+        lines.append("\nВведите описание до 400 символов.")
+        if note:
+            lines.append("Чтобы удалить описание, отправьте минус (-).")
+        if card["public"]:
+            lines.append("После изменения публикацию нужно подтвердить заново.")
+        return "\n".join(lines), [[("⬅️ Назад", "hub:edit:" + key)]]
+    rows = [[("✏️ Изменить описание" if note else "➕ Добавить описание", "hub:edit:" + key + ":text")]]
+    if card["public"]:
+        rows.append([("☑ Показывать описание на странице", "hub:hide:" + key)])
+    elif note and not card["missing"] and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"])):
+        rows.append([("☐ Показывать описание на странице", "hub:publish:" + key)])
+    elif note:
+        lines.append("Для публикации проверьте отсутствующие профили." if card["missing"] else
+                     "Для публикации нужна страница подключения.")
+    rows.append([("⬅️ Назад", ("hub:extra:" if card.get("connections") else "hub:card:") + key)])
+    return "\n".join(lines), rows
 
 
 def extra_actions(card):
     key = card["id"]
     rows = []
-    if card["public"] or (not card["missing"] and card["description"] and
-                          (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
-        rows.append([("Скрыть на странице", "hub:hide:" + key) if card["public"] else
-                     ("Показать на странице", "hub:publish:" + key)])
     if card["missing"]:
         rows.append([("Отвязать отсутствующие профили", "hub:forget:" + key)])
     else:

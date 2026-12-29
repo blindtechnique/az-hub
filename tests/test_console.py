@@ -86,7 +86,7 @@ class Console(unittest.TestCase):
                 patch.object(hub, "request", side_effect=[data, plan]) as request, \
                 patch.object(delivery, "apply", return_value=False) as save:
             delivery.page(self.root, card)
-        self.assertEqual(choose.call_args_list[0].args[2], "Доступный")
+        self.assertEqual(choose.call_args_list[0].args[2], "Что получит клиент\nДоступный")
         for call, expected in zip(choose.call_args_list[1:5], [[0, 2, 4], [1, 2, 4], [2, 4], [1, 2, 4]]):
             self.assertEqual([i for i, row in enumerate(call.args[1]) if row.startswith("✓")], expected)
         request.assert_called_with(self.root, "share", "test", "b,c,other")
@@ -151,7 +151,7 @@ class Console(unittest.TestCase):
                 self.assertEqual(menu[0], "Страница подключения · example")
                 if shared:
                     self.assertEqual(menu[1], ["Ссылка и QR", "Изменить подключения", "Отозвать ссылку", "Приложения"])
-                    self.assertEqual(menu[2], "AWG · AmneziaVPN\nINCY · недоступно")
+                    self.assertEqual(menu[2], "Что получит клиент\nAWG · AmneziaVPN\nINCY · недоступно")
                 else:
                     self.assertEqual(menu[1], ["Создать страницу", "Приложения"])
                     self.assertNotIn("INCY", menu[2])
@@ -404,7 +404,8 @@ class Console(unittest.TestCase):
               patch.object(ui, "choose", side_effect=[1, 2, 1, 0, 3, 0]) as choose,
               patch.object(files, "link") as link, patch.object(delivery, "apply", return_value=None) as save):
             self.assertEqual(delivery.page(self.root, card), "")
-            self.assertEqual([choose.call_args_list[i].args[2] for i in (0, 1, 4, 5)], ["AWG · AmneziaWG"]*4)
+            self.assertEqual([choose.call_args_list[i].args[2] for i in (0, 1, 4, 5)],
+                             ["Что получит клиент\nAWG · AmneziaWG"]*4)
             self.assertEqual(data["selected"], ["a"])
             link.assert_called_once_with(self.root, card["name"], "https://example.test")
             save.assert_called_once()
@@ -429,17 +430,19 @@ class Console(unittest.TestCase):
         return hub.request(self.root, "show", self.key)
 
     def test_description_visibility_from_card_matches_bot_and_requires_consent(self):
-        from client_card import extra_actions
+        from client_card import description_panel, extra_actions
         def describe(note):
             token = hub.request(self.root, "describe", self.key, note)["confirm"]
             hub.request(self.root, "describe", self.key, note, token)
         def visibility(label, approve):
-            choices = iter(["Дополнительно", label, "Подтвердить" if approve else None, None, None])
+            choices = iter(["Дополнительно", "Описание", label, "Подтвердить" if approve else None, None, None, None])
             def select(title, options, hint="", *args, **kwargs):
                 pick = next(choices)
                 if pick == label:
-                    self.assertIn(label, [t for row in extra_actions(self.card()) for t, _ in row])
-                if title == label:
+                    self.assertIn("admin note", hint)
+                    self.assertNotIn(label, [t for row in extra_actions(self.card()) for t, _ in row])
+                    self.assertIn(label, [t for row in description_panel(self.card())[1] for t, _ in row])
+                if title in ("Опубликовать описание?", "Скрыть описание?"):
                     self.assertIn("admin note", hint)
                     self.assertEqual(kwargs["default"], 0)
                 return options.index(pick)+1 if pick else 0
@@ -447,11 +450,11 @@ class Console(unittest.TestCase):
                 ui.card_menu(self.root, self.key)
         before = self.v.read_bytes()
         describe("admin note")
-        visibility("Показать на странице", False)
+        visibility("☐ Показывать описание на странице", False)
         self.assertFalse(self.card()["public"])
-        visibility("Показать на странице", True)
+        visibility("☐ Показывать описание на странице", True)
         self.assertTrue(self.card()["public"])
-        visibility("Скрыть на странице", True)
+        visibility("☑ Показывать описание на странице", True)
         self.assertFalse(self.card()["public"])
         self.assertEqual(self.card()["description"], "admin note")
         self.assertEqual(self.v.read_bytes(), before)
@@ -1015,6 +1018,21 @@ class Console(unittest.TestCase):
             with patch("builtins.input", side_effect=["4",value]), self.assertRaises(ValueError):
                 ui.policy(self.root, self.card(), op)
 
+    def test_client_list_keeps_search_page_and_selection_after_card(self):
+        clients = [dict(id=str(n), name=f"office{n:02}") for n in range(45)]
+        clients.insert(0, dict(id="other", name="guest"))
+        with (patch.object(hub, "request", return_value=dict(clients=clients, issues=[])),
+              patch("builtins.input", return_value="OFFICE"),
+              patch.object(ui, "choose", side_effect=[11, 14, 14, 14, 14, 3, 0]) as choose,
+              patch.object(ui, "card_menu", return_value="") as card):
+            ui.clients(self.root)
+        card.assert_called_once_with(self.root, "42")
+        before, after = choose.call_args_list[-2:]
+        self.assertIn("стр. 5", after.args[0])
+        self.assertIn("office", after.args[2])
+        self.assertEqual(after.args, before.args)
+        self.assertEqual(after.kwargs["default"], 3)
+
     def test_new_client_and_search(self):
         binary = self.root / "usr/local/bin/az-vless"
         binary.parent.mkdir(parents=True)
@@ -1030,7 +1048,7 @@ class Console(unittest.TestCase):
         card = hub.request(self.root, "show", key)
         self.assertTrue(card["temporary"])
         self.assertEqual(card["delete_at"],card["access"]["until"]+3*86400)
-        with patch("builtins.input", side_effect=["3","NEW","1","9","1","secret","1","0","0"]):
+        with patch("builtins.input", side_effect=["3","NEW","1","9","1","1","secret","1","0","0","0","0"]):
             ui.clients(self.root)
         self.assertEqual(hub.request(self.root, "show", key)["description"], "secret")
         self.assertFalse(hub.request(self.root, "show", key)["public"])

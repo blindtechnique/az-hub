@@ -58,6 +58,7 @@ SRC=/opt/src
 # бы в «/.amneziawg-kmod.ref» — метка молча уехала бы в корень файловой
 # системы, а доктор на боевом сервере не нашёл бы её и сказал «поколение
 # неизвестно». Проверяется разделом 1 в tests/test_kmod_stamp.sh.
+# shellcheck disable=SC2034  # читает подключаемый az_awg_kernel.sh
 AWG_KMOD_STAMP="$SRC/.amneziawg-kmod.ref"
 CLI_TRAILERS=""; CLI_COOKIES=""; REQUEST_MTU3=1380
 while [ $# -gt 0 ]; do
@@ -105,6 +106,7 @@ if [[ -f "$DEST/.state-v1" ]]; then DATA_DIR="/var/lib/az-hub/state"; fi
 SERVICES="$AWG_DIR/services.env"
 # Метка незавершённой миграции: лежит рядом с планом сервисов, содержит режим,
 # из которого мигрировали. Существует только между началом и концом do_migrate.
+# shellcheck disable=SC2034  # читает подключаемый az_awg_migration.sh
 MIGRATE_MARK="$AWG_DIR/.migrate-in-progress"
 # Взводится, если конфиги клиентов пересоздать не удалось. Прогон при этом
 # доводится до конца — сервер уже настроен, — но код возврата обязан быть
@@ -283,7 +285,8 @@ OVERLAY_MODULES=(
     "$OVERLAY/bin/az_mtproxyl.py" "$OVERLAY/bin/az_mt_telemt.py" "$OVERLAY/bin/az_mt_store.py"
     "$OVERLAY/bin/az_mt_delivery.py" "$OVERLAY/bin/az_mt_users.py" "$OVERLAY/bin/az_mt_policy.py"
     "$OVERLAY/bin/az_mt_docker.py" "$OVERLAY/bin/az_mt_selfmask.py" "$OVERLAY/bin/az_mt_status.py"
-    "$OVERLAY/bin/az_registry_store.py" "$OVERLAY/bin/az_registry_inventory.py" "$OVERLAY/bin/az_connections.py" "$OVERLAY/bin/az_registry_cards.py"
+    "$OVERLAY/bin/az_calls_assets.py" "$OVERLAY/bin/az_calls_linux.py" "$OVERLAY/bin/az_calls.py"
+    "$OVERLAY/bin/az_registry_store.py" "$OVERLAY/bin/az_registry_inventory.py" "$OVERLAY/bin/az_connections.py" "$OVERLAY/bin/az_guide.py" "$OVERLAY/bin/az_registry_cards.py"
     "$OVERLAY/bin/az_registry_devices.py" "$OVERLAY/bin/az_registry_delete.py" "$OVERLAY/bin/az_registry_traffic.py" "$OVERLAY/bin/az_registry_page.py"
     "$OVERLAY/bin/az_templates.py" "$OVERLAY/bin/az_template_issue.py" "$OVERLAY/bin/az_template_menu.py"
     "$OVERLAY/bin/awg_stats_wg.py" "$OVERLAY/bin/awg_stats_ovpn.py" "$OVERLAY/bin/awg_stats_vless.py" "$OVERLAY/bin/awg_stats_views.py"

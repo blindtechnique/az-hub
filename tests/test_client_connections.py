@@ -117,6 +117,84 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             delivery.assert_called_once_with(43, "options", self.key, "", "")
         self.assertFalse(self.calls)
 
+    async def test_description_view_edit_and_page_checkbox(self):
+        import az_bot_delivery
+        acl = self.root / "opt/antizapret-awg/bot.env"
+        acl.parent.mkdir(parents=True, exist_ok=True)
+        acl.write_text("AWG_BOT_ADMINS=42,43\n")
+        acl.chmod(0o600)
+        before = self.conf.read_bytes(), self.vless.read_bytes()
+
+        def exchange(path, req, timeout):
+            self.assertEqual(path, bot.registry_reader.DELIVERY_SOCKET)
+            return az_bot_delivery.respond(self.root, json.dumps(req).encode())
+
+        async def enter(value):
+            actor = SimpleNamespace(id=43, type="private")
+            msg = SimpleNamespace(chat=actor, from_user=actor, text=value, answer=AsyncMock())
+            await bot.hub_input(msg, self.state)
+            args = msg.answer.await_args
+            return {b.text: b.callback_data for row in args.kwargs["reply_markup"].inline_keyboard for b in row}
+
+        self.enterContext(patch.object(bot.registry_reader, "exchange", side_effect=exchange))
+        extra = (await self.click(self.card))["⚙️ Дополнительно"]
+        more = await self.click(extra)
+        self.assertFalse(any("на странице" in label for label in more))
+        note = more["📝 Описание"]
+        self.assertFalse(await self.click(note, private=False))
+        self.assertFalse(await self.click(note, uid=45))
+        panel = await self.click(note)
+        self.assertEqual(set(panel), {"➕ Добавить описание", BACK})
+        self.assertEqual(panel[BACK], extra)
+        self.assertNotIn("hub_edit", self.data)
+        self.assertEqual((await self.click(panel["➕ Добавить описание"]))[BACK], note)
+        self.assertEqual((await enter("я" * 401))[BACK], note)
+        self.assertNotIn("hub_pending", self.data)
+        self.assertEqual(self.data.get("hub_edit"), self.key)
+        preview = await enter("<alex> & телефон\nвторая строка")
+        panel = await self.click(preview[APPLY])
+        self.assertIn("&lt;alex&gt; &amp; телефон\nвторая строка", self.text)
+        self.assertIn("только администраторам", self.text)
+        self.assertNotIn("hub_edit", self.data)
+        off, on = ("☐ Показывать описание на странице", "☑ Показывать описание на странице")
+        preview = await self.click(panel[off])
+        self.assertIn("все, у кого есть ссылка", self.text)
+        self.assertEqual(preview[BACK], note)
+        panel = await self.click(preview[BACK])
+        await self.click(preview[APPLY])
+        self.assertFalse(self.read("show", self.key)["public"])
+        panel = await self.click((await self.click(panel[off]))[APPLY])
+        self.assertIn("Видно на странице", self.text)
+        self.assertTrue(self.read("show", self.key)["public"])
+        panel = await self.click((await self.click(panel[on]))[APPLY])
+        self.assertIn("&lt;alex&gt;", self.text)
+        self.assertFalse(self.read("show", self.key)["public"])
+        panel = await self.click((await self.click(panel[off]))[APPLY])
+        await self.click(panel["✏️ Изменить описание"])
+        self.assertIn("подтвердить заново", self.text)
+        panel = await self.click((await enter("другая заметка"))[APPLY])
+        self.assertIn(off, panel)
+        self.assertIn("другая заметка", self.text)
+        await self.click(panel["✏️ Изменить описание"])
+        panel = await self.click((await enter("-"))[APPLY])
+        self.assertEqual(set(panel), {"➕ Добавить описание", BACK})
+        self.assertFalse(self.read("show", self.key)["description"])
+        self.assertEqual((self.conf.read_bytes(), self.vless.read_bytes()), before)
+
+    def test_description_visibility_requires_a_page_but_hiding_stays_available(self):
+        from client_card import description_panel
+        card = dict(id="a"*48, name="alice", description="private", profiles=[dict(service="vpn")],
+                    missing=0, public=False)
+        def actions():
+            return [cb for row in description_panel(card)[1] for _, cb in row]
+        self.assertEqual(actions(), ["hub:edit:" + card["id"] + ":text", "hub:card:" + card["id"]])
+        card["shared"] = True
+        self.assertIn("hub:publish:" + card["id"], actions())
+        card["missing"] = 1
+        self.assertNotIn("hub:publish:" + card["id"], actions())
+        card["public"] = True
+        self.assertIn("hub:hide:" + card["id"], actions())
+
     async def test_file_navigation_keeps_give_or_profiles_and_single_app_editor(self):
         user = dict(expires=0, page_policy=(["happ"], False), file_transports=["tcp"])
         def vl_read(op, *args):

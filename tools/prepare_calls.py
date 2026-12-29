@@ -1,0 +1,125 @@
+"""Assemble the optional offline pack from reviewed build outputs, never from a running host."""
+import argparse
+import hashlib
+import inspect
+from pathlib import Path
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "overlay/bin"))
+import az_calls_assets as assets
+
+INPUTS = {
+    "wg": ".cache/stage23/az/engine", "wg-vpn": ".cache/stage23/vpn/engine",
+    "amneziawg-go": ".cache/stage23/stage21/amneziawg-go", "xray": ".cache/stage21/xray",
+    "ovpn-14.ko": ".cache/stage24/sdd/ovpn.ko", "ovpn-13.ko": ".cache/stage24/inf/ovpn.ko",
+    "LICENSE.awg": ".cache/stage21/LICENSE.awg", "LICENSE.xray": ".cache/stage21/LICENSE.xray",
+    "NOTICES.txt": "stage19/NOTICES.txt", "awg2.py": "stage21/awg2.py",
+}
+
+
+def controller(lab, vpn):
+    raw = (lab / "stage20/calls.py").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != "3f5393cdf98427e6f476ba816a76de2b50d8d839d641e35eaa2e40d59d7494fc":
+        raise ValueError("Изменился исходный обработчик WireGuard")
+    code = raw.decode().replace('ROOT=Path("/opt/az-hub-calls")', f'ROOT=Path("/{assets.PACK}")')
+    code = code.replace('ROOT/"engine"', 'ROOT/"wg"').replace('ROOT/"calls.py"', 'ROOT/"wg.py"')
+    code = code.replace("az-hub-calls", "az-hub-whatsapp-wg")
+    # Embed the same systemd probe used by the bot and CLI. The isolated WG
+    # services must still work when the management tools are being upgraded.
+    probe = 'active("antizapret-update.service")'
+    if code.count(probe) != 3:
+        raise ValueError("Изменились проверки обновления списков в обработчике WG")
+    code = code.replace(probe, "list_update_busy(cmd)")
+    helpers = (inspect.getsource(assets.list_update_busy), inspect.getsource(assets.wait_for_lists))
+    code = code.replace("def base_check():", "\n".join((*helpers, "def base_check():")))
+    old_wait = ("    for i in range(25):\n        if list_update_busy(cmd):\n"
+                "            time.sleep(2)\n        else:break")
+    if code.count(old_wait) != 1:
+        raise ValueError("Изменилось ожидание списков в обработчике WG")
+    code = code.replace(old_wait, "    wait_for_lists(cmd,notify,time)")
+    # Recheck under the peer locks after reading both ipsets, before touching WG.
+    code = code.replace("state,cfg,peers,pub,ranges=precheck()",
+                        'state,cfg,peers,pub,ranges=precheck()\n        need(not list_update_busy(cmd),"update pending")')
+    code = code.replace('need("dev ens3" in cmd("ip","-4","route","show","default"),"uplink")',
+                        'uplinks=re.findall(r"\\bdev (\\S+)",cmd("ip","-4","route","show","default"))\n'
+                        '    need(len(uplinks)==1,"uplink")')
+    code = code.replace('"-o ens3" in r', '("-o "+uplinks[0]+" ") in r')
+    # Stock releases differ in MTU and in how they forward the secondary port.
+    # Preserve the live MTU on the temporary TUN, without editing the saved profile.
+    code = code.replace('link["mtu"]==1420', '1280<=link["mtu"]<=1420')
+    code = code.replace('dict(index=link["ifindex"],conf=', 'dict(index=link["ifindex"],mtu=link["mtu"],conf=')
+    code = code.replace('D,"mtu","1420","up"', 'D,"mtu",str(state["mtu"]),"up"')
+    code = code.replace('"--dport 52443" in r and "-j REDIRECT" in r and "--to-ports 51443" in r',
+                        '"--dport 52443 " in r and ("-j REDIRECT --to-ports 51443" in r or '
+                        '("-i "+uplinks[0]+" " in r and r.endswith("-j DNAT --to-destination :51443")))')
+    # The manager holds the same shared lock across the systemd start. Writers
+    # (upgrades, restore) still require exclusive access. Peer locks stay exclusive.
+    code = code.replace("def lock(path,blocking=False):", "def lock(path,blocking=False,shared=False):")
+    code = code.replace("fd,fcntl.LOCK_EX|", "fd,(fcntl.LOCK_SH if shared else fcntl.LOCK_EX)|")
+    code = code.replace('lock(Path("/run/"+name+".lock"))',
+                        'lock(Path("/run/"+name+".lock"),shared=name=="az-hub-components")')
+    if vpn:
+        for old, new in (('ROOT/"wg"', 'ROOT/"wg-vpn"'), ('ROOT/"wg.py"', 'ROOT/"wg-vpn.py"'),
+                         ("az-hub-whatsapp-wg", "az-hub-whatsapp-wg-vpn"),
+                         ("wireguard/antizapret.", "wireguard/vpn."), ("wg-quick@antizapret", "wg-quick@vpn"),
+                         ('"antizapret","azwa20old"', '"vpn","vpnwa21old"'), ("10.29.8.", "10.28.8."),
+                         ("52443", "52080"), ("51443", "51080")):
+            if old not in code:
+                raise ValueError(old)
+            code = code.replace(old, new)
+    compile(code, "wg.py", "exec")
+    return code.encode()
+
+
+def launcher():
+    # Runs as Xray's DynamicUser. A changed upstream always takes precedence.
+    return f"""import hashlib
+import os
+from pathlib import Path
+import sys
+
+original = Path("/opt/antizapret-vless/current/xray")
+alternate = Path("/{assets.PACK}/xray")
+binary = original
+try:
+    if (hashlib.sha256(original.read_bytes()).hexdigest() == "{assets.XRAY}" and
+            hashlib.sha256(alternate.read_bytes()).hexdigest() == "{assets.HASHES["xray"]}"):
+        binary = alternate
+except OSError:
+    pass
+os.execv(binary, [str(binary), *sys.argv[1:]])
+""".encode()
+
+
+def prepare(lab, target):
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp) / "pack"
+        stage.mkdir()
+        for name, origin in INPUTS.items():
+            (stage / name).write_bytes((lab / origin).read_bytes())
+        for vpn, name in enumerate(("wg.py", "wg-vpn.py")):
+            (stage / name).write_bytes(controller(lab, vpn))
+        (stage / "xray_start.py").write_bytes(launcher())
+        wide = lab / ".cache/udp21"
+        if wide.is_dir():
+            (stage / "udp21").mkdir()
+            for name in assets.UDP21_HASHES:
+                (stage / "udp21" / name).write_bytes((wide / name).read_bytes())
+        assets.verify(stage, trusted=False, bundle=True)
+        if target.exists():
+            assets.refresh_wg(target, stage, trusted=False, bundle=True)
+            if wide.is_dir() and not (target / "udp21").exists():
+                (stage / "udp21").rename(target / "udp21")
+        else:
+            stage.rename(target)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build_dir", type=Path)
+    parser.add_argument("--out", type=Path, default=REPO / "calls-linux-amd64")
+    args = parser.parse_args()
+    prepare(args.build_dir, args.out)
+    print("Пакет звонков проверен и готов к установке.")

@@ -110,6 +110,9 @@ assert callable(az_dns_guard.refresh)
 assert az_warp.base is az_base_update and callable(az_list_guard.refresh)
 import az_bot_components, az_mtproxyl
 assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
+import az_calls, az_calls_assets, az_calls_linux
+assert az_calls.linux is az_bot_components.az_calls_linux is az_calls_linux
+assert callable(az_calls.console) and callable(az_calls_assets.stage)
 import az_mt_users
 assert callable(az_mt_users.console)
 assert az_bot_delivery.az_router.VENDORS
@@ -142,7 +145,7 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         self.assertIn(self.dest / "az_bot_files.py", deployed)
         for script in ("az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py", "az_bot_hwid.py"):
             self.assertIn(self.dest / script, deployed)
-        for script in ("quick_keyboard.py", "client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_hwid.py", "mt_card.py"):
+        for script in ("quick_keyboard.py", "client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_guide.py", "client_hwid.py", "mt_card.py"):
             self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
         self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()
@@ -179,7 +182,7 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             self.assertIn(Path("bot/mt_card.py"), frontend)
             self.assertIn(Path("bot/quick_keyboard.py"), frontend)
             self.assertIn(Path("bot/client_connections.py"), frontend)
-            for name in ("az_connections.py", "az_console_connections.py"):
+            for name in ("az_connections.py", "az_guide.py", "az_console_connections.py"):
                 self.assertIn(self.dest / name, targets)
                 self.assertNotIn(name, {path.name for path in frontend})
             for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",

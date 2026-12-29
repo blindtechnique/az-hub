@@ -115,6 +115,7 @@ run "AZ Hub: MTProxyL в Docker и темы Selfmask" "$PY" tests/test_mt_extern
 run "AZ Hub: MTProxyL в карточке Telegram" "$PY" tests/test_mt_bot_card.py
 run "AZ Hub: MTProxyL в консоли" "$PY" tests/test_mt_cli_card.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
+run "AZ Hub · звонки WhatsApp и сохранение DCO" "$PY" tests/test_whatsapp.py
 run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
 run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py

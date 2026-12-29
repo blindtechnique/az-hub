@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "overlay/bin"))
 import az_clients as hub
+import az_guide
 import az_share as share
 
 
@@ -450,6 +451,7 @@ class Grants(unittest.TestCase):
             self.assertEqual(len(opts["visible"]), len(page["bundles"]))
             vl, = [b for b in page["bundles"] if "choices" in b]
             self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]},{other})
+            self.assertEqual({o["mode"] for o in page["guide"] if o["proto"] == "vless"}, {other})
             self.apply("access", "mode-"+mode+"-on")
             m.project_access(c,self.root/hub.STORE)
             save()
@@ -479,6 +481,46 @@ class Grants(unittest.TestCase):
             self.assertEqual(digest, hub.fingerprint(scope))
             self.assertEqual(content, pages[scope])
 
+    def test_advice_only_names_effective_representations_and_their_exact_modes(self):
+        private = "a"*64
+        bundle = dict(combined=[["happ", "all", "both", "https://example.org/"+private, []]],
+                      amneziaKeys=[["tls", "az", private]])
+        allowed = az_guide.page([bundle, dict(format="keenetic", mode="vpn", file=private)], [])
+        self.assertEqual({(o["app"], o["mode"]) for o in allowed},
+                         {("happ", "az"), ("happ", "vpn"), ("incy", "az"), ("incy", "vpn"),
+                          ("amnezia", "az")})
+        self.assertNotIn(private, str(allowed))
+        self.assertNotIn("https:", str(allowed))
+        self.assertEqual({o["app"] for o in az_guide.page([dict(bundle, hwid=True)], [])}, {"happ"})
+        key_only = dict(amneziaKeys=bundle["amneziaKeys"])
+        single, = az_guide.page([key_only], [])
+        self.assertEqual((single["app"], single["mode"], single["kind"]), ("amnezia", "az", "tls"))
+        only = dict(format="awg", version="3.1", incyOnly=True, mode="az")
+        self.assertFalse(az_guide.page([only], []))
+        mixed = az_guide.page([only, bundle], [(0, "az"), (1, "vpn")])
+        self.assertEqual({(o["proto"], o["mode"]) for o in mixed if o["app"] == "unified"},
+                         {("awg31", "az"), ("vless", "vpn")})
+
+    def test_help_and_admin_preview_close_without_losing_the_grant(self):
+        import az_console_delivery
+        token = self.issue("card")
+        original = self.page(token)
+        path = self.root / hub.STORE
+        groups = hub.load(path)
+        for field, rule, cause in (("access", dict(until=0, paused=True), "приостановлен"),
+                                   ("access", dict(until=1, paused=False), "истёк"),
+                                   ("budget", dict(limit=1024, used=1024, marks={}, vless={}), "квота")):
+            with self.subTest(cause=cause):
+                hub.save(path, {**groups, self.id: dict(groups[self.id], **{field: rule})})
+                current = self.call("options")
+                self.assertIn(cause, current["blocked_reason"])
+                self.assertIn(cause, az_console_delivery.page_summary(current))
+                self.assertFalse(current["summary"])
+                with self.assertRaises(ValueError):
+                    self.get(token)
+        hub.save(path, groups)
+        self.assertEqual(self.page(token), original)
+
     def test_wg_sibling_is_never_an_incy_profile(self):
         ref = self.call("show")["profiles"][0]["ref"]
         with self.assertRaises(ValueError):
@@ -494,6 +536,8 @@ class Grants(unittest.TestCase):
         awg, = page["bundles"]
         self.assertEqual(awg["format"], "am")
         self.assertTrue(awg["incyOnly"])
+        suggestion, = page["guide"]
+        self.assertEqual((suggestion["app"], suggestion["proto"], suggestion["mode"]), ("unified", "awg15", "az"))
         self.assertFalse(awg.get("qr"))
         self.assertFalse(awg.get("file") or awg.get("routers") or awg.get("amnezia"))
         for key in first.values():
@@ -506,6 +550,7 @@ class Grants(unittest.TestCase):
         self.assertIsNone(self.get(first["am"]))
         self.assertIsNone(self.get(page["incy"]))
         self.assertNotIn("incy", self.page(token))
+        self.assertEqual([o["app"] for o in self.page(token)["guide"]], ["wg"])
 
     def test_keep_url_with_explicit_grant_and_revoke_excluded_files(self):
         self.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", self.raw)

@@ -19,7 +19,7 @@ TRANSFER = ".state-transfer-v1"
 # An older updater reads the target lists via az_install_manifest.checkout_paths.
 # The standalone page needs only the registry. Install dependencies before entry points.
 REGISTRY_MODULES = (
-    "az_connections.py", "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
+    "az_connections.py", "az_guide.py", "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
     "az_registry_devices.py", "az_registry_delete.py", "az_registry_traffic.py", "az_registry_page.py",
     "az_templates.py", "az_template_issue.py", "az_template_menu.py",
 )
@@ -30,6 +30,7 @@ DOCTOR_MODULES = (
     "awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
 )
 BASE_UPDATE_MODULES = ("az_list_guard.py", "az_dns_guard.py", "az_base_update.py", "az_warp.py")
+CALL_MODULES = ("az_calls_assets.py", "az_calls_linux.py", "az_calls.py")
 MT_DELIVERY_MODULES = (
     "az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
     "az_mt_docker.py",
@@ -333,7 +334,7 @@ def _state_consumers(directory: Path, base: Path) -> list[Path]:
     if (base / "az_console_card.py").is_file():
         required.append("az_console_connections.py")
     if proxy:
-        required.extend(("az_approval.py", "az_audit.py", *MTPROXYL_MODULES))
+        required.extend(("az_approval.py", "az_audit.py", *MTPROXYL_MODULES, *CALL_MODULES))
     elif (base / "az_share.py").is_file():
         required.extend(MT_DELIVERY_MODULES)
     if (base / "awg_stats.py").is_file():

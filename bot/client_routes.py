@@ -34,7 +34,7 @@ def requires_manager(data: str) -> bool:
 
 def late_navigation(data: str) -> bool:
     # Only reopen read-only views. Never replay a confirmation, export or change.
-    return (data in {"menu:main", "clients:menu", "component:list", "azcfg:menu", "vl:menu"}
+    return (data in {"menu:main", "clients:menu", "clients:list", "component:list", "azcfg:menu", "vl:menu"}
             or data.startswith(("hub:card:", "hub:protocols:", "hub:stats:", "hub:page:", "azcfg:edit:",
                                 "vl:user:", "vl:download:", "vl:files:", "vl:page:")))
 
@@ -42,6 +42,8 @@ def late_navigation(data: str) -> bool:
 def registry_action(data: str) -> str:
     if data.startswith("hub:"):
         return data[4:]
+    if data == "clients:list":
+        return "page:back"
     if data.startswith(("clients:list:", "legacy:list:")):
         return "page:" + str(legacy_clients.page_number(data))
     return "page:"
@@ -57,6 +59,8 @@ def after_save(saved: dict[str, Any], pending: Sequence[Any]) -> tuple[str, str]
         return ("phone" if arg else "devices"), arg
     if "wg_ref" in saved:
         return "open", saved["wg_ref"][:20]
+    if pending[2] in ("describe", "publish", "hide"):
+        return "edit", ""
     if pending[2] == "access" and pending[4].startswith("mode-"):
         return "modes", ""
     if pending[2] == "access" and pending[4].startswith("matrix:"):

@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import az_clients as registry
+import az_guide
 import az_incy
 import az_router
 
@@ -509,10 +510,9 @@ def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=N
                     continue
                 result[key] = item
                 if fmt == "vless" and vl_apps is not None:
-                    enabled = {r[0] for field in ("choices", "combined") for r in content.get(field, [])}
-                    labels = [title for app, title in (("happ", "Happ"), ("v2rayng", "v2rayNG"),
-                              ("singbox", "sing-box")) if app in enabled]
-                    if (content.get("amneziaFiles") or content.get("amneziaKeys")) and not row.get("hwid"):
+                    enabled = {o["app"] for o in az_guide.vless(dict(content, hwid=row.get("hwid")), 0)}
+                    labels = [title for app, title in az_guide.JSON_APPS.items() if app in enabled]
+                    if "amnezia" in enabled:
                         labels.append("AmneziaVPN")
                     vl_apps[key] = labels
                 if fmt == "vless" and snapshot and incy_vless is not None:
@@ -989,6 +989,17 @@ def issue(root, groups, card, op, arg, confirm, issues):
                 available[k], standalone, policies.get(available[k]["ref"])) for k in selected)
             controls = card_page.menus(available, devices, selected, old, narrower, standalone,
                                        approved, group.get("router_policy", {}).get("files", True))
+            shared_refs = {i["ref"] for i in old_items if i["fmt"] == "vless"}
+            if registry.closed(group):
+                access = group.get("access", {})
+                if access.get("paused"):
+                    details["blocked_reason"] = "Доступ приостановлен администратором."
+                elif access.get("until") and access["until"] <= time.time():
+                    details["blocked_reason"] = "Общий срок доступа истёк."
+                else:
+                    details["blocked_reason"] = "Общая квота исчерпана."
+            elif any(r.get("hwid") and r["ref"] in shared_refs for r in card["profiles"]):
+                details["delivery_note"] = "Для VLESS с привязкой устройства доступен только Happ."
             return dict(options={k:v["label"] for k,v in available.items()}, shared=bool(old), **controls,
                         device_options=sorted(devices.intersection(available)),
                         client=card["name"], retain_grants=True, sync_apps=sync, enable_incy=enable, **details,
@@ -1150,7 +1161,7 @@ def downloads(item, standalone, rule=None):
     apps = delivery_apps(item, standalone, rule)
     keys = {registry.fingerprint("amnezia", key): (preset, True) for key,(preset,_) in files.items()
             if "amnezia" in apps}
-    if apps.intersection({"wg", "awg"}):
+    if az_guide.permits_conf(apps):
         keys.update(files)
         keys.update(routers)
         if item["fmt"] == "wg" and item["mode"] == "az":
@@ -1222,6 +1233,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
             # A partial 200 would make the client remove profiles during a reboot.
             return "retry", b""
         incy = az_incy.Subscription()
+        admitted = []
         if inventory is None:
             inventory = registry.inspect(root, with_peer_keys=landing)
         current = {r["ref"]:dict(r, service=registry.service(r)) for r in inventory["records"]
@@ -1315,6 +1327,8 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 else:
                     bundle = dict(expires=expiry, file=item["file"], format=fmt, mode=mode,
                                   variants={k:v["token"] for k,v in item.get("variants",{}).items()})
+                    if fmt == "awg" and row.get("version") in ("2.0", "3.1"):
+                        bundle["version"] = row["version"]
                     if router_enabled and (fmt == "ovpn" or (fmt in WG_FORMATS and item["file"] in downloads(item, standalone, rule))):
                         routers = router_tokens(item, row, root, content)
                         if routers:
@@ -1363,7 +1377,8 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                     bundle["expires"] = min(bundle.get("expires") or end, end)
                 bundles.append(bundle)
                 names.append(row["name"])
-                incy.add(snapshot, row, bundle, mode, content, allow_awg=allow_incy)
+                if incy.add(snapshot, row, bundle, mode, content, allow_awg=allow_incy):
+                    admitted.append((len(bundles) - 1, mode))
             except ERRORS:
                 continue
         proxy = None
@@ -1391,6 +1406,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
             if incy and incy.awg:
                 page["incy"] = az_incy.token(grant)
                 page["incyVless"] = bool(incy.vless)
+            page["guide"] = az_guide.page(bundles, admitted if "incy" in page else [])
             if group["public"]:
                 page["description"] = group["description"]
             return "", json.dumps(page).encode()

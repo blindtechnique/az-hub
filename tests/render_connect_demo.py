@@ -83,7 +83,8 @@ fixture = r"""
  const versions=catalogue?(az?['3.1','2.0','1.5']:[]):grants.size?['3.1']:[]
  for(const [i,version] of versions.entries()){
      const prefix=base+'awg-'+version
-     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',mode:'az'}
+     const bundle={label:'AmneziaWG '+version+' · AntiZapret',format:version==='1.5'?'am':'awg',mode:'az',
+       incyGranted:grants.has('incy')}
      bundles.push(bundle)
      if(!grants.has('awg')&&!grants.has('amnezia')){
        bundle.incyOnly=true

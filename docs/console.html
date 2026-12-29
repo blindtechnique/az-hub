@@ -277,16 +277,16 @@ function access(){
     ['Убрать общий срок',()=>set(0,account.paused)],[pause,()=>set(account.days,!account.paused)]
   ],()=>card(6));
 }
-function enterValue(title,previous,validate,apply){
+function enterValue(title,previous,validate,apply,{limit=20,numeric=true}={}){
   info(title,'',previous);
   const form=document.createElement('form'),input=document.createElement('input'),ok=document.createElement('button');
-  input.maxLength=20;input.autocomplete='off';input.setAttribute('aria-label',title);
+  input.maxLength=limit;input.autocomplete='off';input.setAttribute('aria-label',title);
   input.oninput=()=>input.setCustomValidity('');
   ok.textContent='Enter ↵';
   form.append(input,ok);
   form.onsubmit=e=>{
     e.preventDefault();
-    const text=input.value.trim().replace(',','.');
+    const text=numeric?input.value.trim().replace(',','.'):input.value.trim();
     if(!text)previous();
     else if(validate(text))apply(text);
     else{input.setCustomValidity('Проверьте значение.');input.reportValidity()}
@@ -651,25 +651,41 @@ function deleteClient(){
     ['Сохранить прокси',()=>plan(false)],['Удалить вместе с MTProxyL',()=>plan(true)]
   ],previous,0,'Отмена');
 }
+function descriptionMenu(){
+  const {description,notePublic}=account;
+  const hint=description?description+'\n'+(notePublic?'Видно на странице подключения.':'Видно только администраторам.'):'Описания пока нет.';
+  const rows=[[description?'Изменить описание':'Добавить описание',()=>enterValue(
+    'Описание до 400 символов · минус для удаления, Enter для отмены',descriptionMenu,()=>true,value=>{
+      const next=value==='-'?'':value;
+      confirmPlan('Anna',['Новое описание · '+(next||'без описания'),'Оно будет видно только администраторам.'],()=>{
+        account.description=next;account.notePublic=false;descriptionMenu();
+      },descriptionMenu);
+    },{limit:400,numeric:false})]];
+  if(description)rows.push([(notePublic?'☑':'☐')+' Показывать описание на странице',()=>confirmPlan(
+    notePublic?'Скрыть описание?':'Опубликовать описание?',[description,notePublic?
+      'Описание останется видно только администраторам.':'Текст увидят все, у кого есть ссылка на общую страницу или страницу VLESS этого клиента.'],
+    ()=>{account.notePublic=!notePublic;descriptionMenu()},descriptionMenu)]);
+  show('Описание · Anna',hint,rows,additional);
+}
+function additional(){
+  show('Дополнительно · Anna','',[
+    ['Описание',descriptionMenu],['Объединить'],['Отделить профиль'],['Удалить клиента',deleteClient]
+  ],()=>card(11),1,'К карточке');
+}
 function card(index=1,note=''){
   const disabled=Object.keys(account.access).filter(id=>!account.access[id]).map(id=>offers[id].replace('Anna · ',''));
   const limit=account.slow&&exhausted()?String(account.speed).split('/').map(n=>Math.min(+n||account.slow,account.slow)).join('/'):account.speed;
   const lines=[status()+(online()?'   ● Онлайн':'   ○ Офлайн'),'Срок   '+expiry(),'Квота   '+quota()];
   if(disabled.length)lines.push('Отключено   '+disabled.join(', '));
-  lines.push('Скорость   '+speed(limit),'Описание   Анна · ноутбук и роутер',traffic,'IP   '+address());
+  lines.push('Скорость   '+speed(limit));
+  if(account.description)lines.push('Описание   '+(account.description.length>56?account.description.slice(0,55)+'…':account.description));
+  lines.push(traffic,'IP   '+address());
   if(note)lines.push(note);
   show('Anna',lines.join('\n'),[
     ['Подключения',modes],['Приложения',applications],['Выдать доступ',issue],
     ['Профили и файлы · '+profileIds().length,profiles],['Устройства · 2',devices],
     ['Доступ и срок',access],['Статистика',()=>profiles(true)],['Общая квота',budget],['Скорость',rates],
-    ['MTProxyL',proxyCard],['Дополнительно',()=>show('Дополнительно · Anna','Анна · ноутбук и роутер',[
-      ['Описание'],['Объединить'],['Отделить профиль'],
-      [account.notePublic?'Скрыть на странице':'Показать на странице',()=>confirmPlan(
-        account.notePublic?'Скрыть на странице':'Показать на странице',
-        ['Анна · ноутбук и роутер',account.notePublic?'Описание останется видно только администраторам.':'Описание увидят на общей странице и отдельных страницах VLESS этой карточки.'],
-        ()=>{account.notePublic=!account.notePublic;card(11,'Изменения сохранены.')},()=>card(11))],
-      ['Удалить клиента',deleteClient]
-    ],()=>card(11),1,'К карточке')],['Обновить',()=>card(12)]
+    ['MTProxyL',proxyCard],['Дополнительно',additional],['Обновить',()=>card(12)]
   ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{
@@ -680,7 +696,7 @@ document.addEventListener('keydown',e=>{
     digits='';
     select(k==='Home'?0:k==='End'?actions.length-1:active+(k==='ArrowDown'?1:-1));
     $('items').children[active].focus();
-  }else if(k==='Enter'||k==='ArrowRight'){
+  }else if(k==='Enter'||k==='ArrowRight'||(k===' '&&/^[☑☐]/.test(actions[active][0]))){
     if(!digits||digits===String(+digits)&&+digits<actions.length)actions[active][1]?.();
     else{digits='';select(actions.length-1)}
   }else if(k==='ArrowLeft'||k==='Escape'||k==='q')back();
@@ -694,6 +710,7 @@ document.addEventListener('keydown',e=>{
 function reset(){
   selfmaskOn=false;
   account={base:createDemoBase(),quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
+    description:'Анна · ноутбук и роутер',notePublic:false,
     access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
     proxy:false,proxyPaused:false,proxyPolicy:false,
     enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,awgApps:['amnezia'],issued:['amnezia'],apps:['happ']};

@@ -77,10 +77,13 @@ form.row input{min-width:0;width:46%;border-radius:8px;font:inherit;padding:6px;
 .reply-panel .row button:hover{background:#42647b}
 #keyboardStatus{font-size:13px;color:#b1edda}
 #keyboardStatus:not(:empty){padding:6px 0}
-#findClient{display:flex;gap:6px;margin-top:8px}
-#findClient input{min-width:0;flex:1;background:#1c3446;color:#fff;border:1px solid #668398;border-radius:9px;font:inherit;padding:9px}
+#findClient,#editNote{display:flex;gap:6px;margin-top:8px}
+#editNote{flex-direction:column}
+#findClient input,#editNote textarea{min-width:0;flex:1;background:#1c3446;color:#fff;border:1px solid #668398;border-radius:9px;font:inherit;padding:9px}
+#editNote textarea{min-height:84px;resize:vertical}
+article blockquote{margin:0;padding:6px 10px;border-left:3px solid #99f5dc;background:#142939;white-space:pre-wrap}
 #findClient input::placeholder{color:#bfd2e1}
-#findClient button{min-height:44px;background:#99f5dc;color:#132a29;border-radius:9px;padding:7px 12px}
+#findClient button,#editNote button{min-height:44px;background:#99f5dc;color:#132a29;border-radius:9px;padding:7px 12px}
 @media(max-width:720px){.related{margin-bottom:4px}#sampleNote{margin:4px 0 12px}}
 </style>
 </head>
@@ -127,10 +130,16 @@ let appDraft,routerDraft;
 const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
   routers:true,linked:false,awg:true,awgApps:['amnezia'],issued:['amnezia'],revoked:false,serial:1,period:0,critical:true,
   portal:true,intake:false,access:'legacy',proxy:false,proxyPolicy:false,proxyPaused:false,
-  keyboard:{owner:false,anna:false},base:createDemoBase(),
+  keyboard:{owner:false,anna:false},base:createDemoBase(),assistant:{recent:{}},
+  description:'Анна · телефон и ноутбук',notePublic:false,
   requests:[],tickets:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
 let state=initial();
+function noteHTML(value){
+  const span=document.createElement('span');
+  span.textContent=value;
+  return span.innerHTML;
+}
 function setupKeyboard(personal){
   const key=personal?'anna':'owner';
   const keys=document.querySelector('#shortcuts'),toggle=document.querySelector('#keyboard');
@@ -449,6 +458,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       if(!state.az||!state.vpn||!state.awg)text+='\n⏸ Выключено · '+[!state.awg&&awgLabel,!state.az&&'VLESS · AZ',!state.vpn&&'VLESS · VPN'].filter(Boolean).join(', ');
       text+='\n'+quota();
       text+=(state.speed?'\n🚦 '+speed():'')+(online()?'\n🟢 Онлайн':'\n⚪ Офлайн');
+      if(state.description)text+='\n\n'+noteHTML(state.description)+'\n<i>'+(state.notePublic?'Видно на странице подключения':'Только для администратора')+'</i>';
       text+='\n\n'+traffic+'\n\n🌐 <b>Последний IP</b>\n<code>192.0.2.24</code>\nМосква · 15 мин назад';
       row(go('🔌 Подключения','modes'));
       row(go('📱 Приложения','apps'),go('🔗 Выдать доступ','give'));
@@ -460,7 +470,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       row(go('🔄 Обновить','home'),go('⬅️ К списку','list'));
       break;
     case 'list':{
-      const found='anna анна'.includes(query.toLowerCase());
+      const found=('anna '+state.description).toLowerCase().includes(query.toLowerCase());
       text='👥 <b>Клиенты</b> · '+Number(found)+(query?'\nРезультаты поиска':'');
       row(button('➕ Создать'),go('🔍 Найти','search'));
       if(found)row(go((online()?'🟢 ':'')+'Anna','home'));
@@ -601,7 +611,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       row(state.hwidReset?option('✅ Сброс HWID · разрешён','hwidReset','telegram'):go('⬜ Сброс HWID · запрещён','allowReset'));
       row(button('Отвязать аккаунт'));back();break;
     case 'follow':{
-      text=telegramID+'\n\n<b>Доступ по карточке</b>';
+      text=telegramID+'\n\n<b>Что получит клиент</b>';
       if(state.access==='legacy')text+='\nСейчас в /my · страница';
       for(const label of clientFiles(true))text+='\nФайл · '+label;
       text+='\n'+(state.revoked?'Для выдачи приложений создайте страницу подключения.':
@@ -643,12 +653,86 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     case 'myCard':
       text='👤 <b>Anna</b>\n\n'+status()+'\n📅 '+duration()+'\n'+quota()+'\n🚦 '+speed()+'\n📱 Устройства · '+state.devices.size+'\n\n'+traffic;
       row(go('🔌 Протоколы','myProfiles'),go('📱 Устройства','myDevices'));
+      row(go('🧭 Помочь подключиться','myGuide'));
       if(hasPage&&pageInMenu())row(button('🔗 Страница подключения',showLink));
       if(follows()&&clientFiles().length)row(go('📥 Скачать конфиги','myFiles'));
       if(follows()&&proxyEnabled())row(go('✈️ Прокси для Telegram','myProxy'));
       row(go('📝 Заявки','myRequests'));
       row(go('💬 Написать администратору','myHelp'));
       row(go('🔄 Обновить','myCard'),go('👤 Мой доступ','mine'));break;
+    case 'myGuide':
+    case 'myNetwork':
+    case 'mySuggestion':{
+      const choice=state.assistant;
+      text='🧭 <b>Помочь подключиться</b> · Anna\n\n';
+      const methods=[];
+      function add(mode,profile,app,file=false){
+        if(!methods.some(m=>m.mode===mode&&m.profile===profile&&m.app===app))methods.push({mode,profile,app,file});
+      }
+      if(hasPage&&pageInMenu()){
+        if(awg)for(const id of published)add('az',profileNames[0],awgApps[id]);
+        for(const m of shared)for(const id of state.apps){
+          if(id==='files'||(m==='vpn'&&id==='singbox'))continue;
+          add(m,'VLESS',id==='happ'?'Happ':vlApps[id]);
+          if(id==='happ')add(m,'VLESS','INCY');
+        }
+      }
+      if(follows())for(const label of clientFiles()){
+        if(label.startsWith(awgLabel))add('az',profileNames[0],'AmneziaWG',true);
+        else add(label.includes(modes.vpn)?'vpn':'az','VLESS',label.split(' · ')[2],true);
+      }
+      const pick=(key,value,next)=>button(value,()=>{choice[key]=value;choice.index=0;render(next)});
+      const compatible=methods.filter(m=>choice.os==='Android'||m.app!=='v2rayNG');
+      const scopes=Object.keys(modes).filter(mode=>compatible.some(m=>m.mode===mode));
+      const accessible=compatible.filter(m=>modes[m.mode]===choice.mode||scopes.length===1);
+      let previous='myCard';
+      if(!methods.length){
+        if(follows()&&proxyEnabled()){
+          text+='Прокси работает только в Telegram.';
+          row(go('✈️ Прокси для Telegram','myProxy'));
+        }else{
+          text+=state.paused?'Доступ приостановлен.':'Нет доступных способов подключения.';
+          row(go('📝 Заявки','myRequests'));
+        }
+      }else if(page==='myGuide'){
+        text+='На чём будете подключаться?';
+        choice.mode='';
+        for(const os of [['Android','iOS'],['Windows','macOS','Linux']])row(...os.map(v=>pick('os',v,'myNetwork')));
+      }else if(!compatible.length){
+        text+='Для этой платформы нет подходящего варианта.';
+        previous='myGuide';
+      }else if(!accessible.length){
+        text+=choice.os+' · Какой трафик направить через VPN?';
+        for(const m of scopes)row(pick('mode',modes[m],'myNetwork'));
+        previous='myGuide';
+      }else if(page==='myNetwork'){
+        text+=choice.os+' · '+modes[accessible[0].mode]+'\n\nКакую сеть используете?';
+        row(...['Wi-Fi','Мобильная сеть'].map(v=>pick('net',v,'mySuggestion')));
+        previous='myGuide';
+        if(scopes.length>1){
+          row(button('⬅️ Назад',()=>{choice.mode='';render('myNetwork')}));
+          previous='';
+        }
+      }else{
+        const key=[choice.os,accessible[0].mode,choice.net].join('/');
+        const priority=m=>Number((m.profile==='VLESS')!==(choice.net==='Мобильная сеть'));
+        accessible.sort((a,b)=>priority(a)-priority(b));
+        const name=m=>m.profile+' · '+m.app;
+        const saved=accessible.findIndex(m=>name(m)===choice.recent[key]);
+        const m=accessible[(Math.max(0,saved)+choice.index)%accessible.length];
+        const known=name(m)===choice.recent[key];
+        text+=choice.os+' · '+modes[m.mode]+' · '+choice.net+'\n\n'+(known?'✅ Ранее получилось\n':'')+'<b>'+name(m)+'</b>\nОставьте DNS и маршруты из профиля.';
+        row(m.file?go('📥 Скачать конфиг','myFiles'):button('🔗 Страница подключения',showLink));
+        if(accessible.length>1)row(button('Попробовать другой вариант',()=>{choice.index++;render(page)}));
+        row(button(known?'Забыть выбор':'Получилось · запомнить',()=>{
+          choice.recent[key]=known?'':name(m);choice.index=0;render(page);
+        }));
+        previous='myNetwork';
+      }
+      row(go('💬 Написать администратору','myHelp'));
+      if(previous)back(previous);
+      break;
+    }
     case 'myFiles':
     case 'myMoreFiles':{
       const files=clientFiles(),start=page==='myFiles'?0:7;
@@ -732,10 +816,6 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     case 'extra':
       text='⚙️ <b>Дополнительно</b> · Anna';
       row(go('📝 Описание','note'));
-      row(button(state.notePublic?'Скрыть на странице':'Показать на странице',()=>confirm(
-        state.notePublic?'Скрыть описание?':'Опубликовать описание?',
-        'Анна · телефон и ноутбук\n'+(state.notePublic?'Описание останется видно только администраторам.':'Описание увидят на общей странице и отдельных страницах VLESS этой карточки.'),
-        ()=>{state.notePublic=!state.notePublic},'home')));
       row(button('Объединить'),button('Отделить профиль'));
       row(go('🗑 Удалить клиента','deleteClient'));
       back();break;
@@ -756,9 +836,39 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       back();break;
     }
     case 'note':
-      text='Введите описание до 400 символов. Минус очищает текст. После изменения публикацию нужно подтвердить заново.';
-      guide.textContent='В демо пример описания «Анна · телефон и ноутбук» можно только просмотреть. Текст не отправляется.';
-      back('extra');break;
+    case 'editNote':{
+      const value=noteHTML(state.description),visible=state.notePublic;
+      text='📝 <b>Описание</b> · Anna\n\n'+(value?'<blockquote>'+value+'</blockquote>'+
+        (visible?'Видно на странице подключения.':'Видно только администраторам.'):'Описания пока нет.');
+      guide.textContent='Текст остаётся в этом демо до сброса или перезагрузки. Используйте вымышленное описание.';
+      if(page==='note'){
+        row(go(value?'✏️ Изменить описание':'➕ Добавить описание','editNote'));
+        if(value)row(button((visible?'☑':'☐')+' Показывать описание на странице',()=>confirm(
+          visible?'Скрыть описание?':'Опубликовать описание?',value+'\n\n'+(visible?
+            'Описание останется видно только администраторам.':'Текст увидят все, у кого есть ссылка на общую страницу или страницу VLESS этого клиента.'),
+          ()=>{state.notePublic=!visible},'note')));
+        back('extra');break;
+      }
+      text+='\n\nВведите описание до 400 символов.'+(value?'\nЧтобы удалить описание, отправьте минус (-).':'')+
+        (visible?'\nПосле изменения публикацию нужно подтвердить заново.':'');
+      back('note');draw(text,rows,announce);
+      const form=document.createElement('form');
+      form.id='editNote';
+      form.innerHTML='<textarea aria-label="Новое описание" maxlength="400" required></textarea><button>Проверить</button>';
+      const field=form.querySelector('textarea');
+      form.onsubmit=event=>{
+        event.preventDefault();
+        const next=field.value.trim();
+        if(!next)return;
+        const description=next==='-'?'':next;
+        confirm('Сохранить описание?',(noteHTML(description)||'Нет описания')+'\n\nНа страницах подключения описание будет скрыто.',
+          ()=>{state.description=description;state.notePublic=false},'note');
+      };
+      field.onkeydown=event=>{if(event.key==='Escape')render('note')};
+      screenEl.querySelector('article').after(form);
+      field.focus();
+      return;
+    }
     case 'speed':
       text='🚦 <b>Скорость</b> · Anna\n\n'+speed()+'\nЛимит общий для устройств и протоколов.'+(state.quota?'\n\nПри исчерпании квоты '+(state.slow?'скорость снизится до '+state.slow+' Мбит/с.':'доступ приостановится.'):'');
       row(...[5,10,20].map(v=>button(v+' Мбит/с',()=>confirm('Изменить скорость?',v+' Мбит/с для всех подключений Анны.',()=>state.speed=v,'speed'))));
