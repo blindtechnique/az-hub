@@ -216,6 +216,10 @@ def calls(root, row, mode, devices):
                     az_calls_linux.running(dev, props, True)
                     if az_calls_linux.UNITS[dev][0] == "ovpn" and not az_calls_linux.dco_ready(saved.get("module", "")):
                         evidence = "настроен, модуль звонков DCO не активен"
+                    elif dev == "vless":
+                        inputs = az_calls_linux.active_vless_transports()
+                        evidence = ("работает · " + ", ".join(inputs) if inputs else
+                                    "настроен, проверьте пакет и входы VLESS в разделе «Звонки WhatsApp»")
                     else:
                         evidence = "работает"
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError):

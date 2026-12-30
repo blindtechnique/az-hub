@@ -207,7 +207,8 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
             info = access_module().status(path, key, groups.get(key, {})) if ((path.parent / "access-status.json").exists()
                 or "access" in view[key] or "connection_rules" in view[key] or view[key].get("budget",{}).get("limit")) else {}
             if root == Path("/"):
-                info.update(speed_module().details(root, view[key], groups.get(key, {}).get("speed")))
+                group = groups.get(key, {})
+                info.update(speed_module().details(root, view[key], group.get("speed"), group=group))
             if view[key]["missing"]:
                 info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
             return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)

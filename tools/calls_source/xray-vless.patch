@@ -1,0 +1,234 @@
+--- a/common/mux/binding.go
++++ b/common/mux/binding.go
+@@ -27,10 +27,33 @@
+ }
+ 
++// Only AZ Hub's own authenticated inbounds. Include the tag in labUser:
++// an identically named account on a different transport cannot claim a flow.
++func callInbound(tag string) bool {
++	switch tag {
++	case "clients", "clients-xhttp", "clients-tls":
++		return true
++	}
++	return false
++}
++
++func callAccount(email string) bool {
++	name, mode, ok := strings.Cut(email, "@")
++	if !ok || (mode != "az" && mode != "vpn") || len(name) == 0 || len(name) > 32 {
++		return false
++	}
++	for _, c := range name {
++		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
++			return false
++		}
++	}
++	return true
++}
++
+ func labIdentity(ctx context.Context, m *FrameMetadata) (labUser, bool) {
+ 	in := session.InboundFromContext(ctx)
+ 	if in == nil || in.User == nil ||
+-		in.Name != "vless" || in.Tag != "clients-tls" || !(strings.HasSuffix(in.User.Email, "@az") || strings.HasSuffix(in.User.Email, "@vpn")) ||
++		in.Name != "vless" || !callInbound(in.Tag) || !callAccount(in.User.Email) ||
+ 		m.Target.Network != net.Network_UDP || m.Target.Port != 3478 ||
+-		m.GlobalID != [8]byte{} || !m.Option.Has(OptionData) {
++		m.Target.Address == nil || !m.Option.Has(OptionData) {
+ 		return labUser{}, false
+ 	}
+@@ -194,4 +217,6 @@
+ 
+ type labStream struct {
++	origin net.Destination
++
+ 	ended      bool
+ 	retry      return10
+@@ -306,5 +331,8 @@
+ 		return nil
+ 	}
+-	next := &labStream{user: user, writer: NewResponseWriter(m.SessionID, w.link.Writer, protocol.TransferTypePacket)}
++	// Mobile XUDP can send a nonzero GlobalID. Keep the existing
++	// account, inbound and TURN/RTP checks even when the ID is present.
++	// Never use a client-supplied ID as proof of ownership.
++	next := &labStream{origin: m.Target, user: user, writer: NewResponseWriter(m.SessionID, w.link.Writer, protocol.TransferTypePacket)}
+ 	if decision := live8.claim10(next, name, addr, mb[0].Bytes(), time.Now()); decision != unmatched10 {
+ 		if !w.resume8(next, m.SessionID) {
+@@ -370,4 +398,58 @@
+ }
+ 
++// XUDP KEEP may omit the destination when it has not changed. Other
++// destinations on the same UDP source port must keep ordinary routing.
++// Do not associate their responses with a relay or a later handset.
++func (a *labStream) callFrame(m *FrameMetadata) bool {
++	if m.Target.Network == net.Network_Unknown && m.Target.Address == nil {
++		m.Target = a.origin
++	}
++	if m.Target.Network != net.Network_UDP || m.Target.Address == nil || m.Target.Port != 3478 {
++		return false
++	}
++	addr := m.Target.Address
++	return labAlias(addr) || labLiteral(addr.String()) || labDomain(addr.String())
++}
++
++// Allocate at most one ordinary link per session, on demand. The worker
++// serializes incoming frames. Only Session.Close can race with the assignment.
++func (w *ServerWorker) otherUDP(ctx context.Context, s *Session, m *FrameMetadata, r *buf.BufferedReader) error {
++	rr := s.NewReader(r, &m.Target)
++	if m.Target.Network != net.Network_UDP || m.Target.Address == nil {
++		return buf.Copy(rr, buf.Discard)
++	}
++	if s.output == nil {
++		link, err := w.dispatcher.Dispatch(session.SubContextFromMuxInbound(ctx), m.Target)
++		if err != nil {
++			return buf.Copy(rr, buf.Discard)
++		}
++		s.parent.Lock()
++		if s.closed {
++			s.parent.Unlock()
++			common.Interrupt(link.Reader)
++			common.Close(link.Writer)
++			return buf.Copy(rr, buf.Discard)
++		}
++		s.input, s.output = link.Reader, link.Writer
++		s.parent.Unlock()
++		writer := NewResponseWriter(s.ID, w.link.Writer, protocol.TransferTypePacket)
++		go buf.Copy(link.Reader, writer)
++	}
++	if err := buf.Copy(rr, s.output); err != nil {
++		if !buf.IsWriteError(err) {
++			return err
++		}
++		// An expired ordinary link must not terminate the active call.
++		s.parent.Lock()
++		if !s.closed {
++			common.Interrupt(s.input)
++			common.Close(s.output)
++			s.input, s.output = nil, nil
++		}
++		s.parent.Unlock()
++	}
++	return nil
++}
++
+ func (a *labStream) send(s *Session, m *FrameMetadata, r *buf.BufferedReader) error {
+ 	mb, err := s.NewReader(r, &m.Target).ReadMultiBuffer()
+--- a/common/mux/server.go
++++ b/common/mux/server.go
+@@ -303,5 +303,5 @@
+ }
+ 
+-func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.BufferedReader) error {
++func (w *ServerWorker) handleStatusKeep(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
+ 	if !meta.Option.Has(OptionData) {
+ 		return nil
+@@ -318,4 +318,7 @@
+ 
+ 	if s.lab != nil {
++		if !s.lab.callFrame(meta) {
++			return w.otherUDP(ctx, s, meta, reader)
++		}
+ 		return s.lab.send(s, meta, reader)
+ 	}
+@@ -357,5 +360,5 @@
+ 		err = w.handleStatusNew(session.ContextWithIsReverseMux(ctx, false), &meta, reader)
+ 	case SessionStatusKeep:
+-		err = w.handleStatusKeep(&meta, reader)
++		err = w.handleStatusKeep(ctx, &meta, reader)
+ 	default:
+ 		status := meta.SessionStatus
+--- a/common/mux/session.go
++++ b/common/mux/session.go
+@@ -185,4 +185,8 @@
+ 	if s.lab != nil {
+ 		s.lab.detach()
++		if s.output != nil {
++			common.Interrupt(s.input)
++			common.Close(s.output)
++		}
+ 	} else if s.XUDP == nil {
+ 		common.Interrupt(s.input)
+--- /dev/null
++++ b/common/mux/binding_vless_test.go
+@@ -0,0 +1,82 @@
++package mux
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++)
++
++func TestCallTransportScope(t *testing.T) {
++	saved := destinations21
++	defer func() { destinations21 = saved }()
++	destinations21 = []netip.Prefix{netip.MustParsePrefix("157.240.0.0/16")}
++	in := &session.Inbound{Name: "vless", User: &protocol.MemoryUser{Email: "client-7@az"}}
++	ctx := session.ContextWithInbound(context.Background(), in)
++	m := FrameMetadata{Target: labUDP("157.240.27.52"), Option: OptionData}
++	check := func(want bool) labUser {
++		t.Helper()
++		identity, ok := labIdentity(ctx, &m)
++		if ok != want {
++			t.Fatalf("scope %q %v %v", in.Tag, m.Target, ok)
++		}
++		return identity
++	}
++	byUser := map[labUser]bool{}
++	for _, tag := range []string{"clients", "clients-xhttp", "clients-tls"} {
++		in.Tag = tag
++		m.GlobalID = [8]byte{}
++		owner := check(true)
++		m.GlobalID = [8]byte{1}
++		if check(true) != owner || byUser[owner] {
++			t.Fatal("wrong owner scope")
++		}
++		byUser[owner] = true
++		orig := in.User
++		in.User = &protocol.MemoryUser{Email: "client-7@az"}
++		if check(true) == owner {
++			t.Fatal("recreated account claimed old binding")
++		}
++		in.User = orig
++	}
++	in.User.Email = "example@vpn"
++	check(true)
++	for _, s := range []string{"", "@az", "a@invalid", "a@b@vpn", "bad name@az"} {
++		in.User.Email = s
++		check(false)
++	}
++	in.User.Email = "alice@az"
++	in.Tag = "foreign"
++	check(false)
++	in.Tag = "clients"
++	in.Name = "other"
++	check(false)
++	in.Name = "vless"
++	m.Option = 0
++	check(false)
++	m.Option = OptionData
++	original := m.Target
++	for _, target := range []net.Destination{
++		net.TCPDestination(original.Address, 3478), net.UDPDestination(original.Address, 53),
++		labUDP("127.0.0.1"), labUDP("157.241.1.1"), labUDP("badwhatsapp.net"), {},
++	} {
++		m.Target = target
++		check(false)
++	}
++	m.Target = labUDP("relay.whatsapp.net")
++	check(true)
++	in.User = nil
++	check(false)
++	a := labStream{origin: original}
++	keep := FrameMetadata{}
++	if !a.callFrame(&keep) || keep.Target != original {
++		t.Fatal("lost original target")
++	}
++	keep.Target.Port = 3479
++	if a.callFrame(&keep) {
++		t.Fatal("ordinary packet intercepted")
++	}
++}

@@ -1,4 +1,4 @@
-"""Reproduce the calls-3 archive and SBOM from the unpacked sources, offline."""
+"""Reproduce the calls-4 archive and SBOM from the unpacked sources, offline."""
 import argparse
 import os
 from pathlib import Path

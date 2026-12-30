@@ -50,8 +50,56 @@ management /run/openvpn-server/vpn-udp.sock unix
                 speed.change(Path("/"), card, "20", "", {}, {}, self.fail)
             ready.return_value = True
             self.assertEqual(speed.details(Path("/"), card, None), dict(speed=dict(down=0, up=0)))
-            self.client["certificate_record"] = "R"
+            self.client["certificate_record"] = "E"
             self.assertIn("сертификата", speed.details(Path("/"), card, None)["speed_unavailable"])
+
+    def test_revocation_preserves_history_but_does_not_require_a_lease(self):
+        old = dict(self.client, certificate_record="R")
+        active = dict(source="vless", ref="b"*64)
+        card = dict(id="1"*20, profiles=[old, active], revision="now")
+        with (patch.object(ov, "configured", return_value=False) as ready,
+              patch.object(ov, "targets", side_effect=AssertionError),
+              patch("az_vless_speed.configured", return_value=True),
+              patch("az_vless_speed.targets", return_value=[["azvl-host", 7, 4, "10.29.240.2"]])):
+            plan = speed.change(Path("/"), card, "20", "", {}, {}, self.fail)
+            self.assertEqual(plan["profiles"], [old["ref"], active["ref"]])
+            binding, targets, partial = queues.live_subset(card, dict(refs=plan["profiles"]), {}, {})
+            self.assertEqual(speed.identity(binding), speed.identity(card))
+            self.assertEqual(len(targets), 1)
+            self.assertFalse(partial)
+            ready.assert_not_called()
+            self.assertFalse(queues.eligible(dict(card, profiles=[old])))
+            self.assertFalse(queues.eligible(dict(card, missing=1)))
+            for state in ("E", None, "V"):
+                old["certificate_record"] = state
+                self.assertFalse(queues.eligible(card))
+
+    def test_dco_keeps_status_arguments_instance_and_learn_address(self):
+        prefix = ov.DCO_COMMAND.replace("%i", self.dev)
+        for hook in ("", " --learn-address " + str(ov.HOOK)):
+            args = f"{prefix} --config {self.dev}.conf{hook}"
+            line = "{ path=/usr/bin/python3 ; argv[]=" + args + " ; }"
+            live = ov.RELAY_BINARY + " --status " + args.split(" --status ", 1)[1]
+            with (patch.object(ov.subprocess, "check_output", return_value=line) as output,
+                  patch.object(speed, "run", return_value="42"),
+                  patch.object(Path, "read_bytes", return_value=live.replace(" ", "\0").encode()) as cmd):
+                self.assertEqual(ov.program(self.dev), ov.DCO_COMMAND)
+                self.assertEqual(ov.process(self.dev), (42, bool(hook)))
+                self.assertIn(prefix, ov.override(ov.program(self.dev)).replace("%i", self.dev))
+                for wrong in ("--status-version 3", "--status-version 2 --custom"):
+                    output.return_value = line.replace("--status-version 2", wrong)
+                    cmd.return_value = live.replace("--status-version 2", wrong).replace(" ", "\0").encode()
+                    with self.assertRaises(ValueError):
+                        ov.program(self.dev)
+                    with self.assertRaises(ValueError):
+                        ov.process(self.dev)
+
+    def test_bot_explains_known_reasons_only(self):
+        import az_bot_reader as reader
+        card = dict(profiles=[], names=[], speed_unavailable=queues.OPENVPN_SETUP)
+        self.assertIn("OpenVPN", reader.card_view(card)["speed_unavailable"])
+        card["speed_unavailable"] += " private detail"
+        self.assertNotIn("private detail", reader.card_view(card)["speed_unavailable"])
 
     def test_listener_upgrade_and_rollback(self):
         unit = ov.UNIT + ".socket"

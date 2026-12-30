@@ -203,6 +203,27 @@ class Guided(unittest.TestCase):
             self.assertIn("расходится", text)
             self.assertIn("напрямую", text)
 
+    def test_calls_vless_needs_current_engine_and_actual_inputs(self):
+        import az_calls
+        import az_calls_linux as linux
+        saved = dict(devices=["vless"], nets=[])
+        config = self.write("etc/antizapret-vless/server.json", json.dumps(dict(inbounds=[
+            dict(tag="clients-xhttp", protocol="vless", streamSettings=dict(network="xhttp", security="reality"))
+        ])))
+        with patch.object(az_calls, "read", return_value=saved), \
+                patch.object(route, "profile_routes", return_value=("", [])), \
+                patch.object(linux, "properties", return_value={}), patch.object(linux, "running"), \
+                patch.object(linux, "config", return_value=config), \
+                patch.object(linux, "sha", return_value=linux.HASHES["xray"]) as digest:
+            def status():
+                return doctor.calls(Path("/"), {}, "az", saved["devices"])[0]
+            self.assertTrue(status().endswith("работает · XHTTP REALITY."))
+            digest.return_value = "previous"
+            self.assertNotIn("работает", status())
+            digest.return_value = linux.HASHES["xray"]
+            config.write_text("{}")
+            self.assertNotIn("работает", status())
+
     def test_calls_stock_dco_is_not_proof_of_call_processing(self):
         import az_calls
         import az_calls_linux as linux

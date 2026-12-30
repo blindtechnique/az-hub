@@ -956,6 +956,20 @@ class Inventory(unittest.TestCase):
             self.assertEqual(found, expected)
             self.assertFalse(partial)
             self.assertEqual({row["ref"] for row in binding["profiles"]}, set(mixed["refs"]))
+            live = dict(card, profiles=[active], revision="now")
+            self.assertEqual(speed.identity(speed.queue_card(live, mixed)), speed.identity(binding))
+            self.assertIs(speed.queue_card(live, dict(mixed, refs=mixed["refs"] + ["e"*64])), live)
+            with (patch.object(speed, "binding", return_value=None),
+                  patch.object(queues, "provision") as provision, patch("az_access.ensure_timer")):
+                args = ({live["id"]: mixed}, interfaces, self.fail)
+                plan = speed.change(Path("/"), live, "11/4", "", *args)
+                self.assertEqual(plan["profiles"], [active["ref"]])
+                speed.change(Path("/"), live, "11/4", plan["confirm"], args[0], interfaces, lambda: None)
+                owner, routed, rates = provision.call_args.args
+                self.assertEqual(speed.identity(owner), speed.identity(binding))
+                self.assertEqual(routed, expected)
+                self.assertEqual(rates, (11, 4))
+            self.assertEqual(live["profiles"], [active])
             with self.assertRaises(ValueError):
                 queues.live_subset(card, dict(refs=[active["ref"], "f"*64]), interfaces, {})
             with self.assertRaises(ValueError):
@@ -1052,6 +1066,7 @@ class Inventory(unittest.TestCase):
                 await click(buttons["📅 Срок и лимиты"])
                 text = await click(next(v for t, v in buttons.items() if t.startswith("🚦 Скорость")))
                 self.assertIn("OpenVPN &lt;offline&gt;", text)
+                self.assertNotIn("нужны все протоколы", text)
                 self.assertNotIn("Своя скорость", buttons)
                 self.assertEqual(buttons["⬅️ Назад"], "hub:limits:" + key)
                 await click("hub:budget:" + key + ":action")

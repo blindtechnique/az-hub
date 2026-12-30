@@ -25,7 +25,13 @@ UNIT = "az-hub-ovpn-speed"
 RUNTIME = Path("/run") / UNIT
 SOCKET = RUNTIME / "events.sock"
 BASE = Path("/opt/antizapret-awg")
-PROGRAMS = ("openvpn", "/usr/local/sbin/openvpn", "/usr/sbin/openvpn")
+BINARIES = ("openvpn", "/usr/local/sbin/openvpn", "/usr/sbin/openvpn")
+# The calls/DCO launcher passes the instance's arguments to execv unchanged.
+# Match only these complete templates. Never interpolate arbitrary unit arguments.
+STATUS_ARGS = "--status /run/openvpn-server/status-%i.log --status-version 2 --suppress-timestamps"
+DCO_COMMAND = "/usr/bin/python3 -IB /opt/az-ovpn-dco/runtime.py start %i " + STATUS_ARGS
+RELAY_BINARY = "/opt/az-relays-ovpn/openvpn"
+PROGRAMS = (*BINARIES, DCO_COMMAND)
 
 # Run as the OpenVPN user. Never pass keys or the full environment to the worker.
 CLIENT = r"""#!/usr/bin/python3 -IB
@@ -154,7 +160,7 @@ def program(dev):
                                     "-p", "ExecStart", "--value"], timeout=3, text=True)
     for exe in PROGRAMS:
         for extra in ("", " --learn-address " + str(HOOK)):
-            if line.count("argv[]=") == 1 and f"argv[]={exe} --config {dev}.conf{extra} ;" in line:
+            if line.count("argv[]=") == 1 and f"argv[]={exe.replace('%i', dev)} --config {dev}.conf{extra} ;" in line:
                 return exe
     raise ValueError("Неизвестная команда запуска OpenVPN " + dev)
 
@@ -165,7 +171,12 @@ def process(dev):
         return 0, False
     args = (Path("/proc")/str(pid)/"cmdline").read_bytes().decode().strip("\0").split("\0")
     base = ["--config", dev+".conf"]
-    if args[0] not in PROGRAMS or args[1:] not in (base, base + ["--learn-address", str(HOOK)]):
+    status = STATUS_ARGS.replace("%i", dev).split()
+    if args[0] in (*BINARIES, RELAY_BINARY) and args[1:1+len(status)] == status:
+        base = status + base
+    elif args[0] not in BINARIES:
+        raise ValueError("Нестандартный процесс OpenVPN " + dev)
+    if args[1:] not in (base, base + ["--learn-address", str(HOOK)]):
         raise ValueError("Нестандартный процесс OpenVPN " + dev)
     return pid, args[1:] != base
 
@@ -309,7 +320,8 @@ def configure(action, *, quiet=False):
     else:
         import az_clients as hub
         groups = hub.load(Path("/") / hub.STORE)
-        if any(hub.needs_speed(groups[k]) and any(r["source"] == "openvpn" for r in c["profiles"])
+        if any(hub.needs_speed(groups[k]) and any(
+                r["source"] == "openvpn" and not queues.revoked(r) for r in c["profiles"])
                for k, c in hub.cards(hub.inspect(Path("/")), groups).items() if k in groups):
             raise ValueError("Сначала снимите ограничения скорости OpenVPN")
         for dev in devs:

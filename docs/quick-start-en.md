@@ -4,7 +4,7 @@ AZ Hub manages OpenVPN, WireGuard, AmneziaWG and VLESS clients on an AntiZapret 
 
 Try AZ Hub **1.8.0** in the [bot](demo.html), [console](console.html) and [connection page](connect.html) demos. Keep both backups and the recovery instructions off the server. Once the data directory has migrated, the updater blocks switching back to 1.5.1 or earlier.
 
-The optional [WhatsApp calls component](console.md#звонки-whatsapp) uses a separate signed `calls-3` package. The installer skips it by default. Check compatibility before enabling it. Switching services can interrupt connections. Keep your existing OpenVPN subnet and DCO settings.
+The optional [WhatsApp calls component](console.md#звонки-whatsapp) uses a separate signed `calls-4` package. The installer skips it by default. Check compatibility before enabling it. Switching services can interrupt connections. Keep your existing OpenVPN subnet and DCO settings.
 
 ## Before you start
 

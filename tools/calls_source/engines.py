@@ -14,8 +14,10 @@ def patch(tree, name):
             path = tree / relative
             require(path.resolve().is_relative_to(tree) and path.is_file(), "Invalid patch input")
             path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n'))
-    sp.run(['patch', '--batch', '--forward', '--binary', '--fuzz=0', '-s', '-p1',
-            '-i', ROOT / 'patches' / (name + '.patch')], cwd=tree, check=True)
+    patches = ('xray', 'xray-vless') if name == 'xray' else (name,)
+    for item in patches:
+        sp.run(['patch', '--batch', '--forward', '--binary', '--fuzz=0', '-s', '-p1',
+                '-i', ROOT / 'patches' / (item + '.patch')], cwd=tree, check=True)
 
 
 def check_binary(path, pins):

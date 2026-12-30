@@ -31,7 +31,7 @@ function Read-ReleaseChecksums([string]$Folder, [string]$Manifest) {
     $text = [Text.Encoding]::ASCII.GetString($bytes)
     $pattern = '\A[a-f0-9]{64}  (az-hub-(?:\d+\.\d+\.\d+\.tar\.gz|calls-\d+-linux-amd64\.tar\.xz))\n[a-f0-9]{64}  \1\.cdx\.json\n\z'
     if ($Manifest -eq 'SOURCE-SHA256SUMS') {
-        $pattern = '\A[a-f0-9]{64}  az-hub-calls-3-source\.tar\.xz\n\z'
+        $pattern = '\A[a-f0-9]{64}  az-hub-calls-4-source\.tar\.xz\n\z'
     }
     if ($text -cnotmatch $pattern) { throw "Неожиданный состав $Manifest." }
     foreach ($line in $text.TrimEnd().Split([char]10)) {

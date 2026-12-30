@@ -1,5 +1,6 @@
 """Assemble the optional offline pack from reviewed build outputs, never from a running host."""
 import argparse
+import ast
 import hashlib
 import inspect
 from pathlib import Path
@@ -13,11 +14,29 @@ from awg_stats_wg import CallCounters
 
 INPUTS = {
     "wg": ".cache/stage25/az/engine", "wg-vpn": ".cache/stage25/vpn/engine",
-    "amneziawg-go": ".cache/stage25/stage21/amneziawg-go", "xray": ".cache/stage21/xray",
+    "amneziawg-go": ".cache/stage25/stage21/amneziawg-go", "xray": ".cache/stage26/xray",
     "ovpn-14.ko": ".cache/stage24/sdd/ovpn.ko", "ovpn-13.ko": ".cache/stage24/inf/ovpn.ko",
     "LICENSE.awg": ".cache/stage21/LICENSE.awg", "LICENSE.xray": ".cache/stage21/LICENSE.xray",
     "NOTICES.txt": "stage19/NOTICES.txt", "awg2.py": "stage21/awg2.py",
 }
+
+
+def counter_source():
+    """Embed the pinned controller without the Hub's typing-only dependencies."""
+    code = inspect.getsource(CallCounters)
+    lines = code.splitlines(keepends=True)
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, ast.FunctionDef):
+            # Keep the original default expressions (including string quoting).
+            args = node.args
+            names = [arg.arg for arg in args.args]
+            for i, value in enumerate(args.defaults, -len(args.defaults)):
+                names[i] += "=" + ast.get_source_segment(code, value)
+            lines[node.lineno - 1] = f"    def {node.name}({', '.join(names)}):\n"
+        elif isinstance(node, ast.AnnAssign):
+            lines[node.lineno - 1] = (" " * node.col_offset + ast.get_source_segment(code, node.target)
+                                      + " = " + ast.get_source_segment(code, node.value) + "\n")
+    return "".join(lines)
 
 
 def with_counters(code):
@@ -29,7 +48,7 @@ def with_counters(code):
         code = code.replace(old, new)
 
     once("from pathlib import Path", "from pathlib import Path\nimport tempfile")
-    once("def collect(p,peers):", inspect.getsource(CallCounters) + "\ndef collect(p,peers):")
+    once("def collect(p,peers):", counter_source() + "\ndef collect(p,peers):")
     once('    data=rpc(p,"get")', '    data=rpc(p,"get")\n    readings={}')
     once('        rows.append(line)\n    need(seen==set(peers),"peer drift")',
          '        if field in ("rx_bytes","tx_bytes","last_handshake_time_sec"):\n'
@@ -138,7 +157,7 @@ def prepare(lab, target):
                 (stage / "udp21" / name).write_bytes((wide / name).read_bytes())
         assets.verify(stage, trusted=False, bundle=True)
         if target.exists():
-            assets.refresh_wg(target, stage, trusted=False, bundle=True)
+            assets.refresh_pack(target, stage, trusted=False, bundle=True)
             if wide.is_dir() and not (target / "udp21").exists():
                 (stage / "udp21").rename(target / "udp21")
         else:

@@ -84,8 +84,8 @@ def record_expiry(ledger: Path, name: str, svc: str, end: str, ref: str) -> None
                 return
 
 
-def remove_peer(path, pub):
-    text = path.read_bytes().decode("utf-8")
+def without_peer(text, pub):
+    """Render the exact change for both expiry and read-only recovery checks."""
     blocks = re.split(r"(?m)(?=^[ \t]*\[Peer\][ \t]*(?:#.*)?\r?$)", text)
     key = re.compile(r"(?m)^[ \t]*PublicKey[ \t]*=[ \t]*" + re.escape(pub) + r"[ \t]*(?:#.*)?\r?$")
     kept = [blocks[0]]
@@ -96,7 +96,11 @@ def remove_peer(path, pub):
             # client-awg adds one LF before its peer. Undo that separator too
             # so repeated temporary Doctor probes leave the original bytes.
             kept[-1] = kept[-1][:-1]
-    atomic(path, "".join(kept).encode())
+    return "".join(kept)
+
+
+def remove_peer(path, pub):
+    atomic(path, without_peer(path.read_bytes().decode("utf-8"), pub).encode())
 
 
 

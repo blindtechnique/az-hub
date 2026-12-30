@@ -24,6 +24,19 @@ def network_lock():
         yield
 
 
+CERTIFICATE_ERROR = "Проверьте срок и статус сертификата OpenVPN."
+OPENVPN_SETUP = ("На сервере не включён обработчик скорости OpenVPN. "
+                 "Включите его командой az-hub --ovpn-speed enable. "
+                 "Настройка вступит в силу после перезапуска экземпляров OpenVPN.")
+VLESS_SETUP = "Проверьте настройку ограничения скорости VLESS на сервере."
+MISSING_PROFILES = "Проверьте отсутствующие профили в меню «Протоколы»."
+
+
+def revoked(row):
+    # Keep historical credentials in the ownership digest, never in the selectors.
+    return row["source"] == "openvpn" and row.get("certificate_record") == "R"
+
+
 def unavailable(card):
     """Explain why a single limit cannot cover the whole card."""
     import az_ovpn_speed as ov
@@ -31,19 +44,17 @@ def unavailable(card):
     if card.get("deleting"):
         return "Карточка удаляется."
     if not card["profiles"] or card.get("missing"):
-        return "Проверьте отсутствующие профили в меню «Протоколы»."
-    sources = {p["source"] for p in card["profiles"]}
-    if "openvpn" in sources:
-        if any(p.get("certificate_record") != "V" for p in card["profiles"] if p["source"] == "openvpn"):
-            return "Проверьте срок и статус сертификата OpenVPN."
-        if not ov.configured():
-            return ("На сервере не включён обработчик скорости OpenVPN. "
-                    "Включите его командой az-hub --ovpn-speed enable. "
-                    "Настройка вступит в силу после перезапуска экземпляров OpenVPN.")
+        return MISSING_PROFILES
+    profiles = [p for p in card["profiles"] if not revoked(p)]
+    if not profiles or any(p.get("certificate_record") != "V" for p in profiles if p["source"] == "openvpn"):
+        return CERTIFICATE_ERROR
+    sources = {p["source"] for p in profiles}
+    if "openvpn" in sources and not ov.configured():
+        return OPENVPN_SETUP
     if "vless" in sources:
         import az_vless_speed as vl
         if not vl.configured():
-            return "Проверьте настройку ограничения скорости VLESS на сервере."
+            return VLESS_SETUP
     if any(s.split("/")[0] not in ("wg", "awg2", "awg3", "awg31") for s in sources - {"openvpn", "vless"}):
         return "Один из протоколов пока не поддерживает ограничение скорости."
     return ""
@@ -72,7 +83,7 @@ def selectors(card, interfaces, cache, *, preview=False):
     result = []
     for row in card["profiles"]:
         source = row["source"]
-        if source == "vless":
+        if source == "vless" or revoked(row):
             continue
         if source == "openvpn":
             import az_ovpn_speed

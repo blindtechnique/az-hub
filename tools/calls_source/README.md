@@ -1,10 +1,10 @@
-# AZ Hub · исходники calls-3 для Linux x86-64
+# AZ Hub · исходники calls-4 для Linux x86-64
 
 Этот комплект позволяет собрать пакет звонков независимо от репозитория AZ Hub и лаборатории. Сборка не читает конфигурацию сервера, не запускает собранные программы, не загружает модули в ядро и не требует секретного ключа.
 
 ## Проверка до распаковки
 
-В отдельной доверенной копии AZ Hub выполните следующую команду. Укажите каталог, в котором находятся `az-hub-calls-3-source.tar.xz`, `SOURCE-SHA256SUMS` и `SOURCE-SHA256SUMS.sig`.
+В отдельной доверенной копии AZ Hub выполните следующую команду. Укажите каталог, в котором находятся `az-hub-calls-4-source.tar.xz`, `SOURCE-SHA256SUMS` и `SOURCE-SHA256SUMS.sig`.
 
 ```bash
 python3 -IB tools/package_calls_source.py verify ../sources
@@ -20,8 +20,8 @@ python3 -IB tools/package_calls_source.py verify ../sources
 
 ```bash
 mkdir work
-tar -xJf az-hub-calls-3-source.tar.xz -C work
-cd work/az-hub-calls-3-source
+tar -xJf az-hub-calls-4-source.tar.xz -C work
+cd work/az-hub-calls-4-source
 sha256sum --quiet -c FILES.sha256
 python3 -IB inputs.py --download ../../tools-cache
 python3 -IB inputs.py ../../tools-cache
@@ -35,7 +35,7 @@ python3 -IB rebuild.py ../../tools-cache ../../rebuilt
 unshare --map-current-user --net python3 -IB rebuild.py ../../tools-cache ../../rebuilt-offline
 ```
 
-Успешный результат — архив `az-hub-calls-3-linux-amd64.tar.xz` размером 12 580 912 байт с SHA-256 `840acf70bf946a9847d842a4d13f442b67d9c8ff0b5d252ff66ead8d52a5aa4b`. В этом же каталоге будут ведомость CycloneDX 1.6, `SHA256SUMS` и проверенная исходная подпись. Новая подпись при сборке не создаётся. При расхождении хотя бы одного из 15 файлов, архива или ведомости сборка останавливается.
+Успешный результат — архив `az-hub-calls-4-linux-amd64.tar.xz` размером 12 581 916 байт с SHA-256 `025b9eeddb1b4290cb459c6c48428282f48442d152b12f4d054df36afd24ff29`. В этом же каталоге будут ведомость CycloneDX 1.6, `SHA256SUMS` и проверенная исходная подпись. Новая подпись при сборке не создаётся. При расхождении хотя бы одного из 15 файлов, архива или ведомости сборка останавливается.
 
 ## Откуда берутся файлы
 
@@ -43,9 +43,9 @@ unshare --map-current-user --net python3 -IB rebuild.py ../../tools-cache ../../
 | --- | --- |
 | `upstream/wg` | WireGuard-Go `v0.0.0-20261024220952-b3bc704ef0ee`. Отдельные патчи `wg.patch` и `wg-vpn.patch` для двух режимов. |
 | `upstream/awg` | AmneziaWG-Go `08fe3d33bbb116be09a6183d02609311b8b0c9e8` и патч `awg.patch`. |
-| `upstream/xray` | Xray-core `676eaf66f8f05d4d558ee7a74b4736623d3feeb9` и патч `xray.patch` для обработки UDP в mux. |
+| `upstream/xray` | Xray-core `676eaf66f8f05d4d558ee7a74b4736623d3feeb9` и два последовательных патча. `xray.patch` добавляет обработку UDP в mux, `xray-vless.patch` распространяет её на TCP REALITY Vision, XHTTP REALITY и XHTTP TLS. |
 | `upstream/linux` | Драйвер `drivers/net/ovpn` с лицензиями из Ubuntu `linux-source-7.0.0=7.0.0-44.44`. Сумма исходного пакета в `kernel.lock`. Для сборки достаточно включённых файлов драйвера. |
-| `patches` | Шесть патчей, список файлов для нормализации переводов строк перед применением патчей и список целевых сетей. `ovpn.patch` применяется в обоих вариантах, `ovpn-udp21.patch` добавляется только для UDP /21. |
+| `patches` | Семь патчей, список файлов для нормализации переводов строк перед применением патчей и список целевых сетей. `ovpn.patch` применяется в обоих вариантах, `ovpn-udp21.patch` добавляется только для UDP /21. |
 | `modules` | Локальный файловый прокси с исходниками 50 зависимостей Go. Список версий и сумм h1 находится в `modules.txt`. Сборка использует пустой кэш, `-mod=readonly` и исходные go.sum. |
 | `controllers` | Исходные тексты контроллеров WG, AWG, запуска Xray и уведомления о лицензиях. |
 | `release`, `reference` | Код упаковки и проверки AZ Hub, эталонная ведомость и подписанный список сумм. Готовых обработчиков и модулей ядра здесь нет. |

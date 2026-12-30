@@ -5,7 +5,7 @@ from pathlib import Path
 from inputs import require, sha
 
 CONTENT = ('controllers', 'modules', 'patches', 'upstream')
-CONTENT_DIGEST = '1e1a9f2f0919f5cdd5bbc62118974d7285d38e37f63e608bdd6c79d3fa700154'
+CONTENT_DIGEST = '6759adf0fa854105463f16b2654ce15b7b718fbaf89de85363b891b40d9fd38d'
 INVENTORY = 'FILES.sha256'
 
 
@@ -30,7 +30,7 @@ def sources(root):
     require(not table.is_symlink() and table.is_file(), 'Missing Go module list')
     paths['modules.txt'] = table
     require(hashlib.sha256(manifest(paths)).hexdigest() == CONTENT_DIGEST,
-            'The calls-3 source set changed. Check the upstream code, patches, modules and controllers.')
+            'The calls-4 source set changed. Check the upstream code, patches, modules and controllers.')
     return paths
 
 

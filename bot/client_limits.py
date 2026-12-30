@@ -138,8 +138,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
     if op == "speed":
         if card.get("speed_unavailable"):
             return (heading("🚦", "Скорость", card["name"][:120]) + "\n\n"
-                    + html.escape(card["speed_unavailable"])
-                    + "\n\nДля общего лимита нужны все протоколы клиента.",
+                    + html.escape(card["speed_unavailable"]),
                     kb([[("🔄 Проверить снова", "hub:speed:"+key)], back(parent)]))
         if not card.get("speed"):
             raise ValueError("Ограничитель скорости недоступен. Откройте карточку заново.")

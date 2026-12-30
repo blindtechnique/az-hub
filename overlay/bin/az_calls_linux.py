@@ -10,7 +10,7 @@ import re
 import subprocess
 import time
 
-from az_calls_assets import PACK, UDP21_HASHES, UDP21_PACK, XRAY, list_update_busy, sha, trusted_path, verify
+from az_calls_assets import HASHES, PACK, UDP21_HASHES, UDP21_PACK, XRAY, list_update_busy, sha, trusted_path, verify
 
 PROGRAM = "/opt/antizapret-awg/az_calls.py"
 LOADER = "az-hub-whatsapp-dco.service"
@@ -202,7 +202,7 @@ def switch_driver(module, enable, *, boot=False):
     need(module in MODULES)
     if enable:
         # The pinned previous WG binaries do not affect the DCO payload.
-        verify(Path("/") / PACK, upgrade_wg=True)
+        verify(Path("/") / PACK, allow_previous=True)
         supported = module_ok(module) and variant(boot_policy() if boot else policy(),
                                                   udp21=module in UDP21_HASHES) == module
         if not supported and boot and (not driver() or native_dco(driver())):
@@ -233,10 +233,10 @@ def switch_driver(module, enable, *, boot=False):
             run("modprobe", "ovpn")
 
 
-def label(dev):
+def label(dev, transports=()):
     kind = UNITS[dev][0]
     if kind == "vless":
-        return "VLESS XHTTP TLS"
+        return "VLESS" + (" · " + ", ".join(transports) if transports else "")
     title = {"wg": "WG / AWG 1.5", "awg": "AWG 3.1" if dev.endswith("3") else "AWG 2.0",
              "ovpn": "OpenVPN " + dev[-3:].upper()}[kind]
     return title + (" · AZ" if dev.startswith("anti") else " · VPN")
@@ -290,7 +290,7 @@ def dco_status(dev):
     return values[0] == "1", len(re.findall(r"^CLIENT_LIST[\t,]", data, re.M))
 
 
-def peer_signature(kind, dev):
+def peer_state(kind, dev):
     rows = run("wg" if kind == "wg" else "awg", "show", dev, "dump").splitlines()
     server = rows.pop(0).split()
     peers, active = [], 0
@@ -298,7 +298,106 @@ def peer_signature(kind, dev):
         key, psk, _, addr, hs, _, _, keepalive = row.split()
         peers.append((key, psk, addr, keepalive))
         active += int(hs) > time.time() - 180
-    return hashlib.sha256(repr((server, sorted(peers))).encode()).hexdigest(), active
+    return server, peers, active
+
+
+def peer_hash(server, peers):
+    return hashlib.sha256(repr((server, sorted(peers))).encode()).hexdigest()
+
+
+def peer_signature(kind, dev):
+    server, peers, active = peer_state(kind, dev)
+    return peer_hash(server, peers), active
+
+
+def expiry_proofs(root, before):
+    """Pin only exact AWG removals possible during the switch and its recovery."""
+    ledger = root / "var/lib/az-hub/state/expiry.tsv"
+    if not ledger.exists():
+        return
+    from awg_state import without_peer
+
+    trusted_path(ledger)
+    due = {}
+    horizon = time.time() + 600  # Includes the 260 s watchdog and its 240 s recovery job.
+    for row in ledger.read_text().splitlines():
+        parts = row.split("\t")
+        if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,12}", parts[2]):
+            continue
+        name, service, end = parts
+        if not 0 < int(end) <= horizon or not re.fullmatch(r"(antizapret|vpn)(31?)?", service):
+            continue
+        mode = service.rstrip("31")
+        suffix = service[len(mode):]
+        dev = mode + ("-awg3" if suffix else "-awg")
+        due.setdefault(dev, {})[name] = (int(end), "awg" + (suffix or "2") + "/" + mode)
+    for dev, names in due.items():
+        entry = before.get(dev, {})
+        if "signature" not in entry:
+            continue
+        raw = config(dev).read_bytes()
+        server, peers, _ = peer_state("awg", dev)
+        need(hashlib.sha256(raw).hexdigest() == entry["config"] and
+             peer_hash(server, peers) == entry["signature"], "Изменились параметры AWG. Повторите проверку.")
+        text = raw.decode()
+        keys = dict(re.findall(r"(?m)^\[Peer\]\n# ([^\n]+)\nPublicKey = (\S+)$", text))
+        # Earlier deadlines can expire first even if the ledger is unsorted. Keep
+        # ledger order within each batch. Persist hashes only, never names or keys.
+        proofs = []
+        for name, (end, source) in sorted(names.items(), key=lambda item: item[1][0]):
+            key = keys.get(name)
+            if not key or not any(peer[0] == key for peer in peers):
+                continue
+            ref = hashlib.sha256(json.dumps([source, key], separators=(",", ":")).encode()).hexdigest()
+            text = without_peer(text, key)
+            peers = [peer for peer in peers if peer[0] != key]
+            proofs.append([end, ref, hashlib.sha256(text.encode()).hexdigest(), peer_hash(server, peers)])
+        if proofs:
+            entry["expiry"] = proofs
+
+
+def check_peers(dev, entry):
+    kind = UNITS[dev][0]
+    disk = sha(config(dev))
+    live = peer_signature(kind, dev)[0]
+    if disk == entry["config"]:
+        need(live == entry["signature"], "Изменились параметры пиров.")
+        return
+    # A deadline alone is insufficient. Require the registry receipt from expire-check
+    # AND the exact remaining file and live peers, including server parameters.
+    if kind == "awg" and entry.get("expiry"):
+        import az_registry_store as registry
+        groups = registry.load(Path("/") / registry.STORE)
+        expired = {ref: end for g in groups.values() for ref, end in g.get("expired_awg", {}).items()}
+        for end, ref, expected_disk, expected_live in entry["expiry"]:
+            if end > time.time() or expired.get(ref) != end:
+                break
+            if disk == expected_disk and live == expected_live:
+                return
+    raise Refused("Изменились настройки или состав пиров.")
+
+
+NET = Path("/sys/class/net")
+
+
+def restore_mtu(dev, entry, enabled):
+    """Restarted AWG can reload the file MTU instead of AntiZapret's live MTU."""
+    kind, unit_name = UNITS[dev]
+    mtu = entry["mtu"]
+    need(kind == "awg" and type(mtu) is int and 68 <= mtu <= 65535)
+    link = NET / dev
+    if int((link / "mtu").read_text()) == mtu:
+        return
+    index = (link / "ifindex").read_text()
+    props = properties(unit_name)
+    need(props["ActiveState"] == "active" and props.get("NeedDaemonReload") == "no" and
+         sha(Path(props["FragmentPath"])) == entry["unit"])
+    running(dev, props, enabled)
+    check_peers(dev, entry)
+    need((link / "ifindex").read_text() == index)
+    run("/usr/sbin/ip", "link", "set", "dev", dev, "mtu", str(mtu))
+    need((link / "ifindex").read_text() == index and int((link / "mtu").read_text()) == mtu,
+         "Не удалось восстановить MTU.")
 
 
 def executable(pid, *, stock_openvpn=None):
@@ -326,11 +425,39 @@ def executable(pid, *, stock_openvpn=None):
         return binary
 
 
-def tls_backend(body):
-    # TLS terminates at nginx. The backend's security=none is intentional.
-    return any(i.get("tag") == "clients-tls" and i.get("protocol") == "vless"
-               and i.get("streamSettings", {}).get("network") == "xhttp"
-               and i["streamSettings"].get("security") == "none" for i in body.get("inbounds", []))
+# Match the inbounds generated by vless/profiles.py, including the TLS
+# listener behind nginx. Public ports and the primary transport can change.
+VLESS_INPUTS = {
+    "clients": ("tcp", "reality", "TCP REALITY Vision"),
+    "clients-xhttp": ("xhttp", "reality", "XHTTP REALITY"),
+    "clients-tls": ("xhttp", "none", "XHTTP TLS"),
+}
+
+
+def active_vless_transports():
+    """Called after running() matches the process to the component's Xray."""
+    if sha(Path("/") / PACK / "xray") != HASHES["xray"]:
+        return []
+    return vless_transports(json.loads(config("vless").read_bytes()))
+
+
+def vless_transports(body):
+    if not isinstance(body, dict) or not isinstance(body.get("inbounds"), list):
+        return []
+    found = set()
+    for inbound in body["inbounds"]:
+        if not isinstance(inbound, dict):
+            return []
+        tag = inbound.get("tag")
+        if not isinstance(tag, str) or tag not in VLESS_INPUTS:
+            continue
+        network, security, _ = VLESS_INPUTS[tag]
+        stream = inbound.get("streamSettings", {})
+        if (tag in found or inbound.get("protocol") != "vless" or not isinstance(stream, dict)
+                or stream.get("network") != network or stream.get("security") != security):
+            return []  # A single process handles all of the known tags.
+        found.add(tag)
+    return [title for tag, (_, _, title) in VLESS_INPUTS.items() if tag in found]
 
 
 def server_pool(dev):
@@ -426,7 +553,7 @@ def inspect_service(dev, p, managed):
                 entry["reason"] = "для этой подсети нет совместимого модуля звонков, DCO сохранится"
     elif kind == "vless":
         core = Path("/opt/antizapret-vless/current/xray")
-        body = json.loads(conf.read_bytes())
+        entry["transports"] = vless_transports(json.loads(conf.read_bytes()))
         entry["core"] = sha(core)
         if entry["core"] != XRAY:
             if managed and os.path.samefile(executable(p["MainPID"]), core):
@@ -434,8 +561,8 @@ def inspect_service(dev, p, managed):
                 entry["retain_core"] = True
             else:
                 entry["reason"] = "другая сборка Xray"
-        elif not tls_backend(body):
-            entry["reason"] = "нет транспорта XHTTP TLS"
+        elif not entry["transports"]:
+            entry["reason"] = "не подтверждены штатные входы VLESS"
         elif not managed and not os.path.samefile(executable(p["MainPID"]), core):
             entry["reason"] = "другой процесс Xray"
     else:
@@ -477,7 +604,7 @@ def inspect(root, owned):
     need(root == Path("/") and os.geteuid() == 0)
     pack = "готов"
     try:
-        if verify(root / PACK, upgrade_wg=True):
+        if verify(root / PACK, allow_previous=True):
             pack = "устарел"
         need(os.uname().machine == "x86_64")
     except (ValueError, OSError):
@@ -595,15 +722,17 @@ def check_after(spec, before, enabled):
         kind, name = UNITS[dev]
         p = properties(name)
         need(p["ActiveState"] == "active" and p.get("UnitFileState", "") == entry["enabled"])
-        need(sha(config(dev)) == entry["config"])
+        if kind in ("wg", "awg") and (dev in spec["devices"] or entry.get("expiry")):
+            check_peers(dev, entry)
+        else:
+            need(sha(config(dev)) == entry["config"])
         if dev not in spec["devices"]:
             need(p["MainPID"] == entry["pid"])
             continue
         if keep and kind == "ovpn":
             need(p["MainPID"] == entry["pid"], "OpenVPN перезапустился во время операции.")
         if kind in ("wg", "awg"):
-            need(peer_signature(kind, dev)[0] == entry["signature"], "Изменились параметры пиров.")
-            need(int((Path("/sys/class/net") / dev / "mtu").read_text()) == entry["mtu"], "Изменился MTU.")
+            need(int((NET / dev / "mtu").read_text()) == entry["mtu"], "Изменился MTU.")
         if kind == "vless" and entry.get("retain_core"):
             need(p["MainPID"] == entry["pid"] and sha(Path("/opt/antizapret-vless/current/xray")) == entry["core"])
             running(dev, p, False)

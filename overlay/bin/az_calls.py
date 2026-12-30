@@ -23,6 +23,7 @@ TITLE = "Звонки WhatsApp"
 DATA = Path("var/lib/az-hub/components")
 STATE = DATA / "whatsapp.json"
 PENDING = DATA / "whatsapp-pending.json"
+PENDING_LIMIT = 512 * 1024  # Bounded expiry receipts across four /24 AWG pools.
 SYSTEM = Path("etc/systemd/system")
 STALE = "Состав служб, конфиги или DCO изменились. Откройте план заново."
 FOREIGN = "Обнаружена внешняя установка или изменённый файл. AZ Hub не заменит его."
@@ -43,7 +44,7 @@ def read(root, rel):
         return None
     trusted_path(path.parent, True)
     trusted_path(path)
-    need(path.stat().st_size <= 65536, FOREIGN)
+    need(path.stat().st_size <= (PENDING_LIMIT if rel == PENDING else 65536), FOREIGN)
     value = json.loads(path.read_bytes())
     need(type(value) is dict and value.get("version") == 1, FOREIGN)
     return value
@@ -54,8 +55,10 @@ def write(root, rel, data):
     if data is None:
         path.unlink(missing_ok=True)
     else:
+        body = json.dumps(data, sort_keys=True).encode()
+        need(len(body) <= (PENDING_LIMIT if rel == PENDING else 65536), FOREIGN)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-            out.write(json.dumps(data, sort_keys=True).encode())
+            out.write(body)
             out.flush()
             os.fsync(out.fileno())
         Path(out.name).replace(path)
@@ -119,7 +122,7 @@ def warnings(spec, enabling, *, keep_dco=False, keep_core=False):
     if keep_core:
         lines.append("Выбранная сборка Xray уже работает. Перезапуск VLESS не требуется.")
     elif "vless" in kinds:
-        lines.append("Перезапуск общего Xray затронет и другие транспорты VLESS. Обработка звонков — только XHTTP TLS.")
+        lines.append("Перезапуск общего Xray затронет все включённые транспорты VLESS.")
     if keep_dco:
         lines.append("Штатный DCO уже работает. Уберём только настройки звонков без перезапуска OpenVPN.")
     elif "ovpn" in kinds:
@@ -144,10 +147,13 @@ def package_plan(root):
     changes = []
     if "v1" in missing:
         changes.append("серверные сборки и модули DCO для /22")
-    elif any(name in ("wg", "wg-vpn", "amneziawg-go") for name in missing):
-        changes.append("обновлённые обработчики WG и AWG")
-    elif any(name.endswith(".py") for name in missing):
-        changes.append("обновлённые обработчики WG")
+    else:
+        if any(name in ("wg", "wg-vpn", "amneziawg-go") for name in missing):
+            changes.append("обновлённые обработчики WG и AWG")
+        elif any(name in ("wg.py", "wg-vpn.py") for name in missing):
+            changes.append("обновлённые обработчики WG")
+        if "xray" in missing or "xray_start.py" in missing:
+            changes.append("обработчик VLESS для Vision, XHTTP REALITY и XHTTP TLS")
     if "udp21" in missing:
         changes.append("модули DCO для UDP /21")
     text = (f"Скачать с GitHub пакет {delivery.TAG} для Linux x86-64 "
@@ -238,7 +244,12 @@ def plan(root, mode=""):
         if mode and dev in selected:
             count = item.get("clients")
             why += " · активность неизвестна" if count is None else f" · активных ≈ {count}"
-        lines.append(f"{linux.label(dev)}{dco} — {why}")
+        transports = item.get("transports", [])
+        if saved and dev == "vless" and dev in selected and snapshot["pack"] != "готов":
+            transports = []
+            if not mode and not item["reason"]:
+                why = "обновите пакет для поддержки всех транспортов"
+        lines.append(f"{linux.label(dev, transports)}{dco} — {why}")
     if blocked:
         lines.append(blocked)
     elif mode:
@@ -270,7 +281,7 @@ def transition(root, spec, before, enable, *, restoring=False):
     if groups["vless"] and before["vless"].get("retain_core"):
         groups["vless"] = []
     if enable:
-        verify(root / PACK, upgrade_wg=restoring)
+        verify(root / PACK, allow_previous=restoring)
     # Stop with the previous ExecStop definition, including awg-quick's teardown.
     for dev in groups["wg"]:
         if linux.properties(linux.wg_unit(dev)).get("ActiveState") in ("active", "activating"):
@@ -292,8 +303,13 @@ def transition(root, spec, before, enable, *, restoring=False):
     if groups["vless"]:
         linux.unit("start", "az-vless-sync.service")
     deadline = time.monotonic() + 14
+    pending_mtu = list(groups["awg"])
     while True:
         try:
+            while pending_mtu:
+                dev = pending_mtu[0]
+                linux.restore_mtu(dev, before[dev], enable)
+                pending_mtu.pop(0)
             linux.check_after(spec, before, enable)
             break
         except linux.PROBE_ERRORS:
@@ -315,6 +331,8 @@ def restore(root):
                 if dev in UNITS and dev in pending["before"] and UNITS[dev][0] != "wg":
                     try:
                         linux.unit("start", UNITS[dev][1])
+                        if UNITS[dev][0] == "awg":
+                            linux.restore_mtu(dev, pending["before"][dev], original is not None)
                     except linux.PROBE_ERRORS:
                         continue  # Keep the journal until every postcondition is verified.
             raise
@@ -332,6 +350,14 @@ def arm(root, driver):
               "--property=LimitCORE=0", "--property=TimeoutStartSec=240s",
               "/usr/bin/python3", "-IB", linux.PROGRAM, "--recover")
     need(linux.properties(TIMER + ".timer").get("ActiveState") == "active")
+
+
+def disarm(root):
+    if not os.path.lexists(root / PENDING):
+        try:
+            linux.unit("stop", TIMER + ".timer")
+        except linux.PROBE_ERRORS:
+            pass  # Timer sees no pending journal and exits without changes.
 
 
 @contextmanager
@@ -397,6 +423,7 @@ def apply(root, mode, stamp, authorize):
             # Flush per-session counters before replacing interfaces.
             linux.sample_stats()
             need(plan(root, mode)["digest"] == stamp, STALE)
+        linux.expiry_proofs(root, data["before"])
         arm(root, bool(spec["module"]) and not data["keep_dco"])
         try:
             authorize()
@@ -411,11 +438,7 @@ def apply(root, mode, stamp, authorize):
                 raise Refused(RECOVER) from None
             raise Refused("Переключение отменено. Прежнее состояние восстановлено.") from None
         finally:
-            if not os.path.lexists(root / PENDING):
-                try:
-                    linux.unit("stop", TIMER + ".timer")
-                except linux.PROBE_ERRORS:
-                    pass  # Timer sees no pending journal and exits without changes.
+            disarm(root)
     return dict(text="Обработка звонков включена для выбранных служб." if mode == "on"
                 else "Обработка звонков отключена. Штатные службы восстановлены.")
 
@@ -478,7 +501,9 @@ def main(argv):
             linux.switch_driver(current["module"], True, boot=True)
     elif argv == ["--recover"]:
         with locked(root):
-            restore(root)
+            if os.path.lexists(root / PENDING):
+                restore(root)
+                disarm(root)
     elif argv == ["--prepare"]:
         source = offline_pack()
         if source is not None:

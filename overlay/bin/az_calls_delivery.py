@@ -12,11 +12,11 @@ import tempfile
 import az_calls_assets as assets
 import az_release
 
-TAG = "calls-3"
+TAG = "calls-4"
 FILENAME = f"az-hub-{TAG}-linux-amd64.tar.xz"
 URL = f"https://github.com/blindtechnique/az-hub/releases/download/{TAG}/{FILENAME}"
-SIZE = 12580912
-SHA256 = "840acf70bf946a9847d842a4d13f442b67d9c8ff0b5d252ff66ead8d52a5aa4b"
+SIZE = 12581916
+SHA256 = "025b9eeddb1b4290cb459c6c48428282f48442d152b12f4d054df36afd24ff29"
 MAX_PAYLOAD = 48 * 1024 * 1024
 
 
@@ -33,7 +33,7 @@ def inventory(root):
         assets.trusted_path(base.parent, True)
     missing = []
     if os.path.lexists(base):
-        missing.extend(assets.verify(base, upgrade_wg=True))
+        missing.extend(assets.verify(base, allow_previous=True))
     else:
         missing.append("v1")
     if os.path.lexists(wide):

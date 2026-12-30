@@ -1,4 +1,4 @@
-"""Create or authenticate the companion source archive without altering calls-3."""
+"""Create or authenticate the companion source archive of the pinned calls package."""
 import argparse
 import io
 from pathlib import Path
@@ -14,7 +14,7 @@ import az_release
 import kit
 from inputs import require, sha
 
-NAME = 'az-hub-calls-3-source'
+NAME = f'az-hub-{delivery.TAG}-source'
 ARCHIVE = NAME + '.tar.xz'
 SUMS = 'SOURCE-SHA256SUMS'
 BUILD_FILES = ('README.md', 'inputs.py', 'tools.lock', 'kernel.lock', 'kit.py',
@@ -41,10 +41,12 @@ def verify(directory):
 
 
 def package(source, release, output):
-    require(delivery.TAG == 'calls-3', 'Review the source recipe for the next tag')
+    require(delivery.TAG == 'calls-4', 'Review the source recipe for the next tag')
     az_release.verify_directory(release, delivery.TAG)
     require(sha(release / delivery.FILENAME) == delivery.SHA256, 'Unexpected reference archive')
     paths = kit.sources(source)
+    require(sha(paths['patches/xray-vless.patch']) == sha(TOOLS / 'xray-vless.patch'),
+            'The Xray transport patch differs from the reviewed copy')
     paths.update({name: TOOLS / name for name in BUILD_FILES})
     paths.update({'release/' + name: REPO / name for name in RELEASE_FILES})
     paths['LICENSE'] = REPO / 'LICENSE'

@@ -95,7 +95,11 @@ def card_view(card: Payload) -> Payload:
     if card.get("access_warning"):
         out["access_warning"] = "Проверьте применение доступа в диагностике."
     if card.get("speed_unavailable"):
-        out["speed_unavailable"] = "Ограничитель скорости недоступен. Проверьте диагностику."
+        import az_queues as queues
+        reason = card["speed_unavailable"]
+        public = (queues.CERTIFICATE_ERROR, queues.OPENVPN_SETUP, queues.VLESS_SETUP, queues.MISSING_PROFILES)
+        out["speed_unavailable"] = (reason if reason in public else
+                                    "Ограничитель скорости недоступен. Проверьте диагностику.")
     out["device_limit"] = int(card.get("device_limit") or 0)
     out["devices"] = {key: dict(fields(dev, "label"), profile_count=len(dev["refs"]),
                                 pending=bool(dev.get("pending")))
