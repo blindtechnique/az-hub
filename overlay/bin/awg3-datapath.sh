@@ -106,13 +106,16 @@ nat_rules() {  # nat_rules -A|-D
 }
 
 cmd_run() {
+    local engine
     [ -f "$CONF" ] || { err "нет $CONF"; exit 1; }
-    command -v amneziawg-go >/dev/null || { err "amneziawg-go не установлен"; exit 1; }
+    # Служба отката без CAP_SYS_PTRACE сверяет путь процесса по argv[0].
+    engine="$(type -P amneziawg-go)" || { err "amneziawg-go не установлен"; exit 1; }
+    [[ "$engine" = /* && -x "$engine" ]] || { err "нужен полный путь к amneziawg-go"; exit 1; }
     # если интерфейс завис с прошлого раза — снимаем, иначе демон не стартует
     ip link del "$IFACE" 2>/dev/null || true
     rm -f "/var/run/amneziawg/$IFACE.sock" 2>/dev/null || true
     # -f: не уходить в фон, чтобы systemd видел процесс и мог его перезапускать
-    exec amneziawg-go -f "$IFACE"
+    exec "$engine" -f "$IFACE"
 }
 
 cmd_configure() {

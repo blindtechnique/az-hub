@@ -764,6 +764,36 @@ class Platform(unittest.TestCase):
                 linux.switch_driver("ovpn-14.ko", True, boot=True)
             run.assert_not_called()
 
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_stock_awg3_launcher_identifiable_by_restricted_recovery(self):
+        source = Path(linux.__file__).with_name("awg3-datapath.sh").read_text()
+        launcher = source[source.index("cmd_run()"):source.index("cmd_configure()")]
+        # Record the exact exec arguments without touching the network or sockets.
+        script = launcher + """
+            set -eu
+            PATH="$1"
+            CONF=amneziawg-go
+            IFACE=vpn-awg3
+            err() { :; }
+            ip() { echo cleanup; }
+            rm() { :; }
+            exec() { printf '%s\\0' "$@"; }
+            cmd_run
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            engine = Path(directory) / "amneziawg-go"
+            engine.touch(mode=0o755)
+            cmd = ["bash", "--noprofile", "--norc", "-c", script, "test"]
+            result = subprocess.check_output([*cmd, directory], cwd=directory)
+            self.assertEqual(result, b"cleanup\n" + os.fsencode(engine) + b"\0-f\0vpn-awg3\0")
+            with patch.object(os, "readlink", side_effect=PermissionError), \
+                    patch.object(Path, "read_bytes", return_value=result.split(b"\n", 1)[1]):
+                self.assertEqual(linux.executable("32"), str(engine))
+            for path in (".", "/nonexistent"):
+                failure = subprocess.run([*cmd, path], cwd=directory, capture_output=True)
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertFalse(failure.stdout)
+
     def test_worker_resolves_packaged_openvpn_only_for_verified_mainpid(self):
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory)/"openvpn"
