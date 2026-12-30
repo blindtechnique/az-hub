@@ -926,6 +926,43 @@ class Inventory(unittest.TestCase):
         for change in (dict(cookie="foreign"), dict(to="ifb2"), dict(addr="10.1.1.2"), dict(pref=23002)):
             self.assertFalse(queues.matches(rule, dict(entry, **change)))
 
+    def test_speed_releases_only_verified_filters_on_renamed_calls_link(self):
+        import az_queues as queues
+        import az_speed as speed
+
+        marker = self.root / "clsact/7"
+        marker.parent.mkdir()
+        state = self.root / "state"
+        for dev, (alias, _) in list(queues.WG_STANDBY.items()):
+            for name, ix in ((dev, 21), (alias, 7)):
+                (self.root / name).mkdir()
+                (self.root / name / "ifindex").write_text(str(ix))
+            marker.write_text(dev)
+            targets = [[dev, 7, 4, "10.1.1.1"]]
+            item = dict(dev=dev, ix=7, dir="ingress", pref=22001, proto="ip", to="ifb1",
+                        field="src_ip", addr="10.1.1.1", cookie="ours")
+            act = dict(kind="mirred", mirred_action="redirect", direction="egress", to_dev="ifb1", cookie="ours")
+            rule = dict(kind="flower", protocol="ip", pref=22001,
+                        options=dict(handle=1, keys=dict(src_ip="10.1.1.1"), actions=[act]))
+            with (patch.object(queues, "NET", self.root), patch.object(speed, "DIRECTORY", self.root),
+                  patch.dict(queues.WG_STANDBY, {dev: (alias, state)}),
+                  patch.object(queues, "filters", return_value=[rule]) as filters,
+                  patch.object(speed, "run", return_value='[{"kind":"clsact"}]') as run):
+                for ix, active in ((21, True), (7, False)):
+                    state.write_text(json.dumps(dict(index=ix, switch=active)))
+                    with self.assertRaises(ValueError):
+                        queues.remove_rules("card", [item], targets)
+                state.write_text(json.dumps(dict(index=7, switch=True)))
+                with self.assertRaises(ValueError):
+                    queues.remove_rules("card", [dict(item, cookie="foreign")], targets)
+                run.assert_not_called()
+                self.assertEqual(marker.read_text(), dev)
+                filters.side_effect = [[rule], [], []]
+                queues.remove_rules("card", [item], targets)
+                self.assertEqual([a[:5] for a, _ in run.call_args_list if "del" in a], [
+                    ("tc", "filter", "del", "dev", alias), ("tc", "qdisc", "del", "dev", alias)])
+                self.assertFalse(marker.exists())
+
     def test_partial_speed_only_selects_verified_peers(self):
         import az_queues as queues
         import az_speed as speed
