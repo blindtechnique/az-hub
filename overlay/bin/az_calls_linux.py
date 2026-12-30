@@ -141,16 +141,54 @@ def dco_ready(module):
             and Path("/sys/module/ovpn/parameters/az_calls").read_text().strip() == "Y")
 
 
+def native_dco(build: str) -> bool:
+    """Identify a fallback after reboot. This never authorizes unloading a new driver."""
+    if build == STOCK:
+        return True
+    if not build or build in MODULES.values() or os.uname().release == KERNEL:
+        return False
+    try:
+        # A newer kernel has its own build ID. Never treat an out-of-tree
+        # module as the kernel default, even if it is also called ovpn.
+        folder = Path("/sys/module/ovpn")
+        return (not (folder / "parameters/az_calls").exists()
+                and "O" not in (folder / "taint").read_text()
+                and run("modinfo", "-F", "intree", "ovpn") == "Y")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def retained_driver(spec: dict, before: dict) -> str:
+    """The journal records the native module that must survive off AND undo."""
+    selected = [d for d in spec.get("devices", []) if UNITS[d][0] == "ovpn"]
+    if not selected:
+        return ""
+    marked = {before[d].get("retain_dco", "") for d in selected}
+    need(len(marked) == 1)
+    return marked.pop()
+
+
+def compatibility_issue():
+    if os.uname().release != KERNEL:
+        return "для этого ядра нет совместимого модуля звонков"
+    if sha(Path("/boot/vmlinuz-" + KERNEL)) != IMAGE:
+        return "образ ядра отличается от проверенного"
+    if Path("/proc/sys/kernel/modules_disabled").read_text().strip() != "0":
+        return "изменение модулей ядра запрещено"
+    if Path("/sys/module/module/parameters/sig_enforce").read_text().strip() != "N":
+        return "ядро требует подписанные модули"
+    if "[none]" not in Path("/sys/kernel/security/lockdown").read_text():
+        return "ядро ограничивает загрузку модулей"
+    return ""
+
+
 def module_ok(module):
     if module not in MODULES or os.uname().release != KERNEL:
         return False
     path = module_path(module)
     if module in UDP21_HASHES:
         verify(path.parent, hashes=UDP21_HASHES)
-    return (sha(Path("/boot/vmlinuz-" + KERNEL)) == IMAGE
-            and Path("/proc/sys/kernel/modules_disabled").read_text().strip() == "0"
-            and Path("/sys/module/module/parameters/sig_enforce").read_text().strip() == "N"
-            and "[none]" in Path("/sys/kernel/security/lockdown").read_text()
+    return (not compatibility_issue()
             and run("modinfo", "-F", "vermagic", path) == run("modinfo", "-F", "vermagic", "ovpn"))
 
 
@@ -163,10 +201,11 @@ def switch_driver(module, enable, *, boot=False):
     """Called only after all affected instances stopped. Never force module removal."""
     need(module in MODULES)
     if enable:
-        verify(Path("/") / PACK)
+        # The pinned previous WG binaries do not affect the DCO payload.
+        verify(Path("/") / PACK, upgrade_wg=True)
         supported = module_ok(module) and variant(boot_policy() if boot else policy(),
                                                   udp21=module in UDP21_HASHES) == module
-        if not supported and boot and driver() in ("", STOCK):
+        if not supported and boot and (not driver() or native_dco(driver())):
             # A change in routing policy must not prevent ordinary OpenVPN boot.
             # Status checks use the active driver, never this oneshot's exit code.
             print("Изменились условия загрузки модуля звонков. Сохранён штатный запуск OpenVPN.")
@@ -389,8 +428,14 @@ def inspect_service(dev, p, managed):
         core = Path("/opt/antizapret-vless/current/xray")
         body = json.loads(conf.read_bytes())
         entry["core"] = sha(core)
-        if entry["core"] != XRAY or not tls_backend(body):
-            entry["reason"] = "другая сборка Xray или транспорт"
+        if entry["core"] != XRAY:
+            if managed and os.path.samefile(executable(p["MainPID"]), core):
+                entry["reason"] = "работает выбранная сборка Xray без модуля звонков"
+                entry["retain_core"] = True
+            else:
+                entry["reason"] = "другая сборка Xray"
+        elif not tls_backend(body):
+            entry["reason"] = "нет транспорта XHTTP TLS"
         elif not managed and not os.path.samefile(executable(p["MainPID"]), core):
             entry["reason"] = "другой процесс Xray"
     else:
@@ -432,7 +477,8 @@ def inspect(root, owned):
     need(root == Path("/") and os.geteuid() == 0)
     pack = "готов"
     try:
-        verify(root / PACK)
+        if verify(root / PACK, upgrade_wg=True):
+            pack = "устарел"
         need(os.uname().machine == "x86_64")
     except (ValueError, OSError):
         pack = "нужен проверенный пакет linux-amd64"
@@ -469,8 +515,15 @@ def inspect(root, owned):
     if dco:
         try:
             mod_id = driver()
-            expected = MODULES.get(module) if set(owned).intersection(dco) else STOCK
+            managed = bool(set(owned).intersection(dco))
+            expected = MODULES.get(module) if managed else STOCK
             live_dco = devices()
+            if managed and native_dco(mod_id):
+                # The boot loader declined a replacement. Only remove our
+                # systemd dependencies, without stopping any OpenVPN instance.
+                for dev in dco:
+                    if dev in owned:
+                        services[dev]["retain_dco"] = mod_id
             need(sorted(dco) == live_dco and expected and mod_id == expected)
             need(not os.path.lexists(root / "etc/systemd/system/az-ovpn-dco.service"))
             if set(owned).intersection(dco):
@@ -482,12 +535,18 @@ def inspect(root, owned):
             need(all(not services[d]["reason"] for d in dco))
             need(module_ok(module))
         except PROBE_ERRORS:
+            try:
+                issue = compatibility_issue()
+            except PROBE_ERRORS:
+                issue = "не удалось проверить ядро"
             for d in dco:
                 if not services[d]["reason"]:
-                    services[d]["reason"] = (
-                        "работает штатный DCO, обработка звонков отключена" if d in owned and mod_id == STOCK else
-                        "DCO сохранится, не совпали драйвер, ядро, политика или состав интерфейсов")
+                    if services[d].get("retain_dco"):
+                        services[d]["reason"] = "работает штатный DCO, " + (issue or "обработка звонков отключена")
+                    else:
+                        services[d]["reason"] = "DCO сохранится, " + (issue or "проверьте драйвер, сети и интерфейсы")
     return dict(services=services, nets=nets, pack=pack, module=module, driver=mod_id, live_dco=live_dco,
+                needs_udp21=bool(wide) and not os.path.lexists(root / UDP21_PACK),
                 busy=Path("/var/lib/az-hub/update/pending.json").exists()
                 or Path("/var/lib/az-hub-base-update/pending.json").exists()
                 or list_update_busy(run))
@@ -509,20 +568,26 @@ def running(dev, props, enabled):
         if kind == "awg":
             numbers = (Path("/run/az-relays") / (dev + ".stats")).read_text().split()
             need(len(numbers) == 7 and numbers[0] == props["MainPID"] and numbers[1] == numbers[2])
+    elif kind == "vless":
+        need(os.path.samefile(executable(props["MainPID"]), Path("/opt/antizapret-vless/current/xray")),
+             "Не подтверждён возврат выбранной сборки Xray.")
     else:
-        need(not executable(props["MainPID"]).startswith("/" + PACK + "/")
-             if props["MainPID"] != "0" else kind == "awg")
+        need(props["MainPID"] == "0" or not executable(props["MainPID"]).startswith("/" + PACK + "/"))
 
 
 def check_after(spec, before, enabled):
+    keep = retained_driver(spec, before)
     if spec["module"]:
-        need(dco_ready(spec["module"]) if enabled else driver() == STOCK)
+        if keep:
+            need(driver() == keep and native_dco(keep), "Во время операции изменился драйвер DCO.")
+        else:
+            need(dco_ready(spec["module"]) if enabled else driver() == STOCK)
         active = devices()
         need(active == sorted(d for d in spec["devices"] if UNITS[d][0] == "ovpn"))
         for dev in active:
             if "prefix" in before[dev]:
                 need(live_prefix(dev) == before[dev]["prefix"], "Подсеть OpenVPN изменилась.")
-                if enabled and before[dev]["prefix"] == 21:
+                if enabled and not keep and before[dev]["prefix"] == 21:
                     check_udp21(dev)
     for dev, entry in before.items():
         if "pid" not in entry:
@@ -534,11 +599,17 @@ def check_after(spec, before, enabled):
         if dev not in spec["devices"]:
             need(p["MainPID"] == entry["pid"])
             continue
+        if keep and kind == "ovpn":
+            need(p["MainPID"] == entry["pid"], "OpenVPN перезапустился во время операции.")
         if kind in ("wg", "awg"):
             need(peer_signature(kind, dev)[0] == entry["signature"], "Изменились параметры пиров.")
             need(int((Path("/sys/class/net") / dev / "mtu").read_text()) == entry["mtu"], "Изменился MTU.")
-        running(dev, p, enabled)
-    if enabled:
+        if kind == "vless" and entry.get("retain_core"):
+            need(p["MainPID"] == entry["pid"] and sha(Path("/opt/antizapret-vless/current/xray")) == entry["core"])
+            running(dev, p, False)
+        else:
+            running(dev, p, enabled)
+    if enabled and not keep:
         need(policy() == spec["nets"])
 
 

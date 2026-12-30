@@ -192,9 +192,14 @@ class Messages(unittest.TestCase):
             _, body, markup = show.await_args.args
             self.assertIn("&lt;alpha&gt;", body)
             buttons = [b.callback_data for row in markup.inline_keyboard for b in row]
-            self.assertEqual("admins:list" in buttons, privileged)
+            self.assertNotIn("admins:list", buttons)
             self.assertEqual("geo:status" in buttons, privileged)
-            self.assertEqual(buttons[-1], "menu:main")
+            self.assertEqual(buttons[-1], "menu:service")
+            event.from_user = event.message.chat
+            asyncio.run(bot_info.section(event, "menu:settings", stats=None, manager=manager, show=show, backup=True))
+            rows = show.await_args.args[2].inline_keyboard
+            self.assertEqual(any(b.callback_data == "admins:list" for row in rows for b in row), privileged)
+            self.assertEqual(rows[-1][0].callback_data, "menu:main")
 
 
 if __name__ == "__main__":

@@ -774,6 +774,131 @@ class Budget(unittest.TestCase):
         self.assertEqual(self.show()["budget"]["used"],79)
         self.assertTrue(hub.closed(next(c for c in self.call("list")["clients"] if c["name"]=="wire")))
 
+    def test_scheduled_meter_busy_error_replay_and_real_check_time(self):
+        import fcntl
+        self.key = self.ids["wire"]
+        self.apply("budget", "0.0001")
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',5000,300)")
+
+        def tick(stamp):
+            cycle = quota.Cycle()
+            with patch.object(time, "time", return_value=stamp):
+                report = access.sync(self.root, lambda *a, **k: "", cycle=cycle)
+            return cycle, report
+
+        now = int(time.time()) - 70
+        rev = self.show()["revision"]
+        first, _ = tick(now)
+        self.assertTrue(first.urgent)
+        self.assertEqual(self.show()["quota_checked"], now)
+        self.assertEqual(self.show()["revision"], rev)
+        import az_console_card
+        self.assertIn(time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(now)),
+                      az_console_card.overview(self.show(), {}))
+        saved = self.path.read_bytes()
+        with self.path.with_suffix(".actions.lock").open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            cycle, _ = tick(now+35)
+            self.assertIsNone(cycle.receipt)
+            self.assertFalse(cycle.urgent)
+            # Even a renewed firewall heartbeat cannot certify a busy meter.
+            self.assertEqual(self.show()["access_checked"], now+35)
+            self.assertEqual(self.show()["quota_checked"], now)
+        with patch.object(quota, "sample", side_effect=ValueError("snapshot unavailable")):
+            cycle, report = tick(now+40)
+        self.assertEqual(report["errors"], ["snapshot unavailable"])
+        self.assertFalse(cycle.urgent)
+        self.assertEqual(self.show()["quota_checked"], now)
+        cycle, _ = tick(now+45)
+        self.assertFalse(cycle.urgent)
+        self.assertEqual(self.show()["quota_checked"], now+45)
+        self.assertEqual(self.show()["budget"]["used"], 5300)
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.apply("budget", "reset")
+        self.assertNotIn("quota_checked", self.show())
+        self.assertFalse(tick(now+50)[0].urgent)
+        self.assertEqual(self.show()["budget"]["used"], 0)
+
+    def test_near_limit_uses_observed_rate_once_and_preserves_throttle(self):
+        big = dict(limit=10*quota.GIB, used=9*quota.GIB)
+        self.assertTrue(quota.near_limit(big, quota.GIB, 10))
+        self.assertFalse(quota.near_limit(big, quota.GIB, 60))
+        self.assertFalse(quota.near_limit(big, 10**6, 2))
+        small = dict(limit=64000, used=100, throttle=2)
+        self.assertTrue(quota.near_limit(small, 8192, 10))
+        for advance in (0, 100, -5000):
+            self.assertFalse(quota.near_limit(small, advance, 2))
+        self.assertFalse(quota.near_limit(dict(small, used=64000), 8192, 2))
+
+    def test_one_scheduled_pass_for_250_cards_and_1000_peers(self):
+        # Bound work independent of runner speed. Repeating the same snapshot
+        # must not write a second registry or start one job per card.
+        rows = [f"# Client = c{i}\n[Peer]\nPublicKey = fixture{i}\n"
+                f"AllowedIPs = 10.77.{i//250}.{i%250+1}/32\n" for i in range(1000)]
+        (self.root/"etc/wireguard/vpn.conf").write_text("".join(rows))
+        refs = [hub.fingerprint("wg/vpn", f"fixture{i}") for i in range(1000)]
+        groups = {r[:20]: dict(refs=refs[i:i+4], description="", public=[],
+                               budget=dict(limit=65536, used=0, marks={}, vless={}))
+                  for i, r in enumerate(refs) if i % 4 == 0}
+        hub.save(self.path, groups)
+        with closing(stats.db()) as db, db:
+            db.executemany("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES(?,1800,248)",
+                           [(f"fixture{i}",) for i in range(1000)])
+        for first in (True, False):
+            cycle = quota.Cycle()
+            with patch.object(hub, "inspect", wraps=hub.inspect) as inspect, \
+                    patch.object(hub, "save", wraps=hub.save) as save, \
+                    patch.object(hub, "load", wraps=hub.load) as load, \
+                    patch.object(quota, "sample") as sample, \
+                    patch.object(quota, "totals", wraps=quota.totals) as totals:
+                start = time.process_time()
+                report = access.sync(self.root, lambda *a, **k: "", cycle=cycle)
+                cpu = time.process_time() - start
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(len(report["quota"]["cards"]), 250)
+            self.assertLess(cpu, 1.5, "CPU budget per access pass without protocol subprocesses")
+            self.assertEqual((inspect.call_count, totals.call_count, sample.call_count), (1, 1, 1))
+            self.assertLessEqual(load.call_count, 2)
+            self.assertEqual(save.call_count, int(first))
+            self.assertEqual({g["budget"]["used"] for g in hub.load(self.path).values()}, {8192})
+            with patch.object(access, "run") as run:
+                access._early_checks(cycle)
+                if first:
+                    run.assert_called_once_with("systemctl", "restart", "--no-block", "az-hub-access.quota.timer")
+                else:
+                    run.assert_not_called()
+
+    def test_missing_live_dump_cannot_certify_quota_or_rollover(self):
+        with patch.object(stats, "IFACES", [("lo", "wg", "vanilla")]), \
+                patch.object(stats, "dump_iface", return_value=""):
+            with self.assertRaisesRegex(ValueError, "счётчики lo"):
+                stats.poll(fast=True)
+
+    def test_vless_hold_only_at_transition_no_restart_or_early_recharge(self):
+        self.apply("merge", self.ids["proxy"])
+        self.apply("budget", "0.0001")
+        self.poll(self.session(1, 150000, 300))
+        with patch.object(access, "check_vless", side_effect=access.AwaitingXray("pending")), \
+                patch.object(access, "openvpn"):
+            now = int(time.time())
+            for delay in (0, 5, 11):
+                cycle = quota.Cycle()
+                with patch.object(time, "time", return_value=now+delay):
+                    result = access.sync(self.root, lambda *a, **k: "", cycle=cycle)
+                self.assertIn("waiting_since", result)
+                self.assertEqual(cycle.vless_hold, delay < 8)
+                self.assertEqual(cycle.urgent, delay < 8)
+                with patch.object(access, "run") as run:
+                    access._early_checks(cycle)
+                    if delay < 8:
+                        run.assert_any_call("systemctl", "start", "--no-block", "az-vless-sync.service")
+                        run.assert_any_call("systemctl", "restart", "--no-block", "az-hub-access.quota.timer")
+                        self.assertEqual(run.call_count, 2)
+                    else:
+                        run.assert_not_called()
+                self.assertEqual(self.show()["budget"]["used"], 150300)
+
     def test_firewall_and_release(self):
         self.key=self.ids["wire"]
         self.apply("budget","0.000001")

@@ -55,6 +55,8 @@ class PageUnavailable(ValueError):
 
 
 def verify_plan(plan):
+    require(not os.path.lexists(recovery.ROOT.parent / "components/whatsapp-pending.json"),
+            "Сначала завершите откат компонента «Звонки WhatsApp».")
     require(plan["target"] in hub.CHANNELS and re.fullmatch("[a-f0-9]{40}", plan["sha"]),
             "Неверная версия")
     current = hub.inventory(hub.DEST, plan["branch"])

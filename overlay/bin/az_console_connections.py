@@ -5,7 +5,8 @@ import shutil
 import az_clients as hub
 import az_console as ui
 from az_connections import MODES
-from az_console_card import add_profile, apply, fresh, profiles
+from az_console_card import add_profile
+from az_console_common import apply, can_add_profile, fresh
 from az_identity import Record
 
 Cell = tuple[str, str]
@@ -55,16 +56,18 @@ def preview(root: Path, card: Record, changes: dict[Cell, bool]) -> bool:
 
 
 def select(card: Record, draft: dict[Cell, bool], changes: dict[Cell, bool],
-           pos: int, note: str) -> tuple[int, Cell]:
+           pos: int, note: str, *, proxy: bool = False) -> tuple[int, Cell]:
     cells: dict[Cell, str] = {}
     colors = {}
-    hints = ["✓ разрешено   × выключено   + добавить профиль"]
+    can_add = can_add_profile(card)
+    absent = "+" if can_add else "—"
+    hints = ["✓ разрешено   × выключено   " + ("+ добавить профиль" if can_add else "— нет профиля")]
     for row in card["connections"]["rows"]:
         for mode in MODES:
             cell = (row["id"], mode)
-            mark = "+" if cell not in draft else "✓" if draft[cell] else "×"
+            mark = absent if cell not in draft else "✓" if draft[cell] else "×"
             cells[cell] = mark + " " + ui.clean(row["label"]) + (" *" if cell in changes else "")
-            colors[len(cells)] = "36" if cell in changes else {"✓": "32", "×": "33", "+": "2"}[mark]
+            colors[len(cells)] = "36" if cell in changes else {"✓": "32", "×": "33", absent: "2"}[mark]
     pairs = len(cells) // 2
     for mode, label in MODES.items():
         values = [on for (_, m), on in draft.items() if m == mode]
@@ -76,9 +79,13 @@ def select(card: Record, draft: dict[Cell, bool], changes: dict[Cell, bool],
         cells["review", ""] = f"Проверить изменения · {len(changes)}"
         cells["reset", ""] = "Отменить изменения"
     else:
-        cells["profiles", ""] = "Профили и файлы"
-        if not card["missing"] and not hub.closed(card):
+        from az_console_delivery import configurable
+        if can_add:
             cells["add", ""] = "Добавить протокол"
+        if card.get("router_capable") or any(configurable(r) for r in card["profiles"]):
+            cells["apps", ""] = "Приложения, файлы и роутер" if card.get("router_capable") else "Приложения и файлы"
+        if proxy:
+            cells["proxy", ""] = "Прокси Telegram"
     if hub.closed(card):
         hints.append("Действует общая блокировка.")
     if card.get("access_warning"):
@@ -91,15 +98,17 @@ def select(card: Record, draft: dict[Cell, bool], changes: dict[Cell, bool],
     return pos, list(cells)[pos - 1] if pos else ("", "")
 
 
-def edit(root: Path, card: Record) -> str | None:
+def edit(root: Path, card: Record) -> None:
+    import az_mt_users
     pos, note = 1, ""
     while True:
+        proxy = az_mt_users.available(root)
         rows = card["connections"]["rows"]
         original = {(r["id"], m): r[m] for r in rows for m in MODES if r[m] is not None}
         draft = original.copy()
         while True:
             changes = {key: on for key, on in draft.items() if on != original[key]}
-            pos, cell = select(card, draft, changes, pos, note)
+            pos, cell = select(card, draft, changes, pos, note, proxy=proxy)
             if not pos:
                 return None
             note = ""
@@ -113,6 +122,9 @@ def edit(root: Path, card: Record) -> str | None:
                 draft[cell] = not draft[cell]
                 continue
             if mode:
+                if not can_add_profile(card):
+                    note = "Добавление недоступно. Проверьте доступ, имя и отсутствующие профили."
+                    continue
                 if changes:
                     note = "Перед добавлением профиля сохраните или отмените изменения."
                     continue
@@ -128,12 +140,13 @@ def edit(root: Path, card: Record) -> str | None:
                     continue
                 note = "Сохранено. Проверьте применение после синхронизации."
                 pos = 1
-            elif action == "profiles":
-                deleted = profiles(root, card["id"], back="К подключениям")
-                if deleted:
-                    return deleted
-                pos = 1
             elif action == "add":
                 note = add_profile(root, fresh(root, card))
+            elif action == "apps":
+                import az_console_delivery
+                note = az_console_delivery.applications(root, fresh(root, card))
+            elif action == "proxy":
+                from az_console_card import mtproxyl
+                mtproxyl(root, fresh(root, card), back="К подключениям")
             break
         card = hub.request(root, "show", card["id"])

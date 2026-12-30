@@ -144,11 +144,12 @@ def prepare(dest: Path) -> Path:
 
 USER = "az-hub-bot"
 WORKERS = "reader limits profiles delivery archive components settings doctor updates admin geo".split()
-UNITS = ("az-hub-quic-repair.service", *(f"az-hub-{w}{suffix}" for w in WORKERS
+TRANSPORT = "az-hub-telegram.service"
+UNITS = ("az-hub-quic-repair.service", "az-hub-telegram.socket", TRANSPORT, *(f"az-hub-{w}{suffix}" for w in WORKERS
                                          for suffix in (".socket", "@.service")))
 SCRIPTS = ("az_audit.py", "az_approval.py", "restore_guide.py", "az_bot_presence.py",
            "az_bot_clients.py", "az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py",
-           "az_bot_files.py", "az_bot_hwid.py",
+           "az_bot_files.py", "az_bot_hwid.py", "az_console_requests.py",
            *(f"az_bot_{w}.py" for w in WORKERS))
 
 
@@ -240,6 +241,14 @@ def frontend(dest: Path, edits: Iterable[Edit]) -> str:
 
 
 def matches(template: str, service: str) -> bool:
+    if "LoadCredential=bot.env:" in template:
+        return matches_mounts(template, service)
+    if "UnsetEnvironment=AWG_BOT_TOKEN\n" in template and "UnsetEnvironment=" not in service:
+        # Exact pre-transport unit only. Do not accept partially disabled protection.
+        template = (template.replace("UnsetEnvironment=AWG_BOT_TOKEN\n", "")
+                    .replace("Environment=AZ_HUB_TELEGRAM_TRANSPORT=unix\n", "")
+                    .replace(" az-hub-telegram.socket\n", "\n")
+                    .replace("RestrictAddressFamilies=AF_UNIX\n", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"))
     # Also recognize the two exact generations before Docker and MTProxyL.
     if "InaccessiblePaths=-/run/docker.sock\n" not in service:
         template = template.replace("InaccessiblePaths=-/run/docker.sock\n", "")
@@ -249,6 +258,10 @@ def matches(template: str, service: str) -> bool:
     if "EnvironmentFile=/opt/antizapret-awg/bot.env\n" in service:
         template = template.replace("EnvironmentFile=/var/lib/az-hub/state/bot.env\n",
                                     "EnvironmentFile=/opt/antizapret-awg/bot.env\n")
+    return matches_mounts(template, service)
+
+
+def matches_mounts(template: str, service: str) -> bool:
     pattern = re.escape(template).replace("@RUNTIME@", r"cpython-\d+-[0-9a-f]{64}-isolated")
     return bool(re.fullmatch(pattern.replace("@SOURCE@", r"frontend-[0-9a-f]{64}"), service))
 
@@ -258,6 +271,8 @@ def deployment(dest: Path, units: Path, edits: Iterable[Edit], python: Path) -> 
     for name in SCRIPTS:
         result.append((dest / name, (ROOT / "overlay/bin" / name).read_bytes(), 0o644))
     for name in UNITS:
+        if name == TRANSPORT:
+            continue  # The same immutable mounts as the frontend, rendered below.
         path = units / name
         data = (ROOT / "overlay/systemd" / name).read_bytes()
         if path.is_symlink() or (path.exists() and not path.read_bytes().startswith(b"# Managed by AZ Hub Telegram\n")):
@@ -266,18 +281,41 @@ def deployment(dest: Path, units: Path, edits: Iterable[Edit], python: Path) -> 
     # The limits worker cannot create units in /etc. Install definitions
     # here, retaining lazy activation on the first confirmed restriction.
     import az_access
+    from az_install_manifest import checkout_paths
+    az_paths = checkout_paths(ROOT)
     result.extend(az_access.timer_edits(units))
     account()
+    if dest.parts[-2:] == az_paths.PROGRAM.parts[-2:]:
+        # The archive service can read the key but cannot create it on first use.
+        az_paths.prepare_backup_key(dest.parent.parent)
+        # Reserve the mount point at deployment so a confirmed download never
+        # needs write access to /opt, the hub itself or systemd definitions.
+        calls = dest.parent / "az-hub-whatsapp"
+        if not os.path.lexists(calls):
+            calls.mkdir(mode=0o755)
+            calls.chmod(0o755)
     source = frontend(dest, edits)
-    template = (ROOT / "bot/awg-bot.service").read_text()
-    unit = template.replace("@RUNTIME@", python.parents[1].name).replace("@SOURCE@", source)
+
+    def render(template: str) -> bytes:
+        unit = template.replace("@RUNTIME@", python.parents[1].name).replace("@SOURCE@", source)
+        unit = unit.replace("/opt/antizapret-awg", str(dest))
+        return unit.replace("/var/lib/az-hub/state/bot.env", str(az_paths.data(dest) / "bot.env")).encode()
+
+    gateway = units / TRANSPORT
+    template = (ROOT / "bot" / TRANSPORT).read_text()
+    transport = render(template)
+    if gateway.is_symlink() or (gateway.exists() and not gateway.is_file()):
+        raise ValueError(f"Проверьте путь службы {gateway}")
+    if gateway.exists() and gateway.read_bytes() != transport:
+        previous_unit = gateway.read_text().replace(str(az_paths.data(dest) / "bot.env"), "/var/lib/az-hub/state/bot.env")
+        if not matches(template, previous_unit.replace(str(dest), "/opt/antizapret-awg")):
+            raise ValueError(f"Проверьте стороннюю службу {gateway}")
+    result.append((gateway, transport, 0o644))
+    service = render((ROOT / "bot/awg-bot.service").read_text())
     import az_bot_envs
     path = units / "awg-bot.service"
     parent = dest / "bot-envs"
     previous = az_bot_envs.references(parent, path.read_text()) if path.exists() else set()
-    import az_paths
-    unit = unit.replace("/var/lib/az-hub/state/bot.env", str(az_paths.data(dest) / "bot.env"))
-    service = unit.replace("/opt/antizapret-awg", str(dest)).encode()
     _plans[parent] = (service, previous)
     result.append((path, service, 0o644))
     return result

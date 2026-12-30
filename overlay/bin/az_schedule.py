@@ -312,6 +312,8 @@ def main(argv, root=Path("/")):
     options.add_argument("--approval", help="Подтверждения Telegram · on | off | status | номер запроса | "
                          "категория:on или :off (roles, restore, hub, base, components)")
     options.add_argument("--audit", action="store_true", help="Журнал действий администраторов, UTC")
+    cli.add_argument("--card", help="Для --audit · ID карточки")
+    cli.add_argument("--export", help="Для --audit · CSV за 1, 7, 30 дней или за даты «ДД.ММ.ГГГГ ДД.ММ.ГГГГ» UTC")
     options.add_argument("--identities", action="store_true",
                          help="Постоянные ID сервера, карточек и устройств в JSON")
     options.add_argument("--menu", action="store_true", help="Открыть консоль")
@@ -322,6 +324,10 @@ def main(argv, root=Path("/")):
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if not args.audit and (args.card is not None or args.export is not None):
+        cli.error("--card и --export доступны только с --audit")
+    if args.card is not None and not re.fullmatch("[0-9a-f]{20}", args.card):
+        cli.error("Укажите полный локальный ID карточки из az-hub --identities.")
     if args.identities:
         import json
         import az_clients
@@ -340,12 +346,17 @@ def main(argv, root=Path("/")):
         from az_setup_runner import show_review
         raise SystemExit(show_review(root))
     if args.audit:
+        if root == Path("/") and os.geteuid():
+            raise PermissionError("Нужен root.")
         if not (root/"var/lib/az-hub-audit/actions.db").exists():
             print("Пока нет записей.")
             return
         import az_audit
+        if args.export is not None:
+            print(az_audit.save_export(root, args.card or "", args.export))
+            return
         for offset in range(0, az_audit.LIMIT, az_audit.PAGE):
-            data = az_audit.page(root, offset)
+            data = az_audit.page(root, offset, args.card or "")
             for row in data["rows"]:
                 print(" · ".join(str(item) for item in [row[0], row[1] or "CLI", *row[2:]] if item))
             if not data["more"]:

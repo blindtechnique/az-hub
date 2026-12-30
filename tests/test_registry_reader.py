@@ -131,6 +131,18 @@ class RegistryReader(unittest.TestCase):
                 reader.fetch("list")
             self.assertEqual(call.call_count, 2)
 
+    def test_quota_time_is_visible_without_private_counters(self):
+        import client_card
+        full = self.merged()
+        full.update(quota_checked=1704067205, access_checked=1704067290,
+                    budget=dict(limit=2048, used=1024, marks={"private-test": 99}))
+        card = service.card_view(full)
+        self.assertNotIn("access_checked", card)
+        self.assertNotIn("marks", card["budget"])
+        text, _ = client_card.render_card(card, [(False, [])] * len(card["profiles"]), page_available=False)
+        self.assertIn("Сверка квоты · 01.01.2024 00:00:05 UTC", text)
+        self.assertNotIn("Сверка квоты", client_card.budget_text({"limit": 0}, 1704067205))
+
     def test_online_mixed_and_legacy_details(self):
         full = self.merged()
         self.assertIsNone(live.live_sources(self.root))
@@ -716,7 +728,8 @@ with socket.socket(socket.AF_UNIX) as conn:
         def fetch(op, key):
             reads.append((op, key, reader._actor.get(), bot.bot_admins.request_actor()))
             n = 1024 if len(reads) <= 2 else 2048
-            full["traffic"][ref] = dict(total=n, down=n, up=0, online=None if len(reads) <= 2 else True)
+            full["traffic"][ref] = dict(total=n, down=n, up=0, online=None if len(reads) <= 2 else True,
+                                        recent=[dict(ip="192.0.2.9", seen=100, location="ISP · Город")])
             return service.card_view(full)
 
         async def exercise(bot):
@@ -753,6 +766,11 @@ with socket.socket(socket.AF_UNIX) as conn:
                     self.assertIn("🟢 Онлайн", last.args[0])
                     self.assertIn("1 КБ", first.args[0])
                     self.assertIn("2 КБ", last.args[0])
+                    for view in (first, last):
+                        for label in ("Описание", "&lt;phone&gt; &amp; office", "Только для администратора",
+                                      "192.0.2.9", "ISP · Город"):
+                            self.assertIn(label, view.args[0])
+                        self.assertNotIn("<phone>", view.args[0])
                     self.assertIn("reply_markup", last.kwargs)
                     m.answer.assert_not_awaited()
                     state.clear.assert_awaited_once()
@@ -868,8 +886,8 @@ assert "alex" in text and "&lt;phone&gt;" in text
 assert "🟢 Онлайн" in text and "8.8.8.8" in text and "сейчас" in text
 assert not set(sys.modules).intersection({"az_clients", "az_bot_presence", "awg_stats"})
 text, rows = asyncio.run(reader.card(key,view="protocols"))
-assert "Профили и файлы" in text
-assert len(rows)==3 and rows[-1]==[("⬅️ Назад","hub:card:"+key)]
+assert "Профили и ключи" in text
+assert len(rows)==3 and rows[-1]==[("⬅️ Назад","hub:extra:"+key)]
 assert all(len(row)==1 and row[0][1].startswith("hub:open:"+key+":") for row in rows[:-1])
 assert any("WireGuard / AWG 1.5" in button for row in rows for button,_ in row)
 assert any("🟢 VLESS" in button for row in rows for button,_ in row)

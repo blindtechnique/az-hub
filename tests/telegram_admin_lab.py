@@ -70,27 +70,27 @@ async def main(root):
     with patch.object(b, "stats", return_value="offline"), patch.object(b, "versions", return_value="fixture"):
         await feed("admins:list", uid=42, chat=43)
         assert not transport.calls
-        await feed("info:server", uid=43)
+        await feed("menu:settings", uid=43)
         assert "admins:list" not in buttons().values()
         await feed("admins:remove:42", uid=43)
         assert transport.calls[-1].__api_method__ == "answerCallbackQuery"
-        await feed("info:server")
-        await feed(buttons()["👤 Администраторы"])
+        await feed("menu:settings")
+        await feed(buttons()["👤 Администраторы и права"])
         assert "@owner" in transport.calls[-1].text
         assert buttons()["Убрать @second"] == "admins:remove:43"
         await feed(buttons()["Повысить"])
         assert "суперадмина" in transport.calls[-1].text
         await feed(confirm())
         assert b.bot_updates.configured_managers() == {42,43}
-        await feed("menu:main", uid=43)
+        await feed("menu:service", uid=43)
         assert {"archive:restore","upd:menu"} <= set(buttons().values())
-        await feed("notify:menu", uid=43)
+        await feed("menu:reports", uid=43)
         assert "schedule:report" in buttons().values()
         await feed("admins:list")
         await feed(buttons()["Понизить"])
         await feed(confirm())
         assert b.bot_updates.configured_managers() == {42}
-        await feed("menu:main", uid=43)
+        await feed("menu:service", uid=43)
         assert not {"archive:restore","upd:menu"}.intersection(buttons().values())
         await feed("admins:list")
         await feed(buttons()["➕ Добавить администратора"])
@@ -103,7 +103,7 @@ async def main(root):
         await feed(buttons()["⬅️ Назад"])
         assert "admins:list" in buttons().values()
         await feed(buttons()["⬅️ Назад"])
-        assert "info:server" in buttons().values()
+        assert "menu:service" in buttons().values()
         print("Owner, private chat, usernames, cancelled confirmation and Back OK")
 
         with (patch.object(b, "standalone_vless", return_value=False),
@@ -113,7 +113,7 @@ async def main(root):
             assert "Проверка пройдена" in transport.calls[-1].text
             await feed(buttons()["⬅️ Назад"])
             assert "upd:check" in buttons().values()
-            assert buttons()["⬅️ Назад"] == "menu:main"
+            assert buttons()["⬅️ Назад"] == "menu:service"
 
         async def vless(*args):
             if args == ("list", "--all"):
@@ -173,7 +173,7 @@ async def main(root):
         assert list(transport.files) == ["antizapret-demo.ovpn"]
         await feed("cldl:ovpn:demo", uid=43)
         assert list(transport.files) == ["antizapret-demo.ovpn", "vpn-demo.ovpn"]
-        assert "info:server" in buttons().values()
+        assert "menu:service" in buttons().values()
         print("Revocation between files, re-grant, fresh export and main menu OK")
 
         transport.started.clear()
@@ -220,7 +220,7 @@ async def main(root):
                 assert sum("vpn://fixture" in (getattr(m, "text", "") or "") for m in batch) == photos
                 assert sum(m.__api_method__ == "deleteMessage" for m in batch) == 1
                 assert sum(bool(getattr(m, "reply_markup", None)) for m in batch) == 1
-                assert "info:server" in buttons().values()
+                assert "menu:service" in buttons().values()
             print("AWG 2.0/3.1, stock WG/AWG 1.5, captions, QR, links and one main menu OK")
 
         settings = dict(heading="", tab="", accent="", icon=False, public=False)
@@ -336,7 +336,7 @@ async def main(root):
             assert batch[1].text == "Страница подключения · demo\n" + page
             assert batch[2].caption == "Страница подключения · demo"
             assert all(m.protect_content is False for m in batch[1:3])
-            assert "info:server" in buttons().values()
+            assert "menu:service" in buttons().values()
             print("Legacy WG menu, previous URL, client name, forwardable link and QR, one main menu OK")
 
 

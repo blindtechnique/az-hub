@@ -409,6 +409,184 @@ class Administration(unittest.TestCase):
         self.assertNotIn("private",out.getvalue())
         self.assertNotIn(self.key,out.getvalue())
 
+    def test_add_existing_admin_keeps_input_and_does_not_prepare_grant(self):
+        state = AsyncMock()
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=42), answer=AsyncMock(), text="")
+        menu = bot_admins.AdminMenu(AsyncMock(), {42, 43, 44}, 42, "input", lambda _: True,
+                                    AsyncMock(), AsyncMock())
+        with (patch.object(bot_admins.AdminMenu, "managers", return_value={42, 44}),
+              patch.object(bot_admins, "kb", side_effect=lambda rows: rows),
+              patch.object(bot_admins, "isolated", return_value=True),
+              patch.object(bot_admins, "request_actor", return_value=42),
+              patch.object(bot_admins, "personal", return_value={"confirm": "a" * 64}) as plan):
+            asyncio.run(menu.menu(msg, state, "admins:add"))
+            for value, reason in ((" 43 ", "уже администратор"), ("42", "уже владелец бота"),
+                                  ("44", "уже суперадминистратор"), ("@wrong", "числовой"),
+                                  ("0", "числовой"), (str(2**52), "Слишком большой"),
+                                  ("9" * 5000, "Слишком большой")):
+                msg.text = value
+                asyncio.run(menu.typed_value(msg, state))
+                self.assertIn(reason, msg.answer.await_args.args[0])
+                self.assertIn("admins:list", str(msg.answer.await_args.kwargs["reply_markup"]))
+            plan.assert_not_called()
+            state.clear.assert_awaited_once()
+            state.update_data.assert_not_awaited()
+            menu.bot.get_chat.assert_not_awaited()
+            # Retry a valid new ID in the same prompt. Confirming is still required.
+            msg.text = "45"
+            with patch.object(bot_admins.AdminMenu, "label", new=AsyncMock(return_value="@new")):
+                asyncio.run(menu.typed_value(msg, state))
+            plan.assert_called_once_with(42, "add", 45)
+            self.assertIn("admins:apply:", str(msg.answer.await_args.kwargs["reply_markup"]))
+            menu.save.assert_not_awaited()
+            self.assertEqual(menu.admins, {42, 43, 44})
+            msg.from_user.id = 43
+            msg.answer.reset_mock()
+            asyncio.run(menu.typed_value(msg, state))
+            msg.answer.assert_not_awaited()
+
+    def test_history_is_exact_across_prefix_collision_and_old_schema(self):
+        import az_audit as audit
+        import sqlite3
+        folder = self.root / "var/lib/az-hub-audit"
+        folder.mkdir(parents=True, mode=0o700)
+        db = sqlite3.connect(folder / "actions.db")
+        db.execute("CREATE TABLE actions(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor INTEGER, "
+                   "action TEXT, target TEXT, status TEXT)")
+        db.execute("INSERT INTO actions VALUES(NULL,?,?,?,?,?)", (int(time.time()), 43, "speed", "aaaaaaaa · 9", "ok"))
+        db.commit()
+        db.close()
+        other = self.key[:8] + "b" * 12
+        with audit.action(self.root, 43, "profile-new") as event:
+            event.bind(self.key)
+        with audit.console(self.root, "budget", self.key, "+5"):
+            pass
+        with audit.action(self.root, 42, "speed", other, value="777"):
+            pass
+        for manager in (42, 44):
+            rows = self.call(manager, "history", [self.key, 0])["rows"]
+            self.assertEqual([r[1] for r in rows], [0, 43])
+            self.assertIn("+5", rows[0][3])
+            self.assertEqual(len(self.call(manager, "history", [other, 0])["rows"]), 1)
+            self.assertEqual(len(self.call(manager, "history", 0)["rows"]), 4)
+            self.assertEqual(self.call(manager, "history-export", [self.key, "7"])["count"], 2)
+        for op, part in (("history", 0), ("history-export", "30")):
+            for denied in (43, 777):
+                with self.assertRaises((ValueError, PermissionError)):
+                    self.call(denied, op, [self.key, part])
+            for bad in (self.key[:8], self.key + "'", None, "../"):
+                with self.assertRaises(ValueError):
+                    self.call(42, op, [bad, part])
+            with patch.object(service, "manager", side_effect=[[1], [2]]), self.assertRaises((PermissionError, ValueError)):
+                self.call(44, op, [self.key, part])
+        with patch.object(audit, "LIMIT", 2):
+            with audit.console(self.root, "budget", other, "100"):
+                pass
+            self.assertEqual(audit.page(self.root, 0, self.key)["rows"], [])
+            with audit.database(self.root) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM action_cards").fetchone()[0], 2)
+
+    def test_export_utc_csv_no_free_text_or_telegram_ids_and_private_cli_file(self):
+        from contextlib import redirect_stdout
+        import csv
+        import io
+        import az_audit as audit
+        from datetime import datetime, timezone
+        marker = "secret-fixture"
+        for op in ("access", "describe", "help-reply", "add", "speed"):
+            with audit.action(self.root, 123456789, op, 987654321 if op == "add" else self.key,
+                              value="=HYPERLINK(https://example.org/" + marker + ")"):
+                pass
+        start = int(datetime(2026, 12, 21, tzinfo=timezone.utc).timestamp())
+        with audit.database(self.root) as db:
+            db.executemany("UPDATE actions SET at=? WHERE id=?",
+                           [(start + t, i) for i, t in enumerate((-1, 0, 60, 172799, 172800), 1)])
+            db.execute("UPDATE actions SET target=? WHERE id=3", ("aaaaaaaa · " + marker,))
+        period = "21.12.2026 22.12.2026"
+        result = self.call(44, "history-export", ["", period])
+        text = result["csv"]
+        self.assertEqual(result["count"], 3)
+        self.assertTrue(text.startswith("\ufeffВремя UTC;"))
+        self.assertEqual([r[1] for r in list(csv.reader(io.StringIO(text), delimiter=";"))[1:]], ["Telegram 1"] * 3)
+        self.assertIn("2026-12-22 23:59:59", text)
+        self.assertIn("2026-12-21 00:00:00", text)
+        for private in (marker, "123456789", "987654321", "=HYPERLINK", self.key, "https://"):
+            self.assertNotIn(private, text)
+        self.assertNotIn(marker, str(self.call(42, "history", 0)))
+        self.assertEqual(self.call(42, "history-export", [self.key, "21.12.2026"])["count"], 2)
+        for bad in ("22.12.2026 21.12.2026", "31.11.2026", "0", "7 30", "../bad", True):
+            with self.assertRaises(ValueError):
+                self.call(42, "history-export", [self.key, bad])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            service.az_schedule.main(["--audit", "--card", self.key, "--export", period], self.root)
+        folder = self.root / "var/backups/az-hub-audit"
+        saved, = folder.glob("*.csv")
+        self.assertIn(saved.name, output.getvalue())
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(saved.read_bytes(), audit.export(self.root, self.key, period)["csv"].encode())
+        self.assertNotIn(self.key, saved.name)
+
+    def test_audit_policy_matrix_and_cancelled_or_empty_export(self):
+        import az_audit as audit
+        import contextlib
+        import io
+        secret = "deadbeef" * 3
+        with audit.action(self.root, 42, "access", self.key, value=f"matrix:{secret}:wg.az.on,vless.vpn.off"):
+            pass
+        with audit.console(self.root, "access", self.key, "matrix:" + secret + ":private.on"):
+            pass
+        data = self.call(42, "history-export", [self.key, "1"])["csv"]
+        self.assertIn("+wg.az −vless.vpn", data)
+        self.assertNotIn(secret, data)
+        self.assertNotIn("private", data)
+        self.assertIn("нет", audit.save_export(self.root, self.key, "01.01.1970"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            service.az_schedule.main(["--audit", "--card", "", "--export", "7"], self.root)
+        folder = self.root / "var/backups/az-hub-audit"
+        self.assertFalse(folder.exists())
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        folder.symlink_to(self.root)
+        with self.assertRaises(PermissionError):
+            audit.save_export(self.root, self.key, "7")
+        self.assertFalse(list(self.root.glob("*.csv")))
+
+    def test_history_telegram_export_binds_actor_card_and_timeout(self):
+        import az_audit as audit
+        with audit.console(self.root, "speed", self.key, "20"):
+            pass
+        c = SimpleNamespace(from_user=SimpleNamespace(id=42), message=AsyncMock())
+        msg = SimpleNamespace(from_user=c.from_user, text="7", answer_document=AsyncMock(), answer=AsyncMock())
+        show, state = AsyncMock(), AsyncMock()
+        menu = bot_admins.AdminMenu(AsyncMock(), {42, 43, 44}, 42, None, lambda _: True, show, None, "dates")
+        with (patch.object(bot_admins, "isolated", return_value=True),
+              patch.object(bot_admins, "personal", side_effect=self.call),
+              patch.object(bot_admins, "request_actor", return_value=42),
+              patch.object(bot_admins.AdminMenu, "managers", return_value={42, 44}) as managers,
+              patch.object(bot_admins, "kb", side_effect=lambda rows: rows),
+              patch("aiogram.types.BufferedInputFile") as upload):
+            def tap(value):
+                asyncio.run(menu.menu(c, state, "admins:" + value + ":" + self.key))
+            tap("history:0")
+            self.assertIn("hub:extra:" + self.key, str(show.await_args.args[2]))
+            self.assertIn("admins:export:0:" + self.key, str(show.await_args.args[2]))
+            tap("export:0")
+            self.assertIn("admins:export:dates:" + self.key, str(show.await_args.args[2]))
+            tap("export:dates")
+            state.set_state.assert_awaited_with("dates")
+            state.get_data.return_value = state.update_data.await_args.kwargs
+            asyncio.run(menu.export_dates(msg, state))
+            self.assertTrue(msg.answer_document.await_args.kwargs["protect_content"])
+            self.assertIn(b"20", upload.call_args.args[0])
+            self.assertIn("client-", upload.call_args.kwargs["filename"])
+            state.get_data.return_value = dict(audit_dates=[42, self.key, 0])
+            asyncio.run(menu.export_dates(msg, state))
+            self.assertEqual(msg.answer_document.await_count, 1)
+            managers.side_effect = [{42, 44}, {42, 44}, {44}]
+            tap("export:7")
+            c.message.answer_document.assert_not_awaited()
+
     def test_history_menu_navigation(self):
         event = SimpleNamespace(from_user=SimpleNamespace(id=42))
         show = AsyncMock()
@@ -425,7 +603,7 @@ class Administration(unittest.TestCase):
             self.assertIn("admins:history:7",str(show.await_args.args[2]))
             asyncio.run(menu.menu(event,AsyncMock(),"admins:history:7"))
             self.assertIn("admins:history:0",str(show.await_args.args[2]))
-            self.assertIn("admins:list",str(show.await_args.args[2]))
+            self.assertIn("menu:service",str(show.await_args.args[2]))
             event.from_user.id=43
             asyncio.run(menu.menu(event,AsyncMock(),"admins:history:0"))
             self.assertEqual(show.await_count,2)

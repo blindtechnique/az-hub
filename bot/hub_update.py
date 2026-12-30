@@ -104,6 +104,24 @@ def github_json(endpoint, *, timeout=10):
     return data
 
 
+def release_verifier():
+    """Only import from the already installed tool tree, never the incoming checkout."""
+    import importlib.util
+    here = Path(__file__).resolve().parent
+    if here.name == "bot":
+        path = here.parent / "az_release.py"
+        if not path.exists():
+            path = here.parent / "overlay/bin/az_release.py"
+    else:
+        path = here / "az_release.py"
+    spec = importlib.util.spec_from_file_location("az_release", path)
+    if path.is_symlink() or not path.is_file() or spec is None or spec.loader is None:
+        raise ValueError("Нет установленного модуля проверки подписи AZ Hub")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def verify_release(repo: Path, tag: str) -> None:
     """Check the published asset and its contents against the pinned checkout."""
     import gzip
@@ -124,12 +142,20 @@ def verify_release(repo: Path, tag: str) -> None:
             raise ValueError("Проверьте размер файла релиза")
         return body
 
-    sums = asset("SHA256SUMS", 65536).decode("ascii").splitlines()
-    hashes = [line[:64] for line in sums if re.fullmatch(r"[a-f0-9]{64} [ *]" + re.escape(name), line)]
-    if len(hashes) != 1:
-        raise ValueError("В SHA256SUMS нет однозначной суммы архива")
+    verifier = release_verifier()
+    if tag in verifier.LEGACY:
+        revision = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], timeout=10).decode().strip()
+        if revision != verifier.LEGACY[tag]:
+            raise ValueError("Старый тег не совпадает с опубликованной ревизией")
+        sums = asset("SHA256SUMS", 65536).decode("ascii").splitlines()
+        hashes = [line[:64] for line in sums if re.fullmatch(r"[a-f0-9]{64} [ *]" + re.escape(name), line)]
+        if len(hashes) != 1:
+            raise ValueError("В SHA256SUMS нет однозначной суммы архива")
+        digest = hashes[0]
+    else:
+        digest = verifier.signed_digest(tag, asset)
     raw = asset(name, 32 * 1024**2)
-    if hashlib.sha256(raw).hexdigest() != hashes[0]:
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("Не совпадает SHA-256 архива релиза")
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
@@ -140,6 +166,9 @@ def verify_release(repo: Path, tag: str) -> None:
                                             "--prefix=" + prefix + "/", "HEAD"], timeout=45)
     except (OSError, EOFError, subprocess.SubprocessError) as exc:
         raise ValueError("Не удалось сверить содержимое архива") from exc
+    if subprocess.check_output(["git", "-C", repo, "status", "--porcelain", "--untracked-files=all", "--ignored"],
+                               timeout=30):
+        raise ValueError("Файлы обновления изменились после получения из Git")
     if published != expected:
         raise ValueError("Архив не совпадает с выбранной ревизией Git")
 

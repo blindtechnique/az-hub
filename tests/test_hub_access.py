@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"overlay/bin"))
 import az_access as access
@@ -165,7 +165,7 @@ class Access(unittest.TestCase):
         with patch.object(hub.quota_module(), "refresh", return_value=["quota unavailable"]) as meter, \
                 patch.object(access, "firewall", side_effect=ValueError("firewall unavailable")) as firewall:
             result = access.sync(self.root)
-        meter.assert_called_once_with(self.root, self.path)
+        meter.assert_called_once_with(self.root, self.path, cycle=ANY, previous=None)
         firewall.assert_called_once()
         ctl.assert_not_called()
         self.assertIn("waiting_since", result)
@@ -322,6 +322,13 @@ class Access(unittest.TestCase):
         with patch.object(access,"run") as run:
             access.install_timer(self.root)
             self.assertIn("enable", run.call_args.args)
+            extra = (self.root/"az-hub-access.quota.timer").read_text()
+            self.assertIn("Unit=az-hub-access.service", extra)
+            self.assertIn("PartOf=az-hub-access.timer", extra)
+            self.assertIn("Requisite=az-hub-access.timer", extra)
+            self.assertIn("OnActiveSec=5s", extra)
+            self.assertIn("RemainAfterElapse=no", extra)
+            self.assertNotIn("[Install]", extra)
             boot = (self.root/"az-hub-access.boot.service").read_text()
             self.assertIn("Before=network-pre.target", boot)
             self.assertIn("az_clients.py speed-boot", boot)
@@ -599,6 +606,19 @@ class AccessTimer(unittest.TestCase):
                 rollback.put(*entry)
         self.assertFalse(self.boot.exists() or self.policy.exists())
         self.assertEqual(original, {p: p.read_bytes() for p in original})
+
+    def test_legacy_timer_upgrade_preserves_service_and_rejects_foreign_timer(self):
+        with patch.object(access, "run"):
+            access.install_timer(self.units)
+            published = self.policy.read_bytes()
+            early = self.units/"az-hub-access.quota.timer"
+            early.unlink()
+            access.install_timer(self.units)
+            self.assertTrue(early.exists())
+            self.assertEqual(self.policy.read_bytes(), published)
+            early.write_text("[Timer]\nOnActiveSec=1s\n")
+            with self.assertRaises(ValueError):
+                access.install_timer(self.units)
 
     def test_foreign_dropin_or_link_refused_before_any_changes(self):
         self.boot.parent.mkdir()

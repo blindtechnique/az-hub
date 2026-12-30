@@ -1,7 +1,6 @@
 """Client-only projections and one-use invitations, served by the isolated admin worker."""
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +11,7 @@ import time
 from typing import Iterator
 from urllib.parse import urlsplit
 
+import az_approval
 import az_audit
 import az_bot_files
 import az_clients as registry
@@ -25,7 +25,7 @@ TAG = re.compile("[0-9a-f]{20}")
 INVITE = re.compile("[A-Za-z0-9_-]{32}")
 SETTINGS = {"settings", "enable", "disable", "intake-on", "intake-off"}
 ADMIN = SETTINGS | {"status", "invite", "approve", "cancel", "unlink", "allow", "deny", "grants", "grant",
-                    "hwid-on", "hwid-off", "follow", "unfollow", "approve-follow"}
+                    "hwid-on", "hwid-off", "follow", "unfollow", "approve-follow", "id-plan", "id-bind"}
 READS = {"mine", "card", "page", "files", "file", "devices", "mt"}
 
 
@@ -35,8 +35,8 @@ def require(ok: object) -> None:
 
 
 def validate(op: str, value: object) -> None:
-    # Only the actor field identifies a Telegram account. No target user, URL,
-    # registry operation, path or arbitrary text may come from an inline button.
+    # Only the actor field identifies the caller. A numeric target is accepted
+    # only in a preview. An inline confirmation carries an opaque ticket.
     if not isinstance(value, list) or len(value) != 3:
         raise PermissionError
     bot, key, revision = value
@@ -47,7 +47,13 @@ def validate(op: str, value: object) -> None:
         require(INVITE.fullmatch(key))
     else:
         require(op in ADMIN | READS | {"hwid-cancel"} and TAG.fullmatch(key))
-    if op == "grant":
+    if op == "id-plan":
+        require(re.fullmatch("[0-9a-f]{20}:[1-9][0-9]{0,15}", revision))
+        target = int(revision.partition(":")[2])
+        require(target < 2**52 and target != bot)
+    elif op == "status":
+        require(revision in ("", "preview"))
+    elif op == "grant":
         require(re.fullmatch("[0-9a-f]{20}(?::[0-9a-f]{20}){0,32}", revision))
     elif op in ADMIN - {"status", "settings", "grants"} or op in ("file", "hwid-cancel", "mt"):
         require(TAG.fullmatch(revision))
@@ -55,16 +61,33 @@ def validate(op: str, value: object) -> None:
         require(not revision)
 
 
-@contextmanager
-def database(root: Path) -> Iterator[sqlite3.Connection]:
+def database_path(root: Path, *, create: bool) -> Path:
     # Separate from both the frontend's writable dialogs and restored VPN data.
     folder = root / "var/lib/az-hub-schedules"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     file = folder / "client-telegram.db"
-    require(not folder.is_symlink() and folder.stat().st_uid == os.geteuid()
+    require(folder.is_dir() and not folder.is_symlink() and folder.stat().st_uid == os.geteuid()
             and not folder.stat().st_mode & 0o077 and not file.is_symlink())
-    if file.exists():
+    if not create or file.exists():
         require(file.is_file() and file.stat().st_uid == os.geteuid() and file.stat().st_nlink == 1)
+    return file
+
+
+@contextmanager
+def read_database(root: Path) -> Iterator[sqlite3.Connection]:
+    """Never create, migrate or prune a portal just to display a menu."""
+    file = database_path(root, create=False)
+    require(not file.stat().st_mode & 0o077)
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        yield db
+
+
+@contextmanager
+def database(root: Path) -> Iterator[sqlite3.Connection]:
+    file = database_path(root, create=True)
     with closing(sqlite3.connect(file, timeout=3)) as db, db:
         file.chmod(0o600)
         db.row_factory = sqlite3.Row
@@ -79,6 +102,9 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
             bot INTEGER, card TEXT, uid INTEGER, handle TEXT UNIQUE, page TEXT, revision TEXT,
             PRIMARY KEY(bot,card))""")
         db.execute("CREATE INDEX IF NOT EXISTS account ON bindings(bot,uid)")
+        db.execute("""CREATE TABLE IF NOT EXISTS binding_plans (
+            bot INTEGER, actor INTEGER, card TEXT, target INTEGER, revision TEXT,
+            ticket TEXT, expires INTEGER, PRIMARY KEY(bot,actor))""")
         db.execute("""CREATE TABLE IF NOT EXISTS client_files (
             handle TEXT, file TEXT, PRIMARY KEY(handle,file))""")
         # A new binding starts without permission. A relink must not reset the daily limit.
@@ -90,6 +116,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS hwid_resets (
             client TEXT PRIMARY KEY, expires INTEGER, device TEXT, completed INTEGER)""")
         now = int(time.time())
+        db.execute("DELETE FROM binding_plans WHERE expires<=? OR expires>?", (now, now + 120))
         db.execute("DELETE FROM hwid_plans WHERE expires<=? OR expires>?", (now, now + 120))
         db.execute("DELETE FROM hwid_resets WHERE expires<=?", (now,))
         db.execute("DELETE FROM invites WHERE expires<=? OR expires>?", (now, now + TTL))
@@ -102,6 +129,7 @@ def pause_after_rollback(root: Path) -> None:
         db.execute("UPDATE portal SET enabled=0, epoch=lower(hex(randomblob(16)))")
         db.execute("DELETE FROM intake")
         db.execute("DELETE FROM invites")
+        db.execute("DELETE FROM binding_plans")
         db.execute("DELETE FROM hwid_plans")
     # The epoch change is authoritative even if the installer stops before
     # retiring the old inbox. A started operation still needs reconciliation.
@@ -130,6 +158,7 @@ def settings(db: sqlite3.Connection, bot: int, op: str, enabled: bool, epoch: st
             db.execute("INSERT OR REPLACE INTO portal VALUES (?,?,?)", (bot, enabled, epoch))
             db.execute("DELETE FROM hwid_plans WHERE handle IN (SELECT handle FROM bindings WHERE bot=?)", (bot,))
             db.execute("DELETE FROM invites WHERE bot=?", (bot,))
+            db.execute("DELETE FROM binding_plans WHERE bot=?", (bot,))
         else:
             require(enabled and bool(nonce) != (op == "intake-on"))
             nonce = secrets.token_hex(16) if not nonce else ""
@@ -251,6 +280,34 @@ def _proxy(root: Path, row: sqlite3.Row, card: Payload, epoch: str, expected: st
                 stamp=registry.fingerprint(button, card["revision"], card["name"], data["link"]))
 
 
+def _visible(root: Path, db: sqlite3.Connection, row: sqlite3.Row | None, group: Payload, card: Payload,
+             inventory: Payload, epoch: str) -> list[str]:
+    """Labels only. The prospective access_summary must never stand in for existing grants."""
+    if not row or not card["profiles"]:
+        return ["Нет привязанного аккаунта."]
+    if registry.closed(group):
+        return ["Доступ приостановлен."]
+    mode = access_mode(row, card["client_id"])
+    follows = mode == "follow"
+    if not (mode == "legacy" or (follows and not card["missing"])):
+        return ["Выдача отключена."] if not follows else ["Проверьте отсутствующие профили."]
+    page = page_id(root, group) if row["page"] else ""
+    linked = _card_page(group, page) if follows else bool(page and row["page"] == page)
+    lines = ["Права по карточке" if follows else "Прежние разрешения"]
+    visible = linked and bool(az_share.landing(root, card["id"], group, inventory))
+    lines.append("Страница подключения · " + ("доступна" if visible else "нет"))
+    if follows or az_bot_files.saved(db, row["handle"]):
+        permitted = az_bot_files.personal(root, db, row, group, card, inventory["issues"], epoch,
+                                          follows_card=follows)
+        labels = list(dict.fromkeys(permitted["files"].values()))
+    else:
+        labels = []
+    lines.extend(["Файл · " + label for label in labels] or ["Скачивание файлов · нет"])
+    proxy = _proxy(root, row, card, epoch, "", follows_card=follows)
+    lines.append("Прокси Telegram · " + ("доступен" if proxy else "нет"))
+    return lines
+
+
 def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key: str,
              epoch: str, file: str = "") -> Payload:
     # Resolve exclusively within the caller's grants before opening the inventory.
@@ -260,12 +317,19 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
     owned = [r for r in rows if active(r, groups.get(r["card"], {}))]
     if not owned:
         require(op == "mine")
+        if db.execute("SELECT 1 FROM invites WHERE bot=? AND candidate=? LIMIT 1", (bot, uid)).fetchone():
+            return dict(cards=[], waiting=True, stamp=registry.fingerprint(epoch, uid, "waiting"))
         if not rows and intake(db, bot):
-            return dict(cards=[], intake=True, stamp=registry.fingerprint(epoch, uid, intake(db, bot)))
+            from az_bot_requests import pending_kinds
+            nonce = intake(db, bot)
+            waiting = pending_kinds(root, bot, uid, "-", registry.fingerprint(epoch, nonce))
+            return dict(cards=[], intake=True, requests=waiting, stamp=registry.fingerprint(epoch, uid, nonce, waiting))
         return {"cards": []}
     quotas: Payload = {}
     inventory = registry.inspect(root, quota_state=quotas, with_peer_keys=op in ("card", "page"))
-    view = registry.cards(inventory, groups, only=owned[0]["card"] if len(owned) == 1 else None)
+    profile_keys: set[str] = set()
+    view = registry.cards(inventory, groups, only=owned[0]["card"] if len(owned) == 1 else None,
+                          profile_keys=profile_keys if op == "card" else None)
     owned = [r for r in owned if view.get(r["card"], {}).get("profiles")]
     if op == "mine":
         cards = [{"name": view[r["card"]]["name"], "handle": r["handle"]} for r in owned]
@@ -291,19 +355,8 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         return _proxy(root, row, card, epoch, file, follows_card=follows)
     page = page_id(root, group) if available and row["page"] else ""
     shared = _card_page(group, page) if follows else bool(page and row["page"] == page)
-    landing: Payload = {}
-    if shared:
-        # A retained grant may currently have no permitted connections. Check the
-        # same live profiles on the card and the button without a second scan.
-        share = group["share"]
-        try:
-            resolved = az_share.resolve(root, share["token"], bool(share.get("standalone")),
-                                        groups={card["id"]: group}, inventory=inventory)
-            if resolved and resolved[0] == "":
-                landing = json.loads(resolved[1])
-            shared = bool(landing)
-        except az_share.ERRORS:
-            shared = False
+    landing = az_share.landing(root, card["id"], group, inventory) if shared else {}
+    shared = bool(landing)
     if op == "page":
         require(shared and not registry.closed(group))
         url = az_share.issue(root, groups, card, "link", "", "", inventory["issues"])["url"]
@@ -311,6 +364,10 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
         result = dict(url=url)
     else:
         result = projection(root, card, group, inventory, quotas, key, shared)
+        if result["budget"].get("limit"):
+            status = registry.access_module().status(root / registry.STORE, row["card"], group)
+            if status.get("quota_checked"):
+                result["quota_checked"] = status["quota_checked"]
         # The landing page can be narrower than this card, and the menu can have
         # an independent legacy grant. Never put a page capability in card IPC.
         guide: list[Payload] = []
@@ -325,9 +382,17 @@ def personal(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, ke
                                               follows_card=follows, guide=guide)
             result["downloads"] = bool(permitted["files"])
         result["guide"] = guide
+        from az_bot_requests import pending_kinds
+        result["requests"] = pending_kinds(root, bot, uid, key, epoch)
+        bindings = [r["handle"] for r in db.execute(
+            "SELECT * FROM bindings WHERE bot=? AND uid=? ORDER BY card", (bot, uid))
+                    if r["card"] in profile_keys and active(r, groups.get(r["card"], {}))]
+        if len(bindings) > 1:
+            result["menu_index"] = bindings.index(key)
     result["stamp"] = registry.fingerprint(epoch, uid, key, row["revision"], card["revision"], shared,
                                            result.get("url"), result.get("downloads"), result.get("mtproxy"),
-                                           result.get("guide"), result.get("page_proxy"), result.get("page_router"))
+                                           result.get("guide"), result.get("page_proxy"), result.get("page_router"),
+                                           result.get("requests"), result.get("menu_index"))
     return result
 
 
@@ -441,13 +506,15 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
         require(found)
         key = found["card"]
     groups = registry.load(root / registry.STORE)
-    inventory = registry.inspect(root)
+    inventory = registry.inspect(root, with_peer_keys=op == "status" and expected == "preview")
     view = registry.cards(inventory, groups, only=key)
     card = view.get(key)
     require(card and not card.get("deleting"))
     group = groups.get(key, {})
     row = db.execute("SELECT * FROM bindings WHERE bot=? AND card=?", (bot, key)).fetchone()
     bound = active(row, group)
+    if op == "status" and expected == "preview":
+        return dict(enabled=True, visible=_visible(root, db, row if bound else None, group, card, inventory, epoch))
     invite = pending(db, root, bot, key, card, group)
     if op == "claim":
         if not invite or bound or not card["profiles"] or card["missing"]:
@@ -487,11 +554,34 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
             result.update(expires=invite["expires"], candidate=invite["candidate"],
                           issuer=invite["issuer"])
         return result
+    if op in ("id-plan", "id-bind"):
+        # A manual binding never replaces a live account or competes with an
+        # invitation. The frontend receives an opaque, single-use ticket.
+        require(not bound and not invite and card["profiles"] and not card["missing"])
+        if op == "id-plan":
+            before, _, number = expected.partition(":")
+            require(secrets.compare_digest(before, revision))
+            ticket = secrets.token_hex(10)
+            db.execute("INSERT OR REPLACE INTO binding_plans VALUES (?,?,?,?,?,?,?)",
+                       (bot, uid, key, int(number), revision, ticket, int(time.time()) + 120))
+            return dict(name=card["name"], uid=int(number), ticket=ticket)
+        plan = db.execute("SELECT * FROM binding_plans WHERE bot=? AND actor=? AND card=?",
+                          (bot, uid, key)).fetchone()
+        require(plan and secrets.compare_digest(plan["ticket"], expected)
+                and secrets.compare_digest(plan["revision"], revision)
+                and time.time() < plan["expires"] <= time.time() + 120)
+        target = plan["target"]
+        handle = bind(root, db, bot, target, groups, card)
+        marker = card_marker(bot, target, handle, card["client_id"], False)
+        db.execute("UPDATE bindings SET page=? WHERE handle=?", (marker, handle))
+        db.execute("DELETE FROM binding_plans WHERE bot=? AND card=?", (bot, key))
+        return dict(saved=True, uid=target)
     require(secrets.compare_digest(expected, revision))
     if op in ("follow", "approve-follow"):
         require(info["can_follow"])
     if op == "invite":
         require(not bound and not invite and card["profiles"] and not card["missing"])
+        db.execute("DELETE FROM binding_plans WHERE bot=? AND card=?", (bot, key))
         token = secrets.token_urlsafe(24)
         expires = int(time.time()) + TTL
         db.execute("INSERT INTO invites VALUES (?,?,?,?,?,?,?,NULL)",
@@ -541,11 +631,24 @@ def manage(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
     return dict(saved=True)
 
 
+def console_enabled(root: Path) -> bool:
+    """Visibility only. Opening a binding or saving it requires a live grant."""
+    _, bot = configured_bot(root)
+    with read_database(root) as db:
+        return db.execute("SELECT 1 FROM portal WHERE bot=? AND enabled=1", (bot,)).fetchone() is not None
+
+
 def console_settings(root: Path, op: str, expected: str) -> Payload:
     """Local settings only. The IPC actor and audit source cannot be supplied by a client."""
     require(op in SETTINGS)
     owner, bot = configured_bot(root)
     return respond(root, owner, op, [bot, "", expected], console=True)
+
+
+def console_binding(root: Path, op: str, key: str, expected: str = "") -> Payload:
+    require(op in ("status", "id-plan", "id-bind", "unlink", "follow", "unfollow"))
+    owner, bot = configured_bot(root)
+    return respond(root, owner, op, [bot, key, expected], console=True)
 
 
 @contextmanager
@@ -575,12 +678,12 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
     owner = identity(root, bot)
     admin = op in ADMIN
     acl = registry.fingerprint(grant(root, uid)) if admin else ""
-    write = op in ("approve", "approve-follow")
+    write = op in ("approve", "approve-follow", "id-bind")
     wait = op in READS or op in ("status", "settings", "grants")
     with registry_locks(root, write=write, wait=wait):
         audit: AbstractContextManager[object] = nullcontext()
-        if admin and op not in ("status", "settings", "grants"):
-            audit = (az_audit.console(root, "tg-" + op) if console
+        if admin and op not in ("status", "settings", "grants", "id-plan"):
+            audit = (az_audit.console(root, "tg-" + op, key) if console
                      else az_audit.action(root, uid, "tg-" + op, key))
         with audit, database(root) as db:
             row = db.execute("SELECT * FROM portal WHERE bot=?", (bot,)).fetchone()
@@ -589,6 +692,7 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
             if op in SETTINGS:
                 require(uid == owner)
                 result = settings(db, bot, op, enabled, epoch, acl, expected)
+                result["approval_missing"] = az_approval.missing(root)
             elif not enabled:
                 require(op in ("status", "mine"))
                 result = dict(enabled=False, cards=[])

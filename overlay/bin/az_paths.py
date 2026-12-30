@@ -1,5 +1,6 @@
 """Location and reversible transfer of AZ Hub's private state (installer only)."""
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -13,12 +14,14 @@ import time
 
 PROGRAM = Path("/opt/antizapret-awg")
 REL = Path("var/lib/az-hub/state")
+BACKUP_KEY = REL.parent / "backup.key"
 MARKER = ".state-v1"
 TRANSFER = ".state-transfer-v1"
 # Keep these lists self-contained for standalone copies and layout recovery.
 # An older updater reads the target lists via az_install_manifest.checkout_paths.
 # The standalone page needs only the registry. Install dependencies before entry points.
 REGISTRY_MODULES = (
+    "az_access_units.py", "az_access_network.py", "az_share_files.py", "az_share_policy.py",
     "az_connections.py", "az_guide.py", "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
     "az_registry_devices.py", "az_registry_delete.py", "az_registry_traffic.py", "az_registry_page.py",
     "az_templates.py", "az_template_issue.py", "az_template_menu.py",
@@ -26,11 +29,14 @@ REGISTRY_MODULES = (
 STATS_MODULES = (
     "awg_stats_wg.py", "awg_stats_ovpn.py", "awg_stats_vless.py", "awg_stats_views.py",
 )
+DIAGNOSIS_MODULES = ("az_diagnosis_route.py", "az_diagnosis.py", "az_diagnosis_ip.py",
+                     "az_diagnosis_repair.py", "az_console_doctor.py")
 DOCTOR_MODULES = (
+    *DIAGNOSIS_MODULES,
     "awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
 )
 BASE_UPDATE_MODULES = ("az_list_guard.py", "az_dns_guard.py", "az_base_update.py", "az_warp.py")
-CALL_MODULES = ("az_calls_assets.py", "az_calls_linux.py", "az_calls.py")
+CALL_MODULES = ("az_release.py", "az_calls_assets.py", "az_calls_delivery.py", "az_calls_linux.py", "az_calls.py")
 MT_DELIVERY_MODULES = (
     "az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
     "az_mt_docker.py",
@@ -132,7 +138,7 @@ def _move(src: Path, dst: Path) -> None:
     else:
         # Keep the original until the complete copy has reached the second FS.
         import filecmp
-        def copy(a, b):
+        def copy(a: str | Path, b: str | Path) -> str | Path:
             info = os.stat(a)
             shutil.copy2(a, b)
             os.chown(b, info.st_uid, info.st_gid)
@@ -171,6 +177,30 @@ def _private(path: Path, *, parent: bool = False) -> None:
     forbidden = 0o022 if parent else 0o077
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & forbidden:
         raise ValueError(f"Проверьте владельца и права {path}")
+
+
+def prepare_backup_key(root: Path, *, create: bool = True) -> None:
+    """Provision the local Hub signer outside the archive worker's writable state."""
+    key = root / BACKUP_KEY
+    if not create and not os.path.lexists(key):
+        raise ValueError("Нет местного ключа подписи AZ-Hub. Обновите бота через консоль.")
+    _private(key.parent, parent=True)
+    if create and not os.path.lexists(key):
+        # A concurrent installer or CLI backup may win. Never replace its key,
+        # even on retry after an interrupted installation.
+        with tempfile.NamedTemporaryFile(dir=key.parent) as tmp:
+            tmp.write(os.urandom(32))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, key)
+            except FileExistsError:
+                pass
+        _sync(key.parent)
+    info = key.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077 or info.st_size != 32):
+        raise ValueError(f"Проверьте ключ подписи AZ-Hub {key}. Файл оставлен без изменений.")
 
 
 def _transfer(base: Path, forward: bool) -> Path:
@@ -259,7 +289,7 @@ def _active(names: set[str]) -> set[str]:
     return {name for name in names if _ctl("is-active", name, check=False) == "active"}
 
 
-def _quiesce(writers=None) -> None:
+def _quiesce(writers: set[str] | None = None) -> None:
     active = _active(_writers() if writers is None else writers)
     if active:
         _ctl("stop", *sorted(active))
@@ -280,7 +310,7 @@ def _start(names: set[str]) -> None:
 
 
 @contextmanager
-def upgrade(base: Path, *, undo=None):
+def upgrade(base: Path, *, undo: ExitStack | None = None) -> Iterator[Path]:
     """Stop only control-plane writers for the first switch. Never touch VPN listeners."""
     if data(base) != base and not (base / TRANSFER).exists():
         yield data(base)
@@ -318,7 +348,7 @@ def upgrade(base: Path, *, undo=None):
 
 def _state_consumers(directory: Path, base: Path) -> list[Path]:
     """Include new dependencies of existing helpers on pre-state-layout hosts."""
-    required = ["az_paths.py", "az_state_readers.py", "az_identity.py", "az_job_limits.py", "az_incy.py"]
+    required = ["az_paths.py", "az_state_readers.py", "az_release.py", "az_identity.py", "az_job_limits.py", "az_incy.py"]
     # A CLI-only host never runs the second deployment pass for bot workers.
     # Publish both embedded guards before the updater and the console entry point.
     if any((base / name).is_file() for name in ("az_base_update.py", "az_console_protocols.py", "az_bot_settings.py")):
@@ -332,7 +362,7 @@ def _state_consumers(directory: Path, base: Path) -> list[Path]:
     if proxy or (base / "az_clients.py").is_file():
         required.extend(REGISTRY_MODULES)
     if (base / "az_console_card.py").is_file():
-        required.append("az_console_connections.py")
+        required.extend(("az_console_common.py", "az_console_connections.py"))
     if proxy:
         required.extend(("az_approval.py", "az_audit.py", *MTPROXYL_MODULES, *CALL_MODULES))
     elif (base / "az_share.py").is_file():
@@ -341,7 +371,9 @@ def _state_consumers(directory: Path, base: Path) -> list[Path]:
         required.extend(STATS_MODULES)
     if (base / "awg-doctor.sh").is_file():
         required.extend(DOCTOR_MODULES)
-    sources = [directory / name for name in required] + [
+    elif proxy or (base / "az_console.py").is_file():
+        required.extend(DIAGNOSIS_MODULES)
+    sources = [directory / name for name in dict.fromkeys(required)] + [
         path for path in sorted(directory.iterdir())
         if path.suffix in (".py", ".sh") and path.name not in required and (base / path.name).is_file()
     ]
@@ -362,7 +394,6 @@ def deploy(branch: str = "") -> None:
     import az_access
     import az_bot_runtime
     import bot_upgrade
-    from contextlib import ExitStack
     from parallel31 import replace
 
     base = PROGRAM

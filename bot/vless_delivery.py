@@ -143,6 +143,8 @@ class Downloads:
 
     async def policy(self, c, op, name, info, *, target=None):
         nav = back(target or "vl:user:" + name)
+        if info.get("enabled_modes") == []:
+            return await self.show(c, "VLESS выключен в «Подключениях». Настройки приложений сохранены.", kb([nav]))
         apps, files = info["page_policy"]
         labels = dict(VL_APPS)
         recommended = info.get("native_apps") and info.get("hwid") is False
@@ -214,6 +216,8 @@ class Downloads:
                 + "\n\nСохранено · " + selected_labels(current)
                 + "\nСкачивание JSON · " + ("разрешено" if files else "запрещено"))
         text += "\nОграничения действуют на странице и в /my."
+        if len(info.get("enabled_modes", ())) == 1:
+            text += "\nАктивный режим · " + VL_PAGES[info["enabled_modes"][0]]
         if recommended and mask != 1:
             rows.insert(0, [("Рекомендуемые · Happ и INCY", f"vl:policy-{original}-1:{name}")])
             text += "\nНабор «Рекомендуемые» снимет остальные отметки, включая скачивание."

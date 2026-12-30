@@ -64,6 +64,17 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bot.requires_manager(button))
         for button in ("archive:save","component:list","azcfg:edit:hosts","vl:download:alice"):
             self.assertFalse(bot.requires_manager(button))
+        key = "a"*20
+        for route in (f"protocols:{key}:give", f"sharing:{key}:tg", f"apps:{key}:card:2", f"devices:{key}:3"):
+            self.assertEqual(routes.recovery_actions(route)[0][0][1], "hub:" + route)
+        for op in ("pnew", "psync", "preplace"):
+            for suffix in ("", ":tg", ":give"):
+                self.assertEqual(routes.recovery_parent(f"{op}:{key}:{'b'*20}{suffix}"), f"hub:sharing:{key}{suffix}")
+            self.assertEqual(routes.recovery_parent(f"{op}:{key}:{'b'*20}:apply"), "menu:main")
+        for route in ("apply", "link", "unshare", "issue", "client-delete", "pnew", "rsave"):
+            rows = routes.recovery_actions(f"{route}:{key}:secret")
+            self.assertTrue(all(cb in ("clients:list", "hub:card:" + key) for row in rows for _, cb in row))
+        self.assertEqual(routes.recovery_actions(f"tg:{key}:id-bind:old")[0][0][1], "hub:tg:" + key)
         pending = ["nonce",0,"access","id","mode-vpn"]
         self.assertEqual(routes.after_save({}, pending), ("modes",""))
         self.assertEqual(routes.after_save({"wg_ref":"a"*64},pending), ("open","a"*20))
@@ -77,7 +88,8 @@ class Lists(unittest.IsolatedAsyncioTestCase):
                 name_re=bot.NAME_RE, label=lambda row: "Test", vl_menu=vl, profile_info=info, show=show)
         row = dict(name="test", service="vless", ref="abc123", device="xyz")
         await open_profile("dopen", row)
-        vl.assert_awaited_once_with(None, None, "user:test", parent="x", device="xyz")
+        vl.assert_awaited_once_with(None, None, "user:test", parent="x", device="xyz",
+                                    profile_apps=False, from_give=False, can_remove=False)
         with self.assertRaises(ValueError):
             await open_profile("open", row, row)
         with self.assertRaises(ValueError):
@@ -289,6 +301,27 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertIn("4/4", page)
             self.assertIn("user39", page)
             self.assertIn("1/4", await click("clients:menu"))
+            # Filter before pagination, including search results in a new message.
+            for i, item in enumerate(clients):
+                item.update(online=True if i < 13 else None if i == 13 else False)
+            page = await click(page["☐ Только онлайн"])
+            self.assertIn("☑ Только онлайн", page)
+            await click(page["🔍 Найти"])
+            msg.text = "user"
+            await bot.hub_input(msg, self.state)
+            page = await click("hub:page:1", message=78)
+            self.assertIn("2/2", page)
+            self.assertNotIn("user13", str(page))
+            opened = await click(page["🟢 user12"], message=78)
+            page = await click(opened["⬅️ К списку"], message=78)
+            self.assertIn("2/2", page)
+            self.assertIn("Сбросить поиск", page)
+            for item in clients[10:13]:
+                item.update(online=False)
+            page = await click(page["Сбросить поиск"], message=78)
+            self.assertNotIn("➡️", page)
+            self.assertIn("☑ Только онлайн", page)
+            self.assertIn("1/4", await click(page["☑ Только онлайн"], message=78))
 
     async def test_old_buttons_and_wrapping(self):
         with (patch.object(bot, "is_admin", return_value=True),

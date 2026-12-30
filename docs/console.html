@@ -50,7 +50,7 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 <body>
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" alt="">AZ Hub</a><a href="demo.html">Бот</a><a href="connect.html">Подключение</a></header>
 <h1>Консоль az-hub</h1>
-<p>В «Клиенты → Anna → Приложения» добавьте AWG в подписку INCY. Затем откройте «Выдать доступ → Страница подключения» и посмотрите, что увидит Анна. Управляйте стрелками или нажатием. Серые пункты недоступны. Все данные вымышлены.</p>
+<p>В «Клиенты → Anna → Подключения → Приложения, файлы и роутер» добавьте AWG в подписку INCY. Затем откройте «Выдать доступ → Ссылка и QR-код» и посмотрите, что увидит Анна. Управляйте стрелками или нажатием. Серые пункты недоступны. Все данные вымышлены.</p>
 <main id="terminal" tabindex="-1">
 <div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.7.1</strong>
 <a id="preview" hidden target="_blank" rel="noopener noreferrer">Открыть страницу Анны ↗</a></div>
@@ -265,17 +265,27 @@ function clients(){show('Клиенты · 1 · стр. 1','',[['Anna  ·  '+sta
 const saved='Сохранено. Проверьте применение после синхронизации.';
 function change(lines,patch,index){
   confirmPlan('Anna',['Профилей в карточке · '+profileIds().length,...lines],()=>{
-    Object.assign(account,patch);card(index,index===9?'Скорость изменена.':saved);
-  },()=>card(index));
+    Object.assign(account,patch);card(4,index===3?'Скорость изменена.':saved);
+  },()=>limits(index));
+}
+function limits(index=1){
+  show('Срок и лимиты · Anna',quota(),[
+    ['Срок · '+expiry(),access],['Трафик · '+(account.quota?account.quota+' ГБ':'без лимита'),budget],
+    ['Скорость · '+speed(),rates],['Лимит устройств · без лимита']
+  ],()=>card(4),index,'К карточке');
+}
+function pauseAccess(){
+  const title=account.paused?'Снять паузу':'Приостановить доступ';
+  confirmPlan(title+' · Anna',['Изменение коснётся всех подключений. Срок и квота сохранятся.'],
+    ()=>{account.paused=!account.paused;card(6,saved)},()=>card(6));
 }
 function access(){
   const set=(days,paused)=>change(['Новый срок · '+expiry(days),'Пауза · '+(paused?'да':'нет'),
-    'Личные ограничения профилей и сроки сертификатов сохраняются.'],{days,paused},6);
-  const pause=account.paused?'Снять паузу':'Приостановить';
+    'Личные ограничения профилей и сроки сертификатов сохраняются.'],{days,paused},1);
   show('Anna','Дни добавляются к оставшемуся сроку. Дата включительно, по UTC.',[
     ...[7,30,90].map(n=>['+'+n+' дней',()=>set(account.days+n,account.paused)]),['Свой срок или дата'],
-    ['Убрать общий срок',()=>set(0,account.paused)],[pause,()=>set(account.days,!account.paused)]
-  ],()=>card(6));
+    ['Убрать общий срок',()=>set(0,account.paused)]
+  ],()=>limits(1));
 }
 function enterValue(title,previous,validate,apply,{limit=20,numeric=true}={}){
   info(title,'',previous);
@@ -298,33 +308,33 @@ function budgetPlan(patch){
   const next={...account,...patch},lines=['Новая общая квота · '+quota(next)];
   if(patch.used===0)lines.push('Расход квоты обнулится. История трафика сохранится.');
   if(next.quota&&next.quota<=next.used&&!next.slow)lines.push('Квота исчерпана. Общий доступ закроется.');
-  change(lines,patch,8);
+  change(lines,patch,2);
 }
 function budget(){
   const set=n=>budgetPlan({quota:n});
-  const inputVolume=add=>enterValue('Объём в ГБ',()=>card(8),s=>/^\d{1,10}(\.\d{1,9})?$/.test(s)&&Number(s)>0&&Number(s)+(add?account.quota:0)<2**33,
+  const inputVolume=add=>enterValue('Объём в ГБ',()=>limits(2),s=>/^\d{1,10}(\.\d{1,9})?$/.test(s)&&Number(s)>0&&Number(s)+(add?account.quota:0)<2**33,
     s=>set((add?account.quota:0)+Number(s)));
   const rows=[...[10,50,100].map(n=>[n+' ГБ',()=>set(n)]),['Свой объём',()=>inputVolume(false)]];
   if(account.quota)rows.push(['Пополнить',()=>inputVolume(true)],['Без лимита',()=>budgetPlan({quota:0,slow:0})]);
   if(account.quota||account.used)rows.push(['Обнулить расход квоты',()=>budgetPlan({used:0})]);
   if(account.quota)rows.push(['Период квоты'],['После исчерпания',afterQuota]);
-  show('Anna','Одна квота на все протоколы и устройства. '+quota(),rows,()=>card(8));
+  show('Anna','Одна квота на все протоколы и устройства. '+quota(),rows,()=>limits(2));
 }
 function afterQuota(){
   show('После исчерпания квоты','Общее правило для всех устройств',[
     ['Закрыть доступ',()=>budgetPlan({slow:0})],
-    ['Снизить скорость',()=>enterValue('Мбит/с в обоих направлениях',()=>card(8),s=>/^[1-9]\d*$/.test(s)&&+s<=10000,
+    ['Снизить скорость',()=>enterValue('Мбит/с в обоих направлениях',()=>limits(2),s=>/^[1-9]\d*$/.test(s)&&+s<=10000,
       s=>budgetPlan({slow:Number(s)}))]
-  ],()=>card(8));
+  ],()=>limits(2));
 }
 function rates(){
-  const set=n=>change(['Общая скорость · '+speed(n),'Переход займёт несколько секунд.'],{speed:n},9);
+  const set=n=>change(['Общая скорость · '+speed(n),'Переход займёт несколько секунд.'],{speed:n},3);
   show('Anna','Обычная скорость всех устройств · '+speed(),[
     ...presets.map(n=>[n+' Мбит/с',()=>set(n)]),
-    ['Своя скорость',()=>enterValue('Мбит/с · 20 или 20/5 (скачивание/отдача)',()=>card(9),
+    ['Своя скорость',()=>enterValue('Мбит/с · 20 или 20/5 (скачивание/отдача)',()=>limits(3),
       s=>s==='0'||/^[1-9]\d*(\/[1-9]\d*)?$/.test(s)&&s.split('/').every(n=>+n<=10000),s=>set(s==='0'?0:s))],
     ['Без ограничений',()=>set(0)]
-  ],()=>card(9));
+  ],()=>limits(3));
 }
 const offers={
   wg:'Anna · Ноутбук · WireGuard / AWG 1.5 · AntiZapret',router:'Anna · Роутер · AWG 2.0 · AntiZapret',
@@ -361,12 +371,12 @@ function modes(draft={...account.access},pos=1){
       ...changed.map(id=>(draft[id]?'Включить · ':'Отключить · ')+offers[id]),
       'Отключённые конфиги перестанут передавать трафик. Срок и квота сохранятся.',
       account.page==='linked'?'Права изменятся и на странице у всех, у кого есть ссылка.':'После применения обновите подписку.'
-    ],()=>{account.access=draft;card(1,saved)},()=>modes(draft))],['Отменить изменения',modes]);
+    ],()=>{account.access=draft;card(2,saved)},()=>modes(draft))],['Отменить изменения',modes]);
   }else{
-    rows.push(['Профили и файлы',()=>profiles(false,false,modes)]);
     if(!stopped())rows.push(['Добавить протокол']);
+    rows.push(['Приложения, файлы и роутер',applications],['Прокси Telegram',proxyCard]);
   }
-  show('Подключения · Anna',hint.join('\n'),rows,()=>card(1),pos,changed.length?'Отмена · к карточке':'К карточке');
+  show('Подключения · Anna',hint.join('\n'),rows,()=>card(2),pos,changed.length?'Отмена · к карточке':'К карточке');
   $('items').classList.add('matrix');
 }
 function grants(page=account.page){
@@ -421,7 +431,7 @@ function summary(ids,page=account.page){
   else if(vl)lines.push('INCY · подписка VLESS');
   return {lines,enable};
 }
-const cardPage=()=>card(3);
+const cardPage=()=>card(1);
 function awgPolicy(){
   const current=account.awgApps;
   const published=ids=>account.page&&!stopped()&&account.access.awg?awgGrants(ids):[];
@@ -460,9 +470,11 @@ function vlessPolicy(previous){
 }
 function applications(note=''){
   const rows=[];
-  if(profileIds().includes(2))rows.push([protocols[2],awgPolicy]);
-  if(profileIds().includes(4))rows.push(['VLESS',()=>vlessPolicy(applications)]);
+  if(profileIds().includes(2)&&account.access.awg)rows.push([protocols[2],awgPolicy]);
+  if(profileIds().includes(4)&&(account.access.az||account.access.vpn))rows.push(['VLESS',()=>vlessPolicy(applications)]);
   const lines=['Выберите профиль. Запреты действуют и на старые ссылки.'];
+  if(profileIds().includes(2)&&!account.access.awg)lines.push(protocols[2]+' · выключено');
+  if(profileIds().includes(4)&&!account.access.az&&!account.access.vpn)lines.push('VLESS · выключено');
   const ids=grants();
   const {enable,lines:details}=summary(ids);
   lines.push(...details.filter(line=>line.startsWith('INCY · ')));
@@ -480,7 +492,7 @@ function applications(note=''){
   },applications)]);
   rows.push(['Роутер',routerKeys]);
   if(note)lines.push(note);
-  show('Приложения · Anna',lines.join('\n'),rows,()=>card(2),1,'К карточке');
+  show('Приложения · Anna',lines.join('\n'),rows,modes,1,'К подключениям');
 }
 function routerKeys(){
   let enabled=account.routers,selected=account.routerKey;
@@ -525,9 +537,34 @@ function linkMenu(previous){
     [['Показать ссылку'],['Показать QR'],['Сохранить QR в PNG']],previous,0);
   previewPage();
 }
+function telegramCard(){
+  const rows=[];
+  const id='Telegram ID · 000001';
+  const lines=['Демо · используется вымышленный аккаунт.'];
+  if(account.bound){
+    lines.push(id,'Выдача в /my · '+(account.follow?'по карточке':'выключена'));
+    const title=account.follow?'Закрыть выдачу в /my':'Доступ по карточке';
+    rows.push([title,()=>confirmPlan(title,[id,account.follow?'Ранее полученные файлы и ссылки останутся действительными.':
+      'Дальнейшие изменения карточки будут действовать и в /my.'],()=>{account.follow=!account.follow;telegramCard()},telegramCard)]);
+    rows.push(['Отвязать аккаунт',()=>confirmPlan('Отвязать аккаунт',[id,'Аккаунт потеряет доступ к этой карточке и истории обращений в /my.'],
+      ()=>{account.bound=false;account.follow=false;telegramCard()},telegramCard)]);
+  }else{
+    lines.push('Аккаунт не привязан.');
+    rows.push(['Привязать по ID',()=>confirmPlan('Привязать по ID',[id,'В /my будут видны карточка, расход, заявки и поддержка.',
+      'Страница, файлы и прокси останутся закрыты до выдачи доступа.'],()=>{account.bound=true;telegramCard()},telegramCard)]);
+  }
+  show('Личный кабинет Telegram · Anna',lines.join('\n'),rows,issue,1,'К выдаче');
+}
 function issue(){
   show('Выдать доступ · Anna','После подтверждения выдачи по карточке страница и /my показывают одинаковые подключения.',[
-    ['Страница подключения',connectionPage],['Конфиги и QR для администратора',()=>profiles(false,true)]
+    [account.page?'Ссылка и QR-код':'Создать страницу подключения',connectionPage],
+    ...(account.enabled?[['Личный кабинет Telegram',telegramCard]]:[]),
+    ['Скачать конфиги себе',()=>profiles(false,true)],
+    ['Что увидит клиент',()=>{
+      const rows=summary(grants()).lines;
+      if(account.proxy&&account.page==='linked'&&!account.proxyPaused&&!stopped())rows.push('Прокси для Telegram');
+      info('Что увидит клиент · Anna',rows.join('\n')||'На странице нет доступных подключений.',issue);
+    }]
   ],cardPage,1,'К карточке');
 }
 function connectionPage(note=''){
@@ -547,8 +584,8 @@ function connectionPage(note=''){
       ...summary(linked,'linked').lines,...(proxy?['Прокси для Telegram']:[]),warning,'Страница будет следовать изменениям в «Подключениях» и «Приложениях».'
     ],()=>{
       account.page='linked';
-      if(replace)linkMenu(()=>card(3,'Страница сохранена.'));
-      else card(3,'Страница синхронизирована. Адрес сохранён.');
+      if(replace)linkMenu(()=>card(1,'Страница сохранена.'));
+      else card(1,'Страница синхронизирована. Адрес сохранён.');
     },connectionPage)]);
   }
   if(!linked.length)lines.push(publishedProxy?'Страница повторяет настройки карточки. Для замены ссылки добавьте подключение.':'Проверьте доступ и приложения в карточке.');
@@ -556,24 +593,24 @@ function connectionPage(note=''){
   else{
     if((proxy&&!publishedProxy)||current.join()!==linked.join()||(current.includes('awg')&&awgGrants().join()!==awgGrants(account.awgApps,'linked').join())){
       lines.push('По прежней ссылке доступно меньше, чем в карточке.');
-      publish('Синхронизировать с карточкой',false);
+      publish('Применить настройки клиента',false);
     }else if(account.page==='linked')lines.push('Страница повторяет настройки карточки.');
     publish('Заменить ссылку',true);
   }
   if(current.length)lines.push('Платформа «Роутер» · '+(account.routers&&current.some(id=>!isVless(id)&&(id!=='awg'||awgGrants().includes('awg')))?'доступна':'скрыта'));
   if(account.page)rows.push(['Отозвать ссылку',()=>confirmPlan('Anna',[
     'Старая страница и ссылки на её файлы перестанут работать.','Выданные ключи и подписки сохранятся.'
-  ],()=>{account.page=null;card(3,'Ссылка отозвана.')},connectionPage)]);
+  ],()=>{account.page=null;card(1,'Ссылка отозвана.')},connectionPage)]);
   if(note)lines.push(note);
   show('Страница подключения · Anna',lines.join('\n'),rows,issue,1,'К выдаче');
   previewPage();
 }
 const traffic='Всего   ↓ 35 ГБ    ↑ 3 ГБ\nСегодня   ↓ 1,4 ГБ   ↑ 92 МБ';
 const address=()=>'192.0.2.24 · Москва · '+(online()?'сейчас':'2 мин назад');
-function profiles(stats=false,files=false,previous=null,note=''){
+function profiles(stats=false,files=false,note=''){
   const totals=['1 ГБ','0 Б','10 ГБ','4 ГБ','23 ГБ'];
   const ids=profileIds();
-  const list=()=>profiles(stats,files,previous);
+  const list=()=>profiles(stats,files);
   const rows=ids.map(i=>{
     const title=protocols[i];
     const dot=stopped()||!protocolsByCell[i].some(id=>account.access[id])?'Пауза · ':i===4?'● ':'○ ';
@@ -591,7 +628,7 @@ function profiles(stats=false,files=false,previous=null,note=''){
         lines.push('Отменить удаление нельзя.');
         confirmPlan('Удалить профиль',lines,()=>{
           for(const id of protocolsByCell[i])delete account.access[id];
-          profiles(false,false,previous,'Профиль удалён · Anna · '+title);
+          profiles(false,false,'Профиль удалён · Anna · '+title);
         },list);
       }]);
       show(title,'Anna\n'+totals[i],actions,list);
@@ -599,7 +636,9 @@ function profiles(stats=false,files=false,previous=null,note=''){
   });
   const hint=stats?traffic+'\n'+address()+'\nСегодня по UTC · ↓ скачано   ↑ отправлено':'Выберите профиль для просмотра.'+(note?'\n'+note:'');
   if(stats)rows.push(['Обновить',()=>profiles(true)]);
-  show((stats?'Статистика':'Профили и файлы')+' · Anna',hint,rows,previous||(files?issue:()=>card(stats?7:4)),1,previous?'К подключениям':files?'К выдаче':'К карточке');
+  const name=stats?'Статистика':files?'Скачать конфиги себе':'Профили и ключи';
+  show(name+' · Anna',hint,rows,files?issue:stats?()=>card(5):additional,1,
+    files?'К выдаче':stats?'К карточке':'К управлению клиентом');
 }
 function devices(){
   const device=(index,title)=>[title,()=>{
@@ -610,7 +649,7 @@ function devices(){
   }];
   show('Устройства · Anna','Устройств · 2    Лимит · без ограничений',[
     device(0,'Ноутбук'),device(1,'Роутер'),['Добавить устройство'],['Лимит устройств']
-  ],()=>card(5),1,'К карточке');
+  ],()=>card(3),1,'К карточке');
 }
 function proxyCard(){
   const blocked=account.proxyPaused||(account.proxyPolicy&&stopped());
@@ -635,10 +674,10 @@ function proxyCard(){
   if(!blocked||!stopped())toggle(account.proxyPaused?'Возобновить доступ':'Приостановить доступ','proxyPaused',
     account.proxyPaused?'Снова разрешить прежнюю ссылку?':'Приостановить доступ с сохранением ключа?');
   rows.push(['Отвязать от карточки'],['Удалить пользователя'],['Обновить',proxyCard]);
-  show('MTProxyL · Anna',lines.join('\n'),rows,()=>card(10),1,'К карточке');
+  show('MTProxyL · Anna',lines.join('\n'),rows,modes,1,'К подключениям');
 }
 function deleteClient(){
-  const previous=()=>card(11);
+  const previous=additional;
   const plan=drop=>confirmPlan('Удаление клиента',[
     'Удалить клиента «Anna»?',...profileIds().map(i=>protocols[i]),
     'Устройства · Ноутбук, Роутер','Страница подключения и подписки перестанут работать.',
@@ -668,9 +707,10 @@ function descriptionMenu(){
   show('Описание · Anna',hint,rows,additional);
 }
 function additional(){
-  show('Дополнительно · Anna','',[
-    ['Описание',descriptionMenu],['Объединить'],['Отделить профиль'],['Удалить клиента',deleteClient]
-  ],()=>card(11),1,'К карточке');
+  show('Управление клиентом · Anna','',[
+    ['Описание',descriptionMenu],['Профили и ключи · '+profileIds().length,profiles],['История изменений'],
+    ['Объединить'],['Отделить профиль'],['Удалить клиента',deleteClient]
+  ],()=>card(7),1,'К карточке');
 }
 function card(index=1,note=''){
   const disabled=Object.keys(account.access).filter(id=>!account.access[id]).map(id=>offers[id].replace('Anna · ',''));
@@ -682,10 +722,10 @@ function card(index=1,note=''){
   lines.push(traffic,'IP   '+address());
   if(note)lines.push(note);
   show('Anna',lines.join('\n'),[
-    ['Подключения',modes],['Приложения',applications],['Выдать доступ',issue],
-    ['Профили и файлы · '+profileIds().length,profiles],['Устройства · 2',devices],
-    ['Доступ и срок',access],['Статистика',()=>profiles(true)],['Общая квота',budget],['Скорость',rates],
-    ['MTProxyL',proxyCard],['Дополнительно',additional],['Обновить',()=>card(12)]
+    ['Выдать доступ',issue],['Подключения',modes],['Устройства · 2',devices],
+    ['Срок и лимиты',limits],['Статистика',()=>profiles(true)],
+    [account.paused?'Снять паузу':'Приостановить доступ',pauseAccess],
+    ['Управление клиентом',additional],['Обновить',()=>card(8)]
   ],clients,index,'К списку');
 }
 document.addEventListener('keydown',e=>{
@@ -713,7 +753,7 @@ function reset(){
     description:'Анна · ноутбук и роутер',notePublic:false,
     access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
     proxy:false,proxyPaused:false,proxyPolicy:false,
-    enabled:false,intake:false,page:'legacy',routers:true,routerKey:false,awgApps:['amnezia'],issued:['amnezia'],apps:['happ']};
+    enabled:false,intake:false,bound:false,follow:false,page:'legacy',routers:true,routerKey:false,awgApps:['amnezia'],issued:['amnezia'],apps:['happ']};
   home();
 }
 $('reset').onclick=()=>{reset();$('items').firstElementChild.focus()};

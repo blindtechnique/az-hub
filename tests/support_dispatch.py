@@ -43,6 +43,10 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
             calls.append((who, op))
             try:
                 result = dispatch(root, **req)
+                if op == "tg-card" and who == 71:
+                    import az_guide
+                    result["guide"] = [az_guide.offer("vless", "az", "happ", kind="tls", slot=0),
+                                       az_guide.offer("awg", "az", "amnezia", version="3.1", slot=1)]
                 if op in lost:
                     lost.remove(op)
                     raise TimeoutError
@@ -118,10 +122,19 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         inbox = await click(43, admin, "💬 Обращения клиентов")
         self.assertIn("Нет открытых", inbox.text)
         self.assertEqual(buttons(inbox)["⬅️ Назад"], "rq:list:0")
-        card = await click(71, await feed(71, "/my"), "anna")
-        menu = await click(71, card, "💬 Написать администратору")
+        card = await feed(71, "/my")
+        menu = await click(71, card, "💬 Поддержка")
         self.assertEqual(buttons(menu)["⬅️ Назад"], "mine:card:"+handle)
-        await click(71, menu, "✍️ Задать вопрос")
+        launch = await click(71, card, "🚀 Подключиться")
+        phone = await click(71, launch, "📱 Телефон или планшет")
+        networks = await click(71, phone, "Android")
+        result = await click(71, networks, "Мобильная сеть")
+        trouble = await click(71, result, "🛠 Не работает")
+        issue = await click(71, trouble, "Низкая скорость или обрывы")
+        self.assertNotIn(handle, issue.text)
+        self.assertFalse(prompts)
+        await click(71, issue, "💬 Задать вопрос с этими данными")
+        self.assertIn("Мобильная сеть · Happ", last(71).text)
         self.assertFalse(changes)
         parent = prompts[71]
         for other in (dict(kind="group"), dict(forwarded=True)):
@@ -139,6 +152,8 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         question = await feed(71, "Secret <one> & <b>text</b>", reply=parent)
         self.assertEqual(changes, [71, 71])
         self.assertIn("Secret &lt;one&gt; &amp;", question.text)
+        self.assertIn("Низкая скорость или обрывы · Android · Мобильная сеть · Happ", question.text)
+        self.assertNotIn("Мобильная сеть", last(43).text)
         self.assertNotIn("Secret", last(43).text)
         self.assertFalse(any(m.chat_id in (44,42) for m in sent))
         await feed(71, "repeated", reply=parent)
@@ -220,15 +235,15 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
 
         # An admin can be a client too. Never consume a late prompt or route their question to them.
         portal.bind(portal.b, 43)
-        card = await click(43, await feed(43, "/my"), "boris")
-        menu = await click(43, card, "💬 Написать администратору")
+        card = await feed(43, "/my")
+        menu = await click(43, card, "💬 Поддержка")
         await click(43, menu, "✍️ Задать вопрос")
         cancelled = prompts[43]
         await feed(43, "/my", reply=cancelled)
         await feed(43, "cancelled", reply=cancelled)
         await click(43, menu, "✍️ Задать вопрос")
         mine = await feed(43, "👤 Мой доступ", reply=prompts[43])
-        self.assertIn("boris", buttons(mine))
+        self.assertIn("boris", mine.text)
         await click(43, menu, "✍️ Задать вопрос")
         future = SimpleNamespace(monotonic=lambda: time.monotonic()+301)
         with patch.object(client_support, "time", future):

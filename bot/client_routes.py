@@ -19,6 +19,8 @@ Handler = Callable[..., Awaitable[Any]]
 
 def requires_manager(data: str) -> bool:
     # Old keyboards remain clickable after demotion or a restart.
+    if data.startswith("dx:"):
+        return data == "dx:begin:repair" or data.endswith((":preview", ":apply"))
     if data.startswith("archive:"):
         return not data.startswith("archive:key") and data != "archive:save" and data not in CHAT_COPIES
     if data.startswith("azcfg:"):
@@ -34,9 +36,44 @@ def requires_manager(data: str) -> bool:
 
 def late_navigation(data: str) -> bool:
     # Only reopen read-only views. Never replay a confirmation, export or change.
-    return (data in {"menu:main", "clients:menu", "clients:list", "component:list", "azcfg:menu", "vl:menu"}
+    return (data in {"menu:main", "menu:settings", "menu:reports", "menu:service", "clients:menu", "clients:list", "component:list", "azcfg:menu", "vl:menu"}
             or data.startswith(("hub:card:", "hub:protocols:", "hub:stats:", "hub:page:", "azcfg:edit:",
                                 "vl:user:", "vl:download:", "vl:files:", "vl:page:")))
+
+
+def recovery_parent(action: str) -> str:
+    """On a failed page preview, go back to a fresh read of that page."""
+    op, _, rest = action.partition(":")
+    if op in client_sharing.CARD_ACTIONS:
+        matched = re.fullmatch(r"([a-f0-9]{20}):[a-f0-9]{20}(?::(give|tg|preview))?", rest)
+        if matched:
+            return client_sharing.preview_back(matched[1], matched[2] or "")
+    return "menu:main"
+
+
+def recovery_actions(action: str) -> list[list[tuple[str, str]]]:
+    """Retry reads only. Keep the origin, not a stale edit, approval or export."""
+    op, _, rest = action.partition(":")
+    key, _, arg = rest.partition(":")
+    if op == "page":
+        return [[("🔄 Повторить", "clients:list" if key == "back" else "clients:menu")]]
+    rows = []
+    if re.fullmatch(r"[a-f0-9]{20}", key):
+        retry = {
+            "card", "protocols", "stats", "sharing", "devices", "tg", "matrix", "give", "extra", "apps", "limits", "preview",
+        }
+        if op in retry:
+            suffix = ""
+            if ((op == "protocols" and arg == "give") or (op == "sharing" and arg in ("give", "tg"))
+                    or (op == "devices" and re.fullmatch(r"[0-9]{1,5}", arg))
+                    or (op == "apps" and re.fullmatch(r"(?:give|card)(?::[0-9]{1,5})?", arg))):
+                suffix = ":" + arg
+            rows.append([("🔄 Повторить", f"hub:{op}:{key}{suffix}")])
+        if op != "card" and (op in retry or op in client_sharing.PAGE_ACTIONS or op in PROFILES
+                             or op in ("merge", "split", "detach", "forget", "client-delete", "phone")):
+            rows.append([("👤 К карточке", "hub:card:" + key)])
+    rows.append([("👥 Клиенты", "clients:list")])
+    return rows
 
 
 def registry_action(data: str) -> str:
@@ -54,6 +91,8 @@ def standalone_action(data: str, registry: Callable[[], bool]) -> bool:
 
 
 def after_save(saved: dict[str, Any], pending: Sequence[Any]) -> tuple[str, str]:
+    if pending[2] == "device-limit":
+        return "card", ""
     if "device" in saved:
         arg = saved["device"]
         return ("phone" if arg else "devices"), arg
@@ -87,10 +126,11 @@ async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[st
         target += ":give"
     # Device-only policies and older cards still need their per-profile editor.
     central = bool(card.get("connections")) and row in client_sharing.configurable_profiles(card)
+    can_remove = not (from_give or row.get("device") or card.get("missing") or card.get("deleting"))
     if svc == "vless":
-        if central or from_give:
+        if central or from_give or not can_remove:
             return await vl_menu(c, state, "user:" + name, parent=key, device=device,
-                                 profile_apps=central, from_give=from_give)
+                                 profile_apps=central, from_give=from_give, can_remove=can_remove)
         return await vl_menu(c, state, "user:" + name, parent=key, device=device)
     if svc == "ovpn" and row.get("certificate_record") != "V":
         return await show(c, "Архивная запись сертификата OpenVPN.", kb([back(target)]))
@@ -99,9 +139,9 @@ async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[st
     if op in ("info", "dinfo"):
         return await profile_info(c, svc, name, detail, f"{prefix}open:{key}:{arg}")
     text = html.escape(label(row))
-    if svc == "vanilla":
+    if svc == "vanilla" and not from_give:
         text += "\nAntiZapret создаёт WireGuard и AWG 1.5 вместе. Удаление затронет оба режима."
-    delivery = [] if central else client_sharing.profile_buttons([(key, row)])
+    delivery = [] if central or from_give else client_sharing.profile_buttons([(key, row)])
     mobile = row.get("version") in ("2.0", "3.1") and svc in legacy_clients.SVC_TAG
     keenetic = isolated and (row.get("router_mode") or svc == "ovpn" or mobile)
     if op in ("files", "dfiles"):
@@ -114,4 +154,5 @@ async def profile(c: Any, state: Any, op: str, key: str, arg: str, card: dict[st
         await state.update_data(profile_back=dict(message=message, service=svc, name=name,
                                                   target=f"{prefix}open:{key}:{arg}"))
     return await show(c, text, legacy_clients.client_menu(
-        svc, name, target=target, detail=detail, delivery=delivery, download=download))
+        svc, name, target=target, detail=detail, delivery=delivery, download=download,
+        can_remove=can_remove))

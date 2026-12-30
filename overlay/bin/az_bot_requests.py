@@ -29,6 +29,25 @@ PUBLIC_OPEN = 50
 PUBLIC_PER_HOUR = 100
 
 
+def pending_kinds(root: Path, bot: int, uid: int, handle: str, epoch: str) -> list[str]:
+    """Advisory badge only. Do not open a write transaction or build another inventory."""
+    folder = root / "var/lib/az-hub-requests"
+    file = folder / "requests.db"
+    try:
+        if (folder.is_symlink() or file.is_symlink() or not file.is_file()
+                or file.stat().st_nlink != 1
+                or any(p.stat().st_uid != os.geteuid() or p.stat().st_mode & 0o077 for p in (folder, file))):
+            return []
+        with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+            rows = db.execute("""SELECT DISTINCT kind FROM requests
+                WHERE bot=? AND uid=? AND handle=? AND epoch=?
+                AND (state IN ('running','review') OR (state='pending' AND created>=?)) ORDER BY kind""",
+                              (bot, uid, handle, epoch, int(time.time()) - 7*86400))
+            return [r[0] for r in rows if r[0] in ("new", "term", "budget", "access", "protocol", "speed", "lost")]
+    except (OSError, sqlite3.Error):
+        return []  # A busy inbox must not block opening a connection.
+
+
 def validate(op: str, value: object) -> None:
     if type(value) is not list or len(value) != 3:
         raise PermissionError
@@ -95,12 +114,7 @@ def queue(root: Path) -> Iterator[sqlite3.Connection]:
 def context(root: Path, bot: int, uid: int, handle: str) -> tuple[str, str, Payload]:
     """A read-only check, including from the limits sandbox. No Telegram ID from a button."""
     portal.identity(root, bot)
-    file = root / "var/lib/az-hub-schedules/client-telegram.db"
-    require(file.is_file() and not file.is_symlink() and file.stat().st_uid == os.geteuid()
-            and not file.stat().st_mode & 0o077)
-    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
+    with portal.read_database(root) as db:
         active = db.execute("SELECT epoch FROM portal WHERE bot=? AND enabled=1", (bot,)).fetchone()
         require(active)
         if handle == NEW:
@@ -312,9 +326,11 @@ def review(root: Path, row: sqlite3.Row, actor: int, acl: list[int]) -> Payload:
     return result
 
 
-def respond(root: Path, actor: int, op: str, value: list) -> Payload:
+def respond(root: Path, actor: int, op: str, value: list, *, console: bool = False) -> Payload:
     validate(op, value)
     bot, key, arg = value
+    if console:
+        require(op in ADMIN and (root != Path("/") or os.geteuid() == 0))
     if op == "submit" and arg.startswith("l"):
         # Serialize a report with reset/withdrawal and evaluate the current binding under this lock.
         with (root / hub.STORE).with_suffix(".actions.lock").open("a") as lock:
@@ -328,7 +344,9 @@ def respond(root: Path, actor: int, op: str, value: list) -> Payload:
         with queue(root) as db:
             return client(root, db, bot, actor, op, key, arg)
     acl = grant(root, actor)
-    portal.identity(root, bot)
+    owner = portal.identity(root, bot)
+    if console:
+        require(actor == owner)
     with queue(root) as db:
         if op == "list":
             rows = db.execute("""SELECT * FROM requests WHERE bot=? AND state IN ('pending','running','review')
@@ -341,10 +359,11 @@ def respond(root: Path, actor: int, op: str, value: list) -> Payload:
             if op in DECISIONS:
                 require(actor != row["uid"] and arg == result["revision"])
                 require(row["state"] == ("pending" if op == "decline" else "review"))
-                with az_audit.action(root, actor, "rq-" + op, key):
+                with (az_audit.console(root, "rq-" + op, row["card"]) if console else
+                      az_audit.action(root, actor, "rq-" + op, row["card"])):
                     require(acl == grant(root, actor))
                     db.execute("UPDATE requests SET state=?,admin=?,modified=? WHERE id=?",
-                               (DECISIONS[op], actor, int(time.time()), key))
+                               (DECISIONS[op], 0 if console else actor, int(time.time()), key))
                     require(acl == grant(root, actor))
                 result = dict(notify=row["uid"], id=key, state=DECISIONS[op])
         require(acl == grant(root, actor))

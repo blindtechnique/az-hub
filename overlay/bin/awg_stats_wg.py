@@ -4,9 +4,14 @@ No per-installation settings are cached here. A poll uses the caller's
 configuration and the same SQLite transaction as OpenVPN.
 """
 
+import base64
+import hashlib
+import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterable
 
 Interface = tuple[str, str, str]
@@ -101,10 +106,108 @@ def load_names(ifaces: Iterable[Interface], conf_path: Callable[[str, str], str]
     return mapping
 
 
+class CallCounters:
+    """Keep only the userspace part of a stock WG device's counters in /run.
+
+    The controller and the collector share this format. Kernel RX/TX survive a
+    rename, including traffic during fallback. An engine starts at zero every
+    time. Never feed an engine's own checkpoint back into the same generation.
+    """
+
+    def __init__(self, iface, index, runtime=Path("/run")):
+        if iface not in ("antizapret", "vpn") or type(index) is not int or index <= 0:
+            raise ValueError("Invalid WG device")
+        self.path = runtime / ("az-hub-wg-" + iface + ".counters")
+        self.index = index
+        self.saved = {}
+        try:
+            data = json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            return
+        if data["version"] != 1:
+            raise ValueError("Unknown WG counter format")
+        # /run ends at reboot. A new kernel interface is a real reset.
+        if data["index"] == index:
+            self.saved = data["peers"]
+            if not isinstance(self.saved, dict) or any(
+                not isinstance(v, list) or len(v) != 5 or
+                any(type(x) is not int or not 0 <= x < 2**64 for x in v)
+                for v in self.saved.values()
+            ):
+                raise ValueError("Invalid WG counters")
+
+    @staticmethod
+    def tag(public):
+        return hashlib.sha256(public).hexdigest()
+
+    def resume(self, tag, rx, tx, hs):
+        old = self.saved.get(tag)
+        if old is None or rx < old[0] or tx < old[1]:
+            return rx, tx, hs
+        return rx + old[2], tx + old[3], max(hs, old[4])
+
+    def attach(self, peers):
+        """One immutable baseline per engine, read after the kernel device is down."""
+        for key, peer in peers.items():
+            rx, tx = int(peer["rx_bytes"]), int(peer["tx_bytes"])
+            peer["kernel"] = rx, tx
+            totals = self.resume(self.tag(bytes.fromhex(key)), rx, tx, int(peer["hs"]))
+            peer["rx_bytes"], peer["tx_bytes"], peer["hs"] = map(str, totals)
+
+    def checkpoint(self, peers, readings):
+        """Publish before replying to a stats poll, including the last handshake."""
+        if peers.keys() != readings.keys():
+            raise ValueError("Incomplete WG snapshot")
+        values = {}
+        for key, row in readings.items():
+            kr, kt = peers[key].get("kernel", (0, 0))
+            rx, tx = int(row["rx_bytes"]), int(row["tx_bytes"])
+            if rx < kr or tx < kt:
+                raise ValueError("WG counter below kernel baseline")
+            values[self.tag(bytes.fromhex(key))] = [
+                kr, kt, rx - kr, tx - kt, int(row["last_handshake_time_sec"])]
+        if self.saved == values and self.path.exists():
+            return
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as out:
+                json.dump(dict(version=1, index=self.index, peers=values), out, separators=(",", ":"))
+            os.replace(tmp, self.path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        self.saved = values
+
+    def kernel_dump(self, text):
+        """Only native wg dumps need the offset. The TUN already reports totals."""
+        if not self.saved or not text:
+            return text
+        lines = text.splitlines()
+        for i in range(1, len(lines)):
+            fields = lines[i].split("\t")
+            tag = self.tag(base64.b64decode(fields[0], validate=True))
+            rx, tx, hs = self.resume(tag, int(fields[5]), int(fields[6]), int(fields[4]))
+            fields[4:7] = map(str, (hs, rx, tx))
+            lines[i] = "\t".join(fields)
+        return "\n".join(lines) + "\n"
+
+
 def dump_iface(iface: str, binary: str = "awg") -> str:
     try:
-        return subprocess.run([binary, "show", iface, "dump"],
-                              capture_output=True, text=True, timeout=15).stdout
+        stock = binary == "wg" and iface in ("antizapret", "vpn")
+        if stock:
+            index = Path("/sys/class/net") / iface / "ifindex"
+            before = int(index.read_text())
+        proc = subprocess.run([binary, "show", iface, "dump"],
+                              capture_output=True, text=True, timeout=15)
+        if proc.returncode:
+            return ""
+        if not stock:
+            return proc.stdout
+        carry = CallCounters(iface, before)
+        # A concurrent handover can swap the device between the two reads.
+        if int(index.read_text()) != before:
+            return ""
+        return carry.kernel_dump(proc.stdout)
     except Exception:  # noqa: BLE001
         return ""
 

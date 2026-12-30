@@ -37,6 +37,10 @@ class Incy(unittest.TestCase):
         plan = self.call("attach",arg)
         self.build()
         self.call("attach",arg,plan["confirm"])
+        # These fixtures exercise a pre-existing, explicitly dual-mode link.
+        matrix = self.call("show")["connections"]
+        self.assertFalse(next(r["vpn"] for r in matrix["rows"] if r["id"] == "vless"))
+        self.apply("access", f"matrix:{matrix['revision']}:vless.vpn.on")
         opts = self.call("options")["options"]
         self.awg, = (k for k,v in opts.items() if "3.1" in v)
         self.both, = (k for k,v in opts.items() if "+" in v)
@@ -191,7 +195,11 @@ class Incy(unittest.TestCase):
                                              owner["profiles"][0]["ref"])
                 else:
                     client.call("attach", arg, digest)
+                # A fresh VLESS attachment must publish AZ only after the
+                # VLESS worker projects the new policy into its feed.
+                lab.publish_vless_access(client.root)
                 bundles = client.page(token)["bundles"]
+                self.assertNotIn(self.user["vpn"], str(bundles))
                 self.assertIn(original, bundles)
                 self.assertEqual(len(bundles), 2)
                 self.assertTrue(any("combined" in row for row in bundles))

@@ -108,7 +108,8 @@ def viewport(lines, entries, selected, width, height, page):
     return shown + entries[first:last + 1], page, pages
 
 
-def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None, toggles=(), paired=None):
+def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=None, toggles=(), paired=None,
+           refresh_hint=None):
     """Numbers + Enter over pipes, arrow keys in an interactive terminal.
 
     paired=(count, left, right) lays out the first count pairs side by side.
@@ -204,8 +205,18 @@ def choose(title, rows, hint="", exit_text="Назад", *, default=1, colors=No
     saved = termios.tcgetattr(fd)
     try:
         tty.setcbreak(fd, termios.TCSANOW)
+        # Match the bot's short watch window. Never poll on pipes, during numeric
+        # input, in a confirmation dialog or after leaving the client card.
+        until = time.monotonic() + 60 if refresh_hint else 0
         while True:
             draw(True)
+            if refresh_hint and not digits and time.monotonic() < until and not select.select([fd], [], [], 3)[0]:
+                try:
+                    hint = refresh_hint()
+                except ERRORS:
+                    refresh_hint = None
+                    hint += "\nНе удалось обновить карточку. Откройте её заново."
+                continue
             key = keypress(fd)
             if key in ("back", "q"):
                 return 0
@@ -358,10 +369,9 @@ def edit(root, card, op, arg):
                   "Оно будет видно только администраторам."]
     if card["missing"]:
         lines.append("Часть профилей отсутствует. Проверьте применение.")
-    if not approve(card["name"], lines):
+    from az_console_common import apply
+    if apply(root, card, op, arg, card["name"], lines, plan) is None:
         return ""
-    with az_audit.console(root, op, key, arg):
-        hub.request(root, op, key, arg, plan["confirm"])
     if op == "speed":
         return "Скорость изменена."
     return "Изменения сохранены." if op == "describe" else "Сохранено. Проверьте применение после синхронизации."
@@ -375,10 +385,8 @@ def policy(root, card, op):
         choices += [("Своя скорость", ""), ("Без ограничений", "0")]
         hint = "Обычная скорость всех устройств · " + speed_label(card.get("normal_speed",card["speed"]))
     elif op == "access":
-        paused = card.get("access", {}).get("paused")
         choices = [("+7 дней", "7"), ("+30 дней", "30"), ("+90 дней", "90"),
-                   ("Свой срок или дата", ""), ("Убрать общий срок", "unlimited"),
-                   ("Снять паузу", "resume") if paused else ("Приостановить", "pause")]
+                   ("Свой срок или дата", ""), ("Убрать общий срок", "unlimited")]
         if card.get("temporary"):
             choices.append(("Оставить карточку после истечения", "retain"))
         hint = "Дни добавляются к оставшемуся сроку. Дата включительно, по UTC."
@@ -474,7 +482,7 @@ def protocols(root):
 def create_profile(root, name, service, duration="", preset="default"):
     binary = root / "usr/local/bin"
     if service == "vless":
-        cmd = [binary / "az-vless", "add", name, "--days", duration or "0"]
+        cmd = [binary / "az-vless", "add", name, "--days", duration or "0", "--initial-mode", "az"]
     elif service in ("vanilla", "ovpn"):
         cmd = ["flock", "-w", "30", root / "run/antizapret-client.lock", root / "root/antizapret/client.sh"]
         cmd += ["4", name] if service == "vanilla" else ["1", name, duration or "3650"]
@@ -488,31 +496,27 @@ def create_profile(root, name, service, duration="", preset="default"):
                    stderr=subprocess.DEVNULL, timeout=180)
 
 
-def create(root):
-    kinds = ["Постоянный", "Временный", "По шаблону"]
-    if (root / "var/lib/az-hub-requests/requests.db").is_file() and bot_installed(root):
-        kinds.append("По заявке Telegram")
-    kind = choose("Новый клиент", kinds)
-    if not kind:
+def first_access(root):
+    import az_template_menu
+    import az_templates
+    from az_bot_decisions import pending
+    if not bot_installed(root):
         return
-    if kind in (3, 4):
-        import az_template_menu
-        import az_templates
+    items = pending(root)
+    if not items:
+        input("  Нет заявок на первый доступ. Enter · Назад ")
+        return
+    n = choose("Первый доступ", [f"№{r['id'][:6]} · Telegram ID {r['uid']}" for r in items])
+    if n:
         try:
-            request = None
-            if kind == 4:
-                from az_bot_decisions import pending
-                items = pending(root)
-                if not items:
-                    input("  Нет заявок на первый доступ. Enter · Назад ")
-                    return
-                n = choose("Первый доступ", [f"№{r['id'][:6]} · Telegram ID {r['uid']}" for r in items])
-                if not n:
-                    return
-                request = items[n - 1]
-            return az_template_menu.console(root, request=request)
+            return az_template_menu.console(root, request=items[n-1])
         except az_templates.Error as exc:
             raise ValueError(str(exc)) from None
+
+
+def create(root):
+    import az_template_menu
+    import az_templates
     name = input("  Имя клиента › ").strip()
     if not name:
         return
@@ -520,6 +524,13 @@ def create(root):
         raise ValueError("Имя от 1 до 32 символов. Латиница, цифры, подчёркивание или дефис внутри имени.")
     if any((p["name"] or "").casefold() == name.casefold() for p in hub.inspect(root)["records"]):
         raise ValueError("Такое имя уже есть. Найдите существующую карточку.")
+    try:
+        return az_template_menu.console(root, name=name)
+    except az_templates.Error as exc:
+        raise ValueError(str(exc)) from None
+
+
+def manual_create(root, name, *, temporary):
     options = protocols(root)
     if not options:
         raise ValueError("Не найден установленный протокол.")
@@ -528,7 +539,11 @@ def create(root):
         return
     service = list(options)[n - 1]
     description = options[service]
-    if kind == 2:
+    if service == "vless":
+        description += "\nТолько AntiZapret · Happ и INCY. Полный VPN можно включить в «Подключениях»."
+    elif service not in ("vanilla", "ovpn") and "3.0" not in description:
+        description += "\nAmneziaVPN и INCY · без выдачи .conf и файлов для роутера."
+    if temporary:
         days = input("  Срок в днях › ").strip()
         if not days:
             return
@@ -541,19 +556,20 @@ def create(root):
     if before["issues"] or any((p["name"] or "").casefold() == name.casefold() for p in before["records"]):
         raise ValueError("Проверьте состав клиентов и состояние профилей перед созданием.")
     try:
-        with az_audit.console(root, "profile-new"):
+        with az_audit.console(root, "profile-new") as event:
             create_profile(root, name, service)
-        cards = [c for c in hub.request(root, "list")["clients"] if any(p["name"] == name for p in c["profiles"])]
-        expected = 2 if service == "vanilla" else 1
-        if len(cards) != expected or any(len(c["profiles"]) != 1 or c["profiles"][0]["service"] != service
-                                         or c.get("access") or c.get("devices") or c["missing"] for c in cards):
-            raise ValueError
-        key = cards[0]["id"]
-        hub.register_issued(root, cards[0])
+            cards = [c for c in hub.request(root, "list")["clients"] if any(p["name"] == name for p in c["profiles"])]
+            expected = 2 if service == "vanilla" else 1
+            if len(cards) != expected or any(len(c["profiles"]) != 1 or c["profiles"][0]["service"] != service
+                                             or c.get("access") or c.get("devices") or c["missing"] for c in cards):
+                raise ValueError
+            key = cards[0]["id"]
+            event.bind(key)
+            hub.register_issued(root, cards[0])
         actions = []
         if service == "vanilla":
             actions.append(("merge", cards[1]["id"]))
-        if kind == 2:
+        if temporary:
             actions.append(("access", "temporary:" + days))
         for op, arg in actions:
             plan = hub.request(root, op, key, arg)
@@ -577,14 +593,16 @@ def card_menu(root, key):
 
 
 def clients(root):
-    query, page, pos = "", 0, 1
+    query, page, pos, online = "", 0, 1, False
     notice = ""
     while True:
-        data = hub.request(root, "list")
-        items = [c for c in data["clients"] if query in c["name"].casefold()]
+        data = hub.request(root, "list", list_presence=True)
+        items = [c for c in data["clients"] if (not online or c.get("online") is True)
+                 and query in (c["name"] + " " + c.get("description", "")).casefold()]
         page = min(page, max(0, (len(items) - 1) // 10))
         section = items[page * 10:page * 10 + 10]
-        rows = [c["name"] + "  ·  " + access(c)[0] for c in section]
+        rows = [("● " if c.get("online") is True else "") + c["name"] + "  ·  " + access(c)[0] for c in section]
+        toggle = ("[x]" if online else "[ ]") + " Только онлайн"
         actions = ["Поиск", "Создать клиента"]
         if query:
             actions.append("Сбросить поиск")
@@ -592,14 +610,17 @@ def clients(root):
             actions.append("Следующая страница")
         if page:
             actions.append("Предыдущая страница")
-        hint = "Часть профилей недоступна" if data["issues"] else ("Нет клиентов" if not items else "")
+        actions.append(toggle)
+        hint = "Часть профилей недоступна" if data["issues"] else ("Нет клиентов" if not items and not online else "")
+        if online and not items:
+            hint = (hint + "\nНет клиентов с подтверждённой активностью.").strip()
         if query:
             hint += "\nПоиск · " + clean(query)
         if notice:
             hint = (notice + "\n" + hint).strip()
             notice = ""
         pos = choose(f"Клиенты · {len(items)} · стр. {page + 1}", rows + actions, hint, default=pos,
-                     colors={i: access(card)[1] for i, card in enumerate(section, 1)})
+                     colors={i: access(card)[1] for i, card in enumerate(section, 1)}, toggles=(len(rows) + len(actions),))
         if not pos:
             return
         if pos <= len(section):
@@ -611,8 +632,10 @@ def clients(root):
             key = create(root)
             if key:
                 notice = card_menu(root, key)
+        elif action == toggle:
+            online, page = not online, 0
         elif action in ("Поиск", "Сбросить поиск"):
-            query = input("  Имя или его часть › ").strip().casefold() if action == "Поиск" else ""
+            query = input("  Имя или описание › ").strip().casefold() if action == "Поиск" else ""
             page = 0
         else:
             page += 1 if action == "Следующая страница" else -1
@@ -715,6 +738,22 @@ def schedule_menu(tasks, base, kind, root):
             configure(tasks, base, kind, modes[n-1])
 
 
+def traffic_top(root):
+    """Match the Telegram ranking, including merged clients and archived profiles."""
+    from awg_stats_views import telegram_inventory
+    db = root / hub.STORE.parent / "stats.db"
+    if not db.is_file():
+        return "Нет данных о трафике."
+    try:
+        with hub.stats_reader(db) as connection:
+            _, top = telegram_inventory(connection, int(time.time()), root, 180)
+    except (OSError, sqlite3.Error, ValueError):
+        return "Статистика временно недоступна."
+    lines = [f"{i}. {clean(name)} · {clean(label)} · {volume(total)}"
+             for i, (name, label, total) in enumerate(top, 1)]
+    return "\n".join(["Топ-5 по трафику", *lines]) if lines else "Нет данных о трафике."
+
+
 def reports(tasks, base, root):
     from az_reports import report
     pos = 1
@@ -723,7 +762,10 @@ def reports(tasks, base, root):
         rows = ["За вчера", "За прошлую неделю"]
         if installed:
             rows.append("Расписание владельца")
-        pos = choose("Отчёты", rows, status(tasks, base) if installed else "Просмотр на сервере", default=pos)
+        hint = traffic_top(root)
+        if installed:
+            hint += "\n" + status(tasks, base)
+        pos = choose("Отчёты", rows, hint, default=pos)
         if not pos:
             return
         if pos == 3:
@@ -736,64 +778,93 @@ def reports(tasks, base, root):
                 input("\n  Enter  ·  К отчётам ")
 
 
+def bundle_menu(root, tasks, base, action):
+    # Keep one input buffer for arrow keys and numbered input over SSH.
+    package = base / "components.pyz"
+    modules = [str(package / d) for d in ("overlay/bin", "bot")]
+    sys.path[:0] = modules
+    try:
+        if action == "settings":
+            if bot_installed(root):
+                import az_console_telegram
+                az_console_telegram.menu(root, tasks)
+            return False
+        import az_console_maintenance
+        if az_console_maintenance.main([action]) == 10:
+            if terminal():
+                input("\n  Enter  ·  Выход ")
+            return True
+        return False
+    except ImportError as exc:
+        raise ValueError("Проверьте установку компонентов AZ Hub.") from exc
+    finally:
+        del sys.path[:len(modules)]
+
+
+def maintenance(tasks, base, root):
+    pos = 1
+    while True:
+        rows = ["Информация о сервере", "Обновление и канал", "Создать резервные копии",
+                "Расписание копий на VPS", "Восстановить из архива", "Удалить AZ Hub"]
+        pos = choose("Обслуживание", rows, exit_text="Главное меню", default=pos, colors={6: "31"})
+        if not pos:
+            return False
+        if pos == 1:
+            information(root)
+        elif pos in (2, 5):
+            if bundle_menu(root, tasks, base, "update" if pos == 2 else "restore"):
+                return True
+        elif pos == 3:
+            if not confirm("Создать оба архива и restore.txt", "Архивы содержат приватные ключи."):
+                continue
+            with menu_screen(scroll=True):
+                with az_audit.console(root, "pair"):
+                    subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
+                input("\n  Enter  ·  Обслуживание ")
+        elif pos == 4:
+            schedule_menu(tasks, base, "vps", root)
+        elif pos == 6 and uninstall_menu(base):
+            return True
+
+
 @menu_screen()
 def console(tasks, root=Path("/")):
     base = root / BASE.relative_to("/")
     pos = 1
     while True:
-        rows = ["Клиенты", "Информация о сервере", "Диагностика",
-                "Компоненты", "Отчёты", "Создать полный бэкап", "Расписание копий на VPS",
-                "Удалить AZ Hub", "Обновление и канал", "Восстановить из архива"]
-        if bot_installed(root):
-            rows.append("Telegram · администраторы и уведомления")
-        pos = choose(info.version(root), rows, dashboard(root), "Выход", default=pos, colors={8: "31"})
+        rows = {1: "Клиенты"}
+        installed = bot_installed(root)
+        if installed:
+            from az_console_card import telegram_enabled
+            if telegram_enabled(root):
+                rows[2] = "Заявки"
+        rows.update({3: "Диагностика", 4: "Отчёты", 5: "Компоненты"})
+        if installed:
+            rows[6] = "Настройки Telegram"
+        rows[7] = "Обслуживание"
+        pos = choose(info.version(root), rows, dashboard(root), "Выход", default=pos)
         if not pos:
             return
         try:
             if pos == 1:
                 clients(root)
             elif pos == 2:
-                information(root)
-            elif pos == 3:
-                with menu_screen(scroll=True):
-                    subprocess.run([root / "usr/local/bin/awg-doctor"], check=True)
-                    input("\n  Enter  ·  Главное меню ")
-            elif pos == 4:
-                components(root)
-            elif pos == 5:
-                reports(tasks, base, root)
-            elif pos == 6:
-                if not confirm("Создать оба архива и restore.txt", "Архивы содержат приватные ключи."):
-                    continue
-                with menu_screen(scroll=True):
-                    with az_audit.console(root, "pair"):
-                        subprocess.run(["/usr/bin/python3", "-IB", base / "components.pyz", "hub-backup", "bundle"], check=True)
-                    input("\n  Enter  ·  Главное меню ")
-            elif pos == 7:
-                schedule_menu(tasks, base, "vps", root)
-            elif pos == 8 and uninstall_menu(base):
-                return
-            elif pos in (9, 10, 11):
-                # Keep the same stdin buffer for arrow keys and numbered input over SSH.
-                package = base / "components.pyz"
-                modules = [str(package / d) for d in ("overlay/bin", "bot")]
-                sys.path[:0] = modules
                 try:
-                    if pos == 11:
-                        if bot_installed(root):
-                            import az_console_telegram
-                            az_console_telegram.menu(root, tasks)
-                        continue
-                    action = "update" if pos == 9 else "restore"
-                    import az_console_maintenance
-                    if az_console_maintenance.main([action]) == 10:
-                        if terminal():
-                            input("\n  Enter  ·  Выход ")
-                        return
-                except ImportError as exc:
-                    raise ValueError("Проверьте установку компонентов AZ Hub.") from exc
-                finally:
-                    del sys.path[:len(modules)]
+                    import az_console_requests
+                except ImportError:
+                    raise ValueError("Проверьте установку модулей Telegram-бота.") from None
+                az_console_requests.menu(root)
+            elif pos == 3:
+                import az_console_doctor
+                az_console_doctor.menu(root)
+            elif pos == 4:
+                reports(tasks, base, root)
+            elif pos == 5:
+                components(root)
+            elif pos == 6:
+                bundle_menu(root, tasks, base, "settings")
+            elif pos == 7 and maintenance(tasks, base, root):
+                return
         except ERRORS as exc:
             print(paint(message(exc), "31"))
             input("\n  Enter  ·  Главное меню ")

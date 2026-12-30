@@ -73,6 +73,20 @@ class Card(unittest.IsolatedAsyncioTestCase):
         payload = dict(actor=uid, op="mt_user", key=KEY, command=command, user=user, confirm=confirm)
         self.assertEqual(self.exchange.call_args.args[:2], (bot.registry_reader.COMPONENT_SOCKET, payload))
 
+    async def test_proxy_returns_to_origin_after_refresh_and_cancel(self):
+        for origin in ("matrix", "extra"):
+            target = SCREEN + ":" + origin
+            self.exchange.return_value = view("disable")
+            menu = await self.click(target)
+            self.assertEqual(menu["🔄 Обновить"], target)
+            self.assertEqual(menu["⬅️ Назад"], "hub:" + origin + ":" + KEY)
+            self.exchange.return_value = dict(text="Проверка", confirm=TICKET)
+            menu = await self.click(menu["⏸ Приостановить доступ"])
+            self.assertEqual(menu["Отмена"], target)
+            self.exchange.return_value = view("disable")
+            menu = await self.click(menu["Отмена"])
+            self.assertEqual(menu["⬅️ Назад"], "hub:" + origin + ":" + KEY)
+
     async def test_roles_card_and_back(self):
         for uid in (42, 44):
             rows = await self.click("hub:card:" + KEY, uid)

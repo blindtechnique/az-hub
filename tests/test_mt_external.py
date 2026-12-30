@@ -88,6 +88,7 @@ class Docker(Manager):
         self.assertEqual(path,"/v1/users")
         active=tomllib.loads(self.config.read_text())["access"]["users"]
         return dict(revision=self.revision(),data=[dict(username=name, enabled=True, in_runtime=True, current_connections=self.connections,
+                    total_octets=getattr(self, "octets", {}).get(name),
                     links={"tls":["tg://proxy?server=192.0.2.1&port=4443&secret=ee"+value+b"mask.test".hex()]})
                         for name,value in active.items()])
 
@@ -184,6 +185,25 @@ class Docker(Manager):
                 self.assertIn("MTProxyL обнаружен", status["text"])
                 self.assertFalse(status["can_adopt"])
                 self.assertEqual([x.args[-1] for x in request.call_args_list], ["/v1/config/state?sections=access"])
+
+    def test_proxy_octets_are_optional_display_only_and_scoped_to_the_verified_binding(self):
+        self.adopt()
+        opt, = users.console(self.root, self.key, "view")["choices"]
+        binding = self.apply("bind", opt["id"])["binding"]
+        original = self.fx.snapshot()
+        before = users.console(self.root, self.key, "view")
+        name, = tomllib.loads(self.config.read_text())["access"]["users"]
+        for value in (None, -1, 2**64, "1024", True, {}, []):
+            self.octets = {name: value}
+            self.assertEqual(users.console(self.root, self.key, "view"), before)
+        self.octets = {name: 1024**2}
+        self.assertIn("Счётчик прокси · 1 МБ · отдельно от квоты VPN",
+                      users.console(self.root, self.key, "view")["text"])
+        self.octets[name] = 0
+        self.assertIn("Счётчик прокси · 0 Б", users.console(self.root, self.key, "view")["text"])
+        self.assertEqual(original, self.fx.snapshot())
+        self.apply("unbind", binding)
+        self.assertNotIn("Счётчик прокси", users.console(self.root, self.key, "view")["text"])
 
     def test_existing_link_roles_and_mounted_file_lifecycle(self):
         before=self.fx.snapshot()

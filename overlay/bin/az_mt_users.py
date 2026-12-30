@@ -176,6 +176,10 @@ class State:
             connections = self.online.get(name, {}).get("connections", 0)
             if row.enabled:
                 lines.append(f"Подключений · {connections}")
+                octets = self.online[name].get("total_octets")
+                if octets is not None:
+                    from az_reports import volume
+                    lines.append(f"Счётчик прокси · {volume(octets)} · отдельно от квоты VPN")
                 if allowed:
                     actions.append("link")
             link = self.online.get(name, {}).get("link", "")
@@ -344,8 +348,9 @@ class State:
                 store.replace(root / store.BINDINGS, saved)
         else:
             expected = None
-            db, raw = store.edit(db, raw, name, command, named=named)
-            self.rows = store.parse(db, tomllib.loads(raw))
+            new_db, new_raw = store.edit(db, raw, name, command, named=named)
+            config = tomllib.loads(new_raw)
+            self.rows = store.parse(new_db, config)
             if command == "delete":
                 del self.bindings[name]
             elif command in ("disable", "enable") and "policy" in self.bindings[name]:
@@ -360,11 +365,11 @@ class State:
                     self.bindings[name]["named"] = True
                 host = self.new_host()
                 if host:
-                    link = engine.published_link(tomllib.loads(raw), host, self.rows[name].values[1], self.info.port)
+                    link = engine.published_link(config, host, self.rows[name].values[1], self.info.port)
                     delivery.change(self.bindings[name], "card-on", self.card["_targets"], link)
                     expected = name, link
             self.recheck(root, authorize)
-            self.online = store.commit(root, self.info, self.files, db, raw, self.bindings, authorize,
+            self.online = store.commit(root, self.info, self.files, new_db, new_raw, self.bindings, authorize,
                                        lambda: self.recheck(root, authorize), existing=self.online, expected_link=expected)
         if command in delivery.COMMANDS:
             return self.view("Прокси добавлен в доступ клиента." if command == "card-on" else "Прокси скрыт.")

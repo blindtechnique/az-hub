@@ -1,0 +1,15 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub local Telegram API socket
+StopWhenUnneeded=yes
+PartOf=awg-bot.service
+
+[Socket]
+ListenStream=/run/az-hub-bot-ipc/telegram.sock
+Accept=no
+SocketUser=root
+SocketGroup=az-hub-bot
+SocketMode=0660
+DirectoryMode=0711
+Backlog=32
+RemoveOnStop=yes

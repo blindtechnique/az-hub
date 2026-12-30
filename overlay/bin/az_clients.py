@@ -1,18 +1,20 @@
 """AZ Hub registry API shared by the console, bot workers and local tools."""
 import argparse
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import json
 import re
 import sys
 from pathlib import Path
+from typing import TextIO
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import az_identity
+from az_identity import Record
 import az_registry_cards
 import az_registry_devices
-from az_connections import connection_matrix, disabled_modes
+from az_connections import app_scope, connection_matrix, disabled_modes, router_scope
 from az_registry_cards import (
     cards, change, check_profile_speed, closed, effective, exhausted,
     label, needs_speed, profile_access, profile_modes, service,
@@ -33,29 +35,29 @@ __all__ = [
 ]
 
 
-def set_initial_apps(root: Path, group: az_identity.Record, rows: Iterable[az_identity.Record]) -> None:
-    """Apply the AWG preset only to verified new keys, before the registry commit."""
-    refs = [row["ref"] for row in rows if not row.get("device")
-            and row["source"].partition("/")[0] in ("awg2", "awg3", "awg31")]
-    if not refs:
-        return
-    import az_share
-    # Legacy VLESS-hosted pages cannot serve vpn:// keys. Keep their file path
-    # usable, as well as both formats of the shared WireGuard / AWG 1.5 peer.
-    try:
-        standalone = bool(az_share.preferences(root).get("base"))
-    except (OSError, ValueError, AttributeError):
-        # A broken page config must not orphan an already-created key or
-        # implicitly grant file downloads. The page itself still fails closed.
-        standalone = True
-    if not standalone:
-        return
-    rules = group.setdefault("wg_delivery", {})
-    for ref in refs:
-        rules.setdefault(ref, dict(apps=["amnezia"], conf=False))
+def set_initial_apps(root: Path, group: az_identity.Record, rows: Iterable[az_identity.Record], *,
+                     previous: Iterable[az_identity.Record] = ()) -> None:
+    """Apply delivery defaults only when committing verified, newly issued credentials."""
+    import az_connections
+    prior = list(previous)
+    for row in rows:
+        kind = az_connections.origin(row)
+        if kind == "vless":
+            az_connections.first_vless(group, prior)
+        elif kind in ("awg2", "awg3", "awg31") and not row.get("device"):
+            policy: az_identity.Record = dict(apps=["amnezia"], conf=False)
+            if row.get("version") in ("2.0", "3.1") or kind in ("awg2", "awg31"):
+                policy["incy"] = True
+            group.setdefault("wg_delivery", {}).setdefault(row["ref"], policy)
+        else:
+            continue
+        # Router permission is shared by the card. Do not remove a legacy
+        # router grant when a new protocol is attached to existing peers.
+        if not any(r["source"] != "vless" for r in prior):
+            group.setdefault("router_policy", dict(files=False, devices=[]))
 
 
-def register_issued(root, card):
+def register_issued(root: Path, card: Record) -> None:
     """Pin the exact newly issued console profile before adding any policy."""
     path = root / STORE
     key = card["id"]
@@ -69,12 +71,14 @@ def register_issued(root, card):
         save(path, groups)
 
 
-def attach(groups, view, key, arg, confirm):
+def attach(groups: dict[str, Record], view: dict[str, Record], key: str, arg: str, confirm: str) -> Record:
     """Apply the same speed preflight for requests, operator actions and device keys."""
     return az_registry_cards.attach(groups, view, key, arg, confirm, check_speed=check_profile_speed)
 
 
-def device_action(root, path, groups, view, op, key, arg, confirm, lock, authorize=None):
+def device_action(root: Path, path: Path, groups: dict[str, Record], view: dict[str, Record],
+                  op: str, key: str, arg: str, confirm: str, lock: TextIO | None,
+                  authorize: Callable[[], None] | None = None) -> Record:
     """Use the same protocol and registry operations as the calling worker."""
     return az_registry_devices.apply(
         root, path, groups, view, op, key, arg, confirm, lock, authorize,
@@ -82,7 +86,7 @@ def device_action(root, path, groups, view, op, key, arg, confirm, lock, authori
     )
 
 
-def speed_sync(root):
+def speed_sync(root: Path) -> list[str]:
     import fcntl
     if root != Path("/"):
         raise ValueError("Для применения скорости нужен корень установленной системы")
@@ -105,7 +109,7 @@ def speed_sync(root):
             return []
         speed_module()
         import az_queues
-        interfaces = {}
+        interfaces: dict[str, tuple[str, str]] = {}
         view = cards(inspect(root, interfaces=interfaces), groups)
         import az_ovpn_speed
         snapshots = az_ovpn_speed.snapshots()
@@ -116,7 +120,9 @@ def speed_sync(root):
         return ["Скорость не подтверждена для карточек: " + ", ".join(failed)] if failed else []
 
 
-def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, short_ref=False, list_presence=False):
+def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: str = "", *,
+            authorize: Callable[[], None] | None = None, wake: Callable[[], None] | None = None,
+            short_ref: bool = False, list_presence: bool = False) -> Record:
     path = Path(root) / STORE
     root = Path(root).resolve()
     if op == "access-prune":
@@ -133,13 +139,15 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
         return dict(errors=speed_sync(root))
     sync_access = op in ("access", "budget")
 
-    def execute(lock=None):
+    def execute(lock: TextIO | None = None) -> Record:
         nonlocal sync_access
-        quotas = {}
+        quotas: dict[str, bool | None] = {}
         previous = {}
-        interfaces = {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None
+        interfaces: dict[str, tuple[str, str]] | None = (
+            {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None)
         inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
-                            with_peer_keys=(op == "show" or bool(confirm) or (op == "list" and list_presence)))
+                            with_peer_keys=(op == "show" or bool(confirm) or (op == "list" and list_presence)
+                                            or (op == "options" and arg == "preview")))
         groups = load(path)
         if confirm and op in ("device-issue", "device-recover", "device-revoke", "device-clean"):
             group = groups.get(key, {})
@@ -173,16 +181,22 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             if key not in view:
                 raise ValueError("Карточка недоступна")
             view[key]["connections"] = connection_matrix(view[key])
-            if any(r["source"] == "openvpn" or r["source"].startswith(("wg/", "awg"))
-                   for r in view[key]["profiles"]):
+            routers = router_scope(view[key])
+            if routers:
                 view[key]["router_capable"] = True
+                if routers == "off":
+                    view[key]["router_disabled"] = True
                 view[key]["router_files"] = groups.get(key, {}).get("router_policy", {}).get("files", True)
             for row in view[key]["profiles"]:
                 if "connection_rules" in view[key]:
                     row["disabled_modes"] = disabled_modes(view[key], row)
+                if row.get("wg_delivery") or row["source"] == "vless":
+                    scope = app_scope(view[key], row)
+                    if scope:
+                        row["app_scope"] = scope
                 if row["source"] == "vless":
                     row["exhausted"] = quotas.get(row["traffic_id"])
-            info = access_module().status(path, key) if ((path.parent / "access-status.json").exists()
+            info = access_module().status(path, key, groups.get(key, {})) if ((path.parent / "access-status.json").exists()
                 or "access" in view[key] or "connection_rules" in view[key] or view[key].get("budget",{}).get("limit")) else {}
             if root == Path("/"):
                 info.update(speed_module().details(root, view[key], groups.get(key, {}).get("speed")))
@@ -194,7 +208,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             raise ValueError(az_registry_delete.INCOMPLETE)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
-        def save_policy():
+        def save_policy() -> None:
             # The speed backend uses this callback inside its rollback guard.
             if authorize:
                 authorize()
@@ -255,7 +269,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
             if confirm:
                 new_refs = set(groups[key]["refs"]) - {r["ref"] for r in view[key]["profiles"]}
                 issued = [r for r in inventory["records"] if r["ref"] in new_refs]
-                set_initial_apps(root, groups[key], issued)
+                set_initial_apps(root, groups[key], issued, previous=view[key]["profiles"])
                 if groups[key].get("share", {}).get("follows_card"):
                     import az_share
                     az_share.extend_card(root, groups[key], issued)
@@ -298,8 +312,14 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
                 plan = az_share.wg_policy(root, groups, view[key], arg, confirm, inventory["issues"])
             else:
                 plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
+                if op == "options" and arg == "preview":
+                    from az_share_policy import landing_summary
+                    page = az_share.landing(root, key, groups.get(key, {}), inventory)
+                    keep = ("shared", "blocked_reason", "proxy_unavailable", "card_ready",
+                            "card_page", "needs_sync", "selection_revision")
+                    return dict({field: plan[field] for field in keep if field in plan}, summary=landing_summary(page))
         else:
-            baseline = set()
+            baseline: set[str] = set()
             if op=="merge" and confirm and arg in view and key in view:
                 for item in (view[key],view[arg]):
                     if not item.get("budget",{}).get("limit"):
@@ -352,7 +372,7 @@ def request(root, op, key="", arg="", confirm="", *, authorize=None, wake=None, 
     return result
 
 
-def identities(root):
+def identities(root: Path) -> Record:
     """Local handles mapped to portable IDs. No keys, URLs or Telegram data."""
     groups = load(root / STORE)
     inventory = inspect(root)
@@ -368,7 +388,7 @@ def identities(root):
     return dict(server_id=az_identity.server_id(root), clients=result, issues=len(inventory["issues"]))
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Карточки AZ Hub. Для записи повторите команду с --confirm из плана.")
     parser.add_argument("--root", type=Path, default=Path("/"))
     parser.add_argument("action", choices=["speed-boot", "speed-sync", "speed", "budget", "access", "access-sync", "access-prune", "list", "show", "merge", "detach", "describe", "publish", "hide", "forget", "client-delete", "options", "share", "share-keep", "link", "unshare", "wg-policy", "router-policy", "request", *DEVICE_OPS])
@@ -387,6 +407,9 @@ def main():
                 result = request(args.root, **data)
         else:
             result = request(args.root, **data)
+        if args.action == "access-sync" and "quota" in result:
+            # Per-card receipts stay in the private report, out of journald.
+            result = {k:v for k,v in result.items() if k != "quota"}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("errors"):
             return 1

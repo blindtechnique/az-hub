@@ -56,8 +56,9 @@ def label(row: Record) -> str:
     return title + ({"vpn": " · VPN", "antizapret": " · AntiZapret"}.get(mode, ""))
 
 
-def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = None) -> dict[str, Record]:
-    """Resolve ownership globally, but optionally render only one registry key."""
+def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = None,
+          profile_keys: set[str] | None = None) -> dict[str, Record]:
+    """Resolve ownership globally. Optionally collect keys with live records without rendering sibling cards."""
     owners = {ref: key for key, group in groups.items() for ref in group["refs"]}
     reserved = {g["client_id"] for g in groups.values() if "client_id" in g}
     reserved.update(d["device_id"] for g in groups.values() for d in g.get("devices", {}).values()
@@ -82,6 +83,8 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
             if client in reserved:
                 raise ValueError("Повтор постоянного идентификатора в реестре AZ Hub")
             standalone[key] = client
+        if profile_keys is not None:
+            profile_keys.add(key)
         if only is not None and key != only:
             continue
         meta = groups.get(key, {})

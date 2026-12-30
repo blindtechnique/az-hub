@@ -353,7 +353,7 @@ def upd_menu(owner=None):
         [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
         [("🛡 Безопасное обновление AZ-Hub", "upd:awg")],
         [("📋 Результат обновления", "upd:result")],
-        back(),
+        back("menu:service"),
     ])
 
 
@@ -378,7 +378,7 @@ _plans = {}
 def preview_back(action):
     if action.startswith("upd:plan:"):
         return "upd:channels"
-    return "menu:main" if action == "upd:menu" else "upd:menu"
+    return "menu:service" if action == "upd:menu" else "upd:menu"
 
 
 def default_channel():
@@ -691,7 +691,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
                                   *([] if standalone else [[("🔄 Обновление AntiZapret", "upd:base")],
                                                             [("🔎 Проверить код AntiZapret", "upd:upstream")],
                                                             [("📋 Обновить списки АнтиЗапрета", "upd:doall")]]),
-                                  back()]))
+                                  back("menu:service")]))
         return await preview(c, d, branch, remote.get("data"), remote=remote, **args)
     except (OSError, ValueError, KeyError):
         return await show(c, "Действие не подтверждено. Проверьте права и результат обновления.",

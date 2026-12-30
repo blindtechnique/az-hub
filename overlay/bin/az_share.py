@@ -1,43 +1,34 @@
 """Explicit, revocable grants for the combined connection page. No key copies."""
-import base64
-import hashlib
 import hmac
-import ipaddress
 import json
 import re
 import secrets
-import stat
-import subprocess
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import az_clients as registry
+from az_connections import router_scope
 import az_guide
 import az_incy
 import az_router
+from az_share_files import (
+    AWG_APPS, AWG_FORMATS, ERRORS, KEENETIC, LIMIT, MODES, PRESET_FILES, PRESET_VERSIONS,
+    ROUTER_VERSION, WG_FORMATS, allowed, alternatives, amnezia, formats, keenetic_copy,
+    mobile_copy as mobile_copy, read, require, router_files, router_tokens, router_wg, source, variant,
+)
+from az_share_policy import (
+    delivery_apps, downloads, incy_targets, policy_apps, preview, published_selection,
+    retain_policy, vless_mode,
+)
 
-MODES = {"az": "AntiZapret", "vpn": "Полный VPN", "both": "AntiZapret + полный VPN"}
+# Preserve the public helpers used by older CLI, router and page integrations.
+from az_share_files import (
+    KEENETIC_HEADER as KEENETIC_HEADER, ROUTER_OS as ROUTER_OS, check_openvpn as check_openvpn,
+    check_wg as check_wg, openssl as openssl, stock_file as stock_file, udp_copy as udp_copy,
+)
+
 PROXY_LABEL = "Прокси для Telegram"
-LIMIT = 2 * 1024 * 1024
-ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError, subprocess.SubprocessError)
-
-
-def require(ok, message="Профиль недоступен или изменился"):
-    if not ok:
-        raise ValueError(message)
-
-
-def read(root, path, limit=LIMIT):
-    path = root / path
-    require(path.resolve() == path and stat.S_ISREG(path.stat().st_mode))
-    with path.open("rb") as stream:
-        value = stream.read(limit + 1)
-    require(0 < len(value) <= limit)
-    return value
-
-
 PAGE = Path("etc/az-hub/page.json")
 
 
@@ -101,308 +92,6 @@ def settings(root, standalone=None, *, snapshot=None):
         snapshot["server"] = (state.get("title") or urlsplit(state.get("base", "")).hostname
                               or config.get("title") or url.hostname)
     return base, config.get("title") or state.get("title") or url.hostname, feed.get("pages", {})
-
-
-def openssl(data, *args):
-    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True, timeout=2).stdout
-
-
-def check_wg(text, row, mode):
-    # Derive the public key from the exact bytes being served. Never trust a filename.
-    require(len(re.findall(r"(?im)^\s*\[peer\]\s*$", text)) == 1)
-    keys = re.findall(r"(?im)^\s*PrivateKey\s*=\s*(\S+)[ \t]*$", text)
-    require(len(keys) == 1)
-    private = base64.b64decode(keys[0], validate=True)
-    require(len(private) == 32)
-    der = bytes.fromhex("302e020100300506032b656e04220420") + private
-    pub = openssl(der, "pkey", "-inform", "DER", "-pubout", "-outform", "DER")
-    key = base64.b64encode(pub[-32:]).decode()
-    require(registry.fingerprint(row["source"], key) == row["ref"])
-    routes = re.findall(r"(?im)^[ \t]*AllowedIPs[ \t]*=(.+)$", text)
-    require(routes)
-    if mode == "az":
-        networks = [ipaddress.ip_network(v.strip(), strict=False)
-                    for route in routes for v in route.split(",") if v.strip()]
-        require(networks)
-        for version in (4, 6):
-            merged = ipaddress.collapse_addresses(n for n in networks if n.version == version)
-            require(all(n.prefixlen for n in merged))
-
-
-def check_openvpn(root, text, row):
-    def block(tag):
-        found = re.findall(r"(?is)<" + tag + r">\s*(.*?)\s*</" + tag + ">", text)
-        require(len(found) == 1)
-        return found[0].encode() + b"\n"
-
-    ca = read(root, "etc/openvpn/easyrsa3/pki/ca.crt")
-    cert = block("cert")
-    require(text.count("-----BEGIN CERTIFICATE-----") == 2)
-    require(len(re.findall(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", text)) == 1)
-    serial = openssl(cert, "x509", "-noout", "-serial").decode().strip().split("=")[1]
-    require(int(serial, 16) == int(row["serial"], 16))
-    require(openssl(cert, "x509", "-noout", "-pubkey") ==
-            openssl(block("key"), "pkey", "-passin", "pass:", "-pubout"))
-    require(openssl(block("ca"), "x509", "-outform", "DER") == openssl(ca, "x509", "-outform", "DER"))
-    openssl(cert, "verify", "-purpose", "sslclient", "-trusted", str(root / "etc/openvpn/easyrsa3/pki/ca.crt"))
-
-
-def stock_file(root, tree, mode, name, suffix, *, udp=False):
-    service = "antizapret" if mode == "az" else "vpn"
-    stem = service + "-" + name.removeprefix("antizapret-").removeprefix("vpn-")
-    folder = root / "root/antizapret/client" / tree / service
-    if udp:
-        require(tree == "openvpn" and mode in ("az", "vpn"))
-        folder = folder.with_name(service + "-udp")
-        suffix = "-udp" + suffix
-    paths = [p for p in folder.glob(stem + "*" + suffix)
-             if re.fullmatch(re.escape(stem) + r"(?:-\([^/]+\))?" + re.escape(suffix), p.name)]
-    if tree == "wireguard":
-        paths += [p for p in folder.glob(stem + "*-wg.conf")
-                  if re.fullmatch(re.escape(stem) + r"(?:-\([^/]+\))?-wg\.conf", p.name)]
-    require(len(paths) == 1)
-    return read(root, paths[0])
-
-
-KEENETIC = "keenetic"
-KEENETIC_HEADER = ("pull-filter ignore block-outside-dns", "route 1.1.1.1", "route 8.8.8.8")
-
-
-ROUTER_VERSION = {"wg": "WG", "1.5": "AWG 1.5", "2.0": "AWG 2.0", "3.1": "AWG 3.1"}
-ROUTER_OS = {"wg": "WireGuard", "1.5": "5.1.1+ · ASC", "2.0": "5.1.1+ · ASC", "3.1": "5.2 Beta 1+ · ASC 3.1"}
-
-
-def router_wg(row, fmt, mode, raw):
-    """Normalize one verified WG or AWG profile for import on a router."""
-    version = {"wg": "wg", "am": "1.5"}.get(fmt, row.get("version"))
-    require(fmt in WG_FORMATS and version in ROUTER_VERSION and mode in ("az", "vpn"))
-    interface, peer = {}, {}
-    section = None
-    for line in raw.decode("utf-8-sig").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line == "[Interface]" and section is None:
-            section = interface
-        elif line == "[Peer]" and section is interface:
-            section = peer
-        else:
-            k, sep, v = line.partition("=")
-            k, v = k.strip(), v.strip()
-            require(section is not None and sep and k not in section and v and v.isprintable())
-            section[k] = v
-
-    fields = {"Address", "PrivateKey", "DNS"}
-    require(fields <= interface.keys())
-    allowed_fields = fields | {"MTU"}
-    if version != "wg":
-        asc = set("Jc Jmin Jmax S1 S2 H1 H2 H3 H4".split())
-        if version != "1.5":
-            asc.update(("S3", "S4"))
-        require(asc <= interface.keys())
-        allowed_fields |= asc | {"I1", "I2", "I3", "I4", "I5"}
-        if version == "3.1":
-            allowed_fields.update(("HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",
-                                   "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
-                                   "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies"))
-            require("RandomTrailers" in interface or "DisableCookies" in interface)
-    require(interface.keys() <= allowed_fields)
-    require({"Endpoint", "PublicKey", "AllowedIPs"} <= peer.keys() <=
-            {"Endpoint", "PublicKey", "AllowedIPs", "PresharedKey", "PersistentKeepalive"})
-    for key in (interface["PrivateKey"], peer["PublicKey"], peer.get("PresharedKey")):
-        if key is not None:
-            require(len(base64.b64decode(key, validate=True)) == 32)
-    require(ipaddress.ip_interface(interface["Address"]).version == 4)
-    host, _, port = peer["Endpoint"].rpartition(":")
-    require(host and not any(c.isspace() for c in host) and port.isdecimal() and 0 < int(port) <= 65535)
-    # The mobile importer wants a DNS pair. NDMS only needs each address once.
-    dns = list(dict.fromkeys(ipaddress.ip_address(s.strip()) for s in interface["DNS"].split(",")))
-    routes = list(dict.fromkeys(ipaddress.ip_network(s.strip(), strict=False)
-                                for s in peer["AllowedIPs"].split(",")))
-    require(all(any(ip in route for route in routes) for ip in dns))
-    require(any(str(route) == "0.0.0.0/0" for route in routes) == (mode == "vpn"))
-    interface["DNS"] = ", ".join(map(str, dns))
-    peer["AllowedIPs"] = ", ".join(map(str, routes))
-
-    def block(section, values):
-        return "[" + section + "]\n" + "".join(f"{k} = {v}\n" for k, v in values.items())
-    return version, (block("Interface", interface) + "\n" + block("Peer", peer)).encode()
-
-
-def udp_copy(root, row, original, mode):
-    """Match the stock UDP sibling to the already verified grant."""
-    require(row["source"] == "openvpn")
-    raw = stock_file(root, "openvpn", mode, row["name"], ".ovpn", udp=True)
-    text = raw.decode("utf-8-sig")
-
-    def comparable(body, udp):
-        lines = []
-        remotes = 0
-        for line in body.splitlines():
-            fields = line.split()
-            if not fields:
-                continue
-            directive = fields[0].removeprefix("--").lower()
-            if directive == "remote":
-                require(len(fields) == 4 and fields[2].isdigit() and 0 < int(fields[2]) <= 65535)
-                if not udp and fields[3] in ("tcp", "tcp4", "tcp-client", "tcp4-client"):
-                    continue
-                require(fields[3] in ("udp", "udp4"))
-                remotes += 1
-            elif directive == "proto":
-                require(fields[1:] in (["udp"], ["udp4"]))
-            elif directive in ("redirect-gateway", "redirect-private", "route", "route-nopull",
-                               "route-noexec", "pull-filter", "config", "<connection>", "connection"):
-                raise ValueError("Нестандартные маршруты или параметры OpenVPN")
-            elif udp and fields[:2] == ["setenv", "FRIENDLY_NAME"]:
-                line = line.replace(" UDP [", " [", 1)
-            lines.append(line)
-        require(remotes and "client" in lines and "dev tun" in lines)
-        return lines
-
-    # Compare keys, certificates, endpoints and all other directives. A different
-    # UDP file must never let a previous download token reveal another profile.
-    require(comparable(text, True) == comparable(original.decode("utf-8-sig"), False))
-    return text.encode()
-
-
-def keenetic_copy(root, row, original):
-    text = udp_copy(root, row, original, "az").decode()
-    newline = "\r\n" if "\r\n" in text else "\n"
-    return (newline.join(KEENETIC_HEADER) + newline + text).encode()
-
-
-def router_files(root, row, fmt, mode, content, *, only=None):
-    """Derive variants of this file only. A dedicated device never implies another mode."""
-    if fmt == KEENETIC:
-        if row["source"] == "openvpn":
-            head = "\n".join(KEENETIC_HEADER) + "\n"
-            normalized = content.decode().replace("\r\n", "\n")
-            require(mode == "az" and normalized.startswith(head))
-            version, original = "ovpn", normalized[len(head):].encode()
-        else:
-            version, original = row["version"], content
-    elif fmt == "ovpn":
-        version, original = "ovpn", udp_copy(root, row, content, mode)
-    else:
-        version, original = router_wg(row, fmt, mode, content)
-    result = {}
-    for vendor in az_router.VENDORS:
-        if (only and vendor != only) or not az_router.compatible(vendor, version):
-            continue
-        try:
-            result[vendor] = (az_router.ovpn(vendor, mode, original, root, read)
-                              if version == "ovpn" else az_router.wg(vendor, original))
-        except ERRORS:
-            continue
-    return result
-
-
-def router_tokens(item, row, root, content):
-    try:
-        available = router_files(root, row, item["fmt"], item["mode"], content)
-    except ERRORS:
-        return {}
-    tokens = {vendor: registry.fingerprint(vendor, item["file"]) for vendor in available}
-    if item["fmt"] == "wg" and item["mode"] == "az" and "mikrotik" in available:
-        if az_router.mikrotik_routes(root, read, available["mikrotik"]):
-            key = az_router.MIKROTIK_ROUTES
-            tokens[key] = registry.fingerprint(key, item["file"])
-    return tokens
-
-
-def allowed(row, issues):
-    origin = row["source"].partition("/")[0]
-    if "duplicate:" + row["source"] in issues:
-        return False
-    if origin.startswith("awg"):
-        return not set(issues).intersection({"invalid:expiry", "duplicate:expiry", "unreadable:expiry.tsv", "outside-root:expiry.tsv"})
-    return True
-
-
-def source(root, row, fmt, mode, pages):
-    name = row["name"]
-    require(name and registry.SAFE_NAME.fullmatch(name) and mode in MODES)
-    origin, _, tunnel = row["source"].partition("/")
-    if fmt == KEENETIC:
-        if origin.startswith("awg"):
-            digest, original, expiry = source(root, row, "awg", mode, pages)
-            return digest, router_wg(row, "awg", mode, original)[1], expiry
-        require(origin == "openvpn" and mode == "az")
-        _, original, expiry = source(root, row, "ovpn", mode, pages)
-        raw = keenetic_copy(root, row, original)
-        return hashlib.sha256(raw).hexdigest(), raw, expiry
-    expiry = row.get("expires", 0)
-    if origin == "openvpn":
-        require(row["certificate_record"] == "V" and fmt == "ovpn")
-        expiry = int(datetime.strptime(expiry, "%y%m%d%H%M%SZ" if len(expiry)==13 else
-                                       "%Y%m%d%H%M%SZ").replace(tzinfo=timezone.utc).timestamp())
-    require(not expiry or expiry > time.time())
-    if origin == "vless":
-        require(fmt == "vless")
-        found = [(k, p) for k, p in pages.items() if p.get("_ref") == row["ref"]
-                 and p["client"] == name and (p["_scope"] == mode if "_scope" in p else
-                     ((mode == "both" and any(r[2] == "both" for r in p["choices"])) or
-                      {r[2] for r in p["choices"]} == {mode}))
-                 and (not p["expires"] or p["expires"] > time.time())]
-        require(len(found) == 1)
-        path, page = found[0]
-        return registry.fingerprint(path), page, expiry
-    require(mode != "both")
-    if origin == "openvpn":
-        raw = stock_file(root, "openvpn", mode, name, ".ovpn")
-        text = raw.decode("utf-8-sig")
-        check_openvpn(root, text, row)
-        # Certificate validity is checked above. Only the card can set an access term.
-        expiry = 0
-        if mode == "az":
-            require(not re.search(r"(?im)^\s*redirect-gateway\b", text))
-    else:
-        require(tunnel == ("antizapret" if mode == "az" else "vpn"))
-        if origin == "wg":
-            require(fmt in ("wg", "am"))
-            raw = stock_file(root, "wireguard" if fmt == "wg" else "amneziawg",
-                             mode, name, ".conf" if fmt == "wg" else "-am.conf")
-        else:
-            require(origin.startswith("awg") and fmt == "awg")
-            svc = row["service"]
-            raw = read(root, registry.STORE.parent / "clients" / svc / f"{svc}-{name}-am.conf")
-        check_wg(raw.decode("utf-8-sig").replace("\r\n", "\n"), row, mode)
-    return hashlib.sha256(raw).hexdigest(), raw, expiry
-
-
-def formats(row):
-    origin, _, tunnel = row["source"].partition("/")
-    if origin == "wg":
-        return ("wg", "am"), ("az" if tunnel == "antizapret" else "vpn",)
-    if tunnel:
-        return ("awg",), ("az" if tunnel == "antizapret" else "vpn",)
-    return (row["service"],), tuple(MODES) if origin == "vless" else ("az", "vpn")
-
-
-def vless_mode(page, issued, disabled):
-    """The scope identifies a stable URL. The live feed may grant less."""
-    modes = {row[2] for field in ("choices", "combined") for row in page.get(field, [])}
-    for kind, mode, token in page.get("amneziaKeys", []):
-        if (kind not in ("tcp", "xhttp", "tls") or mode not in ("az", "vpn")
-                or not re.fullmatch("[a-f0-9]{64}", urlsplit(token).path.rsplit("/", 1)[-1])):
-            return None
-        modes.add(mode)
-    if not modes or not modes.issubset(MODES):
-        return None
-    if "both" in modes:
-        modes = {"az", "vpn"}
-    # A stale download map must not expose the other mode on a narrowed URL.
-    files = [entry for row in page.get("combined", []) if len(row) > 4 for entry in row[4]]
-    tokens = {urlsplit(entry[2]).path.rsplit("/", 1)[-1] for entry in files}
-    if (any(entry[1] not in modes for entry in files)
-            or any(not modes.issuperset(group) for group in page.get("files", {}).values())
-            or not tokens.issuperset(page.get("amneziaFiles", {}))):
-        return None
-    # Fail closed while the feed still contains the just-disabled mode.
-    if modes.intersection(disabled) or (issued != "both" and modes != {issued}):
-        return None
-    return "both" if len(modes) == 2 else next(iter(modes))
 
 
 def _vless_resuming(root, group, row, item):
@@ -525,37 +214,6 @@ def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=N
     return result
 
 
-PRESET_FILES = {"default": "standard", "testa": "quic", "testb": "dns", "testc": "random"}
-AWG_FORMATS = ("am", "awg")
-AWG_APPS = ("both", "awg", "amnezia")
-WG_FORMATS = ("wg", *AWG_FORMATS)
-
-
-def policy_apps(policy):
-    """A legacy INCY grant existed only when the AWG file itself was allowed."""
-    apps = set(policy["apps"])
-    if policy.get("incy", "awg" in apps and policy["conf"]) is True:
-        apps.add("incy")
-    return apps
-
-
-def delivery_apps(item, standalone, rule):
-    """Intersect the profile policy with the representations granted by this URL."""
-    fmt = item["fmt"]
-    apps = {"wg"} if fmt == "wg" else {"awg", "amnezia", "incy"}
-    grant = item.get("awg_apps", "both")
-    if fmt in AWG_FORMATS and grant != "both":
-        apps.intersection_update({"awg", "incy"} if grant == "awg" else {grant})
-    if not standalone:
-        apps.discard("amnezia")
-    for policy in (item.get("issued_policy"), rule):
-        if policy is not None:
-            apps.intersection_update(policy_apps(policy))
-            if not policy["conf"]:
-                apps.intersection_update({"amnezia", "incy"})
-    return apps
-
-
 def wg_policy(root, groups, card, arg, confirm, issues):
     ref, *change = arg.split(":")
     row = next((r for r in card["profiles"] if r["ref"] == ref and r.get("wg_delivery")), None)
@@ -576,6 +234,8 @@ def wg_policy(root, groups, card, arg, confirm, issues):
     if not change:
         return dict(supported=supported, apps=sorted(policy_apps(old)) if old is not None else supported,
                     conf=old["conf"] if old is not None else True, published=published(old))
+    require(not set(registry.profile_modes(row)).issubset(registry.disabled_modes(group, row)),
+            "Профиль выключен в «Подключениях».")
     require(len(change) >= 2 and change[2:] in ([], ["v2"]) and change[1] in ("on", "off"),
             "Проверьте параметры выдачи")
     apps = sorted(change[0].split(",")) if change[0] else []
@@ -617,6 +277,9 @@ def router_policy(root, groups, card, arg, confirm, issues):
     if not arg:
         require(not confirm)
         return dict(**info, router_files=rules.get("files", True), router_options=options, router_selected=old)
+    # A stale preview must never enable downloads for a dormant connection.
+    # Explicit revocation remains available even after the last profile is gone.
+    require(arg == "off" or router_scope(card) == "on", "Профили для роутера выключены в «Подключениях».")
     flag, _, values = arg.partition(":")
     keys = values.split(",") if values else []
     require((arg == "off" or flag == "on" and not arg.endswith(":"))
@@ -669,7 +332,7 @@ def extend_card(root, group, issued):
                 item["file"] = secrets.token_hex(32)
             if item["fmt"] == "awg":
                 row = next(r for r in profiles if r["ref"] == item["ref"])
-                if row.get("version") == "3.1":
+                if row.get("version") in PRESET_VERSIONS:
                     digest, raw, _ = source(root, row, "awg", item["mode"], {})
                     require(digest == item["digest"])
                     item["variants"] = alternatives(root, row, raw)
@@ -681,197 +344,31 @@ def extend_card(root, group, issued):
 
 
 def repair_quic(root, groups, inventory):
-    """Fill the missing variant on an existing AWG grant without rotating any URL."""
+    """Backfill pre-selector 2.0 pages and missing QUIC without rotating any URL."""
     rows = {r["ref"]: dict(r, service=registry.service(r)) for r in inventory["records"]
-            if r.get("version") == "3.1" and allowed(r, inventory["issues"])}
+            if r.get("version") in PRESET_VERSIONS and allowed(r, inventory["issues"])}
     count = 0
     for group in groups.values():
         for item in group.get("share", {}).get("items", []):
-            if (not isinstance(item, dict) or item.get("fmt") != "awg" or not item.get("file")
-                    or not isinstance(item.get("variants"), dict) or "testa" in item["variants"]):
+            if not isinstance(item, dict) or item.get("fmt") != "awg" or not item.get("file"):
                 continue
             ref = item.get("ref")
             if not isinstance(ref, str) or ref not in rows or ref not in group["refs"]:
                 continue
+            legacy = rows[ref]["version"] == "2.0" and "variants" not in item
+            if not legacy and (not isinstance(item.get("variants"), dict) or "testa" in item["variants"]):
+                continue
             try:
                 digest, raw, _ = source(root, rows[ref], "awg", item["mode"], {})
+                if digest != item.get("digest"):
+                    continue
+                extra = alternatives(root, rows[ref], raw, only=None if legacy else "testa")
             except ERRORS:
                 continue
-            if digest != item.get("digest"):
-                continue
-            extra = alternatives(root, rows[ref], raw, only="testa")
             if extra:
-                item["variants"].update(extra)
+                item.setdefault("variants", {}).update(extra)
                 count += 1
     return count
-
-
-def alternatives(root, row, raw, only=None):
-    """Only change client padding, initial packets and MTU. Keep the issued file intact."""
-    if row.get("version") != "3.1":
-        return {}
-    try:
-        import client_testa
-    except ImportError:
-        return {}
-    lines = raw.decode("utf-8-sig").splitlines()
-    active = client_testa.saved_preset(lines) or "default"
-    result = {}
-    for preset in ("default", *client_testa.PRESETS):
-        if preset == active or (only and preset != only):
-            continue
-        try:
-            if preset == "default":
-                import shlex
-                suffix = "31" if row["source"].startswith("awg31/") else "3"
-                def values(filename):
-                    env = {}
-                    for line in read(root, "etc/amnezia/amneziawg/" + filename).decode().splitlines():
-                        key, sep, value = line.partition("=")
-                        if sep:
-                            parts = shlex.split(value, comments=True)
-                            if len(parts) == 1:
-                                env[key] = parts[0]
-                    return env
-                layer = values("obfuscation" + suffix + ".env")
-                services = values("services.env")
-                params = {"MTU": services.get("MTU"+suffix, "1380")}
-                for field in ("Jc", "Jmin", "Jmax", "I1", "I2", "I3", "I4", "I5"):
-                    src = layer
-                    prefix = "AWG_"
-                    if field.startswith("I") and services.get("AWG_MIMIC"+suffix+"_HOST"):
-                        src, prefix = services, "AWG_MIMIC"+suffix+"_"
-                    if src.get(prefix+field):
-                        params[field] = src[prefix+field]
-                require(all(k in params for k in ("Jc","Jmin","Jmax")))
-            else:
-                params = {"MTU":"1280"}
-                for line in client_testa.render("", preset).splitlines():
-                    if "=" in line:
-                        k,v = line.split("=",1)
-                        params[k.strip()] = v.strip()
-            result[preset] = dict(token=secrets.token_hex(32), params=params)
-        except ERRORS + (ImportError,) as exc:
-            if preset == "testa":
-                raise ValueError("Не удалось подготовить имитацию QUIC. Проверьте python3-cryptography.") from exc
-            continue
-    return result
-
-
-def variant(raw, preset, params):
-    fields = {"MTU","Jc","Jmin","Jmax","I1","I2","I3","I4","I5"}
-    require(set(params) <= fields and all("\n" not in v and "\r" not in v for v in params.values()))
-    header, peer = raw.decode("utf-8-sig").split("[Peer]")
-    lines = [line for line in header.splitlines() if line.partition("=")[0].strip() not in fields
-             and not line.strip().startswith("# awg-client-preset")]
-    if preset != "default":
-        lines.append("# awg-client-preset = " + preset)
-    lines.extend(f"{k} = {v}" for k,v in params.items())
-    return ("\n".join(lines) + "\n\n[Peer]" + peer).encode()
-
-
-def published_selection(grant, live, policies, available):
-    """Match the live grant by profile, format, scope and content, never by label."""
-    labels, selected = [], []
-    current_apps = set()
-    index = {(v["ref"], v["fmt"], v["mode"]): key for key, v in available.items()}
-    for item in grant.get("items", []):
-        ref, fmt, mode = item["ref"], item["fmt"], item["mode"]
-        actual = live.get((ref, fmt, mode, item["digest"]))
-        if not actual:
-            continue
-        standalone = grant.get("standalone", False)
-        if fmt in AWG_FORMATS:
-            apps = delivery_apps(item, standalone, policies.get(ref))
-            if not apps or not item.get("file"):
-                continue
-        elif fmt != "vless" and not downloads(item, standalone, policies.get(ref)):
-            continue
-        label = item["label"]
-        if actual != mode:
-            label = label.rsplit(" · ", 1)[0] + " · " + MODES[actual]
-        if fmt in AWG_FORMATS:
-            native = apps - {"incy"}
-            if len(native) == 1:
-                label += " · " + ("AmneziaVPN" if "amnezia" in native else "AmneziaWG")
-            elif not native:
-                label += " · INCY"
-            current_apps.update(apps)
-        labels.append(label)
-        # live checked the original digest. A broad VLESS URL can currently
-        # resolve to just one mode with its own distinct URL in the editor.
-        key = index.get((ref, fmt, actual))
-        if key and (actual != mode or available[key]["digest"] == item["digest"]):
-            selected.append(key)
-    return labels, selected, current_apps
-
-
-def retain_policy(item, prior, policies):
-    """Keep the original ceiling for this profile, independently of other AWG profiles."""
-    if item["fmt"] not in WG_FORMATS:
-        return item
-    old = prior.get((item["ref"], item["fmt"], item["mode"]))
-    if old is not None:
-        return dict(item, **{k:old[k] for k in ("awg_apps", "issued_policy") if k in old})
-    if item["ref"] in policies:
-        return dict(item, issued_policy=policies[item["ref"]])
-    return item
-
-
-def preview(ids, items, standalone, policies, vl_apps, incy_vless):
-    """Project only display labels, never subscription URLs or profile identifiers."""
-    lines = []
-    vless = awg = has_awg = can_export = False
-    for key, item in zip(ids, items, strict=True):
-        labels = []
-        if item["fmt"] == "vless":
-            labels = vl_apps.get(key, [])
-            if key in incy_vless:
-                labels = [*labels, "INCY"]
-                vless = True
-        elif item["fmt"] in AWG_FORMATS:
-            has_awg = True
-            rule = policies.get(item["ref"])
-            allowed = delivery_apps(item, standalone, rule)
-            awg |= "incy" in allowed
-            can_export |= "incy" in delivery_apps(dict(fmt=item["fmt"]), standalone, rule)
-            labels = [name for app, name in (("awg", "AmneziaWG"), ("amnezia", "AmneziaVPN"), ("incy", "INCY"))
-                      if app in allowed]
-        lines.append(item["label"] + (" · " + ", ".join(labels) if labels else ""))
-    hint = ""
-    if awg:
-        hint = "INCY · " + ("VLESS и AWG в одной подписке" if vless else "подписка AWG")
-    elif has_awg:
-        reason = ("Для AWG выберите «Синхронизировать с карточкой» на странице подключения." if can_export else
-                  "Включите INCY в приложениях профиля AWG.")
-        hint = "INCY · " + ("только VLESS. " if vless else "") + reason
-    elif vless:
-        hint = "INCY · подписка VLESS"
-    return dict(summary=lines, incy_hint=hint)
-
-
-def incy_targets(old, ids, available, policies, standalone, incy_vless):
-    """Only add a representation to an intact, already shared AWG 2/3 profile.
-
-    The WG 1.5 profile shares a file switch with plain WireGuard. Never
-    change it here, nor a VLESS policy, missing key, device or scope.
-    """
-    items = (old or {}).get("items", [])
-    if (not standalone or not old or not old.get("standalone") or len(items) != len(ids)
-            or not set(ids).intersection(incy_vless)):
-        return []
-    targets = []
-    for key, item in zip(ids, items):
-        if any(available[key][field] != item[field] for field in ("ref", "fmt", "mode", "digest")):
-            return []
-        apps = delivery_apps(item, True, policies.get(item["ref"])) if item["fmt"] in WG_FORMATS else set()
-        if item["fmt"] != "vless" and (not item.get("file") or item["fmt"] in WG_FORMATS and not apps):
-            return []
-        if item["fmt"] in AWG_FORMATS and "incy" in apps:
-            return []  # Already mixed, no implicit expansion to another profile.
-        if item["fmt"] == "awg" and apps:
-            targets.append(item["ref"])
-    return targets
 
 
 def proxy_rights(root, key, group):
@@ -1134,7 +631,7 @@ def issue(root, groups, card, op, arg, confirm, issues):
                     continue
             item["file"] = secrets.token_hex(32)
             row = next(r for r in card["profiles"] if r["ref"] == item["ref"])
-            if item["fmt"] == "awg" and row.get("version") == "3.1":
+            if item["fmt"] == "awg" and row.get("version") in PRESET_VERSIONS:
                 digest, raw, _ = source(root, row, item["fmt"], item["mode"], pages)
                 require(digest == item["digest"])
                 item["variants"] = alternatives(root, row, raw)
@@ -1143,48 +640,6 @@ def issue(root, groups, card, op, arg, confirm, issues):
     if follow or (targets and old.get("follows_card")):
         group["share"]["follows_card"] = True
     return dict(saved=True, id=key, name=card["name"], url=base + "/" + group["share"]["token"])
-
-
-def downloads(item, standalone, rule=None):
-    """Map opaque URLs to a single preset and representation of the same grant."""
-    if "file" not in item:
-        return {}
-    files = {item["file"]: ("", False)}
-    routers = {registry.fingerprint(vendor, item["file"]): (vendor, False) for vendor in az_router.VENDORS}
-    if item["fmt"] in ("ovpn", KEENETIC):
-        files.update(routers)
-    if item["fmt"] == "ovpn" and item["mode"] == "az":
-        files[registry.fingerprint(KEENETIC, item["file"])] = (KEENETIC, False)
-    files.update({v["token"]: (k, False) for k,v in item.get("variants", {}).items()})
-    if item["fmt"] not in WG_FORMATS:
-        return files
-    apps = delivery_apps(item, standalone, rule)
-    keys = {registry.fingerprint("amnezia", key): (preset, True) for key,(preset,_) in files.items()
-            if "amnezia" in apps}
-    if az_guide.permits_conf(apps):
-        keys.update(files)
-        keys.update(routers)
-        if item["fmt"] == "wg" and item["mode"] == "az":
-            key = az_router.MIKROTIK_ROUTES
-            keys[registry.fingerprint(key, item["file"])] = (key, False)
-        keys[registry.fingerprint(KEENETIC, item["file"])] = (KEENETIC, False)
-    return keys
-
-
-def mobile_copy(raw):
-    import importlib
-    return importlib.import_module("awg-export").mobile_copy(raw)
-
-
-def amnezia(content, name, stock):
-    import importlib
-    export = importlib.import_module("awg-export")
-    text = content.decode("utf-8-sig").replace("\r\n", "\n")
-    conf = export.parse_conf(text)
-    require(conf["peer"].get("Endpoint") and conf["peer"].get("PublicKey"))
-    uri = export.build_vpn_uri(conf, name, stock_15=stock)
-    export.verify_uri(uri, text, name)
-    return name + ".vpn", uri.encode("ascii")
 
 
 def account_summary(root, group, inventory=None):
@@ -1207,6 +662,20 @@ def account_summary(root, group, inventory=None):
         except (OSError, ValueError):
             pass  # The statistics database may still be initializing.
     return summary
+
+
+def landing(root, key, group, inventory):
+    """Use the same grant and inventory for the client and the administrator's preview."""
+    share = group.get("share")
+    if share:
+        try:
+            resolved = resolve(root, share["token"], bool(share.get("standalone")),
+                               groups={key: group}, inventory=inventory)
+            if resolved and resolved[0] == "":
+                return json.loads(resolved[1])
+        except ERRORS:
+            return {}
+    return {}
 
 
 def resolve(root, token, standalone=False, *, groups=None, inventory=None):
@@ -1327,7 +796,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                 else:
                     bundle = dict(expires=expiry, file=item["file"], format=fmt, mode=mode,
                                   variants={k:v["token"] for k,v in item.get("variants",{}).items()})
-                    if fmt == "awg" and row.get("version") in ("2.0", "3.1"):
+                    if fmt == "awg" and row.get("version") in PRESET_VERSIONS:
                         bundle["version"] = row["version"]
                     if router_enabled and (fmt == "ovpn" or (fmt in WG_FORMATS and item["file"] in downloads(item, standalone, rule))):
                         routers = router_tokens(item, row, root, content)

@@ -194,8 +194,8 @@ def signature(key, data):
     return hmac.digest(secret, data, "sha256").hex()
 
 
-def seal(folder, key, project=PROJECT):
-    if not key.exists():
+def seal(folder, key, project=PROJECT, *, create_key=True):
+    if create_key and not key.exists():
         atomic(key, os.urandom(32))
     data = index(folder, project)
     (folder / "INDEX.json").write_bytes(data)
@@ -543,10 +543,15 @@ def changes(folder, etc, dest, args):
     if getattr(args, "hub_only", False):
         return
     if (state / "stats.db").exists():
-        for ext in ("-wal", "-shm", "-journal"):
-            yield None, dest / ("stats.db" + ext)
-        yield state / "stats.db", dest / "stats.db"
-    yield from extras(folder)
+        if any(os.path.lexists(dest / ("stats.db" + suffix)) for suffix in ("", "-wal", "-shm", "-journal")):
+            log("Текущая статистика сохраняется.")
+        else:
+            yield state / "stats.db", dest / "stats.db"
+    if args.restore_stock:
+        log("Будут заменены штатные файлы AntiZapret. Отозванные сертификаты OpenVPN могут снова заработать.")
+        yield from extras(folder)
+    else:
+        log("Штатные файлы AntiZapret и OpenVPN сохраняются.")
 
 
 def replace(src, dst):
@@ -627,6 +632,26 @@ def saved_endpoints(folder, dest, plan, slots, args):
                 "Раздайте файлы заново после восстановления.")
 
 
+def interface_profile(directory, iface, *, preserve):
+    """Include the server key, live peers and AWG 3.1 parameters outside the .conf."""
+    server = directory / (iface + ".conf")
+    extra = server.with_suffix(".v3")
+    if not server.exists():
+        return None
+    header, *peers = re.split(r"(?im)^\s*\[Peer\]", server.read_text())
+    return (header.strip(), sorted(p.strip() for p in peers),
+            extra.read_bytes() if (preserve or peers) and extra.exists() else None)
+
+
+def profile_digests(directory):
+    result = {}
+    for path in directory.glob("*/*.conf"):
+        require(path.resolve() == path and path.is_file(), "Проверьте файлы клиентов AWG")
+        with path.open("rb") as stream:
+            result[path.relative_to(directory)] = hashlib.file_digest(stream, "sha256").digest()
+    return result
+
+
 def apply(folder, etc, dest, args, *, finish=None):
     dest = az_paths.data(dest)
     require(not Path("/var/lib/az-awg2-update/pending.json").exists(),
@@ -642,16 +667,12 @@ def apply(folder, etc, dest, args, *, finish=None):
     previous = layers(etc, local)
     active = layers(config, plan)
     services = validate(config, plan)
-    if getattr(args, "preserve_profiles", False):
-        require(previous == active and set(services) == set(validate(etc, local)),
-                "В архиве другой набор интерфейсов AWG")
-        for iface in services:
-            live = (etc / (iface + ".conf")).read_text()
-            saved = (config / (iface + ".conf")).read_text()
-            require(field(live, "PrivateKey") == field(saved, "PrivateKey") and
-                    sorted(re.split(r"(?im)^\s*\[Peer\]", live)[1:]) ==
-                    sorted(re.split(r"(?im)^\s*\[Peer\]", saved)[1:]),
-                    "Архив изменит ключи или клиентов AWG")
+    preserve = getattr(args, "preserve_clients", False)
+    if preserve:
+        require(previous == active and services == validate(etc, local), "В архиве другой набор интерфейсов AWG")
+        for slot in active:
+            profile = "obfuscation" + ("" if slot == "2" else slot) + ".env"
+            require(env(etc / profile) == env(config / profile), "Архив изменит параметры маскировки AWG")
     retired, obsolete = [], []
     for slot, version in previous.items():
         changed = active.get(slot) != version
@@ -685,8 +706,21 @@ def apply(folder, etc, dest, args, *, finish=None):
         # clients() still requires every configured peer to have its private key.
         (folder / CLIENTS).mkdir(parents=True, exist_ok=True)
     timed = clients(folder, services, expired=getattr(args, "expired_awg", None))
+    if preserve or not getattr(args, "hub_only", False):
+        # A stale export on disk is not evidence that the peer is still authorized.
+        # Compare after pruning expired clients and before any deliberate endpoint rewrite.
+        different = profile_digests(dest / "clients") != profile_digests(folder / CLIENTS)
+        for iface in services:
+            live = interface_profile(etc, iface, preserve=preserve)
+            if preserve or live is not None:
+                different |= live != interface_profile(config, iface, preserve=preserve)
+        if different:
+            require(not preserve, "Архив изменит ключи, настройки или выданные конфигурации AWG.")
+            log("Изменятся серверные ключи, подключения или файлы AWG. Возможен возврат отозванного доступа.")
+            require(args.plan or args.accept_clients,
+                    "Для намеренной замены проверьте --plan и подтвердите --accept-clients")
     saved_endpoints(folder, dest, plan, active, args)
-    exports(folder / CLIENTS, dest, "--repair-tree")
+    exports(folder / CLIENTS, dest, "--check-profiles" if preserve else "--repair-tree")
     if timed:
         for action in ("is-enabled", "is-active"):
             run("systemctl", action, "--quiet", "awg-expire.timer")
@@ -717,8 +751,11 @@ def apply(folder, etc, dest, args, *, finish=None):
     if lost or gained or changed_terms:
         log(f"Уйдут или изменятся {lost}. Вернутся или изменятся {gained}. "
             "Проверьте, нет ли ранее отозванного доступа.")
-        require(not getattr(args, "preserve_clients", False), "Откат изменит клиентов AWG или их сроки")
+        require(not preserve, "Откат изменит клиентов AWG или их сроки")
         require(args.accept_clients or args.plan, "Подтвердите список через SSH флагом --accept-clients")
+    if preserve:
+        # Never replace live files, QR codes or the expiry ledger with older exports.
+        items = [(src, dst) for src, dst in items if dst not in (old, dest / "expiry.tsv")]
     for iface, (unit, port, svc, version) in services.items():
         log(f"{svc} · {iface} · UDP {port} · {unit} · профиль {version}")
     for key in ("ENDPOINT", "AWG_ENDPOINT2", "AWG_ENDPOINT3", "AWG_ENDPOINT31"):
@@ -730,7 +767,7 @@ def apply(folder, etc, dest, args, *, finish=None):
     etc.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
     # Only after validation and --plan. Save the real pre-restore PKI in the undo vault.
-    previous_pki = PKI if getattr(args, "hub_only", False) else current_pki()
+    previous_pki = current_pki() if getattr(args, "restore_stock", False) else PKI
     if previous_pki != PKI and (folder / "openvpn/easyrsa3").is_dir():
         previous_pki.rename(PKI)
     marker = etc / ".restore-in-progress"
@@ -782,7 +819,7 @@ def apply(folder, etc, dest, args, *, finish=None):
             run("systemctl", "enable", unit)
             run("systemctl", "restart", unit)
             run("systemctl", "is-active", "--quiet", unit)
-        if not getattr(args, "hub_only", False):
+        if getattr(args, "restore_stock", False):
             restart_extra(plan)
         for iface, (_, port, _, _) in services.items():
             verify_live(etc, iface, port)
@@ -840,6 +877,8 @@ def main():
     restore.add_argument("file", type=Path)
     restore.add_argument("--telegram", action="store_true")
     restore.add_argument("--restore-bot", action="store_true")
+    restore.add_argument("--restore-stock", action="store_true",
+                         help="Заменить также файлы AntiZapret и OpenVPN. Может вернуть отозванные сертификаты")
     endpoints = restore.add_mutually_exclusive_group()
     endpoints.add_argument("--archive-endpoints", action="store_true", help="Адреса слоёв из архива (по умолчанию)")
     endpoints.add_argument("--local-endpoints", action="store_true")
@@ -851,11 +890,11 @@ def main():
     restore.add_argument("--preserve-profiles", action="store_true", help=argparse.SUPPRESS)
     restore.add_argument("--legacy-services", type=Path)
     args = parser.parse_args()
-    if args.action == "restore" and args.preserve_profiles:
+    if args.action == "restore" and (args.preserve_profiles or args.telegram):
+        # Older bot versions pass --telegram. Keep the same scope on both paths.
         args.telegram = args.hub_only = args.preserve_clients = True
-    if args.action == "restore" and args.telegram:
-        require(not (args.restore_bot or args.accept_clients or args.replace_layers),
-                "Изменение состава клиентов, слоёв и бота подтверждается через SSH")
+        require(not (args.restore_bot or args.restore_stock or args.accept_clients or args.replace_layers),
+                "Изменение состава клиентов, слоёв, AntiZapret и бота подтверждается через SSH")
     # Keep the long-standing positional CLI argument. File snapshots use
     # state, whereas rollback.capture inventories the installed application.
     require(not os.path.lexists(az_paths.code(args.dest) / az_paths.TRANSFER),

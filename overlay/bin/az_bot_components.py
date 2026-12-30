@@ -50,9 +50,16 @@ def decode(raw: bytes) -> tuple[int, Payload]:
         require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
+    elif op == "doctor_fix":
+        import az_diagnosis
+        require(data.keys() == {"op", *az_diagnosis.FIELDS, "fix", "confirm"})
+        az_diagnosis.validate(data)
+        require(type(data["fix"]) is str and data["fix"] in az_diagnosis.UNITS)
+        require(type(data["confirm"]) is str and (not data["confirm"] or HEX.fullmatch(data["confirm"])))
     elif op in ("mt_selfmask", "whatsapp"):
         require(data.keys() == {"op", "mode", "confirm"} and type(data["confirm"]) is str)
-        require(type(data["mode"]) is str and (data["mode"] in ("on", "off") or not data["mode"] and not data["confirm"]))
+        modes = ("on", "off", "prepare") if op == "whatsapp" else ("on", "off")
+        require(type(data["mode"]) is str and (data["mode"] in modes or not data["mode"] and not data["confirm"]))
         require(not data["confirm"] or HEX.fullmatch(data["confirm"]))
     elif op == "adopt_mtproxyl":
         require(data.keys() == {"op","confirm"} and type(data["confirm"]) is str)
@@ -283,6 +290,7 @@ def _calls_job(raw: bytes, actor: int, data: Payload) -> Payload:
     import secrets
     manager(Path("/"), actor)
     apply = bool(data["confirm"])
+    prepare = data["mode"] == "prepare"
     driver = False
     if apply:
         path = Path("/run/az-hub/components") / str(actor)
@@ -290,8 +298,9 @@ def _calls_job(raw: bytes, actor: int, data: Payload) -> Payload:
         require(ticket["request"].get("action") == "whatsapp" and ticket["request"].get("mode") == data["mode"]
                 and secrets.compare_digest(ticket["ticket"], data["confirm"]))
         driver = ticket["confirm"].get("driver") is True
+        require(not (prepare and driver))
     rules = [
-        "CapabilityBoundingSet=CAP_NET_ADMIN" + (" CAP_SYS_MODULE" if driver else ""),
+        "CapabilityBoundingSet=" if prepare else "CapabilityBoundingSet=CAP_NET_ADMIN" + (" CAP_SYS_MODULE" if driver else ""),
         "NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=read-only",
         "ProtectControlGroups=yes",
         "ProtectKernelTunables=yes", "ProtectKernelLogs=yes", "RestrictNamespaces=yes",
@@ -304,7 +313,11 @@ def _calls_job(raw: bytes, actor: int, data: Payload) -> Payload:
     if not driver:
         # modinfo needs read-only access to the stock module during preview.
         rules.append("SystemCallFilter=~@module")
-    if apply:
+    if prepare:
+        rules.append("ProtectKernelModules=yes")
+        if apply:
+            rules.append("ReadWritePaths=/opt/az-hub-whatsapp")
+    elif apply:
         rules.append("ReadWritePaths=/etc/systemd/system")
     proc = subprocess.run(
         ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--pipe",
@@ -347,7 +360,7 @@ def respond(root: Path, raw: bytes) -> Payload:
         import az_calls
         result = az_calls.preview(root, "")
         check()
-        return dict(text=result["text"], mode=result["mode"])
+        return dict(text=result["text"], mode=result["mode"], addon=result["addon"])
     if op == "mt_selfmask" and not data["mode"]:
         import az_mt_selfmask as site
         result = site.menu(root)
@@ -372,6 +385,9 @@ def respond(root: Path, raw: bytes) -> Payload:
         request["enabled"] = data["enabled"]
     elif op == "adopt_mtproxyl":
         request["action"] = op
+    elif op == "doctor_fix":
+        request.update(action=op, key=data["key"], ref=data["ref"], mode=data["mode"],
+                       case=data["case"], fix=data["fix"])
     elif op in ("mt_selfmask", "whatsapp"):
         request.update(action=op, mode=data["mode"])
 
@@ -382,6 +398,16 @@ def respond(root: Path, raw: bytes) -> Payload:
             authorize()
             check()
 
+        if op == "doctor_fix":
+            import az_diagnosis_repair as repair
+            try:
+                if saved:
+                    return repair.apply(root, data, saved["digest"], approve)
+                proposal = repair.preview(root, data)
+                check()
+                return dict(text=proposal["text"]), proposal
+            except repair.Refused as exc:
+                raise Refused(str(exc)) from None
         if op == "whatsapp":
             import az_calls
             if saved:

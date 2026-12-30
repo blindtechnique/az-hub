@@ -1,0 +1,512 @@
+"""Doctor across real registry, IPC, Telegram stub and console. No network or host units."""
+import asyncio
+from contextlib import redirect_stdout
+import io
+import ipaddress as ip
+import json
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+import test_bot_components as fixture
+import az_approval
+import az_bot_components as components
+import az_bot_doctor as worker
+import az_clients as hub
+import az_console as ui
+import az_console_doctor as cli
+import az_diagnosis as doctor
+import az_diagnosis_repair as repair
+import az_diagnosis_route as route
+import az_share
+import doctor_guided as bot
+
+
+def encode(**params):
+    return json.dumps(params).encode()
+
+
+class Guided(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.write(components.BASE / "bot.env", "AWG_BOT_ADMINS=42,43,44\n")
+        self.roles = self.write(components.BASE / ".bot-superadmins.json", '{"owner":42,"ids":[44]}')
+        self.wg = self.write("etc/wireguard/antizapret.conf", "# Client = alice\n[Peer]\nPublicKey = fixture\n")
+        self.vless = self.write("etc/antizapret-vless/state.json",
+                                json.dumps(dict(users={"bob": dict(az="a", vpn="b", expires=0)})))
+        self.saved = {file: file.read_bytes() for file in (self.wg, self.vless)}
+        self.write("etc/wireguard/ips", "10.30.0.0/15,203.0.113.0/24")
+        self.write("root/antizapret/setup", "ALTERNATIVE_FAKE_IP=n\nVPN_DNS=1\nANTIZAPRET_WARP=3\n")
+        self.write("etc/knot-resolver/proxy.rpz", "*.example.org CNAME .\nexcept.example.org CNAME rpz-passthru.\n")
+        self.write("etc/knot-resolver/warp.rpz", "")
+        self.vendor = self.write("usr/lib/systemd/system/kresd@.service", "# fixture")
+        (self.root / "run").mkdir(exist_ok=True)
+        self.cards = hub.request(self.root, "list")["clients"]
+        self.inputs = [dict(key=r["id"], ref=r["profiles"][0]["ref"][:20], case="internet", mode="az")
+                       for r in self.cards]
+        self.fields, self.other = self.inputs
+        self.unit = dict(Id="kresd@1.service", LoadState="loaded", ActiveState="inactive", SubState="dead",
+                         CanStart="yes", CanStop="yes", UnitFileState="enabled", NeedDaemonReload="no",
+                         StateChangeTimestampMonotonic="1", FragmentPath="/usr/lib/systemd/system/kresd@.service")
+        self.operations = []
+        def systemctl(root, *args):
+            self.assertEqual(root, self.root)
+            self.assertEqual(args[:2], ("systemctl", "show"))
+            self.assertIn(args[-1], repair.SERVICES.values())
+            output = "\n".join(f"{key}={value}" for key, value in self.unit.items())
+            return SimpleNamespace(returncode=0, stdout=output)
+        self.enterContext(patch.object(repair, "command", side_effect=systemctl))
+        self.enterContext(patch.object(repair, "control", side_effect=self.control))
+        self.healthy = self.enterContext(patch.object(repair, "dns_ok", side_effect=lambda *_: self.unit["ActiveState"] == "active"))
+        self.enterContext(patch.object(repair.time, "sleep"))
+        self.enterContext(patch.object(doctor, "status", side_effect=lambda r, u: "остановлена" if u == "kresd@1.service" else "работает"))
+
+    def tearDown(self):
+        for file, raw in self.saved.items():
+            self.assertEqual(raw, file.read_bytes())
+
+    def write(self, name, data):
+        file = self.root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(data)
+        file.chmod(0o600)
+        return file
+
+    def control(self, root, item, verb):
+        self.assertEqual((root, item), (self.root, "az"))
+        self.assertTrue((root / repair.PENDING).is_file())
+        self.operations.append(verb)
+        if verb == "start":
+            self.unit.update(InvocationID="a" * 32, MainPID="100", ActiveState="active", SubState="running")
+        elif verb == "stop":
+            self.unit.update(InvocationID="", MainPID="0", ActiveState="inactive", SubState="dead")
+
+    def fix(self, actor=42, ticket="", **changes):
+        request = dict(self.fields, actor=actor, op="doctor_fix", confirm=ticket, fix="az")
+        return components.broker(self.root, encode(**dict(request, **changes)))
+
+    def test_domain_rules_real_profile_route_and_warp(self):
+        fake = ip.IPv4Address("10.30.0.8")
+        real = ip.IPv4Address("192.0.2.1")
+        def element(root, name, address):
+            return real if name == "mapping" else True
+        with (patch.object(route, "lookup", return_value=("", [fake])),
+              patch.object(route, "element", side_effect=element),
+              patch.object(route, "command", return_value=SimpleNamespace(returncode=0, stdout='[{"dev":"warp-antizapret"}]'))):
+            text = doctor.diagnosis(self.root, dict(self.other, case="address", target="www.Example.org."))["text"]
+        for phrase in ("Fake IP", "10.30.0.0/15", "192.0.2.1", "ведёт в WARP", "обратный трафик"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("Example.org", text)
+        self.assertFalse(route.zone(self.root, "except.example.org", "proxy.rpz"))
+        self.assertTrue(route.zone(self.root, "other.example.org", "proxy.rpz"))
+        self.assertFalse(route.zone(self.root, "notexample.org", "proxy.rpz"))
+        self.assertEqual(route.target("пример.рф"), "xn--e1afmkfd.xn--p1ai")
+        with patch.object(route, "lookup", side_effect=AssertionError):
+            for addr, expected in (("203.0.113.1", "Через туннель"), ("192.0.2.5", "напрямую"),
+                                   ("2001:db8::1", "IPv6")):
+                self.assertIn(expected, doctor.diagnosis(self.root, dict(self.other, case="address", target=addr))["text"])
+        self.assertEqual(self.operations, [])
+
+    def test_templates_match_installer_and_reject_edits(self):
+        import units
+        import page_setup
+        with patch.object(units, "entry_ports", return_value=[]):
+            templates = units.units({})
+        self.write("etc/antizapret-vless/server.json", "{}")
+        for item, name in (("page", "/run/az-hub-page.sock"), ("feed", "127.0.0.1:18089"), ("vless", "")):
+            unit = doctor.UNITS[item]
+            body = page_setup.SOCKET_UNIT.decode() if item == "page" else templates[unit]
+            path = self.write("etc/systemd/system/" + unit, body)
+            self.unit.update(Id=unit, FragmentPath="/etc/systemd/system/" + unit)
+            if item == "vless":
+                dep = repair.SERVICES["xray_dns"]
+                self.write("etc/systemd/system/" + dep, templates[dep])
+                with patch.dict(self.unit, Id=dep, FragmentPath="/etc/systemd/system/" + dep, UnitFileState="static"):
+                    self.assertEqual(repair.stable(self.root, "xray_dns")["sha256"], repair.TEMPLATES["xray_dns"])
+                with patch.object(repair, "inspect", side_effect=[self.unit.copy(), dict(
+                        self.unit, Id=dep, FragmentPath="/etc/systemd/system/" + dep, UnitFileState="static")]):
+                    self.assertEqual(repair.stable(self.root, item)["sha256"], repair.TEMPLATES[item])
+            else:
+                self.assertEqual(repair.stable(self.root, item)["sha256"], repair.TEMPLATES[item])
+            running = dict(ActiveState="active", SubState="listening" if name else "running", Listen=name, MainPID="2")
+            self.assertTrue(repair.healthy(self.root, item, running))
+            self.assertFalse(repair.healthy(self.root, item, dict(running, Listen="", MainPID="0")))
+            path.write_text(body + "# changed\n")
+            with self.assertRaises(doctor.Refused):
+                repair.stable(self.root, item)
+
+    def test_subscription_checks_exact_grant_and_hwid_without_url(self):
+        card, row = doctor.selected(self.root, self.other)
+        card["shared"] = True
+        row["hwid"] = "bound"
+        grant = dict(standalone=True, token="hidden", items=[])
+        group = dict(refs=[row["ref"]], share=grant)
+        with patch.object(hub, "load", return_value={card["id"]: group}):
+            lines, services = doctor.subscription(self.root, card, row, "az")
+            self.assertEqual(services, [])
+            self.assertIn("нет в выданной", " ".join(lines))
+            grant["items"].append(dict(ref=row["ref"], fmt="vless", mode="az", digest="digest", label="test"))
+            with (patch.object(az_share, "settings", return_value=("private", "title", {})),
+                  patch.object(az_share, "source", return_value=("digest", {"choices": [["", "", "az"]]}, 0))):
+                lines, services = doctor.subscription(self.root, card, row, "az")
+                self.assertEqual(services, ["page", "feed"])
+                self.assertIn("Happ", " ".join(lines))
+                self.assertNotIn("hidden", " ".join(lines))
+                grant["items"][0]["digest"] = "other"
+                lines, services = doctor.subscription(self.root, card, row, "az")
+                self.assertEqual(services, [])
+                self.assertIn("изменились", " ".join(lines))
+
+    def test_xray_private_dns_pair_is_protected_and_recovered_together(self):
+        import units
+        with patch.object(units, "entry_ports", return_value=[]):
+            templates = units.units({})
+        self.write("etc/antizapret-vless/server.json", "{}")
+        pair = {}
+        for item, policy in (("vless", "enabled"), ("xray_dns", "static")):
+            name = repair.SERVICES[item]
+            self.write("etc/systemd/system/" + name, templates[name])
+            pair[item] = dict(self.unit, Id=name, UnitFileState=policy, FragmentPath="/etc/systemd/system/" + name)
+        pair["vless"]["ConsistsOf"] = repair.SERVICES["xray_dns"]
+        pair["xray_dns"]["RequiredBy"] = repair.SERVICES["vless"]
+        def transition(_root, item, verb):
+            self.assertEqual(item, "vless")
+            self.operations.append(verb)
+            for idx, state in enumerate(pair.values()):
+                if verb == "start":
+                    state.update(InvocationID=str(idx + 1) * 32, ActiveState="active", SubState="running", MainPID="2")
+                else:
+                    state.update(ActiveState="inactive", SubState="dead", MainPID="0")
+        data = dict(self.other, fix="vless")
+        with (patch.object(repair, "inspect", side_effect=lambda r, key: pair[key].copy()),
+              patch.object(repair, "control", side_effect=transition), patch.object(repair, "healthy", return_value=False)):
+            with patch.dict(pair["xray_dns"], ActiveState="active"):
+                with self.assertRaises(doctor.Refused):
+                    repair.preview(self.root, data)
+            plan = repair.preview(self.root, data)
+            self.assertIn("обе службы", plan["text"])
+            with self.assertRaisesRegex(doctor.Refused, "Откат подтверждён"):
+                repair.apply(self.root, data, plan["digest"], lambda: None)
+            self.assertEqual(self.operations, ["start", "stop"])
+            self.assertTrue(all(info["ActiveState"] == "inactive" for info in pair.values()))
+            self.assertFalse((self.root / repair.PENDING).exists())
+
+    def test_calls_network_coverage_and_dns_discrepancy(self):
+        self.write("var/lib/az-hub/components/whatsapp.json",
+                   json.dumps(dict(version=1, devices=["vless"], nets=["192.0.2.0/24"])))
+        self.assertIn("не подтверждают", doctor.diagnosis(self.root, dict(self.other, case="calls"))["text"])
+        with patch.object(route, "lookup", return_value=("", [ip.IPv4Address("192.0.2.2")])):
+            text = doctor.diagnosis(self.root, dict(self.other, case="site", target="www.example.org"))["text"]
+            self.assertIn("расходится", text)
+            self.assertIn("напрямую", text)
+
+    def test_calls_stock_dco_is_not_proof_of_call_processing(self):
+        import az_calls
+        import az_calls_linux as linux
+        saved = dict(devices=["antizapret-udp"], module="ovpn-14.ko", nets=[])
+        with patch.object(az_calls, "read", return_value=saved), \
+                patch.object(route, "profile_routes", return_value=("", [])), \
+                patch.object(linux, "properties", return_value={}), patch.object(linux, "running"), \
+                patch.object(linux, "dco_status", return_value=(True, 1)), \
+                patch.object(linux, "dco_ready", return_value=False) as ready:
+            lines = doctor.calls(Path("/"), {}, "az", saved["devices"])
+            ready.assert_called_once_with(saved["module"])
+            self.assertIn("модуль звонков DCO не активен", lines[0])
+            self.assertIn("DCO включён", lines[1])
+            ready.return_value = True
+            self.assertIn("компонент звонков работает", doctor.calls(Path("/"), {}, "az", saved["devices"])[0])
+
+    def test_wireguard_and_openvpn_and_missing_route(self):
+        raw = b"[Interface]\nPrivateKey = secret\n[Peer]\nAllowedIPs = 192.0.2.0/24,10.30.0.0/15\n"
+        with patch.object(az_share, "source", return_value=("hash", raw, 0)):
+            text = doctor.diagnosis(self.root, dict(self.fields, case="address", target="192.0.2.6"))["text"]
+            self.assertIn("AllowedIPs", text)
+            self.assertIn("192.0.2.0/24", text)
+            self.assertNotIn("secret", text)
+        self.write("etc/openvpn/server/ccd/DEFAULT", 'push "route 10.30.0.0 255.254.0.0"\n')
+        with patch.object(az_share, "source", return_value=("hash", b"client\n", 0)):
+            _, nets = route.profile_routes(self.root, dict(source="openvpn", name="alice"), "az")
+            self.assertEqual(nets, [ip.ip_network("10.30.0.0/15")])
+        self.assertIn("неизвестен", doctor.diagnosis(self.root, dict(self.fields, case="address", target="192.0.2.2"))["text"])
+
+    def test_dns_wire_validation(self):
+        query = b"AB" + bytes.fromhex("01000001000000000000") + b"\x04test\0\0\1\0\1"
+        response = b"AB" + bytes.fromhex("81800001000100000000") + query[12:]
+        response += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 30, 4) + b"\x0a\x1e\x00\x02"
+        self.assertEqual(route.answer(response, query), ("", [ip.IPv4Address("10.30.0.2")]))
+        for data in (response[:-1], b"ZZ" + response[2:], response[:13], response[:2] + b"\x83" + response[3:]):
+            with self.assertRaises(ValueError):
+                route.answer(data, query)
+        self.assertEqual(route.lookup(Path("/"), "192.0.2.1", "example.org")[1], [])
+
+    def test_ip_change_local_files_mixed_address_modes_and_links(self):
+        import az_diagnosis_ip as addresses
+        self.write("root/antizapret/client/wireguard/antizapret/antizapret-alice.conf",
+                   "PrivateKey = PRIVATE\n[Peer]\nEndpoint = 192.0.2.77:1234\n")
+        self.write("root/antizapret/client/amneziawg/antizapret/antizapret-alice-am.conf",
+                   "[Peer]\nEndpoint = awg.example.org:1234\n")
+        self.write("etc/openvpn/easyrsa3/pki/index.txt", "V\t301001000000Z\t\tFF\tunknown\t/CN=carol\n")
+        self.write("etc/openvpn/easyrsa3/pki/ca.crt", "local")
+        self.write("root/antizapret/client/openvpn/antizapret-udp/antizapret-carol-udp.ovpn",
+                   "remote 192.0.2.77 1194 udp\nremote fallback.example.org 1194 udp\n<key>PRIVATE</key>")
+        state = json.loads(self.vless.read_bytes())
+        state.update(host="192.0.2.77", port=443, base="https://feed.example.org/private-link", tls_port=4443)
+        self.vless.write_text(json.dumps(state))
+        self.saved[self.vless] = self.vless.read_bytes()
+        bob = next(r for r in self.cards if r["name"] == "bob")
+        group = dict(refs=[bob["profiles"][0]["ref"]], share=dict(standalone=True, token="secret-link"))
+        self.write("etc/az-hub/page.json", '{"base":"https://192.0.2.77/connect"}')
+        with (patch.object(hub, "load", return_value={bob["id"]: group}),
+              patch("socket.getaddrinfo", side_effect=AssertionError),
+              patch("subprocess.run", side_effect=AssertionError)):
+            result = worker.respond(self.root, encode(actor=44, op="ip_change", page=0))
+        self.assertFalse(result["more"])
+        text = result["text"]
+        for title in ("alice", "bob", "carol", "IP · WG AZ", "домен · AWG 1.5 AZ", "IP · VLESS, страница",
+                      "домен · VLESS, подписка VLESS", "IP · OpenVPN AZ", "домен · OpenVPN AZ",
+                      "проверить вручную · OpenVPN VPN", "обновите DNS", "нужна новая ссылка"):
+            self.assertIn(title, text)
+        for hidden in ("PRIVATE", "192.0.2.77", ".org", "secret-link", "private-link"):
+            self.assertNotIn(hidden, text)
+        self.assertEqual(self.operations, [])
+        self.assertEqual(addresses.endpoints(b"Endpoint = [2001:db8::1]:43", "awg"), {"ip"})
+        self.assertEqual(addresses.endpoints(b"Endpoint = host:0", "wg"), {"unknown"})
+        row = dict(name="peer", service="antizapret31")
+        self.write(hub.STORE.parent / "clients/antizapret31/antizapret31-peer-am.conf",
+                   "Endpoint = wg.example.net:5600\n")
+        self.assertEqual(addresses.local_file(self.root, row, "awg", "az"), {"dns"})
+        row.update(ref="ref", source="awg31/antizapret")
+        card = dict(profiles=[row])
+        item = dict(ref="ref", fmt="awg", mode="az", file="hidden")
+        group = dict(share=dict(items=[item], standalone=True),
+                     wg_delivery=dict(ref=dict(apps=[], conf=False, incy=True)))
+        self.assertTrue(addresses.page_uses_incy(card, group))
+        item["issued_policy"] = dict(apps=["amnezia"], conf=False, incy=False)
+        self.assertFalse(addresses.page_uses_incy(card, group))
+
+    def test_ip_change_manager_only_paging_and_cli(self):
+        import az_diagnosis_ip as addresses
+        for uid in (43, 777):
+            with self.assertRaises(PermissionError):
+                worker.respond(self.root, encode(actor=uid, op="ip_change", page=0))
+        for value in (True, "0", -1, 100000):
+            with self.assertRaises(ValueError):
+                worker.respond(self.root, encode(actor=42, op="ip_change", page=value))
+        with self.assertRaises(ValueError):
+            worker.respond(self.root, encode(actor=42, op="ip_change", page=0, apply=True))
+        with patch.object(components, "manager", side_effect=[[1], [2]]), self.assertRaises(PermissionError):
+            worker.respond(self.root, encode(actor=44, op="ip_change", page=0))
+        out = io.StringIO()
+        with patch.object(addresses, "PAGE", 1), redirect_stdout(out), patch("builtins.input", side_effect=["5","1","2","","0"]):
+            first = worker.respond(self.root, encode(actor=42, op="ip_change", page=0))
+            last = worker.respond(self.root, encode(actor=42, op="ip_change", page=1))
+            self.assertTrue(first["more"])
+            self.assertFalse(last["more"])
+            self.assertNotIn("bob", first["text"])
+            self.assertNotIn("alice", last["text"])
+            cli.menu(self.root)
+        self.assertEqual(out.getvalue().count("alice"), 2)
+        self.assertIn("bob", out.getvalue())
+        self.assertEqual(self.operations, [])
+
+    def test_read_only_ipc_cases_roles_and_bad_input(self):
+        self.assertEqual(bot.CASES, doctor.CASES)
+        choices = worker.respond(self.root, encode(actor=43, op="doctor_profiles", key=self.other["key"]))
+        self.assertEqual([o["mode"] for o in choices["options"]], ["az", "vpn"])
+        for case in doctor.CASES:
+            data = dict(self.fields, actor=43, op="diagnose", case=case)
+            if case in ("address", "site"):
+                data.update(target="example.org")
+            result = worker.respond(self.root, encode(**data))
+            self.assertIn(doctor.CASES[case], result["text"])
+            self.assertEqual(result["fix"], "" if case == "subscription" else "az")
+        data = dict(self.fields, actor=43, op="diagnose", case="site")
+        for value in ("https://example.org/token", "a@b.c", "-f", "127.1", "x.y:22", "1.1.1.1%eth0",
+                      "a\nb.example", "a" * 64 + ".com", None):
+            result = worker.respond(self.root, encode(**data, target=value))
+            self.assertEqual(result["error"], "validation")
+        for wrong in (dict(mode="vpn"), dict(ref=self.other["ref"]), dict(key="bad")):
+            res = worker.respond(self.root, encode(**dict(data, target="example.org", **wrong)))
+            self.assertEqual(res["error"], "validation")
+        with self.assertRaises(PermissionError):
+            worker.respond(self.root, encode(op="doctor_profiles", actor=999, key=self.fields["key"]))
+        with self.assertRaises(ValueError):
+            worker.respond(self.root, encode(**data, target="example.org", fix="az"))
+        with patch.object(worker, "grant", side_effect=[[1], [2]]), self.assertRaises(PermissionError):
+            worker.respond(self.root, encode(op="doctor_profiles", actor=43, key=self.fields["key"]))
+        self.assertFalse((self.root / repair.STORE).exists())
+        self.assertFalse(self.operations)
+
+    def test_telegram_ipc_approval_role_and_replay(self):
+        for user in (43, 99):
+            with self.assertRaises(PermissionError):
+                self.fix(user)
+        for changes in (dict(fix="sshd.service"), dict(target="test"), dict(unit="other"), dict(mode="both")):
+            with self.assertRaises(ValueError):
+                self.fix(**changes)
+        self.assertEqual(self.fix(fix="page")["error"], "validation")
+        offer = self.fix(44)
+        self.roles.write_text('{"owner":42,"ids":[]}')
+        with self.assertRaises(PermissionError):
+            self.fix(44, offer["confirm"])
+        az_approval.configure(self.root, "components:on")
+        p = self.fix()
+        with self.assertRaises(PermissionError):
+            self.fix(ticket=p["confirm"])
+        with self.assertRaises(ValueError):
+            self.fix(ticket=p["confirm"], case="calls")
+        self.assertFalse(self.operations)
+        with patch("builtins.input", return_value=p["approval"]), redirect_stdout(io.StringIO()):
+            az_approval.cli(self.root, p["approval"])
+        self.assertIn("DNS отвечает", self.fix(ticket=p["confirm"])["text"])
+        self.assertEqual(self.operations, ["start"])
+        with self.assertRaises(OSError):
+            self.fix(ticket=p["confirm"])
+        self.assertEqual((self.root / repair.BACKUP).stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.root / repair.PENDING).exists())
+
+    def test_stale_changed_file_and_protected_units(self):
+        for prop, value in (("ActiveState", "active"), ("UnitFileState", "disabled"), ("DropInPaths", "/etc/unsafe"),
+                            ("NeedDaemonReload", "yes"), ("Job", "23"), ("FragmentPath", "/tmp/file")):
+            with patch.dict(self.unit, {prop: value}):
+                self.assertEqual(self.fix()["error"], "validation")
+        stamp = self.fix()["confirm"]
+        self.vendor.write_text("# changed")
+        self.assertEqual(self.fix(ticket=stamp)["error"], "validation")
+        stamp = self.fix()["confirm"]
+        self.unit["StateChangeTimestampMonotonic"] = "2"
+        self.assertEqual(self.fix(ticket=stamp)["error"], "validation")
+        stamp = self.fix()["confirm"]
+        self.wg.write_text("# removed")
+        self.assertEqual(self.fix(ticket=stamp)["error"], "validation")
+        self.wg.write_bytes(self.saved[self.wg])
+        self.assertFalse(self.operations)
+
+    def test_unhealthy_rolls_back_only_own_instance(self):
+        self.healthy.side_effect = None
+        self.healthy.return_value = False
+        offer = self.fix()
+        self.assertIn("Откат подтверждён", self.fix(ticket=offer["confirm"])["message"])
+        self.assertEqual(self.operations, ["start", "stop"])
+        self.assertFalse((self.root / repair.PENDING).exists())
+        self.operations.clear()
+        def replace(*_):
+            self.unit["InvocationID"] = "other"
+            return False
+        with patch.object(repair, "healthy", side_effect=replace):
+            self.assertIn("не подтверждён", self.fix(ticket=self.fix()["confirm"])["message"])
+        self.assertEqual(self.operations, ["start"])
+        self.assertTrue((self.root / repair.PENDING).exists())
+        with self.assertRaisesRegex(doctor.Refused, "не подтверждён"):
+            repair.stable(self.root, "az")
+
+    def test_limits_and_revoked_permission_rollback(self):
+        row = dict(source="wg/antizapret")
+        for block in (dict(access={"paused": True}), dict(access={"until": 1}),
+                      dict(budget={"exhausted": True}), dict(access={"disabled_modes": ["az"]})):
+            self.assertTrue(doctor.access_problem(block, row, "az"))
+        data = dict(self.fields, fix="az")
+        plan = repair.preview(self.root, data)
+        with self.assertRaisesRegex(doctor.Refused, "Откат подтверждён"):
+            repair.apply(self.root, data, plan["digest"], Mock(side_effect=[None, None, None, PermissionError()]))
+        self.assertEqual(self.operations, ["start", "stop"])
+
+    def test_console_preview_cancel_confirm_and_cli_compatibility(self):
+        def choose(*_args, **_kwargs):
+            return next(steps)
+        steps = iter([2, 3, 1, 1, 0, 0, 4, 0])
+        with (patch.object(ui, "choose", side_effect=choose), patch.object(ui, "approve", return_value=False),
+              patch.object(cli.subprocess, "run") as legacy, patch("builtins.input", side_effect=["1", "", ""]),
+              redirect_stdout(io.StringIO()) as out):
+            cli.menu(self.root)
+        self.assertIn("Отменено", out.getvalue())
+        legacy.assert_called_once_with([self.root / "usr/local/bin/awg-doctor"], check=True)
+        self.assertFalse(self.operations)
+        with patch.object(ui, "approve", return_value=True):
+            self.assertIn("DNS отвечает", cli.fix(self.root, dict(self.fields, fix="az")))
+        self.assertEqual(self.operations, ["start"])
+
+    def test_telegram_screens_ipc_no_address_storage_and_same_message(self):
+        class State:
+            data = {}
+            async def clear(self):
+                self.data = {}
+            async def set_state(self, value):
+                self.flow = value
+            async def get_data(self):
+                return self.data
+            async def set_data(self, data):
+                self.data = data
+
+        def exchange(path, payload, _timeout):
+            if path == bot.SOCKET:
+                return worker.respond(self.root, encode(**payload))
+            self.assertEqual(path, bot.registry_reader.COMPONENT_SOCKET)
+            return components.broker(self.root, encode(**payload))
+
+        actor = SimpleNamespace(id=42)
+        callback = SimpleNamespace(from_user=actor, message=SimpleNamespace(chat=actor))
+        state = State()
+        show = AsyncMock()
+        async def open_screen(action):
+            await fixture.bot._dispatch_callback(callback, state, action)
+            return show.await_args.args[1:]
+        def button(markup, pattern):
+            return next(button.callback_data for row in markup.inline_keyboard for button in row if pattern in button.text)
+
+        async def visit():
+            _, home = await open_screen(bot.HOME)
+            self.assertEqual(button(home, "Исправить"), "dx:begin:repair")
+            ip_callback = button(home, "Смена IP сервера")
+            self.assertIn("alice", (await open_screen(ip_callback))[0])
+            with patch.object(fixture.bot, "manager", return_value=False):
+                _, restricted = await open_screen(bot.HOME)
+                self.assertFalse(any("Исправить" in b.text for r in restricted.inline_keyboard for b in r))
+                self.assertFalse(any("Смена IP" in b.text for r in restricted.inline_keyboard for b in r))
+                self.assertNotIn("alice", (await open_screen(ip_callback))[0])
+            _, cases = await open_screen(button(home, "Почему"))
+            _, clients = await open_screen(button(cases, "интернета"))
+            _, options = await open_screen(button(clients, "alice"))
+            text, markup = await open_screen(button(options, "AntiZapret"))
+            self.assertIn("остановлена", text)
+            text, confirm = await open_screen(button(markup, "Исправить"))
+            self.assertIn("2 минуты", text)
+            old = button(confirm, "Подтвердить")
+            await open_screen(button(confirm, "Отмена"))
+            self.assertIn("устарел", (await open_screen(old))[0])
+            self.assertFalse(self.operations)
+            _, clients = await open_screen(button(home, "Куда"))
+            _, options = await open_screen(button(clients, "alice"))
+            await open_screen(button(options, "AntiZapret"))
+            message = SimpleNamespace(from_user=actor, chat=actor, text="example.org", answer=AsyncMock())
+            await fixture.bot.doctor_input(message, state)
+            message.answer.assert_awaited_once()
+            edit = message.answer.return_value.edit_text
+            edit.assert_awaited_once()
+            markup = edit.await_args.kwargs["reply_markup"]
+            self.assertNotIn(message.text, repr(state.data))
+            _, confirm = await open_screen(button(markup, "Исправить"))
+            self.assertNotIn(message.text, (self.root / "run/az-hub/components/42").read_text())
+            run = button(confirm, "Подтвердить")
+            show.reset_mock()
+            self.assertIn("DNS отвечает", (await open_screen(run))[0])
+            self.assertEqual(show.await_count, 2)
+            self.assertTrue(all(call.args[0] is callback for call in show.await_args_list))
+            await open_screen(run)
+            self.assertEqual(self.operations, ["start"])
+
+        with (patch.object(bot.registry_reader, "exchange", side_effect=exchange),
+              patch.object(bot.registry_reader, "isolated", return_value=True),
+              patch.object(bot.registry_reader, "snapshot", AsyncMock(return_value=dict(clients=self.cards))),
+              patch.object(bot.bot_admins, "request_actor", return_value=42),
+              patch.object(fixture.bot, "manager", return_value=True),
+              patch.object(fixture.bot, "private_admin", return_value=True),
+              patch.object(fixture.bot, "show", show)):
+            asyncio.run(visit())
+
+
+if __name__ == "__main__":
+    unittest.main()

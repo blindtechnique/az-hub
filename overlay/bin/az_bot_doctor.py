@@ -39,6 +39,24 @@ def decode(raw: bytes) -> tuple[int, str, str]:
 
 
 def respond(root: Path, raw: bytes) -> Payload:
+    if not 0 < len(raw) <= MAX_REQUEST:
+        raise ValueError
+    data = json.loads(raw.decode(), object_pairs_hook=unique_fields)
+    if isinstance(data, dict) and data.get("op") in ("diagnose", "doctor_profiles", "ip_change"):
+        import az_diagnosis
+        from az_bot_components import manager
+        uid = data.pop("actor", None)
+        if type(uid) is not int or not 0 < uid < 2**52:
+            raise ValueError
+        authorize = manager if data["op"] == "ip_change" else grant
+        initial = authorize(root, uid)
+        try:
+            report: Payload = az_diagnosis.read(root, data)
+        except az_diagnosis.Refused as exc:
+            report = dict(error="validation", message=str(exc))
+        if authorize(root, uid) != initial:
+            raise PermissionError
+        return report
     actor, op, domain = decode(raw)
     epoch = grant(root, actor)
     meta = features(root)

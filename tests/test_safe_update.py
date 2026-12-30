@@ -19,7 +19,10 @@ import az_paths
 
 ar = su.archive
 UPGRADE_MODULES = (*az_paths.DOCTOR_MODULES, *az_paths.MTPROXYL_MODULES, "bot/mt_card.py",
-                   "az_connections.py", "az_console_connections.py", "bot/client_connections.py")
+                   "az_connections.py", "az_console_connections.py", "bot/client_connections.py",
+                   "az_console_common.py", "az_share_files.py", "az_share_policy.py",
+                   "az_access_network.py", "az_access_units.py", "bot/bot_workers.py",
+                   "bot/client_workflow.py", "bot/client_confirm.py")
 
 
 class Update(unittest.TestCase):

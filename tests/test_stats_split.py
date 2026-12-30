@@ -1,5 +1,6 @@
 """Statistics compatibility across the CLI, workers and staging databases."""
 from contextlib import closing
+import base64
 import importlib.util
 import json
 import os
@@ -73,6 +74,71 @@ class StatsSplit(unittest.TestCase):
         module.poll(self.dump(9), fast=True)
         with closing(module.db()) as c:
             self.assertEqual(c.execute("SELECT sum(rx+tx) FROM daily").fetchone(), (24,))
+
+    def test_calls_restart_keeps_kernel_and_engine_bytes_separate(self):
+        stats = self.load("counter")
+        mod = stats._wg
+        key = bytes(range(32))
+        pk = base64.b64encode(key).decode()
+        stats.IFACES = [("antizapret", "wg", "vanilla")]
+        stats.parse_openvpn_status = lambda *a, **kw: []
+
+        def dump(rx, tx, hs):
+            return f"device\n{pk}\t-\t(none)\t-\t{hs}\t{rx}\t{tx}\t0\n"
+
+        def poll(text):
+            stats.poll({"antizapret": text}, fast=True)
+
+        def resume(rx, tx, hs):
+            saved = mod.CallCounters("antizapret", 10, self.root)
+            peers = {key.hex(): dict(rx_bytes=str(rx), tx_bytes=str(tx), hs=str(hs))}
+            saved.attach(peers)
+            base = peers[key.hex()]
+
+            def sample(up, down):
+                r, t = int(base["rx_bytes"])+up, int(base["tx_bytes"])+down
+                saved.checkpoint(peers, {key.hex(): dict(rx_bytes=r, tx_bytes=t, last_handshake_time_sec=51)})
+                poll(dump(r, t, 51))
+            return sample, saved
+
+        # A stale handset. Previously the reset rule charged the 888 MB base twice.
+        rx, tx = 110687964, 888305372
+        poll(dump(rx, tx, 49))
+        sample, first = resume(rx, tx, 49)
+        sample(0, 315240)
+        sample(0, 315240)
+        with patch.object(mod.os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            sample(0, 750000)
+        native = mod.CallCounters("antizapret", 10, self.root)
+        self.assertEqual(native.kernel_dump(dump(rx, tx, 49)), dump(rx, 888620612, 51))
+        poll(native.kernel_dump(dump(rx, tx, 49)))
+        # Native traffic in the gap belongs exactly once to the same client.
+        poll(native.kernel_dump(dump(rx+123, tx+1628, 52)))
+        sample, _ = resume(rx+123, tx+1628, 52)
+        sample(11, 148)
+        sample(40, 351352)
+        sample, _ = resume(rx+123, tx+1628, 52)
+        sample(0, 0)
+        sample(7, 444)
+        expected = rx+123+40+7, tx+315240+1628+351352+444
+        with closing(stats.db()) as db:
+            self.assertEqual(db.execute("SELECT rx_life,tx_life FROM totals WHERE pubkey=?", (pk,)).fetchone(), expected)
+            self.assertEqual(db.execute("SELECT sum(rx),sum(tx) FROM daily WHERE pubkey=?", (pk,)).fetchone(), expected)
+        self.assertNotIn(pk, first.path.read_text())
+        self.assertNotIn(key.hex(), first.path.read_text())
+        # Same key on a TUN, a replacement device or another mode gets no extra offset.
+        for dev, index in (("antizapret", 22), ("vpn", 10)):
+            self.assertEqual(mod.CallCounters(dev, index, self.root).kernel_dump(dump(1, 2, 0)), dump(1, 2, 0))
+        self.assertEqual(native.kernel_dump(dump(1, 2, 0)), dump(1, 2, 0))
+        native.checkpoint({}, {})
+        self.assertEqual(mod.CallCounters("antizapret", 10, self.root).kernel_dump(dump(rx, tx, 0)), dump(rx, tx, 0))
+
+    def test_calls_skip_sample_when_device_changes_mid_dump(self):
+        mod = self.load("race")._wg
+        with patch.object(mod.Path, "read_text", side_effect=["14", "17"]), \
+                patch.object(mod.subprocess, "run", return_value=Mock(returncode=0, stdout="unsafe")):
+            self.assertEqual(mod.dump_iface("vpn", "wg"), "")
+            self.assertEqual(mod.dump_iface("vpn-awg", "awg"), "unsafe")
 
     def test_server_memory_order_in_cli_and_telegram(self):
         module = self.load("server")

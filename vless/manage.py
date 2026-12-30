@@ -1218,6 +1218,12 @@ def main(a):
             # keeps its historical meaning during reads, restores and rotations.
             c["users"][a.name] = dict(p.new_user(a.days), **options.defaults(c),
                                       page_apps=["happ"], page_json=False)
+            # Registration follows the helper's receipt. Enforce the selected
+            # mode in the very first Xray configuration and subscription feed.
+            mode = getattr(a, "initial_mode", None) or ("az" if expected == "new" else "both")
+            if mode != "both":
+                c["users"][a.name]["hub_access"] = dict(
+                    until=0, paused=False, disabled_modes=["vpn" if mode == "az" else "az"])
             if getattr(a, "initial_page_policy", None) is not None:
                 p.require(expected == "new", "Начальные права доступны при выпуске нового профиля")
                 change_access(c, a.name, "page-policy", a.initial_page_policy, int(time.time()))

@@ -54,7 +54,7 @@ class Templates(unittest.TestCase):
         self.enterContext(patch.object(issuance, "issue", side_effect=self.issue))
         self.enterContext(patch.object(worker, "audit"))
 
-    def issue(self, root, name, svc, duration, preset, *, mobile, policy):
+    def issue(self, root, name, svc, duration, preset, *, mobile, policy, mode):
         self.issued.append((name, svc, mobile, policy))
         if svc == "vanilla":
             for mode in ("antizapret", "vpn"):
@@ -71,6 +71,8 @@ class Templates(unittest.TestCase):
         if svc == "vless":
             rows = json.loads(self.vless.read_bytes())
             user = rows["users"][name] = dict(az=name + "-az", vpn=name + "-vpn", expires=0)
+            if mode != "both":
+                user["hub_access"] = dict(paused=False, until=0, disabled_modes=["vpn" if mode == "az" else "az"])
             self.vless.write_text(json.dumps(rows))
             return hub.fingerprint(svc, [user["az"], user["vpn"]])
         mode = "antizapret" if svc.startswith("anti") else "vpn"
@@ -258,8 +260,9 @@ class Templates(unittest.TestCase):
         def exchange(path, req, timeout):
             self.assertEqual(path, registry_reader.PROFILES_SOCKET)
             return worker.respond(self.root, json.dumps(req).encode())
-        flow = client_creation.CreationFlow(call, show, None, None, None, None, "input", None,
-                                            {}, {}, None, isolated=True)
+        from client_card import NEW_NAME_RE
+        flow = client_creation.CreationFlow(call, show, None, None, None, None, "input", NEW_NAME_RE,
+                                            {}, isolated=True)
         def button(label, incoming=False):
             markup = (event.answer.await_args.kwargs["reply_markup"] if incoming else show.await_args.args[2])
             entries = {b.text: b.callback_data for row in markup.inline_keyboard for b in row}
@@ -275,8 +278,8 @@ class Templates(unittest.TestCase):
             await flow.typed_value(event, state, state.data["new_client"])
         async def exercise():
             await click("hub:new")
-            await click(button("По шаблону"))
-            await click(button("Мобильный"))
+            await typed("phone")
+            await click(button("Мобильный", True))
             await click(button("Приложения"))
             await click(button("Назад"))
             await click(button("Сохранить как"))
@@ -284,8 +287,7 @@ class Templates(unittest.TestCase):
             await click(button("Сохранить", True))
             self.assertIn("Для поездок", show.await_args.args[1])
             await click(button("Создать клиента"))
-            await typed("phone")
-            btn = button("Создать", True)
+            btn = button("Создать")
             await click(btn)
             self.assertIn("hub:card:", button("Карточка"))
             with self.assertRaises(ValueError):
@@ -512,8 +514,6 @@ class Templates(unittest.TestCase):
 
     def test_console_creation_and_first_access_use_same_templates(self):
         def choose(title, rows, hint="", **kwargs):
-            if title == "Новый клиент":
-                return rows.index("По шаблону") + 1
             if title == "Шаблоны подключений":
                 return rows.index("Временный") + 1
             return rows.index("Создать клиента") + 1
@@ -528,9 +528,9 @@ class Templates(unittest.TestCase):
         rid = self.lab.submit("new", 72, "-")
         self.assertEqual(decisions.pending(self.root)[0]["id"], rid)
         with (patch.object(console, "bot_installed", return_value=True),
-              patch.object(console, "choose", side_effect=[4, 1, 2, 1]),
+              patch.object(console, "choose", side_effect=[1, 2, 1]),
               patch.object(console, "confirm", return_value=True) as confirm):
-            key = console.create(self.root)
+            key = console.first_access(self.root)
         self.assertIn("72", confirm.call_args.args[0])
         self.assertIn("1280", confirm.call_args.args[1])
         public = self.lab.call(72, "result", rid)

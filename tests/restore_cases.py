@@ -534,14 +534,16 @@ esac''')
         key.write_text("archived")
         self.call("awg-backup.sh", "backup", self.file)
         key.write_text("current")
-        self.restore("--plan")
+        self.restore("--restore-stock", "--plan")
         self.assertEqual(key.read_text(), "current")
         self.env["FAIL"] = "restart"
-        self.restore(fail=True)
+        self.restore("--restore-stock", fail=True)
         current = self.r / "pki/pki/ca.crt"
         self.assertEqual(current.read_text(), "current")
         del self.env["FAIL"]
         self.restore()
+        self.assertEqual(current.read_text(), "current")
+        self.restore("--restore-stock")
         self.assertEqual(current.read_text(), "archived")
 
     def test_pki_and_dns_recovery(self):
@@ -551,11 +553,15 @@ esac''')
         key.write_text("archived")
         self.call("awg-backup.sh", "backup", self.file)
         key.write_text("current")
+        self.restore("--telegram", "--restore-stock", fail=True)
+        self.restore("--accept-clients")
+        self.assertEqual(key.read_text(), "current")
+        self.assertNotIn("restart kresd@1", self.log.read_text())
         self.env["FAIL"] = "restart"
-        self.restore(fail=True)
+        self.restore("--restore-stock", fail=True)
         self.assertEqual(key.read_text(), "current")
         del self.env["FAIL"]
-        self.restore()
+        self.restore("--restore-stock")
         self.assertEqual(key.read_text(), "archived")
         self.assertIn("restart kresd@1", self.log.read_text())
 

@@ -9,14 +9,42 @@ import tempfile
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "overlay/bin"))
 import az_calls_assets as assets
+from awg_stats_wg import CallCounters
 
 INPUTS = {
-    "wg": ".cache/stage23/az/engine", "wg-vpn": ".cache/stage23/vpn/engine",
-    "amneziawg-go": ".cache/stage23/stage21/amneziawg-go", "xray": ".cache/stage21/xray",
+    "wg": ".cache/stage25/az/engine", "wg-vpn": ".cache/stage25/vpn/engine",
+    "amneziawg-go": ".cache/stage25/stage21/amneziawg-go", "xray": ".cache/stage21/xray",
     "ovpn-14.ko": ".cache/stage24/sdd/ovpn.ko", "ovpn-13.ko": ".cache/stage24/inf/ovpn.ko",
     "LICENSE.awg": ".cache/stage21/LICENSE.awg", "LICENSE.xray": ".cache/stage21/LICENSE.xray",
     "NOTICES.txt": "stage19/NOTICES.txt", "awg2.py": "stage21/awg2.py",
 }
+
+
+def with_counters(code):
+    """Keep the isolated systemd controller independent of the installed Hub."""
+    def once(old, new):
+        nonlocal code
+        if code.count(old) != 1:
+            raise ValueError("Unexpected counter integration point: " + old)
+        code = code.replace(old, new)
+
+    once("from pathlib import Path", "from pathlib import Path\nimport tempfile")
+    once("def collect(p,peers):", inspect.getsource(CallCounters) + "\ndef collect(p,peers):")
+    once('    data=rpc(p,"get")', '    data=rpc(p,"get")\n    readings={}')
+    once('        rows.append(line)\n    need(seen==set(peers),"peer drift")',
+         '        if field in ("rx_bytes","tx_bytes","last_handshake_time_sec"):\n'
+         '            readings.setdefault(current,{})[field]=line.partition("=")[2]\n'
+         '        rows.append(line)\n    need(seen==set(peers),"peer drift")\n'
+         '    p.counters.checkpoint(peers,readings)')
+    once('        cmd("ip","link","set",D,"name",OLD)',
+         '        cmd("ip","link","set",D,"name",OLD)\n'
+         '        _,frozen,key_now=snapshot(OLD)\n'
+         '        need(key_now==pub and peers.keys()==frozen.keys(),"standby changed")\n'
+         '        peers=frozen\n'
+         '        counters=CallCounters(D,state["index"])\n'
+         '        counters.attach(peers)')
+    once('        result=rpc(p,"init",', '        p.counters=counters\n        result=rpc(p,"init",')
+    return code
 
 
 def controller(lab, vpn):
@@ -69,6 +97,7 @@ def controller(lab, vpn):
             if old not in code:
                 raise ValueError(old)
             code = code.replace(old, new)
+    code = with_counters(code)
     compile(code, "wg.py", "exec")
     return code.encode()
 

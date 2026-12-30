@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "overlay/bin"))
 import az_bot_runtime as runtime
+import az_paths
 import awg_rollback
 import bot_upgrade
 
@@ -55,7 +56,8 @@ class IsolatedInstall(unittest.TestCase):
         self.assertEqual((folder / "awg_bot.py").read_bytes(), (ROOT / "bot/awg_bot.py").read_bytes())
         self.assertEqual((folder / "quick_keyboard.py").read_bytes(), (ROOT / "bot/quick_keyboard.py").read_bytes())
         self.assertEqual((folder / "mt_card.py").read_bytes(), (ROOT / "bot/mt_card.py").read_bytes())
-        self.assertEqual((folder / "client_connections.py").read_bytes(), (ROOT / "bot/client_connections.py").read_bytes())
+        for name in ("client_connections.py", "client_confirm.py", "client_workflow.py", "bot_workers.py"):
+            self.assertEqual((folder / name).read_bytes(), (ROOT / "bot" / name).read_bytes())
 
     def test_first_bot_preserves_existing_directory_and_rejects_symlink(self):
         folder = self.dest / "bot"
@@ -70,9 +72,80 @@ class IsolatedInstall(unittest.TestCase):
             self.install_bot(ValueError("stale"))
         self.assertEqual((folder / "extra").read_bytes(), b"keep")
 
+    def test_bot_install_and_upgrade_provision_signer_outside_writable_state(self):
+        root = self.dest.parent
+        self.dest /= "antizapret-awg"
+        state = az_paths.activate(self.dest)
+        (self.dest / "bot-envs").mkdir(mode=0o700)
+        self.python = runtime.directory(self.dest) / "bin/python"
+        key = root / "var/lib/az-hub/backup.key"
+        self.assertFalse(key.exists())
+        self.install_bot()
+        self.assertEqual(len(key.read_bytes()), 32)
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(key.is_relative_to(state))
+        # Simulate a pre-fix installation that never made a backup.
+        key.unlink()
+        with (patch.object(runtime, "prepare", return_value=self.python),
+              patch.object(runtime, "account"),
+              patch("runpy.run_path", return_value={"build": lambda *args: b"bundle"})):
+            edits = bot_upgrade.prepare(self.dest, self.units, False, "alpha")
+        self.assertNotIn(key, {path for path, _, _ in edits})
+        self.assertEqual(len(key.read_bytes()), 32)
+        key.chmod(0o400)
+        before = key.read_bytes(), key.stat().st_ino, key.stat().st_mode
+        self.install_bot()
+        self.assertEqual((key.read_bytes(), key.stat().st_ino, key.stat().st_mode), before)
+        service = (self.units / "az-hub-archive@.service").read_text()
+        self.assertIn("ProtectSystem=strict", service.splitlines())
+        for line in service.splitlines():
+            if line.startswith(("ReadWritePaths=", "StateDirectory=")):
+                for entry in line.split("=", 1)[1].split():
+                    path = Path("/var/lib") / entry.lstrip("-")
+                    self.assertFalse(Path("/var/lib/az-hub/backup.key").is_relative_to(path))
+
+    def test_bot_leaves_invalid_signer_and_foreign_paths_untouched(self):
+        root = self.dest.parent
+        self.dest /= "antizapret-awg"
+        self.dest.mkdir()
+        key = root / "var/lib/az-hub/backup.key"
+        key.parent.mkdir(mode=0o700, parents=True)
+        other = root / "outside"
+        other.write_bytes(b"x" * 32)
+        other.chmod(0o600)
+        for data, mode in ((b"invalid", 0o600), (b"a"*32, 0o644)):
+            key.write_bytes(data)
+            key.chmod(mode)
+            with self.assertRaisesRegex(ValueError, "ключ подписи"):
+                self.install_bot()
+            self.assertEqual((key.read_bytes(), key.stat().st_mode & 0o777), (data, mode))
+        key.unlink()
+        key.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "ключ подписи"):
+            self.install_bot()
+        self.assertTrue(key.is_symlink())
+        self.assertEqual(other.read_bytes(), b"x" * 32)
+        self.assertFalse((self.units / "awg-bot.service").exists())
+
+    def test_bot_only_reserves_empty_calls_mount_and_leaves_existing_files(self):
+        mount = self.dest / "az-hub-whatsapp"
+        self.dest = self.dest / "antizapret-awg"
+        (self.dest / "bot-envs").mkdir(parents=True)
+        self.edits = bot_upgrade.bot_files(ROOT, self.dest)
+        self.deploy()
+        self.assertEqual(list(mount.iterdir()), [])
+        self.assertEqual(mount.stat().st_mode & 0o777, 0o755)
+        (mount / "keep").write_bytes(b"existing")
+        mount.chmod(0o750)
+        self.deploy()
+        self.assertEqual((mount / "keep").read_bytes(), b"existing")
+        self.assertEqual(mount.stat().st_mode & 0o777, 0o750)
+
     def test_bot_only_carries_complete_doctor(self):
         files = {path: (data, mode) for path, data, mode in self.edits}
+        self.assertEqual(files[self.dest / "bot/doctor_guided.py"][0], (ROOT / "bot/doctor_guided.py").read_bytes())
         for name in ("awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
+                     "az_diagnosis_route.py", "az_diagnosis.py", "az_diagnosis_ip.py", "az_diagnosis_repair.py", "az_console_doctor.py",
                      "awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py"):
             self.assertEqual(files[self.dest / name],
                              ((ROOT / "overlay/bin" / name).read_bytes(), 0o755))
@@ -102,7 +175,8 @@ import inspect, sys
 sys.path.insert(0, sys.argv[1])
 import az_bot_delivery, az_bot_presence, az_bot_geo, az_bot_limits, az_bot_admin, az_bot_clients
 assert callable(az_bot_clients.respond) and callable(az_bot_admin.respond)
-import az_bot_requests, az_bot_decisions, az_bot_support
+import az_bot_requests, az_bot_decisions, az_bot_support, az_console_requests
+assert callable(az_console_requests.menu)
 assert callable(az_bot_requests.respond) and callable(az_bot_decisions.change) and callable(az_bot_support.respond)
 import az_access, awg_stats
 import az_base_update, az_list_guard, az_dns_guard, az_warp
@@ -110,7 +184,8 @@ assert callable(az_dns_guard.refresh)
 assert az_warp.base is az_base_update and callable(az_list_guard.refresh)
 import az_bot_components, az_mtproxyl
 assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
-import az_calls, az_calls_assets, az_calls_linux
+import az_calls, az_calls_assets, az_calls_delivery, az_calls_linux
+assert az_calls.delivery is az_calls_delivery and callable(az_calls_delivery.download)
 assert az_calls.linux is az_bot_components.az_calls_linux is az_calls_linux
 assert callable(az_calls.console) and callable(az_calls_assets.stage)
 import az_mt_users
@@ -139,16 +214,47 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             self.assertEqual("python3-segno" in output, not available)
             self.assertEqual("warning" in output, bool(result))
 
+    def test_gateway_upgrade_and_exact_legacy_match(self):
+        template = (ROOT / "bot/awg-bot.service").read_text()
+        deployed = self.deploy()
+        unit = deployed[self.units / "awg-bot.service"].decode().replace(str(self.dest), "/opt/antizapret-awg")
+        stripped = unit.replace("UnsetEnvironment=AWG_BOT_TOKEN\n", "")
+        self.assertFalse(runtime.matches(template, stripped))
+        stripped = stripped.replace("Environment=AZ_HUB_TELEGRAM_TRANSPORT=unix\n", "")
+        old = stripped.replace(" az-hub-telegram.socket\n", "\n").replace(
+            "RestrictAddressFamilies=AF_UNIX\n", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n")
+        self.assertTrue(runtime.matches(template, old))
+        path = self.units / runtime.TRANSPORT
+        path.write_bytes(deployed[path])
+        self.assertEqual(self.deploy()[path], deployed[path])
+        path.write_bytes(deployed[path] + b"User=root\n")
+        with self.assertRaises(ValueError):
+            self.deploy()
+
     def test_sandbox_and_rollback_inventory(self):
         deployed = self.deploy()
         self.assertIn(self.dest / "az_bot_clients.py", deployed)
         self.assertIn(self.dest / "az_bot_files.py", deployed)
-        for script in ("az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py", "az_bot_hwid.py"):
+        for script in ("az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py", "az_bot_hwid.py",
+                       "az_console_requests.py"):
             self.assertIn(self.dest / script, deployed)
         for script in ("quick_keyboard.py", "client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_guide.py", "client_hwid.py", "mt_card.py"):
             self.assertIn(self.dest / "bot" / script, {path for path, _, _ in self.edits})
         self.assertIn(self.dest / "bot/client_portal.py", {path for path, _, _ in self.edits})
         unit = deployed[self.units / "awg-bot.service"].decode()
+        self.assertIn("UnsetEnvironment=AWG_BOT_TOKEN", unit.splitlines())
+        self.assertIn("Environment=AZ_HUB_TELEGRAM_TRANSPORT=unix", unit.splitlines())
+        self.assertIn("RestrictAddressFamilies=AF_UNIX", unit.splitlines())
+        gateway = deployed[self.units / runtime.TRANSPORT].decode()
+        self.assertIn("DynamicUser=yes", gateway)
+        self.assertIn("LoadCredential=bot.env:" + str(self.dest / "bot.env"), gateway)
+        self.assertNotIn("EnvironmentFile=", gateway)
+        self.assertIn("PartOf=awg-bot.service", gateway)
+        self.assertIn("CapabilityBoundingSet=\n", gateway)
+        self.assertIn("-/run/az-hub-bot-ipc", gateway)
+        self.assertIn("-/var/lib/az-hub-bot", gateway)
+        self.assertEqual([x for x in unit.splitlines() if x.startswith("BindReadOnlyPaths=")],
+                         [x for x in gateway.splitlines() if x.startswith("BindReadOnlyPaths=")])
         template = (ROOT / "bot/awg-bot.service").read_text()
         self.assertTrue(runtime.matches(template, unit.replace(str(self.dest), "/opt/antizapret-awg")))
         isolated = "InaccessiblePaths=-/opt/mtproxyl\n"
@@ -182,7 +288,11 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             self.assertIn(Path("bot/mt_card.py"), frontend)
             self.assertIn(Path("bot/quick_keyboard.py"), frontend)
             self.assertIn(Path("bot/client_connections.py"), frontend)
-            for name in ("az_connections.py", "az_guide.py", "az_console_connections.py"):
+            for name in ("bot_workers.py", "client_workflow.py", "client_confirm.py"):
+                self.assertIn(self.dest / "bot" / name, targets)
+                self.assertIn(Path("bot") / name, frontend)
+            for name in ("az_connections.py", "az_guide.py", "az_console_connections.py", "az_console_common.py",
+                         "az_access_network.py", "az_access_units.py", "az_share_files.py", "az_share_policy.py"):
                 self.assertIn(self.dest / name, targets)
                 self.assertNotIn(name, {path.name for path in frontend})
             for name in ("az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
@@ -213,6 +323,10 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
             self.assertIn("SocketGroup=az-hub-bot", body)
             self.assertIn("SocketMode=0660", body)
             self.assertIn("StopWhenUnneeded=yes", body)
+            if name == "az-hub-telegram.socket":
+                self.assertIn("Accept=no", body.splitlines())
+                self.assertIn("SocketUser=root", body.splitlines())
+                continue
             service = deployed[self.units / name.replace(".socket", "@.service")].decode()
             self.assertNotIn("isolated-lab", service)
             for item in ("Accept=yes", "SocketUser=root", "SocketMode=0660"):

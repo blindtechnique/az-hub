@@ -156,11 +156,17 @@ def confirmed(
         if name not in az_audit.LABELS:
             name = namespace if namespace in az_audit.LABELS else "settings"
         target = request.get("target") if namespace == "admin-roles" else request.get("key")
-        with az_audit.action(root, actor, name, target, value=request.get("arg")):
+        if namespace.startswith("rq-"):
+            target = None  # The request ID is not a registry key.
+        with az_audit.action(root, actor, name, target, value=request.get("arg")) as event:
             authorize()
             applied = handler(root, request, choice["confirm"], authorize, directory)
             if not isinstance(applied, dict):
                 raise ValueError
+            if namespace.startswith("rq-"):
+                event.bind(applied.get("card"))
+            elif name in ("profile-new", "template-new", "profile-delete"):
+                event.bind(applied.get("id"))
             return applied
 
 

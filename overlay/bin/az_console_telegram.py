@@ -274,10 +274,13 @@ def menu(root, tasks):
         hint = "Выберите получателя уведомлений и архивов."
         if service_state() != "active":
             hint = "Бот остановлен. Отправка возобновится после его запуска."
-        pos = ui.choose("Telegram", rows + [VERBS["add"]], hint, default=pos)
+        pos = ui.choose("Telegram", rows + [VERBS["add"], "Журнал действий"], hint, default=pos)
         if not pos:
             return
-        if pos <= len(ids):
+        if pos == len(ids) + 2:
+            import az_console_card
+            az_console_card.audit_menu(root)
+        elif pos <= len(ids):
             uid = list(ids)[pos - 1]
             account(root, tasks, uid, ids[uid], known[uid])
         else:

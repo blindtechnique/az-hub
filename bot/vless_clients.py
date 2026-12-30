@@ -152,11 +152,11 @@ async def vl_parent(name, read_cards):
         return None
 
 
-async def profile_navigation(c, state, data, op, name, target, profile_apps):
+async def profile_navigation(c, state, data, op, name, target, profile_apps, can_remove=True):
     """Remember navigation only within this profile and Telegram message."""
     message = getattr(c.message, "message_id", None)
     if target:
-        route = dict(message=message, name=name, target=target, central=profile_apps)
+        route = dict(message=message, name=name, target=target, central=profile_apps, can_remove=can_remove)
         if re.fullmatch(r"hub:d?open:[a-f0-9]{20}:[a-f0-9]{20}(?::give)?", getattr(c, "data", "") or ""):
             route["reopen"] = c.data
     else:
@@ -300,25 +300,31 @@ class Clients:
                          "\n🟡 Доступ открыт частично" if partial else "\n🟢 Доступ открыт")
             lines.append("📅 До " + utc(info["expires"]) if info["expires"] else "📅 Без ограничения срока")
             rows = [] if vl_status(info, include_modes=False) else [[("📥 Скачать конфиг", "vl:download:" + name)]]
+            delivery_only = bool(target and target.endswith(":give"))
             if modern:
                 if "enabled_modes" in info:
                     lines.extend(("✅ " if mode in info["enabled_modes"] else "⏸ ") + label
                                  for mode, label in (("az","AntiZapret"), ("vpn","Полный VPN")))
-                if "page_policy" in info and not (profile and profile["central"]):
-                    rows.append([("Приложения и JSON", "vl:policy:" + name)])
-                rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
-                rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
+                if not delivery_only:
+                    if "page_policy" in info and info.get("enabled_modes") != [] and not (profile and profile["central"]):
+                        rows.append([("Приложения и JSON", "vl:policy:" + name)])
+                    rows.append([("⚙️ Настройки подключения", "vl:tls:" + name)])
+                    rows.append([("📅 Срок VLESS", "vl:renew:" + name), ("📊 Лимит", "vl:quota:" + name)])
                 if info.get("limit"):
                     used = info["up"] + info["down"]
                     lines.append(f"📦 Расход лимита · {volume(used)} из {volume(info['limit'])}")
-                    rows.append([("Обнулить расход лимита", "vl:reset-quota:" + name)])
+                    if not delivery_only:
+                        rows.append([("Обнулить расход лимита", "vl:reset-quota:" + name)])
                 else:
                     lines.append("📦 Без лимита трафика")
             if not target:
                 page = sorted(users, key=str.casefold).index(name) // CLIENTS_PER_PAGE
                 target = f"vl:page:{page}" if page else "vl:menu"
-            rows.extend([[("Заменить все ссылки подписок", "vl:rotate:" + name)],
-                         [("Удалить", "vl:delete:" + name)], back(target)])
+            if not delivery_only:
+                rows.append([("Заменить все ссылки подписок", "vl:rotate:" + name)])
+                if (profile or {}).get("can_remove", True) and not target.startswith("hub:phone:"):
+                    rows.append([("Удалить", "vl:delete:" + name)])
+            rows.append(back(target))
             return await self.show(c, "\n".join(lines), kb(rows))
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
             if saved:

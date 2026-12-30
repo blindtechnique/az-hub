@@ -29,8 +29,9 @@ _claim = asyncio.Lock()
 
 
 def _rows(data: Payload, key: str, nonce: str, *, page: int | None = None,
-          planned: Step | None = None) -> tuple[str, list[list[Button]], list[Step]]:
+          planned: Step | None = None, parent: str = "card") -> tuple[str, list[list[Button]], list[Step]]:
     target = "hub:mtp:" + key
+    refresh = target if parent == "card" else target + ":" + parent
     steps: list[Step] = []
 
     def button(label: str, command: str, user: str = "", confirm: str = "") -> Button:
@@ -42,7 +43,7 @@ def _rows(data: Payload, key: str, nonce: str, *, page: int | None = None,
         if not re.fullmatch("[0-9a-f]{64}", planned[2]):
             raise ValueError("План недоступен. Обновите карточку.")
         text += "\n\nПодтверждение действует 2 минуты." + approval_hint(data.get("approval"))
-        return text, [[button("Подтвердить", *planned)], [("Отмена", target)]], steps
+        return text, [[button("Подтвердить", *planned)], [("Отмена", refresh)]], steps
 
     rows: list[list[Button]] = []
     actions = set(data["actions"])
@@ -65,7 +66,7 @@ def _rows(data: Payload, key: str, nonce: str, *, page: int | None = None,
             nav.append(button("Далее ▶️", "choose", str(page + 1)))
         if nav:
             rows.append(nav)
-        return text, [*rows, back(target)], steps
+        return text, [*rows, back(refresh)], steps
 
     binding = data.get("binding")
     if binding:
@@ -88,7 +89,7 @@ def _rows(data: Payload, key: str, nonce: str, *, page: int | None = None,
             rows.append([button("➕ Создать пользователя", "create")])
         if "bind" in actions and data["choices"]:
             rows.append([button("🔗 Привязать существующего", "choose", "0")])
-    rows.extend([[("🔄 Обновить", target)], back("hub:card:" + key)])
+    rows.extend([[("🔄 Обновить", refresh)], back(f"hub:{parent}:{key}")])
     return text, rows, steps
 
 
@@ -107,13 +108,13 @@ async def menu(c: Any, state: Any, key: str, arg: str, *, call: Handler, show: H
     if not re.fullmatch("[0-9a-f]{20}", key):
         raise ValueError("Откройте карточку заново.")
     target = "hub:mtp:" + key
-    refresh = kb([[("🔄 Обновить", target)], back("hub:card:" + key)])
+    parent = arg if arg in ("matrix", "extra") else "card"
     nonce = secrets.token_hex(12)
     # Bind every action to this screen, manager and card. Claim before worker I/O.
     step: Step | None = ("view", "", "")
     async with _claim:
         saved = await state.get_data()
-        if arg:
+        if arg and parent == "card":
             match = re.fullmatch(r"([0-9a-f]{24})\.([1-9][0-9]?)", arg)
             current = saved.get("mt_screen")
             if (not match or not current or current[:3] != (actor, key, match[1])
@@ -123,9 +124,13 @@ async def menu(c: Any, state: Any, key: str, arg: str, *, call: Handler, show: H
                 step = None
             else:
                 step = current[4][int(match[2]) - 1]
+                if len(current) > 5 and current[5] in ("matrix", "extra"):
+                    parent = current[5]
         if step:
             await state.clear()
             await state.update_data(mt_visit=nonce, mt_busy=(actor, key, arg))
+    retry = target if parent == "card" else target + ":" + parent
+    refresh = kb([[("🔄 Обновить", retry)], back(f"hub:{parent}:{key}")])
     if not step:
         return await show(c, _TITLE + "Кнопка устарела. Обновите статус.", refresh)
     command, user, confirm = step
@@ -170,11 +175,11 @@ async def menu(c: Any, state: Any, key: str, arg: str, *, call: Handler, show: H
             data = await request(command, user, confirm)
             if command != "view" and not confirm:
                 planned = command, user, data["confirm"]
-        text, rows, steps = _rows(data, key, nonce, page=page, planned=planned)
+        text, rows, steps = _rows(data, key, nonce, page=page, planned=planned, parent=parent)
         async with _claim:
             if not await active():
                 return
-            await state.update_data(mt_busy=None, mt_screen=(actor, key, nonce, time.monotonic() + 120, steps))
+            await state.update_data(mt_busy=None, mt_screen=(actor, key, nonce, time.monotonic() + 120, steps, parent))
     except (ValueError, KeyError, TypeError, OSError) as exc:
         notice = str(exc) if type(exc) is ValueError else "Не удалось получить ответ. Обновите статус."
         async with _claim:

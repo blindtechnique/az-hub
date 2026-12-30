@@ -1,7 +1,6 @@
 """Telegram editor for a card's protocol × mode permissions."""
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from html import escape
 import re
@@ -10,26 +9,15 @@ import time
 from typing import Any
 
 import bot_jobs
+from client_confirm import confirmation
 from bot_keyboard import back, kb
-from client_card import access_hold, can_add_profile
+from client_card import access_hold, can_add_profile, configurable_profiles
 from message_format import heading
 
 Payload = dict[str, Any]
 Handler = Callable[..., Awaitable[Any]]
 MODES = {"az": "AZ", "vpn": "VPN"}
 STALE = "Выбор устарел. Откройте подключения заново."
-_claim = asyncio.Lock()
-
-
-async def claim_confirmation(actor: int, state: Any, pending: tuple) -> None:
-    """Consume one user's preview before sending a write, including simultaneous taps."""
-    async with _claim:
-        current = await state.get_data()
-        draft = current.get("matrix", {})
-        if (current.get("hub_pending") != pending or draft.get("actor") != actor
-                or draft.get("key") != pending[3] or draft.get("until", 0) <= time.monotonic()):
-            raise ValueError("Подтверждение устарело. Откройте подключения заново.")
-        await state.clear()
 
 
 def _values(rows: list[Payload]) -> dict[str, bool | None]:
@@ -80,7 +68,7 @@ def _review(card: Payload, plan: Payload, changes: list[str]) -> str:
 
 
 async def menu(c: Any, state: Any, key: str, arg: str, card: Payload, draft: Payload | None,
-               *, call: Handler, show: Handler, add: Handler, saved: bool = False) -> Any:
+               *, call: Handler, show: Handler, add: Handler, saved: bool = False, mtproxyl: bool = False) -> Any:
     """Keep edits in this admin's FSM until the limits worker previews and confirms them."""
     if not bot_jobs.current_visit():
         return
@@ -89,7 +77,8 @@ async def menu(c: Any, state: Any, key: str, arg: str, card: Payload, draft: Pay
     revision = spec.get("revision", "")
     if card["id"] != key or not re.fullmatch("[0-9a-f]{24}", revision):
         raise ValueError(STALE)
-    if not spec.get("rows"):
+    apps = bool(configurable_profiles(card) or card.get("router_capable"))
+    if not spec.get("rows") and not (card["profiles"] and (apps or mtproxyl)):
         await state.clear()
         return await show(c, "Нет подключений. Проверьте устройства клиента.", kb([
             [("📱 Устройства", "hub:devices:" + key)], back("hub:card:" + key)]))
@@ -128,12 +117,8 @@ async def menu(c: Any, state: Any, key: str, arg: str, card: Payload, draft: Pay
         if not bot_jobs.current_visit():
             return
         text = _review(card, plan, changes)
-        nonce = secrets.token_hex(8)
-        until = time.monotonic() + 120
-        pending["until"] = until
-        await state.clear()
-        await state.update_data(matrix=pending, hub_pending=(nonce, until, "access", key, value, plan["confirm"]))
-        return await show(c, text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)],
+        apply = await confirmation(state, "access", key, value, plan["confirm"], reset=True, matrix=pending)
+        return await show(c, text, kb([[("Подтвердить в течение 2 минут", apply)],
                                       back(target + "resume")]))
 
     missing = "➕ Добавить профиль" if can_add else "— Нет профиля"
@@ -179,6 +164,11 @@ async def menu(c: Any, state: Any, key: str, arg: str, card: Payload, draft: Pay
     else:
         if can_add:
             rows.append([("➕ Добавить протокол", "hub:new:" + key + ":matrix")])
+        if apps:
+            label = "Приложения и файлы" if not card.get("router_capable") else "Приложения, файлы и роутер"
+            rows.append([("📱 " + label, "hub:apps:" + key + ":card")])
+        if mtproxyl:
+            rows.append([("✈️ Прокси Telegram", "hub:mtp:" + key + ":matrix")])
         rows.append(back("hub:card:" + key))
     await state.clear()
     await state.update_data(matrix=pending)

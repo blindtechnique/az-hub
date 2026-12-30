@@ -42,7 +42,7 @@ node tests/test_connection_page.mjs
 node tests/demo_pages.cjs
 ```
 
-Для замены трёх снимков выполните `node tests/demo_pages.cjs --screenshots`. Сверьте карточку и меню с `bot/quick_keyboard.py`, `bot/client_card.py`, `bot/client_limits.py`, `bot/client_portal.py`, `bot/request_review.py`, `overlay/bin/az_console_maintenance.py`, `overlay/bin/az_console_components.py`, `overlay/bin/az_console.py` и `overlay/bin/az_console_card.py`. Бот и консоль показывают отдельные сценарии. Изменения в них не создают реальных пользователей, ссылок или конфигураций.
+Для замены трёх снимков выполните `node tests/demo_pages.cjs --screenshots`. Сверьте карточку и меню с `bot/quick_keyboard.py`, `bot/client_card.py`, `bot/client_workflow.py`, `bot/client_limits.py`, `bot/client_portal.py`, `bot/request_review.py`, `overlay/bin/az_console_maintenance.py`, `overlay/bin/az_console_components.py`, `overlay/bin/az_console.py`, `overlay/bin/az_console_common.py` и `overlay/bin/az_console_card.py`. Бот и консоль показывают отдельные сценарии. Изменения в них не создают реальных пользователей, ссылок или конфигураций.
 
 Общий пример AntiZapret хранится в `docs/assets/demo-base.js`. При копировании демо оставляйте каталог `assets` рядом с HTML. Для каждого интерфейса проверьте два варианта. По умолчанию базу установил AZ Hub. Параметр `?base=adopt` открывает [бота](demo.html?base=adopt) или [консоль](console.html?base=adopt) с принятой базой. Сверьте целевую ревизию и состав обновления с `overlay/bin/az_base_update.py`.
 
@@ -111,7 +111,9 @@ ruff check --select F401,F821,F811,F601,F602,F631,F632,F704,F706,E9,B023,S110,S1
 - `--support` проверяет типы обработчиков и порог 75% для каждого из семи вспомогательных модулей, включая чтение реестра, журнал, подтверждения и окружения бота.
 - `--contracts` проверяет типы модулей реестра, статистики и VLESS. Для семи файлов из списка `CONTRACTS` отдельно проверяется покрытие от 75% на файл. Без параметров выполняются все группы.
 
-Тест `tests/test_dialog_storage.py` требует настоящего aiogram из окружения бота. Для него не нужны токен и подключение к Telegram. Чтобы проверить порог 75% для `bot/dialog_storage.py`, подготовьте [комплект зависимостей бота](#проверка-окружения-бота) и запустите `/usr/bin/python3 tests/runtime122.py --coverage`. В этом сценарии выполняются также `reader_dispatch.py` и `portal_dispatch.py`.
+Тест `tests/test_dialog_storage.py` требует настоящего aiogram из окружения бота. Для него не нужны токен и подключение к Telegram. Чтобы проверить порог 75% для `bot/dialog_storage.py`, подготовьте [комплект зависимостей бота](#проверка-окружения-бота) и запустите `/usr/bin/python3 tests/runtime122.py --coverage`. В этом сценарии `test_telegram_transport.py` подключает aiogram через Unix-сокет к локальному имитатору Telegram. Проверяются команды, получение обновлений, ответ на кнопку во время ожидания, отправка и загрузка файлов и обработка ошибок. Также выполняются `reader_dispatch.py`, `portal_dispatch.py`, `support_dispatch.py` и `keyboard_dispatch.py`.
+
+Для проверки [подписи выпусков и SBOM](../RELEASE.md#подпись-и-состав-выпуска) используйте `python3 -B tests/test_signed_release.py` на Linux с Git и OpenSSL. Тест создаёт временный репозиторий и одноразовый ключ. Ему не нужен доступ к ключу выпуска и GitHub.
 
 ### Проверка доступа без Telegram
 

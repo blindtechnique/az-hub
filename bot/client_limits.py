@@ -1,9 +1,9 @@
 """Access term, suspension and shared traffic quota for a client card."""
 import html
 import re
-import secrets
 import time
 
+from client_confirm import confirmation
 from bot_keyboard import back, kb
 from message_format import heading
 from client_card import access_reason, access_text, budget_text, card_access, deletion_date, hub_profile, speed_text
@@ -112,11 +112,11 @@ async def plan(op, key, value, state, call, *, name=None):
         text = mode_summary(result, name, value)
     else:
         text = budget_summary(result, value) if op == "budget" else access_summary(result)
-    nonce = secrets.token_hex(8)
-    await state.clear()
-    await state.update_data(hub_pending=(nonce, time.monotonic() + 120, op, key, value, result["confirm"]))
-    return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)],
-                     back(f"hub:{'modes' if name is not None else op}:{key}")])
+    apply = await confirmation(state, op, key, value, result["confirm"], reset=True)
+    parent = "modes" if name is not None else op
+    if op == "access" and value in ("pause", "resume"):
+        parent = "card"
+    return text, kb([[("Подтвердить в течение 2 минут", apply)], back(f"hub:{parent}:{key}")])
 
 
 async def typed_value(text, data, state, call):
@@ -134,12 +134,13 @@ async def typed_value(text, data, state, call):
 
 
 async def menu(op, key, arg, card, *, state, input_state, call):
+    parent = ("hub:limits:" if card.get("connections") else "hub:card:") + key
     if op == "speed":
         if card.get("speed_unavailable"):
             return (heading("🚦", "Скорость", card["name"][:120]) + "\n\n"
                     + html.escape(card["speed_unavailable"])
                     + "\n\nДля общего лимита нужны все протоколы клиента.",
-                    kb([[("🔄 Проверить снова", "hub:speed:"+key)], back("hub:card:"+key)]))
+                    kb([[("🔄 Проверить снова", "hub:speed:"+key)], back(parent)]))
         if not card.get("speed"):
             raise ValueError("Ограничитель скорости недоступен. Откройте карточку заново.")
         prefix = f"hub:speed:{key}:"
@@ -159,7 +160,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
             body += "\nСейчас действует ограничение по квоте. Здесь меняется обычная скорость."
         if normal["down"] or normal["up"]:
             rows.append([("Без ограничений", prefix+"0")])
-        return body, kb(rows + [back("hub:card:"+key)])
+        return body, kb(rows + [back(parent)])
     if op == "modes":
         if not arg:
             return mode_menu(card)
@@ -193,7 +194,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
             return question + " Например, 12,5.", kb([back(f"hub:budget:{key}")])
         if arg:
             return await plan(op, key, arg, state, call)
-        body = (heading("📦", "Квота", card["name"][:120]) + "\n\n" + budget_text(quota)
+        body = (heading("📦", "Лимит трафика", card["name"][:120]) + "\n\n" + budget_text(quota, card.get("quota_checked"))
                 +"\n\nОдна квота на все устройства и протоколы. Считаются оба направления через сервер. "
                  "Первый отсчёт начинается при включении. Продление и смена лимита сохраняют расход. "
                  "При отключённом лимите счётчик квоты стоит. Возможен перерасход между опросами.")
@@ -206,7 +207,7 @@ async def menu(op, key, arg, card, *, state, input_state, call):
             rows.extend([[("Пополнить", prefix + "add")], [("Без лимита", prefix + "0")]])
         if quota.get("used") or quota.get("limit"):
             rows.append([("Обнулить расход квоты", prefix + "reset")])
-        return body, kb(rows + [back("hub:card:" + key)])
+        return body, kb(rows + [back(parent)])
 
     if arg.startswith(("matrix:", "mode-")):
         raise ValueError("Откройте подключения заново.")
@@ -238,4 +239,5 @@ async def menu(op, key, arg, card, *, state, input_state, call):
         extra.append([("Сохранить после истечения",prefix+"retain")])
     return body, kb(extra + [[("+"+n+" дн.", prefix+n) for n in ("7","30","90")],
                                    [("Другой срок или дата", prefix+"custom")],
-                                   [("Убрать общий срок", prefix+"unlimited")], [toggle], back("hub:card:"+key)])
+                                   [("Убрать общий срок", prefix+"unlimited")],
+                                   *([] if card.get("connections") else [[toggle]]), back(parent)])

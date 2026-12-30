@@ -7,7 +7,7 @@ from bot_keyboard import back, kb, match_button
 
 
 CLIENTS_PER_PAGE = 10
-_FIRST = (0, "")
+_FIRST = (0, "", False)
 _positions = OrderedDict()
 
 
@@ -40,7 +40,7 @@ def remember(message, cursor, *, prompt=False):
         _positions.popitem(last=False)
 
 
-def hub_list(data, page=0, query="", parent="", *, message=None):
+def hub_list(data, page=0, query="", parent="", *, message=None, online=False):
     items = data["clients"]
     current = next((item for item in items if item["id"] == parent), None)
     if parent and not current:
@@ -51,10 +51,15 @@ def hub_list(data, page=0, query="", parent="", *, message=None):
     if query:
         items = [item for item in items if query.casefold() in
                  (item["name"] + " " + item["description"]).casefold()]
+    if online and not parent:
+        items = [item for item in items if item.get("online") is True]
     pages = max(1, (len(items)+CLIENTS_PER_PAGE-1)//CLIENTS_PER_PAGE)
     page = max(0, min(page, pages-1))
     prefix = "hub:pick:" + parent + ":" if parent else "hub:page:"
     rows = [] if parent else [[("➕ Создать", "hub:new"), ("🔍 Найти", "hub:search")]]
+    if not parent:
+        label = "☑ Только онлайн" if online else "☐ Только онлайн"
+        rows.append([(label, "hub:page:" + ("all" if online else "online"))])
     counts = {}
     numbers = {}
     for item in data["clients"]:
@@ -73,18 +78,20 @@ def hub_list(data, page=0, query="", parent="", *, message=None):
         rows.append([("⬅️", prefix + str((page-1) % pages)), (f"{page+1}/{pages}", prefix + str(page)),
                      ("➡️", prefix + str((page+1) % pages))])
     if query:
-        rows.append([("Все клиенты", "clients:menu")])
+        rows.append([("Сбросить поиск", "hub:page:clear")])
     rows.append(back("hub:card:" + parent if parent else "menu:main"))
     text = ("Выберите карточку для объединения с <b>" + html.escape(current["name"][:100]) + "</b>."
             "\nСовпадения по имени показаны первыми. Дальше можно проверить состав." if parent else
             f'👥 <b>Клиенты</b> · {len(items)}' + ("\nРезультаты поиска" if query else ""))
+    if online and not parent:
+        text += " · онлайн"
     if not items:
-        text += "\nНет подходящих записей."
+        text += "\nНет клиентов с подтверждённой активностью." if online else "\nНет подходящих записей."
     if data["issues"]:
         text += "\n⚠️ Часть записей требует проверки. Подробности в CLI."
     markup = kb(rows)
     if message is not None and not parent:
-        remember(message, (page, query))
+        remember(message, (page, query, online))
     return text, markup
 
 
@@ -95,12 +102,16 @@ async def menu(op, key, arg, *, message, state, input_state, call):
         return "Введите часть имени или описания.", kb([back("clients:list")])
     if op == "pick":
         return hub_list(await call("list"), int(arg), parent=key)
-    page, query = position(message) if key else _FIRST
-    if key and key != "back":
+    page, query, online = position(message) if key else _FIRST
+    if key in ("online", "all"):
+        page, online = 0, key == "online"
+    elif key == "clear":
+        page, query = 0, ""
+    elif key and key != "back":
         page = int(key)
-    return hub_list(await call("list"), page, query, message=message)
+    return hub_list(await call("list"), page, query, message=message, online=online)
 
 
-async def search(query, state, call):
+async def search(query, state, call, *, online=False):
     await state.clear()
-    return hub_list(await call("list"), query=query)
+    return hub_list(await call("list"), query=query, online=online)

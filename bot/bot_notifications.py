@@ -146,11 +146,11 @@ async def menu(c, data, *, owner, private_admin, show, show_card, state, input_s
                 button("quota", settings), button("hwid", settings)]
         if mine:
             rows += [button(k, settings) for k in AUDIT]
-            rows.append([("🖥 Сервер", "notify:server"), ("📊 Отчёты", "schedule:report")])
+            rows.append([("🖥 Сервер", "notify:server")])
         body = message_format.heading("🔔", "Уведомления") + "\n\n🔔 Включено   🔕 Выключено\nНастройки действуют только для вас."
         if mine:
             body += "\nСоздание и удаление — только действия других администраторов."
-        return await show(c, body, kb(rows+[back()]))
+        return await show(c, body, kb(rows+[back("menu:settings")]))
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
         return await show(c, "Не удалось открыть уведомления. Повторите позже.", kb([back()]))
 

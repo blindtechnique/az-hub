@@ -74,7 +74,7 @@ def preflight(root: Path, name: str, data: Data) -> tuple[Data, dict[str, str], 
 
 
 def issue(root: Path, name: str, svc: str, duration: str, preset: str, *,
-          mobile: bool = False, policy: str = "") -> str | None:
+          mobile: bool = False, policy: str = "", mode: str = "az") -> str | None:
     if root != Path("/"):
         raise ValueError("Выпуск доступен только на установленной системе")
     if svc in STOCK:
@@ -86,6 +86,8 @@ def issue(root: Path, name: str, svc: str, duration: str, preset: str, *,
         cmd = ["az-vless", "add", name, "--days", duration]
         if policy:
             cmd.extend(["--initial-page-policy", policy])
+        if mode != "az":
+            cmd.extend(["--initial-mode", mode])
     else:
         cmd = ["awg-client", "add", name, svc]
         if duration and duration != "0":
@@ -240,7 +242,8 @@ def create(root: Path, arg: str, digest: str, authorize: Permit | None) -> Any:
                 authorize()
                 receipt = issue(root, name, svc, {"ovpn": "3650", "vless": "0"}.get(svc, ""), "default",
                                 mobile=proto.startswith("awg") and spec["mobile"],
-                                policy=vless_policy(spec) if svc == "vless" else "")
+                                policy=vless_policy(spec) if svc == "vless" else "",
+                                mode=spec["modes"][proto])
                 rows = fresh(hub.inspect(root), hub.load(path), name, svc)
                 check(prior.isdisjoint(refs(rows)) and (svc in STOCK or receipt == rows[0]["ref"]))
                 receipts[svc] = refs(rows)

@@ -2,9 +2,13 @@
 import asyncio
 import ipaddress
 from copy import deepcopy
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -15,6 +19,7 @@ import az_bot_components as worker
 import az_bot_settings as settings
 import az_calls as calls
 import az_calls_assets as assets
+import az_calls_delivery as delivery
 import az_calls_linux as linux
 import az_console as ui
 import az_console_components as cli
@@ -179,6 +184,52 @@ class Calls(unittest.TestCase):
         self.service.assert_not_called()
         self.assertEqual(unit.read_text(), "later edit")
 
+    def test_fallback_detach_and_undo_preserve_openvpn_and_changed_xray(self):
+        self.toggle("on")
+        self.before["driver"] = "new-kernel"
+        self.assertIn("другой драйвер", self.bot()["text"])
+        for d in self.before["live_dco"]:
+            self.rows[d].update(retain_dco="new-kernel", reason="штатный DCO")
+        self.rows["vless"].update(retain_core=True, reason="другая сборка")
+        self.assertIn("Нужна проверка", self.bot()["text"])
+        preview = calls.preview(self.root, "off")
+        self.assertFalse(preview["driver"])
+        self.assertIn("без перезапуска OpenVPN", preview["text"])
+        self.assertNotIn("Перезапуск общего Xray", preview["text"])
+        self.driver.reset_mock()
+        self.service.reset_mock()
+        with patch.object(linux, "driver", return_value="new-kernel"), patch.object(linux, "native_dco", return_value=True):
+            self.health.side_effect = [RuntimeError(), None, None]
+            with self.assertRaisesRegex(calls.Refused, "Прежнее состояние восстановлено"):
+                self.toggle("off")
+            self.assertTrue((self.root / calls.STATE).exists())
+            self.assertFalse((self.root / calls.PENDING).exists())
+            self.toggle("off")
+        self.arm.assert_called_with(self.root, False)
+        self.driver.assert_not_called()
+        self.assertNotIn("openvpn-server@", str(self.service.call_args_list))
+        self.assertNotIn("az-vless", str(self.service.call_args_list))
+        self.assertFalse((self.root / calls.STATE).exists())
+
+    def test_kernel_checks_cannot_authorize_swap_or_retention_of_external_driver(self):
+        with patch.object(os, "uname", return_value=Mock(release=linux.KERNEL)), \
+                patch.object(linux, "sha", return_value="other-image") as image, \
+                patch.object(Path, "read_text", side_effect=["0", "Y"]):
+            self.assertIn("образ ядра", linux.compatibility_issue())
+            image.return_value = linux.IMAGE
+            self.assertIn("подписанные", linux.compatibility_issue())
+            self.assertFalse(linux.native_dco("external"))
+        with patch.object(os, "uname", return_value=Mock(release="new-kernel")), \
+                patch.object(Path, "exists", return_value=False), \
+                patch.object(Path, "read_text", return_value="OE") as taint, \
+                patch.object(linux, "run", return_value="Y") as run:
+            self.assertFalse(linux.native_dco("external"))
+            self.assertFalse(linux.native_dco(next(iter(linux.MODULES.values()))))
+            taint.return_value = ""
+            self.assertTrue(linux.native_dco("new-native"))
+            run.return_value = ""
+            self.assertFalse(linux.native_dco("new-external"))
+
     def test_failed_activation_and_failed_disable_restore_previous_state(self):
         for mode in ("on", "off"):
             with self.subTest(mode=mode):
@@ -224,7 +275,7 @@ class Calls(unittest.TestCase):
             choose.assert_not_called()
         self.toggle("off")
         self.before["pack"] = "отсутствует"
-        self.assertEqual(self.bot()["mode"], "")
+        self.assertEqual(self.bot()["mode"], "prepare")
         with self.assertRaises(calls.Refused):
             self.toggle("on")
 
@@ -261,6 +312,142 @@ class Calls(unittest.TestCase):
                     self.assertEqual("CAP_SYS_MODULE" in " ".join(run.call_args.args[0]), has_driver)
                     with self.assertRaises(ValueError):
                         worker._calls_job(b"wrong", 42, dict(request, mode="off"))
+            ticket["request"]["mode"] = "prepare"
+            ticket["confirm"] = {"driver": False}
+            with patch.object(worker.az_mtproxyl, "_read", return_value=json.dumps(ticket).encode()):
+                worker._calls_job(b"prepare", 42, dict(request, mode="prepare"))
+            job = " ".join(run.call_args.args[0])
+            self.assertIn("ReadWritePaths=/opt/az-hub-whatsapp", job)
+            self.assertIn("IPAddressDeny=any", job)
+            self.assertNotIn("CAP_", job)
+            self.assertNotIn("ReadWritePaths=/etc", job)
+
+    def package(self):
+        source = [(name, name.encode()) for name in sorted(delivery.manifest())]
+        for hashes, prefix in ((assets.HASHES, ""), (assets.UDP21_HASHES, "udp21/")):
+            p = patch.dict(hashes, {name: hashlib.sha256((prefix + name).encode()).hexdigest() for name in hashes})
+            self.addCleanup(p.stop)
+            p.start()
+        self.before["pack"] = "отсутствует"
+        self.probe.side_effect = lambda *a: dict(self.before, pack="готов") if (self.root / assets.PACK).is_dir() else self.before
+        return source
+
+    def archive(self, source):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:xz", format=tarfile.USTAR_FORMAT, preset=0) as tar:
+            for name, body in source:
+                item = tarfile.TarInfo(name)
+                if body is None:
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = "wg"
+                    body = b""
+                item.size = len(body)
+                tar.addfile(item, io.BytesIO(body))
+        raw = data.getvalue()
+        for attr, value in (("SIZE", len(raw)), ("SHA256", hashlib.sha256(raw).hexdigest())):
+            p = patch.object(delivery, attr, value)
+            self.addCleanup(p.stop)
+            p.start()
+        return raw
+
+    def test_delivery_bot_and_cli_require_separate_activation(self):
+        payload = self.archive(self.package())
+        with patch.object(delivery, "download", side_effect=lambda out: out.write(payload)) as fetch:
+            self.assertEqual(self.bot()["mode"], "prepare")
+            with self.assertRaises(PermissionError):
+                self.bot("prepare", actor=43)
+            for bad in (dict(url="https://invalid"), dict(path="/opt"), dict(digest="0"*64), dict(op="mt_selfmask")):
+                req = dict(actor=42, mode="prepare", confirm="", op="whatsapp")
+                with self.assertRaises(ValueError):
+                    worker.decode(json.dumps(dict(req, **bad)).encode())
+            az_approval.configure(self.root, "components:on")
+            offer = self.bot("prepare")
+            self.assertIn("SHA-256", offer["text"])
+            with self.assertRaises(PermissionError):
+                self.bot("prepare", offer["confirm"])
+            fetch.assert_not_called()
+            with patch("builtins.input", return_value=offer["approval"]):
+                az_approval.cli(self.root, offer["approval"])
+            self.assertIn("установлен", self.bot("prepare", offer["confirm"])["text"])
+            for mode in ("prepare", "on"):
+                with self.assertRaises((PermissionError, ValueError, OSError)):
+                    self.bot(mode, offer["confirm"])
+            self.assertEqual(delivery.inventory(self.root), [])
+            self.assertEqual(self.bot()["mode"], "on")
+            with patch.object(ui, "choose", return_value=0):
+                calls.console(self.root)
+            fetch.assert_called_once()
+            self.service.assert_not_called()
+            self.driver.assert_not_called()
+            self.arm.assert_not_called()
+            self.assertIsNone(calls.read(self.root, calls.STATE))
+            self.toggle("on")
+            with self.assertRaises(calls.Refused):
+                self.toggle("prepare")
+            self.toggle("off")
+
+    def test_first_download_then_cancel_keeps_dco_and_profiles(self):
+        payload = self.archive(self.package())
+        with patch.object(delivery, "download", side_effect=lambda out: out.write(payload)) as fetch, \
+                patch.object(ui, "choose", side_effect=[0, 1, 1]) as choose, \
+                patch.object(ui, "approve", side_effect=[True, False]) as approve:
+            calls.console(self.root, first=True)
+            fetch.assert_not_called()
+            calls.console(self.root, first=True)
+            fetch.assert_called_once()
+            self.assertEqual(choose.call_args_list[1].args[1], ["Скачать пакет"])
+            self.assertIn("DCO", str(approve.call_args))
+            self.assertEqual(delivery.inventory(self.root), [])
+            self.assertFalse((self.root / calls.STATE).exists())
+            self.service.assert_not_called()
+            self.driver.assert_not_called()
+
+    def test_failed_or_changed_delivery_never_touches_installed_files(self):
+        source = self.package()
+        payload = self.archive(source)
+        with patch.object(delivery, "download", side_effect=subprocess.TimeoutExpired("curl", 15)), \
+                self.assertRaisesRegex(calls.Refused, "GitHub"):
+            self.toggle("prepare")
+        for bad in (payload[:-1], payload + b"x", b"!" + payload[1:]):
+            with patch.object(delivery, "download", side_effect=lambda out, b=bad: out.write(b)), \
+                    self.assertRaises(calls.Refused):
+                self.toggle("prepare")
+        for items in (source[1:], source + [source[0]], source + [("../outside", b"x")],
+                      [(source[0][0], None)] + source[1:], [(source[0][0], b"changed")] + source[1:]):
+            bad = self.archive(items)
+            with patch.object(delivery, "download", side_effect=lambda out, b=bad: out.write(b)), \
+                    self.assertRaises(calls.Refused):
+                self.toggle("prepare")
+        self.assertFalse((self.root / assets.PACK).parent.exists())
+        self.driver.assert_not_called()
+        self.service.assert_not_called()
+
+    def test_delivery_checks_role_and_destination_again_after_download(self):
+        payload = self.archive(self.package())
+        offer = self.bot("prepare", actor=44)
+
+        def revoke(out):
+            out.write(payload)
+            (self.base / ".bot-superadmins.json").write_text('{"owner":42,"ids":[]}')
+
+        with patch.object(delivery, "download", side_effect=revoke), self.assertRaises(PermissionError):
+            self.bot("prepare", offer["confirm"], actor=44)
+        self.assertFalse((self.root / assets.PACK).exists())
+        base = self.root / assets.PACK
+
+        def collision(out):
+            out.write(payload)
+            base.mkdir(parents=True)
+            (base / "wg").write_bytes(b"foreign")
+
+        with patch.object(delivery, "download", side_effect=collision), self.assertRaisesRegex(calls.Refused, "внешняя"):
+            self.toggle("prepare")
+        self.assertEqual((base / "wg").read_bytes(), b"foreign")
+        self.assertFalse((self.root / assets.UDP21_PACK).exists())
+        with patch.object(os, "uname", return_value=Mock(machine="aarch64")), self.assertRaisesRegex(calls.Refused, "x86"):
+            self.bot("prepare")
+        self.driver.assert_not_called()
+        self.service.assert_not_called()
 
     def test_simultaneous_dco_change_and_new_external_interface(self):
         with linux.manual_dco(self.root) as free:
@@ -292,6 +479,8 @@ class Calls(unittest.TestCase):
         self.driver.assert_not_called()
 
     def test_bot_keyboard_cancel_and_confirm_twice(self):
+        payload = self.archive(self.package())
+
         async def run():
             panel = fixture.bot.bot_components
             state, message, show, cache = AsyncMock(), AsyncMock(), AsyncMock(), {}
@@ -309,6 +498,13 @@ class Calls(unittest.TestCase):
                 return show.await_args.args[1]
 
             self.assertIn("Выключено", await press(""))
+            self.assertIn("отдельное подтверждение", await press(":prepare"))
+            nonce = cache["calls_pending"][1]
+            with patch.object(delivery, "download", side_effect=lambda out: out.write(payload)) as fetch:
+                self.assertIn("установлен", await press(":apply:" + nonce))
+                self.assertIn("устарело", await press(":apply:" + nonce))
+                fetch.assert_called_once()
+            self.arm.assert_not_called()
             self.assertIn("План действует", await press(":on"))
             nonce = cache["calls_pending"][1]
             await press("")
@@ -322,6 +518,20 @@ class Calls(unittest.TestCase):
 
 
 class Platform(unittest.TestCase):
+    def test_downloader_is_bounded_and_unprivileged(self):
+        with patch.object(subprocess, "run") as run, \
+                patch.object(delivery.az_release, "signed_digest", return_value=delivery.SHA256) as verify:
+            delivery.download(None)
+        self.assertEqual(verify.call_args.args[0], delivery.TAG)
+        argv = run.call_args.args[0]
+        self.assertIn("--property=DynamicUser=yes", argv)
+        self.assertIn("--property=CapabilityBoundingSet=", argv)
+        self.assertIn(f"--property=LimitFSIZE={delivery.SIZE}", argv)
+        self.assertEqual(argv[argv.index("--proto-redir") + 1], "=https")
+        self.assertEqual(argv[argv.index("--max-filesize") + 1], str(delivery.SIZE))
+        self.assertEqual(argv[-1], f"https://github.com/blindtechnique/az-hub/releases/download/{delivery.TAG}/{delivery.FILENAME}")
+        self.assertNotIn("latest", argv[-1])
+
     def test_list_refresh_waiting_for_restart_is_idle_only_without_processes(self):
         for active, sub, main, control, expected in (
                 ("activating", "auto-restart", 0, 0, False),
@@ -478,7 +688,8 @@ class Platform(unittest.TestCase):
     def test_first_offer_only_seeds_in_interactive_fresh_install(self):
         with patch.object(os, "geteuid", return_value=0), patch.object(calls, "console") as menu, \
                 patch.object(calls, "stage") as prepare, patch.object(Path, "is_file", return_value=True), \
-                patch.object(Path, "is_dir", return_value=True), patch.object(os.path, "lexists", return_value=False) as exists, \
+                patch.object(calls, "offline_pack", return_value=Path("/source/calls-linux-amd64")), \
+                patch.object(os.path, "lexists", return_value=False) as exists, \
                 patch.object(calls.sys.stdin, "isatty", return_value=False) as interactive:
             calls.main(["--first"])
             interactive.return_value = True
@@ -489,7 +700,7 @@ class Platform(unittest.TestCase):
             exists.return_value = False
             calls.main(["--first"])
             menu.assert_called_once_with(Path("/"), first=True)
-            prepare.assert_called_once()
+            prepare.assert_called_once_with(Path("/"), Path("/source/calls-linux-amd64"))
 
     def test_published_tls_backend_and_unsupported_reality(self):
         inbound = dict(protocol="vless", tag="clients-tls", streamSettings=dict(network="xhttp", security="none"))
@@ -583,6 +794,30 @@ class Platform(unittest.TestCase):
             self.assertEqual(vpn.read_bytes(), new["wg-vpn.py"])
             self.assertEqual((az.stat().st_ino, engine.stat().st_ino), (az_inode, engine_inode))
             assets.verify(installed)
+
+    def test_upgrade_calls_engines_only_from_pinned_older_build(self):
+        prior = {"wg": b"old", "wg-vpn": b"oldvpn", "amneziawg-go": b"oldawg"}
+        wanted = {name: data + b"2" for name, data in prior.items()}
+        def hashes(files):
+            return {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+        with tempfile.TemporaryDirectory() as work, patch.dict(assets.HASHES, hashes(wanted), clear=True), \
+                patch.dict(assets.PREVIOUS_ENGINES, hashes(prior), clear=True):
+            root = Path(work)
+            src, dst = root / "incoming", root / assets.PACK
+            src.mkdir()
+            dst.mkdir(parents=True)
+            for name in prior:
+                (src / name).write_bytes(wanted[name])
+                (dst / name).write_bytes(prior[name])
+            (dst / "amneziawg-go").write_bytes(b"edited")
+            with self.assertRaises(ValueError):
+                assets.stage(root, src)
+            self.assertEqual((dst / "wg").read_bytes(), prior["wg"])
+            (dst / "amneziawg-go").write_bytes(prior["amneziawg-go"])
+            assets.stage(root, src)
+            self.assertEqual(assets.verify(dst), [])
+            for name in wanted:
+                self.assertEqual((dst / name).stat().st_mode & 0o777, 0o755)
 
     def test_pack_integrity_and_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:

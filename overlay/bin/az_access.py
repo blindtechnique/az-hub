@@ -2,25 +2,31 @@
 import datetime as dt
 import fcntl
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
 import az_clients as registry
 import az_connections
+import az_access_network
+import az_access_units
+from az_access_network import (
+    MARK as MARK, TABLE as TABLE, ccd as ccd, disconnect, marker as marker, networks, owned,
+    peer_networks as peer_networks, single_address as single_address,
+)
+from az_access_units import (
+    UNIT, code_dropins as code_dropins, code_policy as code_policy, existing_policy as existing_policy,
+    timer_edits as timer_edits, timer_units as timer_units,
+)
 
 UTC = dt.timezone.utc
-UNIT = "az-hub-access"
-TABLE = "az_hub_access"
-MARK = "# AZ Hub temporary hold "
 EMPTY = dict(until=0, paused=False)
 
 
@@ -173,128 +179,16 @@ def ensure_timer(root):
     install_timer(root / "etc/systemd/system")
 
 
-def timer_units():
-    return {
-        "boot.service": """[Unit]
-Description=AZ Hub temporary WG speed guard
-DefaultDependencies=no
-After=local-fs.target nftables.service
-Before=network-pre.target az-hub-access.service
-Wants=network-pre.target
-ConditionPathExists=/opt/antizapret-awg/client-registry.json
-ConditionPathExists=/etc/systemd/system/timers.target.wants/az-hub-access.timer
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_clients.py speed-boot
-UMask=0077
-TimeoutStartSec=10
-[Install]
-WantedBy=multi-user.target
-""",
-        "service": """[Unit]
-Description=AZ Hub client access
-After=local-fs.target
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 -IB /opt/antizapret-awg/az_clients.py access-sync
-UMask=0077
-TimeoutStartSec=90
-""",
-        "timer": """[Unit]
-Description=AZ Hub client access checks
-[Timer]
-OnBootSec=2s
-OnUnitInactiveSec=10s
-AccuracySec=1s
-[Install]
-WantedBy=timers.target
-"""}
+def install_timer(directory: Path) -> None:
+    az_access_units.install_timer(directory, run)
 
 
-def code_policy(paths: bytes, *, boot: bool = False) -> bytes:
-    # The script manifest can change between releases. Detect local edits
-    # before replacing an older generated policy, including edits to the list.
-    digest = hashlib.sha256(paths).hexdigest().encode()
-    # Let the existing isolated helpers collect VLESS and OpenVPN counters.
-    # Direct namespace entry no longer works without CAP_SYS_ADMIN.
-    return (b"# Managed by AZ Hub access " + digest
-            + b"\n[Service]\nCapabilityBoundingSet=~CAP_SYS_ADMIN\n"
-            + b"Environment=AZ_HUB_RESTRICTED_WORKER=access\n" + paths + b"\n"
-            + (b"[Unit]\nConditionPathExists=\nConditionPathExists=/var/lib/az-hub/state/client-registry.json\n"
-               b"ConditionPathExists=/etc/systemd/system/timers.target.wants/az-hub-access.timer\n"
-               if boot else b""))
+def firewall(targets, command=run):
+    az_access_network.firewall(targets, command)
 
 
-def existing_policy(path: Path) -> bytes | None:
-    if not path.is_symlink():
-        if not path.exists():
-            return None
-        if path.is_file():
-            data = path.read_bytes()
-            lines = data.splitlines()
-            script = rb"-/opt/antizapret-awg/\w[\w.-]*"
-            if data == code_policy(b"ReadOnlyPaths=/opt/antizapret-awg", boot=".boot." in path.parent.name):
-                return data
-            if (len(lines) == 5 and data == code_policy(lines[-1])
-                    and re.fullmatch(rb"ReadOnlyPaths=" + script + rb"(?: " + script + rb")*", lines[-1])):
-                return data
-    raise ValueError("Конфликт настройки службы " + str(path))
-
-
-def code_dropins(directory: Path) -> dict[Path, bytes]:
-    # Older releases compare the unit bodies byte for byte, including during
-    # recovery. Keep the new mount policy separate from those definitions.
-    import az_job_limits
-    paths = az_job_limits.code_paths().encode()
-    result = {}
-    for ext in ("service", "boot.service"):
-        folder = directory / f"{UNIT}.{ext}.d"
-        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
-            raise ValueError("Конфликт каталога службы " + folder.name)
-        result[folder / "50-az-hub-code.conf"] = code_policy(paths, boot=ext == "boot.service" and paths == b"ReadOnlyPaths=/opt/antizapret-awg")
-    return result
-
-
-def timer_edits(directory: Path) -> list[tuple[Path, bytes, int]]:
-    edits = [(path, body, 0o644) for path, body in code_dropins(directory).items()
-             if existing_policy(path) != body]
-    for ext, body in timer_units().items():
-        path = directory / f"{UNIT}.{ext}"
-        if path.is_symlink() or (path.exists() and (not path.is_file() or path.read_bytes() != body.encode())):
-            raise ValueError("Конфликт службы " + str(path))
-        if not path.exists():
-            edits.append((path, body.encode(), 0o644))
-    # Validate both services before creating anything. The unprivileged
-    # /etc view of the limits worker must not require even a mkdir on retry.
-    for path, _, _ in edits:
-        if path.parent != directory and not path.parent.exists():
-            path.parent.mkdir(mode=0o755, exist_ok=True)
-    return edits
-
-
-def install_timer(directory):
-    edits = timer_edits(directory)
-    for path, data, mode in edits:
-        # Publish only complete definitions without replacing foreign files.
-        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".az-hub-access-") as tmp:
-            source = Path(tmp) / "new"
-            source.write_bytes(data)
-            source.chmod(mode)
-            if path.parent != directory and existing_policy(path) is not None:
-                os.replace(source, path)
-            else:
-                os.link(source, path)
-    if not edits:
-        try:
-            run("systemctl", "is-enabled", UNIT + ".boot.service")
-            run("systemctl", "is-enabled", UNIT + ".timer")
-            run("systemctl", "is-active", UNIT + ".timer")
-            return
-        except ValueError:
-            pass
-    run("systemctl", "daemon-reload")
-    run("systemctl", "enable", UNIT + ".boot.service")
-    run("systemctl", "enable", "--now", UNIT + ".timer")
+def openvpn(root, rows, blocked, policies=None):
+    az_access_network.openvpn(root, rows, blocked, policies, run=run, disconnect=disconnect)
 
 
 def wake():
@@ -303,7 +197,7 @@ def wake():
 
 def wake_limited(directory: Path = Path("/run/az-hub/limits")) -> None:
     # CLI, Telegram and approved requests share the same oneshot. Leave slots
-    # for the 10s timer and recovery. The timer also picks up coalesced edits.
+    # for at most two timer starts in 10s, even at the fast quota cadence.
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -323,193 +217,6 @@ def wake_limited(directory: Path = Path("/run/az-hub/limits")) -> None:
         stream.seek(0)
         stream.truncate()
         stream.write(" ".join(map(str, recent + [now])))
-
-
-def peer_networks(source, iface, text, blocked=()):
-    entries = []
-    for section in re.split(r"(?im)^\s*\[peer\]\s*(?:#.*)?$", text)[1:]:
-        pairs = re.findall(r"(?im)^[ \t]*(publickey|allowedips)[ \t]*=[ \t]*([^#\n]+)", section)
-        keys = [v.strip() for k,v in pairs if k.lower() == "publickey"]
-        addresses = [a.strip() for k,v in pairs if k.lower() == "allowedips" for a in v.split(",")]
-        if len(keys) != 1:
-            raise ValueError("Неоднозначный ключ " + iface)
-        ref = registry.fingerprint(source, keys[0])
-        if ref in blocked and not addresses:
-            raise ValueError("Нет адреса " + iface)
-        entries.extend((ref, ipaddress.ip_network(a, strict=False)) for a in addresses)
-    return entries
-
-
-def single_address(iface, ref, net, entries):
-    if net.num_addresses != 1 or any(other != ref and n.version == net.version and n.overlaps(net)
-                                     for other, n in entries):
-        raise ValueError("Пересечение адресов " + iface)
-    return iface, net.version, str(net.network_address)
-
-
-def networks(interfaces, blocked):
-    targets = set()
-    for source, (iface, text) in interfaces.items():
-        entries = peer_networks(source, iface, text, blocked)
-        for ref, net in entries:
-            if ref in blocked:
-                targets.add(single_address(iface, ref, net, entries))
-    return sorted(targets)
-
-
-def firewall(targets, command=run):
-    tables = command("nft", "list", "tables").splitlines()
-    exists = "table inet " + TABLE in tables
-    tag = "AZ-Hub-access-v1-" + registry.fingerprint(targets)
-    lines = []
-    if exists:
-        current = command("nft", "list", "table", "inet", TABLE)
-        if not re.search(r'^\s*comment "AZ-Hub-access-v1-[0-9a-f]{64}"', current, re.M):
-            raise ValueError("Чужая таблица nft")
-        expected = [f'{direction} "{iface}" {"ip" if version == 4 else "ip6"} {address} {ip} drop'
-                    for iface, version, ip in targets
-                    for direction,address in (("iifname","saddr"),("oifname","daddr"))]
-        if (targets and tag in current and current.count(" drop") == len(expected)
-                and all(line in current for line in expected)
-                and "hook prerouting" in current and "hook postrouting" in current):
-            return
-        lines.append("delete table inet " + TABLE)
-    if targets:
-        lines.append('create table inet ' + TABLE + ' { comment "' + tag + '"; }')
-        for chain, interface, addr, priority in (("prerouting","iifname","saddr",-310),
-                                                  ("postrouting","oifname","daddr",-150)):
-            lines.append(f"add chain inet {TABLE} {chain} {{ type filter hook {chain} priority {priority}; }}")
-            for iface, version, ip in targets:
-                family = "ip" if version == 4 else "ip6"
-                lines.append(f'add rule inet {TABLE} {chain} {interface} "{iface}" {family} {addr} {ip} drop')
-    if lines:
-        command("nft", "-f", "-", data="\n".join(lines)+"\n")
-
-
-def disconnect(path, denied):
-    if not denied or not path.exists():
-        return
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(2)
-        sock.connect(str(path))
-        with sock.makefile("rb") as stream:
-            def lines():
-                deadline = time.monotonic()+4
-                while time.monotonic() < deadline:
-                    line = stream.readline(65536)
-                    if not line:
-                        break
-                    yield line.decode(errors="replace").strip()
-                raise ValueError("Нет ответа OpenVPN")
-            sock.sendall(b"status 3\n")
-            active = set()
-            for line in lines():
-                if line == "END":
-                    break
-                if line.startswith("CLIENT_LIST\t"):
-                    active.add(line.split("\t")[1])
-                if line.startswith("ERROR:"):
-                    raise ValueError("Ошибка статуса OpenVPN")
-            for name in sorted(denied & active):
-                sock.sendall(("kill "+name+"\n").encode())
-                for line in lines():
-                    if line.startswith("SUCCESS:"):
-                        break
-                    if line.startswith("ERROR:"):
-                        raise ValueError("Не отключена сессия OpenVPN")
-
-
-def marker(ref):
-    return (MARK + ref + "\ndisable\n").encode()
-
-
-def owned(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 128:
-        return False
-    return bool(re.fullmatch(re.escape(MARK.encode()) + rb"[0-9a-f]{64}\ndisable\n", path.read_bytes()))
-
-
-def ccd(directory, denied):
-    if directory.resolve() != directory or not directory.is_dir():
-        raise ValueError("Недоступен " + directory.name)
-    # Publish a complete file exclusively. A pre-existing file always wins.
-    conflicts = []
-    for name, ref in denied.items():
-        path = directory / name
-        if owned(path) and path.read_bytes() == marker(ref):
-            continue
-        # OpenVPN falls back to DEFAULT only when there is no per-name file.
-        # A denied client receives no routes. Removing our file restores that fallback.
-        if path.exists() or path.is_symlink():
-            conflicts.append(name)
-            continue
-        with tempfile.NamedTemporaryFile(dir=directory) as tmp:
-            tmp.write(marker(ref))
-            tmp.flush()
-            os.fchmod(tmp.fileno(), 0o644)
-            os.link(tmp.name, path)
-    for path in directory.iterdir():
-        if path.name not in denied and owned(path):
-            path.unlink()
-    if conflicts:
-        raise ValueError("Свои настройки OpenVPN в " + directory.name + ". Запрет применён не полностью")
-
-
-def openvpn(root, rows, blocked, policies=None):
-    base = root / "etc/openvpn/server"
-    if base.resolve() != base:
-        raise ValueError("Нестандартный путь OpenVPN")
-    valid = [r for r in rows if r["source"] == "openvpn" and r["certificate_record"] == "V"]
-    denied_by_mode = {"az": {}, "vpn": {}}
-    for r in valid:
-        for key in registry.profile_modes(r):
-            if r["ref"] in blocked or key in ((policies or {}).get(r["ref"]) or {}).get("disabled_modes", []):
-                name = r["name"]
-                if (not name or name == "DEFAULT" or not re.fullmatch(r"[a-zA-Z0-9_.@-]+", name)
-                        or sum(x["name"] == name for x in valid) != 1):
-                    raise ValueError("Неоднозначное имя OpenVPN")
-                denied_by_mode[key][name] = r["ref"]
-    sockets = []
-    errors = []
-    for key, mode, folder in (("az","antizapret","ccd"), ("vpn","vpn","ccd2")):
-        denied = denied_by_mode[key]
-        if denied and not any((base/(mode+"-"+p+".conf")).exists() for p in ("udp","tcp")):
-            errors.append("Нет штатных конфигураций OpenVPN " + mode)
-        try:
-            ccd(base / folder, denied)
-        except (ValueError, OSError) as exc:
-            errors.append(str(exc))
-        for proto in ("udp","tcp"):
-            unit = mode+"-"+proto
-            config = base/(unit+".conf")
-            if not config.exists() or not denied:
-                continue
-            lines = [line.split("#")[0].split() for line in config.read_text().splitlines()]
-            address = "/run/openvpn-server/"+unit+".sock"
-            if ([x[1:] for x in lines if x[:1] == ["client-config-dir"]] not in
-                    ([[folder]], [["/etc/openvpn/server/"+folder]])
-                    or ["management", address, "unix"] not in lines):
-                errors.append("Нестандартный OpenVPN " + unit)
-                continue
-            path = root/address[1:]
-            if not path.exists() and root == Path("/") and (root/"run/systemd/system").is_dir():
-                try:
-                    run("systemctl", "is-active", "openvpn-server@"+unit)
-                except ValueError:
-                    continue
-                errors.append("Нет сокета " + unit)
-            sockets.append((path, base / folder, denied))
-    for path, directory, denied in sockets:
-        try:
-            # Never disconnect a name we cannot safely keep suspended.
-            effective = {name for name, ref in denied.items()
-                         if directory.resolve() == directory and owned(directory/name)
-                         and (directory/name).read_bytes() == marker(ref)}
-            disconnect(path, effective)
-        except (OSError, ValueError):
-            errors.append("Проверьте сокет " + path.name)
-    if errors:
-        raise ValueError(", ".join(errors))
 
 
 class AwaitingXray(ValueError):
@@ -564,31 +271,54 @@ def policy_revision(group, now=None):
     return registry.fingerprint(*fields)
 
 
-def status(path, key):
+def status(path, key, group=None):
     try:
         report = json.loads((path.parent/"access-status.json").read_bytes())
-        group = registry.load(path).get(key, {})
+        if group is None:
+            group = registry.load(path).get(key, {})
+        info = {}
+        if group.get("budget", {}).get("limit"):
+            checked = registry.quota_module().checked_at(report, key, group)
+            if checked:
+                info["quota_checked"] = checked
         if not tracked_policy(group) and key not in report["cards"] and key not in report.get("pending", []):
             return {}
         expected = policy_revision(group)
         if report["errors"]:
-            return dict(access_warning=" · ".join(report["errors"])[:350])
+            return dict(info, access_warning=" · ".join(report["errors"])[:350])
         if report.get("waiting_since") is not None:
-            return dict(access_warning="Ожидается синхронизация VLESS. Обновите карточку через несколько секунд.")
+            return dict(info, access_warning="Ожидается синхронизация VLESS. Обновите карточку через несколько секунд.")
         if report["cards"].get(key) == expected and time.time()-report["time"] < 65:
-            return dict(access_checked=report["time"])
+            return dict(info, access_checked=report["time"])
     except (OSError, ValueError, KeyError):
-        pass
-    return dict(access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
+        info = {}
+    return dict(info, access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
+
+
+def _early_checks(cycle):
+    # Use existing services, outside the registry and access locks. Regular
+    # timers remain the fallback for failed requests or an upgrade in flight.
+    # An elapsed timer stays active until its oneshot exits. Re-arm only
+    # that timer, never restart an in-flight access or Xray operation.
+    for wanted, action, unit in ((cycle.vless_hold, "start", "az-vless-sync.service"),
+                                 (cycle.urgent, "restart", UNIT + ".quota.timer")):
+        if wanted:
+            try:
+                run("systemctl", action, "--no-block", unit)
+            except ValueError:
+                print("AZ Hub · досрочная сверка недоступна · " + unit, file=sys.stderr)
 
 
 def scheduled_sync(root, sync_speed):
     """Apply ready profiles immediately. Retry incomplete boot passes without holding locks."""
     deadline = time.monotonic() + 35
     for attempt in range(11):
-        result = sync(root)
+        cycle = registry.quota_module().Cycle()
+        result = sync(root, cycle=cycle)
         if root != Path("/"):
             return result
+        if os.getenv("INVOCATION_ID"):
+            _early_checks(cycle)
         warnings = sync_speed(root)
         if warnings:
             result = dict(result, speed_warnings=warnings)
@@ -685,17 +415,18 @@ def _restored_peers(root, path, groups, rows):
             registry.save(path, latest)
 
 
-def sync(root, command=run):
+def sync(root, command=run, *, cycle=None):
     path = root / registry.STORE
     report = path.parent/"access-status.json"
     with path.with_suffix(".access.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         groups = registry.load(path)
         meter_errors = []
-        if any(g.get("budget",{}).get("limit") for g in groups.values()):
-            meter_errors = registry.quota_module().refresh(root,path)
-            groups = registry.load(path)
         old = json.loads(report.read_bytes()) if report.exists() else {}
+        cycle = cycle or registry.quota_module().Cycle()
+        if any(g.get("budget",{}).get("limit") for g in groups.values()):
+            meter_errors = registry.quota_module().refresh(root, path, cycle=cycle, previous=old.get("quota"))
+            groups = cycle.groups if cycle.groups is not None else registry.load(path)
         if not path.exists() and old.get("managed"):
             raise ValueError("Реестр недоступен. Сохраняю ранее применённые запреты")
         now = int(time.time())
@@ -710,8 +441,8 @@ def sync(root, command=run):
             if old.get("cards") or old.get("errors") or old.get("pending"):
                 report.unlink()
             return dict(errors=[])
-        interfaces = {}
-        inventory = registry.inspect(root, interfaces=interfaces)
+        interfaces = cycle.interfaces
+        inventory = cycle.inventory or registry.inspect(root, interfaces=interfaces)
         rows = inventory["records"]
         policies = {r["ref"]:registry.profile_access(owners[r["ref"]], r) for r in rows if r["ref"] in owners}
         kinds = {("openvpn" if r["source"] == "openvpn" else "vless" if r["source"] == "vless" else "wg")
@@ -734,6 +465,9 @@ def sync(root, command=run):
         def record(tracked, issues):
             payload = dict(time=now, cards=cards, managed=sorted(tracked), errors=issues,
                            pending=sorted(removed) if issues or waiting is not None else [])
+            receipt = cycle.receipt or old.get("quota")
+            if receipt and any(g.get("budget", {}).get("limit") for g in active.values()):
+                payload["quota"] = receipt
             if waiting is not None:
                 payload["waiting_since"] = waiting
             if (issues or waiting is not None) and last_success(old) is not None:
@@ -765,6 +499,16 @@ def sync(root, command=run):
                 # A normal timer race is pending, never a successful enforcement.
                 # Preserve the first timestamp even if another card changes.
                 waiting = old.get("waiting_since", now)
+                vless_refs = {r["ref"] for r in rows if r["source"] == "vless"}
+                # A running Xray sync may already have read the former policy.
+                # Check the result again without starting another writer or
+                # keeping a broken deployment on the fast timer indefinitely.
+                retry = "waiting_since" in old and 0 <= now - waiting < 8
+                if any((retry or cards[key] != old.get("cards", {}).get(key))
+                       and registry.exhausted(g) and not g["budget"].get("throttle")
+                       and vless_refs.intersection(g["refs"]) for key, g in active.items()):
+                    cycle.urgent = True
+                    cycle.vless_hold = not (root/"etc/antizapret-vless/pending.json").exists()
                 if not 0 <= now - waiting < 45:
                     errors.append("vless — " + str(exc))
             except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -780,8 +524,8 @@ def sync(root, command=run):
             except ValueError:
                 errors.append("Проверьте удаление в az-hub-prune.service")
         tracked = managed if errors else kinds
-        # Refresh the health timestamp without rewriting the report every tick.
-        if (not errors and not old.get("errors") and "waiting_since" not in old and old.get("cards") == cards
+        # A fresh metering receipt needs its own time. Coalesce ACL-only heartbeats.
+        if (not cycle.receipt and not errors and not old.get("errors") and "waiting_since" not in old and old.get("cards") == cards
                 and previous == set(tracked) and 0 <= now-old.get("time",0) < 30):
             return old
         return record(tracked, errors)
