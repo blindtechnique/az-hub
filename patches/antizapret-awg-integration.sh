@@ -374,18 +374,20 @@ PYBOOT
         log "hook самовосстановления добавлен в custom-up.sh"
     fi
     systemctl daemon-reload
-    # Only the local checkout or the packaged revision identifies the installed code.
-    local branch rev
-    branch="${AWG_REPO_BRANCH:-}"
-    if [ -z "$branch" ] && [ -e "$OVERLAY/../.git" ]; then
-        branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --checkout-channel)"
+    if [ "$UPDATE" != 1 ] || [ "${AWG_DEFER_REVISION:-0}" != 1 ]; then
+        # Only the local checkout or the packaged revision identifies the installed code.
+        local branch rev
+        branch="${AWG_REPO_BRANCH:-}"
+        if [ -z "$branch" ] && [ -e "$OVERLAY/../.git" ]; then
+            branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --checkout-channel)"
+        fi
+        if [ -z "$branch" ]; then
+            branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --archive-channel)"
+        fi
+        echo "${branch:-alpha}" > "$DEST/.layer-branch"
+        rev="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --revision)"
+        printf '%s\n' "$rev" > "$DEST/.layer-rev"
     fi
-    if [ -z "$branch" ]; then
-        branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --archive-channel)"
-    fi
-    echo "${branch:-alpha}" > "$DEST/.layer-branch"
-    rev="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --revision)"
-    printf '%s\n' "$rev" > "$DEST/.layer-rev"
     systemctl enable awg-reintegrate.service 2>/dev/null || true
 }
 

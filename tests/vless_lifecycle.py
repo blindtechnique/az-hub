@@ -275,7 +275,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert json.loads(run(ctl, "doctor"))["backend"] == "nft-map"
     print("Installed with empty iptables chains, rejected busy TCP 443, migrated to nft map", flush=True)
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
-    run(ctl, "add", "alice", "--days", "1")
+    run(ctl, "add", "alice", "--initial-mode", "both", "--days", "1")
     # These fixtures exercise all legacy mobile URLs and the generic subscription.
     legacy_apps = "happ,v2rayng,singbox:on"
     assert json.loads(run(ctl, "page-policy", "alice")) == {"apps": ["happ"], "json": False}
@@ -338,7 +338,7 @@ def exercise(tmp, ips, sessions, app_dns):
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
     assert get().split(b"\r\n\r\n", 1)[1] == original
     before_export = invocation.read_text()
-    run(ctl, "add", "dual", "--days", "1", "--quota", "0.001")
+    run(ctl, "add", "dual", "--initial-mode", "both", "--days", "1", "--quota", "0.001")
     run(ctl, "page-policy", "dual", legacy_apps)
     plain = json.loads(run(ctl, "export", "dual"))
     dual = json.loads(run(ctl, "export", "dual", "--xhttp"))
@@ -410,7 +410,7 @@ def exercise(tmp, ips, sessions, app_dns):
     x_profile, = json.loads(get(key_for(x_urls["happ"])).split(b"\r\n\r\n", 1)[1])
     assert x_profile["outbounds"][0]["settings"]["vnext"][0]["port"] == plan["port"]
     login(x_profile, True)
-    run(ctl, "add", "xonly")
+    run(ctl, "add", "xonly", "--initial-mode", "both")
     login(json.loads(run(ctl, "export", "xonly"))["vpn"], True)
     run(ctl, "delete", "xonly")
     run(ctl, "settings", "--port", str(plan["port"]), "--xhttp-port", "24443", "--yes")
@@ -592,7 +592,7 @@ def exercise(tmp, ips, sessions, app_dns):
                                 "SELECT mode, sum(up+down) FROM vless_daily JOIN vless_clients USING(identity) "
                                 "WHERE name='Bob' GROUP BY mode"))
 
-                    run(ctl, "add", "Bob", "--days", "1")
+                    run(ctl, "add", "Bob", "--initial-mode", "both", "--days", "1")
                     run(ctl, "page-policy", "Bob", legacy_apps)
 
                     def bob():
@@ -658,7 +658,7 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(other["vpn"], False)
                     login(other["az"], False)
                     assert first == json.loads(run(ctl, "export", "alice"))
-                    run(ctl, "add", "temporary")
+                    run(ctl, "add", "temporary", "--initial-mode", "both")
                     run(ctl, "page-policy", "temporary", legacy_apps)
                     temp = json.loads(run(ctl, "export", "temporary"))
                     temp_key = urlsplit(temp["subscription"]).path.rsplit("/", 1)[1]
@@ -759,7 +759,7 @@ def exercise(tmp, ips, sessions, app_dns):
     print("Recovered after upstream mapping reload", flush=True)
 
     # Interrupt the real writer after only one of the two credentials is removed.
-    run(ctl, "add", "control")
+    run(ctl, "add", "control", "--initial-mode", "both")
     control = json.loads(run(ctl, "export", "control"))["vpn"]
     login(first["vpn"], True)
     previous = invocation.read_text()
@@ -796,7 +796,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     assert invocation.read_text() == before
     run(ctl, "settings", "--fingerprint", "firefox", "--happ-fingerprint", "chrome", "--sniffing", "off")
     assert original == json.loads(run(ctl, "export", "alice"))
-    run(ctl, "add", "custom")
+    run(ctl, "add", "custom", "--initial-mode", "both")
     custom = json.loads(run(ctl, "export", "custom"))
     assert "fp=chrome" in custom["link"]
     assert custom["az"]["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"] == "firefox"

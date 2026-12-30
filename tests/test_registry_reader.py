@@ -527,7 +527,7 @@ with socket.socket(socket.AF_UNIX) as conn:
                 asyncio.run(bot.hub_menu(None, state, "phone:"+self.key+":phone"))
                 fetch.assert_called_once_with("show", self.key)
                 text = show.await_args.args[1]
-                for part in ("HWID · привязан","8.8.8.8","Активность неизвестна","Выпуск был прерван"):
+                for part in ("Привязка устройства (HWID) · включена","8.8.8.8","Активность неизвестна","Выпуск был прерван"):
                     self.assertIn(part, text)
                 self.assertNotIn("сейчас", text)
                 with patch.object(reader, "profile", return_value=data["traffic"][profile["ref"][:20]]):

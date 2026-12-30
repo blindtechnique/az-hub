@@ -1258,6 +1258,117 @@ for name in backup.page_style.SITES:
         with self.assertRaisesRegex(ValueError, "история статистики"):
             self.migrate("--plan")
 
+    def test_relink_vless_requires_same_owner_signed_proof_and_fresh_plan(self):
+        hub = backup.registry
+        h = self.a
+        state = fixture()
+        source = state["users"]["alice"]
+        source.update(page_apps=["happ"], page_json=False,
+                      hub_access=dict(until=0, paused=False, disabled_modes=["vpn"]))
+        self.vless(h, state)
+        counter = "user>>>alice@az>>>traffic>>>uplink"
+        self.checkpoint(h, state, {counter: 120})
+        before = m.device_ref(source)
+        other = self.root / "source/etc/wireguard/antizapret.conf"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("# Client = one\n[Peer]\nPublicKey = AAA\nAllowedIPs = 10.77.1.5/32\n")
+        wg = hub.fingerprint("wg/antizapret", "AAA")
+        key = "a"*20
+        previous = m.traffic_snapshot(state, "", {})["users"]["alice"]["identity"]
+        page = hub.fingerprint(m.mobile_path(state, source, "page-az"))
+        group = dict(refs=[before, wg], description="original", public=[before],
+                     speed=dict(down=8, up=8), connections={"vless": {"vpn": False}},
+                     share=dict(token="e"*64, items=[dict(ref=before, fmt="vless", mode="az", digest=page)]),
+                     budget=dict(limit=10000, used=163, marks={before:120}, vless={before:previous}))
+        hub.save(h.reg, {key:group})
+        os.environ["BACKUP_PASS"] = "local-relink-test"
+        archive = self.cli(h, "backup", self.file, "--encrypt")
+        def relink(*args):
+            os.environ["BACKUP_PASS"] = "local-relink-test"
+            return self.cli(h, "restore", archive, "--relink-vless", "alice", *args)
+        # 10 extra bytes on the old pair, then 25 on the new pair in the same Xray run.
+        self.checkpoint(h, state, {counter:130})
+        new = m.p.new_user()
+        target = dict(source, az=new["az"], vpn=new["vpn"])
+        after = m.device_ref(target)
+        current = dict(state, users={"alice": target})
+        h.v.write_bytes(m.encode(current))
+        self.checkpoint(h, current, {counter:155})
+        saved = h.reg.read_bytes()
+        code = relink("--plan")
+        self.assertEqual(h.reg.read_bytes(), saved)
+        with self.assertRaises(ValueError):
+            relink("--apply", "--confirm-relink", "0"*24)
+        with self.assertRaises(ValueError):
+            relink("--plan", "--recover-stats")
+        for patch_fields in (dict(token=new["token"]), dict(page_json=True), dict(hub_access={}),
+                             dict(az=source["az"], vpn=source["vpn"])):
+            h.v.write_bytes(m.encode(dict(state, users={"alice":dict(target, **patch_fields)})))
+            with self.assertRaises(ValueError):
+                relink("--apply", "--confirm-relink", code)
+            self.assertEqual(h.reg.read_bytes(), saved)
+        h.v.write_bytes(m.encode(current))
+        hub.save(h.reg, {key:dict(group, description="newer")})
+        with self.assertRaisesRegex(ValueError, "План сопоставления"):
+            relink("--apply", "--confirm-relink", code)
+        code = relink("--plan")
+        def ledger():
+            with closing(sqlite3.connect(h.db)) as db:
+                return db.execute("SELECT * FROM vless_daily ORDER BY identity").fetchall()
+        history = ledger()
+        self.assertEqual(len(history), 2)
+        # Reconciliation must also work if the cap was removed or a new
+        # accounting period began during the gap. Test on private copies.
+        from copy import deepcopy
+        import az_vless_relink
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            db = data / h.db.name
+            with closing(sqlite3.connect(h.db)) as source_db, closing(sqlite3.connect(db)) as earlier:
+                source_db.backup(earlier)
+                earlier.execute("DELETE FROM vless_clients WHERE identity<>?", (previous,))
+                earlier.commit()
+            latest = m.traffic_snapshot(current, "", {})["users"]["alice"]["identity"]
+            def account(q):
+                az_vless_relink._account(h, data, key, dict(group, budget=q),
+                                         hub.inspect(h.root), before, after, previous, latest)
+            uncapped = dict(used=163, limit=0, marks={}, vless={})
+            account(uncapped)
+            self.assertEqual(uncapped, dict(used=163, limit=0, marks={}, vless={}))
+            periodic = deepcopy(group["budget"])
+            periodic.update(period="day", next_reset=1, base_limit=periodic["limit"])
+            with self.assertRaisesRegex(ValueError, "сверки периода"):
+                account(periodic)
+            # All sample traffic preceded the start of this synthetic UTC day.
+            now = int(time.time()) + 2 * 86400
+            periodic["next_reset"] = hub.quota_module().bounds("day", now)[1]
+            with patch.object(az_vless_relink.time, "time", return_value=now):
+                account(periodic)
+            self.assertEqual(periodic["used"], 163)
+            self.assertEqual(periodic["marks"], {after:25})
+        relink("--apply", "--confirm-relink", code)
+        linked = hub.load(h.reg)[key]
+        self.assertEqual(linked["client_id"], group["client_id"])
+        self.assertEqual(linked["refs"], [after, wg])
+        self.assertEqual(linked["public"], [after])
+        self.assertEqual(linked["description"], "newer")
+        self.assertEqual(linked["speed"], group["speed"])
+        self.assertEqual(linked["connections"], group["connections"])
+        self.assertEqual(linked["share"]["token"], group["share"]["token"])
+        self.assertEqual(linked["share"]["items"], [dict(ref=after, fmt="vless", mode="az",
+                         digest=hub.fingerprint(m.mobile_path(current, target, "page-az")))])
+        self.assertEqual(linked["budget"]["used"], 198)
+        self.assertEqual(linked["budget"]["marks"], {after:25})
+        self.assertEqual(h.v.read_bytes(), m.encode(current))
+        self.assertEqual(ledger(), history)
+        with self.assertRaises(ValueError):
+            relink("--apply", "--confirm-relink", code)
+        for total, expected in ((155, 198), (165, 208), (165, 208)):
+            self.checkpoint(h, current, {counter:total})
+            hub.quota_module().account(h.root, {key:linked}, hub.inspect(h.root))
+            self.assertEqual(linked["budget"]["used"], expected)
+
     def test_late_encrypted_restore_keeps_rotated_users_and_only_current_page(self):
         g = test_hub_share.Grants()
         g.setUp()

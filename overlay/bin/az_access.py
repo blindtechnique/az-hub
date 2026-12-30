@@ -249,7 +249,9 @@ def check_vless(root, policies):
             for inbound in server["inbounds"]]
     for user in state["users"].values():
         pair = [user["az"], user["vpn"]]
-        rule = policies.get(registry.fingerprint("vless", pair))
+        # Unregistered profiles keep their original ACL. A registered
+        # profile with an explicit None is being released from its hold.
+        rule = policies.get(registry.fingerprint("vless", pair), user.get("hub_access"))
         quota = user.get("quota", {})
         exhausted = quota.get("limit", 0) and quota.get("up", 0)+quota.get("down", 0) >= quota["limit"]
         expired = user.get("expires") and user["expires"] <= time.time()
@@ -494,19 +496,16 @@ def sync(root, command=run, *, cycle=None):
                         raise ValueError("Проверьте реестр сертификатов")
                     openvpn(root, rows, blocked, policies)
                 elif kind == "vless":
-                    check_vless(root, policies)
+                    check_vless(root, {ref: policies.get(ref) for group in groups.values() for ref in group["refs"]})
             except AwaitingXray as exc:
                 # A normal timer race is pending, never a successful enforcement.
                 # Preserve the first timestamp even if another card changes.
                 waiting = old.get("waiting_since", now)
-                vless_refs = {r["ref"] for r in rows if r["source"] == "vless"}
-                # A running Xray sync may already have read the former policy.
-                # Check the result again without starting another writer or
-                # keeping a broken deployment on the fast timer indefinitely.
-                retry = "waiting_since" in old and 0 <= now - waiting < 8
-                if any((retry or cards[key] != old.get("cards", {}).get(key))
-                       and registry.exhausted(g) and not g["budget"].get("throttle")
-                       and vless_refs.intersection(g["refs"]) for key, g in active.items()):
+                # A matrix edit (including removal of the final restriction)
+                # needs the same prompt reconciliation as a quota hold. A sync
+                # in flight may have read the old policy. Retry once at +5 s.
+                # Never start a competing writer during an Xray transaction.
+                if 0 <= now - waiting < 8 or cards != old.get("cards", {}):
                     cycle.urgent = True
                     cycle.vless_hold = not (root/"etc/antizapret-vless/pending.json").exists()
                 if not 0 <= now - waiting < 45:

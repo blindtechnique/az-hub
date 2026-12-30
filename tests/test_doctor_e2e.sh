@@ -36,6 +36,9 @@ if ! unshare -Urm --map-root-user true 2>/dev/null; then
 fi
 
 export STAND_REPO="$ROOT"
+W="$(mktemp -d /tmp/az-doctor.XXXXXXXX)" || exit 1
+export W
+trap 'rmdir -- "$W"' EXIT
 unshare -Urm --map-root-user bash -s <<'INNER'
 set -uo pipefail
 fail=0
@@ -43,7 +46,12 @@ ok()  { printf '  ✔ %s\n' "$1"; }
 bad() { printf '  ✘ %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "$2"; fail=1; }
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-W="$(mktemp -d)"
+mount -t tmpfs -o mode=700 none "$W" || exit 1
+# The isolated runner can check out the tree under /run or /root. Keep the
+# exact scripts reachable across the synthetic system mounts below.
+mkdir -p "$W/repo/overlay/bin" || exit 1
+mount --bind "$STAND_REPO/overlay/bin" "$W/repo/overlay/bin" || exit 1
+STAND_REPO="$W/repo"
 mkdir -p "$W/etc-orig"
 mount --rbind /etc "$W/etc-orig" 2>/dev/null || { echo "  · не подложить /etc"; exit 0; }
 for d in /etc /root /opt /usr/local /run; do

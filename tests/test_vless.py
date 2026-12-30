@@ -409,6 +409,37 @@ class Profiles(unittest.TestCase):
             sync(group)
             self.assertNotIn("hub_access", u)
 
+    def test_managed_uuid_replacement_stops_before_writing_or_closing_access(self):
+        c = self.c
+        original = m.encode(c)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "client-registry.json"
+        ref = m.device_ref(c["users"]["alice"])
+        self.assertEqual(ref, m.access.credential_ref(c["users"]["alice"]))
+        path.write_text(json.dumps(dict(version=1, groups={"a": dict(refs=[ref])})))
+        before = path.read_bytes()
+        with (patch.object(m, "read", return_value=c), patch.object(m.delivery, "registry_path", return_value=path),
+              patch.object(m, "write") as write, patch.object(m, "_apply") as apply,
+              patch.object(m, "close_access") as close):
+            for modes in (("az",), ("vpn",), ("az", "vpn")):
+                changed = json.loads(original)
+                for mode in modes:
+                    changed["users"]["alice"][mode] = p.new_user()[mode]
+                with self.assertRaisesRegex(ValueError, "подменить UUID"):
+                    m.apply(changed)
+            rotated = json.loads(original)
+            rotated["users"]["alice"]["token"] = p.new_user()["token"]
+            m.access.check_replacement(c, rotated, path)
+            m.access.check_replacement(c, dict(c, users={}), path)
+            write.assert_not_called()
+            apply.assert_not_called()
+            close.assert_not_called()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(m.encode(c), original)
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "реестр"):
+                m.access.check_replacement(c, changed, path)
+
     def test_card_access_projection(self):
         import hashlib
         import tempfile
@@ -1358,9 +1389,10 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
         c = dict(self.c, users={})
         with (patch.object(m, "read", return_value=c), patch.object(m, "apply"),
               contextlib.redirect_stdout(io.StringIO())):
-            for name, modes, args in (("normal", ("az",), []), ("full", ("az", "vpn"), ["--initial-mode", "both"]),
+            for name, modes, args in (("direct", ("az",), []), ("normal", ("az",), []), ("full", ("az", "vpn"), ["--initial-mode", "both"]),
                                       ("vpnonly", ("vpn",), ["--initial-mode", "vpn"])):
-                m.main(m.parser().parse_args(["--device-key", "new", "add", name, *args]))
+                prefix = [] if name == "direct" else ["--device-key", "new"]
+                m.main(m.parser().parse_args([*prefix, "add", name, *args]))
                 user = c["users"][name]
                 self.assertEqual(p.enabled_modes(user), modes)
                 self.assertEqual(p.page_policy(user), (["happ"], False))
@@ -1414,7 +1446,12 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 m.main(m.parser().parse_args(args))
             return json.loads(out.getvalue()) if out.getvalue() else None
 
-        self.assertIsNone(cli("add", "labxt", "--days", "10", "--quota", "2"))
+        self.assertIsNone(cli("add", "limited"))
+        for app in ("happ", "incy"):
+            self.assertIn(app, cli("subscriptions", "limited", "--app", app, "--access", "az"))
+            self.assertEqual(cli("subscriptions", "limited", "--app", app, "--access", "vpn"), {})
+        self.assertNotIn(c["users"]["limited"]["vpn"], m.FEED.read_text())
+        self.assertIsNone(cli("add", "labxt", "--days", "10", "--quota", "2", "--initial-mode", "both"))
         user = c["users"]["labxt"]
         self.assertEqual(p.page_policy(user), (["happ"], False))
         self.assertEqual(user["quota"]["limit"], 2 * 1024**3)

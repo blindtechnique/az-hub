@@ -48,7 +48,7 @@ issue)
     bash /root/antizapret/client.sh 4 labwg >/root/wg.log 2>&1
     awg-client add labawg vpn --ttl 7d >>/root/awg.log 2>&1
     awg-client add labthree vpn3 --ttl 7d >>/root/awg.log 2>&1
-    az-vless add labxt --days 10 --quota 2 >/dev/null
+    az-vless add labxt --initial-mode both --days 10 --quota 2 >/dev/null
     umask 077
     mkdir /root/{ext,old}
     cp /root/antizapret/client/openvpn/vpn-udp/*labovpn* /root/old/openvpn.ovpn

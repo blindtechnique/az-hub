@@ -58,6 +58,38 @@ class StatsSplit(unittest.TestCase):
                     ORDER BY origin""").fetchall(),
                     [(name, "awg2", rx, 2), (name, "openvpn", 5, 8)])
 
+    def test_stock_without_layer_and_legacy_replace_do_not_overlap(self):
+        stats = self.load("stock")
+        base = Path(stats.AWG_DIR)
+        (base/"services.env").unlink()
+        wg = self.root/"wg"
+        wg.mkdir()
+        (wg/"antizapret.conf").write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
+        stats.WG_DIR = str(wg)
+        stats._have = lambda name: name in ("wg", "awg")
+        stats.IFACES = stats._ifaces()
+        self.assertEqual(stats.IFACES, [("antizapret", "wg", "vanilla"), ("vpn", "wg", "vanilla")])
+        stats.parse_openvpn_status = lambda *a, **kw: []
+        for n in (10, 10, 15, 15):
+            stats.poll({"antizapret": f"interface\nfixture\t-\t(none)\t-\t0\t{n}\t4\t0\n",
+                        "vpn": "interface\n"}, fast=True)
+        with closing(stats.db()) as db:
+            self.assertEqual(db.execute("SELECT name,origin,rx_life,tx_life FROM peers JOIN totals USING(pubkey)").fetchall(),
+                             [("one", "vanilla", 15, 4)])
+        exists = os.path.exists
+        stats._have = lambda _: False
+        with patch.object(os.path, "exists", side_effect=lambda p: str(p) == "/sys/class/net/antizapret" or exists(p)):
+            stats.IFACES = stats._ifaces()
+            with patch.object(stats, "dump_iface", return_value="") as dump:
+                with self.assertRaisesRegex(ValueError, "счётчики antizapret"):
+                    stats.poll(fast=True)
+                dump.assert_called_once_with("antizapret", "wg")
+        stats._have = lambda _: True
+        (base/"vpn-awg.conf").touch()
+        self.assertEqual([o for _, _, o in stats._ifaces()], ["awg2", "awg2", "vanilla", "vanilla"])
+        (base/"vpn.conf").touch()
+        self.assertEqual(stats._ifaces(), [("antizapret", "awg", "awg2"), ("vpn", "awg", "awg2")])
+
     def test_openvpn_error_rolls_back_wireguard_in_same_poll(self):
         module = self.load("rollback")
         module.init_db()

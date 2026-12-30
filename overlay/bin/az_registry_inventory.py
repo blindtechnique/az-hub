@@ -23,6 +23,7 @@ def inspect(root: Path | str, *, quota_state: dict[str, bool | None] | None = No
     sources: list[str] = []
     identities: set[str] = set()
     peer_keys: dict[str, str] = {}
+    initial_vless: dict[str, str] = {}
 
     def read(path: Path) -> str | None:
         try:
@@ -175,6 +176,12 @@ def inspect(root: Path | str, *, quota_state: dict[str, bool | None] | None = No
                                              if all(type(n) is int and n >= 0 for n in used) else None)
                 add("vless", name, pair, traffic_id=identity, expires=user["expires"],
                     limit_bytes=quota.get("limit", 0))
+                # A raw az-vless add may precede the first card mutation.
+                # Project only its initial one-mode restriction, never credentials.
+                rule = user.get("hub_access")
+                for disabled in ("vpn", "az"):
+                    if rule == dict(until=0, paused=False, disabled_modes=[disabled]):
+                        initial_vless[fingerprint("vless", pair)] = disabled
                 binding = user.get("device_binding")
                 if binding and rows and rows[-1]["ref"] == fingerprint("vless", pair):
                     nonce = binding["nonce"]
@@ -192,6 +199,7 @@ def inspect(root: Path | str, *, quota_state: dict[str, bool | None] | None = No
             by_name.setdefault(row["name"], []).append(row["ref"])
     return dict(sources=sources, records=rows, issues=issues,
                 **({"peer_keys": peer_keys} if with_peer_keys else {}),
+                **({"initial_vless": initial_vless} if initial_vless else {}),
                 same_name={k: v for k, v in by_name.items() if len(v) > 1})
 
 

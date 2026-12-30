@@ -319,6 +319,12 @@ class Hub:
             # Keep live credentials, revocations, quotas and per-client options together.
             if new["users"] != current["users"]:
                 log("VLESS изменился после копирования. Сохраняются текущие ключи, ссылки и ограничения.")
+            known = {ref for g in registry.load(self.reg).values() for ref in g["refs"]}
+            if any(manage.device_ref(new["users"][name]) in known
+                   and manage.device_ref(current["users"][name]) not in known
+                   for name in current["users"].keys() & new["users"].keys()):
+                log("Внимание. Пара UUID VLESS изменилась вне карточки. Проверьте ограничения. "
+                    "Для сверки по местной копии используйте отдельный план --relink-vless ИМЯ.")
             new["users"] = current["users"]
             for key in ("subscription_key", "private", "public", "sid", "old_ids", "next_ids", "sni", "old_sni"):
                 require(current.get(key) == new.get(key), "Изменилась защита VLESS. Проверьте отдельный план az-vless restore")
@@ -811,6 +817,9 @@ def parser():
     restore.add_argument("--extract-bot", type=Path, help="Только извлечь bot.env в новый закрытый файл")
     restore.add_argument("--recover-stats", action="store_true", help="Вернуть статистику в пустую базу")
     restore.add_argument("--recover-cards", action="store_true", help="Вернуть утраченный реестр без публикации ссылок")
+    restore.add_argument("--relink-vless", metavar="NAME",
+                         help="Только сопоставить заменённый профиль по местной подписанной копии")
+    restore.add_argument("--confirm-relink", metavar="PLAN", help="Код из плана сопоставления VLESS")
     return cli
 
 
@@ -832,6 +841,14 @@ def execute(hub, args):
         require(not args.migrate or re.fullmatch("[0-9a-f]{64}", args.sha256 or ""),
                 "При переносе нужен доверенный --sha256 исходного архива")
     encrypted = saving or awg.encrypted_name(args.file)
+    if not saving:
+        require(args.confirm_relink is None or args.relink_vless is not None, "Нужен --relink-vless")
+        if args.relink_vless is not None:
+            require(args.relink_vless and encrypted and not (
+                args.migrate or args.map_host or args.extract_bot or args.recover_stats or args.recover_cards
+                or os.environ.get("AZ_HUB_RESTRICTED_WORKER")),
+                "Для сопоставления нужна отдельная команда в консоли и местная зашифрованная копия")
+            require(args.apply == bool(args.confirm_relink), "Сначала выполните план, затем --apply --confirm-relink КОД")
     password = os.environ.pop("BACKUP_PASS", "")
     if encrypted and not password:
         require(sys.stdin.isatty(), "Нужен пароль архива")
@@ -873,6 +890,11 @@ def execute(hub, args):
             log("Настройки бота извлечены. Проверьте владельца и администраторов перед ручным переносом.")
             return
         with hub.locked():
+            if args.relink_vless is not None:
+                # The archive has already passed authentication with this host's
+                # key. This action never installs files or restores permissions.
+                import az_vless_relink
+                return az_vless_relink.run(hub, stage / "hub", args.relink_vless, args.confirm_relink)
             hub.restore(stage, args)
 
 

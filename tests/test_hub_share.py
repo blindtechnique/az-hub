@@ -495,13 +495,21 @@ class Grants(unittest.TestCase):
         for mode, other in (("vpn","az"),("az","vpn")):
             self.apply("access", "mode-"+mode+"-off")
             stale = self.call("options")
-            self.assertFalse(any("VLESS" in s for s in stale["visible"]))
+            self.assertEqual([s for s in stale["visible"] if "VLESS" in s],
+                             ["alex · VLESS · " + share.MODES[other]])
             self.assertFalse(any("+" in s for s in stale["options"].values()))
-            # The old broad subscription must disappear even before Xray catches up.
-            if other == "az":
-                self.assertEqual(len(self.page(token)["bundles"]),1)
-            else:
-                self.assertIsNone(self.get(token))
+            # While Xray catches up, keep the already issued narrow links only.
+            early = self.page(token)
+            self.assertEqual(len(early["bundles"]), 2 if other == "az" else 1)
+            vl, = [b for b in early["bundles"] if "choices" in b]
+            self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]}, {other})
+            self.assertEqual({o["mode"] for o in early["guide"] if o["proto"] == "vless"}, {other})
+            original_vl, = [b for b in before["bundles"] if "choices" in b]
+            for field in ("combined", "choices"):
+                self.assertEqual(vl[field], [r for r in original_vl[field] if r[2] == other])
+            self.assertTrue(all(set(modes) == {other} for modes in vl["files"].values()))
+            denied = {url for r in original_vl["combined"] if r[2] != other for _, _, url in r[4]}
+            self.assertFalse(any(url in str(early) for url in denied))
             m.project_access(c,self.root/hub.STORE)
             save()
             page = self.page(token)
@@ -1003,28 +1011,38 @@ class Grants(unittest.TestCase):
         self.assertTrue(all(get(link) is None for link in item["amnezia"].values()))
         self.assertEqual(path.read_bytes(), original)
 
-    def test_awg2_existing_link_recovers_only_matching_file_and_layer(self):
+    def test_awg2_existing_link_keeps_issued_file_without_new_variants(self):
         path = self.awg2_page(custom=True)
         raw = path.read_bytes()
         token = self.issue()
         registry = self.root / hub.STORE
         groups = hub.load(registry)
         item, = groups[self.id]["share"]["items"]
+        del item["variants"]["testa"]
+        hub.save(registry, groups)
+        partial = registry.read_bytes()
+        self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
+        self.assertEqual(registry.read_bytes(), partial)
         del item["variants"]
         hub.save(registry, groups)
         path.write_bytes(raw + b"# changed\n")
         self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
         path.write_bytes(raw)
-        self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 1)
-        self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
-        def get(key):
-            return share.resolve(self.root, key, standalone=True)[1]
-        bundle, = json.loads(get(token))["bundles"]
-        self.assertEqual(bundle["issued"], "testc")
-        self.assertEqual(bundle["file"], item["file"])
-        self.assertEqual(get(item["file"]), raw)
-        self.assertEqual(set(bundle["variants"]), {"default", "testa", "testb"})
-        normal = get(bundle["variants"]["default"])
+        for empty in (False, True):
+            if empty:
+                item["variants"] = {}
+                hub.save(registry, groups)
+            saved = registry.read_bytes()
+            self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
+            self.assertEqual(registry.read_bytes(), saved)
+            bundle, = json.loads(share.resolve(self.root, token, standalone=True)[1])["bundles"]
+            self.assertNotIn("issued", bundle)
+            self.assertFalse(bundle["variants"])
+            self.assertEqual(bundle["file"], item["file"])
+            self.assertEqual(share.resolve(self.root, item["file"], standalone=True)[1], raw)
+        variants = share.alternatives(self.root, {"version":"2.0"}, raw)
+        self.assertEqual(set(variants), {"default", "testa", "testb"})
+        normal = share.variant(raw, "default", variants["default"]["params"])
         for line in (b"MTU = 1340", b"Jc = 4", b"I1 = <r 16>"):
             self.assertIn(line, normal.splitlines())
         self.assertNotIn(b"awg-client-preset", normal)

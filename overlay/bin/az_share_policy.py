@@ -37,6 +37,28 @@ def vless_mode(page: Record, issued: str, disabled: Collection[str]) -> str | No
     return "both" if len(modes) == 2 else next(iter(modes))
 
 
+def narrow_vless(page: Record, issued: str, disabled: Collection[str]) -> Record:
+    """During ACL projection, retain only existing single-mode grants of this exact page."""
+    if (issued != "both" or page.get("_scope") != "both" or len(disabled) != 1
+            or vless_mode(page, issued, ()) != "both"):
+        return page
+    # Never borrow a sibling URL, synthesize a token, or return a dual-mode
+    # subscription with just the title changed. Revalidate the subset at use.
+    allowed = set(("az", "vpn")).difference(disabled)
+    choices = [r for r in page.get("choices", []) if r[2] in allowed]
+    combined = [r for r in page.get("combined", []) if r[2] in allowed]
+    groups = {"-".join(r[:3]) for r in choices}
+    tokens = {urlsplit(file[2]).path.rsplit("/", 1)[-1]
+              for r in combined if len(r) > 4 for file in r[4]}
+    result = dict(page, choices=choices, combined=combined,
+                  files={k:v for k,v in page.get("files", {}).items() if k in groups})
+    if "amneziaKeys" in result:
+        result["amneziaKeys"] = [r for r in result["amneziaKeys"] if r[1] in allowed]
+    if "amneziaFiles" in result:
+        result["amneziaFiles"] = {k:v for k,v in result["amneziaFiles"].items() if k in tokens}
+    return result
+
+
 def policy_apps(policy: Record) -> set[str]:
     """A legacy INCY grant existed only when the AWG file itself was allowed."""
     apps = set(policy["apps"])

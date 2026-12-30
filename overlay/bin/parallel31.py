@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from functools import partial
 
@@ -224,10 +225,15 @@ def deploy(stack, dest, bindir):
     replace(stack, dest / "awg_obfuscate.py",
             (ROOT / "obfuscation/awg_obfuscate.py").read_bytes(), 0o755)
 
+    record_revision(stack, dest)
+
+
+def record_revision(stack, dest, *, short=False):
     from component_bundle import revision
     label = revision(ROOT.parent)
     if label:
-        replace(stack, dest / ".layer-rev", label.splitlines()[0] + b"\n", 0o644)
+        sha = label.splitlines()[0]
+        replace(stack, dest / ".layer-rev", (sha[:12] if short else sha) + b"\n", 0o644)
 
 
 def branch_name():
@@ -761,6 +767,21 @@ def interrupted(signum, _frame):
     raise InterruptedError(f"Сигнал {signum}, установка прервана")
 
 
+def acquire_operation_lock(lock, *, refresh):
+    # The statistics and expiry timers can run between setup_stats and
+    # --refresh-bot. Wait only for this lock, never repeat the operation.
+    deadline = time.monotonic() + (15 if refresh else 0)
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ValueError("AWG занят другой операцией. Повторите после её завершения.") from None
+            time.sleep(min(left, 0.1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group(required=True)
@@ -806,7 +827,7 @@ def main():
             # safe-update holds the public lock throughout backup and recovery.
             lock_path = Path(os.environ.get("AWG_LOCK", LOCK)) if args.refresh_bot else LOCK
             with lock_path.open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquire_operation_lock(lock, refresh=args.refresh_bot)
                 if (Path("/var/lib/az-awg2-update/pending.json").exists()
                         and os.environ.get("AWG_RECOVERY_OWNER") != "az-awg2"):
                     raise ValueError("Сначала завершите откат обновления AWG")
@@ -817,6 +838,8 @@ def main():
                         sync_template(stack, UNITS)
                         deploy_updater(stack, DEST, BIN)
                         bot_upgrade.apply(edits, stack, replace, run)
+                        if os.environ.get("AWG_DEFER_REVISION") == "1":
+                            record_revision(stack, DEST, short=True)
                         stack.pop_all()
                 else:
                     operation(args)

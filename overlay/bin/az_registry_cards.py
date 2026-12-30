@@ -107,6 +107,10 @@ def cards(inventory: Record, groups: dict[str, Record], *, only: str | None = No
             card["access"] = meta["access"]
         if "connections" in meta:
             card["connection_rules"] = meta["connections"]
+        elif key in standalone:
+            disabled = inventory.get("initial_vless", {}).get(card["profiles"][0]["ref"])
+            if disabled:
+                card["connection_rules"] = {"vless": {disabled: False}}
         if meta.get("temporary"):
             card["temporary"] = True
             card["delete_at"] = meta["access"]["until"] + 3*86400

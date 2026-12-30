@@ -176,7 +176,7 @@ class Templates(unittest.TestCase):
         self.assertEqual(self.screen("use", draft)["prompt"], "name")
         result = self.new("mobile1", draft)
         self.assertEqual(set(result), {"saved", "id", "proxy"})
-        self.assertEqual(self.issued, [("mobile1", "vless", False, "happ:off:amnezia=on"),
+        self.assertEqual(self.issued, [("mobile1", "vless", False, "happ:off:amnezia=off"),
                                        ("mobile1", "antizapret31", True, "")])
         group = hub.load(self.path)[result["id"]]
         self.assertEqual(group["connections"], {"vless": {"vpn": False}, "awg31": {"vpn": False}})

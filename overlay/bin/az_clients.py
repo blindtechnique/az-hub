@@ -167,6 +167,14 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
                 if changed:
                     save(path,groups)
         view = cards(inventory, groups, only=key) if op in ("show", "client-delete") else cards(inventory, groups)
+        # On the first edit of a standalone VLESS profile, keep the same
+        # default the user saw in the matrix, including for non-ACL edits.
+        if op not in ("list", "show", "client-delete", "repair-quic"):
+            for ref_key in ((key, arg) if op == "merge" else (key,)):
+                entry = view.get(ref_key, {})
+                if ref_key not in groups and entry.get("connection_rules"):
+                    groups[ref_key] = dict(refs=[entry["profiles"][0]["ref"]], description="", public=[],
+                                           connections=entry["connection_rules"])
         if op == "client-delete":
             import az_registry_delete
             if arg or key not in view:

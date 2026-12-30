@@ -112,10 +112,14 @@ def prepare(root: Path, scope: str, record: dict, result: dict) -> None:
         result["approval"] = record["approval"] = secrets.token_hex(8)
 
 
+class ApprovalRequired(PermissionError):
+    """The operation still needs approval under the current console policy."""
+
+
 def check(root: Path, scope: str, record: dict) -> None:
     mode = policy(root)
     if mode != record.get("policy", "") or (scope in enabled(mode) and record.get("approved") is not True):
-        raise PermissionError("Требуется новое подтверждение через консоль.")
+        raise ApprovalRequired("Требуется новое подтверждение через консоль.")
 
 
 def summary(actor: int, record: dict, scope: str) -> str:

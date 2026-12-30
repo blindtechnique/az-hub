@@ -64,6 +64,37 @@ def idle_dependents(root, item, state):
     return True
 
 
+KNOT_OVERRIDE = "/etc/systemd/system/kresd@.service.d/override.conf"
+KNOT_SETTINGS = (b"[Unit]\nBefore=antizapret.service\n\n[Service]\n"
+                 b"LimitNPROC=infinity\nTasksMax=infinity\nLimitNOFILE=infinity")
+
+
+def stock_override(root, item, state):
+    from az_calls_assets import trusted_path
+    paths = state.get("DropInPaths", "")
+    if not paths:
+        return True
+    if item not in ("az", "vpn") or paths != KNOT_OVERRIDE:
+        return False
+    path = root / KNOT_OVERRIDE.lstrip("/")
+    try:
+        # Do not follow a symlink through an untrusted drop-in directory.
+        for parent in path.parents:
+            if parent == root:
+                break
+            trusted_path(parent, directory=True)
+        trusted_path(path)
+        if path.stat().st_size > len(KNOT_SETTINGS) + 1:
+            return False
+        raw = path.read_bytes()
+    except (OSError, ValueError):
+        return False
+    if raw not in (KNOT_SETTINGS, KNOT_SETTINGS + b"\n"):
+        return False
+    state["override_sha256"] = hashlib.sha256(raw).hexdigest()
+    return True
+
+
 def stable(root, item):
     from az_calls_assets import trusted_path
     if os.path.lexists(root / PENDING):
@@ -74,8 +105,8 @@ def stable(root, item):
             or state.get("UnitFileState") != ("static" if item == "xray_dns" else "enabled")
             or state.get("NeedDaemonReload") != "no"
             or state.get("CanStart") != "yes" or state.get("CanStop") != "yes"
-            or state.get("DropInPaths") or state.get("TriggeredBy") or not idle_dependents(root, item, state)):
-        raise Refused("Нужна остановленная служба с включённым автозапуском, без переопределений и ожидающих задач.")
+            or not stock_override(root, item, state) or state.get("TriggeredBy") or not idle_dependents(root, item, state)):
+        raise Refused("Нужна остановленная служба с включённым автозапуском, без сторонних переопределений и ожидающих задач.")
     expected = ["/etc/systemd/system/" + unit]
     if item in ("az", "vpn"):
         expected = [p + "/systemd/system/kresd@.service" for p in ("/usr/lib", "/lib")]

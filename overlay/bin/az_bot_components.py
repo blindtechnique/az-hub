@@ -19,7 +19,8 @@ import telegram_store
 import az_paths
 import az_mtproxyl
 import az_calls_linux
-from az_bot_limits import Authorize, Outcome, confirmed, grant
+from az_approval import ApprovalRequired
+from az_bot_limits import Authorize, ExpiredTicket, Outcome, confirmed, grant
 from az_bot_reader import CODE, Payload, features, fields, serve_request, unique_fields
 
 MAX_REQUEST = 4096
@@ -450,7 +451,16 @@ def respond(root: Path, raw: bytes) -> Payload:
         require(re.fullmatch("[a-f0-9]{20}",result["job"]))
         return dict(started=True)
 
-    result = confirmed(root, "components", actor, request, data.get("confirm",""), perform)
+    try:
+        result = confirmed(root, "components", actor, request, data.get("confirm",""), perform)
+    except ExpiredTicket:
+        if op != "doctor_fix":
+            raise
+        raise Refused("Время подтверждения истекло. Откройте новый план исправления.") from None
+    except ApprovalRequired:
+        if op != "doctor_fix":
+            raise
+        raise Refused("Нужно подтверждение в консоли. Откройте новый план и подтвердите его через SSH.") from None
     check()
     return result
 

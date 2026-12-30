@@ -140,6 +140,34 @@ def connection_policy(group: Config, rule: Config | None) -> Config | None:
     return az_connections.project(group, "vless", rule)
 
 
+def credential_ref(user: Config) -> str:
+    raw = json.dumps(["vless", [user["az"], user["vpn"]]], separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def check_replacement(old: Config, new: Config, path: Path) -> None:
+    """A plain VLESS write must not orphan the registry's ACL or billing identity."""
+    shared = old["users"].keys() & new["users"].keys()
+    changed = [old["users"][name] for name in shared
+               if any(old["users"][name][m] != new["users"][name][m] for m in ("az", "vpn"))]
+    if not changed:
+        return
+    try:
+        data = json.loads(path.read_bytes())
+        if data.get("version") != 1:
+            raise ValueError
+        registered = {ref for g in data["groups"].values() for ref in g["refs"]}
+    except FileNotFoundError:
+        if path.is_symlink() or any(u.get("hub_access") or u.get("device_binding") for u in changed):
+            raise ValueError("Для замены UUID проверьте реестр AZ Hub") from None
+        return
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise ValueError("Для замены UUID проверьте реестр AZ Hub") from None
+    if any(credential_ref(u) in registered for u in changed):
+        raise ValueError("Нельзя подменить UUID привязанного профиля VLESS. Для смены ссылки "
+                         "используйте az-vless rotate. Для замены ключей используйте карточку клиента.")
+
+
 def project_access(c: Config, path: Path) -> None:
     """Match both immutable credentials. Keep a prior hold if metadata is unavailable."""
     try:
@@ -167,8 +195,7 @@ def project_access(c: Config, path: Path) -> None:
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return
     for user in c["users"].values():
-        raw = json.dumps(["vless", [user["az"], user["vpn"]]], separators=(",", ":"))
-        ref = hashlib.sha256(raw.encode()).hexdigest()
+        ref = credential_ref(user)
         if ref in rules:
             if rules[ref] is None:
                 user.pop("hub_access", None)

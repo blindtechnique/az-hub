@@ -550,6 +550,8 @@ def switch_release(release):
 
 def apply(c, release=None, fresh=False, recovering=False, periodic=False, *, resuming_install=False):
     old = None if fresh or recovering else read()
+    if old and not periodic:
+        access.check_replacement(old, c, delivery.registry_path(ETC.parent.parent))
     if release and old and c == old:
         # Only an in-place upgrade can consult the previous publication. A failed
         # switch may also rebuild the old feed while checkpointing quota usage.
@@ -1093,6 +1095,7 @@ def main(a):
             f.write(encode(binding_snapshot(c)))
     elif cmd == "restore":
         restored = prepare_snapshot(c, a)
+        access.check_replacement(c, restored, delivery.registry_path(ETC.parent.parent))
         review_restore(c, restored, a)
         nets = net.discover(restored, check_port=set(p.public_ports(restored)) - set(p.public_ports(c)))
         build(restored, nets, XR)
@@ -1220,7 +1223,7 @@ def main(a):
                                       page_apps=["happ"], page_json=False)
             # Registration follows the helper's receipt. Enforce the selected
             # mode in the very first Xray configuration and subscription feed.
-            mode = getattr(a, "initial_mode", None) or ("az" if expected == "new" else "both")
+            mode = getattr(a, "initial_mode", None) or "az"
             if mode != "both":
                 c["users"][a.name]["hub_access"] = dict(
                     until=0, paused=False, disabled_modes=["vpn" if mode == "az" else "az"])

@@ -353,9 +353,17 @@ class Guided(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.fix(44, offer["confirm"])
         az_approval.configure(self.root, "components:on")
+        expired = self.fix()
+        with patch("az_bot_limits.time.monotonic", return_value=10**12):
+            denied = self.fix(ticket=expired["confirm"])
+        self.assertEqual(denied["error"], "validation")
+        self.assertIn("истекло", denied["message"])
+        self.assertNotIn(expired["confirm"], denied["message"])
         p = self.fix()
-        with self.assertRaises(PermissionError):
-            self.fix(ticket=p["confirm"])
+        denied = self.fix(ticket=p["confirm"])
+        self.assertEqual(denied["error"], "validation")
+        self.assertIn("подтверждение в консоли", denied["message"])
+        self.assertNotIn(p["approval"], denied["message"])
         with self.assertRaises(ValueError):
             self.fix(ticket=p["confirm"], case="calls")
         self.assertFalse(self.operations)
@@ -367,6 +375,48 @@ class Guided(unittest.TestCase):
             self.fix(ticket=p["confirm"])
         self.assertEqual((self.root / repair.BACKUP).stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.root / repair.PENDING).exists())
+
+    def test_only_exact_stock_knot_override_and_fresh_plan(self):
+        path = self.write(repair.KNOT_OVERRIDE.lstrip("/"),
+                          "[Unit]\nBefore=antizapret.service\n\n[Service]\n"
+                          "LimitNPROC=infinity\nTasksMax=infinity\nLimitNOFILE=infinity")
+        data = path.read_bytes()
+        self.unit["DropInPaths"] = repair.KNOT_OVERRIDE
+        plan = self.fix()
+        path.write_bytes(data+b"\nExecStartPost=/bin/false\n")
+        self.assertEqual(self.fix(ticket=plan["confirm"])["error"], "validation")
+        self.assertEqual(self.fix()["error"], "validation")
+        path.write_bytes(data)
+        path.chmod(0o666)
+        self.assertEqual(self.fix()["error"], "validation")
+        path.chmod(0o644)
+        with patch.dict(self.unit, DropInPaths=repair.KNOT_OVERRIDE+" /etc/another.conf"):
+            self.assertEqual(self.fix()["error"], "validation")
+        copy = path.with_suffix(".copy")
+        path.rename(copy)
+        path.symlink_to(copy)
+        self.assertEqual(self.fix()["error"], "validation")
+        path.unlink()
+        copy.rename(path)
+        self.assertFalse(self.operations)
+        self.assertIn("DNS отвечает", self.fix(ticket=self.fix()["confirm"])["text"])
+        self.assertEqual(self.operations, ["start"])
+
+    def test_forwarding_probe_is_bounded_and_optional(self):
+        f = self.write("proc/sys/net/ipv4/ip_forward", "0\n")
+        original = route.small
+        def bounded(path, limit=4194304):
+            if path == f:
+                self.assertLessEqual(limit, 64)
+            return original(path, limit)
+        with patch.object(route, "small", side_effect=bounded):
+            self.assertIn("Пересылка IPv4 на сервере выключена", doctor.read(self.root, dict(self.fields, op="diagnose"))["text"])
+        def denied(path, *args):
+            if path == f:
+                raise OSError(12, "simulated procfs error")
+            return original(path, *args)
+        with patch.object(route, "small", side_effect=denied):
+            self.assertIn("Не удалось проверить пересылку IPv4", doctor.read(self.root, dict(self.fields, op="diagnose"))["text"])
 
     def test_stale_changed_file_and_protected_units(self):
         for prop, value in (("ActiveState", "active"), ("UnitFileState", "disabled"), ("DropInPaths", "/etc/unsafe"),

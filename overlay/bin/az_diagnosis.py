@@ -280,8 +280,15 @@ def diagnosis(root, data):
             if card.get("speed_warning"):
                 lines.append("Применение ограничения скорости не подтверждено.")
             lines.append("Сравните Wi-Fi и мобильную сеть, проверьте MTU. Один снимок не измеряет потери пакетов.")
-        if route.small(root / "proc/sys/net/ipv4/ip_forward").strip() == "0":
+        # procfs may allocate the entire requested buffer even for a two-byte sysctl.
+        try:
+            forwarding = route.small(root / "proc/sys/net/ipv4/ip_forward", 64).strip()
+        except OSError:
+            forwarding = ""
+        if forwarding == "0":
             lines.append("Пересылка IPv4 на сервере выключена.")
+        elif forwarding != "1":
+            lines.append("Не удалось проверить пересылку IPv4 на сервере.")
         if address is not None:
             lines.extend(route.report(root, row, mode, address, cfg))
         elif mode in fixes:

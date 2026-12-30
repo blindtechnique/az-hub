@@ -12,7 +12,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 Interface = tuple[str, str, str]
 PeerNames = dict[str, tuple[str, str, str]]
@@ -25,7 +26,8 @@ def interfaces(awg_dir: str, have: Callable[[str], bool]) -> list[Interface]:
     * ванильный WireGuard AntiZapret — antizapret/vpn, бинарник wg.
       В parallel-режиме имена НЕ пересекаются (наши antizapret-awg/vpn-awg),
       так что оба слоя видны одновременно. wg может отсутствовать (на серверах,
-      где ваниль ставит только amneziawg-tools) — тогда просто пропускаем.
+      где ваниль ставит только amneziawg-tools). Активный интерфейс всё равно
+      нужно проверить, иначе квота может пропустить расход.
     """
     env = os.path.join(awg_dir, "services.env")
     az, vpn, mode = "antizapret", "vpn", "replace"
@@ -57,8 +59,18 @@ def interfaces(awg_dir: str, have: Callable[[str], bool]) -> list[Interface]:
                 layer3 = line.split("=", 1)[1].strip().strip("'\"")
             elif line.startswith("MODE="):
                 mode = line.split("=", 1)[1].strip().strip("'\"")
-    except OSError:
-        pass
+    except FileNotFoundError:
+        # A stock installation (including VLESS tools) has no services.env.
+        # Old replace installations can still have AWG under the stock names.
+        # Never count the same device as both WG and AWG.
+        if os.path.lexists(env):
+            raise
+        layer31 = any(os.path.exists(os.path.join(awg_dir, i + ".conf")) for i in ("az-awg31", "vpn-awg31"))
+        if not any(os.path.exists(os.path.join(awg_dir, i + ".conf")) for i in (az, vpn)):
+            mode, layer2 = "keep", "0"
+            if any(os.path.exists(os.path.join(awg_dir, i + ".conf"))
+                   for i in ("antizapret-awg", "vpn-awg")):
+                az, vpn, layer2 = "antizapret-awg", "vpn-awg", "1"
 
     result = [(az, "awg", "awg2"), (vpn, "awg", "awg2")] if layer2 == "1" else []
     # слой 3.0: интерфейсы userspace-датапаса. Счётчики rx/tx/handshake amneziawg-go
@@ -73,7 +85,8 @@ def interfaces(awg_dir: str, have: Callable[[str], bool]) -> list[Interface]:
     # ванильные WG-интерфейсы добавляем только когда они НЕ совпадают с нашими
     # (в parallel/keep — не совпадают; в legacy replace наши имена = ванильные,
     #  отдельного ванильного слоя там нет). Опрашиваем через wg, если он есть.
-    if mode in ("parallel", "keep") and have("wg"):
+    if mode in ("parallel", "keep") and (have("wg") or any(
+            os.path.exists(os.path.join("/sys/class/net", name)) for name in ("antizapret", "vpn"))):
         result += [("antizapret", "wg", "vanilla"), ("vpn", "wg", "vanilla")]
     return result
 
@@ -114,12 +127,12 @@ class CallCounters:
     time. Never feed an engine's own checkpoint back into the same generation.
     """
 
-    def __init__(self, iface, index, runtime=Path("/run")):
+    def __init__(self, iface: str, index: int, runtime: Path = Path("/run")) -> None:
         if iface not in ("antizapret", "vpn") or type(index) is not int or index <= 0:
             raise ValueError("Invalid WG device")
         self.path = runtime / ("az-hub-wg-" + iface + ".counters")
         self.index = index
-        self.saved = {}
+        self.saved: dict[str, list[int]] = {}
         try:
             data = json.loads(self.path.read_bytes())
         except FileNotFoundError:
@@ -137,16 +150,16 @@ class CallCounters:
                 raise ValueError("Invalid WG counters")
 
     @staticmethod
-    def tag(public):
+    def tag(public: bytes) -> str:
         return hashlib.sha256(public).hexdigest()
 
-    def resume(self, tag, rx, tx, hs):
+    def resume(self, tag: str, rx: int, tx: int, hs: int) -> tuple[int, int, int]:
         old = self.saved.get(tag)
         if old is None or rx < old[0] or tx < old[1]:
             return rx, tx, hs
         return rx + old[2], tx + old[3], max(hs, old[4])
 
-    def attach(self, peers):
+    def attach(self, peers: Mapping[str, dict[str, Any]]) -> None:
         """One immutable baseline per engine, read after the kernel device is down."""
         for key, peer in peers.items():
             rx, tx = int(peer["rx_bytes"]), int(peer["tx_bytes"])
@@ -154,7 +167,7 @@ class CallCounters:
             totals = self.resume(self.tag(bytes.fromhex(key)), rx, tx, int(peer["hs"]))
             peer["rx_bytes"], peer["tx_bytes"], peer["hs"] = map(str, totals)
 
-    def checkpoint(self, peers, readings):
+    def checkpoint(self, peers: Mapping[str, dict[str, Any]], readings: Mapping[str, Mapping[str, Any]]) -> None:
         """Publish before replying to a stats poll, including the last handshake."""
         if peers.keys() != readings.keys():
             raise ValueError("Incomplete WG snapshot")
@@ -177,7 +190,7 @@ class CallCounters:
             Path(tmp).unlink(missing_ok=True)
         self.saved = values
 
-    def kernel_dump(self, text):
+    def kernel_dump(self, text: str) -> str:
         """Only native wg dumps need the offset. The TUN already reports totals."""
         if not self.saved or not text:
             return text

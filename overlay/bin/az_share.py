@@ -19,7 +19,7 @@ from az_share_files import (
 )
 from az_share_policy import (
     delivery_apps, downloads, incy_targets, policy_apps, preview, published_selection,
-    retain_policy, vless_mode,
+    narrow_vless, retain_policy, vless_mode,
 )
 
 # Preserve the public helpers used by older CLI, router and page integrations.
@@ -177,7 +177,7 @@ def choices(root, card, pages, issues, *, live=None, snapshot=None, incy_vless=N
                     continue
                 try:
                     digest, content, _ = source(root, row, fmt, mode, pages)
-                    actual = vless_mode(content, mode, disabled) if fmt == "vless" else mode
+                    actual = vless_mode(narrow_vless(content, mode, disabled), mode, disabled) if fmt == "vless" else mode
                 except ERRORS:
                     continue
                 if live is not None and actual and mode not in disabled:
@@ -344,9 +344,9 @@ def extend_card(root, group, issued):
 
 
 def repair_quic(root, groups, inventory):
-    """Backfill pre-selector 2.0 pages and missing QUIC without rotating any URL."""
+    """Only legacy AWG 3.1 selectors could miss QUIC at launch. Leave 2.0 grants as issued."""
     rows = {r["ref"]: dict(r, service=registry.service(r)) for r in inventory["records"]
-            if r.get("version") in PRESET_VERSIONS and allowed(r, inventory["issues"])}
+            if r.get("version") == "3.1" and allowed(r, inventory["issues"])}
     count = 0
     for group in groups.values():
         for item in group.get("share", {}).get("items", []):
@@ -355,18 +355,18 @@ def repair_quic(root, groups, inventory):
             ref = item.get("ref")
             if not isinstance(ref, str) or ref not in rows or ref not in group["refs"]:
                 continue
-            legacy = rows[ref]["version"] == "2.0" and "variants" not in item
-            if not legacy and (not isinstance(item.get("variants"), dict) or "testa" in item["variants"]):
+            variants = item.get("variants")
+            if not isinstance(variants, dict) or not variants or "testa" in variants:
                 continue
             try:
                 digest, raw, _ = source(root, rows[ref], "awg", item["mode"], {})
                 if digest != item.get("digest"):
                     continue
-                extra = alternatives(root, rows[ref], raw, only=None if legacy else "testa")
+                extra = alternatives(root, rows[ref], raw, only="testa")
             except ERRORS:
                 continue
             if extra:
-                item.setdefault("variants", {}).update(extra)
+                variants.update(extra)
                 count += 1
     return count
 
@@ -589,7 +589,8 @@ def issue(root, groups, card, op, arg, confirm, issues):
             if item["fmt"] == "vless" and item["ref"] in scopes:
                 row = next(r for r in card["profiles"] if r["ref"] == item["ref"])
                 _, page, _ = source(root, row, "vless", item["mode"], pages)
-                require(vless_mode(page, item["mode"], registry.disabled_modes(card, row)) == scopes[item["ref"]],
+                disabled = registry.disabled_modes(card, row)
+                require(vless_mode(narrow_vless(page, item["mode"], disabled), item["mode"], disabled) == scopes[item["ref"]],
                         "VLESS ещё применяет режимы доступа. Откройте страницу через несколько секунд.")
     keep_token = (registry.fingerprint("share-keep", key, card["revision"], base, old["token"], selected,
                                        details, proxy_revision, proxy_visible)[:24]
@@ -783,6 +784,7 @@ def resolve(root, token, standalone=False, *, groups=None, inventory=None):
                         return amnezia(content, filename[:-5], fmt == "am")
                     return filename, content
                 if fmt == "vless":
+                    content = narrow_vless(content, mode, disabled)
                     bundle = {k:content[k] for k in ("expires", "usage", "choices", "files", "combined",
                                                      "amneziaFiles", "amneziaKeys") if k in content}
                     if row.get("hwid"):

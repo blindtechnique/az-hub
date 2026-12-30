@@ -50,7 +50,8 @@ awg-obfuscation --v31 --show     # Отдельная 3.1 рядом с 3.0
 
 ```bash
 az-vless list                               # Действующие клиенты
-az-vless add phone --days 7                  # На 7 дней, без --days бессрочно
+az-vless add phone --days 7                  # Только AntiZapret на 7 дней, без --days бессрочно
+az-vless add laptop --initial-mode both     # Явно открыть AntiZapret и полный VPN
 az-vless subscriptions phone --app happ                      # AntiZapret, все доступные транспорты
 az-vless subscriptions phone --app v2rayng --access both     # AntiZapret и полный VPN
 az-vless subscriptions phone --app happ --access vpn          # Только полный VPN
