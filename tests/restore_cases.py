@@ -263,6 +263,28 @@ esac''')
         self.assertNotIn("[Peer]", self.conf.read_text())
 
     @unittest.skipUnless(AZ, "AZ Hub registry")
+    def test_timer_releases_awg_before_retrying_transient_registry_contention(self):
+        private = next(line.split("=", 1)[1].strip() for line in self.profile.read_text().splitlines()
+                       if line.startswith("PrivateKey"))
+        ref = hashlib.sha256(json.dumps(["awg2/vpn", "pub-" + private], separators=(",", ":")).encode()).hexdigest()
+        path = self.d / "client-registry.json"
+        path.write_text(json.dumps(dict(version=1, groups={ref[:20]: dict(refs=[ref], public=[], description='')})))
+        self.ledger.write_text(f"old\t{self.svc}\t1\n")
+        # Release the writer only during backoff, after acquiring the AWG lock.
+        self.stub("sleep", 'flock -n "$AWG_LOCK" true && flock -u "$WRITER"')
+        with path.with_suffix(".actions.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # The dispatcher uses descriptor 9 for the AWG lock.
+            with os.fdopen(fcntl.fcntl(lock, fcntl.F_DUPFD, 32), "a") as holder:
+                result = subprocess.run(["bash", self.d / CLI, "expire-check"], cwd=self.r, capture_output=True,
+                                        env=dict(self.env, WRITER=str(holder.fileno())), timeout=15,
+                                        pass_fds=(holder.fileno(),))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(path.read_bytes())["groups"][ref[:20]]["expired_awg"], {ref: 1})
+        self.assertFalse(self.profile.exists() or self.ledger.read_text())
+        self.assertNotIn("[Peer]", self.conf.read_text())
+
+    @unittest.skipUnless(AZ, "AZ Hub registry")
     def test_timer_records_only_confirmed_expiry_and_retries_busy_registry(self):
         private = next(line.split("=", 1)[1].strip() for line in self.profile.read_text().splitlines()
                        if line.startswith("PrivateKey"))

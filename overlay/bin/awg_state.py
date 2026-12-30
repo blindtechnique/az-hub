@@ -103,7 +103,6 @@ def remove_peer(path, pub):
     atomic(path, without_peer(path.read_bytes().decode("utf-8"), pub).encode())
 
 
-
 def remove_exports(base):
     # Legacy names can overlap. Drop ambiguous caches, but protect the new
     # QR of a surviving client when a historical name ends in .conf or .vpn.
@@ -165,7 +164,11 @@ def main(cmd, *args):
     elif cmd == "expiry":
         set_expiry(path, *args[1:])
     elif cmd == "expired":
-        record_expiry(path, *args[1:])
+        try:
+            record_expiry(path, *args[1:])
+        except BlockingIOError:
+            # The shell must release the AWG lock before retrying the registry.
+            raise SystemExit(os.EX_TEMPFAIL) from None
     elif cmd == "remove":
         remove_peer(path, args[1])
     elif cmd == "append":
