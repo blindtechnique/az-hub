@@ -19,13 +19,13 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 **Попробовать без установки** · [Бот](https://blindtechnique.github.io/az-hub/demo.html) · [Консоль](https://blindtechnique.github.io/az-hub/console.html) · [Страница подключения](https://blindtechnique.github.io/az-hub/connect.html)
 
-[Стабильная версия 1.7.1](https://github.com/blindtechnique/az-hub/releases/tag/v1.7.1) · [История изменений](CHANGELOG.md)
+[Стабильная версия 1.8.0](https://github.com/blindtechnique/az-hub/releases/tag/v1.8.0) · [История изменений](CHANGELOG.md)
 
 </div>
 
 ## Быстрый старт
 
-Команды ниже устанавливают тестовую ветку `alpha`. Для нового сервера рекомендуем Ubuntu 24.04 на amd64. Перед установкой проверьте [системные требования](docs/installation.md#системные-требования) и [ограничения VLESS](docs/vless.md#ограничения-vless).
+Команды ниже устанавливают стабильную ветку `main`. Для нового сервера рекомендуем Ubuntu 24.04 на amd64. Перед установкой проверьте [системные требования](docs/installation.md#системные-требования) и [ограничения VLESS](docs/vless.md#ограничения-vless).
 
 Подключитесь к серверу по SSH от `root`. Скопируйте блок для своего случая. Если проект уже есть в `/root/az-hub`, проверьте ветку командой `git -C /root/az-hub branch --show-current`. В пунктах 1–3 пропускайте установку Git и клонирование только при совпадении ветки. Если ветка другая, используйте отдельный каталог для клонирования и перехода в него.
 
@@ -37,7 +37,7 @@ OpenVPN · WireGuard · AmneziaWG 1.5, 2.0 и 3.1 · VLESS
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh
 ```
 
@@ -47,7 +47,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git python3 &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --check-base
 ```
 
@@ -67,7 +67,7 @@ cd /root/az-hub && bash install.sh
 
 ```bash
 apt-get update && apt-get install -y git &&
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&
 cd /root/az-hub && bash install.sh --recover
 ```
 
@@ -84,7 +84,7 @@ bash /var/lib/az-hub/recovery/project/install.sh --recover
 Если уже установлен AWG из **az-awg2**, сохраните резервную копию вне VPS и откройте вторую SSH-сессию. Скачайте AZ Hub в новый каталог и проверьте план.
 
 ```bash
-git clone --branch alpha --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-migration &&
+git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub-migration &&
 cd /root/az-hub-migration && bash install.sh --update --plan
 ```
 
