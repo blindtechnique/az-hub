@@ -7,17 +7,15 @@ import subprocess
 import time
 
 import az_connections
+import az_diagnosis_repair as server
 import az_diagnosis_route as route
 from az_diagnosis_route import Refused
 
 
 CASES = {"address": "Куда идёт адрес?", "site": "Не открывается сайт",
          "calls": "Не работают звонки WhatsApp", "internet": "Подключено, но нет интернета",
-         "unstable": "Связь прерывается", "subscription": "Не обновляется подписка",
-         "repair": "Исправить"}
+         "unstable": "Связь прерывается", "subscription": "Не обновляется подписка"}
 MODES = {"az": "AntiZapret", "vpn": "Полный VPN"}
-UNITS = {"az": "kresd@1.service", "vpn": "kresd@2.service",
-         "page": "az-hub-page.socket", "feed": "az-vless-feed.socket", "vless": "az-vless.service"}
 FIELDS = ("key", "ref", "mode", "case")
 
 
@@ -90,7 +88,7 @@ def access_problem(card, row, mode):
             return "Не удалось проверить срок сертификата OpenVPN."
     if expiry and expiry <= time.time():
         return "Срок профиля истёк."
-    if card.get("access_warning"):
+    if card.get("missing") or card.get("access_warning"):
         return "Применение прав на сервере не подтверждено. Проверьте раздел ограничений."
     return ""
 
@@ -113,21 +111,6 @@ def transports(root, row, mode):
         unit = {"wg": "wg-quick@", "awg2": "awg-quick@", "awg3": "awg3@", "awg31": "awg3@"}.get(kind)
         return {iface: unit + iface + ".service"} if unit else {}
     return {dev: az_calls_linux.UNITS[dev][1] for dev in devices}
-
-
-def service_info(root, unit):
-    result = route.command(root, "systemctl", "show", "--property=ActiveState,LoadState,NRestarts", unit)
-    if not result or result.returncode:
-        return {}
-    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-
-
-def status(root, unit):
-    props = service_info(root, unit)
-    if props.get("LoadState") == "not-found":
-        return "не установлена"
-    return {"active": "работает", "inactive": "остановлена", "failed": "ошибка запуска",
-            "activating": "запускается", "deactivating": "останавливается"}.get(props.get("ActiveState"), "неизвестно")
 
 
 def subscription(root, card, row, mode):
@@ -169,18 +152,6 @@ def subscription(root, card, row, mode):
     if not vless and "incy" not in apps:
         lines.append("В этом варианте выдачи нет AWG для подписки INCY.")
     return lines, (["page"] if standalone else []) + (["feed"] if vless or not standalone else [])
-
-
-def applicable(root, card, row, data):
-    mode = data["mode"]
-    if data["case"] == "subscription":
-        return subscription(root, card, row, mode)[1]
-    result = ["vless"] if row["source"] == "vless" else []
-    if route.local_dns(mode, route.settings(root)):
-        result.append(mode)
-    if data["case"] == "repair":
-        result.extend(subscription(root, card, row, mode)[1])
-    return result
 
 
 def calls(root, row, mode, devices):
@@ -239,7 +210,6 @@ def calls(root, row, mode, devices):
 
 
 def diagnosis(root, data):
-    import az_diagnosis_repair as repair
     validate(data)
     case, mode = data["case"], data["mode"]
     address = route.target(data["target"]) if case in ("address", "site") else None
@@ -252,25 +222,24 @@ def diagnosis(root, data):
         lines.append("В карточке есть профили без записи на сервере.")
     if card.get("budget", {}).get("slowed"):
         lines.append("Квота исчерпана, действует пониженная скорость.")
-    cfg = route.settings(root)
     if case == "subscription":
-        details, fixes = subscription(root, card, row, mode)
+        details, services = subscription(root, card, row, mode)
         lines.extend(details)
-        lines.append("HTTPS · nginx · " + status(root, "nginx.service"))
+        lines.append("HTTPS · nginx · " + server.status(root, "nginx.service"))
         lines.append("Доступность с устройства не проверялась. Ссылка и ключи не запрашиваются.")
-    elif case == "repair":
-        fixes = applicable(root, card, row, data)
-        lines.append("Проверяю службы для выбранного подключения. Запуск возможен только для остановленных служб с автозапуском.")
     else:
-        fixes = applicable(root, card, row, data)
+        cfg = route.settings(root)
+        services = ["vless"] if row["source"] == "vless" else []
+        if route.local_dns(mode, cfg):
+            services.append(mode)
         devices = transports(root, row, mode)
         if not devices:
             lines.append("Не удалось определить интерфейс профиля.")
         for dev, unit in devices.items():
-            if unit != UNITS["vless"]:
-                lines.append(f"{dev} · {status(root, unit)}")
+            if unit != server.UNITS["vless"]:
+                lines.append(f"{dev} · {server.status(root, unit)}")
             if case == "unstable":
-                restarts = service_info(root, unit).get("NRestarts", "")
+                restarts = server.service_info(root, unit).get("NRestarts", "")
                 if restarts.isdigit() and int(restarts):
                     lines.append(f"{dev} · автоперезапусков службы — {int(restarts)}. Проверьте журнал службы.")
         if case == "calls":
@@ -295,35 +264,28 @@ def diagnosis(root, data):
             lines.append("Не удалось проверить пересылку IPv4 на сервере.")
         if address is not None:
             lines.extend(route.report(root, row, mode, address, cfg))
-        elif mode in fixes:
-            lines.append("Локальная проверка DNS · " + ("есть ответ." if repair.dns_ok(root, mode) else "ответ не подтверждён."))
+        elif mode in services:
+            lines.append("Локальная проверка DNS · " + ("есть ответ." if server.dns_ok(root, mode) else "ответ не подтверждён."))
         else:
             lines.append("DNS полного VPN определяется профилем. Проверьте его на устройстве.")
         if case == "internet":
             lines.append("Если сайты по IP доступны, а по имени нет, проверьте домен через «Куда идёт адрес?».")
         if row["source"] == "vless":
-            lines.append("DNS внутри VLESS · " + status(root, "az-vless-dns.service"))
+            lines.append("DNS внутри VLESS · " + server.status(root, "az-vless-dns.service"))
         lines.append("Приложение может менять маршруты и DNS. Фактический путь с устройства и обратный трафик не проверены.")
-    fix = ""
-    for item in fixes:
-        state = status(root, UNITS[item])
-        title = {"az": "DNS AntiZapret", "vpn": "DNS полного VPN", "vless": "Xray",
-                 "page": "Страница подключения", "feed": "Подписки VLESS"}[item]
-        lines.append(f"{title} · {state}")
-        if not problem and not fix and state == "остановлена":
-            try:
-                repair.stable(root, item)
-                fix = item
-            except Refused as exc:
-                lines.append(str(exc))
-    if fix:
-        lines.append("Можно подготовить запуск " + UNITS[fix] + ". До подтверждения изменений не будет.")
-    elif not problem:
-        lines.append("Безопасного автоматического действия нет.")
-    return dict(text="\n".join(lines), fix=fix)
+    stopped = False
+    for item in services:
+        state = server.status(root, server.UNITS[item])
+        lines.append(f"{server.TITLES[item]} · {state}")
+        stopped |= state == "остановлена"
+    if stopped:
+        lines.append("Состояние общих служб можно проверить в разделе «Службы сервера».")
+    return dict(text="\n".join(lines))
 
 
 def read(root, data):
+    if data == {"op": "doctor_services"}:
+        return server.services(root)
     if data.keys() == {"op", "page"} and data["op"] == "ip_change":
         import az_diagnosis_ip
         return az_diagnosis_ip.report(root, data["page"])

@@ -9,7 +9,7 @@ import re
 import subprocess
 import time
 
-import az_diagnosis as doctor
+import az_diagnosis_route as route
 from az_diagnosis_route import Refused, command
 
 STORE = Path("var/lib/az-hub/components")
@@ -17,6 +17,9 @@ BACKUP = STORE / "doctor-before.json"
 PENDING = STORE / "doctor-pending.json"
 STALE = "Состояние изменилось. Повторите диагностику и откройте новый план."
 RECOVER = "Откат не подтверждён. Сверьте состояние службы с /var/lib/az-hub/components/doctor-pending.json."
+RELOAD_HINT = ("systemd ещё не перечитал настройки служб. Проверьте изменения и выполните в консоли сервера\n"
+               "systemctl daemon-reload\nЗатем нажмите «Проверить ещё раз».")
+SYNC_TIMER = "az-vless-sync.timer"
 # Only the exact installed templates from page_setup and units. Do not start
 # a unit just because it has the right name or listens on the expected port.
 TEMPLATES = {
@@ -25,28 +28,89 @@ TEMPLATES = {
     "vless": "749ce7ea27d76f45d933a604a62db74e34d66f246c66bfa2836e98580a33d62b",
     "xray_dns": "009c11a8fbfbe5c4360fa9b369e640d25339d4472d6edf0d32a5d771747455d7",
 }
+UNITS = {"az": "kresd@1.service", "vpn": "kresd@2.service",
+         "page": "az-hub-page.socket", "feed": "az-vless-feed.socket", "vless": "az-vless.service"}
+TITLES = {"az": "DNS AntiZapret", "vpn": "DNS полного VPN", "vless": "Xray",
+          "page": "Страница подключения", "feed": "Подписки VLESS"}
 # The private DNS unit is static, PartOf Xray and never an IPC operation.
-SERVICES = dict(doctor.UNITS, xray_dns="az-vless-dns.service")
+SERVICES = dict(UNITS, xray_dns="az-vless-dns.service")
 PROPS = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths",
          "InvocationID", "StateChangeTimestampMonotonic", "NeedDaemonReload", "CanStart", "CanStop", "Job",
          "MainPID", "NConnections", "TriggeredBy", "Listen", "PartOf", "BoundBy", "ConsistsOf", "RequiredBy")
 
 
+def service_info(root, unit):
+    result = route.command(root, "systemctl", "show", "--property=ActiveState,LoadState,NRestarts", unit)
+    if not result or result.returncode:
+        return {}
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def status(root, unit):
+    return status_text(service_info(root, unit))
+
+
+def status_text(props):
+    if props.get("LoadState") == "not-found":
+        return "не установлена"
+    return {"active": "работает", "inactive": "остановлена", "failed": "ошибка запуска",
+            "activating": "запускается", "deactivating": "останавливается"}.get(props.get("ActiveState"), "неизвестно")
+
+
 def dns_ok(root, mode):
-    from az_diagnosis_route import lookup
-    error, _ = lookup(root, "127.1.1.1" if mode == "az" else "127.2.2.2", "localhost")
+    error, _ = route.lookup(root, "127.1.1.1" if mode == "az" else "127.2.2.2", "localhost")
     return error in ("", "домен не найден", "нет IPv4 в ответе")
 
 
-def inspect(root, item):
-    unit = SERVICES[item]
-    proc = command(root, "systemctl", "show", "--property=" + ",".join(PROPS), unit)
-    if not proc or proc.returncode:
+def unit_properties(root, unit, names):
+    proc = command(root, "systemctl", "show", "--property=" + ",".join(names), unit)
+    if not proc:
         raise Refused("Состояние службы недоступно.")
     fields = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    if fields.get("Id") != unit or fields.get("LoadState") != "loaded":
+    if fields.get("Id") != unit or (proc.returncode and fields.get("LoadState") != "not-found"):
+        raise Refused("Состояние службы недоступно.")
+    return fields
+
+
+def properties(root, item):
+    return unit_properties(root, SERVICES[item], PROPS)
+
+
+def inspect(root, item):
+    fields = properties(root, item)
+    if fields.get("LoadState") != "loaded":
         raise Refused("Служба не загружена в systemd. Проверьте установку.")
     return fields
+
+
+class ReloadRequired(Refused):
+    """A single daemon-reload applies to all affected units."""
+
+
+def check_reload(state):
+    if state.get("NeedDaemonReload") == "yes":
+        raise ReloadRequired(RELOAD_HINT)
+
+
+def xray_timer_hint(root, state):
+    # configure_boot() leaves direct startup disabled. The timer is read-only here.
+    try:
+        timer = unit_properties(root, SYNC_TIMER, ("Id", "LoadState", "ActiveState", "NeedDaemonReload", "Triggers"))
+    except Refused:
+        return f"Не удалось проверить таймер {SYNC_TIMER}. Откройте раздел «Общая диагностика»."
+    check_reload(timer)
+    if timer.get("LoadState") == "not-found":
+        return f"Таймер {SYNC_TIMER} не найден. Проверьте установку VLESS."
+    if (timer.get("LoadState") != "loaded"
+            or "az-vless-sync.service" not in timer.get("Triggers", "").split()):
+        return f"Проверьте настройки таймера {SYNC_TIMER}. Запуск Xray через него не подтверждён."
+    if timer.get("ActiveState") != "active":
+        return f"Таймер запуска Xray ({SYNC_TIMER}) не активен. Откройте раздел «Общая диагностика»."
+    hint = f"Запуском управляет таймер {SYNC_TIMER}."
+    if state.get("ActiveState") == "inactive":
+        hint += (" Подождите 15 секунд и нажмите «Проверить ещё раз»."
+                 " Если Xray не запустится, откройте раздел «Общая диагностика».")
+    return hint
 
 
 def idle_dependents(root, item, state):
@@ -59,7 +123,7 @@ def idle_dependents(root, item, state):
         if item == "xray_dns" and service == SERVICES["vless"]:
             continue
         if (service not in ("az-vless-entry.service", "az-vless-xhttp.service")
-                or doctor.status(root, service) not in ("остановлена", "не установлена")):
+                or status(root, service) not in ("остановлена", "не установлена")):
             return False
     return True
 
@@ -101,15 +165,24 @@ def stable(root, item):
         raise Refused(RECOVER)
     unit = SERVICES[item]
     state = inspect(root, item)
+    check_reload(state)
+    if item == "vless" and state.get("UnitFileState") == "disabled":
+        raise Refused(xray_timer_hint(root, state))
+    if state.get("UnitFileState") != ("static" if item == "xray_dns" else "enabled"):
+        raise Refused("Проверьте режим автозапуска службы.")
     if (state.get("ActiveState") != "inactive" or state.get("SubState") != "dead"
-            or state.get("UnitFileState") != ("static" if item == "xray_dns" else "enabled")
             or state.get("NeedDaemonReload") != "no"
             or state.get("CanStart") != "yes" or state.get("CanStop") != "yes"
             or not stock_override(root, item, state) or state.get("TriggeredBy") or not idle_dependents(root, item, state)):
-        raise Refused("Нужна остановленная служба с включённым автозапуском, без сторонних переопределений и ожидающих задач.")
+        raise Refused("Нужна остановленная служба без сторонних переопределений, активных зависимостей и ожидающих задач.")
     expected = ["/etc/systemd/system/" + unit]
     if item in ("az", "vpn"):
         expected = [p + "/systemd/system/kresd@.service" for p in ("/usr/lib", "/lib")]
+        # A stock Knot template alone does not identify a resolver used by AntiZapret.
+        setup = root / "root/antizapret/setup"
+        if (not setup.is_file() or setup.is_symlink()
+                or not route.local_dns(item, route.settings(root))):
+            raise Refused("Этот локальный DNS не настроен в AntiZapret.")
         if dns_ok(root, item):
             raise Refused("Резолвер уже отвечает. Запуск второго экземпляра не требуется.")
     if state.get("FragmentPath") not in expected:
@@ -128,7 +201,7 @@ def stable(root, item):
     if item == "vless":
         # Starting Xray must not bring up a network namespace or rebuild routes.
         if ((root / "etc/antizapret-vless/pending.json").exists()
-                or doctor.status(root, "az-vless-net.service") != "работает"):
+                or status(root, "az-vless-net.service") != "работает"):
             raise Refused("Сначала проверьте сеть и DNS VLESS в общей диагностике.")
         # Stopping Xray on rollback also stops its private resolver. Never
         # include a resolver which was serving anything before this operation.
@@ -140,18 +213,60 @@ def stable(root, item):
     return dict(state, sha256=digest)
 
 
-def preview(root, data):
-    card, row = doctor.selected(root, data)
-    item, mode = data["fix"], data["mode"]
-    if (item not in doctor.applicable(root, card, row, data)
-            or doctor.access_problem(card, row, mode)):
+def services(root):
+    """Read-only server inventory. A failed check must not hide the other services."""
+    pending = os.path.lexists(root / PENDING)
+    reload_needed = False
+    lines, options = [], []
+    for item, title in TITLES.items():
+        summary = ""
+        try:
+            state = properties(root, item)
+            summary = status_text(state)
+            if state.get("LoadState") not in ("loaded", "not-found"):
+                summary = "не загружена в systemd"
+            elif state.get("LoadState") == "loaded":
+                if state.get("ActiveState") == "active":
+                    if not healthy(root, item, state):
+                        summary = "запущена, проверка не пройдена"
+                    elif item == "vless":
+                        dns = inspect(root, "xray_dns")
+                        if not healthy(root, "xray_dns", dns):
+                            summary = "запущена, проверьте локальный DNS Xray"
+                        check_reload(dns)
+                check_reload(state)
+                if state.get("ActiveState") == "inactive" and not pending:
+                    stable(root, item)
+                    options.append(dict(fix=item, title=title))
+                elif item == "vless" and state.get("UnitFileState") == "disabled" and not pending:
+                    summary += ". " + xray_timer_hint(root, state)
+        except ReloadRequired:
+            summary += " · настройки изменились"
+            reload_needed = True
+        except Refused as exc:
+            summary = (summary + ". " if summary else "") + str(exc)
+        except (OSError, subprocess.SubprocessError):
+            summary = "не удалось проверить состояние"
+        lines.append(f"{title} · {summary}")
+    if pending:
+        lines.append("\n" + RECOVER)
+    elif reload_needed:
+        lines.append("\n" + RELOAD_HINT)
+    if options:
+        lines.append("\nЗапуск общей службы затронет всех, кто ей пользуется.")
+    elif not pending and not reload_needed:
+        lines.append("\nНет служб, которые можно безопасно запустить.")
+    return dict(text="\n".join(lines), options=options)
+
+
+def preview(root, item):
+    if not isinstance(item, str) or item not in UNITS:
         raise Refused(STALE)
     state = stable(root, item)
-    unit = doctor.UNITS[item]
-    fields = {k: data[k] for k in (*doctor.FIELDS, "fix")}
-    stamp = json.dumps([fields, card["client_id"], card["revision"], row["ref"], state], sort_keys=True)
+    unit = UNITS[item]
+    stamp = json.dumps(["start", unit, state], sort_keys=True)
     dependency = ["Вместе с Xray запустится его остановленный локальный DNS. Откат вернёт обе службы."] if item == "vless" else []
-    text = "\n".join([card["name"][:100] + " · " + doctor.label(row, mode),
+    text = "\n".join(["Службы сервера · " + TITLES[item],
                       f"Запустить {unit} · сейчас остановлена, автозапуск включён.",
                       *dependency,
                       "Служба общая для сервера. После запуска она снова сможет принимать запросы.",
@@ -215,21 +330,20 @@ def rollback(root, item, invocation):
         raise Refused(RECOVER)
 
 
-def apply(root, data, digest, authorize):
+def apply(root, item, digest, authorize):
     from az_calls import write
-    item = data["fix"]
     with locked(root):
         authorize()
-        if preview(root, data)["digest"] != digest:
+        if preview(root, item)["digest"] != digest:
             raise Refused(STALE)
-        unit = doctor.UNITS[item]
+        unit = UNITS[item]
         members = [item, "xray_dns"] if item == "vless" else [item]
         before = dict(unit=unit, state="inactive", substate="dead", enabled=True,
                       inactive=[SERVICES[k] for k in members],
                       digest=digest, timestamp=int(time.time()))
         write(root, BACKUP, before)
         authorize()
-        if preview(root, data)["digest"] != digest:
+        if preview(root, item)["digest"] != digest:
             raise Refused(STALE)
         write(root, PENDING, before)
         started = {}
@@ -264,4 +378,4 @@ def apply(root, data, digest, authorize):
                 raise Refused(RECOVER) from None
             raise Refused(f"Ошибка при исправлении. Откат подтверждён, {unit} снова остановлена.") from None
     test = "DNS отвечает" if item in ("az", "vpn") else "сокет слушает" if item in ("page", "feed") else "процесс Xray запущен"
-    return dict(text=f"{unit} · {test}. Повторная проверка службы прошла. Проверьте подключение на устройстве.")
+    return dict(text=f"{unit} · {test}. Повторная проверка службы прошла.")

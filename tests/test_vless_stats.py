@@ -310,6 +310,8 @@ class Doctor(unittest.TestCase):
             failure = check(1)
             self.assertIn("XHTTP настроен на TCP 24443", failure)
             self.assertIn("az-vless-xhttp.socket не активен", failure)
+            self.assertIn("az-vless-sync.timer не активен", failure)
+            self.assertIn("таймер отвечает за запуск Xray", failure)
             data = dict(port=443,az="10.74.1.0/24",vpn="10.74.2.0/24",fake="10.80.0.0/15",
                         dns="udp+tcp",mapping="tcp-ok",secret="PRIVATE",
                         warp=dict(policies=[dict(mode="az",route_and_nat=True)]))

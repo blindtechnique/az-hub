@@ -28,6 +28,7 @@ from az_access_units import (
 
 UTC = dt.timezone.utc
 EMPTY = dict(until=0, paused=False)
+MISSING_PROFILES = "Не все профили найдены"
 
 
 def selective_disconnect(root):
@@ -273,6 +274,17 @@ def policy_revision(group, now=None):
     return registry.fingerprint(*fields)
 
 
+def isolated_missing(report: dict) -> frozenset[str]:
+    """Accept an explicit card scope only on an otherwise completed pass."""
+    missing = report.get("missing_cards")
+    cards = report.get("cards")
+    if (report.get("errors") == [MISSING_PROFILES] and report.get("waiting_since") is None
+            and report.get("pending") == [] and isinstance(cards, dict) and isinstance(missing, list)
+            and missing and all(isinstance(k, str) and k in cards for k in missing)):
+        return frozenset(missing)
+    return frozenset()
+
+
 def status(path, key, group=None):
     try:
         report = json.loads((path.parent/"access-status.json").read_bytes())
@@ -286,13 +298,15 @@ def status(path, key, group=None):
         if not tracked_policy(group) and key not in report["cards"] and key not in report.get("pending", []):
             return {}
         expected = policy_revision(group)
-        if report["errors"]:
-            return dict(info, access_warning=" · ".join(report["errors"])[:350])
+        if report["errors"] or "missing_cards" in report:
+            missing = isolated_missing(report)
+            if not missing or key in missing:
+                return dict(info, access_warning=" · ".join(report["errors"])[:350] or MISSING_PROFILES)
         if report.get("waiting_since") is not None:
             return dict(info, access_warning="Ожидается синхронизация VLESS. Обновите карточку через несколько секунд.")
-        if report["cards"].get(key) == expected and time.time()-report["time"] < 65:
+        if report["cards"].get(key) == expected and 0 <= time.time()-report["time"] < 65:
             return dict(info, access_checked=report["time"])
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         info = {}
     return dict(info, access_warning="Применение ещё не подтверждено. Обновите карточку через несколько секунд.")
 
@@ -324,15 +338,17 @@ def scheduled_sync(root, sync_speed):
         warnings = sync_speed(root)
         if warnings:
             result = dict(result, speed_warnings=warnings)
+        missing = isolated_missing(result)
+        global_failure = bool(result.get("errors")) and not missing
         if (root / "var/lib/az-hub/components/mt-policies.json").is_file():
             import az_mt_policy
             # pending only tracks removed cards. A change to an existing one
             # can still be awaiting Xray without errors during its grace period.
-            ready = result.get("waiting_since") is None and not (result.get("errors") or result.get("pending") or warnings)
-            notices = az_mt_policy.sync(root, allow_resume=ready)
+            ready = result.get("waiting_since") is None and not (global_failure or result.get("pending") or warnings)
+            notices = az_mt_policy.sync(root, allow_resume=ready, skip_resume=missing)
             if notices:
                 result = dict(result, mt_warnings=notices)
-        if not (result.get("errors") or warnings) or not os.getenv("INVOCATION_ID"):
+        if not (global_failure or warnings) or not os.getenv("INVOCATION_ID"):
             return result
         if attempt == 10 or time.monotonic() + 2 >= deadline:
             return result
@@ -378,9 +394,12 @@ def doctor(root, now, command=subprocess.run):
             issues.append("таймер неактивен")
         if result.returncode or result.stdout.strip() != "success":
             issues.append("проверьте службу")
-        if report.get("errors") or report.get("waiting_since") is not None:
+        missing = isolated_missing(report)
+        if missing:
+            issues.append(f"Карточек с отсутствующими профилями — {len(missing)}. Проверьте их подключения")
+        elif report.get("errors") or report.get("waiting_since") is not None:
             issues.append("изменения ещё не применены")
-        stamp = last_success(report)
+        stamp = report.get("time") if missing else last_success(report)
         if stamp is None:
             issues.append("нет успешной сверки")
         else:
@@ -391,7 +410,7 @@ def doctor(root, now, command=subprocess.run):
         if timer:
             parts.append("таймер активен")
         if stamp is not None:
-            parts.append("последняя успешная сверка " + date)
+            parts.append(("частичная сверка " if missing else "последняя успешная сверка ") + date)
         return not issues, " · ".join(parts)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError):
         return False, "не удалось проверить таймер или прочитать результат сверки"
@@ -457,22 +476,31 @@ def sync(root, command=run, *, cycle=None):
         # A receipt is only evidence for an absent key. Restored peers always
         # take their original policy, even if a previous timer revoked them.
         present = set(policies)
-        if any(registry.missing_refs(g, present) for g in active.values() if not g.get("deleting")):
-            errors.append("Не все профили найдены")
+        missing = sorted(k for k, g in active.items() if not g.get("deleting")
+                         and registry.missing_refs(g, present))
+        if missing and inventory["issues"]:
+            # An incomplete inventory cannot prove which cards are affected.
+            errors.append("Проверьте реестр профилей")
         managed = sorted(previous | kinds)
         removed = (set(old.get("cards", {})) | set(old.get("pending", []))) - set(cards)
 
         waiting = None
 
         def record(tracked, issues):
-            payload = dict(time=now, cards=cards, managed=sorted(tracked), errors=issues,
-                           pending=sorted(removed) if issues or waiting is not None else [])
+            # Keep the aggregate warning for monitoring and older readers.
+            # Only a completed pass may isolate it and acknowledge removals.
+            incomplete = bool(issues) or waiting is not None
+            payload = dict(time=now, cards=cards, managed=sorted(tracked),
+                           errors=issues + ([MISSING_PROFILES] if missing else []),
+                           pending=sorted(removed) if incomplete else [])
+            if missing and not incomplete:
+                payload["missing_cards"] = missing
             receipt = cycle.receipt or old.get("quota")
             if receipt and any(g.get("budget", {}).get("limit") for g in active.values()):
                 payload["quota"] = receipt
             if waiting is not None:
                 payload["waiting_since"] = waiting
-            if (issues or waiting is not None) and last_success(old) is not None:
+            if (payload["errors"] or waiting is not None) and last_success(old) is not None:
                 payload["last_success"] = last_success(old)
             # Atomic JSON, private to root. Keep the cleanup obligation across crashes.
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
@@ -514,7 +542,9 @@ def sync(root, command=run, *, cycle=None):
                 errors.append(kind + " — " + (str(exc) if type(exc) is ValueError else "проверьте службу и файлы"))
         if waiting is not None:
             return record(managed, errors)
-        if root == Path("/") and not errors and any(due(g, now) for g in active.values()):
+        # A missing card cannot trigger pruning. The worker rechecks every
+        # candidate's original keys and grace period under the registry lock.
+        if root == Path("/") and not errors and any(due(g, now) and k not in missing for k, g in active.items()):
             try:
                 import az_job_limits
                 run("systemd-run", "--quiet", "--collect", "--no-block", "--unit=az-hub-prune",
@@ -524,7 +554,8 @@ def sync(root, command=run, *, cycle=None):
                 errors.append("Проверьте удаление в az-hub-prune.service")
         tracked = managed if errors else kinds
         # A fresh metering receipt needs its own time. Coalesce ACL-only heartbeats.
-        if (not cycle.receipt and not errors and not old.get("errors") and "waiting_since" not in old and old.get("cards") == cards
+        if (not cycle.receipt and not errors and not missing and not old.get("errors")
+                and "waiting_since" not in old and old.get("cards") == cards
                 and previous == set(tracked) and 0 <= now-old.get("time",0) < 30):
             return old
         return record(tracked, errors)

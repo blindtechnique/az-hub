@@ -100,7 +100,8 @@ article blockquote{margin:0;padding:6px 10px;border-left:3px solid #99f5dc;backg
 <button data-go="page"><b>03</b><span>Страница подключения<small>Сверьте старую ссылку с карточкой</small></span></button>
 <button data-go="modes"><b>04</b><span>Подключения<small>Проверьте, какие ключи продолжат работать</small></span></button>
 <button data-go="speed"><b>05</b><span>Скорость<small>Задайте общий лимит для всех устройств</small></span></button>
-<button data-go="alerts"><b>06</b><span>Уведомления<small>Настройте предупреждение об остатке трафика</small></span></button>
+<button data-go="doctor"><b>06</b><span>Доктор<small>Восстановите службу без выбора клиента</small></span></button>
+<button data-go="alerts"><b>07</b><span>Уведомления<small>Настройте предупреждение об остатке трафика</small></span></button>
 </nav>
 <p class="note">Анна уже привязана к карточке. Данные вымышлены, Telegram и сервер не используются. В демо нет ожидания между заявками. Приглушённые кнопки недоступны.</p><p class="related"><a href="console.html">Консоль ↗</a><a id="sampleLink" href="connect.html" target="_blank" rel="noopener">Открыть страницу Анны ↗</a></p><p id="sampleNote" class="note" role="status"></p>
 </section>
@@ -122,6 +123,7 @@ article blockquote{margin:0;padding:6px 10px;border-left:3px solid #99f5dc;backg
 </section>
 </main>
 <script src="assets/demo-base.js"></script>
+<script src="assets/demo-tools.js"></script>
 <script>
 const screenEl=document.querySelector('#screen');
 const vlApps={happ:'Happ и INCY',v2rayng:'v2rayNG',singbox:'sing-box',amnezia:'AmneziaVPN',files:'Скачивание JSON'};
@@ -130,7 +132,7 @@ let appDraft,routerDraft;
 const initial=()=>({created:Date.now(),days:30,speed:10,slow:false,alerts:true,threshold:10,quota:100,paused:false,az:true,vpn:true,apps:Object.keys(vlApps),
   routers:true,linked:false,awg:true,awgApps:['amnezia'],issued:['amnezia'],revoked:false,serial:1,period:0,critical:true,
   portal:true,intake:false,access:'legacy',proxy:false,proxyPolicy:false,proxyPaused:false,
-  keyboard:{owner:false,anna:false},base:createDemoBase(),assistant:{recent:{}},
+  keyboard:{owner:false,anna:false},base:createDemoBase(),server:demoServer(),assistant:{recent:{}},
   description:'Анна · телефон и ноутбук',notePublic:false,
   requests:[],tickets:[],devices:new Set(['phone','laptop']),
   hwidReset:false,bound:true,muted:new Set()});
@@ -237,6 +239,7 @@ function syncPageLink(personal){
   const selectedMode=modeName(shared);
   link.hidden=!hasPage||(personal&&!pageInMenu());
   if(!link.hidden)link.href='connect.html#'+new URLSearchParams({vless:+!!shared.length,ref:state.serial,days:state.days,quota:state.quota,
+    support:+state.server.support,...(state.notePublic?{note:state.description}:{}),
     az:+(!shared.length||shared.includes('az')),vpn:+shared.includes('vpn'),router:+state.routers,apps:state.apps.join(','),
     ...(awg?{awg31:issued.join(',')}:{}),...(proxyEnabled()&&state.linked?{mt:1}:{})});
   else link.removeAttribute('href');
@@ -245,6 +248,7 @@ function syncPageLink(personal){
   return {link,shared,awg,hasPage,selectedMode};
 }
 function render(page='home',announce=true,fromRequest=null,query=''){
+  demoCardChanges(state);
   const personal=page.startsWith('my')||page==='mine';
   const showKeyboard=setupKeyboard(personal);
   const base=state.base,baseNote=document.querySelector('#baseNote');
@@ -273,6 +277,17 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     personal?'В /my у Анны только её карточка. Управление доступом остаётся у администратора.':
     'В демо клиентское меню уже включено. На новом сервере его включает владелец в «Компонентах».';
 
+  function tools(previous){
+    return demoTools(state.server,{
+      bot:true,exit:()=>render(previous),paused:state.paused,linked:!state.revoked,
+      profiles:[['AmneziaWG 3.1 · AntiZapret',state.awg],['VLESS · AntiZapret',state.az],['VLESS · Полный VPN',state.vpn]],
+      screen(title,body,items,parent,confirm){
+        const icon=['Доктор','Службы сервера','Диагностика'].includes(title)?'🩺 ':'';
+        draw(icon+'<b>'+noteHTML(title)+'</b>\n\n'+noteHTML(body),
+          [...items.map(([name,action])=>[button(name,action)]),[button(confirm?'Отмена':'⬅️ Назад',parent)]],true);
+      }
+    });
+  }
   const rows=[];
   const button=(label,action)=>({label,action});
   const row=(...buttons)=>rows.push(buttons);
@@ -496,17 +511,36 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       text='🔐 <b>AZ Hub</b> · demo.invalid\nГлавное меню';
       row(go('👥 Клиенты','list'));
       if(state.portal)row(go('📨 Заявки','inbox'));
-      row(button('ℹ️ Информация'),button('🩺 Диагностика'));
-      row(go('🧩 Компоненты','components'));
-      row(go('🔄 Обновление','updates'),go('🔔 Уведомления','alerts'));
-      row(button('💾 Бэкап'),button('♻️ Восстановить'));
+      row(go('🩺 Диагностика','doctor'),go('📊 Отчёты','reports'));
+      row(go('🧩 Компоненты','components'),go('⚙️ Настройки','settings'));
+      row(go('🖥 Обслуживание','maintenance'));
       row(showKeyboard);break;
+    case 'doctor':
+      guide.textContent='Учебный пример. В «Службах сервера» запустите страницу подключения. Для DNS полного VPN первый запуск покажет откат, второй пройдёт успешно.';
+      return tools('main').doctor();
+    case 'settings':
+      text='⚙️ <b>Настройки</b>';
+      row(button('👤 Администраторы и права'));row(go('🔔 Уведомления','alerts'));back('main');break;
+    case 'reports':
+    case 'info':
+      text='🖥 <b>Сервер</b>\nКлиентов · 1\nСегодня · ↓ 1,4 ГБ  ↑ 92 МБ\nВсего · ↓ 35 ГБ  ↑ 3 ГБ';
+      if(page==='info')text+='\n\n🗒 <b>Версии</b>\nAZ Hub · 1.8.0\nUbuntu · 24.04 LTS';
+      row(go('🔄 Обновить',page));
+      if(page==='reports')row(button('📊 Отчёты за период и расписание'));
+      back(page==='reports'?'main':'maintenance');break;
+    case 'maintenance':
+      text='🖥 <b>Обслуживание</b>';
+      row(go('ℹ️ Информация о сервере','info'));row(go('🔄 Обновления','updates'));
+      row(button('💾 Резервные копии'));row(button('♻️ Восстановить из копии'));
+      row(button('📋 Журнал действий',()=>tools('maintenance').history()));back('main');break;
     case 'components':
       text='🧩 <b>Компоненты</b>\nШтатные протоколы · WireGuard / AmneziaWG 1.5, OpenVPN\nВсе компоненты установлены.';
       row(go('⚙️ AntiZapret','stock'));
       for(const name of ['🔒 OpenVPN','🛡 AmneziaWG 2.0','🛡 AmneziaWG 3.1','🔐 VLESS'])row(button(name));
       row(go('✈️ MTProxyL','proxyStatus'));
-      for(const name of ['🌐 Страница подключения','🏠 Заглушка'])row(button(name));
+      row(button('📞 Звонки WhatsApp',()=>tools('components').calls()));
+      row(button('🌐 Страница подключения',()=>tools('components').page()));
+      row(button('🏠 Заглушка'));
       row(go('👤 Клиентское меню','portal'));
       row(button('📋 Результат установки'));back('main');break;
     case 'stock':
@@ -543,7 +577,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       for(const name of ['🔎 Проверить обновления','⚙️ Канал обновлений · main','🔔 Релизы main · уведомления включены','📋 Результат обновления'])row(button(name));
       row(go('🔄 Обновление AntiZapret','basePlan'));
       row(button('🔎 Проверить код AntiZapret'));
-      row(go('📋 Обновить списки АнтиЗапрета','updateLists'));back('main');break;
+      row(go('📋 Обновить списки АнтиЗапрета','updateLists'));back('maintenance');break;
     case 'basePlan':{
       text=base.plan().join('\n');
       const until=Date.now()+120000;
@@ -876,8 +910,8 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     case 'extra':
       text='⚙️ <b>Управление клиентом</b> · Anna';
       row(go('📝 Описание','note'));
+      row(button('📋 История изменений',()=>tools('extra').history(true)));
       row(go('📁 Профили и ключи','profiles'));
-      row(button('История изменений'));
       row(button('Объединить'),button('Отделить профиль'));
       row(go('🗑 Удалить клиента','deleteClient'));
       back();break;
@@ -942,7 +976,7 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       for(const name of ['До остановки · 24 ч','До удаления · 24 ч'])notice(name);
       row(button((state.alerts?'🔔 ':'🔕 ')+'Остаток · '+state.threshold+'%',()=>{state.alerts=!state.alerts;render('alerts')}),go('Изменить порог','threshold'));
       for(const name of ['Квота исчерпана','Сброс HWID клиентом','Создание клиентов','Удаление клиентов','Вход по SSH'])notice(name);
-      row(go('🖥 Сервер','server'),button('📊 Отчёты'));back('main');break;
+      row(go('🖥 Сервер','server'),button('📊 Отчёты'));back('settings');break;
     case 'server':
       text='🖥 <b>Сервер</b>\n\nДоктор сообщит о новой критической ошибке и её устранении.';
       for(const name of ['Службы','Сверка доступа','Перезагрузка','Заполнение диска','Срок сертификатов','Модуль AWG','Обновление геобазы'])notice(name);

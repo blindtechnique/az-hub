@@ -52,10 +52,9 @@ def decode(raw: bytes) -> tuple[int, Payload]:
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
     elif op == "doctor_fix":
-        import az_diagnosis
-        require(data.keys() == {"op", *az_diagnosis.FIELDS, "fix", "confirm"})
-        az_diagnosis.validate(data)
-        require(type(data["fix"]) is str and data["fix"] in az_diagnosis.UNITS)
+        from az_diagnosis_repair import UNITS
+        require(data.keys() == {"op", "fix", "confirm"})
+        require(type(data["fix"]) is str and data["fix"] in UNITS)
         require(type(data["confirm"]) is str and (not data["confirm"] or HEX.fullmatch(data["confirm"])))
     elif op in ("mt_selfmask", "whatsapp"):
         require(data.keys() == {"op", "mode", "confirm"} and type(data["confirm"]) is str)
@@ -387,8 +386,8 @@ def respond(root: Path, raw: bytes) -> Payload:
     elif op == "adopt_mtproxyl":
         request["action"] = op
     elif op == "doctor_fix":
-        request.update(action=op, key=data["key"], ref=data["ref"], mode=data["mode"],
-                       case=data["case"], fix=data["fix"])
+        from az_diagnosis_repair import UNITS
+        request.update(action=op, arg=UNITS[data["fix"]])
     elif op in ("mt_selfmask", "whatsapp"):
         request.update(action=op, mode=data["mode"])
 
@@ -403,8 +402,8 @@ def respond(root: Path, raw: bytes) -> Payload:
             import az_diagnosis_repair as repair
             try:
                 if saved:
-                    return repair.apply(root, data, saved["digest"], approve)
-                proposal = repair.preview(root, data)
+                    return repair.apply(root, data["fix"], saved["digest"], approve)
+                proposal = repair.preview(root, data["fix"])
                 check()
                 return dict(text=proposal["text"]), proposal
             except repair.Refused as exc:

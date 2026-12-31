@@ -368,7 +368,7 @@ def main_menu(uid=None) -> InlineKeyboardMarkup:
             import client_portal
             if client_portal.menu_enabled():
                 rows.append([(quick_keyboard.REQUESTS, "rq:list:0")])
-    doctor = doctor_guided.HOME if registry_reader.isolated() and has_client_menu() else "doctor:run"
+    doctor = doctor_guided.HOME if registry_reader.isolated() else "doctor:run"
     rows.append([("🩺 Диагностика", doctor), ("📊 Отчёты", "menu:reports")])
     settings = ("⚙️ Настройки", "menu:settings")
     if manager(OWNER if uid is None else uid) or not standalone_vless():
@@ -693,7 +693,7 @@ def settings_panel(hub, state, pending=None):
 async def doctor_input(m: Message, state: FSMContext):
     if private_admin(m) and registry_reader.isolated():
         async with bot_jobs.activity(bot, m.chat.id):
-            return await doctor_guided.address(m, state, manager=manager, private_admin=private_admin)
+            return await doctor_guided.address(m, state, private_admin=private_admin)
 
 
 @dp.message(Flow.vless_probe, F.text)
@@ -1325,7 +1325,8 @@ async def _legacy_callback(c: CallbackQuery, state: FSMContext, d: str):
     if d in ("doctor:run", "doctor:deep", "doctor:selftest"):
         async with bot_jobs.activity(bot, c.message.chat.id):
             return await bot_doctor.overview(c, d, run=run, show=show, standalone=standalone_vless(),
-                                             python=PY, vless_path=VLESS)
+                                             python=PY, vless_path=VLESS,
+                                             target=doctor_guided.HOME if registry_reader.isolated() else "menu:main")
 
     if d == "backup:run":
         return await archives.archive_menu(c, "archive:save")

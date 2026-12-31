@@ -34,29 +34,32 @@ class ProbeError(Exception):
     pass
 
 
-def resolve_ipv4(host):
+def endpoint_port(value):
+    """Check the exported endpoint without looking up a restored server name."""
+    host, _, port = value.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ProbeError("неверный порт Endpoint")
     try:
-        return str(ipaddress.IPv4Address(host))
-    except ValueError:
-        pass
-    try:
-        # getaddrinfo itself has no portable timeout. Bound the host-side lookup.
-        result = subprocess.run(["getent", "ahostsv4", host], capture_output=True,
-                                text=True, timeout=10)
-        if result.returncode:
+        if host.startswith("[") and host.endswith("]"):
+            ipaddress.IPv6Address(host[1:-1])
+        elif re.fullmatch(r"[0-9.]+", host):
+            ipaddress.IPv4Address(host)
+        elif not host or len(host) > 254 or not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in host.removesuffix(".").split(".")):
             raise ValueError
-        return str(ipaddress.IPv4Address(result.stdout.split()[0]))
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
-        raise ProbeError("Endpoint не разрешается в IPv4 на VPS; клиент не запущен") from None
+    except ValueError:
+        raise ProbeError("неверный адрес Endpoint") from None
+    return str(int(port))
 
 
-def prepare_config(source, target, layer):
-    """Resolve in the HOST namespace. Only the private temporary copy is changed."""
+def prepare_config(source, target, layer, local_host):
+    """Only the disposable netns copy points at the server end of the veth."""
     lines = []
     extra = []
     address = None
     mtu = "1320" if layer == 2 else "1380"
-    endpoint = None
+    port = None
     peers = 0
     for raw in source.read_text().splitlines():
         line = raw.split("#", 1)[0].strip()
@@ -103,20 +106,16 @@ def prepare_config(source, target, layer):
             extra.append(f"{V3_KEYS[key]}={value}")
             continue
         if key == "endpoint":
-            if endpoint is not None:
+            if port is not None:
                 raise ProbeError("временный конфиг содержит несколько Endpoint")
-            host, port = value.rsplit(":", 1)
-            if not 1 <= int(port) <= 65535:
-                raise ProbeError("неверный порт Endpoint")
-            # The veth underlay is IPv4. Do not pretend to test IPv6-only hosts.
-            endpoint = (resolve_ipv4(host.strip("[]")), str(int(port)))
-            line = f"Endpoint = {endpoint[0]}:{endpoint[1]}"
+            port = endpoint_port(value)
+            line = f"Endpoint = {local_host}:{port}"
         lines.append(line)
-    if peers != 1 or not address or not endpoint:
+    if peers != 1 or not address or not port:
         raise ProbeError("неполный конфиг временного клиента")
     target.touch(mode=0o600, exist_ok=False)
     target.write_text("\n".join(lines) + "\n")
-    return address, mtu, endpoint, extra
+    return address, mtu, port, extra
 
 
 class Probe:
@@ -133,7 +132,6 @@ class Probe:
         self.namespace_owned = False
         self.veth_owned = False
         self.client_owned = False
-        self.nat = None
         self.daemon = None
         self.reports = []
         self.stopping = False
@@ -205,8 +203,12 @@ class Probe:
                      [str(self.dest / "client-awg.sh"), "add", self.name, self.service], timeout=60)
         self.report("OK", f"тестовый клиент создан ({self.service})")
         conf = temporary / f"{self.name}.conf"
-        address, mtu, endpoint, extra = prepare_config(self.client, conf, self.layer)
-        self.report("OK", "Endpoint разрешён на VPS до запуска изолированного клиента")
+        host, client = str(subnet[1]), str(subnet[2])
+        address, mtu, port, extra = prepare_config(self.client, conf, self.layer, host)
+        live = self.command("чтение порта AWG", ["awg", "show", self.iface, "listen-port"])
+        if live.stdout.strip() != port:
+            raise ProbeError("порт Endpoint не совпадает с портом работающего интерфейса AWG")
+        self.report("OK", "Порт AWG совпадает. Проверка локальная, внешний адрес не проверяется")
         # All names are unique; an unsuccessful create never grants ownership.
         self.command("создание network namespace", ["ip", "netns", "add", self.ns])
         self.namespace_owned = True
@@ -214,19 +216,13 @@ class Probe:
                                       "peer", "name", self.peer_veth])
         self.veth_owned = True
         self.command("перенос veth", ["ip", "link", "set", self.peer_veth, "netns", self.ns])
-        host, client = str(subnet[1]), str(subnet[2])
         self.command("адрес veth VPS", ["ip", "addr", "add", host + "/30", "dev", self.host_veth])
         self.command("подъём veth VPS", ["ip", "link", "set", self.host_veth, "up"])
         self.net("loopback теста", ["ip", "link", "set", "lo", "up"])
         self.net("адрес veth клиента", ["ip", "addr", "add", client + "/30", "dev", self.peer_veth])
         self.net("подъём veth клиента", ["ip", "link", "set", self.peer_veth, "up"])
-        self.net("маршрут до Endpoint", ["ip", "route", "add", endpoint[0] + "/32", "via", host])
-        # Scoped to this probe and this endpoint, never all traffic of a shared /24.
-        rule = ["POSTROUTING", "-s", client + "/32", "-d", endpoint[0] + "/32",
-                "-p", "udp", "--dport", endpoint[1], "-m", "comment",
-                "--comment", self.ns, "-j", "MASQUERADE"]
-        self.command("NAT теста", ["iptables", "-w", "5", "-t", "nat", "-A", *rule])
-        self.nat = rule
+        # The host is on-link. Never route a test peer to the public endpoint
+        # (it may still point to the source VPS after restoring a backup).
         if self.layer == 2:
             self.net("запуск kernel-клиента AWG2",
                      ["ip", "link", "add", self.name, "type", "amneziawg"])
@@ -296,8 +292,6 @@ class Probe:
             except (OSError, subprocess.SubprocessError):
                 self.report("FAIL", "не удалось остановить userspace-клиент " + self.name)
         actions = []
-        if self.nat:
-            actions.append(["iptables", "-w", "5", "-t", "nat", "-D", *self.nat])
         if self.namespace_owned:
             actions.append(["ip", "netns", "del", self.ns])
         if self.veth_owned:
@@ -306,8 +300,7 @@ class Probe:
         if self.client_owned and self.client.exists():
             actions.append([str(self.dest / "client-awg.sh"), "del", self.name, self.service])
         for args in actions:
-            resource = ("NAT" if args[0] == "iptables" else
-                        "namespace" if args[:2] == ["ip", "netns"] else
+            resource = ("namespace" if args[:2] == ["ip", "netns"] else
                         "veth" if args[:2] == ["ip", "link"] else "временного пира")
             try:
                 if args[:3] == ["ip", "link", "del"]:
@@ -325,12 +318,6 @@ class Probe:
                     if resource == "veth":
                         remaining = self.command("проверка удаления veth",
                                                  ["ip", "link", "show", self.host_veth],
-                                                 required=False)
-                        if remaining.returncode == 1:
-                            continue
-                    if resource == "NAT":
-                        remaining = self.command("проверка удаления NAT",
-                                                 ["iptables", "-w", "5", "-t", "nat", "-C", *self.nat],
                                                  required=False)
                         if remaining.returncode == 1:
                             continue

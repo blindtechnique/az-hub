@@ -42,7 +42,7 @@ def respond(root: Path, raw: bytes) -> Payload:
     if not 0 < len(raw) <= MAX_REQUEST:
         raise ValueError
     data = json.loads(raw.decode(), object_pairs_hook=unique_fields)
-    if isinstance(data, dict) and data.get("op") in ("diagnose", "doctor_profiles", "ip_change"):
+    if isinstance(data, dict) and data.get("op") in ("diagnose", "doctor_profiles", "doctor_services", "ip_change"):
         import az_diagnosis
         from az_bot_components import manager
         uid = data.pop("actor", None)

@@ -136,7 +136,8 @@ fixture = r"""
    delete bundle.routers
  }
  const incy=versions.length&&grants.has('incy')
- return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
+ return {title:'AZ Hub',client:'Anna',support:input.get('support')==='0'?null:base+'support',bundles,
+  description:(input.get('note')||'').slice(0,400),
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
   mtproxy:input.size&&input.get('mt')!=='1'?null:{name:'Anna',only:!bundles.length,link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
   account:{limit:Math.floor(num('quota',0,2**23-1,100)*1024**3),used:Math.floor(num('used',0,38,38)*1024**3),
@@ -175,7 +176,7 @@ css = """
 html = (src / "connect.html").read_text(encoding="utf-8")
 html = html.replace(' nonce="@NONCE@"', '').replace('<title>Подключение VPN</title>',
     '''<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: 'self'; base-uri 'none'; form-action 'none'">
-<link rel="icon" href="assets/az-hub.svg"><title>AZ Hub · Демо страницы подключения</title>''')
+<link rel="icon" href="assets/az-hub.svg"><title>AZ Hub 1.8.0 · Демо страницы подключения</title>''')
 html = html.replace('</style>',css+'</style>').replace('<main>',banner)
 # Relative file URLs must never point to a real Pages path or to a reader's local filesystem.
 html = html.replace("location.href", "'https://demo.invalid/az-hub/'")

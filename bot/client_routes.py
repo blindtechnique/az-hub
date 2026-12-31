@@ -20,7 +20,7 @@ Handler = Callable[..., Awaitable[Any]]
 def requires_manager(data: str) -> bool:
     # Old keyboards remain clickable after demotion or a restart.
     if data.startswith("dx:"):
-        return data == "dx:begin:repair" or data.endswith((":preview", ":apply"))
+        return data == "dx:begin:repair" or data.startswith("dx:ip:") or ":preview" in data or data.endswith(":apply")
     if data.startswith("archive:"):
         return not data.startswith("archive:key") and data != "archive:save" and data not in CHAT_COPIES
     if data.startswith("azcfg:"):

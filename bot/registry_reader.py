@@ -183,8 +183,9 @@ def component(actor: int, op: str, **params: Any) -> Payload:
     elif op in ("mt_selfmask", "whatsapp"):
         request = dict(op=op, mode=params["mode"], confirm=params["confirm"])
     elif op == "doctor_fix":
-        request = dict(op=op, key=params["key"], ref=params["ref"], mode=params["mode"],
-                       case=params["case"], fix=params["fix"], confirm=params["confirm"])
+        if params.keys() != {"fix", "confirm"}:
+            raise Restricted()
+        request = dict(op=op, fix=params["fix"], confirm=params["confirm"])
     elif op == "view":
         request = dict(op=op, kind=params["kind"])
     elif op in ("status", "mtproxyl"):

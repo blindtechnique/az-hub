@@ -11,10 +11,10 @@ import registry_reader
 SOCKET = "/run/az-hub-bot-ipc/doctor.sock"
 CASES = {"address": "Куда идёт адрес?", "site": "Не открывается сайт",
          "calls": "Не работают звонки WhatsApp", "internet": "Подключено, но нет интернета",
-         "unstable": "Связь прерывается", "subscription": "Не обновляется подписка",
-         "repair": "Исправить"}
+         "unstable": "Связь прерывается", "subscription": "Не обновляется подписка"}
 HOME = "dx:home"
 WHY = "dx:why"
+SERVICES = "dx:services"
 STALE = "Экран устарел. Откройте диагностику заново."
 ERROR = "Не удалось получить результат. Проверьте состояние службы в общей диагностике."
 PROMPT = "Введите только домен или IP, например example.org. Не присылайте личную ссылку, ключ или конфиг."
@@ -53,10 +53,6 @@ async def current(state, actor, token=None):
     return dict(ctx)
 
 
-def previous(ctx):
-    return HOME if ctx["case"] in ("address", "repair") else WHY
-
-
 async def picker(state, ctx, options, step, page, title):
     page = min(max(0, page), max(0, (len(options) - 1) // 7))
     batch = options[7 * page:7 * page + 7]
@@ -73,14 +69,15 @@ async def picker(state, ctx, options, step, page, title):
         rows.append(arrows)
     if not batch:
         title += "\nНет доступных подключений."
-    rows.append(back(previous(ctx) if step == "clients" else prefix + "clients"))
+    rows.append(back(WHY if step == "clients" else prefix + "clients"))
     return html.escape(title), kb(rows)
 
 
 async def clients(state, ctx, page=0):
     data = await registry_reader.snapshot("list")
     options = [dict(key=r["id"], title=r["name"]) for r in data["clients"] if r.get("profiles")]
-    return await picker(state, ctx, options, "clients", page, CASES[ctx["case"]] + "\nВыберите клиента")
+    title = CASES[ctx["case"]] + "\nВыберите клиента"
+    return await picker(state, ctx, options, "clients", page, title)
 
 
 async def profiles(state, ctx, page=0):
@@ -92,22 +89,28 @@ def selection(ctx):
     return {k: ctx[k] for k in ("key", "ref", "mode", "case")}
 
 
-async def report(state, ctx, manager, **extra):
+async def report(state, ctx, **extra):
     result = await read(ctx["actor"], "diagnose", **selection(ctx), **extra)
-    ctx["fix"] = result["fix"]
     prefix = await screen(state, ctx, "report")
+    return html.escape(result["text"]), kb([back(prefix + "profiles")])
+
+
+async def services(state, actor, manager):
+    await state.clear()
+    result = await read(actor, "doctor_services")
+    text = "🩺 <b>Службы сервера</b>\n" + html.escape(result["text"])
     rows = []
-    text = html.escape(result["text"])
-    if ctx["fix"]:
-        if manager(ctx["actor"]):
-            rows.append([("🛠 Исправить", prefix + "preview")])
-        else:
-            text += "\nЗапуск доступен владельцу и суперадминистратору."
-    rows.append(back(prefix + "profiles"))
-    return text, kb(rows)
+    if result["options"] and manager(actor):
+        options = result["options"]
+        plans = {f"preview{i}": opt["fix"] for i, opt in enumerate(options)}
+        prefix = await screen(state, dict(actor=actor, plans=plans), "services")
+        rows = [[("План запуска · " + opt["title"], prefix + key)] for key, opt in zip(plans, options)]
+    elif result["options"]:
+        text += "\nЗапуск доступен владельцу и суперадминистратору."
+    return text, kb(rows + [[("🔄 Проверить ещё раз", SERVICES)], back(HOME)])
 
 
-async def address(m, state, *, manager, private_admin):
+async def address(m, state, *, private_admin):
     actor = m.from_user.id
     if not private_admin(m) or not registry_reader.isolated():
         return
@@ -118,7 +121,7 @@ async def address(m, state, *, manager, private_admin):
         await state.clear()
         progress = await m.answer("🩺 Сверяю DNS и маршруты…")
         try:
-            text, markup = await report(state, ctx, manager, target=m.text.strip())
+            text, markup = await report(state, ctx, target=m.text.strip())
         except Notice as exc:
             text, markup = html.escape(str(exc)), kb([back(HOME)])
         if private_admin(m):
@@ -133,14 +136,18 @@ async def handle(c, state, action, *, show, manager, prompt, component):
         if action in (HOME, WHY):
             await state.clear()
             if action == WHY:
-                rows = [[(name, "dx:begin:" + case)] for case, name in CASES.items() if case not in ("address", "repair")]
-                return await show(c, "Почему не работает?", kb(rows + [back(HOME)]))
-            rows = [[("Куда идёт адрес?", "dx:begin:address")], [("Почему не работает?", WHY)]]
+                rows = [[(name, "dx:begin:" + case)] for case, name in CASES.items()]
+                return await show(c, "Проверить подключение\nВыберите вопрос для конкретного профиля клиента.", kb(rows + [back(HOME)]))
+            rows = [[("Общая диагностика", "doctor:run")], [("Службы сервера", SERVICES)],
+                    [("Проверить подключение", WHY)]]
             if manager(actor):
                 rows.append([("Смена IP сервера", "dx:ip:0")])
-                rows.append([("🛠 Исправить", "dx:begin:repair")])
-            rows.extend([[("Общая диагностика", "doctor:run")], back()])
-            return await show(c, "🩺 <b>Доктор</b>\nПроверки не меняют настройки сервера.", kb(rows))
+            rows.append(back())
+            return await show(c, "🩺 <b>Доктор</b>\nПроверки не меняют настройки. "
+                              "Для запуска службы потребуется подтверждение.", kb(rows))
+        if action in (SERVICES, "dx:begin:repair"):
+            # Old repair buttons may open the read-only inventory, never a plan.
+            return await show(c, *await services(state, actor, manager))
         _, token, choice = action.split(":")
         if token == "ip":
             if not manager(actor) or not choice.isascii() or not choice.isdigit() or len(choice) > 5:
@@ -155,15 +162,13 @@ async def handle(c, state, action, *, show, manager, prompt, component):
                 arrows.append(("→", f"dx:ip:{page+1}"))
             return await show(c, html.escape(result["text"]), kb(([arrows] if arrows else []) + [back(HOME)]))
         if token == "begin" and choice in CASES:
-            if choice == "repair" and not manager(actor):
-                raise Notice(STALE)
             await state.clear()
             return await show(c, *await clients(state, dict(actor=actor, case=choice)))
         ctx = await current(state, actor, token)
         step = ctx["step"]
         if choice == "clients" and step == "profiles":
             return await show(c, *await clients(state, ctx, ctx["clients"]))
-        if choice == "profiles" and step in ("report", "input", "confirm"):
+        if choice == "profiles" and step in ("report", "input"):
             return await show(c, *await profiles(state, ctx, ctx["profiles"]))
         if step in ("clients", "profiles"):
             if choice in ("next", "prev"):
@@ -180,21 +185,22 @@ async def handle(c, state, action, *, show, manager, prompt, component):
                 prefix = await screen(state, ctx, "input", prompt=prompt)
                 return await show(c, html.escape(item["title"]) + "\n" + PROMPT, kb([back(prefix + "profiles")]))
             await show(c, "🩺 Проверяю подключение…", kb([]))
-            return await show(c, *await report(state, ctx, manager))
-        if (step, choice) not in (("report", "preview"), ("confirm", "apply")) or not manager(actor):
+            return await show(c, *await report(state, ctx))
+        if not manager(actor):
             raise Notice(STALE)
-        fields = dict(selection(ctx), fix=ctx["fix"])
-        if choice == "preview":
-            plan = await component("doctor_fix", **fields, confirm="")
-            ctx["ticket"] = plan["confirm"]
-            prefix = await screen(state, ctx, "confirm")
-            rows = [[("Подтвердить исправление", prefix + "apply")], [("Отмена", prefix + "profiles")]]
+        if step == "services" and choice in ctx["plans"]:
+            item = ctx["plans"][choice]
+            plan = await component("doctor_fix", fix=item, confirm="")
+            prefix = await screen(state, dict(actor=actor, fix=item, ticket=plan["confirm"]), "service_confirm")
+            rows = [[("Подтвердить запуск", prefix + "apply")], [("Отмена", SERVICES)]]
             return await show(c, html.escape(plan["text"]) + approval_hint(plan.get("approval")), kb(rows))
+        if step != "service_confirm" or choice != "apply":
+            raise Notice(STALE)
         await state.clear()
         await show(c, "🩺 Сохраняю состояние, запускаю службу и проверяю результат…", kb([]))
-        result = await component("doctor_fix", **fields, confirm=ctx["ticket"])
-        return await show(c, html.escape(result["text"]), kb([back(HOME)]))
+        result = await component("doctor_fix", fix=ctx["fix"], confirm=ctx["ticket"])
+        return await show(c, html.escape(result["text"]), kb([back(SERVICES)]))
     except (OSError, KeyError, ValueError) as exc:
         text = str(exc) if isinstance(exc, Notice) or (type(exc) is ValueError and
-                action.endswith((":preview", ":apply"))) else ERROR
+                (":preview" in action or action.endswith(":apply"))) else ERROR
         return await show(c, html.escape(text), kb([back(HOME)]))

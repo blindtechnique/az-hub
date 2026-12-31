@@ -774,6 +774,27 @@ class Budget(unittest.TestCase):
         self.assertEqual(self.show()["budget"]["used"],79)
         self.assertTrue(hub.closed(next(c for c in self.call("list")["clients"] if c["name"]=="wire")))
 
+    def test_missing_neighbour_keeps_quota_receipt_and_usage_but_not_meter_failure(self):
+        self.key = self.ids["wire"]
+        self.apply("budget", "1")
+        groups = hub.load(self.path)
+        ref = hub.fingerprint("awg31/vpn", "absent")
+        groups[ref[:20]] = dict(refs=[ref], description="", public=[], access=dict(paused=True, until=0))
+        hub.save(self.path, groups)
+        with closing(stats.db()) as db, db:
+            db.execute("INSERT INTO totals(pubkey,rx_life,tx_life) VALUES('AAA',5000,300)")
+        for _ in range(2):
+            report = access.sync(self.root, lambda *a, **k: "")
+            card = self.show()
+            self.assertEqual(card["budget"]["used"], 5300)
+            self.assertEqual(card["quota_checked"], report["quota"]["time"])
+            self.assertIn("access_checked", card)
+        with patch.object(quota, "sample", side_effect=ValueError("snapshot unavailable")):
+            failed = access.sync(self.root, lambda *a, **k: "")
+        self.assertNotIn("missing_cards", failed)
+        self.assertIn("access_warning", self.show())
+        self.assertEqual(self.show()["budget"]["used"], 5300)
+
     def test_scheduled_meter_busy_error_replay_and_real_check_time(self):
         import fcntl
         self.key = self.ids["wire"]

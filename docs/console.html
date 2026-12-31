@@ -50,7 +50,7 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 <body>
 <header><a href="index.html"><img src="assets/az-hub.svg" width="36" alt="">AZ Hub</a><a href="demo.html">Бот</a><a href="connect.html">Подключение</a></header>
 <h1>Консоль az-hub</h1>
-<p>В «Клиенты → Anna → Подключения → Приложения, файлы и роутер» добавьте AWG в подписку INCY. Затем откройте «Выдать доступ → Ссылка и QR-код» и посмотрите, что увидит Анна. Управляйте стрелками или нажатием. Серые пункты недоступны. Все данные вымышлены.</p>
+<p>В «Диагностика → Службы сервера» посмотрите план запуска DNS полного VPN. В первый раз проверка вызовет откат, во второй пройдёт успешно. Выбирайте пункты мышью или стрелками и Enter. Серые пункты недоступны. Данные вымышлены.</p>
 <main id="terminal" tabindex="-1">
 <div class="bar"><span class="dots"></span>root@demo ~ # az-hub<strong>Демо · 1.8.0</strong>
 <a id="preview" hidden target="_blank" rel="noopener noreferrer">Открыть страницу Анны ↗</a></div>
@@ -64,9 +64,10 @@ kbd{font:inherit;color:#93edcf;font-weight:700}
 <p id="baseNote" hidden></p>
 <button id="reset">↺ Сбросить демо</button>
 <script src="assets/demo-base.js"></script>
+<script src="assets/demo-tools.js"></script>
 <script>
 const $=id=>document.getElementById(id);
-let account,active,actions,back,digits;
+let account,active,actions,back,digits,numbers;
 const version='v1.8.0 · main';
 const presets=[5,10,20];
 const protocols=['Ноутбук · WireGuard / AWG 1.5 · AntiZapret','Роутер · AWG 2.0 · AntiZapret',
@@ -95,6 +96,7 @@ const quota=(q=account)=>q.quota?volume(q.used)+' из '+volume(q.quota)+' · о
   volume(Math.max(0,q.quota-q.used))+(q.slow?' · после исчерпания до '+q.slow+' Мбит/с':' · после исчерпания блокировка'):
   'без лимита'+(q.used?' · учтено '+volume(q.used):'');
 function show(title,hint,rows,parent,selected=1,exit='Назад'){
+  demoCardChanges(account);
   $('preview').hidden=true;
   $('preview').removeAttribute('href');
   $('baseNote').hidden=!title.includes('AntiZapret')&&!title.includes('WARP');
@@ -106,16 +108,17 @@ function show(title,hint,rows,parent,selected=1,exit='Назад'){
   back=parent;
   digits='';
   actions=[...rows,[exit,parent]];
+  numbers=rows.map((entry,i)=>entry[2]??i+1).concat(0);
   $('items').replaceChildren(...actions.map(([label,run],i)=>{
     const el=document.createElement('button'),num=document.createElement('span');
-    num.textContent=(i===rows.length?0:i+1)+'';
+    num.textContent=String(numbers[i]);
     el.append(num,label);
     if(!run){el.title='Недоступно в демо';el.setAttribute('aria-disabled','true');el.tabIndex=-1}
     else el.onclick=()=>run();
     el.onfocus=()=>select(i);
     return el;
   }));
-  select(selected?selected-1:rows.length);
+  select(Math.max(0,numbers.indexOf(selected)));
   $('name').scrollIntoView({block:'nearest'});
 }
 function select(i){
@@ -131,17 +134,36 @@ function home(selected=1){
   const services=['AntiZapret','WG / AWG 1.5','AWG 2.0','AWG 3.1','OpenVPN','VLESS'];
   show(version,services.map(name=>'●\u00a0'+name.replaceAll(' ','\u00a0')).join('   ')+'\n'+counts(),[
     ['Клиенты',clients],
-    ['Информация о сервере',server],
-    ['Диагностика',()=>info('Диагностика','Демонстрационные данные\n✓ Интерфейсы WG и AWG доступны\n✓ OpenVPN UDP работает\n✓ VLESS · проверка Fake IP пройдена',()=>home(3))],
-    ['Компоненты',components],['Отчёты',reports],['Создать полный бэкап'],['Расписание копий на VPS'],
-    ['Удалить AZ Hub'],['Обновление и канал',updates],['Восстановить из архива'],['Telegram · администраторы и уведомления']
+    ...(account.enabled?[['Заявки',()=>info('Заявки','Нет заявок в ожидании.',()=>home(2))]]:[]),
+    ['Диагностика',()=>tools(()=>home(3)).doctor(),3],
+    ['Отчёты',reports,4],['Компоненты',components,5],
+    ['Настройки Telegram',telegram,6],
+    ['Обслуживание',maintenance,7]
   ],()=>{show('Выход','Демонстрация завершена.',[],reset,0,'Запустить снова')},selected,'Выход');
+}
+function telegram(){
+  show('Настройки Telegram','В демо доступны просмотр журнала и пример экспорта.',[
+    ['Администраторы'],['Уведомления'],['Журнал действий',()=>tools(telegram).history()]
+  ],()=>home(6));
+}
+function maintenance(selected=1){
+  show('Обслуживание',version,[
+    ['Информация о сервере',server],['Обновление и канал',updates],['Создать резервные копии'],
+    ['Расписание копий на VPS'],['Восстановить из архива'],['Удалить AZ Hub']
+  ],()=>home(7),selected);
+}
+function tools(previous){
+  return demoTools(account.server,{
+    bot:false,exit:previous,paused:stopped(),linked:!!account.page,
+    profiles:Object.entries(account.access).map(([id,on])=>[offers[id].replace('Anna · ',''),on]),
+    screen:(title,body,rows,back,confirm)=>show(title,body,rows,back,confirm?0:1,confirm?'Отмена':'Назад')
+  });
 }
 function info(label,body,previous){show(label,body,[],previous,0)}
 function server(selected=1){
   show('Сервер · '+version,'demo\nUbuntu 24.04 LTS\nЯдро   6.8.0-60-generic\nАптайм   2 д 12 ч 23 мин\nНагрузка   0.13 / 0.24 / 0.21\nRAM   1,5 ГБ / 4 ГБ\nДиск /   8,4 ГБ / 40 ГБ\n\n'+
     counts()+'\nАктивность за последние 3 минуты',
-    [['Обновить',server],['Компоненты',()=>components(1,()=>server(2))]],()=>home(2),selected);
+    [['Обновить',server],['Компоненты',()=>components(1,()=>server(2))]],()=>maintenance(1),selected);
 }
 function confirmPlan(title,lines,commit,previous){
   const until=Date.now()+120000;
@@ -154,7 +176,7 @@ function updates(selected=1){
   show('Обновление AZ Hub',version,[
     ['Проверить обновления'],['Выбрать канал'],['Результат обновления'],
     ['Проверить код AntiZapret'],['Обновление AntiZapret',basePlan]
-  ],()=>home(9),selected);
+  ],()=>maintenance(2),selected);
 }
 function basePlan(){
   const base=account.base,lines=base.plan();
@@ -189,7 +211,7 @@ function stock(previous,note=''){
   if(note)hint.push(note);
   show('AntiZapret',hint.join('\n'),rows,previous);
 }
-function components(selected=1,previous=()=>home(4)){
+function components(selected=1,previous=()=>home(5)){
   // Inventory for this demo server with the isolated Telegram bot installed.
   const open=(i,menu)=>()=>menu(()=>components(i,previous));
   show('Компоненты','Выберите компонент для настройки или просмотра служб.',[
@@ -197,10 +219,11 @@ function components(selected=1,previous=()=>home(4)){
     ...['OpenVPN','WG / AWG 1.5','AWG 2.0','AWG 3.1'].map(name=>[name+' · работает']),
     ['VLESS · работает',open(6,vless)],
     ['MTProxyL',open(7,proxyStatus)],
-    ['Страница подключения · включена'],['Заглушка · включена'],
-    ['Клиентское меню',open(10,portal)],
+    ['Звонки WhatsApp',()=>tools(()=>components(8,previous)).calls()],
+    ['Страница подключения · включена',()=>tools(()=>components(9,previous)).page()],['Заглушка · включена'],
+    ['Клиентское меню',open(11,portal)],
     ['Telegram-бот · работает'],['Сбор статистики · работает'],['Сверка доступа · работает'],
-    ['Результат установки'],['Состояние служб'],['Обновить',()=>components(16,previous)]
+    ['Результат установки'],['Состояние служб'],['Обновить',()=>components(17,previous)]
   ],previous,selected);
 }
 let selfmaskOn=false;
@@ -259,7 +282,7 @@ function reports(selected=1){
     excerpt('За вчера','2,2 ГБ  ↓ 2,1 ГБ  ↑ 120 МБ','CPU · пик 26%   ОЗУ · пик 48%',1),
     excerpt('За прошлую неделю','15 ГБ  ↓ 14 ГБ  ↑ 1 ГБ','CPU · пик 39%   ОЗУ · пик 51%',2),
     ['Расписание владельца']
-  ],()=>home(5),selected);
+  ],()=>home(4),selected);
 }
 function clients(){show('Клиенты · 1 · стр. 1','',[['Anna  ·  '+status(),()=>card()],['Поиск'],['Создать клиента']],()=>home())}
 const saved='Сохранено. Проверьте применение после синхронизации.';
@@ -520,6 +543,7 @@ function previewPage(){
   const ids=grants(),mt=account.proxy&&account.page==='linked'&&!account.proxyPaused&&!stopped();
   if(!ids.length&&!mt)return;
   const params=new URLSearchParams({
+    support:+account.server.support,...(account.notePublic?{note:account.description}:{}),
     vless:+ids.some(isVless),az:+(ids.includes('az')||ids.includes('vlBoth')),vpn:+(ids.includes('vpn')||ids.includes('vlBoth')),
     apps:account.apps.join(','),router:+account.routers,days:account.days,quota:account.quota,used:account.used
   });
@@ -708,7 +732,7 @@ function descriptionMenu(){
 }
 function additional(){
   show('Управление клиентом · Anna','',[
-    ['Описание',descriptionMenu],['Профили и ключи · '+profileIds().length,profiles],['История изменений'],
+    ['Описание',descriptionMenu],['Профили и ключи · '+profileIds().length,profiles],['История изменений',()=>tools(additional).history(true)],
     ['Объединить'],['Отделить профиль'],['Удалить клиента',deleteClient]
   ],()=>card(7),1,'К карточке');
 }
@@ -737,19 +761,19 @@ document.addEventListener('keydown',e=>{
     select(k==='Home'?0:k==='End'?actions.length-1:active+(k==='ArrowDown'?1:-1));
     $('items').children[active].focus();
   }else if(k==='Enter'||k==='ArrowRight'||(k===' '&&/^[☑☐]/.test(actions[active][0]))){
-    if(!digits||digits===String(+digits)&&+digits<actions.length)actions[active][1]?.();
+    if(!digits||digits===String(numbers[active]))actions[active][1]?.();
     else{digits='';select(actions.length-1)}
   }else if(k==='ArrowLeft'||k==='Escape'||k==='q')back();
   else if(/^[0-9]$/.test(k)||k==='Backspace'){
     digits=k==='Backspace'?digits.slice(0,-1):(digits+k).slice(0,4);
-    select(digits===String(+digits)&&+digits>0&&+digits<actions.length?+digits-1:actions.length-1);
+    select(digits===String(+digits)&&numbers.includes(+digits)?numbers.indexOf(+digits):actions.length-1);
     $('items').children[active].focus();
   }else return;
   e.preventDefault();
 });
 function reset(){
   selfmaskOn=false;
-  account={base:createDemoBase(),quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
+  account={base:createDemoBase(),server:demoServer(),quota:100,used:38,days:30,start:Date.now(),speed:10,paused:false,slow:0,
     description:'Анна · ноутбук и роутер',notePublic:false,
     access:{wg:true,router:true,awg:true,openAz:true,openVpn:true,az:true,vpn:true},
     proxy:false,proxyPaused:false,proxyPolicy:false,

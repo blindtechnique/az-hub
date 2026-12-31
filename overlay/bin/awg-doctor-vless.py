@@ -26,7 +26,10 @@ def service_report(domain: str) -> None:
         pass
     for unit in units:
         active = subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=3).returncode == 0
-        print(("OK|" if active else "FAIL|") + unit + (" работает" if active else " не активен"))
+        if unit == "az-vless-sync.timer" and not active:
+            print(f"FAIL|{unit} не активен. В штатной установке этот таймер отвечает за запуск Xray.")
+        else:
+            print(("OK|" if active else "FAIL|") + unit + (" работает" if active else " не активен"))
     if domain:
         print("FAIL|Проверка с доменом не пройдена. Проверьте обычную диагностику, выдачу Fake IP и доступность TCP 443")
     else:

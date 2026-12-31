@@ -96,6 +96,7 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
 
 
 FORMATS = {
+    "doctor_fix": r"(?:kresd@[12]\.service|az-vless\.service|az-hub-page\.socket|az-vless-feed\.socket)",
     "access": r"(?:mode-(?:az|vpn)-(?:on|off)|pause|resume|unlimited|retain|temporary:\d{1,5}|\+?\d{1,5}[mh]?|\d{4}-\d\d-\d\d)",
     "speed": r"\d{1,6}(?:/\d{1,6})?",
     "budget": r"(?:\+?\d{1,9}|reset|period-(?:day|week|month|off)|slow-\d{1,6}|block)",

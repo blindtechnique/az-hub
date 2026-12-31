@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import test_bot_components as fixture
 import az_approval
+import az_audit
 import az_bot_components as components
 import az_bot_doctor as worker
 import az_clients as hub
@@ -56,13 +57,15 @@ class Guided(unittest.TestCase):
             self.assertEqual(root, self.root)
             self.assertEqual(args[:2], ("systemctl", "show"))
             self.assertIn(args[-1], repair.SERVICES.values())
+            if args[-1] != self.unit["Id"]:
+                return SimpleNamespace(returncode=4, stdout=f"Id={args[-1]}\nLoadState=not-found\nActiveState=inactive")
             output = "\n".join(f"{key}={value}" for key, value in self.unit.items())
             return SimpleNamespace(returncode=0, stdout=output)
         self.enterContext(patch.object(repair, "command", side_effect=systemctl))
         self.enterContext(patch.object(repair, "control", side_effect=self.control))
         self.healthy = self.enterContext(patch.object(repair, "dns_ok", side_effect=lambda *_: self.unit["ActiveState"] == "active"))
         self.enterContext(patch.object(repair.time, "sleep"))
-        self.enterContext(patch.object(doctor, "status", side_effect=lambda r, u: "остановлена" if u == "kresd@1.service" else "работает"))
+        self.enterContext(patch.object(repair, "status", side_effect=lambda r, u: "остановлена" if u == "kresd@1.service" else "работает"))
 
     def tearDown(self):
         for file, raw in self.saved.items():
@@ -85,7 +88,7 @@ class Guided(unittest.TestCase):
             self.unit.update(InvocationID="", MainPID="0", ActiveState="inactive", SubState="dead")
 
     def fix(self, actor=42, ticket="", **changes):
-        request = dict(self.fields, actor=actor, op="doctor_fix", confirm=ticket, fix="az")
+        request = dict(actor=actor, op="doctor_fix", confirm=ticket, fix="az")
         return components.broker(self.root, encode(**dict(request, **changes)))
 
     def test_domain_rules_real_profile_route_and_warp(self):
@@ -117,7 +120,7 @@ class Guided(unittest.TestCase):
             templates = units.units({})
         self.write("etc/antizapret-vless/server.json", "{}")
         for item, name in (("page", "/run/az-hub-page.sock"), ("feed", "127.0.0.1:18089"), ("vless", "")):
-            unit = doctor.UNITS[item]
+            unit = repair.UNITS[item]
             body = page_setup.SOCKET_UNIT.decode() if item == "page" else templates[unit]
             path = self.write("etc/systemd/system/" + unit, body)
             self.unit.update(Id=unit, FragmentPath="/etc/systemd/system/" + unit)
@@ -180,16 +183,16 @@ class Guided(unittest.TestCase):
                     state.update(InvocationID=str(idx + 1) * 32, ActiveState="active", SubState="running", MainPID="2")
                 else:
                     state.update(ActiveState="inactive", SubState="dead", MainPID="0")
-        data = dict(self.other, fix="vless")
+        item = "vless"
         with (patch.object(repair, "inspect", side_effect=lambda r, key: pair[key].copy()),
               patch.object(repair, "control", side_effect=transition), patch.object(repair, "healthy", return_value=False)):
             with patch.dict(pair["xray_dns"], ActiveState="active"):
                 with self.assertRaises(doctor.Refused):
-                    repair.preview(self.root, data)
-            plan = repair.preview(self.root, data)
+                    repair.preview(self.root, item)
+            plan = repair.preview(self.root, item)
             self.assertIn("обе службы", plan["text"])
             with self.assertRaisesRegex(doctor.Refused, "Откат подтверждён"):
-                repair.apply(self.root, data, plan["digest"], lambda: None)
+                repair.apply(self.root, item, plan["digest"], lambda: None)
             self.assertEqual(self.operations, ["start", "stop"])
             self.assertTrue(all(info["ActiveState"] == "inactive" for info in pair.values()))
             self.assertFalse((self.root / repair.PENDING).exists())
@@ -321,7 +324,7 @@ class Guided(unittest.TestCase):
         with patch.object(components, "manager", side_effect=[[1], [2]]), self.assertRaises(PermissionError):
             worker.respond(self.root, encode(actor=44, op="ip_change", page=0))
         out = io.StringIO()
-        with patch.object(addresses, "PAGE", 1), redirect_stdout(out), patch("builtins.input", side_effect=["5","1","2","","0"]):
+        with patch.object(addresses, "PAGE", 1), redirect_stdout(out), patch("builtins.input", side_effect=["4","1","2","","0"]):
             first = worker.respond(self.root, encode(actor=42, op="ip_change", page=0))
             last = worker.respond(self.root, encode(actor=42, op="ip_change", page=1))
             self.assertTrue(first["more"])
@@ -343,7 +346,10 @@ class Guided(unittest.TestCase):
                 data.update(target="example.org")
             result = worker.respond(self.root, encode(**data))
             self.assertIn(doctor.CASES[case], result["text"])
-            self.assertEqual(result["fix"], "" if case == "subscription" else "az")
+            self.assertNotIn("fix", result)
+            self.assertNotIn("options", result)
+            if case != "subscription":
+                self.assertIn("DNS AntiZapret · остановлена", result["text"])
         data = dict(self.fields, actor=43, op="diagnose", case="site")
         for value in ("https://example.org/token", "a@b.c", "-f", "127.1", "x.y:22", "1.1.1.1%eth0",
                       "a\nb.example", "a" * 64 + ".com", None):
@@ -361,11 +367,38 @@ class Guided(unittest.TestCase):
         self.assertFalse((self.root / repair.STORE).exists())
         self.assertFalse(self.operations)
 
+    def test_profile_reports_keep_rights_warnings_separate_from_server_repairs(self):
+        import az_access
+        key = self.fields["key"]
+        ref = self.cards[0]["profiles"][0]["ref"]
+        other = self.cards[1]["profiles"][0]["ref"]
+        path = self.root / hub.STORE
+        groups = {key: dict(refs=[ref], description="", public=[],
+                            access=dict(paused=False, until=253402300799, disabled_modes=["vpn"])),
+                  self.other["key"]: dict(refs=[other, hub.fingerprint("awg2/vpn", "legacy")],
+                                          description="", public=[], access=dict(paused=True, until=0))}
+        hub.save(path, groups)
+        self.write("etc/antizapret-vless/server.json", '{"inbounds":[{"settings":{"clients":[]}}]}')
+        state = json.loads(self.vless.read_bytes())
+        state["users"]["bob"]["hub_access"] = groups[self.other["key"]]["access"]
+        self.vless.write_text(json.dumps(state))
+        self.saved[self.vless] = self.vless.read_bytes()
+        self.saved[path] = path.read_bytes()
+        self.assertIn("прав на сервере не подтверждено", doctor.diagnosis(self.root, self.fields)["text"])
+        offer = self.fix()
+        az_access.sync(self.root, lambda *a, **kw: "")
+        self.assertNotIn("прав на сервере не подтверждено", doctor.diagnosis(self.root, self.fields)["text"])
+        self.assertIn("Доступ приостановлен", doctor.diagnosis(self.root, self.other)["text"])
+        self.assertIn("без записи на сервере", doctor.diagnosis(self.root, self.other)["text"])
+        self.assertIn("DNS отвечает", self.fix(ticket=offer["confirm"])["text"])
+        self.assertEqual(self.operations, ["start"])
+
     def test_telegram_ipc_approval_role_and_replay(self):
         for user in (43, 99):
             with self.assertRaises(PermissionError):
                 self.fix(user)
-        for changes in (dict(fix="sshd.service"), dict(target="test"), dict(unit="other"), dict(mode="both")):
+        for changes in (self.fields, dict(fix="sshd.service"), dict(fix="xray_dns"), dict(fix=[]),
+                        dict(target="test"), dict(unit="other"), dict(mode="both")):
             with self.assertRaises(ValueError):
                 self.fix(**changes)
         self.assertEqual(self.fix(fix="page")["error"], "validation")
@@ -386,7 +419,7 @@ class Guided(unittest.TestCase):
         self.assertIn("подтверждение в консоли", denied["message"])
         self.assertNotIn(p["approval"], denied["message"])
         with self.assertRaises(ValueError):
-            self.fix(ticket=p["confirm"], case="calls")
+            self.fix(ticket=p["confirm"], fix="vpn")
         self.assertFalse(self.operations)
         with patch("builtins.input", return_value=p["approval"]), redirect_stdout(io.StringIO()):
             az_approval.cli(self.root, p["approval"])
@@ -451,9 +484,85 @@ class Guided(unittest.TestCase):
         self.unit["StateChangeTimestampMonotonic"] = "2"
         self.assertEqual(self.fix(ticket=stamp)["error"], "validation")
         stamp = self.fix()["confirm"]
+        self.assertFalse(self.operations)
         self.wg.write_text("# removed")
-        self.assertEqual(self.fix(ticket=stamp)["error"], "validation")
-        self.wg.write_bytes(self.saved[self.wg])
+        try:
+            self.assertIn("DNS отвечает", self.fix(ticket=stamp)["text"])
+        finally:
+            self.wg.write_bytes(self.saved[self.wg])
+        self.assertEqual(self.operations, ["start"])
+
+    def test_reload_hint_once_and_recheck_before_confirmation(self):
+        ticket = self.fix()["confirm"]
+        with patch.dict(self.unit, NeedDaemonReload="yes"):
+            result = self.fix(ticket=ticket)
+            self.assertEqual(result["error"], "validation")
+            self.assertIn("systemctl daemon-reload", result["message"])
+            with patch.object(ui, "choose", return_value=0) as menu:
+                cli.services(self.root)
+            self.assertEqual(menu.call_args.args[1], ["Проверить ещё раз"])
+            self.assertIn("systemctl daemon-reload", menu.call_args.args[2])
+
+        def info(root, item):
+            if item == "az":
+                return self.unit.copy()
+            return dict(self.unit, Id=repair.SERVICES[item], NeedDaemonReload="yes",
+                        ActiveState="active" if item == "page" else "inactive",
+                        SubState="listening", Listen="/run/az-hub-page.sock")
+        with patch.object(repair, "properties", side_effect=info):
+            report = repair.services(self.root)
+            self.assertEqual([o["fix"] for o in report["options"]], ["az"])
+            self.assertIn("Страница подключения · работает · настройки изменились", report["text"])
+            self.assertEqual(report["text"].count("systemctl daemon-reload"), 1)
+            self.assertNotIn("сторонних переопределений", report["text"])
+        self.assertFalse(self.operations)
+        self.assertFalse((self.root / repair.PENDING).exists())
+
+    def test_xray_timer_is_read_only_and_wait_requires_active_sync(self):
+        xray = dict(self.unit, Id=repair.UNITS["vless"], UnitFileState="disabled")
+        timer = dict(Id="az-vless-sync.timer", LoadState="loaded", ActiveState="active",
+                     Triggers="az-vless-sync.service", NeedDaemonReload="no")
+
+        def info(root, item):
+            if item == "vless":
+                return xray.copy()
+            if item == "xray_dns":
+                return dict(LoadState="loaded", ActiveState="active", SubState="running", MainPID="2")
+            return dict(LoadState="not-found", ActiveState="inactive")
+
+        def show(root, tool, verb, fields, name):
+            self.assertEqual((tool, verb, name), ("systemctl", "show", "az-vless-sync.timer"))
+            self.assertIn("Triggers", fields)
+            return SimpleNamespace(returncode=4 if timer["LoadState"] == "not-found" else 0,
+                                   stdout="\n".join(f"{k}={v}" for k, v in timer.items()))
+
+        with patch.object(repair, "properties", side_effect=info), patch.object(repair, "command", side_effect=show):
+            report = worker.respond(self.root, encode(op="doctor_services", actor=42))
+            self.assertFalse(report["options"])
+            self.assertIn("таймер az-vless-sync.timer", report["text"])
+            self.assertIn("Подождите 15 секунд", report["text"])
+            with patch.object(ui, "choose", return_value=0) as menu:
+                cli.services(self.root)
+            self.assertEqual(menu.call_args.args[2], report["text"])
+            self.assertIn("az-vless-sync.timer", self.fix(fix="vless")["message"])
+            with self.assertRaises(ValueError):
+                self.fix(fix="az-vless-sync.timer")
+            with patch.dict(xray, ActiveState="active", SubState="running", MainPID="1"):
+                text = repair.services(self.root)["text"]
+                self.assertIn("Xray · работает", text)
+                self.assertIn("таймер az-vless-sync.timer", text)
+                self.assertNotIn("Подождите", text)
+            for changes, phrase in ((dict(ActiveState="inactive"), "не активен"),
+                                    (dict(LoadState="not-found"), "не найден"),
+                                    (dict(Triggers="private.service"), "не подтверждён"),
+                                    (dict(NeedDaemonReload="yes"), "systemctl daemon-reload"),
+                                    (dict(Id="private.timer"), "Не удалось проверить")):
+                with self.subTest(changes=changes), patch.dict(timer, changes):
+                    report = repair.services(self.root)
+                    self.assertIn(phrase, report["text"])
+                    self.assertNotIn("private", report["text"])
+                    self.assertNotIn("Подождите", report["text"])
+                    self.assertFalse(report["options"])
         self.assertFalse(self.operations)
 
     def test_unhealthy_rolls_back_only_own_instance(self):
@@ -473,32 +582,127 @@ class Guided(unittest.TestCase):
         self.assertTrue((self.root / repair.PENDING).exists())
         with self.assertRaisesRegex(doctor.Refused, "не подтверждён"):
             repair.stable(self.root, "az")
+        blocked = repair.services(self.root)
+        self.assertEqual(blocked["text"].count(repair.RECOVER), 1)
+        self.assertFalse(blocked["options"])
 
     def test_limits_and_revoked_permission_rollback(self):
         row = dict(source="wg/antizapret")
         for block in (dict(access={"paused": True}), dict(access={"until": 1}),
                       dict(budget={"exhausted": True}), dict(access={"disabled_modes": ["az"]})):
             self.assertTrue(doctor.access_problem(block, row, "az"))
-        data = dict(self.fields, fix="az")
-        plan = repair.preview(self.root, data)
+        item = "az"
+        plan = repair.preview(self.root, item)
         with self.assertRaisesRegex(doctor.Refused, "Откат подтверждён"):
-            repair.apply(self.root, data, plan["digest"], Mock(side_effect=[None, None, None, PermissionError()]))
+            repair.apply(self.root, item, plan["digest"], Mock(side_effect=[None, None, None, PermissionError()]))
         self.assertEqual(self.operations, ["start", "stop"])
 
+    def test_page_start_without_cards_and_refuse_external_start(self):
+        import page_setup
+        unit = repair.UNITS["page"]
+        path = self.write("etc/systemd/system/" + unit, page_setup.SOCKET_UNIT.decode())
+        self.saved[path] = path.read_bytes()
+        self.unit.update(Id=unit, FragmentPath="/etc/systemd/system/" + unit)
+        self.wg.write_text("# no peers")
+        self.vless.write_text('{"users":{}}')
+        self.saved.update({file: file.read_bytes() for file in (self.wg, self.vless)})
+        self.assertFalse(hub.request(self.root, "list")["clients"])
+        original = self.unit.copy()
+        running = dict(ActiveState="active", SubState="listening", InvocationID="f" * 32,
+                       Listen="/run/az-hub-page.sock (Stream)")
+
+        def start(root, item, verb):
+            self.assertEqual((root, item, verb), (self.root, "page", "start"))
+            self.unit.update(running)
+        with patch.object(repair, "control", side_effect=start) as control:
+            read = lambda: worker.respond(self.root, encode(op="doctor_services", actor=42))
+            self.assertEqual([o["fix"] for o in read()["options"]], ["page"])
+            ticket = self.fix(fix="page")["confirm"]
+            self.unit.update(running)
+            self.assertEqual(self.fix(ticket=ticket, fix="page")["error"], "validation")
+            control.assert_not_called()
+            self.unit = original
+            offer = self.fix(fix="page")
+            self.assertIn(unit, offer["text"])
+            self.assertIn("сокет слушает", self.fix(ticket=offer["confirm"], fix="page")["text"])
+            control.assert_called_once()
+            self.assertIn("Страница подключения · работает", read()["text"])
+            self.assertFalse(read()["options"])
+            self.assertFalse((self.root / repair.PENDING).exists())
+
+    def test_services_independent_of_registry_and_no_raw_systemd_output(self):
+        def read(actor=43, **extra):
+            return worker.respond(self.root, encode(op="doctor_services", actor=actor, **extra))
+
+        with self.assertRaises(PermissionError):
+            read(999)
+        with self.assertRaises(ValueError):
+            read(key=self.fields["key"])
+        with self.assertRaises(ValueError):
+            read(fix="az")
+        with patch.object(worker, "grant", side_effect=[[1], [2]]), self.assertRaises(PermissionError):
+            read()
+        # Two eligible units, no page, active Xray with a broken dependency and a
+        # unit whose details must not leak into Telegram.
+        def info(root, item):
+            if item == "feed":
+                raise OSError("private")
+            if item == "page":
+                return dict(LoadState="not-found", ActiveState="inactive")
+            if item in ("vless", "xray_dns"):
+                return dict(LoadState="loaded", ActiveState="active", SubState="running",
+                            MainPID="3" if item == "vless" else "0")
+            return dict(self.unit, Id=repair.UNITS[item])
+        with (patch.object(repair, "properties", side_effect=info),
+              patch.object(hub, "request", side_effect=AssertionError),
+              patch.object(hub, "load", side_effect=AssertionError)):
+            result = read()
+            self.assertEqual([o["fix"] for o in result["options"]], ["az", "vpn"])
+            self.assertIn("не установлена", result["text"])
+            self.assertIn("локальный DNS Xray", result["text"])
+            self.assertNotIn("private", result["text"])
+            with patch.dict(self.unit, UnitFileState="disabled"):
+                self.assertFalse(read()["options"])
+            with patch.object(route, "settings", return_value={"VPN_DNS": "2"}):
+                self.assertEqual([o["fix"] for o in read()["options"]], ["az"])
+                self.assertEqual(self.fix(fix="vpn")["error"], "validation")
+        self.assertFalse(self.operations)
+        self.assertFalse((self.root / repair.STORE).exists())
+
     def test_console_preview_cancel_confirm_and_cli_compatibility(self):
-        def choose(*_args, **_kwargs):
-            return next(steps)
-        steps = iter([2, 3, 1, 1, 0, 0, 4, 0])
-        with (patch.object(ui, "choose", side_effect=choose), patch.object(ui, "approve", return_value=False),
-              patch.object(cli.subprocess, "run") as legacy, patch("builtins.input", side_effect=["1", "", ""]),
+        with (patch.object(hub, "request", side_effect=AssertionError),
+              patch.object(ui, "choose", side_effect=[2, 1, 1, 1, 0, 0]) as menus,
+              patch.object(ui, "approve", side_effect=[False, True]) as approve,
+              patch("builtins.input", return_value=""), redirect_stdout(io.StringIO()) as out):
+            cli.menu(self.root)
+        self.assertEqual(menus.call_args_list[0].args[1][1], "Службы сервера")
+        self.assertIn("остановлена", menus.call_args_list[1].args[2])
+        self.assertIn("работает", menus.call_args_list[3].args[2])
+        self.assertEqual(menus.call_args_list[3].args[1], ["Проверить ещё раз"])
+        self.assertEqual(approve.call_count, 2)
+        self.assertIn("Отменено", out.getvalue())
+        self.assertIn("DNS отвечает", out.getvalue())
+        self.assertEqual(self.operations, ["start"])
+        self.assert_service_audit(0)
+
+        with (patch.object(ui, "choose", side_effect=[3, 4, 1, 1, 0, 0, 0, 1, 0]),
+              patch.object(ui, "approve", side_effect=AssertionError),
+              patch.object(cli.subprocess, "run") as legacy, patch("builtins.input", return_value=""),
               redirect_stdout(io.StringIO()) as out):
             cli.menu(self.root)
-        self.assertIn("Отменено", out.getvalue())
+        self.assertIn("alice", out.getvalue())
         legacy.assert_called_once_with([self.root / "usr/local/bin/awg-doctor"], check=True)
-        self.assertFalse(self.operations)
-        with patch.object(ui, "approve", return_value=True):
-            self.assertIn("DNS отвечает", cli.fix(self.root, dict(self.fields, fix="az")))
         self.assertEqual(self.operations, ["start"])
+
+    def assert_service_audit(self, actor):
+        rows = az_audit.page(self.root, 0)["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1:4], [actor, az_audit.LABELS["doctor_fix"], repair.UNITS["az"]])
+        for card in self.cards:
+            self.assertFalse(az_audit.page(self.root, 0, card["id"])["rows"])
+        for unit in repair.UNITS.values():
+            self.assertEqual(az_audit.safe_target("doctor_fix", unit), unit)
+        self.assertFalse(az_audit.safe_target("doctor_fix", "something-private"))
 
     def test_telegram_screens_ipc_no_address_storage_and_same_message(self):
         class State:
@@ -529,27 +733,53 @@ class Guided(unittest.TestCase):
             return next(button.callback_data for row in markup.inline_keyboard for button in row if pattern in button.text)
 
         async def visit():
+            with patch.object(fixture.bot, "has_client_menu", return_value=False):
+                self.assertEqual(button(fixture.bot.main_menu(42), "Диагностика"), bot.HOME)
             _, home = await open_screen(bot.HOME)
-            self.assertEqual(button(home, "Исправить"), "dx:begin:repair")
+            self.assertEqual(home.inline_keyboard[0][0].callback_data, "doctor:run")
+            self.assertFalse(fixture.bot.requires_manager(bot.SERVICES))
+            self.assertEqual(button(home, "Службы сервера"), bot.SERVICES)
+            with (patch.object(bot.registry_reader, "snapshot", side_effect=AssertionError),
+                  patch.object(hub, "request", side_effect=AssertionError)):
+                with patch.dict(self.unit, NeedDaemonReload="yes"):
+                    title, markup = await open_screen(bot.SERVICES)
+                    self.assertIn("systemctl daemon-reload", title)
+                    self.assertEqual(button(markup, "Проверить ещё раз"), bot.SERVICES)
+                    self.assertFalse(any("План запуска" in b.text for r in markup.inline_keyboard for b in r))
+                title, services = await open_screen("dx:begin:repair")
+                self.assertIn("DNS AntiZapret · остановлена", title)
+                self.assertNotIn("alice", title)
+                self.assertNotIn("клиент", title)
+                preview = button(services, "План запуска")
+                self.assertTrue(fixture.bot.requires_manager(preview))
+                text, confirm = await open_screen(preview)
+                self.assertIn("2 минуты", text)
+                old = button(confirm, "Подтвердить")
+                self.assertTrue(fixture.bot.requires_manager(old))
+                self.assertEqual(button(confirm, "Отмена"), bot.SERVICES)
+                await open_screen(button(confirm, "Отмена"))
+                self.assertIn("устарел", (await open_screen(old))[0])
+                self.assertFalse(self.operations)
             ip_callback = button(home, "Смена IP сервера")
             self.assertIn("alice", (await open_screen(ip_callback))[0])
             with patch.object(fixture.bot, "manager", return_value=False):
                 _, restricted = await open_screen(bot.HOME)
-                self.assertFalse(any("Исправить" in b.text for r in restricted.inline_keyboard for b in r))
+                title, status = await open_screen(button(restricted, "Службы сервера"))
+                self.assertIn("остановлена", title)
+                self.assertFalse(any("План запуска" in b.text for r in status.inline_keyboard for b in r))
                 self.assertFalse(any("Смена IP" in b.text for r in restricted.inline_keyboard for b in r))
                 self.assertNotIn("alice", (await open_screen(ip_callback))[0])
-            _, cases = await open_screen(button(home, "Почему"))
+            _, cases = await open_screen(button(home, "Проверить подключение"))
             _, clients = await open_screen(button(cases, "интернета"))
             _, options = await open_screen(button(clients, "alice"))
             text, markup = await open_screen(button(options, "AntiZapret"))
             self.assertIn("остановлена", text)
-            text, confirm = await open_screen(button(markup, "Исправить"))
-            self.assertIn("2 минуты", text)
-            old = button(confirm, "Подтвердить")
-            await open_screen(button(confirm, "Отмена"))
-            self.assertIn("устарел", (await open_screen(old))[0])
+            self.assertEqual(len(markup.inline_keyboard), 1)
+            self.assertIn("Назад", markup.inline_keyboard[0][0].text)
+            self.assertIn("устарел", (await open_screen(preview))[0])
             self.assertFalse(self.operations)
-            _, clients = await open_screen(button(home, "Куда"))
+            _, clients = await open_screen(button(cases, "Куда"))
+            self.assertEqual(button(clients, "Назад"), bot.WHY)
             _, options = await open_screen(button(clients, "alice"))
             await open_screen(button(options, "AntiZapret"))
             message = SimpleNamespace(from_user=actor, chat=actor, text="example.org", answer=AsyncMock())
@@ -559,15 +789,26 @@ class Guided(unittest.TestCase):
             edit.assert_awaited_once()
             markup = edit.await_args.kwargs["reply_markup"]
             self.assertNotIn(message.text, repr(state.data))
-            _, confirm = await open_screen(button(markup, "Исправить"))
-            self.assertNotIn(message.text, (self.root / "run/az-hub/components/42").read_text())
+            self.assertEqual(len(markup.inline_keyboard), 1)
+            self.assertIn("Назад", markup.inline_keyboard[0][0].text)
+            _, services = await open_screen(bot.SERVICES)
+            self.assertEqual(button(services, "Назад"), bot.HOME)
+            _, confirm = await open_screen(button(services, "План запуска"))
+            ticket = (self.root / "run/az-hub/components/42").read_text()
+            for value in (message.text, self.fields["key"], self.fields["ref"], "alice"):
+                self.assertNotIn(value, ticket)
+                self.assertNotIn(value, repr(state.data))
             run = button(confirm, "Подтвердить")
             show.reset_mock()
             self.assertIn("DNS отвечает", (await open_screen(run))[0])
             self.assertEqual(show.await_count, 2)
             self.assertTrue(all(call.args[0] is callback for call in show.await_args_list))
+            self.assertEqual(button(show.await_args.args[2], "Назад"), bot.SERVICES)
             await open_screen(run)
             self.assertEqual(self.operations, ["start"])
+            self.assert_service_audit(42)
+            _, overview = await open_screen(bot.SERVICES)
+            self.assertFalse(any("План запуска" in b.text for r in overview.inline_keyboard for b in r))
 
         with (patch.object(bot.registry_reader, "exchange", side_effect=exchange),
               patch.object(bot.registry_reader, "isolated", return_value=True),

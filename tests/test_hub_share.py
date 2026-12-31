@@ -69,6 +69,25 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_reconciled_neighbour_preserves_existing_limited_grant_and_config(self):
+        import az_access
+        self.apply("access", "7")
+        self.apply("access", "mode-vpn-off")
+        token = self.issue()
+        before = self.page(token)
+        path = self.root / hub.STORE
+        groups = hub.load(path)
+        old = hub.fingerprint("awg31/vpn", "absent")
+        groups[old[:20]] = dict(refs=[old], description="", public=[],
+                                access=dict(paused=True, until=0))
+        hub.save(path, groups)
+        saved = {p: p.read_bytes() for p in (path, self.wg, self.server)}
+        result = az_access.sync(self.root, lambda *a, **k: "")
+        self.assertEqual(result["missing_cards"], [old[:20]])
+        self.assertIn("access_checked", self.call("show"))
+        self.assertEqual(self.page(token), before)
+        self.assertEqual({p: p.read_bytes() for p in saved}, saved)
+
     def test_pending_proxy_does_not_hide_vpn_summary_or_prevent_revocation(self):
         self.issue()
         options = self.call("options")
@@ -1086,6 +1105,28 @@ class Grants(unittest.TestCase):
         self.put("opt/antizapret-awg/expiry.tsv","alex\tantizapret3\t1\n")
         self.assertIsNone(self.get(token))
         self.assertIsNone(self.get(value))
+
+    def test_awg31_issued_quic_is_the_base_not_a_second_peer_or_variant(self):
+        self.put("etc/amnezia/amneziawg/obfuscation3.env",
+                 "AWG_RandomTrailers=on\nAWG_Jc=4\nAWG_Jmin=8\nAWG_Jmax=90\n")
+        self.put("etc/amnezia/amneziawg/services.env", "MTU3=1380\n")
+        server = self.put("etc/amnezia/amneziawg/antizapret-awg3.conf",
+                          "[Peer]\n# alex\nPublicKey = " + self.pub + "\n")
+        issued = self.raw.replace("[Peer]", "# awg-client-preset = testa\nMTU = 1280\nI1 = <b 0x0102>\n[Peer]")
+        path = self.put("opt/antizapret-awg/clients/antizapret3/antizapret3-alex-am.conf", issued)
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        with patch("client_testa.new_initial", side_effect=AssertionError):
+            token = self.issue()
+            item, = self.page(token)["bundles"]
+        self.assertEqual(item["issued"], "testa")
+        self.assertEqual(set(item["variants"]), {"default", "testb", "testc"})
+        self.assertEqual(self.get(item["file"])[1], issued.encode())
+        self.assertIn(b"MTU = 1380", self.get(item["variants"]["default"])[1])
+        self.assertEqual(server.read_text().count("[Peer]"), 1)
+        self.assertEqual(path.read_text(), issued)
+        self.apply("unshare")
+        for value in (token, item["file"], *item["variants"].values()):
+            self.assertIsNone(self.get(value))
 
     def test_amnezia_matches_each_selected_file(self):
         import importlib

@@ -210,6 +210,11 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
                 group = groups.get(key, {})
                 info.update(speed_module().details(root, view[key], group.get("speed"), group=group))
             if view[key]["missing"]:
+                # Inventory may already have changed since the last timer tick.
+                if "access_checked" in info or "quota_checked" in info:
+                    info.pop("access_checked", None)
+                    info.pop("quota_checked", None)
+                    info.setdefault("access_warning", access_module().MISSING_PROFILES)
                 info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
             return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
         if groups.get(key, {}).get("deleting") == "manual":
@@ -416,9 +421,13 @@ def main() -> int:
                 result = request(args.root, **data)
         else:
             result = request(args.root, **data)
-        if args.action == "access-sync" and "quota" in result:
-            # Per-card receipts stay in the private report, out of journald.
-            result = {k:v for k,v in result.items() if k != "quota"}
+        if args.action == "access-sync":
+            # A completed pass with a card-level warning is not a failed
+            # systemd job. The private report still alerts Doctor and the bot.
+            missing = access_module().isolated_missing(result)
+            result = {k:v for k,v in result.items() if k not in ("quota", "missing_cards")}
+            if missing:
+                result.update(missing_count=len(missing), warnings=result["errors"], errors=[])
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("errors"):
             return 1

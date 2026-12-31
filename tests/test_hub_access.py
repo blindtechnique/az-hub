@@ -103,12 +103,12 @@ class Access(unittest.TestCase):
             result = access.scheduled_sync(self.root, lambda _: [])
             self.assertIn("waiting_since", result)
             self.assertFalse(result["errors"] or result["pending"])
-            policy.assert_called_once_with(self.root, allow_resume=False)
+            policy.assert_called_once_with(self.root, allow_resume=False, skip_resume=frozenset())
             pending.unlink()
             policy.reset_mock()
             result = access.scheduled_sync(self.root, lambda _: [])
             self.assertNotIn("waiting_since", result)
-            policy.assert_called_once_with(self.root, allow_resume=True)
+            policy.assert_called_once_with(self.root, allow_resume=True, skip_resume=frozenset())
 
     def test_planned_xray_restart_keeps_last_success_and_rechecks_after_commit(self):
         pending, key, ctl = self.vless_runtime()
@@ -391,6 +391,117 @@ class Access(unittest.TestCase):
             self.assertEqual(access.prune(self.root,remove)["removed"],1)
             self.assertIn(self.a,hub.load(self.path))
             self.assertNotIn(self.b,hub.load(self.path))
+
+    def test_missing_peer_is_local_but_shared_failures_and_old_reports_are_not(self):
+        self.apply("7")
+        self.apply("pause", key=self.b)
+        groups = hub.load(self.path)
+        groups[self.b]["refs"].append(hub.fingerprint("awg2/vpn", "missing"))
+        hub.save(self.path, groups)
+        saved = self.path.read_bytes()
+        report = self.path.parent / "access-status.json"
+        removed = "7" * 20
+        report.write_text(json.dumps(dict(managed=["wg"], cards={}, pending=[removed],
+                                          errors=[access.MISSING_PROFILES])))
+        rules = []
+
+        def nft(*args, data=None):
+            if data:
+                rules.append(data)
+            return ""
+
+        with patch.object(access, "firewall", side_effect=ValueError("nft failed")):
+            failed = access.sync(self.root, nft)
+        self.assertEqual(failed["pending"], [removed])
+        self.assertIn("access_warning", access.status(self.path, self.a))
+        self.assertNotIn("missing_cards", failed)
+        done = access.sync(self.root, nft)
+        self.assertEqual(done["pending"], [])
+        self.assertEqual(done["missing_cards"], [self.b])
+        self.assertIn("10.88.2.6 drop", rules[-1])
+        self.assertNotIn("10.77.1.5 drop", rules[-1])
+        self.assertEqual(access.status(self.path, removed), {})
+        self.assertEqual(access.status(self.path, self.b)["access_warning"], access.MISSING_PROFILES)
+        self.assertEqual(access.status(self.path, self.a), {"access_checked": done["time"]})
+        self.assertEqual(self.path.read_bytes(), saved)
+        def system(args, **kw):
+            return subprocess.CompletedProcess(args, 0, stdout="success")
+        healthy, message = access.doctor(self.root, done["time"], system)
+        self.assertFalse(healthy)
+        self.assertIn("частичная сверка", message)
+        self.assertNotIn(self.b, message)
+        with patch.object(sys, "argv", ["hub", "access-sync"]), patch("builtins.print") as output:
+            for report_data, code in ((done, 0), (failed, 1)):
+                with patch.object(hub, "request", return_value=report_data):
+                    self.assertEqual(hub.main(), code)
+                result = json.loads(output.call_args.args[0])
+                self.assertNotIn("missing_cards", result)
+                if code == 0:
+                    self.assertEqual(result["warnings"], [access.MISSING_PROFILES])
+                    self.assertEqual(result["missing_count"], 1)
+                else:
+                    self.assertIn("wg — nft failed", result["errors"])
+        with patch("time.time", return_value=done["time"] + 65):
+            self.assertIn("access_warning", access.status(self.path, self.a))
+        groups[self.a]["access"]["paused"] = True
+        self.assertIn("access_warning", access.status(self.path, self.a, groups[self.a]))
+        for bad in (None, [], [removed], "broken", [self.b, {}]):
+            old = dict(done, missing_cards=bad)
+            if bad is None:
+                del old["missing_cards"]
+            report.write_text(json.dumps(old))
+            self.assertIn("access_warning", access.status(self.path, self.a))
+        # A corrupt inventory is not evidence that a specific peer alone is missing.
+        self.put("etc/antizapret-vless/state.json", "{")
+        self.assertNotIn("missing_cards", access.sync(self.root, nft))
+        self.assertIn("access_warning", access.status(self.path, self.a))
+
+    def test_isolation_waits_for_xray_then_only_skips_affected_proxy(self):
+        import az_mt_policy
+        self.apply("7", key=self.b)
+        pending, old, _ = self.vless_runtime()
+        groups = hub.load(self.path)
+        groups[old]["refs"].append(hub.fingerprint("awg2/vpn", "old"))
+        hub.save(self.path, groups)
+        self.put("var/lib/az-hub/components/mt-policies.json", "{}")
+        (self.path.parent / "access-status.json").write_text(json.dumps(
+            dict(cards={}, errors=[], pending=[self.a])))
+        pending.touch()
+        with patch.object(access, "firewall"), patch.object(az_mt_policy, "sync", return_value=[]) as policy:
+            wait = access.scheduled_sync(self.root, lambda _: [])
+            self.assertEqual(wait["pending"], [self.a])
+            self.assertIn("access_warning", access.status(self.path, self.b))
+            self.assertFalse(policy.call_args.kwargs["allow_resume"])
+            pending.unlink()
+            result = access.scheduled_sync(self.root, lambda _: [])
+            self.assertFalse(result["pending"])
+            self.assertIn("access_checked", access.status(self.path, self.b))
+            self.assertIn("access_warning", access.status(self.path, old))
+            policy.assert_called_with(self.root, allow_resume=True, skip_resume=frozenset({old}))
+
+    def test_only_complete_due_card_can_trigger_cleanup_beside_missing_card(self):
+        self.apply("temporary:1h")
+        self.apply("temporary:1", key=self.b)
+        groups = hub.load(self.path)
+        groups[self.a]["refs"].append(hub.fingerprint("awg2/vpn", "missing"))
+        hub.save(self.path, groups)
+        saved = self.path.read_bytes()
+        peer = self.root / "etc/amnezia/amneziawg/custom31.conf"
+        def remove(root, svc, name, row):
+            self.assertEqual((svc, name), ("antizapret31", "two"))
+            peer.write_text("")
+        later = groups[self.b]["access"]["until"] + 3 * 86400
+        with (patch.object(access, "Path", return_value=self.root),
+              patch.object(access, "run") as scheduler, patch("time.time", return_value=later - 1) as now):
+            access.sync(self.root, lambda *a, **k: "")
+            scheduler.assert_not_called()
+            now.return_value = later
+            access.sync(self.root, lambda *a, **k: "")
+            self.assertEqual(scheduler.call_args.args[0], "systemd-run")
+        self.assertEqual(saved, self.path.read_bytes())
+        with patch("time.time", return_value=later):
+            self.assertEqual(access.prune(self.root, remove)["removed"], 1)
+        self.assertEqual(hub.load(self.path), {self.a: groups[self.a]})
 
     def test_expired_peer_does_not_hide_unexpected_loss_or_reassign_names(self):
         self.apply(self.b, "merge")

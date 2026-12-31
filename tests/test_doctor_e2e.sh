@@ -357,9 +357,9 @@ both_failed() {
         grep -q '"vpn3", "vpn-awg3", "10.28.10.1"' "$STUB_STATE/deep-args"
 }
 : > "$STUB_STATE/deep-args"
-printf 'OK|клиент создан\nFAIL|Endpoint не разрешается\n' > "$STUB_STATE/deep-result"
+printf 'OK|клиент создан\nFAIL|порт Endpoint не совпадает с портом работающего интерфейса AWG\n' > "$STUB_STATE/deep-result"
 bash "$W/deep-doctor/awg-doctor.sh" --deep --json > "$W/out"
-if both_failed 'Endpoint не разрешается'; then
+if both_failed 'порт Endpoint не совпадает с портом работающего интерфейса AWG'; then
     ok "ошибка подготовки не теряется и не превращается в handshake failure"
 else
     bad "ошибка helper потеряна" "$(texts_of FAIL)"
