@@ -991,7 +991,18 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     state.write_text(json.dumps(expired))
     run(ctl, "sync")
     assert json.loads(run(ctl, "list")) == {}
-    run(ctl, "restore", backup, "--active-only")
+    # Filtering out even an expired credential withdraws a stored account.
+    # Require explicit review and ensure the archive cannot reactivate it.
+    restricted = [ctl, "restore", backup, "--active-only"]
+    before_restore = state.read_bytes()
+    preview = subprocess.run([*restricted, "--plan"], capture_output=True, text=True, check=True)
+    risk = json.loads(preview.stderr)
+    assert risk["withdraw"] == ["alice"] and risk["grant_or_restore"] == []
+    assert "--accept-clients" in risk["warning"] and token not in preview.stderr
+    fails(*restricted)
+    assert state.read_bytes() == before_restore
+    run(*restricted, "--accept-clients")
+    assert "alice" not in json.loads(state.read_bytes())["users"]
     assert json.loads(run(ctl, "list")) == {}
     print("Unreadable state closes access; expired user stays revoked on restricted restore", flush=True)
     run(ctl, "remove")

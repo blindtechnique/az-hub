@@ -789,7 +789,8 @@ class ClientPortal(unittest.TestCase):
         self.assertIn("vless", {item["fmt"] for item in issued["items"]})
         button = self.tg(71, "card", handle)["mtproxy"]
         revision = grant.call("show")["connections"]["revision"]
-        grant.apply("access", f"matrix:{revision}:vless.vpn.off")
+        # Both modes are revoked. No part of the old VLESS grant may appear.
+        grant.apply("access", f"matrix:{revision}:vless.az.off,vless.vpn.off")
         pending = self.root / "etc/antizapret-vless/pending.json"
         pending.write_bytes(pending.with_name("state.json").read_bytes())
         page = json.loads(az_share.resolve(self.root, token, standalone=True)[1])
@@ -825,7 +826,8 @@ class ClientPortal(unittest.TestCase):
             return json.loads(az_share.resolve(self.root, token, standalone=True)[1])
 
         change("wg.az.off")
-        self.assertEqual(len(page()["bundles"]), 1)
+        original_bundle, = page()["bundles"]
+        self.assertEqual({r[2] for r in original_bundle["choices"]}, {"az", "vpn", "both"})
         change("vless.vpn.off")
         directory = self.root / "etc/antizapret-vless"
         pending = directory / "pending.json"
@@ -835,11 +837,25 @@ class ClientPortal(unittest.TestCase):
             if publishing:
                 pending.touch()
             result = page()
-            self.assertEqual(result["bundles"], [])
+            # A dual-mode feed already contains single-mode credentials.
+            # Only the existing AntiZapret subset may survive before republish.
+            narrow, = result["bundles"]
+            for field in ("choices", "combined"):
+                allowed = [r for r in original_bundle[field] if r[2] == "az"]
+                self.assertTrue(allowed)
+                self.assertEqual(narrow[field], allowed)
+            files = {k: v for k, v in original_bundle["files"].items() if k.endswith("-az")}
+            self.assertTrue(files)
+            self.assertEqual(narrow["files"], files)
+            self.assertTrue(all(set(v) == {"az"} for v in files.values()))
+            self.assertEqual({o["mode"] for o in result["guide"] if o["proto"] == "vless"}, {"az"})
             self.assertNotIn("incy", result)
-            self.assertEqual(result["mtproxy"], dict(link, only=True))
+            self.assertEqual(result["mtproxy"], dict(name="second", link=link["link"]))
             self.assertTrue(self.tg(71, "card", handle)["page"])
-            self.assertEqual(grant.call("options")["summary"], [az_share.PROXY_LABEL])
+            summary = grant.call("options")["summary"]
+            self.assertEqual(len(summary), 2)
+            self.assertIn(az_share.PROXY_LABEL, summary)
+            self.assertTrue(any(label.startswith("second · VLESS · AntiZapret · ") for label in summary))
         feed.write_text("{}")
         self.assertIsNone(az_share.resolve(self.root, token, standalone=True))
         feed.write_bytes(original)

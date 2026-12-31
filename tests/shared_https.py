@@ -55,7 +55,9 @@ def exercise(tmp, install, args, ctl, run, fails, sessions, app_dns):
               "python3", "-I", m.CURRENT/"feed.py")
         run(*install, "--host", "vpn.example", "--sni", "lab.test", "--port", "443",
             "--base", base, "--xhttp-tls-port", "19444", *args)
-        run(ctl, "add", "secure")
+        # Keep live full-tunnel streams across the HTTPS move. The separate
+        # shared page below must still grant AntiZapret only.
+        run(ctl, "add", "secure", "--initial-mode", "both")
         # This scenario explicitly downloads Happ JSON and exercises both clients.
         run(ctl, "page-policy", "secure", "happ,v2rayng:on")
         c = m.read()
