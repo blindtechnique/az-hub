@@ -168,7 +168,6 @@ MTProxyL нужен только для прокси Telegram. Устанавл�
 | Установить AWG отдельно для сторонней панели | [Режим без AZ Hub](docs/adminpanel.md#отдельный-awg-для-сторонней-панели) · [Интерфейс адаптера](docs/adminpanel-adapter.md) |
 | Найти причину сбоя | [Статистика и Доктор](docs/operations.md) |
 | Перенести или обновить сервер | [Копии и восстановление](docs/hub-backup.md) · [Обновление и переход с AZ-AWG2](docs/update.md) |
-| Перенести одну карточку между совместимыми ВМ | [Экспериментальная процедура для стенда](docs/card-transfer.md) |
 
 [English quick start](docs/quick-start-en.md) · [Участие в проекте](CONTRIBUTING.md) · [Вся документация](docs/README.md) · [Авторы](AUTHORS.md)
 
