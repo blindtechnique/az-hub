@@ -172,6 +172,7 @@ class GeoService(unittest.TestCase):
                   patch.object(registry_reader, "exchange", side_effect=rpc) as remote):
                 self.assertIn("geo:period", await visit("status"))
                 self.assertEqual((await visit("period"))[-1], "geo:status")
+                self.assertIn("Автообновление · " + az_geo.PERIODS[az_geo.period()], show.await_args.args[1])
                 key = (await visit("external"))[0][4:]
                 self.assertLessEqual(len(key)+4, 64)
                 await visit("status")

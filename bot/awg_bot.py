@@ -1248,7 +1248,13 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
                                                 inventory=component_inventory, input_state=Flow.component_input,
                                                 call=component_call, show=show)
         await state.clear()
+        async def profile_label(version):
+            if registry_reader.isolated():
+                return await protocol_settings.profile_label(version)
+            return await asyncio.to_thread(awg_settings.profile_label, SERVICES_ENV, version)
+
         return await bot_components.menu(c, d, component_inventory(), owner=manager(c.message.chat.id),
+                                         profile=profile_label,
                                          bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu,
                                          portal_settings=registry_reader.isolated() and c.from_user.id == OWNER,
                                          calls_available=registry_reader.isolated(),
@@ -1310,8 +1316,14 @@ async def _legacy_callback(c: CallbackQuery, state: FSMContext, d: str):
             has_parallel31=has_parallel31, has_awg_layer=has_awg_layer, has_openvpn=has_openvpn)
 
     if d.startswith("azcfg:"):
+        def local_status():
+            script = Path(STATS_PY).with_name("az_openvpn_status.py")
+            rc, out, _ = run([PY, "-IB", str(script)], timeout=12)
+            return json.loads(out) if not rc else {}
+
         return await antizapret_settings.menu(
             c, state, d, edits=_azcfg_edit, is_admin=is_admin, input_state=Flow.azcfg_input, has_openvpn=has_openvpn,
+            local_status=local_status,
             show=show, start_bg_unit=start_bg_unit, watch_unit=watch_unit, log_dir=LOG_DIR)
 
     if d.startswith(("obf:", "reconf:", "reconf3:", "parallel31:")):

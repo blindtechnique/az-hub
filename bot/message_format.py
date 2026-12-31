@@ -107,8 +107,7 @@ def peers(name: str, layer: str, rows: Sequence[Peer], today: tuple[int, int],
 
 
 def server(cpu: float, ram: tuple[int, int], disk: str, uptime: str, load: str,
-           counts: tuple[int, int, int] | None, today: int | None, total: int | None,
-           vl: tuple[int, int, int, int, int] | None, top: Sequence[tuple[str, str, int]]) -> str:
+           counts: tuple[int, int, int] | None, vl: tuple[int, int, int] | None) -> str:
     used, capacity = ram
     mem = f"{number(100*used/capacity, 0)}% ({volume(used)} / {volume(capacity)})" if capacity else "—"
     lines = ["🖥 <b>Сервер</b>", f"<b>CPU</b> {number(cpu)}% · <b>RAM</b> {mem}",
@@ -120,16 +119,24 @@ def server(cpu: float, ram: tuple[int, int], disk: str, uptime: str, load: str,
                       f"Онлайн без VLESS · {online}"])
     else:
         lines.append("👥 Число клиентов недоступно")
-    lines.append(f"Сегодня (UTC) {volume(today)} · всего {volume(total)}")
     if vl:
-        active, recent, day, life, stamp = vl
+        active, recent, stamp = vl
         lines.extend(["", f"<b>VLESS</b> · профили {active} · активны за 3 мин {recent}",
-                      f"Сегодня (UTC) {volume(day)} · всего {volume(life)}",
                       f"<i>Последний снимок VLESS · {utc(stamp)}</i>"])
+    return "\n".join(lines)
+
+
+def traffic_report(today: int | None, total: int | None, vl: tuple[int, int] | None,
+                   top: Sequence[tuple[str, str, int]]) -> str:
+    lines = ["📊 <b>Отчёты</b>", f"Сегодня (UTC) {volume(today)} · всего {volume(total)}"]
+    if vl:
+        lines.append(f"Из них VLESS · сегодня {volume(vl[0])} · всего {volume(vl[1])}")
     if top:
-        lines.extend(["", "🔝 <b>Топ-5 по трафику</b>"])
+        lines.extend(["", "🔝 <b>Топ-5 по трафику за всё время</b>"])
         for badge, (name, label, amount) in zip(("🥇", "🥈", "🥉", "🏅", "🏅"), top):
             lines.append(f"{badge} <b>{escape(name[:56])}</b> · <i>{escape(label)}</i> — {volume(amount)}")
+    elif not total:
+        lines.append("Пока нет данных о трафике.")
     return "\n".join(lines)
 
 

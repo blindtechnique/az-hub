@@ -19,13 +19,21 @@ async def call(op, value="", confirm=""):
         raise PermissionError
     req = dict(actor=actor, op=op, value=value, confirm=confirm)
     slow = op in ("refresh","patch","dco") or (op=="awg" and confirm)
+    timeout = 12 if op in ("openvpn-status", "awg-status") else (5770 if slow else 340)
     try:
-        result = await asyncio.to_thread(registry_reader.exchange, SOCKET, req, 5770 if slow else 340)
+        result = await asyncio.to_thread(registry_reader.exchange, SOCKET, req, timeout)
     except (OSError,ValueError):
         raise PermissionError("Проверьте права и состояние настройки перед повтором.") from None
     if bot_admins.request_actor()!=actor:
         raise PermissionError
     return result
+
+
+async def profile_label(version):
+    try:
+        return (await call("awg-status", version))["text"]
+    except (OSError, ValueError, KeyError):
+        return "Пресет не определён"
 
 
 async def remember(state, op, value, token):
@@ -89,6 +97,9 @@ async def run_job(c, show, op, value, target, title, *, token=""):
         text = "✅ Готово. Клиентам может понадобиться переподключение."
     else:
         text = "✅ Готово."
+    if op in ("patch", "dco") and not result.get("calls_guard"):
+        current, _ = await antizapret_settings.openvpn_status(call)
+        text += "\n\n" + current
     return await show(c,text,nav,stamp=True)
 
 
@@ -173,6 +184,6 @@ async def handle(c, state, action, *, show, edits, input_state, is_admin, view, 
             primary_version=lambda: inventory["third_version"],has_parallel31=lambda: inventory["parallel31"],
             layer_client_count=None,obf_apply_cmd=None,obf_result=None,start_bg_unit=None,
             watch_unit=None,log_tail=None,log_dir=None,obf_sh=None,services_env=None,
-            view=view,prepare=prepare)
+            view=view, prepare=prepare, read_preset=profile_label)
     except (OSError,ValueError):
         return await show(c,"Проверьте права и откройте план заново.",kb([back(target)]))

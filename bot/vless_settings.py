@@ -1,6 +1,7 @@
 """VLESS server settings and administrator-bound previews."""
 import html
 import re
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Callable
 
@@ -30,6 +31,32 @@ VL_FIELDS = {
 }
 VL_CLIENT = {"fingerprint": "uTLS обычных профилей", "happ-fingerprint": "uTLS Happ", "sniffing": "Sniffing"}
 VL_BACK = "vl:settings"
+TRANSPORTS = {"tcp": "TCP REALITY", "xhttp": "XHTTP REALITY", "tls": "XHTTP TLS"}
+SHARED = {"on": "выдача на 443, прежние порты работают", "only": "HTTPS только на 443",
+          "keep": "раздельная выдача, 443 сохранён", "off": "раздельные порты"}
+SNIFFING = {"auto": "Штатный режим", "on": "Включено", "route": "Только маршрутизация", "off": "Выключено"}
+
+
+def current_value(info, field):
+    if field in ("happ-az-flag", "happ-vpn-flag"):
+        return info.get("happ_flags", {}).get(field.split("-")[1]) or "нет"
+    if field == "subscription-port":
+        base = info.get("base")
+        return str(urlsplit(base).port or 443) if base else "не настроен"
+    if field.startswith(("only-", "both-")):
+        return " · ".join(f"{label} {info.get(key) or 'выкл.'}" for label, key in
+                          (("TCP", "port"), ("XHTTP", "xhttp_port"), ("TLS", "tls_port")))
+    key = "tls_port" if field == "xhttp-tls-port" else field.replace("-", "_")
+    value = info.get(key)
+    if value is None:
+        return "не определено"
+    if field in ("sid-days", "key-days"):
+        return f"каждые {value} дн." if value else "автосмена выключена"
+    if field == "update-hours":
+        return f"каждые {value} ч"
+    if field == "sniffing":
+        return SNIFFING.get(value, "не определено")
+    return str(value or "выключен")
 
 
 def vl_overview(info):
@@ -58,15 +85,14 @@ def vl_overview(info):
               else "Автосмена Short ID выключена")]
     cert = info.get("certificate")
     if "primary" in info:
-        label = {"tcp": "TCP Reality", "xhttp": "XHTTP Reality", "tls": "XHTTP TLS"}
-        lines.insert(1, "Основной транспорт · " + label[info["primary"]])
+        lines.insert(1, "Основной транспорт · " + TRANSPORTS[info["primary"]])
         lines.append("HTTPS подписки · " + (info.get("advertised_base") or info.get("base") or "не настроен"))
-    if info.get("shared_443") in ("on", "only", "keep"):
-        labels = {"on": "выдача на 443, прежние порты работают",
-                  "only": "HTTPS только на 443", "keep": "раздельная выдача, 443 сохранён"}
-        lines.append("Общий порт · " + labels[info["shared_443"]])
+    if info.get("base") and info.get("shared_443") in SHARED:
+        lines.append("Общий порт · " + SHARED[info["shared_443"]])
     if info.get("tls_port"):
         lines.insert(1, f"XHTTP TLS · TCP {info.get('advertised_tls_port', info['tls_port'])} · домен подписки")
+    elif "tls_port" in info and info.get("base"):
+        lines.insert(1, "XHTTP TLS · выключен")
     if "xhttp_port" in info:
         port = info["xhttp_port"]
         lines.insert(1, f"XHTTP REALITY · TCP {port}" if port else "XHTTP REALITY · выключен")
@@ -167,7 +193,8 @@ class Settings:
                 rows.append([("Отключить REALITY · оставить XHTTP TLS", "vl:inputs:disable-reality")])
             elif "tls_port" in info and info.get("base") and (info["port"] or info.get("xhttp_port")):
                 rows.append([("Перейти на XHTTP TLS без REALITY", "vl:field:only-tls")])
-            return await self.show(c, "Основной транспорт используется при создании клиента. "
+            return await self.show(c, "Основной транспорт · " + TRANSPORTS[info["primary"]] + "\n"
+                              "Он используется при создании клиента. "
                               "Перед отключением REALITY проверьте XHTTP TLS на своём домене.\n"
                               f"TCP Reality · {info['port'] or 'выключен'}\nXHTTP Reality · {info['xhttp_port'] or 'выключен'}"
                               f"\nXHTTP TLS · {info.get('tls_port') or 'выключен'}\nНастройки REALITY ниже сохраняют вход TLS.",
@@ -178,7 +205,9 @@ class Settings:
         if op == "shared":
             if value in ("on", "only", "keep", "off"):
                 return await self.preview(c.message, "--shared-443", value)
-            return await self.show(c, "Для совместной работы с REALITY нужен TCP REALITY на 443 и штатная HTTPS-подписка. Если XHTTP TLS выключен, первый вариант включит его и на порту подписки. "
+            info = await bot_jobs.shared_read(self.call, "settings")
+            mode = SHARED.get(info.get("shared_443"), "не определено")
+            return await self.show(c, f"Сейчас · {mode}\n\nДля совместной работы с REALITY нужен TCP REALITY на 443 и штатная HTTPS-подписка. Если XHTTP TLS выключен, первый вариант включит его и на порту подписки. "
                               "Домен подписки должен отличаться от всех SNI REALITY. "
                               "Для перехода выберите первый вариант. Закрывайте прежние порты только после обновления клиентов.",
                               kb([[("Выдавать 443 и сохранить старые порты", "vl:shared:on")],
@@ -192,8 +221,8 @@ class Settings:
             bot_jobs.invalidate_reads()
             return await self.show(c, vl_overview(report), nav)
         if op == "field" and value in VL_FIELDS:
+            info = await bot_jobs.shared_read(self.call, "settings")
             if value == "title":
-                info = await bot_jobs.shared_read(self.call, "settings")
                 titles = info["titles"]
                 current = html.escape(titles.get("current") or titles["az"])
                 auto = " (авто)" if info.get("automatic_title") else ""
@@ -202,14 +231,17 @@ class Settings:
                     prompt += "\nПример в Happ и INCY · <code>" + html.escape(titles["example"]) + "</code>"
                 prompt += "\n\n" + VL_FIELDS[value]
             else:
-                prompt = VL_FIELDS[value] + ". Введите новое значение."
+                prompt = f"Сейчас · <code>{html.escape(current_value(info, value))}</code>\n\n" + VL_FIELDS[value] + ". Введите новое значение."
             await state.set_state(self.field_state)
             await state.update_data(field=value)
             return await self.show(c, prompt, nav)
         if op == "newid":
             return await self.preview(c.message, "--rotate-sid")
         if op == "history":
-            return await self.show(c, "Сначала обновите подписки и файлы. Какую группу прежних значений отключить?",
+            info = await bot_jobs.shared_read(self.call, "settings")
+            counts = (f"Прежние порты · {len(info.get('old_ports', []))} · SNI · {len(info.get('old_sni', []))} "
+                      f"· Short ID · {int(info.get('old_ids', 0))}")
+            return await self.show(c, counts + "\nСначала обновите подписки и файлы. Какую группу прежних значений отключить?",
                               kb([[("Порты", "vl:retire:ports"), ("SNI", "vl:retire:sni"),
                                    ("Short ID", "vl:retire:ids")], back(VL_BACK)]))
         if op == "retire" and value in ("ports", "sni", "ids"):
@@ -231,11 +263,12 @@ class Settings:
             choices = (("auto", "on", "route", "off") if field == "sniffing"
                        else ("chrome", "firefox", "safari", "ios", "android", "edge"))
             if op == "choice":
+                info = await bot_jobs.shared_read(self.call, "settings")
                 labels = {"auto": "Штатный режим", "on": "Включить", "route": "Только маршрутизация",
                           "off": "Выключить анализ"}
                 buttons = [(labels.get(x, x), "vl:scope:" + field + ":" + x) for x in choices]
                 note = " · Android сохраняет восстановление FakeDNS" if field == "sniffing" else ""
-                return await self.show(c, VL_CLIENT[field] + note,
+                return await self.show(c, VL_CLIENT[field] + note + "\nСейчас · " + html.escape(current_value(info, field)),
                                   kb([buttons[i:i+2] for i in range(0, len(buttons), 2)] + [back(VL_BACK)]))
             if option in choices:
                 if op == "scope":

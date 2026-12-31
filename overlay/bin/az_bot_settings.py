@@ -72,10 +72,12 @@ def validate(op: str, value: Any) -> None:
     elif op == "edit":
         require(type(value) is list and len(value)==2 and value[0] in lists.TITLES)
         require(type(value[1]) is str and 0 < len(value[1]) <= 4096 and "\0" not in value[1])
-    elif op in ("refresh","certificate","warp-status"):
+    elif op in ("refresh","certificate","warp-status","openvpn-status"):
         require(value == "")
     elif op == "warp-reconnect":
         require(type(value) is str and value in ("y", "n"))
+    elif op == "awg-status":
+        require(type(value) is str and value in ("2","3","31"))
     elif op in ("patch","dco"):
         require(value in (("0","1","2") if op=="patch" else ("y","n")))
     elif op == "awg":
@@ -298,7 +300,14 @@ def respond(root: Path, raw: bytes) -> Payload:
         approved()
         return launch(job)
 
-    if op == "warp-status":
+    if op == "openvpn-status":
+        import az_openvpn_status
+        require(features(root)["openvpn"])
+        result = az_openvpn_status.snapshot(root)
+    elif op == "awg-status":
+        require(features(root)[{"2":"awg2", "3":"third_version", "31":"parallel31"}[value]])
+        result = dict(text=awg.profile_label(root / SERVICES.relative_to("/"), value))
+    elif op == "warp-status":
         import az_warp
         result = dict(az_warp.status(root))
     elif op=="read":

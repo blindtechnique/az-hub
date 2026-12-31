@@ -42,6 +42,34 @@ OBF_PRESETS = ("router", "low", "medium", "high", "paranoid")
 OBF_WEAK_FOR_V3 = ("router", "low")
 
 
+def profile_label(services_env, version):
+    """Show only public preset names, never the obfuscation parameters or keys."""
+    suffix = {"2": "", "3": "3", "31": "31"}[version]
+    path = Path(services_env).with_name("obfuscation" + suffix + ".meta")
+    unknown = "Пресет не определён"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+            return unknown
+        meta = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key in ("META_PRESET", "META_TEMPLATE"):
+                if key in meta:
+                    return unknown
+                meta[key] = value.strip().strip("'\"")
+    except (OSError, UnicodeError):
+        return unknown
+    preset = meta.get("META_PRESET")
+    if preset not in OBF_PRESETS:
+        return unknown
+    text = "Пресет · " + preset
+    if "META_TEMPLATE" in meta:
+        template = meta["META_TEMPLATE"] or "auto"
+        if template in ("auto", "quic", "tls", "web", "voip", "dns", "mixed"):
+            text += " · Шаблон · " + ("авто" if template == "auto" else template)
+    return text
+
+
 def layer_client_count(v3, run, client_sh, name_re):
     """Сколько ЛЮДЕЙ потеряют доступ при смене профиля этого слоя.
 
@@ -160,9 +188,18 @@ def read_profile(run, obf_sh, services_env, version):
 
 async def menu(c, d, *, show, run, layers_available, primary_version, has_parallel31,
                layer_client_count, obf_apply_cmd, obf_result, start_bg_unit, watch_unit,
-               log_tail, log_dir, obf_sh, services_env, view=None, prepare=None):
+               log_tail, log_dir, obf_sh, services_env, view=None, prepare=None, read_preset=None):
     from bot_keyboard import back, kb
     import bot_jobs
+
+    async def preset_label(key):
+        if read_preset:
+            text = await read_preset(key)
+        elif services_env:
+            text = await asyncio.to_thread(profile_label, services_env, key)
+        else:
+            text = "Пресет не определён"
+        return html.escape(text)
 
     async def current(version):
         if view is not None:
@@ -196,7 +233,7 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
                 "паддинга и таймингов: без опций 3.1 слой работает как 2.0.\n"
                 "Полный набор функций начинается с <b>medium</b>." if p == "reconf3" else "")
         return await show(c, f"🛠 <b>Перенастройка обфускации{ttl}</b>\n"
-                          f"Интенсивность:{hint}",
+                          f"{await preset_label('3' if p == 'reconf3' else '2')}\nВыберите интенсивность.{hint}",
                           kb([[("router", f"{p}:p:router"), ("low", f"{p}:p:low")],
                               [("medium", f"{p}:p:medium"), ("high", f"{p}:p:high")],
                               [("paranoid", f"{p}:p:paranoid")], back("component:3" if p == "reconf3" else "component:2")]))
@@ -204,7 +241,7 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
         p, _, preset = d.split(":", 2)
         if preset not in OBF_PRESETS:
             return
-        return await show(c, f"Пресет <b>{preset}</b>. Мимикрия:",
+        return await show(c, f"{await preset_label('3' if p == 'reconf3' else '2')}\nНовый пресет · <b>{preset}</b>. Выберите шаблон.",
                           kb([[("авто", f"{p}:t:{preset}:auto"),
                                ("quic", f"{p}:t:{preset}:quic"),
                                ("tls", f"{p}:t:{preset}:tls")],
@@ -306,7 +343,7 @@ async def menu(c, d, *, show, run, layers_available, primary_version, has_parall
             rows = [[(p, "parallel31:ask:" + p)] for p in OBF_PRESETS]
             rows.append([("Обновить сигнатуры", "parallel31:ask:keep")])
             rows.append(back("component:list"))
-            return await show(c, "<b>Отдельный слой 3.1</b>\n<code>" +
+            return await show(c, f"<b>Отдельный слой 3.1</b>\n{await preset_label('31')}\n<code>" +
                               html.escape(profile[:3300]) + "</code>\nВыберите новый пресет", kb(rows))
         step, _, preset = action.partition(":")
         if preset not in (*OBF_PRESETS, "keep"):

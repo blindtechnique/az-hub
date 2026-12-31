@@ -740,18 +740,27 @@ def schedule_menu(tasks, base, kind, root):
 
 def traffic_top(root):
     """Match the Telegram ranking, including merged clients and archived profiles."""
-    from awg_stats_views import telegram_inventory
+    from awg_stats_views import telegram_inventory, traffic_totals
     db = root / hub.STORE.parent / "stats.db"
     if not db.is_file():
         return "Нет данных о трафике."
     try:
         with hub.stats_reader(db) as connection:
-            _, top = telegram_inventory(connection, int(time.time()), root, 180)
+            now = int(time.time())
+            _, top = telegram_inventory(connection, now, root, 180)
+            today, total, vl = traffic_totals(connection, now)
     except (OSError, sqlite3.Error, ValueError):
         return "Статистика временно недоступна."
     lines = [f"{i}. {clean(name)} · {clean(label)} · {volume(total)}"
              for i, (name, label, total) in enumerate(top, 1)]
-    return "\n".join(["Топ-5 по трафику", *lines]) if lines else "Нет данных о трафике."
+    if total is None and not lines:
+        return "Нет данных о трафике."
+    summary = [f"Сегодня (UTC) {volume(today or 0)} · всего {volume(total or 0)}"]
+    if vl:
+        summary.append(f"Из них VLESS · сегодня {volume(vl[0])} · всего {volume(vl[1])}")
+    if lines:
+        summary.extend(["Топ-5 по трафику за всё время", *lines])
+    return "\n".join(summary)
 
 
 def reports(tasks, base, root):

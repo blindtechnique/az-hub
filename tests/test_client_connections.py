@@ -148,7 +148,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                 reports = await self.click("menu:reports", uid)
                 self.assertIn("Топ-5", self.text)
                 self.assertEqual("schedule:report" in reports.values(), elevated)
-                stats.assert_called_once_with("server")
+                stats.assert_called_once_with("traffic")
 
     async def test_direct_id_preview_cancel_confirm_and_replay(self):
         import test_client_portal as lab

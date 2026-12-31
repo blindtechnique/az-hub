@@ -260,6 +260,30 @@ class UpdateUI(unittest.TestCase):
                 self.assertEqual(updates.run_update(), 0)
                 self.assertEqual(cmd.call_args.args[0][-1], "--safe-update")
 
+    def test_channel_preview_shows_installed_and_selected_without_switching(self):
+        c = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=11)))
+        show = AsyncMock()
+        branch = "alpha"
+        info = dict(branch=branch, rev="a"*12, installed="alpha", available="1.8.0",
+                    parts=[], stable="switch", fingerprint="test")
+        data = info, {"alpha":"a"*40, "main":"b"*40}, {}
+        self.addCleanup(updates._plans.pop, 11, None)
+        with patch.object(updates, "start_update") as install:
+            for action, channel in (("upd:plan:main", "alpha → main"), ("upd:menu", "alpha")):
+                asyncio.run(updates.preview(c, action, branch, data, owner=11, standalone=True,
+                                            unit_active=None, run=None, show=show, is_admin=lambda _: True,
+                                            remote=dict(alerts=True, confirm="preview")))
+                body, kb = show.await_args.args[1:]
+                buttons = [b.text for row in kb.inline_keyboard for b in row
+                           if getattr(b, "callback_data", None) == "upd:channels"]
+                self.assertIn("⚙️ Канал обновлений · " + channel, buttons)
+                refresh, = [b.callback_data for row in kb.inline_keyboard for b in row
+                            if b.text == "🔎 Проверить обновления"]
+                self.assertEqual(refresh, action if "plan" in action else "upd:check")
+                self.assertIn("Установлено · alpha", body)
+                self.assertEqual(info["branch"], branch)
+            install.assert_not_called()
+
     def test_invalid_status_does_not_confirm_update(self):
         text = updates.update_text(dict(phase=[], time="bad"), b.unit_active)
         self.assertIn(updates.UPDATE_LABELS["unknown"], text)

@@ -20,7 +20,7 @@ async def section(c, action, *, stats, manager, show, backup):
         if full:
             rows.insert(0, [("👤 Администраторы и права", "admins:list")])
     elif action == "menu:reports":
-        text = await bot_jobs.shared_read(asyncio.to_thread, stats, "server")
+        text = await bot_jobs.shared_read(asyncio.to_thread, stats, "traffic")
         rows = [[("🔄 Обновить", action)]]
         if full:
             rows.append([("📊 Отчёты за период и расписание", "schedule:report")])
@@ -98,12 +98,9 @@ async def geo_menu(c, action, *, private_admin, manager, run, show, stats_py, st
         return await show(c, "Передавать публичные IP клиентов сервису ipinfo.io по HTTPS? "
                           "Сервис увидит каждый запрошенный адрес.",
                           kb([[("Да, включить", "geo:"+key)], back("geo:status")]))
-    if action == "period":
-        return await show(c, "<b>Автообновление геобазы</b>\n"
-                          "Выберите, как часто проверять обновления. Ручная проверка останется доступна.",
-                          kb([[("Ежедневно", "geo:auto-daily"), ("Еженедельно", "geo:auto-weekly")],
-                              [("Ежемесячно", "geo:auto-monthly"), ("Выключить", "geo:auto-off")],
-                              back("geo:status")]))
+    choosing_period = action == "period"
+    if choosing_period:
+        action = "status"
     if action not in ("status", "local", "https", "off", "refresh",
                       "auto-daily", "auto-weekly", "auto-monthly", "auto-off"):
         return
@@ -119,6 +116,13 @@ async def geo_menu(c, action, *, private_admin, manager, run, show, stats_py, st
         script = Path(stats_py).with_name("az_geo.py")
         rc, out, err = await asyncio.to_thread(run, ["/usr/bin/python3", "-IB", str(script), action])
     status = (err or "Не удалось получить настройки") if rc else out
+    if choosing_period and not rc and out.startswith("Локальная база"):
+        period = next((line for line in out.splitlines() if line.startswith("Автообновление · ")), "")
+        return await show(c, "<b>Геобаза</b>\n" + html.escape(period or "Период не определён") + "\n\n"
+                          "Выберите, как часто проверять обновления. Ручная проверка останется доступна.",
+                          kb([[("Ежедневно", "geo:auto-daily"), ("Еженедельно", "geo:auto-weekly")],
+                              [("Ежемесячно", "geo:auto-monthly"), ("Выключить", "geo:auto-off")],
+                              back("geo:status")]))
     rows = [[("Локальная база", "geo:local")], [("Внешний HTTPS", "geo:external")],
             [("Выключить", "geo:off")]]
     if not rc and out.startswith("Локальная база"):

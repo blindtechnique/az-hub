@@ -115,6 +115,21 @@ class RegistryReader(unittest.TestCase):
         db.execute("UPDATE ovpn_owner SET ref=?", (ref,))
         verify(True)
 
+    def test_report_and_server_use_distinct_read_only_requests(self):
+        def route(path, payload, *args, **kwargs):
+            return service.read_view(self.root, json.dumps(payload).encode())
+
+        with patch.object(reader, "exchange", side_effect=route), patch.object(service, "report") as report:
+            with reader.reading_as(42):
+                for command, traffic in (("traffic", True), ("server", False)):
+                    report.return_value = {"text":command}
+                    self.assertEqual(reader.report(command), command)
+                    report.assert_called_with(self.root, "", traffic=traffic)
+            report.reset_mock()
+            with reader.reading_as(99), self.assertRaises(PermissionError):
+                reader.report("traffic")
+            report.assert_not_called()
+
     def test_only_read_retries_one_connection_reset(self):
         import errno
         reset = ConnectionResetError(errno.ECONNRESET, "busy")

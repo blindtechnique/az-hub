@@ -19,14 +19,18 @@ STYLE_FIELDS = dict(
 )
 
 
-def style_summary(info):
+def style_values(info):
     s = info["settings"]
-    values = dict(
-        s,
+    return dict(
+        icon="Своя" if s.get("icon") else "Стандартная",
         heading=s["heading"] or "Из подписки",
         tab=s["tab"] or "Подключение VPN",
         accent=s["accent"] or "Стандартный",
     )
+
+
+def style_summary(info):
+    values = style_values(info)
 
     def line(key):
         return STYLE_FIELDS[key] + " · " + html.escape(values[key])
@@ -34,7 +38,7 @@ def style_summary(info):
     lines = [
         "🎨 <b>Страница подключения</b>",
         *(line(k) for k in ("heading", "tab", "accent")),
-        "Иконка · " + ("Своя" if s.get("icon") else "Стандартная"),
+        "Иконка · " + values["icon"],
     ]
     return "\n".join(lines)
 
@@ -146,10 +150,15 @@ class Appearance:
         try:
             if action == "support":
                 return await self.support_menu(c)
+            if action in STYLE_FIELDS or action == "icon":
+                info = await bot_jobs.shared_read(self.call, "appearance")
+                current = "Сейчас · " + html.escape(style_values(info)[action]) + "\n\n"
             if action == "support-edit":
+                info = await self.call("appearance", key="support", value="")
                 await state.set_state(self.input_state)
                 await state.update_data(style_field="support")
-                return await self.show(c, "Пришлите публичный @username или HTTPS-ссылку на поддержку."
+                return await self.show(c, "Ссылка · " + contact(info["support"]) + "\n\n"
+                                       "Пришлите публичный @username или HTTPS-ссылку на поддержку."
                                        "\nЕё увидят все клиенты. Не отправляйте ссылку подключения, приглашение или ключ.",
                                        kb([back("style:support")]))
             if action == "support-remove":
@@ -177,7 +186,7 @@ class Appearance:
             elif action == "icon":
                 await state.set_state(self.input_state)
                 await state.update_data(style_field="icon", upload=secrets.token_hex(8))
-                return await self.show(c, "Пришлите фото или файл PNG, JPEG или WebP до 5 МБ и 16 мегапикселей. "
+                return await self.show(c, current + "Пришлите фото или файл PNG, JPEG или WebP до 5 МБ и 16 мегапикселей. "
                                   "Бот обрежет изображение по центру и скруглит углы. "
                                   "Для прозрачного фона отправьте PNG файлом. Перед сохранением появится превью.",
                                   kb([[("Вернуть стандартную иконку", "style:remove-icon")], nav]))
@@ -193,7 +202,7 @@ class Appearance:
                     ]
                 else:
                     prompt = f"{STYLE_FIELDS[action]} · отправьте одну строку до 80 символов."
-                return await self.show(c, prompt + "\nМинус восстанавливает исходное значение.", kb(rows + [nav]))
+                return await self.show(c, current + prompt + "\nМинус восстанавливает исходное значение.", kb(rows + [nav]))
             else:
                 info = await bot_jobs.shared_read(self.call, "appearance")
                 prefix = ""

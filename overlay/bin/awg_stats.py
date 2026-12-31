@@ -530,8 +530,18 @@ def telegram_inventory(c, now, root):
 def telegram_server(c, view, now, cpu, memory, disk, load):
     from pathlib import Path
     return _views.telegram_server(c, view, now, cpu, memory, disk, load,
-                                  inventory=telegram_inventory(c, now, Path("/")),
+                                  inventory=_views.telegram_inventory(c, now, Path("/"), ONLINE_WINDOW, rank=False),
                                   uptime=_uptime, online_window=ONLINE_WINDOW)
+
+
+def traffic_info(view, *, readonly=False) -> str:
+    from pathlib import Path
+    if not readonly:
+        init_db()
+    now = int(time.time())
+    with (db(readonly=True) if readonly else closing(db())) as c:
+        _, top = telegram_inventory(c, now, Path("/"))
+        return view.traffic_report(*_views.traffic_totals(c, now), top)
 
 
 def server_info(*, view=None, readonly=False) -> str:
@@ -566,7 +576,7 @@ def server_info(*, view=None, readonly=False) -> str:
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "overview"
     view = None
-    if ((cmd == "server" and len(sys.argv) == 3) or (cmd == "client" and len(sys.argv) == 5)) and sys.argv[-1] == "--telegram":
+    if ((cmd in ("server", "traffic") and len(sys.argv) == 3) or (cmd == "client" and len(sys.argv) == 5)) and sys.argv[-1] == "--telegram":
         # Only the bot requests HTML views. Keep standalone CLI installations independent.
         base = os.path.dirname(os.path.realpath(__file__))
         folder = os.path.join(base, "bot")
@@ -576,7 +586,7 @@ def main():
             sys.path[:0] = [folder, base]
             import message_format as view
     warning = ""
-    needs_vless = cmd in ("poll", "overview", "server") or (
+    needs_vless = cmd in ("poll", "overview", "server", "traffic") or (
         cmd == "client" and (len(sys.argv) == 3 or sys.argv[3:4] == ["vless"]))
     if needs_vless and os.path.isfile(VLESS):
         if not refresh_vless():
@@ -666,6 +676,8 @@ def main():
         print(overview())
     elif cmd == "server":
         print(server_info(view=view))
+    elif cmd == "traffic" and view:
+        print(traffic_info(view))
     elif cmd == "client":
         if len(sys.argv) > 2:
             org = sys.argv[3] if len(sys.argv) > 3 else None

@@ -183,8 +183,24 @@ async def input_lines(m, state, *, edits, header, main_menu, is_admin, remote=No
                                     [("⚙️ К настройкам", "azcfg:menu")]]))
 
 
+async def openvpn_status(remote=None, local=None):
+    unavailable = "Состояние OpenVPN не подтверждено.", False
+    try:
+        if remote:
+            result = await remote("openvpn-status")
+        elif local:
+            result = await asyncio.to_thread(local)
+        else:
+            return unavailable
+        if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+            return unavailable
+        return html.escape(result["text"].strip()[:600]) or unavailable[0], result.get("calls_guard") is True
+    except (OSError, ValueError, KeyError):
+        return unavailable
+
+
 async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_unit, watch_unit, log_dir, is_admin,
-               remote=None, warp=None):
+               remote=None, warp=None, local_status=None):
     from bot_keyboard import back, kb
     uid = c.from_user.id
     request = edits.pop(uid, None)
@@ -221,20 +237,23 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
     if d == "azcfg:openvpn" or d.startswith(("azcfg:patch", "azcfg:dco")):
         if not await asyncio.to_thread(has_openvpn):
             return await show(c, "OpenVPN не установлен.", kb([back("component:list")]))
+    if d in ("azcfg:openvpn", "azcfg:patch", "azcfg:dco") or d.startswith("azcfg:dcoset:"):
+        current, managed = await openvpn_status(remote, local_status)
+        if managed and d.startswith("azcfg:dco"):
+            return await show(c, "⚡ <b>OpenVPN DCO</b>\n\n" + current, kb([back("azcfg:openvpn")]))
     if d == "azcfg:openvpn":
-        return await show(c, "🔒 <b>Настройки OpenVPN</b>", kb([
-            [("🩹 Патч OpenVPN (анти-цензура)", "azcfg:patch")],
-            [("⚡ OpenVPN DCO вкл/выкл", "azcfg:dco")],
-            back("component:list"),
-        ]))
+        rows = [[("🩹 Патч OpenVPN (анти-цензура)", "azcfg:patch")]]
+        if not managed:
+            rows.append([("⚡ Ускорение DCO", "azcfg:dco")])
+        return await show(c, "🔒 <b>Настройки OpenVPN</b>\n\n" + current, kb(rows + [back("component:list")]))
 
     if d == "azcfg:patch":
         return await show(c, "🩹 <b>Анти-цензурный патч OpenVPN</b> (только UDP)\n"
-                          "0) Нет — снять патч\n"
-                          "1) Strong — рекомендуется\n"
-                          "2) Error-free — если Strong рвёт связь (роутеры MikroTik)",
-                          kb([[("0", "azcfg:patchset:0"), ("1", "azcfg:patchset:1"),
-                               ("2", "azcfg:patchset:2")], back("azcfg:openvpn")]))
+                          f"\n{current}\n\n"
+                          "Если со Strong связь обрывается, попробуйте Error-Free. "
+                          "Смена режима может прервать подключения.",
+                          kb([[("Strong", "azcfg:patchset:1"), ("Error-Free", "azcfg:patchset:2")],
+                              [("Снять патч", "azcfg:patchset:0")], back("azcfg:openvpn")]))
     if d in ("azcfg:patchset:0", "azcfg:patchset:1", "azcfg:patchset:2"):
         val = d.split(":")[2]
         logf = f"{log_dir}/az-patch-openvpn.log"
@@ -250,7 +269,7 @@ async def menu(c, state, d, *, edits, input_state, has_openvpn, show, start_bg_u
 
     if d == "azcfg:dco":
         return await show(c, "⚡ <b>OpenVPN DCO</b> (Data Channel Offload, ускорение)\n"
-                          "Требуется OpenVPN 2.7.",
+                          f"\n{current}\n\nТребуется OpenVPN 2.7 или новее. Смена режима может прервать подключения.",
                           kb([[("Включить", "azcfg:dcoset:y"),
                                ("Выключить", "azcfg:dcoset:n")], back("azcfg:openvpn")]))
     if d in ("azcfg:dcoset:y", "azcfg:dcoset:n"):

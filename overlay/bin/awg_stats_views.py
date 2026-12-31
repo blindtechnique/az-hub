@@ -27,8 +27,9 @@ class MessageView(Protocol):
               location: Callable[[str], str], now: int, window: int, session: tuple | None) -> str: ...
 
     def server(self, cpu: float, ram: tuple, disk: str, uptime: str, load: str,
-               counts: tuple | None, today: int | None, total: int | None,
-               vl: tuple | None, top: list) -> str: ...
+               counts: tuple | None, vl: tuple | None) -> str: ...
+
+    def traffic_report(self, today: int | None, total: int | None, vl: tuple | None, top: list) -> str: ...
 
 
 def human(n: int) -> str:
@@ -264,7 +265,7 @@ def client(c: sqlite3.Connection, name: str, origin: str | None, now: int, *, vi
     return "\n".join(out)
 
 
-def telegram_inventory(c: sqlite3.Connection, now: int, root: Path, online_window: int) -> ServerInventory:
+def telegram_inventory(c: sqlite3.Connection, now: int, root: Path, online_window: int, *, rank: bool = True) -> ServerInventory:
     """Match the report's credential ownership, never merge people by display name."""
     from collections import Counter, defaultdict
     try:
@@ -276,6 +277,11 @@ def telegram_inventory(c: sqlite3.Connection, now: int, root: Path, online_windo
             if p.get("certificate_record", "V") == "V"}
     owners = {pk: refs[ref] for ref, pk in data["peer_keys"].items() if ref in refs}
     owners.update({pk: refs[ref] for pk, ref in c.execute("SELECT pubkey,ref FROM ovpn_owner") if ref in refs})
+    if not rank:
+        # The service screen needs activity counts only. Avoid loading names and calculating a ranking.
+        active = {owners[pk] for pk, in c.execute("SELECT pubkey FROM totals WHERE last_handshake > ? "
+                                                 "AND last_handshake <= ?", (now - online_window, now)) if pk in owners}
+        return (None if data["issues"] else (len(cards), len(refs), len(active))), []
     identities = {p["traffic_id"]: key for key, card in cards.items()
                   for p in card["profiles"] if p["source"] == "vless"}
     online = set()
@@ -309,21 +315,26 @@ def telegram_inventory(c: sqlite3.Connection, now: int, root: Path, online_windo
 
 def telegram_server(c: sqlite3.Connection, view: MessageView, now: int, cpu: float, memory: tuple, disk: str,
                     load: str, *, inventory: ServerInventory, uptime: Callable[[], str], online_window: int) -> str:
-    counts, ranking = inventory
+    counts, _ = inventory
     day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
     vl = vless_rows(c, day)
-    total = c.execute("SELECT sum(rx_life+tx_life) FROM totals").fetchone()[0]
-    today = c.execute("SELECT sum(rx+tx) FROM daily WHERE day=?", (day,)).fetchone()[0]
     stats = None
     if vl:
         active = [r for r in vl if r.active]
         recent = sum(bool(r.activity and 0 <= now-r.activity < online_window) for r in active)
-        volume, daily = sum(r.up+r.down for r in vl), sum(r.today for r in vl)
-        stats = len(active), recent, daily, volume, max(r.seen for r in vl)
-        total, today = (total or 0) + volume, (today or 0) + daily
-    elif total is not None and today is None:
-        today = 0
-    return view.server(cpu, memory, disk, uptime(), load, counts, today, total, stats, ranking)
+        stats = len(active), recent, max(r.seen for r in vl)
+    return view.server(cpu, memory, disk, uptime(), load, counts, stats)
+
+
+def traffic_totals(c: sqlite3.Connection, now: int) -> tuple[int | None, int | None, tuple[int, int] | None]:
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    vl = vless_rows(c, day)
+    total = c.execute("SELECT sum(rx_life+tx_life) FROM totals").fetchone()[0]
+    today = c.execute("SELECT sum(rx+tx) FROM daily WHERE day=?", (day,)).fetchone()[0]
+    if vl:
+        daily, life = sum(r.today for r in vl), sum(r.up+r.down for r in vl)
+        return (today or 0) + daily, (total or 0) + life, (daily, life)
+    return (0 if today is None and total is not None else today), total, None
 
 
 def server_info(c: sqlite3.Connection, now: int, cpu: float, memory: tuple, dpct: float, load: str,

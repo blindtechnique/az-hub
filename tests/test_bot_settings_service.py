@@ -171,6 +171,129 @@ class Settings(unittest.TestCase):
         raw = json.dumps(dict(actor=actor,op=op,value=value,confirm=confirm)).encode()
         return service.respond(self.root,raw)
 
+    def test_openvpn_runtime_modes_are_independent(self):
+        import az_openvpn_status as status
+        live = dict(ActiveState="active", MainPID="345")
+        state = self.stub(status.linux, "properties", return_value=live)
+        dco = self.stub(status.linux, "dco_status", return_value=(True, 1))
+        binary = self.stub(status.linux, "executable", return_value="/usr/local/sbin/openvpn")
+        mode = self.stub(status, "patch_mode", return_value="Strong")
+        cache = {}
+
+        def read(dev="antizapret-udp"):
+            return status.instance(Path("/"), dev, cache)
+
+        self.assertEqual(read(), "DCO вкл. · патч Strong")
+        dco.return_value = (False, 0)
+        self.assertEqual(read("vpn-tcp"), "DCO выкл. · патч не применяется")
+        binary.assert_called_once_with("345", stock_openvpn="antizapret-udp")
+        dco.side_effect = OSError("private")
+        self.assertEqual(read("vpn-udp"), "DCO не подтверждён · патч Strong")
+        mode.assert_called_once()
+        dco.side_effect = None
+        binary.side_effect = PermissionError("private")
+        self.assertEqual(read(), "DCO выкл. · патч не подтверждён")
+        state.side_effect = [dict(ActiveState="inactive"), dict(ActiveState="failed"),
+                             live, dict(live, MainPID="346")]
+        self.assertEqual(read(), "остановлен")
+        self.assertEqual(read(), "ошибка службы")
+        self.assertEqual(read(), "служба меняет состояние")
+
+    def test_patch_requires_matching_build_or_stock_package(self):
+        import az_openvpn_status as status
+        import hashlib
+        local = "/usr/local/sbin/openvpn"
+        binary = self.root / local[1:]
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"fixture")
+        src = self.root / "usr/local/src/openvpn/src/openvpn"
+        src.mkdir(parents=True)
+        header, build = src / "socket.h", src / "openvpn"
+        for value, expected in (("0", "Strong"), ("1", "Error-Free"), ("random() & 1", "Random")):
+            header.write_text(f"    _Bool error_free = {value};\n")
+            build.write_bytes(binary.read_bytes())
+            self.assertEqual(status.patch_mode(self.root, local), expected)
+        os.utime(build, (10, 10))
+        self.assertEqual(status.patch_mode(self.root, local), status.UNKNOWN)
+        build.write_bytes(b"changed")
+        self.assertEqual(status.patch_mode(self.root, local), status.UNKNOWN)
+        stock = "/usr/sbin/openvpn"
+        package = self.root / stock[1:]
+        package.parent.mkdir(parents=True)
+        package.write_bytes(b"original")
+        sums = self.root / "var/lib/dpkg/info/openvpn.md5sums"
+        sums.parent.mkdir(parents=True)
+        sums.write_text(hashlib.md5(b"original", usedforsecurity=False).hexdigest() + "  usr/sbin/openvpn\n")
+        self.assertEqual(status.patch_mode(self.root, stock), "выкл.")
+        package.write_bytes(b"other")
+        self.assertEqual(status.patch_mode(self.root, stock), status.UNKNOWN)
+
+    def test_current_settings_are_read_only_in_bot_and_cli(self):
+        import az_console_protocols as console
+        import az_openvpn_status as status
+        configs = self.root / "etc/openvpn/server"
+        configs.mkdir(parents=True)
+        for dev in ("antizapret-udp", "vpn-tcp"):
+            (configs / (dev + ".conf")).touch()
+        meta = self.services.with_name("obfuscation.meta")
+        meta.write_text("META_PRESET='medium'\nMETA_TEMPLATE=dns\nPrivateKey=private\n")
+        probe = self.stub(status, "instance", side_effect=lambda root, dev, cache:
+                          "DCO вкл. · патч Strong" if dev == "antizapret-udp" else "остановлен")
+        for op, value in (("openvpn-status", ""), ("awg-status", "2")):
+            with self.assertRaises(PermissionError):
+                self.call(43, op, value)
+            with self.assertRaises(ValueError):
+                self.call(42, op, "../private")
+        probe.assert_not_called()
+        self.assertEqual(self.call(44, "awg-status", "2")["text"], "Пресет · medium · Шаблон · dns")
+        meta.write_text("META_PRESET=private\n")
+        self.assertEqual(self.call(42, "awg-status", "2")["text"], "Пресет не определён")
+        expected = "AntiZapret UDP · DCO вкл. · патч Strong\nVPN TCP · остановлен"
+        self.assertEqual(self.call(42, "openvpn-status")["text"], expected)
+        self.stub(ui.registry_reader, "features", return_value=dict(openvpn=True))
+        self.stub(ui.bot_admins, "request_actor", return_value=42)
+        remote = self.stub(ui, "call", AsyncMock(side_effect=lambda *args: self.call(42, *args)))
+        c, state, show = SimpleNamespace(from_user=SimpleNamespace(id=42)), AsyncMock(), AsyncMock()
+        state.get_data.return_value = {}
+        for action in ("azcfg:openvpn", "azcfg:patch", "azcfg:dco"):
+            asyncio.run(ui.handle(c, state, action, show=show, edits={}, input_state=None,
+                                  is_admin=lambda _: True, is_manager=lambda _: True, view=None))
+            self.assertIn(expected, show.await_args.args[1])
+            remote.assert_awaited_with("openvpn-status")
+        with patch.object(status.linux, "dco_managed", return_value=True):
+            asyncio.run(ui.handle(c, state, "azcfg:openvpn", show=show, edits={}, input_state=None,
+                                  is_admin=lambda _: True, is_manager=lambda _: True, view=None))
+            rows = show.await_args.args[2].inline_keyboard
+            self.assertEqual([b.callback_data for row in rows for b in row], ["azcfg:patch", "component:list"])
+            asyncio.run(ui.handle(c, state, "azcfg:dco", show=show, edits={}, input_state=None,
+                                  is_admin=lambda _: True, is_manager=lambda _: True, view=None))
+            self.assertIn("Ручная смена DCO заблокирована", show.await_args.args[1])
+            rows = show.await_args.args[2].inline_keyboard
+            self.assertEqual([b.callback_data for row in rows for b in row], ["azcfg:openvpn"])
+        remote.side_effect = PermissionError("private")
+        self.assertEqual(asyncio.run(service.lists.openvpn_status(remote)), ("Состояние OpenVPN не подтверждено.", False))
+        menu = self.stub(console.ui, "choose", return_value=0)
+        job = self.stub(console, "job")
+        console.openvpn(self.root)
+        self.assertIn(expected, menu.call_args.args[2])
+        job.assert_not_called()
+        self.jobs.assert_not_called()
+
+    def test_vless_current_values_match_bot_and_cli(self):
+        import az_console_protocols as console
+        import vless_settings
+        settings = dict(base="https://example.org:8443", tls_port=0, xhttp_port=9443,
+                        happ_flags={"az":"DE"}, key_days=0, sid_days=7, sniffing="route",
+                        happ_fingerprint="firefox", update_hours=4)
+        for key, value in (("xhttp-tls-port", "выключен"), ("subscription-port", "8443"),
+                           ("xhttp-port", "9443"), ("happ-az-flag", "DE"), ("happ-vpn-flag", "нет"),
+                           ("key-days", "автосмена выключена"), ("sid-days", "каждые 7 дн."),
+                           ("happ-fingerprint", "firefox"), ("update-hours", "каждые 4 ч"),
+                           ("sniffing", "Только маршрутизация")):
+            with self.subTest(key=key):
+                self.assertEqual(vless_settings.current_value(settings, key), value)
+                self.assertEqual(console.current_hint(settings, key), "Сейчас · " + value)
+
     def test_denied_actors_and_request_schema(self):
         for op,value in (("patch","1"),("dco","n"),("awg",["2","","",""]),
                          ("vless",["--rotate-keys"]),("certificate","")):

@@ -410,7 +410,7 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
         _plans.pop(actor, None)
         if actor != owner:
             return await show(c, "Канал выбирает владелец или суперадмин.", nav)
-        return await show(c, "Выберите канал. Он сохранится только после успешного обновления.",
+        return await show(c, f"Текущий канал · {branch}\nВыбранный канал сохранится после успешного обновления.",
                           kb([[("Стабильный · main", "upd:plan:main")],
                               [("Разработка · alpha", "upd:plan:alpha")], back("upd:menu")]))
     if d.startswith(("upd:review:", "upd:apply:")):
@@ -487,9 +487,11 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         lines.append("Не удалось подтвердить релиз main. Обновление недоступно." if target == "main"
                      else "Не удалось проверить версию или состав установки. Обновление не запущено.")
-    rows.append([("🔎 Проверить обновления", "upd:check")])
+    refresh = d if d.startswith("upd:plan:") else "upd:check"
+    rows.append([("🔎 Проверить обновления", refresh)])
     if actor == owner:
-        rows.append([("⚙️ Канал обновлений · " + branch, "upd:channels")])
+        channel = branch if branch == target else f"{branch} → {target}"
+        rows.append([("⚙️ Канал обновлений · " + channel, "upd:channels")])
         rows.append(alert_button(owner, remote["alerts"] if remote is not None else None))
     rows.append([("📋 Результат обновления", "upd:result")])
     if not standalone:

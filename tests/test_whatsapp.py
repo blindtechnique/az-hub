@@ -356,8 +356,11 @@ class Calls(unittest.TestCase):
         self.toggle("on")
         (self.root / "root/antizapret").mkdir(parents=True)
         (self.root / "root/antizapret/openvpn-dco.sh").touch()
+        # A stale numeric selection must not enqueue a job either.
         with patch.object(ui, "choose", side_effect=[1, 0]) as ask, patch.object(protocols, "job") as job:
             protocols.openvpn(self.root)
+        self.assertEqual(ask.call_args.args[1], [])
+        self.assertIn("Ручная смена DCO заблокирована", ask.call_args.args[2])
         self.assertIn("WhatsApp", ask.call_args.args[2])
         job.assert_not_called()
 

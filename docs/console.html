@@ -216,7 +216,10 @@ function components(selected=1,previous=()=>home(5)){
   const open=(i,menu)=>()=>menu(()=>components(i,previous));
   show('Компоненты','Выберите компонент для настройки или просмотра служб.',[
     ['AntiZapret · работает',open(1,stock)],
-    ...['OpenVPN','WG / AWG 1.5','AWG 2.0','AWG 3.1'].map(name=>[name+' · работает']),
+    ['OpenVPN · работает',open(2,backToList=>show('OpenVPN',
+      'AntiZapret UDP · DCO вкл. · патч Strong\nVPN UDP · DCO вкл. · патч Strong',
+      [['Патч OpenVPN · UDP'],['OpenVPN DCO · версия от 2.7']],backToList))],
+    ...['WG / AWG 1.5','AWG 2.0','AWG 3.1'].map(name=>[name+' · работает']),
     ['VLESS · работает',open(6,vless)],
     ['MTProxyL',open(7,proxyStatus)],
     ['Звонки WhatsApp',()=>tools(()=>components(8,previous)).calls()],
@@ -278,7 +281,8 @@ function reports(selected=1){
   const excerpt=(title,traffic,peak,index)=>[title,()=>info(title+' · фрагмент отчёта',
     '📊 AZ Hub · demo\n🖥 Сервер · основной интерфейс\n'+peak+'\n\n👥 Клиенты\nС трафиком 1 из 1\nВсего '+traffic+
     '\n\n🏆 По объёму трафика\n1. Anna · '+traffic,()=>reports(index))];
-  show('Отчёты','Копии на VPS  ·  Выключено\nМои отчёты  ·  Выключено',[
+  show('Отчёты','Сегодня (UTC) 1,5 ГБ · всего 38 ГБ\nИз них VLESS · сегодня 1 ГБ · всего 23 ГБ'+
+    '\n\nТоп-5 по трафику за всё время\n1. Anna · AWG 3.1, OpenVPN, VLESS, WireGuard / AWG 1.5 · 38 ГБ\n\nКопии на VPS  ·  Выключено\nМои отчёты  ·  Выключено',[
     excerpt('За вчера','2,2 ГБ  ↓ 2,1 ГБ  ↑ 120 МБ','CPU · пик 26%   ОЗУ · пик 48%',1),
     excerpt('За прошлую неделю','15 ГБ  ↓ 14 ГБ  ↑ 1 ГБ','CPU · пик 39%   ОЗУ · пик 51%',2),
     ['Расписание владельца']

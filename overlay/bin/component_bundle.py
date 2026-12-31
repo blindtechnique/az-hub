@@ -214,6 +214,7 @@ def build(root, installed=""):
         "overlay/bin/awg_stats.py",
         "overlay/bin/awg_stats_wg.py",
         "overlay/bin/awg_stats_ovpn.py",
+        "overlay/bin/az_openvpn_status.py",
         "overlay/bin/awg_stats_vless.py",
         "overlay/bin/awg_stats_views.py",
         "overlay/bin/az_install_base.sh",

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -91,6 +92,32 @@ def subscription_hint(s):
     return text
 
 
+def current_hint(s, key):
+    if key == "primary":
+        value = TRANSPORTS.get(s.get("primary"))
+    elif key == "shared-443":
+        value = SHARED_STATE.get(s.get("shared_443"))
+    elif key == "sniffing":
+        value = {"auto":"Штатный режим", "on":"Включено", "route":"Только маршрутизация",
+                 "off":"Выключено"}.get(s.get("sniffing"))
+    elif key == "retire":
+        value = (f'прежние порты · {len(s.get("old_ports", []))}, SNI · {len(s.get("old_sni", []))}, '
+                 f'Short ID · {s.get("old_ids", 0)}')
+    elif key.endswith("-flag"):
+        value = s.get("happ_flags", {}).get(key.split("-")[1]) or "нет"
+    elif key == "subscription-port":
+        value = (urlsplit(s["base"]).port or 443) if s.get("base") else "не настроен"
+    else:
+        value = s.get("tls_port" if key == "xhttp-tls-port" else key.replace("-", "_"))
+        if value == 0:
+            value = "автосмена выключена" if key.endswith("-days") else "выключен"
+        elif value and key.endswith("-days"):
+            value = f"каждые {value} дн."
+        elif value and key == "update-hours":
+            value = f"каждые {value} ч"
+    return "Сейчас · " + ui.clean(value) if value is not None else ""
+
+
 def arguments(s, key, title):
     if key in ("disable-reality", "rotate-keys", "rotate-sid"):
         return ["--"+key]
@@ -99,7 +126,7 @@ def arguments(s, key, title):
                "fingerprint":dict(zip(FP,FP)), "happ-fingerprint":dict(zip(FP,FP)),
                "sniffing":{"auto":"Автоматически", "on":"Включить", "route":"Только маршрутизация", "off":"Выключить"}}
     if key in options:
-        value = select(title, options[key])
+        value = select(title, options[key], current_hint(s, key))
     else:
         hint = "0 отключает вход" if key.endswith("port") and key != "subscription-port" else ""
         if key.endswith("days"):
@@ -110,6 +137,8 @@ def arguments(s, key, title):
             hint = "до 25 символов, «-» для домена"
         elif key.endswith("flag"):
             hint = "минус для сброса"
+        if key != "title" and (current := current_hint(s, key)):
+            print("  " + current)
         value = input("  " + title + (" · " + hint if hint else "") + " · Enter для отмены › ").strip()
     if not value:
         return []
@@ -138,6 +167,7 @@ def vless(root):
         rows = fields(s, group)
         flags = s["happ_flags"]
         hint = {"inputs":overview(s), "feed":["Happ и INCY · " + s["titles"]["az"] + " · имя клиента",
+                     f'Обновление подписок · каждые {s["update_hours"]} ч',
                      "v2rayNG с полным VPN · " + s["titles"]["both"],
                      "Значки · " + (flags.get("az") or "—") + " / " + (flags.get("vpn") or "—")],
                 "defaults":[f'uTLS · {s["fingerprint"]}   Happ · {s["happ_fingerprint"]}', "Sniffing · " + s["sniffing"]],
@@ -183,29 +213,29 @@ def job(unit, command):
 
 
 def openvpn(root):
+    import az_openvpn_status
     base = root / "root/antizapret"
     actions = [("Патч OpenVPN · UDP", "patch-openvpn.sh", "az-patch-openvpn",
-                {"0":"Снять патч", "1":"Strong", "2":"Error-free"}),
+                {"0":"Снять патч", "1":"Strong", "2":"Error-Free"}),
                ("OpenVPN DCO · версия от 2.7", "openvpn-dco.sh", "az-dco", {"y":"Включить", "n":"Выключить"})]
-    available = [a for a in actions if (base/a[1]).is_file()]
-    note = "" if available else "В этой версии AntiZapret нет скриптов настройки."
+    installed = [a for a in actions if (base/a[1]).is_file()]
+    note = "" if installed else "В этой версии AntiZapret нет скриптов настройки."
     while True:
-        pos = ui.choose("OpenVPN", [a[0] for a in available], note)
-        if not pos:
+        status = az_openvpn_status.snapshot(root)
+        current = status["text"]
+        available = [a for a in installed if a[2] != "az-dco" or not status["calls_guard"]]
+        pos = ui.choose("OpenVPN", [a[0] for a in available], "\n".join(filter(None, (current, note))))
+        if not pos or not available:
             return
         title, script, unit, options = available[pos-1]
-        if unit == "az-dco":
-            import az_calls_linux
-            if az_calls_linux.dco_managed(root):
-                note = "DCO используется для звонков WhatsApp. Сначала проверьте компонент звонков."
-                continue
-        value = select(title, options)
-        if value and ui.approve(title, [options[value], "Запустится штатный скрипт AntiZapret.",
+        value = select(title, options, current)
+        if value and ui.approve(title, [current, options[value], "Запустится штатный скрипт AntiZapret.",
                                         "Возможен короткий перерыв соединений OpenVPN."]):
             cmd = (["/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
                     "--openvpn-patch", value] if unit == "az-patch-openvpn"
                    else ["/bin/bash", str(base/script), value])
             if unit == "az-dco":
+                import az_calls_linux
                 with az_calls_linux.manual_dco(root) as allowed:
                     note = job(unit, cmd) if allowed else "Проверьте «Звонки WhatsApp» и другие операции с компонентами."
             else:
@@ -543,8 +573,10 @@ def awg(root, layer, title):
             continue
         preset = "same"
         if n == 2:
-            preset = select("Пресет", {k:k for k in PRESETS},
-                            "Для AWG 3.x выбирайте medium или выше." if layer != "awg2" else "")
+            hint = "\n".join(lines[1:3])
+            if layer != "awg2":
+                hint += "\nДля AWG 3.x выбирайте medium или выше."
+            preset = select("Пресет", {k:k for k in PRESETS}, hint)
             if not preset or preset == meta.get("META_PRESET"):
                 continue
         if ui.approve(title, ["Новые сигнатуры" if n == 3 else "Пресет · " + preset,

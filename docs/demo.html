@@ -522,12 +522,15 @@ function render(page='home',announce=true,fromRequest=null,query=''){
       text='⚙️ <b>Настройки</b>';
       row(button('👤 Администраторы и права'));row(go('🔔 Уведомления','alerts'));back('main');break;
     case 'reports':
+      text='📊 <b>Отчёты</b>\nСегодня (UTC) 1,5 ГБ · всего 38 ГБ\nИз них VLESS · сегодня 1 ГБ · всего 23 ГБ'+
+        '\n\n🔝 <b>Топ-5 по трафику за всё время</b>\n🥇 <b>Anna</b> · <i>AmneziaWG 3.1, OpenVPN, VLESS, WireGuard / AWG 1.5</i> — 38 ГБ';
+      row(go('🔄 Обновить','reports'));row(button('📊 Отчёты за период и расписание'));back('main');break;
     case 'info':
-      text='🖥 <b>Сервер</b>\nКлиентов · 1\nСегодня · ↓ 1,4 ГБ  ↑ 92 МБ\nВсего · ↓ 35 ГБ  ↑ 3 ГБ';
-      if(page==='info')text+='\n\n🗒 <b>Версии</b>\nAZ Hub · 1.8.0\nUbuntu · 24.04 LTS';
-      row(go('🔄 Обновить',page));
-      if(page==='reports')row(button('📊 Отчёты за период и расписание'));
-      back(page==='reports'?'main':'maintenance');break;
+      text='🖥 <b>Сервер</b>\n<b>CPU</b> 7% · <b>RAM</b> 38% (1,5 ГБ / 4 ГБ)\n<b>Диск</b> 21% · <b>Аптайм</b> 2 д 12 ч'+
+        '\n<b>Средняя нагрузка</b> · 0,13 / 0,24 / 0,21\n\n👥 <b>Клиенты</b> · 1    Профили · 4\nОнлайн без VLESS · 0'+
+        '\n\n<b>VLESS</b> · профили 1 · активны за 3 мин '+Number(online())+
+        '\n\n🗒 <b>Версии</b>\nAZ Hub · 1.8.0\nUbuntu · 24.04 LTS';
+      row(go('🔄 Обновить','info'));row(button('🌍 Геолокация'));back('maintenance');break;
     case 'maintenance':
       text='🖥 <b>Обслуживание</b>';
       row(go('ℹ️ Информация о сервере','info'));row(go('🔄 Обновления','updates'));
@@ -536,13 +539,17 @@ function render(page='home',announce=true,fromRequest=null,query=''){
     case 'components':
       text='🧩 <b>Компоненты</b>\nШтатные протоколы · WireGuard / AmneziaWG 1.5, OpenVPN\nВсе компоненты установлены.';
       row(go('⚙️ AntiZapret','stock'));
-      for(const name of ['🔒 OpenVPN','🛡 AmneziaWG 2.0','🛡 AmneziaWG 3.1','🔐 VLESS'])row(button(name));
+      row(go('🔒 OpenVPN','openvpn'));
+      for(const name of ['🛡 AmneziaWG 2.0','🛡 AmneziaWG 3.1','🔐 VLESS'])row(button(name));
       row(go('✈️ MTProxyL','proxyStatus'));
       row(button('📞 Звонки WhatsApp',()=>tools('components').calls()));
       row(button('🌐 Страница подключения',()=>tools('components').page()));
       row(button('🏠 Заглушка'));
       row(go('👤 Клиентское меню','portal'));
       row(button('📋 Результат установки'));back('main');break;
+    case 'openvpn':
+      text='🔒 <b>Настройки OpenVPN</b>\n\nAntiZapret UDP · DCO вкл. · патч Strong\nVPN UDP · DCO вкл. · патч Strong';
+      row(button('🩹 Патч OpenVPN (анти-цензура)'));row(button('⚡ Ускорение DCO'));back('components');break;
     case 'stock':
       text='⚙️ <b>Настройки AntiZapret</b>\nЧтобы применить изменения, выберите «📋 Обновить списки».';
       for(const name of ['include-hosts (в туннель)','exclude-hosts (мимо туннеля)','include-ips (IP в туннель)','Домены через WARP','Исключения из WARP'])row(button('📝 '+name));

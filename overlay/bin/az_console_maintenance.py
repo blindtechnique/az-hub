@@ -146,7 +146,7 @@ def updates():
         target = branch
         if pos == 2:
             index = ui.choose("Канал обновлений", ["main · только стабильные релизы", "alpha · разработка"],
-                              "Канал изменится только после успешной установки.", default=0)
+                              f"Текущий канал · {branch}\nКанал изменится после успешной установки.", default=0)
             if not index:
                 continue
             target = hub.CHANNELS[index - 1]

@@ -1045,6 +1045,8 @@ class Console(unittest.TestCase):
         header, _, hint = menu.call_args.args
         self.assertEqual(header, "Отчёты")
         self.assertIn("Топ-5 по трафику", hint)
+        self.assertIn("всего 28 КБ", hint)
+        self.assertNotIn("CPU", hint)
         for pos, index in enumerate(range(6, 1, -1), 1):
             self.assertIn(f"{pos}. office{index}", hint)
         self.assertNotIn("office1", hint)

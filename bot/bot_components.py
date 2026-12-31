@@ -340,7 +340,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
 
 
 async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None, portal_settings=False,
-               calls_available=False):
+               calls_available=False, profile=None):
     entries = installed.buttons()
     if not owner:
         if action != "component:list":
@@ -404,4 +404,7 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
     ]
     if third and version == "3.0" and not installed.parallel31:
         rows.append([("Перейти на 3.1 с заменой конфигов", "obf:31:on")])
-    return await show(c, "🛡 <b>AmneziaWG " + version + "</b>", kb(rows + [back("component:list")]))
+    text = "🛡 <b>AmneziaWG " + version + "</b>"
+    if profile:
+        text += "\n" + html.escape(await profile("3" if third else "2"))
+    return await show(c, text, kb(rows + [back("component:list")]))

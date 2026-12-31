@@ -185,6 +185,13 @@ async function check(browser){
   const quickKeys=()=>el('#shortcuts button').allTextContents();
   const toggleKeys=()=>el('#keyboard').click();
   const silent=async()=>assert.equal(await el('#keyboardStatus').textContent(),'');
+  await startMenu();await button('📊 Отчёты');
+  assert.match(await chat(),/Топ-5 по трафику/);assert.doesNotMatch(await chat(),/CPU|Версии/);
+  await button('⬅️ Назад');await button('🖥 Обслуживание');await button('ℹ️ Информация о сервере');
+  assert.match(await chat(),/CPU/);assert.doesNotMatch(await chat(),/Топ-5/);
+  await startMenu();await button('🧩 Компоненты');await button('🔒 OpenVPN');
+  assert.match(await chat(),/AntiZapret UDP · DCO вкл. · патч Strong/);
+  await button('⬅️ Назад');
   await myMenu();await button('🚀 Подключиться');await button('📱 Телефон или планшет');
   await button('Android');await button('Мобильная сеть');
   assert.match(await chat(),/Happ/);
@@ -671,6 +678,13 @@ async function check(browser){
   await page.setViewportSize({width:862,height:1080});
   const cli=async n=>{for(const digit of String(n))await key(digit);await key('Enter')};
   const approveCli=async()=>{await key('ArrowUp');await key('Enter')};
+  await cli(4);assert.match(await el('#hint').innerText(),/Топ-5 по трафику/);
+  await key('Escape');await cli(7);await cli(1);
+  assert.match(await el('#hint').innerText(),/Нагрузка/);
+  assert.doesNotMatch(await el('#hint').innerText(),/Топ-5/);
+  await key('Escape');await key('Escape');await cli(5);await cli(2);
+  assert.match(await el('#hint').innerText(),/VPN UDP · DCO вкл. · патч Strong/);
+  await key('Escape');await key('Escape');
   await cli(2);assert((await el('#name').innerText()).includes(cliVersion));
   await cli(3);await cli(2);await cli(2);
   assert.match(await el('#hint').innerText(),/az-hub-page.socket/);

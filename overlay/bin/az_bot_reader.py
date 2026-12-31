@@ -70,7 +70,7 @@ def decode(raw: bytes) -> tuple[int, str, str]:
     actor = req.pop("actor", None)
     if type(actor) is not int or not 0 < actor < 2**52:
         raise ValueError
-    for op in ("list", "features", "vless", "overview", "versions"):
+    for op in ("list", "features", "vless", "overview", "traffic", "versions"):
         if req == {"op": op}:
             return actor, op, ""
     if (isinstance(req, dict) and req.keys() == {"op", "key"} and req["op"] in ("show", "profile")
@@ -254,12 +254,14 @@ def versions(root: Path) -> dict[str, str]:
     return dict(text="\n".join(rows))
 
 
-def report(root: Path, key: str) -> dict[str, str]:
+def report(root: Path, key: str, *, traffic: bool = False) -> dict[str, str]:
     if root != Path("/"):
         raise ValueError
     import awg_stats
     sys.path.insert(0, str(root / CODE / "bot"))
     import message_format
+    if traffic:
+        return dict(text=awg_stats.traffic_info(message_format, readonly=True))
     if not key:
         return dict(text=awg_stats.server_info(view=message_format, readonly=True))
     row, = [r for r in az_clients.inspect(root)["records"] if r["ref"].startswith(key)]
@@ -285,8 +287,8 @@ def view(root: Path, op: str, key: str) -> Payload:
         return features(root)
     if op == "vless":
         return vless_profiles(root)
-    if op in ("overview", "profile"):
-        return report(root, key)
+    if op in ("overview", "traffic", "profile"):
+        return report(root, key, traffic=op == "traffic")
     if op == "list":
         inventory = az_clients.request(root, "list", list_presence=True)
         # These fields support search by description and same-name suggestions.

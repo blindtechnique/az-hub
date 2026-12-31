@@ -27,7 +27,7 @@ REGISTRY_MODULES = (
     "az_templates.py", "az_template_issue.py", "az_template_menu.py",
 )
 STATS_MODULES = (
-    "awg_stats_wg.py", "awg_stats_ovpn.py", "awg_stats_vless.py", "awg_stats_views.py",
+    "awg_stats_wg.py", "awg_stats_ovpn.py", "az_openvpn_status.py", "awg_stats_vless.py", "awg_stats_views.py",
 )
 DIAGNOSIS_MODULES = ("az_diagnosis_route.py", "az_diagnosis.py", "az_diagnosis_ip.py",
                      "az_diagnosis_repair.py", "az_console_doctor.py")

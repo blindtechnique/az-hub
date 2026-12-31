@@ -147,6 +147,8 @@ class Support(unittest.IsolatedAsyncioTestCase):
         await panel.action(c, state, "save:" + state.data["style_pending"][0])
         self.assertEqual(page_style.for_request()["support"], message.text)
         self.assertIn("Сохранено", show.await_args.args[1])
+        await panel.action(c, state, "support-edit")
+        self.assertIn("a=1&amp;b=2", show.await_args.args[1])
         await panel.action(c, state, "support-remove")
         pending = state.data["style_pending"][0]
         await panel.action(c, state, "support")

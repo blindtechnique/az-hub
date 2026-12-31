@@ -124,6 +124,8 @@ async def middleware(handler: Callable[[Any, Payload], Awaitable[Any]], event: A
 
 
 def report(*args: str) -> str:
+    if args == ("traffic",):
+        return fetch("traffic")["text"]
     if args == ("server",):
         return fetch("overview")["text"]
     if len(args) != 3 or args[0] != "client":
@@ -140,7 +142,7 @@ def report(*args: str) -> str:
 
 
 def fetch(op: str, key: str = "") -> Payload:
-    if op in ("list", "features", "vless", "overview", "versions") and not key:
+    if op in ("list", "features", "vless", "overview", "traffic", "versions") and not key:
         request = {"op": op}
     elif op in ("show", "profile") and key:
         request = {"op": op, "key": key}

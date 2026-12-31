@@ -176,9 +176,18 @@ class Messages(unittest.TestCase):
             self.assertEqual([r[2] for r in top], [220,200])
             self.assertIn("архив", top[1][1])
             text = stats.telegram_server(self.db,fmt,1000,3.5,(512,1024),"10%","0.23 / 0.19 / 0.14")
-        for phrase in ("A&amp;B", "3,5%", "0,23 / 0,19", "всего 420 Б", "Профили · 4"):
-            self.assertIn(phrase,text)
-        self.assertNotIn("pk1",text)
+            self.db.commit()
+            with patch.object(stats, "init_db", side_effect=AssertionError("readonly")):
+                report = stats.traffic_info(fmt, readonly=True)
+        for phrase in ("3,5%", "0,23 / 0,19", "Профили · 4", "Онлайн без VLESS · 1"):
+            self.assertIn(phrase, text)
+        for phrase in ("Топ-5", "A&amp;B", "420 Б"):
+            self.assertNotIn(phrase, text)
+        for phrase in ("Топ-5", "A&amp;B", "всего 420 Б", "Из них VLESS · сегодня 300 Б", "архив"):
+            self.assertIn(phrase, report)
+        self.assertNotIn("CPU", report)
+        self.assertNotIn("Профили ·", report)
+        self.assertNotIn("pk1", text + report)
 
     def test_server_buttons_and_version_escaping(self):
         event = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)))
