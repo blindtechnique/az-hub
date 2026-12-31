@@ -513,13 +513,31 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertIn("📥 Скачать файлы настройки", buttons(await click(78, connect, "⚙️ Все способы подключения")))
             page = await click(44, allowed, "🔗 Страница подключения")
             self.assertEqual(buttons(page)["⬅️ Назад"], buttons(allowed)["Закрыть выдачу в /my"].split(":ask-unfollow:")[0])
-            # The fixture initially publishes both modes while the new card allows only AZ.
-            # A stale feed must not widen access or strand the admin in the main menu.
-            blocked = await click(44, page, "Создать страницу")
+            # The old dual-mode feed has a usable AZ entry. Only that entry may
+            # be offered for the new AZ-only card, even before projection.
             origin = buttons(allowed)["🔗 Страница подключения"]
+            card_key = origin.split(":")[2]
+            limited = await click(44, page, "Создать страницу")
+            self.assertEqual(buttons(limited)["⬅️ Назад"], origin)
+            self.assertIn("Подтвердить в течение 2 минут", buttons(limited))
+            self.assertIn("AntiZapret", limited.text)
+            self.assertNotIn("Полный VPN", limited.text)
+            self.assertFalse(hub.request(root, "show", card_key)["shared"])
+
+            # A VPN-only feed has no overlap with this card. Keep the refusal
+            # and the return path, then let the worker publish the actual grant.
+            import manage
+            directory = root / "etc/antizapret-vless"
+            stale = json.loads((directory / "state.json").read_bytes())
+            user, = stale["users"].values()
+            user["hub_access"] = dict(until=0, paused=False, disabled_modes=["az"])
+            feed_bytes = manage.build(stale, [stale["fake"]], None, verify=False)[manage.FEED]
+            page = await click(44, limited, "⬅️ Назад")
+            (directory / "feed.json").write_bytes(feed_bytes)
+            self.assertNotIn("Создать страницу", buttons(await feed(44, callback=origin)))
+            blocked = await click(44, page, "Создать страницу")
             self.assertEqual(buttons(blocked)["⬅️ Назад"], origin)
             self.assertNotIn("Подтвердить в течение 2 минут", buttons(blocked))
-            card_key = origin.split(":")[2]
             self.assertFalse(hub.request(root, "show", card_key)["shared"])
             test_hub_share.publish_vless_access(root)
             refreshed = await click(44, blocked, "⬅️ Назад")

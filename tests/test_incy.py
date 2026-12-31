@@ -157,16 +157,34 @@ class Incy(unittest.TestCase):
         self.assertEqual(len(self.profiles()), 7)
         self.assertTrue(self.call("link")["url"].endswith(self.page))
 
-    def test_card_created_with_one_mode_keeps_disabled_mode_private(self):
+    def test_card_preview_rejects_dual_page_without_the_permitted_subset(self):
         self.apply("access", "mode-vpn-off")
         before = (self.root / hub.STORE).read_bytes()
+        data = json.loads(self.file.read_bytes())
+        page, = (p for p in data["pages"].values() if p["_scope"] == "both")
+        # A separate AZ page exists, but the dual URL cannot safely serve it.
+        for field in ("choices", "combined"):
+            page[field] = [r for r in page[field] if r[2] != "az"]
+        if "amneziaKeys" in page:
+            page["amneziaKeys"] = [r for r in page["amneziaKeys"] if r[1] != "az"]
+        self.file.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "VLESS ещё применяет"):
             self.call("share", "card")
         self.assertEqual((self.root / hub.STORE).read_bytes(), before)
-        m.project_access(self.cfg, self.root / hub.STORE)
-        self.build()
+
+    def test_card_created_with_one_mode_keeps_disabled_mode_private(self):
+        self.apply("access", "mode-vpn-off")
+        before = (self.root / hub.STORE).read_bytes()
+        plan = self.call("share", "card")
+        self.assertEqual((self.root / hub.STORE).read_bytes(), before)
+        self.assertTrue(any(label.startswith("alex · VLESS · AntiZapret · ") for label in plan["summary"]))
+        self.assertNotIn("VPN", str(plan["summary"]))
         self.page = self.lab.issue("card")
         self.key = self.lab.page(self.page)["incy"]
+        issued = self.assert_narrow_subscription("az")
+        m.project_access(self.cfg, self.root / hub.STORE)
+        self.build()
+        self.assertEqual(self.profiles(), issued)
         self.assertNotIn(self.user["vpn"], str(self.profiles()))
         self.assertEqual(len(self.profiles()), 4)
         self.apply("access", "mode-vpn-on")
@@ -225,11 +243,29 @@ class Incy(unittest.TestCase):
         self.lab.issue(self.awg)
         self.assertIsNone(self.lab.get(self.key))
 
+    def assert_narrow_subscription(self, mode):
+        # The old feed still has both modes, but only the original single-mode
+        # group matching the card may be served on the unchanged INCY URL.
+        data = json.loads(self.file.read_bytes())
+        group, = (g for g in data["groups"].values() if g["target"] == "happ" and g["scope"] == mode)
+        page = self.lab.page(self.page)
+        self.assertEqual(page["incy"], self.key)
+        self.assertTrue(page["incyVless"])
+        profiles = self.profiles()
+        self.assertEqual(profiles[:-1], feed.render(data, group))
+        self.assertEqual(len(profiles), 4)
+        denied = "vpn" if mode == "az" else "az"
+        self.assertNotIn(self.user[denied], str(profiles))
+        self.assertTrue(all(self.user[mode] in str(p) for p in profiles[:-1]))
+        self.assertEqual(profiles[-1]["type"], "amneziawg")
+        return profiles
+
     def test_modes_recheck_before_and_after_feed_rebuild(self):
         self.apply("access","mode-vpn-off")
-        self.assertEqual(len(self.profiles()),1)
+        early = self.assert_narrow_subscription("az")
         m.project_access(self.cfg,self.root/hub.STORE)
         self.build()
+        self.assertEqual(self.profiles(), early)
         self.assertEqual(len(self.profiles()),4)
         self.assertNotIn(self.user["vpn"],str(self.profiles()))
         self.apply("access","mode-vpn-on")
@@ -254,12 +290,12 @@ class Incy(unittest.TestCase):
         file, = [b["file"] for b in original_page["bundles"] if "file" in b]
         group["connections"] = {"vless": {"az": False}}
         hub.save(path, groups)
-        # A stale VLESS feed still contains both modes. Keep just the AWG profile until it catches up.
-        self.assertEqual(self.profiles(), original_profiles[-1:])
+        early = self.assert_narrow_subscription("vpn")
+        self.assertEqual(early[-1], original_profiles[-1])
         self.assertEqual(self.lab.get(file)[1], self.conf.read_bytes())
-        self.assertFalse(self.lab.page(self.page)["incyVless"])
         m.project_access(self.cfg, path)
         self.build()
+        self.assertEqual(self.profiles(), early)
         self.assertEqual(len(self.profiles()), 4)
         self.assertNotIn(self.user["az"], str(self.profiles()))
         self.assertIn(self.user["vpn"], str(self.profiles()))
