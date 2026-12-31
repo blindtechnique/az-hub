@@ -1,0 +1,47 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub Telegram API transport
+PartOf=awg-bot.service
+BindsTo=az-hub-telegram.socket
+After=az-hub-telegram.socket
+
+[Service]
+Type=exec
+LimitCORE=0
+DynamicUser=yes
+LoadCredential=bot.env:/var/lib/az-hub/state/bot.env
+# Only immutable code and pinned dependencies are visible inside the namespace.
+BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@SOURCE@:/run/az-hub-frontend
+BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@RUNTIME@:/run/az-hub-frontend/venv
+ExecStartPre=/usr/bin/test -x /run/az-hub-frontend/venv/bin/python
+ExecStart=/run/az-hub-frontend/venv/bin/python -IB /run/az-hub-frontend/bot/telegram_gateway.py
+WorkingDirectory=/run/az-hub-frontend
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+InaccessiblePaths=-/opt/mtproxyl -/run/az-hub-bot-ipc -/var/lib/az-hub-bot -/etc/shadow -/etc/gshadow
+InaccessiblePaths=-/run/docker.sock
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @reboot @swap @module @raw-io @debug
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/opt/antizapret-awg -/opt/antizapret-vless -/etc/antizapret-vless -/etc/az-hub -/etc/openvpn -/etc/wireguard -/etc/amnezia -/run/openvpn-server -/run/systemd/private -/run/dbus -/var/backups/az-hub -/var/lib/az-hub -/var/lib/az-hub-schedules
+TasksMax=64
+MemoryMax=384M
+TimeoutStopSec=6

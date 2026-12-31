@@ -7,6 +7,7 @@ import html
 import json
 import re
 import secrets
+import stat
 import subprocess as sp
 import time
 from urllib.parse import urlsplit
@@ -107,18 +108,87 @@ def read():
         return DEFAULT.copy()
 
 
+SUPPORT_ERROR = "Укажите публичный @username или HTTPS-ссылку на поддержку без логина, пароля и ключей."
+SUPPORT_FILE_ERROR = "Проверьте файл support-url. Нужен обычный файл с одной публичной HTTPS-ссылкой."
+
+
+def public_contact(value):
+    """Keep reading the HTTPS contacts that were set manually before the editor."""
+    if not value or len(value) > 1024 or any(c.isspace() or not c.isprintable() or c == "\\" for c in value):
+        return False
+    url = urlsplit(value)
+    return bool(url.scheme == "https" and url.hostname and url.username is None and url.password is None)
+
+
+def normalize_contact(value):
+    if not isinstance(value, str):
+        raise ValueError(SUPPORT_ERROR)
+    value = value.strip()
+    if value.startswith("@"):
+        value = "https://t.me/" + value[1:]
+    try:
+        if not public_contact(value):
+            raise ValueError
+        url = urlsplit(value)
+        host = url.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+        if (len(host) > 253 or not re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", host)
+                or url.port == 0 or url.netloc.endswith(":")):
+            raise ValueError
+        if host in ("t.me", "telegram.me", "www.t.me", "www.telegram.me"):
+            if (not re.fullmatch(r"/[A-Za-z][A-Za-z0-9_]{3,31}/?", url.path)
+                    or url.query or url.fragment or url.port or url.path.strip("/").lower() in
+                    ("proxy", "socks", "joinchat", "share", "login", "addstickers")):
+                raise ValueError
+            return "https://t.me/" + url.path.strip("/")
+        if (re.search(r"(?i)(?:^|[?&#/])(secret|key|token|password|access_token)=", value)
+                or re.search(r"(?i)(?:/connect/|/az/|[0-9a-f]{48,})", url.path)):
+            raise ValueError
+        return value
+    except (ValueError, UnicodeError):
+        raise ValueError(SUPPORT_ERROR) from None
+
+
+def contact_file(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > 8192 or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise ValueError(SUPPORT_FILE_ERROR)
+    value = path.read_text(encoding="utf-8").strip()
+    if value and not public_contact(value):
+        raise ValueError(SUPPORT_FILE_ERROR)
+    return value
+
+
 def support_url():
     """Optional public contact, independent of stored branding and bot credentials."""
     try:
-        value = CONFIG.with_name("support-url").read_text(encoding="utf-8").strip()
-        if not value or len(value) > 1024 or any(c.isspace() or not c.isprintable() or c == "\\" for c in value):
-            return ""
-        url = urlsplit(value)
-        if url.scheme == "https" and url.hostname and url.username is None and url.password is None:
-            return value
+        return contact_file(CONFIG.with_name("support-url"))
     except (OSError, ValueError):
-        pass
-    return ""
+        return ""
+
+
+def support_action(data):
+    """Called under the appearance lock. Never publish or reload the public home."""
+    path = CONFIG.with_name("support-url")
+    try:
+        old = contact_file(path) if os.path.lexists(path) else ""
+    except (OSError, ValueError):
+        raise ValueError(SUPPORT_FILE_ERROR) from None
+    value = data.get("value", "")
+    if value == "" and not data.get("apply"):
+        return dict(support=old, revision=revision(old))
+    new = "" if value == "-" else normalize_contact(value)
+    if data.get("apply"):
+        if data.get("revision") != revision(old):
+            raise ValueError("Настройки изменились. Откройте меню заново.")
+        if new != old:
+            if new:
+                import management
+                management.replace(path, (new + "\n").encode(), 0o600)
+            else:
+                path.unlink()
+    return dict(support=new, previous=old, revision=revision(old))
 
 
 def for_request():
@@ -443,6 +513,8 @@ def action(data):
     CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with CONFIG.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if data.get("key") == "support":
+            return support_action(data)
         policy = home_policy()
         if not policy.get("base"):
             raise ValueError("Сначала настройте HTTPS для заглушки или страницы подключения.")

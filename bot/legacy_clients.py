@@ -68,15 +68,15 @@ def download_menu(svc, name, target, *, mobile, keenetic):
     return kb(rows + [back(target)])
 
 
-def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), download=None):
+def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), download=None, can_remove=True):
     rows = [
         [("ℹ️ Информация", detail or f"clinfo:{svc}:{name}")],
         [("📥 Скачать конфиг", download or f"cldl:{svc}:{name}")]]
     rows.extend([button] for button in delivery)
-    return kb(rows + [
-        [("🗑 Удалить", f"cldel:{svc}:{name}")],
-        back(target) if target else [("⬅️ К списку", "clients:list")],
-    ])
+    if can_remove:
+        rows.append([("🗑 Удалить", f"cldel:{svc}:{name}")])
+    rows.append(back(target) if target else [("⬅️ К списку", "clients:list")])
+    return kb(rows)
 
 
 def collect(run, stock, client_sh, name_re):

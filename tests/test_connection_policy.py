@@ -91,6 +91,61 @@ class Matrix(unittest.TestCase):
         after.pop("generation")
         self.assertEqual(after, json.loads(before)["groups"][self.key])
 
+    def test_standalone_vless_first_edit_keeps_initial_mode(self):
+        conf = json.loads(self.state.read_bytes())
+        user = dict(az="third", vpn="fourth", expires=0,
+                    hub_access=dict(until=0, paused=False, disabled_modes=["vpn"]))
+        conf["users"]["guest"] = user
+        self.state.write_text(json.dumps(conf))
+        key = hub.fingerprint("vless", ["third", "fourth"])[:20]
+        original = self.path.read_bytes()
+        card = hub.request(self.root, "show", key)
+        self.assertFalse(card["connections"]["rows"][0]["vpn"])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.put("etc/antizapret-vless/server.json",
+                 json.dumps(dict(inbounds=[dict(settings=dict(clients=[dict(id=k) for k in ("second", "third")]))])))
+        self.apply(self.arg("vless.az.off"))
+        access_policy.project_access(conf, self.path)
+        self.state.write_text(json.dumps(conf))
+        with patch.object(az_access, "firewall"), patch.object(az_access, "openvpn"):
+            self.assertNotIn("waiting_since", az_access.sync(self.root, lambda *a, **k: ""))
+        args = (self.root, "describe", key, "changed")
+        hub.request(*args, hub.request(*args)["confirm"])
+        access_policy.project_access(conf, self.path)
+        self.assertEqual(user["hub_access"]["disabled_modes"], ["vpn"])
+        self.assertEqual(hub.load(self.path)[key]["connections"], {"vless": {"vpn": False}})
+
+    def test_vless_matrix_wakes_existing_oneshot_on_both_edges(self):
+        conf = json.loads(self.state.read_bytes())
+        live = self.put("etc/antizapret-vless/server.json", "{}")
+        def publish(ids):
+            access_policy.project_access(conf, self.path)
+            self.state.write_text(json.dumps(conf))
+            live.write_text(json.dumps(dict(inbounds=[dict(settings=dict(clients=[dict(id=i) for i in ids]))])))
+        def tick():
+            cycle = hub.quota_module().Cycle()
+            report = az_access.sync(self.root, lambda *a, **k: "", cycle=cycle)
+            self.assertFalse(report["errors"])
+            return cycle, report
+        publish(["first", "second"])
+        with patch.object(az_access, "firewall"), patch.object(az_access, "openvpn"):
+            for action, expected in (("off", ["first"]), ("on", ["first", "second"])):
+                self.apply(self.arg("vless.vpn." + action))
+                cycle, report = tick()
+                self.assertIn("waiting_since", report)
+                self.assertTrue(cycle.urgent)
+                with patch.object(az_access, "run") as run:
+                    az_access._early_checks(cycle)
+                    run.assert_any_call("systemctl", "start", "--no-block", "az-vless-sync.service")
+                pending = self.put("etc/antizapret-vless/pending.json", "{}")
+                self.assertFalse(tick()[0].vless_hold)
+                pending.unlink()
+                publish(expected)
+                cycle, report = tick()
+                self.assertNotIn("waiting_since", report)
+                self.assertFalse(cycle.vless_hold)
+                self.assertFalse(cycle.urgent)
+
     def test_effective_rules_and_server_reconciliation(self):
         self.apply(self.arg("wg.vpn.off,awg31.vpn.off,vless.az.off,openvpn.az.off"))
         config = json.loads(self.state.read_bytes())

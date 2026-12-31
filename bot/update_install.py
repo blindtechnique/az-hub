@@ -55,6 +55,8 @@ class PageUnavailable(ValueError):
 
 
 def verify_plan(plan):
+    require(not os.path.lexists(recovery.ROOT.parent / "components/whatsapp-pending.json"),
+            "Сначала завершите откат компонента «Звонки WhatsApp».")
     require(plan["target"] in hub.CHANNELS and re.fullmatch("[a-f0-9]{40}", plan["sha"]),
             "Неверная версия")
     current = hub.inventory(hub.DEST, plan["branch"])
@@ -308,10 +310,9 @@ def management(repo, plan, work, journal=None, page=None):
 
         tools.deploy = guarded
         try:
-            tools.install(SimpleNamespace(page_tools=True, plan=False, yes=True, bot=False))
+            return tools.install(SimpleNamespace(page_tools=True, plan=False, yes=True, bot=False))
         finally:
             tools.deploy = deploy
-        return
     receipt = Path(journal.data["receipt"]) if journal else work / "awg.json"
     try:
         command("bash", repo / "install.sh", "--safe-update",
@@ -326,6 +327,13 @@ def management(repo, plan, work, journal=None, page=None):
         if exc.returncode < 0 or exc.returncode == 3 or result.get("phase") in ("updating", "checking", "recovering", "recovery_failed"):
             raise RecoveryError("Проверьте восстановление AWG") from exc
         raise
+    # A missing optional receipt after commit must not undo the installation.
+    try:
+        result = json.loads(hub.read(receipt) or "{}")
+    except (ValueError, OSError):
+        return None
+    if isinstance(result, dict) and result.get("phase") == "ok" and result.get("step") == "speed":
+        return "speed"
 
 
 class RecoveryError(RuntimeError):
@@ -362,7 +370,7 @@ def transaction(repo, work, plan, report, module, page, status=None):
         if undo.journal:
             undo.journal.save(step=step)
         report(step, folder)
-        management(repo, plan, work, undo.journal, page)
+        warning = management(repo, plan, work, undo.journal, page)
     except (Exception, SystemExit) as exc:
         if isinstance(exc, PageUnavailable):
             step = "page_check"
@@ -406,7 +414,10 @@ def transaction(repo, work, plan, report, module, page, status=None):
         return 1
     if undo.journal:
         undo.journal.save(committed=True)
-    report("ok", folder)
+    if warning == "speed":
+        report("ok", folder, "speed")
+    else:
+        report("ok", folder)
     if undo.journal:
         undo.journal.finish()
     # The native installers defer collection while our rollback is armed.

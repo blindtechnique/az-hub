@@ -242,11 +242,23 @@ def desired(group):
     return normal
 
 
-def details(root, card, rule):
+def queue_card(card, group):
+    """Match the saved IFB identity without restoring expired peers as traffic targets."""
+    if not group or not group.get("expired_awg") or card.get("missing") or card.get("deleting"):
+        return card
+    present = {row["ref"] for row in card["profiles"]}
+    registered = set(group["refs"])
+    if (not present or len(present) != len(card["profiles"])
+            or present | set(group["expired_awg"]) != registered):
+        return card
+    return dict(id=card["id"], profiles=[dict(ref=ref) for ref in sorted(registered)])
+
+
+def details(root, card, rule, *, group=None):
     import az_queues as queues
     if root != Path("/"):
         return {}
-    live = status(root, card)
+    live = status(root, queue_card(card, group))
     if rule or card.get("budget", {}).get("throttle"):
         down, up = desired(dict(speed=rule, budget=card.get("budget", {})))
         rule = dict(down=down, up=up)
@@ -275,7 +287,8 @@ def change(root, card, value, confirm, groups, interfaces, save):
     keep = target[0] or budget.get("throttle")
     actual = desired(dict(speed=dict(down=target[0], up=target[1]) if target[0] else None, budget=budget))
     clearing = managed and not keep
-    endpoints = None if clearing else binding(root, card)
+    owner = queue_card(card, groups.get(key))
+    endpoints = None if clearing else binding(root, owner)
     targets = []
     if not endpoints and not clearing and not (stored and not keep):
         if root != Path("/"):
@@ -283,7 +296,7 @@ def change(root, card, value, confirm, groups, interfaces, save):
         targets = queues.selectors(card, interfaces, {}, preview=True)
     if managed and keep:
         targets = queues.selectors(card, interfaces, {}, preview=True)
-        if not queues.healthy(card, targets):
+        if not queues.healthy(owner, targets):
             raise ValueError("Состав очередей изменился. Дождитесь сверки скорости.")
     old = rates(endpoints) if endpoints else policy(stored) if stored else (0, 0)
     token = hashlib.sha256(json.dumps([card["revision"], endpoints, old, target, targets, stored, managed]).encode()).hexdigest()
@@ -301,7 +314,7 @@ def change(root, card, value, confirm, groups, interfaces, save):
         apply(endpoints, old, actual)
     elif keep:
         targets = queues.selectors(card, interfaces, {})
-        queues.provision(card, targets, actual, smooth=True)
+        queues.provision(owner, targets, actual, smooth=True)
     group = groups.setdefault(key, dict(refs=[p["ref"] for p in card["profiles"]], description="", public=[]))
     if target[0]:
         group["speed"] = dict(down=target[0], up=target[1])

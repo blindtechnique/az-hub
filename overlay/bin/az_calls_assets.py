@@ -13,23 +13,36 @@ UDP21_HASHES = {
 }
 XRAY = "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
 HASHES = {
-    "xray_start.py": "e7dcbda2d1984b954ecccac062dcc53dd5878c3cb04c0407aca01c20490dc318",
-    "wg": "0295f525d36981bf8ff63eb6a7fb210b800565abaac5278444e20ab89fc5b7ea",
-    "wg-vpn": "2480a8e31e5c1765e803aa75ada0b8d8d37d5206fe1208993e35b19e50dedadf",
-    "amneziawg-go": "af33a5b82eb1458082d1c0a6e4b2cf26816e4fee4e7a5a6da8187aea9d8ebefc",
-    "xray": "770fb688804caa6d741e8fa9a7330b4c45c6c4698e5bbd6aff3a0b7681c4837f",
+    "xray_start.py": "3f8d179b3b755ef11902b5892e6e10dd0761e16e0b0782666838aecc512ab07d",
+    "wg": "58e70e0d98c1df96b0c5946b41de6842b5954ff145715ff280e1874227c24fba",
+    "wg-vpn": "30af1619ef15ec4bfafb77cccf43a126521ddc59e6c87e5fc67a2f5b3a3e5b10",
+    "amneziawg-go": "8016f38b5e035411df63148aaf62daf965f7512fcd1128aa568097c3bffb04a3",
+    "xray": "c7a9e0536654b8f92bc7f4210a4f49cffcecb95574bd9710b6be1716437f153c",
     "ovpn-14.ko": "df121ef1b669fce80c6e307fece30d53857ac14027e9838f571a11e71ba246d5",
     "ovpn-13.ko": "95469cca88165eb8396bd3c85ad24d54f9749963a1dedbe8466a12dc11df9fb8",
-    "wg.py": "5e58cb3429eed7a8c14bfc349071e3df89f1dc8836b627d0c9c8e4427d72de7a",
-    "wg-vpn.py": "3792362bf412bc1383cf9a982390203a607b8cd78e043bd9d582643d30064abc",
+    "wg.py": "cc93fb21ec7c9888ee31f034a7b10793ed7252544467f297d54348cf2a52041e",
+    "wg-vpn.py": "058ecb61e39bc9f97a2082092be9ed09f6ffad697c906ac9900124ef63bdd899",
     "awg2.py": "fd20a2e7e63aa74c97ba69ab6ef8d672acc1f5c7520e46cfcf874e845b158d42",
     "LICENSE.awg": "1bf7c3f86d8e904aebfb8fb56b101f0327677df98353e4e0440457ee9355fedf",
     "LICENSE.xray": "2684de17300e0a434686f1ec7f8af6045207a4b457a3fe04b2b9ce655e7c5d50",
     "NOTICES.txt": "ea524f22fe001e6857302cc4f0728d7916fae1046c08d07ad90822206ac75975",
 }
 
-# Only these two pinned pre-fix scripts may be replaced during explicit preparation.
+# Pinned predecessors only. An interrupted update can resume file by file.
+PREVIOUS_ENGINES = {
+    "xray": "770fb688804caa6d741e8fa9a7330b4c45c6c4698e5bbd6aff3a0b7681c4837f",
+    "wg": "0295f525d36981bf8ff63eb6a7fb210b800565abaac5278444e20ab89fc5b7ea",
+    "wg-vpn": "2480a8e31e5c1765e803aa75ada0b8d8d37d5206fe1208993e35b19e50dedadf",
+    "amneziawg-go": "af33a5b82eb1458082d1c0a6e4b2cf26816e4fee4e7a5a6da8187aea9d8ebefc",
+}
+PREVIOUS_LAUNCHER = {
+    "xray_start.py": "e7dcbda2d1984b954ecccac062dcc53dd5878c3cb04c0407aca01c20490dc318",
+}
 PREVIOUS_WG = {
+    "wg.py": "5e58cb3429eed7a8c14bfc349071e3df89f1dc8836b627d0c9c8e4427d72de7a",
+    "wg-vpn.py": "3792362bf412bc1383cf9a982390203a607b8cd78e043bd9d582643d30064abc",
+}
+LEGACY_WG = {
     "wg.py": "86862b76a78093ad4263cc905a9a89571f7efa15a35705784077e86201f31ee9",
     "wg-vpn.py": "381404501660a77dc227959ef21a7a302a9496aa20fdf95bb0137b371ff995ef",
 }
@@ -80,7 +93,12 @@ def sha(path):
     return h.hexdigest()
 
 
-def verify(folder, *, trusted=True, hashes=HASHES, bundle=False, upgrade_wg=False):
+def replaceable(name, digest):
+    return any(name in old and old[name] == digest
+               for old in (PREVIOUS_ENGINES, PREVIOUS_LAUNCHER, PREVIOUS_WG, LEGACY_WG))
+
+
+def verify(folder, *, trusted=True, hashes=HASHES, bundle=False, allow_previous=False):
     if trusted:
         trusted_path(folder.parent, True)
         trusted_path(folder, True)
@@ -100,28 +118,28 @@ def verify(folder, *, trusted=True, hashes=HASHES, bundle=False, upgrade_wg=Fals
         actual = sha(p)
         if actual == digest:
             continue
-        if not upgrade_wg or PREVIOUS_WG.get(name) != actual:
+        if not allow_previous or not replaceable(name, actual):
             raise ValueError("Контрольная сумма пакета звонков не совпала.")
         outdated.append(name)
     return outdated
 
 
-def refresh_wg(target, source, *, trusted=True, bundle=False):
-    """Check all files before updating. An interrupted pair can be resumed safely."""
-    outdated = verify(target, trusted=trusted, bundle=bundle, upgrade_wg=True)
+def refresh_pack(target, source, *, trusted=True, bundle=False):
+    """Check all files before updating. A partial upgrade can be resumed safely."""
+    outdated = verify(target, trusted=trusted, bundle=bundle, allow_previous=True)
     if not outdated:
         return
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         for name in outdated:
             new = Path(temp) / name
             new.write_bytes((source / name).read_bytes())
-            new.chmod(0o644)
+            new.chmod(0o755 if name in PREVIOUS_ENGINES else 0o644)
             if sha(new) != HASHES[name]:
-                raise ValueError("Изменился исходный обработчик WireGuard.")
+                raise ValueError("Изменился исходный файл пакета звонков.")
         for name in outdated:
             old = target / name
-            if old.is_symlink() or not old.is_file() or sha(old) != PREVIOUS_WG[name]:
-                raise ValueError("Изменился установленный обработчик WireGuard.")
+            if old.is_symlink() or not old.is_file() or not replaceable(name, sha(old)):
+                raise ValueError("Изменился установленный файл пакета звонков.")
             (Path(temp) / name).replace(old)
     verify(target, trusted=trusted, bundle=bundle)
 
@@ -139,7 +157,7 @@ def stage(root: Path, source: Path):
     if wide and os.path.lexists(root / UDP21_PACK):
         verify(root / UDP21_PACK, hashes=UDP21_HASHES)
     if os.path.lexists(root / PACK):
-        refresh_wg(root / PACK, source)
+        refresh_pack(root / PACK, source)
     else:
         _stage_folder(root / PACK, source, HASHES)
     if wide and not os.path.lexists(root / UDP21_PACK):

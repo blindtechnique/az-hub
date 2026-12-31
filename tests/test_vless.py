@@ -409,6 +409,37 @@ class Profiles(unittest.TestCase):
             sync(group)
             self.assertNotIn("hub_access", u)
 
+    def test_managed_uuid_replacement_stops_before_writing_or_closing_access(self):
+        c = self.c
+        original = m.encode(c)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "client-registry.json"
+        ref = m.device_ref(c["users"]["alice"])
+        self.assertEqual(ref, m.access.credential_ref(c["users"]["alice"]))
+        path.write_text(json.dumps(dict(version=1, groups={"a": dict(refs=[ref])})))
+        before = path.read_bytes()
+        with (patch.object(m, "read", return_value=c), patch.object(m.delivery, "registry_path", return_value=path),
+              patch.object(m, "write") as write, patch.object(m, "_apply") as apply,
+              patch.object(m, "close_access") as close):
+            for modes in (("az",), ("vpn",), ("az", "vpn")):
+                changed = json.loads(original)
+                for mode in modes:
+                    changed["users"]["alice"][mode] = p.new_user()[mode]
+                with self.assertRaisesRegex(ValueError, "подменить UUID"):
+                    m.apply(changed)
+            rotated = json.loads(original)
+            rotated["users"]["alice"]["token"] = p.new_user()["token"]
+            m.access.check_replacement(c, rotated, path)
+            m.access.check_replacement(c, dict(c, users={}), path)
+            write.assert_not_called()
+            apply.assert_not_called()
+            close.assert_not_called()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(m.encode(c), original)
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "реестр"):
+                m.access.check_replacement(c, changed, path)
+
     def test_card_access_projection(self):
         import hashlib
         import tempfile
@@ -491,6 +522,24 @@ class Profiles(unittest.TestCase):
             run.assert_not_called()
             path.write_text(units.units(self.c)[units.DNS])
             m.check_dns_unit()
+
+    def test_late_restore_refuses_loss_of_new_keys_and_restricted_policy(self):
+        args = m.parser().parse_args(["restore", "old.json"])
+        current = copy.deepcopy(self.c)
+        current["users"]["new"] = p.new_user()
+        current["users"]["alice"]["page_amnezia"] = True
+        for saved in (self.c, dict(current, users={"alice": current["users"]["alice"]}),
+                      dict(current, users=dict(self.c["users"], new=current["users"]["new"]))):
+            with contextlib.redirect_stderr(io.StringIO()) as notices, self.assertRaises(ValueError):
+                m.review_restore(current, saved, args)
+            self.assertNotIn(current["users"]["new"]["token"], notices.getvalue())
+            self.assertNotIn(self.u["az"], notices.getvalue())
+        args.plan = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = m.review_restore(current, self.c, args)
+        self.assertIn("new", report["withdraw"])
+        self.assertEqual(report["changed_clients"], ["alice"])
+        self.assertIn("warning", report)
 
     def test_restore_review_compares_actual_access_without_secrets(self):
         c = self.c
@@ -1336,6 +1385,25 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
         with self.assertRaises(ValueError):
             p.enabled_modes(dict(hub_access=dict(disabled_modes="vpn")))
 
+    def test_managed_add_first_feed_and_xray_only_allow_authorized_modes(self):
+        c = dict(self.c, users={})
+        with (patch.object(m, "read", return_value=c), patch.object(m, "apply"),
+              contextlib.redirect_stdout(io.StringIO())):
+            for name, modes, args in (("direct", ("az",), []), ("normal", ("az",), []), ("full", ("az", "vpn"), ["--initial-mode", "both"]),
+                                      ("vpnonly", ("vpn",), ["--initial-mode", "vpn"])):
+                prefix = [] if name == "direct" else ["--device-key", "new"]
+                m.main(m.parser().parse_args([*prefix, "add", name, *args]))
+                user = c["users"][name]
+                self.assertEqual(p.enabled_modes(user), modes)
+                self.assertEqual(p.page_policy(user), (["happ"], False))
+                self.assertFalse(p.allow_amnezia(user))
+                feed = json.loads(m.build(c, [c["fake"]], None, verify=False)[m.FEED])
+                ids = {r["id"] for i in p.server(c)["inbounds"] for r in i["settings"]["clients"]}
+                for mode in p.MODES:
+                    self.assertEqual(user[mode] in ids, mode in modes)
+                    if mode not in modes:
+                        self.assertNotIn(user[mode], str(feed))
+
     def test_initial_template_policy_only_on_new_credentials(self):
         c = dict(self.c, users=dict(self.c["users"]))
         original = json.dumps(c["users"], sort_keys=True)
@@ -1378,7 +1446,12 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
                 m.main(m.parser().parse_args(args))
             return json.loads(out.getvalue()) if out.getvalue() else None
 
-        self.assertIsNone(cli("add", "labxt", "--days", "10", "--quota", "2"))
+        self.assertIsNone(cli("add", "limited"))
+        for app in ("happ", "incy"):
+            self.assertIn(app, cli("subscriptions", "limited", "--app", app, "--access", "az"))
+            self.assertEqual(cli("subscriptions", "limited", "--app", app, "--access", "vpn"), {})
+        self.assertNotIn(c["users"]["limited"]["vpn"], m.FEED.read_text())
+        self.assertIsNone(cli("add", "labxt", "--days", "10", "--quota", "2", "--initial-mode", "both"))
         user = c["users"]["labxt"]
         self.assertEqual(p.page_policy(user), (["happ"], False))
         self.assertEqual(user["quota"]["limit"], 2 * 1024**3)
@@ -2909,7 +2982,7 @@ assert callable(manage.review_restore) and callable(manage.restore_report)
             (Path(tmp)/".vless-tools").touch()
             menu = str(bot.main_menu())
             self.assertIn("vl:menu", str(bot.component_inventory().buttons()))
-            for action in ("component:list", "info:server", "doctor:run"):
+            for action in ("component:list", "menu:service", "doctor:run"):
                 self.assertIn(action, menu)
             self.assertNotIn("clients:menu", menu)
             Path(bot.SERVICES_ENV).touch()

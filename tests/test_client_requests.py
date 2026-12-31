@@ -125,6 +125,8 @@ class Requests(unittest.TestCase):
     def test_matrix_requests_target_only_one_protocol_and_reject_old_broad_approval(self):
         with patch.object(profiles, "issue", side_effect=self.issue):
             self.apply(self.submit("pvless"), worker=profiles)
+        # Reproduce a legacy card with both modes and no per-protocol overrides.
+        self.set_rule("access", "mode-vpn-on")
         self.set_rule("access", "mode-az-off")
         broad = self.submit("maz")
         old = self.change(broad)["confirm"]
@@ -166,6 +168,11 @@ class Requests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "var/lib/az-hub-audit/actions.db")) as db:
             self.assertEqual(db.execute("SELECT target FROM actions WHERE action='budget' AND status='ok'").fetchall(),
                              [(self.card[:8] + " · +10",)])
+        import az_audit
+        history = az_audit.export(self.root, self.card, "1")["csv"]
+        self.assertIn("Выполнение заявки клиента", history)
+        self.assertIn("+10", history)
+        self.assertNotIn(rid, history)
 
     def test_cancel_during_approval_wins_before_reservation(self):
         self.set_rule("access", "pause")
@@ -242,7 +249,14 @@ class Requests(unittest.TestCase):
         after = hub.load(self.path)[self.card]
         self.assertEqual(after["refs"][:-1], before["refs"])
         self.assertEqual(after["public"], before["public"])
-        self.assertEqual(self.call(71, "menu", self.handle)["options"], {})
+        self.assertEqual(hub.disabled_modes(after, "vless"), ["vpn"])
+        self.assertEqual(hub.disabled_modes(after, "wg"), hub.disabled_modes(before, "wg"))
+        self.assertEqual(set(self.call(71, "menu", self.handle)["options"]), {"mvlessvpn"})
+        full = self.submit("mvlessvpn")
+        self.assertEqual(hub.disabled_modes(hub.load(self.path)[self.card], "vless"), ["vpn"])
+        self.apply(full)
+        self.assertEqual(hub.disabled_modes(hub.load(self.path)[self.card], "vless"), [])
+        self.assertFalse(self.call(71, "menu", self.handle)["options"])
         self.assertFalse(self.portal.tg(71, "card", self.handle)["page"])
 
     def test_opt_in_new_access_requires_owner_and_binds_exact_receipt(self):

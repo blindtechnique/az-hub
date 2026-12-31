@@ -17,6 +17,8 @@ from az_bot_reader import Payload
 APPS = az_guide.JSON_APPS
 KINDS = {"tcp": "TCP", "xhttp": "XHTTP", "tls": "XHTTP TLS"}
 MAX_FILE = 700 * 1024  # base64 payload and header must fit a 1 MiB IPC response
+PRESET_NAMES = {"default": "Стандартный", "testa": "Имитация QUIC", "testb": "Имитация DNS",
+                "testc": "Случайный пакет"}
 
 
 def require(ok: object) -> None:
@@ -104,8 +106,21 @@ def render_json(module: Any, data: Payload, user: Payload, variant: Payload) -> 
     return raw
 
 
+def awg_presets(group: Payload, choice: Payload, fid: str) -> Payload:
+    """Reuse an exact issued file's parameters. Telegram receives no page or download token."""
+    page = group.get("share") or {}
+    if not page.get("follows_card"):
+        return {}
+    for item in page.get("items", ()):
+        if all(item.get(k) == choice[k] for k in ("ref", "fmt", "mode", "digest")):
+            return {hub.fingerprint(fid, name, data)[:20]: (name, data["params"])
+                    for name, data in item.get("variants", {}).items() if name in PRESET_NAMES}
+    return {}
+
+
 def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
-            requested: str = "", *, guide: Payload | None = None) -> tuple[Payload, Payload, Payload]:
+            requested: str = "", *, guide: Payload | None = None,
+            presets: Payload | None = None) -> tuple[Payload, Payload, Payload]:
     """Opaque option IDs are shared with the page picker, grants are independent."""
     options: Payload = {}
     defaults: Payload = {}
@@ -159,14 +174,27 @@ def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
                                                 kind=variant.get("kind", ""), file=fid)
                 if variant:
                     files[fid]["app"] = APPS[variant["app"]]
+                alternate = None
+                if presets is not None and fmt == "awg" and row.get("version") in share.PRESET_VERSIONS:
+                    available = awg_presets(group, choice, fid)
+                    if available:
+                        presets[fid] = {token: PRESET_NAMES[entry[0]] for token, entry in available.items()}
+                        alternate = available.get(requested)
+                if alternate:
+                    fid = requested
+                    files[fid] = dict(option=code, label=caption + " · " + PRESET_NAMES[alternate[0]])
                 if requested == fid:
                     if fmt == "vless":
                         raw = render_json(module, data, user, variant)
                     else:
                         digest, raw, _ = share.source(root, row, fmt, mode, pages)
                         require(digest == choice["digest"])
+                        if alternate:
+                            raw = share.variant(raw, *alternate)
                     require(0 < len(raw) <= MAX_FILE)
                     variant_name = tag if fmt != "awg" else row["service"]
+                    if alternate:
+                        variant_name += "-" + share.PRESET_FILES[alternate[0]]
                     filename = f"{mode}-{variant_name}-{row['name']}.{ext}"
                     files[fid].update(filename=filename, content=base64.b64encode(raw).decode("ascii"),
                                       digest=hashlib.sha256(raw).hexdigest())
@@ -224,7 +252,9 @@ def personal(root: Path, db: sqlite3.Connection, binding: sqlite3.Row, group: Pa
         require(grants and (not file or file in grants))
         scope = handle
     methods: Payload = {}
-    _, _, files = catalog(root, group, card, issues, scope, file, guide=methods if guide is not None else None)
+    presets: Payload = {}
+    _, _, files = catalog(root, group, card, issues, scope, file, guide=methods if guide is not None else None,
+                          presets=presets if follows_card and guide is None else None)
     if file:
         data = files.get(file, {})
         require(data.get("content"))
@@ -233,4 +263,4 @@ def personal(root: Path, db: sqlite3.Connection, binding: sqlite3.Row, group: Pa
     choices = {k: v["label"] for k, v in files.items() if follows_card or k in grants}
     if guide is not None:
         guide.extend(methods[k] for k in choices)
-    return dict(name=card["name"], files=choices, stamp=hub.fingerprint(*stamp, choices))
+    return dict(name=card["name"], files=choices, presets=presets, stamp=hub.fingerprint(*stamp, choices, presets))

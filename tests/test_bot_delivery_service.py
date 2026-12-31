@@ -36,6 +36,24 @@ class Delivery(unittest.TestCase):
         result = worker.respond(self.root, json.dumps(data).encode())
         return result.get("payload", result)
 
+    def test_actual_page_preview_is_label_only_and_cannot_issue_or_revive_a_link(self):
+        token = self.issue()
+        data = self.rpc("options", "preview")
+        self.assertIn("WireGuard · AntiZapret", str(data["summary"]))
+        self.assertIn("Скачивание файлов · .conf", data["summary"])
+        self.assertIn("Полный VPN · нет", data["summary"])
+        for secret in (self.pub, "PrivateKey", token, self.page(token)["bundles"][0]["file"], self.short):
+            self.assertNotIn(secret, str(data))
+        self.assertNotIn("options", data)
+        self.assertEqual(self.call("link")["url"].split("/")[-1], token)
+        with self.assertRaises(PermissionError):
+            self.rpc("options", "preview", actor=999)
+        with self.assertRaises(ValueError):
+            self.rpc("options", "preview-extra")
+        self.apply("unshare")
+        self.assertFalse(self.rpc("options", "preview")["shared"])
+        self.assertFalse(self.call("options")["shared"])
+
     def test_proxy_page_needs_manager_including_recheck_before_save(self):
         with patch.object(worker.az_share, "proxy_rights", return_value=(True, False, "live")):
             with self.assertRaises(PermissionError):
@@ -760,6 +778,24 @@ class Delivery(unittest.TestCase):
                     worker.vless_change(self.root, 42, dict(op="rotate", key="alex", arg=""), "")
                 self.assertEqual(cli.call_count, 1)
                 self.assertEqual(cli.call_args.args[0], "prepare")
+
+    def test_history_resolves_verified_profile_instead_of_username(self):
+        import az_audit
+        # The VLESS username here is exactly another, unrelated WG card's local key.
+        user = dict(az="secret-one", vpn="secret-two", expires=0, token="secret-link")
+        self.put("etc/antizapret-vless/state.json", json.dumps(dict(users={self.id: user})))
+        other = next(r["id"] for r in self.cards() if r["id"] != self.id)
+        with patch.object(worker, "vless", return_value="b" * 32):
+            preview = self.rpc("renew", "7", key=self.id)
+            self.rpc("renew", "7", preview["confirm"], key=self.id)
+        self.assertEqual(az_audit.page(self.root, 0, self.id)["rows"], [])
+        self.assertIn("Срок VLESS", az_audit.export(self.root, other, "7")["csv"])
+        self.apply("merge", other)
+        with patch.object(worker, "vless", return_value={"happ": "secret-happ"}):
+            self.rpc("subscriptions", json.dumps(["--app","happ","--access","az"]), key=self.id)
+        result = az_audit.export(self.root, self.id, "1")["csv"]
+        self.assertIn("Выдача конфигурации", result)
+        self.assertNotIn("secret", result)
 
     def test_vless_admin_file_and_subscription_are_separate(self):
         name = "test"

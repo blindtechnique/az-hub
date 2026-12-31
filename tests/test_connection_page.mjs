@@ -27,10 +27,12 @@ class Element {
   append(...nodes){this.children.push(...nodes)}
   select(){this.selected=true}
   setAttribute(k,v){this[k]=v}
+  getAttribute(k){return this[k]??null}
   removeAttribute(k){delete this[k]}
 }
 const base='https://example.test/az/'
-function render(page,fetch,agent='Android',storage=new Map(),signals={},source=html,hash=''){
+// Existing protocol/QR tests exercise the full manual picker. Pass '' for first-visit setup.
+function render(page,fetch,agent='Android',storage=new Map(),signals={},source=html,hash='#azhub=manual'){
   const nodes=Object.fromEntries([...source.matchAll(/ id="([^"]+)"/g)].map(m=>[m[1],new Element()]))
   const listeners={}
   const document={documentElement:{},querySelector:id=>nodes[id.slice(1)],querySelectorAll:()=>[],getElementById:id=>nodes[id],createElement:()=>new Element(),
@@ -770,33 +772,72 @@ console.log('Router platform, firmware, authorization and download routing OK')
   {slot:0,proto:'vless',app:'v2rayng',mode:'az',kind:'tcp',wifi:0,mobile:0} // no matching grant
  ]}
  const assist=(page,os='Android')=>{
-  const n=render(page,async()=>({ok:true,text:async()=>'vpn://DEMO'}),os,settings)
-  n.assist.open=true;n.assist.ontoggle()
+  const n=render(page,async()=>({ok:true,text:async()=>'vpn://DEMO'}),os,settings,{},html,'')
   return n
  }
  const a=assist(grant)
+ assert.equal(a.connection['data-view'],'quick')
+ assert.equal(a.nativeApp['aria-busy'],'true')
+ a.listeners.click({target:{matches:q=>q.includes('#assistNetwork button')}})
+ assert.equal(a.pulse,10)
+ const launch=(g,hash)=>render(g,()=>assert.fail('unexpected import'), 'Android',new Map(),{},html,hash)
+ const mobile=launch(grant,'#azhub=Android.az.m.0.vless.happ.tcp.az')
+ assert.equal(mobile.assistMobile['aria-pressed'],'true')
+ assert.equal(mobile.assistPick.textContent,'Happ')
+ assert.equal(mobile.open.href,'happ://add/'+base+'sub')
+ mobile.toManual.onclick()
+ assert.equal(mobile.connection['data-view'],'manual')
+ assert.equal(mobile.toGuide.hidden,false)
+ mobile.toGuide.onclick()
+ assert.equal(mobile.connection['data-view'],'quick')
+ assert.equal(mobile.assistMode.value,'az')
+ mobile.toManual.onclick()
+ mobile.scope.value='vpn';mobile.scope.onchange()
+ mobile.toGuide.onclick()
+ assert.equal(mobile.assistMode.value,'vpn')
+ assert.equal(mobile.open.href,'happ://add/'+base+'only-full')
+ const restricted={bundles:[vless],guide:[grant.guide[0]]}
+ const only=launch(restricted,'#azhub=Android.az.n.0.vless.happ.tcp.az')
+ assert.equal(only.assistNetwork.hidden,true)
+ assert.equal(only.changeNotice.hidden,true)
+ const stale=launch(restricted,'#azhub=Android.vpn.m.0.vless.happ.tls.vpn')
+ assert.equal(stale.connection['data-view'],'blocked')
+ assert.equal(stale.open.href,undefined)
+ stale.chooseAgain.onclick()
+ assert.equal(stale.assistMode.value,'az')
+ assert.equal(stale.open.href,'happ://add/'+base+'sub')
+ const foreign=launch(restricted,'#azhub=Android.az.m.3.awg31.amnezia._.az')
+ assert.equal(foreign.changeNotice.hidden,false)
+ assert.equal(foreign.open.href,'happ://add/'+base+'sub')
+ assert.equal(foreign.nativeOpen.href,undefined)
+ assert.equal(launch(restricted,'#azhub=https://example.invalid/').open.href,foreign.open.href)
+ const wg=launch({bundles:[{format:'wg',mode:'az',file:'download.conf'}]},'')
+ assert.equal(wg.nativeInstallMore.hidden,false)
+ assert.equal(wg.nativeInstall['data-fold'],'true')
+ wg.nativeInstallMore.onclick()
+ assert.equal(wg.nativeInstall['data-fold'],'false')
+ wg.nativeInstallMore.onclick()
+ assert.equal(wg.nativeInstall['data-fold'],'true')
  assert.equal(a.assistSupport.href,grant.support)
  assert.equal(a.assistMode.value,'az')
- assert.match(a.assistPick.textContent,/AmneziaVPN.*AntiZapret/)
- a.assistApply.onclick()
+ assert.match(a.assistPick.textContent,/AmneziaVPN/)
  assert.equal(a.nativeFiles.hidden,true)
  assert.equal(a.bundle.value,'1')
  a.assistNext.onclick()
- assert.match(a.assistPick.textContent,/Happ.*AntiZapret/)
- a.assistApply.onclick()
+ assert.match(a.assistPick.textContent,/Happ/)
  assert.equal(a.open.href,'happ://add/'+base+'sub')
  assert.equal(a.bundle.value,'0')
  assert.equal(settings.has('az-page-guide-Android-az-wifi'),false)
  a.assistSave.onclick()
  const store=settings.get('az-page-guide-Android-az-wifi')
  assert.match(store,/^\d+\|vless\/happ\/tcp$/)
- assert.match(assist(grant).assistPick.textContent,/Ранее получилось.*Happ/)
- assert.doesNotMatch(assist(grant,'iPhone').assistPick.textContent,/Ранее получилось/)
+ assert.match(assist(grant).assistCaption.textContent,/Ранее получилось/)
+ assert.equal(assist(grant).assistPick.textContent,"Happ")
+ assert.doesNotMatch(assist(grant,'iPhone').assistCaption.textContent,/Ранее получилось/)
  a.assistMobile.onclick()
  assert.match(a.assistPick.textContent,/^Happ/)
  a.assistMode.value='vpn';a.assistMode.onchange()
  assert.equal(a.assistNext.hidden,true)
- a.assistApply.onclick()
  assert.equal(a.open.href,'happ://add/'+base+'only-full')
  const old=assist({...grant,guide:grant.guide.slice(2)})
  assert.match(old.assistPick.textContent,/AmneziaVPN/)
@@ -809,34 +850,48 @@ console.log('Router platform, firmware, authorization and download routing OK')
  assert.match(assist(grant).assistPick.textContent,/AmneziaVPN/)
  assert.equal(settings.has('az-page-guide-Android-az-wifi'),false)
  for(const account of [{until:1},{limit:4,used:4}]){
-   assert.equal(assist({...grant,account}).assistApply.hidden,true)
+   assert.equal(assist({...grant,account}).assist.hidden,true)
  }
- assert.equal(assist({...grant,account:{limit:4,used:4,throttle:1}}).assistApply.hidden,false)
+ assert.equal(assist({...grant,account:{limit:4,used:4,throttle:1}}).assist.hidden,false)
  const solo=assist({incy:'e'.repeat(64),bundles:[{...profile,amnezia:{},incyOnly:true}],
    guide:[{slot:0,proto:'awg31',app:'unified',mode:'az',scope:'az',kind:'',wifi:20,mobile:20}]})
  assert.match(solo.assistPick.textContent,/INCY/)
- solo.assistApply.onclick()
  assert.equal(solo.incy.open,true)
  assert.equal(solo.native.hidden,true)
  assert.equal(solo.assistNext.hidden,true)
+ // An expanded INCY group is not consent to discard an explicit manual route.
+ const manualGroup=()=>launch({...grant,incy:'e'.repeat(64),
+   bundles:[multi,{...profile,incyGranted:true},{label:'OpenVPN',mode:'vpn',format:'ovpn',file:'f'.repeat(64)}],
+   guide:[...grant.guide,{slot:1,proto:'awg31',app:'unified',mode:'az',scope:'az',kind:'',wifi:20,mobile:20},
+          {slot:2,proto:'ovpn',app:'ovpn',mode:'vpn',scope:'vpn',kind:'',wifi:120,mobile:120}]},'')
+ for(const choice of ['scope','bundle']){
+   const flow=manualGroup()
+   assert.equal(flow.connection['data-view'],'group')
+   flow.toManual.onclick()
+   assert.equal(flow.incy.open,true)
+   flow[choice].value=choice==='scope'?'vpn':'2'
+   flow[choice].onchange()
+   flow.toGuide.onclick()
+   assert.equal(flow.assistMode.value,'vpn')
+   assert.equal(flow.open.href,'happ://add/'+base+'only-full')
+ }
  const locked=assist({...vless,hwid:true,amneziaKeys:[['tls','az','c'.repeat(64)]]})
  assert.match(locked.assistPick.textContent,/Happ/)
  assert.equal(locked.assistNext.hidden,true)
  const android={choices:[['v2rayng','tls','az',base+'android']]}
- assert.equal(assist(android,'iPhone').assistApply.hidden,true)
- assert.equal(assist(android).assistApply.hidden,false)
+ assert.equal(assist(android,'iPhone').assist.hidden,true)
+ assert.equal(assist(android).assist.hidden,false)
  const am=assist({amneziaKeys:[['tls','az','c'.repeat(64)]]})
- am.assistApply.onclick()
  assert.match(am.assistPick.textContent,/AmneziaVPN/)
  assert.equal(am.files.children.length,0)
  const r=assist({bundles:[{mode:'az',format:'keenetic',keenetic:'c'.repeat(64),routerWG:'3.1'}]})
- assert.equal(r.assistApply.hidden,true)
+ assert.equal(r.assist.hidden,true)
  assert.equal(r.routerProfiles.children.length,0)
- assert.match(r.assistPick.textContent,/роутер/)
+ assert.equal(r.routerPage.hidden,false)
  const proxy=assist({client:'Anna',bundles:[],mtproxy:{name:'Anna',only:true,
     link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)}})
- assert.equal(proxy.assistApply.hidden,true)
- assert.match(proxy.assistPick.textContent,/Прокси для Telegram/)
+ assert.equal(proxy.assist.hidden,true)
+ assert.equal(proxy.mtproxy.hidden,false)
  assert.equal(proxy.mtproxy.open,true)
 }
 console.log('Guided import, exact ACL, network, platform, saved choice, quota and expiry OK')
@@ -890,11 +945,14 @@ for(const [app,scope,transports] of [
 for(const vless of [0,1]){
   for(const grant of ['limited','full']){
     const shared=render(null,null,'Android',undefined,{},demoHTML,'#vless='+vless+'&az=0&vpn=1&awg31='+grant)
+    if(!shared.toManual.hidden)shared.toManual.onclick()
     const restricted=grant==='limited'
     assert.equal(shared.incy.hidden,restricted)
     assert.equal(shared.device.children.some(o=>o.value==='router'),!restricted)
     if(!restricted)assert.equal(shared.incySummary.textContent,vless?'VLESS и AmneziaWG по одной ссылке':'Профили AmneziaWG')
     if(vless){
+      shared.bundle.value='0'
+      shared.bundle.onchange()
       assert.deepEqual(Array.from(shared.scope.children,o=>o.value),['vpn'])
       assert.equal(shared.bundle.children.length,2)
       shared.bundle.value=shared.bundle.children.find(o=>o.text==='AmneziaWG 3.1 · AntiZapret').value
@@ -917,6 +975,8 @@ for(const grant of ['incy','amnezia','awg','amnezia,incy','awg,incy','awg,amnezi
   const allowed=grant.split(',')
   const shared=render(null,null,'Android',undefined,{},demoHTML,'#vless=0&awg31='+encodeURIComponent(grant))
   await settle()
+  if(!shared.toManual.hidden)shared.toManual.onclick()
+  await settle()
   const file=allowed.includes('awg'),key=allowed.includes('amnezia')
   assert.equal(shared.mtproxy.hidden,true)
   assert.equal(shared.empty.hidden,true)
@@ -931,16 +991,18 @@ for(const grant of ['incy','amnezia','awg','amnezia,incy','awg,incy','awg,amnezi
 for(const version of ['3.1','2.0','1.5','3.1']){
   demo.bundle.value=demo.bundle.children.find(o=>o.text==='AmneziaWG '+version+' · AntiZapret').value
   demo.bundle.onchange()
-  assert.equal(demo.variants.hidden,version!=='3.1','Demo variants for AWG '+version)
-  assert.equal(demo.variant.children.length,version==='3.1'?4:1)
+  const selectable=version==='2.0'||version==='3.1'
+  assert.equal(demo.variants.hidden,!selectable,'Demo variants for AWG '+version)
+  assert.equal(demo.variant.children.length,selectable?4:1)
   assert.equal(demo.nativeFiles.children[0].href,'https://demo.invalid/az-hub/awg-'+version+'.conf')
-  if(version==='3.1'){
+  if(selectable){
+    assert.equal(demo.variantLabel.textContent,'Вариант подключения AmneziaWG '+version)
     demo.variant.value=demo.variant.children[1].value
     demo.variant.onchange()
-    assert.match(demo.nativeFiles.children[0].href,/awg-3\.1-quic\.conf$/)
+    assert.equal(demo.nativeFiles.children[0].href,'https://demo.invalid/az-hub/awg-'+version+'-quic.conf')
   }
 }
-console.log('Pages demo offers variants only for AWG 3.1 and resets the download on switch')
+console.log('Pages demo offers AWG 2.0 and 3.1 variants and resets the download on switch')
 function checkRouterGuide(nodes, prefix) {
   for(const platform of ['Android','iOS','Windows','macOS','Linux']){
     nodes.device.value=platform

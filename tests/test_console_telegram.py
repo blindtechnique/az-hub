@@ -60,7 +60,7 @@ class ConsoleTelegram(unittest.TestCase):
         self.install_portal()
         with patch.object(ui, "protocols", return_value={}), patch.object(cm.info, "units", return_value={}):
             self.assertEqual(cm.inventory(self.root, {})[0]["portal"], "Клиентское меню")
-            text = self.menu(4, 1, 0, 0, 0)
+            text = self.menu(5, 1, 0, 0, 0)
             self.assertIn("Включить клиентское меню", text)
             self.assertNotIn("приём заявок на первый доступ", text)
             for path in (self.unit, self.env, self.base/"bot/awg_bot.py",
@@ -74,6 +74,47 @@ class ConsoleTelegram(unittest.TestCase):
                 path.chmod(0o600)
             self.unit.write_text("User=root\n")
             self.assertNotIn("portal", cm.inventory(self.root, {})[0])
+        self.run.assert_not_called()
+
+    def test_audit_card_and_server_menus_export_only_selected_scope(self):
+        import az_audit
+        import az_console_card
+        key = "a" * 20
+        with az_audit.console(self.root, "budget", key, "+20"):
+            pass
+        with az_audit.console(self.root, "speed", "b"*20, "5"):
+            pass
+        card = dict(id=key, name="demo", profiles=[], missing=0)
+        with patch("builtins.input", side_effect=["2","1","7","","0","0"]):
+            az_console_card.additional(self.root, card)
+        self.assertIn("История изменений", self.output.getvalue())
+        folder = self.root / "var/backups/az-hub-audit"
+        card_file, = folder.glob("*-client-*.csv")
+        self.assertIn("+20", card_file.read_text())
+        self.assertNotIn("Скорость", card_file.read_text())
+        with (patch.object(tg, "labels", return_value={i: str(i) for i in [42,77,99]}),
+              patch("builtins.input", side_effect=["5","1","30","","0","0"])):
+            tg.menu(self.root, self.tasks)
+        general, = folder.glob("*-audit-*.csv")
+        self.assertIn("Скорость", general.read_text())
+        self.assertIn("+20", general.read_text())
+        self.run.assert_not_called()
+
+    def test_portal_approval_offer_separate_and_additive(self):
+        import az_approval
+        import az_console_components as cm
+        self.install_portal()
+        original = az_approval.configure(self.root, "base:on")
+        with patch("builtins.input", side_effect=["1","1","3","0","0"]):
+            cm.portal(self.root)
+        self.assertTrue(cm.portal_policy(self.root)["enabled"])
+        self.assertEqual(az_approval.policy(self.root), original)
+        with patch("builtins.input", side_effect=["3","1","1","0"]):
+            cm.portal(self.root)
+        self.assertEqual(az_approval.enabled(az_approval.policy(self.root)), az_approval.LEGACY | {"base-plans"})
+        with patch("builtins.input", side_effect=["3","1","1","0"]):
+            cm.portal(self.root)
+        self.assertEqual(az_approval.missing(self.root), [])
         self.run.assert_not_called()
 
     def test_portal_shared_policy_confirm_cancel_and_stale(self):
@@ -109,7 +150,7 @@ class ConsoleTelegram(unittest.TestCase):
         for path in (self.unit, self.env, self.base/"bot/awg_bot.py"):
             content = path.read_bytes()
             path.unlink()
-            text = self.menu(5, 0, 7, 0, 0)
+            text = self.menu(4, 0, 7, 0, 0)
             for hidden in ("Telegram", "Расписание владельца", "Бот не настроен"):
                 self.assertNotIn(hidden, text)
             for shown in ("За вчера", "За прошлую неделю", "Расписание копий на VPS", "Обновление и канал"):
@@ -131,16 +172,16 @@ class ConsoleTelegram(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_inactive_bot_and_permissions(self):
-        text = self.menu(5, 0, 0)
+        text = self.menu(4, 0, 0)
         for item in ("За вчера", "За прошлую неделю", "Расписание владельца"):
             self.assertIn(item, text)
-        text = self.menu(11, 3, 1, 0, 0, 0, 0)
+        text = self.menu(6, 3, 1, 0, 0, 0, 0)
         self.assertIn("Бот остановлен", text)
         self.assertIn("Назначить суперадмином", text)
         self.assertNotIn("Вход по SSH", text)
         self.assertNotIn("Релизы main", text)
         for pos in (1, 2):
-            text = self.menu(11, pos, 1, 0, 0, 0, 0)
+            text = self.menu(6, pos, 1, 0, 0, 0, 0)
             self.assertIn("Отчёты", text)
             self.assertIn("Вход по SSH", text)
             self.assertIn("Релизы main", text)
@@ -148,12 +189,12 @@ class ConsoleTelegram(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_independent_schedules_and_notices(self):
-        self.menu(11, 3, 1, 1, 4, 17, 0, 2, 2, 1, 0, 0, 0)
+        self.menu(6, 3, 1, 1, 4, 17, 0, 2, 2, 1, 0, 0, 0)
         self.assertEqual(store.personal_threshold(self.tasks, 99), (17, True))
         self.assertFalse(store.options(self.tasks, 99)["expiry"])
         self.assertEqual(store.options(self.tasks, 42), {})
         self.assertIn("понедельникам", self.tasks.describe("personal", 99))
-        self.menu(11, 2, 3, 3, 1, 0, 0, 0)
+        self.menu(6, 2, 3, 3, 1, 0, 0, 0)
         self.assertIn("Ежедневно", self.tasks.describe("report", 77))
         self.assertIn("понедельникам", self.tasks.describe("report", 77))
         self.assertEqual(self.tasks.describe("report", 42), "Выключено")
@@ -166,7 +207,7 @@ class ConsoleTelegram(unittest.TestCase):
     def test_main_release_settings_keep_last_seen(self):
         path = store.alert_path(self.base, 77)
         store.write_json(path, dict(owner=77, enabled=True, last="v1.2.0"))
-        self.menu(11, 2, 1, len(store.CATEGORIES)+2, 0, 0, 0, 0)
+        self.menu(6, 2, 1, len(store.CATEGORIES)+2, 0, 0, 0, 0)
         self.assertEqual(store.alerts(self.base, 77), dict(owner=77, enabled=False, last="v1.2.0"))
         self.assertTrue(store.alerts(self.base, 42)["enabled"])
 
@@ -225,10 +266,10 @@ class ConsoleTelegram(unittest.TestCase):
         self.assertEqual(self.tasks.describe("report", 77), "Выключено")
 
     def test_cancel_and_failure_to_resolve_address(self):
-        text = self.menu(11, 3, 3, 0, 0, 0, 0)
+        text = self.menu(6, 3, 3, 0, 0, 0, 0)
         self.assertEqual(text.count("Назначить суперадмином"), 3)
         self.assertEqual(tg.roster(self.root)[99], "admin")
-        self.menu(11, 4, 555, 0, 0, 0)
+        self.menu(6, 4, 555, 0, 0, 0)
         self.assertNotIn(555, tg.roster(self.root))
         self.run.assert_not_called()
         with patch.object(tg.http.client, "HTTPSConnection") as factory:

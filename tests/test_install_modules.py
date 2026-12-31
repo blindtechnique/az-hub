@@ -169,7 +169,8 @@ class InstallerModules(unittest.TestCase):
             self.assertTrue(names.issubset(order[:order.index(entry)]))
             self.assertTrue(set(az_paths.CALL_MODULES).issubset(order[:order.index(entry)]))
             if entry == "az_console_card.py":
-                self.assertLess(order.index("az_console_connections.py"), order.index(entry))
+                for name in ("az_console_connections.py", "az_console_common.py"):
+                    self.assertLess(order.index(name), order.index(entry))
                 self.assertLess(order.index("az_connections.py"), order.index(entry))
             self.assertEqual(len(order), len(set(order)))
             (self.host / entry).unlink()
@@ -222,7 +223,7 @@ import az_install_manifest
             *az_paths.BASE_UPDATE_MODULES, "az_access.py", "az_bot_runtime.py", "bot_upgrade.py",
             "az_console_protocols.py", "az_approval.py", "az_audit.py",
             *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-            "az_clients.py", "az_console_connections.py", "awg_stats.py", "az_install_manifest.py", *az_paths.MTPROXYL_MODULES))
+            "az_clients.py", "az_console_common.py", "az_console_connections.py", "awg_stats.py", "az_install_manifest.py", *az_paths.MTPROXYL_MODULES))
         paths.extend(self.repo / "vless" / name for name in (
             "management.py", "management_confirm.py", "profile_delivery.py", "speed_routes.py", "xray_runtime.py"))
         for path in paths:

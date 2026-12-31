@@ -156,7 +156,15 @@ class Plan:
     def common(self):
         import az_bot_runtime
         for name in az_bot_runtime.UNITS:
-            self.unit(name, (SRC / "overlay/systemd" / name).read_bytes())
+            if name == az_bot_runtime.TRANSPORT:
+                current = SYSTEM / name
+                if exists(current):
+                    require(current.is_file() and not current.is_symlink() and
+                            az_bot_runtime.matches((SRC / "bot" / name).read_text(), current.read_text()),
+                            f"Проверьте изменённую службу {current}")
+                    self.unit(name, current.read_bytes())
+            else:
+                self.unit(name, (SRC / "overlay/systemd" / name).read_bytes())
         for path in sorted((SRC / "bot").glob("awg-*.*")):
             if path.suffix in (".service", ".timer"):
                 current = SYSTEM / path.name
@@ -185,6 +193,7 @@ class Plan:
                 self.add(events.dropin(dev), events.settings(dev))
                 self.add(speed.dropin(dev), *(speed.override(p) for p in speed.PROGRAMS))
                 self.ovpn.append(f"openvpn-server@{dev}.service")
+        self.add(speed.DISABLED, speed.OPT_OUT)
         if not speed.old_hook(speed.HOOK):
             self.add(speed.HOOK, speed.CLIENT)
         else:

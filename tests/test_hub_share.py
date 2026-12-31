@@ -18,6 +18,17 @@ def ssl(*args, data=b""):
     return subprocess.run(["openssl", *map(str, args)], input=data, check=True, capture_output=True).stdout
 
 
+def publish_vless_access(root):
+    """Simulate the worker catching up with a card after a new VLESS attachment."""
+    import manage
+    directory = root / "etc/antizapret-vless"
+    config = json.loads((directory / "state.json").read_bytes())
+    manage.project_access(config, root / hub.STORE)
+    feed = manage.build(config, [config["fake"]], None, verify=False)[manage.FEED]
+    (directory / "state.json").write_text(json.dumps(config))
+    (directory / "feed.json").write_bytes(feed)
+
+
 class Grants(unittest.TestCase):
     def put(self, path, content):
         p = self.root / path
@@ -57,6 +68,25 @@ class Grants(unittest.TestCase):
 
     def page(self,token):
         return json.loads(self.get(token)[1])
+
+    def test_reconciled_neighbour_preserves_existing_limited_grant_and_config(self):
+        import az_access
+        self.apply("access", "7")
+        self.apply("access", "mode-vpn-off")
+        token = self.issue()
+        before = self.page(token)
+        path = self.root / hub.STORE
+        groups = hub.load(path)
+        old = hub.fingerprint("awg31/vpn", "absent")
+        groups[old[:20]] = dict(refs=[old], description="", public=[],
+                                access=dict(paused=True, until=0))
+        hub.save(path, groups)
+        saved = {p: p.read_bytes() for p in (path, self.wg, self.server)}
+        result = az_access.sync(self.root, lambda *a, **k: "")
+        self.assertEqual(result["missing_cards"], [old[:20]])
+        self.assertIn("access_checked", self.call("show"))
+        self.assertEqual(self.page(token), before)
+        self.assertEqual({p: p.read_bytes() for p in saved}, saved)
 
     def test_pending_proxy_does_not_hide_vpn_summary_or_prevent_revocation(self):
         self.issue()
@@ -149,11 +179,28 @@ class Grants(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertIsNone(resolve(new))
-        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="3 1 1 1 0".split()):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect="1 1 1 1 0".split()):
             ui.card_menu(self.root, self.id)
         self.assertIn("Страница подключения", out.getvalue())
         self.assertIn("Ссылка отозвана", out.getvalue())
         self.assertFalse(self.call("show")["shared"])
+
+    def test_router_grant_cannot_be_enabled_by_stale_approval(self):
+        token = self.issue("card")
+        before = self.wg.read_bytes()
+        self.apply("router-policy", "off")
+        plan = self.call("router-policy", "on")
+        self.apply("access", "mode-az-off")
+        self.assertTrue(self.call("show")["router_disabled"])
+        state = (self.root / hub.STORE).read_bytes()
+        for digest in ("", plan["confirm"]):
+            with self.assertRaisesRegex(ValueError, "выключены"):
+                self.call("router-policy", "on", digest)
+        self.assertEqual((self.root / hub.STORE).read_bytes(), state)
+        self.apply("access", "mode-az-on")
+        self.assertFalse(self.call("show")["router_files"])
+        self.assertTrue(self.call("link")["url"].endswith(token))
+        self.assertEqual(self.wg.read_bytes(), before)
 
     def test_console_openvpn_alone_has_router_menu_and_can_cancel_without_publication(self):
         import az_console as ui
@@ -162,16 +209,18 @@ class Grants(unittest.TestCase):
         card = self.call("show")
         self.assertTrue(card["router_capable"])
         self.assertTrue(card["router_files"])
-        # Card → Apps → Router → toggle → cancel → Apps → card.
-        with patch.object(ui, "choose", side_effect=[2, 1, 1, 0, 0, 0]) as choose:
+        # Card → Connections → Apps → Router → cancel → Apps → Connections → card.
+        with patch.object(ui, "choose", side_effect=[2, 4, 1, 1, 0, 0, 0, 0]) as choose:
             ui.card_menu(self.root, self.id)
         menus = [call.args for call in choose.call_args_list]
-        self.assertEqual(menus[0][1][1], "Приложения")
-        self.assertEqual(menus[1][1], ["Роутер"])
-        self.assertEqual(menus[2][1], ["✓  Файлы для роутеров", "Сохранить"])
-        self.assertEqual(menus[3][1][0], "·  Файлы для роутеров")
-        self.assertEqual(menus[4], menus[1])
-        self.assertEqual(menus[5][0], menus[0][0])
+        self.assertEqual(menus[0][1][1], "Подключения")
+        self.assertIn("роутер", menus[1][1][3])
+        self.assertEqual(menus[2][1], ["Роутер"])
+        self.assertEqual(menus[3][1], ["✓  Файлы для роутеров", "Сохранить"])
+        self.assertEqual(menus[4][1][0], "·  Файлы для роутеров")
+        self.assertEqual(menus[5], menus[2])
+        self.assertEqual(menus[6][0], menus[1][0])
+        self.assertEqual(menus[7][0], menus[0][0])
         self.assertTrue(self.call("show")["router_files"])
         self.assertFalse(self.call("show")["shared"])
 
@@ -188,7 +237,7 @@ class Grants(unittest.TestCase):
         with (contextlib.redirect_stdout(io.StringIO()) as out,
               patch("builtins.input", side_effect="0 1 0 1 1 2 3 1 0 1 1 0".split())):
             self.assertEqual(delivery.page(self.root, self.call("show")), "")
-            self.assertIn("«Приложения» в карточке клиента", out.getvalue())
+            self.assertIn("настройки приложений в «Подключениях»", out.getvalue())
             self.assertEqual(delivery.applications(self.root, self.call("show")), "")
             self.assertIn("Права выдачи сохранены.", out.getvalue())
             self.assertEqual(delivery.page(self.root, self.call("show")), "Страница сохранена.")
@@ -240,13 +289,26 @@ class Grants(unittest.TestCase):
         self.assertNotIn("file", bundle())
         self.assertTrue(options["needs_sync"])
         self.assertFalse(options["follows_card"])
+        preview = self.call("options", "preview")
+        self.assertIn("AmneziaVPN", str(preview["summary"]))
+        self.assertIn("Скачивание файлов · нет", preview["summary"])
+        self.assertNotIn(token, str(preview))
+        self.assertNotIn("INCY", str(preview["summary"]))
+        import az_console_card
+        with (contextlib.redirect_stdout(io.StringIO()) as out,
+              patch.object(az_console_card, "telegram_enabled", return_value=False),
+              patch("builtins.input", side_effect=["2", "0", "0"])):
+            self.assertEqual(az_console_card.visible_delivery(self.root, self.call("show")), "")
+        self.assertIn("Сравнить с карточкой", out.getvalue())
+        self.assertNotIn(token, out.getvalue())
+        self.assertNotIn("file", bundle())
         # Viewing and cancelling a sync must preserve the older AmneziaVPN-only grant.
         output = perform("0")
         self.assertNotIn("Приложения AWG для этой ссылки", output)
         self.assertNotIn("Изменить подключения", output)
         self.assertIn("AmneziaVPN", output)
         self.assertNotIn("file", bundle())
-        self.assertIn("Синхронизировать с карточкой", perform("2 0 0"))
+        self.assertIn("Применить настройки клиента", perform("2 0 0"))
         self.assertNotIn("file", bundle())
         self.assertTrue(self.call("options")["sync_apps"])
         output = perform("2 1")
@@ -254,7 +316,10 @@ class Grants(unittest.TestCase):
         self.assertIn("file", bundle())
         self.assertFalse(self.call("options")["sync_apps"])
         self.assertTrue(self.call("show")["follows_card"])
-        self.assertNotIn("Синхронизировать с карточкой", perform("0"))
+        self.assertNotIn("Применить настройки клиента", perform("0"))
+        after = self.call("options", "preview")
+        self.assertIn("Скачивание файлов · .conf", after["summary"])
+        self.assertFalse(after["needs_sync"])
         self.assertEqual(conf.read_bytes(), original)
 
     def test_optional_link_limit_and_disjoint_rule_need_explicit_sync(self):
@@ -418,6 +483,25 @@ class Grants(unittest.TestCase):
             self.put("etc/antizapret-vless/feed.json",m.build(c,[c["fake"]],None,verify=False)[m.FEED].decode())
         save()
         self.call("attach",arg,plan["confirm"])
+        # A first attached VLESS now starts with AntiZapret only. Do not
+        # expose a broader feed while the local VLESS projection catches up.
+        matrix = self.call("show")["connections"]
+        row, = [r for r in matrix["rows"] if r["id"] == "vless"]
+        self.assertTrue(row["az"])
+        self.assertFalse(row["vpn"])
+        self.assertFalse(any("+" in s for s in self.call("options")["options"].values()))
+        m.project_access(c, self.root / hub.STORE)
+        save()
+        original = self.issue("card")
+        def published_modes():
+            return {entry["mode"] for entry in self.page(original)["guide"] if entry["proto"] == "vless"}
+        self.assertEqual(published_modes(), {"az"})
+        revision = self.call("show")["connections"]["revision"]
+        self.apply("access", f"matrix:{revision}:vless.vpn.on")
+        m.project_access(c, self.root / hub.STORE)
+        save()
+        self.assertEqual(published_modes(), {"az", "vpn"})
+        self.apply("unshare")
         options = self.call("options")
         items = options["options"]
         scope_ids, = options["vless_groups"]
@@ -430,13 +514,21 @@ class Grants(unittest.TestCase):
         for mode, other in (("vpn","az"),("az","vpn")):
             self.apply("access", "mode-"+mode+"-off")
             stale = self.call("options")
-            self.assertFalse(any("VLESS" in s for s in stale["visible"]))
+            self.assertEqual([s for s in stale["visible"] if "VLESS" in s],
+                             ["alex · VLESS · " + share.MODES[other]])
             self.assertFalse(any("+" in s for s in stale["options"].values()))
-            # The old broad subscription must disappear even before Xray catches up.
-            if other == "az":
-                self.assertEqual(len(self.page(token)["bundles"]),1)
-            else:
-                self.assertIsNone(self.get(token))
+            # While Xray catches up, keep the already issued narrow links only.
+            early = self.page(token)
+            self.assertEqual(len(early["bundles"]), 2 if other == "az" else 1)
+            vl, = [b for b in early["bundles"] if "choices" in b]
+            self.assertEqual({r[2] for r in vl["choices"]+vl["combined"]}, {other})
+            self.assertEqual({o["mode"] for o in early["guide"] if o["proto"] == "vless"}, {other})
+            original_vl, = [b for b in before["bundles"] if "choices" in b]
+            for field in ("combined", "choices"):
+                self.assertEqual(vl[field], [r for r in original_vl[field] if r[2] == other])
+            self.assertTrue(all(set(modes) == {other} for modes in vl["files"].values()))
+            denied = {url for r in original_vl["combined"] if r[2] != other for _, _, url in r[4]}
+            self.assertFalse(any(url in str(early) for url in denied))
             m.project_access(c,self.root/hub.STORE)
             save()
             page = self.page(token)
@@ -891,6 +983,92 @@ class Grants(unittest.TestCase):
         unchanged()
         self.assertIsNone(share.resolve(self.root,token,standalone=True))
 
+    def awg2_page(self, *, custom=False):
+        self.put("etc/az-hub/page.json", '{"enabled":true,"base":"https://example.org/connect"}')
+        self.put("etc/amnezia/amneziawg/antizapret-awg.conf", "[Peer]\n# alex\nPublicKey = "+self.pub+"\n")
+        self.put("etc/amnezia/amneziawg/services.env", "MTU=1340\nMTU3=1380\nAWG_MIMIC3_HOST=example.org\n")
+        self.put("etc/amnezia/amneziawg/obfuscation.env", "AWG_Jc=4\nAWG_Jmin=9\nAWG_Jmax=90\nAWG_I1='<r 16>'\n")
+        self.put("etc/amnezia/amneziawg/obfuscation3.env", "AWG_Jc=2\nAWG_Jmin=3\nAWG_Jmax=55\n")
+        fields = ("# awg-client-preset = testc\nJc = 0\nJmin = 16\nJmax = 120\nI1 = <r 64>\nMTU = 1280\n"
+                  if custom else "Jc = 4\nJmin = 9\nJmax = 90\nI1 = <r 16>\nMTU = 1340\n")
+        content = self.raw.replace("[Peer]", fields+"DNS = 10.29.8.1\nS3 = 16\nS4 = 20\n"
+                                   "[Peer]\nEndpoint = example.org:444\nPublicKey = "+self.pub)
+        path = self.put("opt/antizapret-awg/clients/antizapret/antizapret-alex-am.conf", content)
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        return path
+
+    def test_awg2_page_issued_file_and_app_use_same_variant(self):
+        import importlib
+        export = importlib.import_module("awg-export")
+        path = self.awg2_page()
+        original = path.read_bytes()
+        token = self.issue("card")
+        def get(key):
+            return share.resolve(self.root, key, standalone=True)
+        item, = json.loads(get(token)[1])["bundles"]
+        self.assertEqual((item["version"], item["issued"]), ("2.0", "default"))
+        self.assertEqual(set(item["variants"]), {"testa", "testb", "testc"})
+        self.assertEqual(get(item["file"])[1], original)
+        for key, link in item["variants"].items():
+            raw = get(link)[1]
+            self.assertEqual(get(link)[1], raw)
+            self.assertIn(b"# awg-client-preset = " + key.encode(), raw)
+            self.assertEqual(raw.split(b"[Peer]")[1], original.split(b"[Peer]")[1])
+            self.assertIn(original.splitlines()[1], raw)
+            self.assertIn(b"DNS = 10.29.8.1\nS3 = 16\nS4 = 20", raw)
+            self.assertIn(b"MTU = 1280", raw)
+            app = export.decode_vpn_uri(get(item["amnezia"][key])[1].decode())["containers"][0]["awg"]
+            self.assertEqual(json.loads(app["last_config"])["config"].encode(), raw)
+        ref = self.call("show")["profiles"][0]["ref"]
+        self.apply("wg-policy", ref + ":amnezia:off")
+        limited, = json.loads(get(token)[1])["bundles"]
+        self.assertNotIn("file", limited)
+        self.assertFalse(limited["qr"])
+        self.assertEqual(limited["amnezia"], item["amnezia"])
+        self.assertTrue(all(get(link) is None for link in item["variants"].values()))
+        self.apply("unshare")
+        self.assertTrue(all(get(link) is None for link in item["amnezia"].values()))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_awg2_existing_link_keeps_issued_file_without_new_variants(self):
+        path = self.awg2_page(custom=True)
+        raw = path.read_bytes()
+        token = self.issue()
+        registry = self.root / hub.STORE
+        groups = hub.load(registry)
+        item, = groups[self.id]["share"]["items"]
+        del item["variants"]["testa"]
+        hub.save(registry, groups)
+        partial = registry.read_bytes()
+        self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
+        self.assertEqual(registry.read_bytes(), partial)
+        del item["variants"]
+        hub.save(registry, groups)
+        path.write_bytes(raw + b"# changed\n")
+        self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
+        path.write_bytes(raw)
+        for empty in (False, True):
+            if empty:
+                item["variants"] = {}
+                hub.save(registry, groups)
+            saved = registry.read_bytes()
+            self.assertEqual(hub.request(self.root, "repair-quic")["repaired"], 0)
+            self.assertEqual(registry.read_bytes(), saved)
+            bundle, = json.loads(share.resolve(self.root, token, standalone=True)[1])["bundles"]
+            self.assertNotIn("issued", bundle)
+            self.assertFalse(bundle["variants"])
+            self.assertEqual(bundle["file"], item["file"])
+            self.assertEqual(share.resolve(self.root, item["file"], standalone=True)[1], raw)
+        variants = share.alternatives(self.root, {"version":"2.0"}, raw)
+        self.assertEqual(set(variants), {"default", "testa", "testb"})
+        normal = share.variant(raw, "default", variants["default"]["params"])
+        for line in (b"MTU = 1340", b"Jc = 4", b"I1 = <r 16>"):
+            self.assertIn(line, normal.splitlines())
+        self.assertNotIn(b"awg-client-preset", normal)
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertFalse(share.alternatives(self.root, {"version":"1.5"}, raw))
+        self.assertFalse(share.alternatives(self.root, {"version":"3.0"}, raw))
+
     def test_awg_presets_and_expiry(self):
         self.put("etc/amnezia/amneziawg/obfuscation3.env","AWG_RandomTrailers=on\n")
         self.put("etc/amnezia/amneziawg/antizapret-awg3.conf","[Peer]\n# alex\nPublicKey = "+self.pub+"\n")
@@ -927,6 +1105,28 @@ class Grants(unittest.TestCase):
         self.put("opt/antizapret-awg/expiry.tsv","alex\tantizapret3\t1\n")
         self.assertIsNone(self.get(token))
         self.assertIsNone(self.get(value))
+
+    def test_awg31_issued_quic_is_the_base_not_a_second_peer_or_variant(self):
+        self.put("etc/amnezia/amneziawg/obfuscation3.env",
+                 "AWG_RandomTrailers=on\nAWG_Jc=4\nAWG_Jmin=8\nAWG_Jmax=90\n")
+        self.put("etc/amnezia/amneziawg/services.env", "MTU3=1380\n")
+        server = self.put("etc/amnezia/amneziawg/antizapret-awg3.conf",
+                          "[Peer]\n# alex\nPublicKey = " + self.pub + "\n")
+        issued = self.raw.replace("[Peer]", "# awg-client-preset = testa\nMTU = 1280\nI1 = <b 0x0102>\n[Peer]")
+        path = self.put("opt/antizapret-awg/clients/antizapret3/antizapret3-alex-am.conf", issued)
+        self.id = next(c["id"] for c in self.cards() if c["id"] != self.id)
+        with patch("client_testa.new_initial", side_effect=AssertionError):
+            token = self.issue()
+            item, = self.page(token)["bundles"]
+        self.assertEqual(item["issued"], "testa")
+        self.assertEqual(set(item["variants"]), {"default", "testb", "testc"})
+        self.assertEqual(self.get(item["file"])[1], issued.encode())
+        self.assertIn(b"MTU = 1380", self.get(item["variants"]["default"])[1])
+        self.assertEqual(server.read_text().count("[Peer]"), 1)
+        self.assertEqual(path.read_text(), issued)
+        self.apply("unshare")
+        for value in (token, item["file"], *item["variants"].values()):
+            self.assertIsNone(self.get(value))
 
     def test_amnezia_matches_each_selected_file(self):
         import importlib

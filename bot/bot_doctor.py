@@ -190,7 +190,7 @@ async def diagnose(run, op, command, timeout=180, domain=""):
     return 1, "", "Не удалось получить отчёт. Проверьте права и службу диагностики."
 
 
-async def overview(c, action, *, run, show, standalone, python, vless_path):
+async def overview(c, action, *, run, show, standalone, python, vless_path, target="menu:main"):
     deep = action == "doctor:deep"
     if action == "doctor:selftest":
         await show(c, "🩺 Проверяю выдаваемые конфиги…", kb([back()]))
@@ -212,7 +212,7 @@ async def overview(c, action, *, run, show, standalone, python, vless_path):
         rows.append([("📄 Проверить конфиги клиентов", "doctor:selftest")])
     if available("vless", vless_path):
         rows.append([("Проверить Fake IP VLESS", "vl:probe:report")])
-    rows.append(back())
+    rows.append(back(target))
     return await show(c, *doctor_report(c.message.chat.id, body, rows))
 
 

@@ -29,11 +29,13 @@ PREFIX = ".layer-"
 LOCK = Path("/run/antizapret-awg.lock")
 
 
-def report(phase, target):
+def report(phase, target, *, speed_ok=True):
     # Bot reporting is optional. A messaging failure must never roll back a healthy server.
     path = os.environ.get("AWG_UPDATE_RESULT")
     if path:
         data = dict(phase=phase, backup=str(target), time=int(time.time()))
+        if not speed_ok:
+            data["step"] = "speed"
         try:
             archive.atomic(Path(path), json.dumps(data).encode())
         except OSError:
@@ -572,9 +574,11 @@ def update(repo, folder):
         except (Exception, KeyboardInterrupt) as exc:
             recover(stage, target, entries, before, services, exc, protected)
     finish(committed=True)
+    import az_ovpn_speed
+    speed_ok = az_ovpn_speed.after_update(DEST)
     import az_bot_envs
     az_bot_envs.collect(DEST, UNIT)
-    report("ok", target)
+    report("ok", target, speed_ok=speed_ok)
     print(f"Обновление и проверка прошли успешно. Резервная копия — {target}")
 
 

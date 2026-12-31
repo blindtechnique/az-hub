@@ -115,33 +115,44 @@ def backup_info(kind, rc, out, store):
     return path, checksum[1] if checksum else ""
 
 
+def legacy_command(legacy, path):
+    return [legacy, "restore", str(path), "--preserve-profiles"]
+
+
 def plan_command(kind, path, bundle, legacy):
     if kind == "stock":
         cmd = bundle("stock-backup", "check", path)
     elif kind == "hub":
         cmd = bundle("hub-backup", "restore", path, "--plan")
     else:
-        cmd = [legacy, "restore", str(path), "--telegram", "--plan"]
+        cmd = [*legacy_command(legacy, path), "--plan"]
     return cmd
 
 
 def plan_text(kind, rc, out, err):
     if rc:
         reason = "Проверьте подпись, совместимость и состав копии. Для переноса используйте инструкцию."
-        if kind == "stock":
+        if kind == "stock" and "Архив изменит ключи, профили WG" in err:
+            reason = ("После создания копии изменились ключи, профили WG или сертификаты OpenVPN. "
+                      "Используйте копию с текущими правами доступа.")
+        elif kind == "stock":
             reason = ("Принимаются только штатные копии, выданные этим сервером через AZ-Hub. "
                       "Проверьте также, что в /root нет старого backup*.tar.gz и каталогов распаковки.")
+        elif "Архив изменит ключи, настройки или выданные конфигурации AWG" in err or "Откат изменит клиентов AWG" in err:
+            reason = "Ключи, файлы или сроки AWG отличаются от действующих. Выберите более свежую копию."
+        elif "Изменилась защита VLESS" in err:
+            reason = "Параметры защиты VLESS изменились. Выберите копию с действующими ключами."
         raise RecoveryNotice(LABEL[kind] + " не прошёл проверку. " + reason)
     if kind == "stock":
-        return ("AntiZapret заменит штатные ключи и настройки, выполнит скрипты из копии и перезагрузит VPS. "
-                "Позднее отозванные ключи могут снова заработать. Текущая база будет сохранена перед заменой. "
+        return ("Профили WG, ключи и список отозванных сертификатов OpenVPN совпадают. Перед записью проверим их снова. "
+                "AntiZapret сохранит текущую базу, восстановит настройки, выполнит скрипты из копии и перезагрузит VPS. "
                 "Проверьте доступ к консоли хостера.")
     plan = (err + "\n" + out).strip()
     if "Подтвердите список через SSH" in plan or "Уйдут или изменятся" in plan:
         raise RecoveryNotice("Изменятся клиенты или сроки AWG. Проверьте план и подтвердите замену через SSH.")
     if len(plan) > 1600:
         raise RecoveryNotice("План слишком длинный для проверки в чате. Проверьте его целиком через SSH с --plan.")
-    warning = ("Прежний формат может заменить настройки OpenVPN и перезапустить службы.\n"
+    warning = ("Будут сохранены профили, сроки, статистика и настройки OpenVPN. Возможен перезапуск AWG.\n"
                if kind == "awg" else "")
     return LABEL[kind] + "\n" + warning + plan
 
@@ -166,5 +177,5 @@ def stock_command(bundle, digest, lock, *, role=None):
            *hub_update.job_properties("restore"),
            "--setenv=AWG_CLIENT_SH_LOCK="+lock,
            *(["--setenv=AZ_HUB_JOB_ROLE="+role] if role is not None else []),
-           *bundle("stock-backup","restore",digest)]
+           *bundle("stock-backup","restore-safe",digest)]
     return cmd

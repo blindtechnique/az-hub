@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from contextlib import ExitStack
 import fcntl
+import os
 from pathlib import Path
 import re
 import secrets
@@ -226,7 +227,8 @@ def change(db: sqlite3.Connection, row: sqlite3.Row, roles: Payload, actor: int,
     return dict(id=ticket, notify=sorted(notify), version=version+1)
 
 
-def dispatch(root: Path, db: sqlite3.Connection, actor: int, roles: Payload, op: str, value: list) -> Payload:
+def dispatch(root: Path, db: sqlite3.Connection, actor: int, roles: Payload, op: str, value: list,
+             event: az_audit.Event | None = None) -> Payload:
     bot, key, arg = value
     staff = op in STAFF
     portal_row = db.execute("SELECT epoch FROM portal WHERE bot=? AND enabled=1", (bot,)).fetchone()
@@ -247,10 +249,13 @@ def dispatch(root: Path, db: sqlite3.Connection, actor: int, roles: Payload, op:
     require(row["client"] == bound(row, groups))
     if op in READS:
         return detail(db, row, roles, actor, staff, page)
+    if event is not None:
+        event.bind(row["card"])
     return change(db, row, roles, actor, op, arg, now)
 
 
-def respond(root: Path, actor: int, op: str, value: list, roster: Callable[[Path], Payload]) -> Payload:
+def respond(root: Path, actor: int, op: str, value: list, roster: Callable[[Path], Payload],
+            *, console: bool = False) -> Payload:
     validate(op, value)
     bot = value[0]
     # Hold the common role/registry locks and BEGIN IMMEDIATE through the last
@@ -261,13 +266,18 @@ def respond(root: Path, actor: int, op: str, value: list, roster: Callable[[Path
         stack.enter_context(portal.registry_locks(root, write=False, wait=op in READS))
         roles = roster(root)
         require(portal.identity(root, bot) == roles["owner"])
+        if console:
+            require(op in STAFF and actor == roles["owner"])
+            require(root != Path("/") or os.geteuid() == 0)
+        event = None
         if op in STAFF:
             require(actor in roles["admins"])
             if op not in READS:
                 # Finalize the audit only after the permission recheck and SQLite commit.
-                stack.enter_context(az_audit.action(root, actor, "help-"+op, value[1]))
+                event = stack.enter_context(az_audit.console(root, "help-"+op) if console else
+                                            az_audit.action(root, actor, "help-"+op))
         db = stack.enter_context(portal.database(root))
-        result = dispatch(root, db, actor, roles, op, value)
+        result = dispatch(root, db, actor, roles, op, value, event)
         require(roster(root) == roles and portal.identity(root, bot) == roles["owner"])
         if op in READS:
             result["stamp"] = hub.fingerprint(bot, actor, op, value[1], roles["generation"], result)

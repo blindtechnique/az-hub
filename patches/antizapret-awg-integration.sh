@@ -189,18 +189,30 @@ install_awg3() {
     fi
     export DEBIAN_FRONTEND=noninteractive GOFLAGS=-buildvcs=false
     apt-get install -y -qq build-essential git make curl ca-certificates >/dev/null
+    # Standalone builds use the caller's private staging directory. Never
+    # replace a panel's Go installation, shell profile or source checkout.
+    local private_go=""
+    if [[ ${PREPARE_GO31:-0} == 1 && ${AWG_PRIVATE_BUILD:-0} == 1 ]]; then
+        local stage_dir
+        stage_dir="$(dirname -- "${AWG_STAGE_ENGINE:?}")"
+        private_go="$(mktemp -d "$stage_dir/build.XXXXXXXX")"
+        local SRC="$private_go"
+        export HOME="$private_go" GOPATH="$private_go/gopath" GOCACHE="$private_go/cache"
+        export GOMODCACHE="$private_go/gopath/pkg/mod" GOENV=off GOWORK=off
+        unset GOROOT
+    fi
     # A systemd system service can start without HOME or Go cache paths.
     export HOME="${HOME:-/root}"
     export GOPATH="${GOPATH:-$HOME/go}" GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
     export GOMODCACHE="${GOMODCACHE:-${GOPATH%%:*}/pkg/mod}"
-    install_go3
+    install_go3 "$private_go"
     export PATH="$PATH:/usr/local/go/bin"
     mkdir -p "$SRC"
     if [ ! -d "$SRC/amneziawg-go/.git" ]; then
         git clone -q https://github.com/amnezia-vpn/amneziawg-go.git "$SRC/amneziawg-go"
     fi
     cd "$SRC/amneziawg-go"; git fetch -q --all --tags; git checkout -q "$AWG_GO_REF"
-    log "Сборка amneziawg-go $AWG_GO_REF (userspace-датапас для 3.0)…"
+    log "Сборка amneziawg-go $AWG_GO_REF…"
     make >/dev/null
     if [[ "$AWG_GO_REF" == v* ]] && ! "$SRC/amneziawg-go/amneziawg-go" --version |
         awk -v ref="$AWG_GO_REF" 'NR==1 {ok=($2==ref)} END {exit !ok}'; then
@@ -273,6 +285,12 @@ for rel in json.load(sys.stdin):
     mkdir -p "$SRC"; cd "$SRC"
     curl -fsSLO "https://go.dev/dl/$tgz"
     echo "$sha  $tgz" | sha256sum -c - >/dev/null || { err "контрольная сумма Go не сошлась"; exit 1; }
+    if [[ -n ${1:-} ]]; then
+        tar -C "$1" -xzf "$tgz" || return 1
+        export PATH="$1/go/bin:$PATH"
+        "$1/go/bin/go" version >/dev/null || return 1
+        return 0
+    fi
     rm -rf /usr/local/go && tar -C /usr/local -xzf "$tgz" && rm -f "$tgz"
     ln -sf /usr/local/go/bin/go /usr/local/bin/go
     echo 'export PATH=$PATH:/usr/local/go/bin' > /etc/profile.d/go.sh
@@ -285,7 +303,11 @@ OVERLAY_MODULES=(
     "$OVERLAY/bin/az_mtproxyl.py" "$OVERLAY/bin/az_mt_telemt.py" "$OVERLAY/bin/az_mt_store.py"
     "$OVERLAY/bin/az_mt_delivery.py" "$OVERLAY/bin/az_mt_users.py" "$OVERLAY/bin/az_mt_policy.py"
     "$OVERLAY/bin/az_mt_docker.py" "$OVERLAY/bin/az_mt_selfmask.py" "$OVERLAY/bin/az_mt_status.py"
-    "$OVERLAY/bin/az_calls_assets.py" "$OVERLAY/bin/az_calls_linux.py" "$OVERLAY/bin/az_calls.py"
+    "$OVERLAY/bin/az_release.py" "$OVERLAY/bin/az_calls_assets.py" "$OVERLAY/bin/az_calls_delivery.py"
+    "$OVERLAY/bin/az_calls_linux.py" "$OVERLAY/bin/az_calls.py"
+    "$OVERLAY/bin/az_diagnosis_route.py" "$OVERLAY/bin/az_diagnosis.py" "$OVERLAY/bin/az_diagnosis_ip.py"
+    "$OVERLAY/bin/az_diagnosis_repair.py" "$OVERLAY/bin/az_console_doctor.py"
+    "$OVERLAY/bin/az_access_units.py" "$OVERLAY/bin/az_access_network.py" "$OVERLAY/bin/az_share_files.py" "$OVERLAY/bin/az_share_policy.py"
     "$OVERLAY/bin/az_registry_store.py" "$OVERLAY/bin/az_registry_inventory.py" "$OVERLAY/bin/az_connections.py" "$OVERLAY/bin/az_guide.py" "$OVERLAY/bin/az_registry_cards.py"
     "$OVERLAY/bin/az_registry_devices.py" "$OVERLAY/bin/az_registry_delete.py" "$OVERLAY/bin/az_registry_traffic.py" "$OVERLAY/bin/az_registry_page.py"
     "$OVERLAY/bin/az_templates.py" "$OVERLAY/bin/az_template_issue.py" "$OVERLAY/bin/az_template_menu.py"
@@ -317,7 +339,7 @@ deploy_overlay() {
        "$OVERLAY/bin/awg-knot-view.sh" "$OVERLAY/bin/az_setup_runner.py" "$OVERLAY/bin/az_base_update.py" \
        "$OVERLAY/bin/az_list_guard.py" "$OVERLAY/bin/az_dns_guard.py" "$OVERLAY/bin/az_warp.py" \
        "${OVERLAY_MODULES[@]}" \
-       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_connections.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_paths.py" "$OVERLAY/bin/az_state_readers.py" "$OVERLAY/bin/az_identity.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" "$OVERLAY/bin/az_incy.py" "$OVERLAY/bin/az_router.py" \
+       "$OVERLAY/bin/client_endpoints.py" "$OVERLAY/bin/bot_upgrade.py" "$OVERLAY/bin/az_bot_runtime.py" "$OVERLAY/bin/az_bot_envs.py" "$OVERLAY/bin/awg_rollback.py" "$OVERLAY/bin/awg_archive.py" "$OVERLAY/bin/awg_state.py" "$OVERLAY/bin/awg_stats.py" "$OVERLAY/bin/az_geo.py" "$OVERLAY/bin/az_audit.py" "$OVERLAY/bin/az_approval.py" "$OVERLAY/bin/az_schedule.py" "$OVERLAY/bin/az_reports.py" "$OVERLAY/bin/az_ovpn_events.py" "$OVERLAY/bin/az_console.py" "$OVERLAY/bin/az_console_info.py" "$OVERLAY/bin/az_console_common.py" "$OVERLAY/bin/az_console_card.py" "$OVERLAY/bin/az_console_connections.py" "$OVERLAY/bin/az_console_delivery.py" "$OVERLAY/bin/az_console_files.py" "$OVERLAY/bin/az_console_components.py" "$OVERLAY/bin/az_console_protocols.py" "$OVERLAY/bin/az_job_limits.py" "$OVERLAY/bin/az_access.py" "$OVERLAY/bin/az_quota.py" "$OVERLAY/bin/az_speed.py" "$OVERLAY/bin/az_queues.py" "$OVERLAY/bin/az_ovpn_speed.py" "$OVERLAY/bin/az_vless_speed.py" "$OVERLAY/bin/az_paths.py" "$OVERLAY/bin/az_state_readers.py" "$OVERLAY/bin/az_identity.py" "$OVERLAY/bin/az_clients.py" "$OVERLAY/bin/az_share.py" "$OVERLAY/bin/az_incy.py" "$OVERLAY/bin/az_router.py" \
        "$OVERLAY/bin/awg3-datapath.sh" "$OVERLAY/bin/awg3-uapi.py" \
        "$OVERLAY/obfuscation/awg3_obfuscate.py" \
        "$OVERLAY/bin/awg-doctor.sh" "$OVERLAY/bin/az_kmod.py" "$OVERLAY/bin/awg-selftest.py" \
@@ -370,18 +392,20 @@ PYBOOT
         log "hook самовосстановления добавлен в custom-up.sh"
     fi
     systemctl daemon-reload
-    # Only the local checkout or the packaged revision identifies the installed code.
-    local branch rev
-    branch="${AWG_REPO_BRANCH:-}"
-    if [ -z "$branch" ] && [ -e "$OVERLAY/../.git" ]; then
-        branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --checkout-channel)"
+    if [ "$UPDATE" != 1 ] || [ "${AWG_DEFER_REVISION:-0}" != 1 ]; then
+        # Only the local checkout or the packaged revision identifies the installed code.
+        local branch rev
+        branch="${AWG_REPO_BRANCH:-}"
+        if [ -z "$branch" ] && [ -e "$OVERLAY/../.git" ]; then
+            branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --checkout-channel)"
+        fi
+        if [ -z "$branch" ]; then
+            branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --archive-channel)"
+        fi
+        echo "${branch:-alpha}" > "$DEST/.layer-branch"
+        rev="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --revision)"
+        printf '%s\n' "$rev" > "$DEST/.layer-rev"
     fi
-    if [ -z "$branch" ]; then
-        branch="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --archive-channel)"
-    fi
-    echo "${branch:-alpha}" > "$DEST/.layer-branch"
-    rev="$(python3 -IB "$OVERLAY/bin/component_bundle.py" --revision)"
-    printf '%s\n' "$rev" > "$DEST/.layer-rev"
     systemctl enable awg-reintegrate.service 2>/dev/null || true
 }
 
@@ -852,6 +876,7 @@ main() {
                     python3 "$SIGPATCH" --install-dkms || return 1
                 fi
                 modprobe amneziawg ;;
+            only31) install_awg_tools_only ;;
             31) command -v awg >/dev/null || apt-get install -y amneziawg-tools || install_awg ;;
             *) return 2 ;;
         esac

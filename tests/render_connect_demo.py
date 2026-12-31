@@ -33,9 +33,22 @@ def vless_catalogue():
 
 
 fixture = r"""
+ function demoChoice(){
+  const raw=new URLSearchParams(location.hash.slice(1)).get('azhub')||''
+  if(['manual','router','proxy'].includes(raw))return '#azhub='+raw
+  const [os,mode,net,proto,label]=raw.split('.')
+  const slot=allBundles.findIndex(b=>proto==='awg31'?b.version==='3.1':!b.format)
+  const b=allBundles[slot]
+  if(!b||!systems.includes(os))return ''
+  const app=proto==='awg31'&&label==='INCY'?'unified':label==='AmneziaWG'?'awg':Object.keys(appNames).find(k=>appNames[k]===label)
+  const methods=legacyMethods(b,b.format,b.format?[]:appChoices(b),os).filter(m=>m.app===app&&m.mode===mode)
+  const pick=methods.find(o=>o.scope===mode)||methods[0]
+  return pick?'#azhub='+[os,mode,net,slot,proto,app,pick.kind||'_',pick.scope].join('.'):''
+ }
  const demoKeys=new Map()
  const page=(()=>{
  const input=new URLSearchParams(location.hash.slice(1))
+ input.delete('azhub')
  const num=(key,lo,hi,d)=>{const raw=input.get(key),v=Number(raw);return raw&&Number.isFinite(v)&&v>=lo&&v<=hi?v:d}
  const vpn=input.get('vpn')!=='0',az=input.get('az')!=='0'
  const base='https://demo.invalid/az-hub/'
@@ -87,12 +100,14 @@ fixture = r"""
        incyGranted:grants.has('incy')}
      bundles.push(bundle)
      if(!grants.has('awg')&&!grants.has('amnezia')){
+       bundle.version=version
        bundle.incyOnly=true
        continue
      }
      if(grants.has('awg'))Object.assign(bundle,{routerWG:version,keenetic:ticket(10+i),routers:{openwrt:ticket(20+i)},file:prefix+'.conf'})
      else bundle.qr=false
-     if(version==='3.1'){
+     if(version==='3.1'||version==='2.0'){
+       bundle.version=version
        bundle.issued='default'
        bundle.variants={testa:prefix+'-quic.conf',testb:prefix+'-dns.conf',testc:prefix+'-random.conf'}
      }
@@ -121,7 +136,8 @@ fixture = r"""
    delete bundle.routers
  }
  const incy=versions.length&&grants.has('incy')
- return {title:'AZ Hub',client:'Anna',support:base+'support',bundles,
+ return {title:'AZ Hub',client:'Anna',support:input.get('support')==='0'?null:base+'support',bundles,
+  description:(input.get('note')||'').slice(0,400),
   incy:incy?ticket(90):null,incyVless:incy&&vless&&apps.has('happ'),
   mtproxy:input.size&&input.get('mt')!=='1'?null:{name:'Anna',only:!bundles.length,link:'https://t.me/proxy?server=demo.invalid&port=4443&secret='+'0'.repeat(32)},
   account:{limit:Math.floor(num('quota',0,2**23-1,100)*1024**3),used:Math.floor(num('used',0,38,38)*1024**3),
@@ -145,7 +161,7 @@ fixture = r"""
  const fetch=async url=>({ok:true,text:async()=>demoKeys.get(url)||'AZ Hub · DEMO · '+el('bundle').value+' · '+el('variant').value})
 """
 banner = """<aside class="sample"><div><a href="index.html">← AZ Hub</a>
-<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.7.1</b></div>
+<a href="demo.html">Бот</a><a href="console.html">Консоль</a><b>Демо · 1.8.0</b></div>
 <span id="sampleScope"></span> Ссылки, ключи и QR учебные. Файлы и приложения не открываются.</aside>
 <div id="demoNotice" role="status" hidden></div>
 <main>"""
@@ -160,7 +176,7 @@ css = """
 html = (src / "connect.html").read_text(encoding="utf-8")
 html = html.replace(' nonce="@NONCE@"', '').replace('<title>Подключение VPN</title>',
     '''<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: 'self'; base-uri 'none'; form-action 'none'">
-<link rel="icon" href="assets/az-hub.svg"><title>AZ Hub · Демо страницы подключения</title>''')
+<link rel="icon" href="assets/az-hub.svg"><title>AZ Hub 1.8.0 · Демо страницы подключения</title>''')
 html = html.replace('</style>',css+'</style>').replace('<main>',banner)
 # Relative file URLs must never point to a real Pages path or to a reader's local filesystem.
 html = html.replace("location.href", "'https://demo.invalid/az-hub/'")
@@ -173,6 +189,7 @@ assert 'Демо · Прокси для Telegram' in html and "proxy.show('https
 html = html.replace('/*@QR@*/',(src / "lean-qr.js").read_text(encoding="utf-8"))
 html = html.replace(' const page=/*@PAGE@*/null',fixture).replace('az-page-', 'az-demo-')
 html = html.replace('/*@CATALOGUE@*/', vless_catalogue())
+html = html.replace("const hash=location.hash||''", "const hash=demoChoice()")
 assert "https://demo.invalid/" in html and "demo-az" not in html and "demo-vpn" not in html
 assert '/*@' not in html and 'return {title:' in html
 if __name__ == "__main__":

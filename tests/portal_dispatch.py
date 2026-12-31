@@ -71,8 +71,11 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
                                    expires=2000000000, limit_bytes=8000, exhausted=False)],
                     disabled=["vpn"], page=False, until=0, paused=False)
         summary, _ = client_portal._card(data, "card", 0)
-        for expected in ("частично", "8 из 11", "осталось", "Сегодня", "Сроки указаны у протоколов"):
+        for expected in ("частично", "8 из 11", "Осталось", "Сроки указаны у протоколов"):
             self.assertIn(expected, summary)
+        usage, _ = client_portal._card(data, "usage", 0)
+        self.assertIn("Сегодня", usage)
+        self.assertIn("осталось", usage)
         protocols, _ = client_portal._card(data, "profiles", 0)
         self.assertIn("✅ VLESS · AntiZapret", protocols)
         self.assertIn("Полный VPN · режим выключен", protocols)
@@ -85,6 +88,28 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[-2][0][1], "mine:devices:" + data["handle"] + ":0")
         with self.assertRaises(ValueError):
             client_hwid.listing(devices, data["handle"], 2)
+
+    def test_personal_actions_follow_state(self):
+        data = dict(handle="e"*20, guide=[{}], page=True, devices=[], device_limit=1)
+        def buttons_for(hold=""):
+            return dict(r for row in client_portal._home_buttons(data, hold) for r in row)
+        self.assertIn("🚀 Подключиться", buttons_for())
+        for hold, kind in (("общий срок истёк", "term"), ("квота исчерпана", "budget"), ("ручная пауза", "access")):
+            data["paused"] = kind == "access"
+            data["requests"] = []
+            actions = buttons_for(hold)
+            self.assertNotIn("🚀 Подключиться", actions)
+            self.assertTrue(next(iter(actions.values())).endswith(":" + kind))
+            data["requests"] = [kind]
+            self.assertIn("⏳ Посмотреть заявку", buttons_for(hold))
+        data.update(devices=["phone"], paused=False, requests=[])
+        self.assertIn("📱 Управление устройствами", buttons_for())
+        data.update(devices=[], guide=[], page=False, mtproxy="b"*20)
+        self.assertEqual(next(iter(buttons_for())), "✈️ Прокси для Telegram")
+        self.assertNotIn("🚀 Подключиться", buttons_for())
+        data.update(page=True, page_proxy=True, mtproxy="")
+        self.assertIn("mine:proxy:" + data["handle"], buttons_for().values())
+        self.assertNotIn("🔗 Страница подключения", buttons_for())
 
     def test_assistant_choices_are_scoped_revocable_and_do_not_mix_modes(self):
         key = "e"*20
@@ -102,20 +127,33 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             return text, keys
 
         modes = screen(prefix + ":0")[1]
-        self.assertIn("Полный VPN", modes)
-        self.assertNotIn("Полный VPN", screen(prefix + ":1")[1])
-        self.assertEqual(screen(prefix + ":0:vpn:w")[1]["📥 Скачать конфиг"], f"mine:file:{key}:"+"1"*20)
+        self.assertIn("Весь интернет", modes)
+        direct, actions = screen(modes["Весь интернет"])
+        self.assertIn("v2rayNG", direct)
+        self.assertNotIn("Wi-Fi", direct)
+        self.assertEqual(actions["⬅️ Назад"], prefix + ":0")
+        problem = screen(actions["🛠 Не работает"])[1]
+        self.assertNotIn("Wi-Fi", screen(problem["Не открывается приложение"])[0])
+        self.assertNotIn("Весь интернет", screen(prefix + ":1")[1])
+        self.assertEqual(screen(prefix + ":0:vpn:w")[1]["📥 Скачать файл настройки"], f"mine:file:{key}:"+"1"*20)
         self.assertRaises(ValueError, screen, prefix + ":1:vpn:w")
         wifi, buttons = screen(prefix + ":0:az:w")
         self.assertIn("AmneziaVPN", wifi)
         mobile = prefix + ":0:az:m"
         self.assertIn("Happ", screen(mobile)[0])
-        alternative, keys = screen(buttons["Попробовать другой вариант"])
+        alternative, keys = screen(buttons["Другой способ"])
         self.assertIn("Happ", alternative)
         self.assertNotIn("VPN ·", alternative)
         save = keys["Получилось · запомнить"]
         self.assertIn("Забыть выбор", screen(save)[1])
         self.assertIn("Ранее получилось", screen(prefix + ":0:az:w")[0])
+        problem = screen(keys["🛠 Не работает"])[1]
+        issue, choices = screen(problem["Не открывается приложение"])
+        self.assertIn("Wi-Fi · Happ · VLESS · AntiZapret", issue)
+        self.assertNotIn("https:", issue)
+        self.assertNotIn(key, issue)
+        self.assertIn("💬 Задать вопрос с этими данными", choices)
+        self.assertIn("AmneziaVPN", screen(choices["Другой способ"])[0])
         self.assertNotIn("Ранее получилось", screen(mobile)[0])
         self.assertNotIn("Ранее получилось", screen(prefix + ":0:az:w", 82)[0])
         self.assertNotIn("Ранее получилось", screen(prefix + ":1:az:w")[0])
@@ -123,10 +161,14 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         screen(save)
         data["stamp"] = "changed"
         self.assertRaises(ValueError, screen, save)
+        self.assertIn("Ранее получилось", screen(prefix + ":0:az:w")[0])
+        data["guide"].pop(1)
+        self.assertNotIn("Ранее получилось", screen(prefix + ":0:az:w")[0])
+        data["guide"].append(az_guide.offer("vless", "az", "happ", slot=1))
         data["budget"] = dict(exhausted=True)
         txt, denied = screen(mobile)
         self.assertIn("квота исчерпана", txt)
-        self.assertIn("💬 Написать администратору", denied)
+        self.assertIn("💬 Поддержка", denied)
         self.assertNotIn("🔗 Страница подключения", denied)
         data["budget"]["slowed"] = True
         self.assertIn("Happ", screen(mobile)[0])
@@ -254,8 +296,9 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertIn("👥 Клиенты", buttons(home))
             self.assertNotIn("📨 Заявки", buttons(home))
             self.assertEqual([b.text for b in home.reply_markup.inline_keyboard[0]], ["👥 Клиенты"])
-            self.assertEqual("🔄 Обновление" in buttons(home), uid != 43)
-            self.assertEqual("♻️ Восстановить" in buttons(home), uid != 43)
+            service = await feed(uid, callback=buttons(home)["🖥 Обслуживание"])
+            self.assertEqual("🔄 Обновления" in buttons(service), uid != 43)
+            self.assertEqual("♻️ Восстановить из копии" in buttons(service), uid != 43)
             components = await feed(uid, callback=buttons(home)["🧩 Компоненты"])
             self.assertEqual("👤 Клиентское меню" in buttons(components), uid == 42)
         self.assertIsNone(await feed(43, callback="admins:portal"))
@@ -267,7 +310,9 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         components = await feed(42, callback="component:list")
         settings = await feed(42, callback=buttons(components)["👤 Клиентское меню"])
         self.assertEqual(buttons(settings)["⬅️ Назад"], "component:list")
-        self.assertNotIn("💬 Telegram", buttons(await feed(43, callback="hub:card:" + cards["anna"])))
+        card = await feed(43, callback="hub:card:" + cards["anna"])
+        issue = await feed(43, callback=buttons(card)["🔗 Выдать доступ"])
+        self.assertNotIn("💬 Личный кабинет Telegram", buttons(issue))
         self.assertEqual([cmd.command for cmd in await client_portal.startup_commands(bot, 42)], ["start", "keyboard"])
         enabled = await feed(42, callback=buttons(settings)["Включить"])
         self.assertIn("Выключить", buttons(enabled))
@@ -291,7 +336,8 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls.count((43, "tg-rq-list")), calls_before)
         await feed(42, callback=buttons(off)["Включить"])
         card = await feed(43, callback="hub:card:" + cards["anna"])
-        manage = await feed(43, callback=buttons(card)["💬 Telegram"])
+        issue = await feed(43, callback=buttons(card)["🔗 Выдать доступ"])
+        manage = await feed(43, callback=buttons(issue)["💬 Личный кабинет Telegram"])
         invite = await feed(43, callback=buttons(manage)["Создать приглашение"])
         start = "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1]
         previous = len(calls)
@@ -308,7 +354,10 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("71", claimed.text)
         notice = next(m for m in reversed(sent) if m.chat_id == 43)
         self.assertNotIn("anna", (await feed(72, start)).text)
-        self.assertNotIn("anna", (await feed(71)).text)
+        self.assertIn("🔄 Проверить статус", buttons(claimed))
+        waiting = await feed(71, callback=buttons(claimed)["🔄 Проверить статус"])
+        self.assertNotIn("anna", waiting.text)
+        self.assertIn("ещё не подтвердил", waiting.text)
         check = await feed(43, callback=buttons(notice)["Проверить привязку"])
         self.assertIn("<code>71</code>", check.text)
         linked = await feed(43, callback=buttons(check)["Привязать без выдачи"])
@@ -318,15 +367,18 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([[k.text for k in row] for row in keyboards[71].keyboard],
                          [["👤 Мой доступ", "💬 Поддержка"]])
         self.assertTrue(menu.protect_content)
-        self.assertEqual(list(buttons(menu)), ["anna", quick_keyboard.SHOW])
-        open_card = buttons(menu)["anna"]
-        mine = await feed(71, callback=open_card)
+        self.assertIn(quick_keyboard.SHOW, buttons(menu))
+        self.assertNotIn("anna", buttons(menu))
+        open_card = buttons(menu)["🔄 Обновить"]
+        mine = menu
         self.assertIn("anna", mine.text)
         self.assertNotIn("boris", mine.text)
         self.assertNotIn("🔗 Страница подключения", buttons(mine))
-        for button in ("🔌 Протоколы", "📱 Устройства"):
+        for button in ("📊 Расход", "📱 Устройства", "⚙️ Подробнее"):
             sub = await feed(71, callback=buttons(mine)[button])
             self.assertEqual(buttons(sub)["⬅️ Назад"], open_card)
+        profiles = await feed(71, callback=buttons(sub)["🔌 Протоколы"])
+        self.assertEqual(buttons(profiles)["⬅️ Назад"], buttons(mine)["⚙️ Подробнее"])
         self.assertNotIn("anna", (await feed(72, callback=open_card)).text)
         self.assertNotIn("anna", (await feed(43, "/my")).text)
         self.assertIn("👥 Клиенты", buttons(await feed(43)))
@@ -343,7 +395,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             await client_portal._reply_to(bot, 71, "should never leave", proof=("card", handle, view["stamp"]))
         self.assertFalse(any("should never leave" in getattr(method, "text", "") for method in sent))
         self.assertNotIn("anna", (await feed(71, callback=open_card)).text)
-        self.assertIn("Отвязать аккаунт", buttons(linked))
+        self.assertIn("Отвязать аккаунт Telegram", buttons(linked))
         self.assertEqual(app.ADMINS, {42, 43, 44})
         self.assertEqual(env.read_bytes(), original)
 
@@ -358,13 +410,14 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         invite = await click(43, await feed(43, callback="hub:tg:" + key), "Создать приглашение")
         await feed(77, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
         await click(43, await feed(43, callback="hub:tg:" + key), "Привязать без выдачи")
-        card = await click(77, await feed(77), "boris")
-        inbox = await click(77, card, "📝 Заявки")
+        card = await feed(77)
+        inbox = await click(77, card, "📝 Мои заявки")
         choices = await click(77, inbox, "Продлить срок")
         preview = await click(77, choices, "Продлить на 30 дней")
         self.assertEqual(buttons(preview)["⬅️ Назад"], buttons(inbox)["Продлить срок"])
         pending = await click(77, preview, "Отправить заявку")
         self.assertIn("Ожидает решения", pending.text)
+        self.assertIn("⏳ Посмотреть заявку", buttons(await feed(77, "/my")))
         for admin in (42, 43, 44):
             notice = next(m for m in reversed(sent) if m.chat_id == admin)
             self.assertIn("boris", notice.text)
@@ -454,17 +507,48 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Закрыть выдачу в /my", buttons(allowed), allowed.text)
             self.assertIn("Выполнена", next(m for m in reversed(sent) if m.chat_id == 78).text)
             mine = await feed(78, "/my")
-            self.assertTrue(next(iter(buttons(mine))).startswith("client-"))
-            mine = await click(78, mine, next(iter(buttons(mine))))
-            self.assertNotIn("🔗 Страница подключения", buttons(mine))
+            self.assertIn("client-", mine.text)
+            connect = await click(78, mine, "🚀 Подключиться")
+            self.assertNotIn("🔗 Страница подключения", buttons(connect))
+            self.assertIn("📥 Скачать файлы настройки", buttons(await click(78, connect, "⚙️ Все способы подключения")))
             page = await click(44, allowed, "🔗 Страница подключения")
             self.assertEqual(buttons(page)["⬅️ Назад"], buttons(allowed)["Закрыть выдачу в /my"].split(":ask-unfollow:")[0])
-            preview = await click(44, page, "Создать страницу")
-            self.assertEqual(buttons(preview)["⬅️ Назад"], buttons(allowed)["🔗 Страница подключения"])
+            # The old dual-mode feed has a usable AZ entry. Only that entry may
+            # be offered for the new AZ-only card, even before projection.
+            origin = buttons(allowed)["🔗 Страница подключения"]
+            card_key = origin.split(":")[2]
+            limited = await click(44, page, "Создать страницу")
+            self.assertEqual(buttons(limited)["⬅️ Назад"], origin)
+            self.assertIn("Подтвердить в течение 2 минут", buttons(limited))
+            self.assertIn("AntiZapret", limited.text)
+            self.assertNotIn("Полный VPN", limited.text)
+            self.assertFalse(hub.request(root, "show", card_key)["shared"])
+
+            # A VPN-only feed has no overlap with this card. Keep the refusal
+            # and the return path, then let the worker publish the actual grant.
+            import manage
+            directory = root / "etc/antizapret-vless"
+            stale = json.loads((directory / "state.json").read_bytes())
+            user, = stale["users"].values()
+            user["hub_access"] = dict(until=0, paused=False, disabled_modes=["az"])
+            feed_bytes = manage.build(stale, [stale["fake"]], None, verify=False)[manage.FEED]
+            page = await click(44, limited, "⬅️ Назад")
+            (directory / "feed.json").write_bytes(feed_bytes)
+            self.assertNotIn("Создать страницу", buttons(await feed(44, callback=origin)))
+            blocked = await click(44, page, "Создать страницу")
+            self.assertEqual(buttons(blocked)["⬅️ Назад"], origin)
+            self.assertNotIn("Подтвердить в течение 2 минут", buttons(blocked))
+            self.assertFalse(hub.request(root, "show", card_key)["shared"])
+            test_hub_share.publish_vless_access(root)
+            refreshed = await click(44, blocked, "⬅️ Назад")
+            preview = await click(44, refreshed, "Создать страницу")
+            self.assertEqual(buttons(preview)["⬅️ Назад"], origin)
+            self.assertIn("AntiZapret", preview.text)
+            self.assertNotIn("Полный VPN", preview.text)
             with patch.object(app.client_sharing.Sharing, "deliver"):
                 await click(44, preview, "Подтвердить в течение 2 минут")
             mine = await click(78, mine, "🔄 Обновить")
-            self.assertIn("🔗 Страница подключения", buttons(mine))
+            self.assertIn("🔗 Страница подключения", buttons(await click(78, mine, "🚀 Подключиться")))
         for uid in (79, 80):
             intake = await click(uid, await feed(uid), "📝 Заявка на доступ")
             new = await click(uid, intake, "Запросить доступ")
@@ -517,7 +601,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         with patch.object(client_portal, "time", clock), \
                 patch.object(az_mt_delivery, "shared", return_value="b" * 16) as share, \
                 patch.object(az_mt_delivery, "deliver", return_value=dict(link=link)):
-            mine = await click(77, await feed(77, "/my"), "boris")
+            mine = await feed(77, "/my")
             button = buttons(mine)[label]
             self.assertNotIn(link, str(mine))
             self.assertNotIn("🔗 Страница подключения", buttons(mine))
@@ -562,30 +646,38 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Закрыть выдачу в /my", buttons(allowed))
         self.assertNotIn("📥 Файлы в /my", buttons(allowed))
         menu = await feed(43, "/my")
-        self.assertEqual(list(buttons(menu)), ["alex", quick_keyboard.HIDE])
+        self.assertIn("alex", menu.text)
+        self.assertIn(quick_keyboard.HIDE, buttons(menu))
         home = await feed(43)
         self.assertIn("👥 Клиенты", buttons(home))
         self.assertIn("📨 Заявки", buttons(home))
-        self.assertNotIn("🔄 Обновление", buttons(home))
-        self.assertNotIn("♻️ Восстановить", buttons(home))
+        service = await click(43, home, "🖥 Обслуживание")
+        self.assertNotIn("🔄 Обновления", buttons(service))
+        self.assertNotIn("♻️ Восстановить из копии", buttons(service))
         self.assertNotIn("👤 Клиентское меню", buttons(await click(43, home, "🧩 Компоненты")))
-        mine = await feed(43, callback=buttons(menu)["alex"])
-        self.assertIn("📝 Заявки", buttons(mine))
+        mine = menu
+        self.assertIn("📝 Мои заявки", buttons(mine))
         self.assertNotIn("📨 Заявки", buttons(mine))
         self.assertTrue(all(cb.startswith("mine:") for cb in buttons(mine).values()))
-        self.assertIn("📥 Скачать конфиги", buttons(mine))
-        get_page = buttons(mine)["🔗 Страница подключения"]
-        guide_button = buttons(mine)["🧭 Помочь подключиться"]
+        self.assertNotIn("📥 Скачать файлы настройки", buttons(mine))
+        guide_button = buttons(mine)["🚀 Подключиться"]
         self.assertEqual((await feed(72, callback=guide_button)).text, client_portal.UNAVAILABLE)
         clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 4, time=time.time)
         self.enterContext(patch.object(client_portal, "time", clock))
-        platforms = await feed(43, callback=guide_button)
-        network = await click(43, platforms, "Android")
-        recommendation = await click(43, network, "Wi-Fi")
+        connect = await feed(43, callback=guide_button)
+        get_page = buttons(connect)["🔗 Страница подключения"]
+        platforms = await click(43, connect, "📱 Телефон или планшет")
+        recommendation = await click(43, platforms, "Android")
+        self.assertNotIn("Wi-Fi", buttons(recommendation))
         self.assertIn("WireGuard", recommendation.text)
         self.assertNotIn(token, str(recommendation))
-        self.assertEqual(buttons(recommendation)["🔗 Страница подключения"], get_page)
-        self.assertEqual(buttons(await click(43, recommendation, "⬅️ Назад")), buttons(network))
+        directed = buttons(recommendation)["🔗 Открыть на странице"]
+        handoff = await feed(43, callback=directed)
+        self.assertIn(token + "#azhub=Android.az.n.", handoff.text)
+        self.assertTrue(handoff.protect_content and handoff.link_preview_options.is_disabled)
+        self.assertNotIn(token, (await feed(72, callback=directed)).text)
+        clock.monotonic = lambda: time.monotonic() + 8
+        self.assertEqual(buttons(await click(43, recommendation, "⬅️ Назад")), buttons(platforms))
         stale = buttons(recommendation)["Получилось · запомнить"]
         link = await feed(43, callback=get_page)
         self.assertTrue(link.protect_content and link.link_preview_options.is_disabled)
@@ -595,13 +687,13 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         hidden = await click(42, close, "Подтвердить закрытие")
         refused = await feed(43, callback=stale)
         self.assertNotIn("🔗 Страница подключения", buttons(refused))
-        self.assertNotIn("📥 Скачать конфиг", buttons(refused))
+        self.assertNotIn("📥 Скачать файл настройки", buttons(refused))
         self.assertNotIn(token, (await feed(43, callback=get_page)).text)
-        # A separate visit after the client's 3-second rate limit window.
-        clock.monotonic = lambda: time.monotonic() + 8
+        self.assertNotIn(token, (await feed(43, callback=directed)).text)
+        clock.monotonic = lambda: time.monotonic() + 12
         mine = await click(43, mine, "🔄 Обновить")
         self.assertNotIn("🔗 Страница подключения", buttons(mine))
-        self.assertNotIn("📥 Скачать конфиги", buttons(mine))
+        self.assertNotIn("🚀 Подключиться", buttons(mine))
         # A stale invitation approval cannot re-enable delivery.
         self.assertNotIn("Закрыть выдачу в /my", buttons(await click(42, preview, "Привязать и выдать доступ")))
         draft = await click(42, hidden, "Доступ по карточке")
@@ -611,8 +703,11 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Закрыть выдачу в /my", buttons(saved))
         self.assertNotIn("Закрыть выдачу в /my", buttons(await click(42, draft, "Подтвердить выдачу")))
         mine = await click(43, mine, "🔄 Обновить")
-        self.assertIn("🔗 Страница подключения", buttons(mine))
-        files = await click(43, mine, "📥 Скачать конфиги")
+        connect = await click(43, mine, "🚀 Подключиться")
+        self.assertIn("🔗 Страница подключения", buttons(connect))
+        ways = await click(43, connect, "⚙️ Все способы подключения")
+        files = await click(43, ways, "📥 Скачать файлы настройки")
+        self.assertEqual(buttons(files)["⬅️ Назад"], buttons(connect)["⚙️ Все способы подключения"])
         download = next(cb for cb in buttons(files).values() if cb.startswith("mine:file:"))
         self.assertEqual((await feed(72, callback=download)).text, client_portal.UNAVAILABLE)
         document = await feed(43, callback=download)
@@ -622,9 +717,9 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         clear = await click(42, saved, "Закрыть выдачу в /my")
         await click(42, clear, "Подтвердить закрытие")
         self.assertEqual((await feed(43, callback=download)).text, client_portal.UNAVAILABLE)
-        self.assertNotIn("📥 Скачать конфиги", buttons(await click(43, mine, "🔄 Обновить")))
+        self.assertNotIn("🚀 Подключиться", buttons(await click(43, mine, "🔄 Обновить")))
         current = await feed(42, callback="hub:tg:" + fixture.id)
-        confirm = await feed(42, callback=buttons(current)["Отвязать аккаунт"])
+        confirm = await feed(42, callback=buttons(current)["Отвязать аккаунт Telegram"])
         await feed(42, callback=buttons(confirm)["Подтвердить отвязку"])
         self.assertNotIn("alex", (await feed(43, "/my")).text)
         self.assertIn("👥 Клиенты", buttons(await feed(43)))
@@ -638,9 +733,9 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         await feed(81, "/start " + re.search(r"start=(tg_[\w-]{32})", invite.text)[1])
         await click(42, await feed(42, callback="hub:tg:" + fixture.id), "Привязать без выдачи")
         with patch.object(az_console, "protocols", return_value={"vless": "VLESS"}):
-            mine = await click(81, await feed(81, "/my"), "alex")
-            choices = await click(81, mine, "📝 Заявки")
-            proposal = await click(81, choices, "Добавить протокол")
+            mine = await feed(81, "/my")
+            choices = await click(81, mine, "📝 Мои заявки")
+            proposal = await click(81, choices, "Запросить другой способ подключения")
             await click(81, proposal, "Отправить заявку")
             notice = next(m for m in reversed(sent) if m.chat_id == 43)
             item = await click(43, notice, "Открыть заявку")
@@ -654,12 +749,18 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             self.assertIn("VLESS · AntiZapret", draft.text)
             self.assertIn("WireGuard", draft.text)
             self.assertIn("синхронизац", draft.text)
-            self.assertNotIn("📥 Скачать конфиги", buttons(await click(81, mine, "🔄 Обновить")))
+            self.assertNotIn("🚀 Подключиться", buttons(await click(81, mine, "🔄 Обновить")))
             result = await click(43, draft, "Подтвердить выдачу")
             self.assertIn("синхронизируйте", result.text)
             mine = await click(81, mine, "🔄 Обновить")
             self.assertNotIn("🔗 Страница подключения", buttons(mine))
-            files = await click(81, mine, "📥 Скачать конфиги")
+            # New visit after the administrator has confirmed the grant.
+            clock.monotonic = lambda: time.monotonic() + 16
+            connect = await click(81, mine, "🚀 Подключиться")
+            self.assertNotIn("🔗 Страница подключения", buttons(connect))
+            ways = await click(81, connect, "⚙️ Все способы подключения")
+            self.assertNotIn("🔗 Выбрать приложение и протокол", buttons(ways))
+            files = await click(81, ways, "📥 Скачать файлы настройки")
             download = next(cb for title, cb in buttons(files).items() if "VLESS · AntiZapret" in title)
             doc = await feed(81, callback=download)
             self.assertEqual(doc.chat_id, 81)
@@ -686,12 +787,12 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
 
         # A device is selectable only inside its current binding. The administrative callback
         # namespace stays inaccessible even to a user who has the personal reset button.
-        clock.monotonic = lambda: time.monotonic() + 16
+        clock.monotonic = lambda: time.monotonic() + 20
         phone = test_client_hwid.add_device(root, fixture.id, "Phone <1>")
         devices = await click(81, mine, "📱 Устройства")
         detail = await click(81, devices, "📱 Phone <1>")
         self.assertIn("Phone &lt;1&gt;", detail.text)
-        self.assertNotIn("Сбросить HWID", buttons(detail))
+        self.assertNotIn("Сбросить привязку устройства", buttons(detail))
         self.assertNotIn(phone, str(buttons(detail)))
         self.assertEqual((await click(72, devices, "📱 Phone <1>")).text, client_portal.UNAVAILABLE)
         admin = await feed(43, callback="hub:tg:" + fixture.id)
@@ -699,20 +800,20 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await click(81, consent, "Разрешить сброс HWID"))
         await click(43, consent, "Разрешить сброс HWID")
         detail = await click(81, devices, "📱 Phone <1>")
-        check = await click(81, detail, "Сбросить HWID")
+        check = await click(81, detail, "Сбросить привязку устройства")
         self.assertIn("24 часа", check.text)
         with patch.object(hub, "device_command", side_effect=test_client_hwid.command) as writes:
             cancelled = await click(81, check, "Отмена")
-            check = await click(81, cancelled, "Сбросить HWID")
+            check = await click(81, cancelled, "Сбросить привязку устройства")
             self.assertEqual((await click(72, check, "Подтвердить сброс")).text, client_portal.UNAVAILABLE)
             writes.assert_not_called()
             applied = await click(81, check, "Подтвердить сброс")
             self.assertIn("Привязка HWID сброшена", applied.text)
             self.assertIn("Следующий сброс", applied.text)
-            self.assertNotIn("Сбросить HWID", buttons(applied))
+            self.assertNotIn("Сбросить привязку устройства", buttons(applied))
             await click(81, check, "Подтвердить сброс")
             writes.assert_called_once()
-            clock.monotonic = lambda: time.monotonic() + 20
+            clock.monotonic = lambda: time.monotonic() + 24
             loss = await click(81, applied, "Сообщить о потере устройства")
             self.assertIn("все ключи", loss.text)
             await click(81, loss, "Отправить заявку")

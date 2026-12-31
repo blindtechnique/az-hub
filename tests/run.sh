@@ -74,6 +74,7 @@ run "GitHub Actions и Dependabot" "$PY" tests/test_workflows.py
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
 run "AZ Hub: очистка окружений бота" "$PY" tests/test_bot_envs.py
+run "AZ Hub: подпись выпусков и SBOM" "$PY" tests/test_signed_release.py
 run "AZ Hub: установка изолированного бота" "$PY" tests/test_bot_installation.py
 run "AZ Hub: код служб доступен только для чтения" "$PY" tests/test_service_code.py
 run "AZ Hub: перенос данных и откат" "$PY" tests/test_state_layout.py
@@ -88,6 +89,8 @@ run "Мастер установки AZ Hub и проверка перед пр�
 run "Модули установщика и совместимость CLI" "$PY" tests/test_install_modules.py
 run "Установка AWG: модульный патч и возобновление" "$PY" tests/test_integration_split.py
 run "Модули Доктора и совместимость CLI" "$PY" tests/test_doctor_modules.py
+run "Доктор · маршруты, причины и откат исправлений" "$PY" tests/test_doctor_guided.py
+run "Страница подключения · ссылка поддержки в боте и CLI" "$PY" tests/test_page_support.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "INCY и общие подписки" "$PY" tests/test_incy.py
 run "Ключи AmneziaVPN и ссылки INCY" "$PY" tests/test_amnezia_export.py

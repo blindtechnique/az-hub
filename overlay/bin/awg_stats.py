@@ -305,7 +305,7 @@ def poll(dump_override: dict = None, *, fast=False, activity=None, staging=None)
         for iface, binary, origin in IFACES:
             text = (dump_override[iface] if dump_override and iface in dump_override
                     else dump_iface(iface, binary))
-            if staging is not None and not text and os.path.exists(os.path.join("/sys/class/net", iface)):
+            if (fast or staging is not None) and not text and os.path.exists(os.path.join("/sys/class/net", iface)):
                 raise ValueError("Не удалось сверить текущие счётчики " + iface)
             if activity is not None and text:
                 activity.setdefault("wg", 0)

@@ -183,8 +183,9 @@ class Console(unittest.TestCase):
             with (self.subTest(row=row["source"]), patch.object(hub, "request", return_value=card),
                   patch.object(ui, "choose", return_value=0) as choose,
                   patch.object(delivery, "policy", return_value="") as edit):
-                files.profile(self.root, card, row, "example", "")
-                self.assertNotIn("Приложения на странице подключения", choose.call_args.args[1])
+                for current, delivery_only, editable in ((card, False, False), (legacy, True, False), (legacy, False, True)):
+                    files.profile(self.root, current, row, "example", "", delivery_only=delivery_only)
+                    self.assertEqual("Приложения на странице подключения" in choose.call_args.args[1], editable)
                 edit.assert_not_called()
 
     def test_empty_published_page_can_revoke_but_not_offer_unavailable_links(self):
@@ -289,7 +290,7 @@ class Console(unittest.TestCase):
                 self.assertEqual(delivery.page(self.root, current), "")
                 actions = ["Ссылка и QR", "Изменить подключения", "Отозвать ссылку"]
                 if has_editor:
-                    self.assertIn("карточке клиента → «Приложения»", choose.call_args.args[2])
+                    self.assertIn("настройках приложений в «Подключениях»", choose.call_args.args[2])
                 else:
                     actions.extend(["Приложения", "Добавить AWG в подписку INCY"])
                 self.assertEqual(choose.call_args.args[1], actions)
@@ -435,7 +436,7 @@ class Console(unittest.TestCase):
             token = hub.request(self.root, "describe", self.key, note)["confirm"]
             hub.request(self.root, "describe", self.key, note, token)
         def visibility(label, approve):
-            choices = iter(["Дополнительно", "Описание", label, "Подтвердить" if approve else None, None, None, None])
+            choices = iter(["Управление клиентом", "Описание", label, "Подтвердить" if approve else None, None, None, None])
             def select(title, options, hint="", *args, **kwargs):
                 pick = next(choices)
                 if pick == label:
@@ -592,12 +593,12 @@ class Console(unittest.TestCase):
                 delivery.applications(lab.root, card)
                 self.assertNotIn("Обновить права ссылки", choose.call_args_list[0].args[1])
                 self.assertEqual(choose.call_args_list[0].args[1][-1], "Роутер")
-                self.assertIn("Рекомендуемые · AmneziaVPN", choose.call_args_list[1].args[1])
-                self.assertIn("·  INCY", choose.call_args_list[2].args[1])
+                self.assertIn("Рекомендуемые · AmneziaVPN и INCY", choose.call_args_list[1].args[1])
+                self.assertIn("✓  INCY", choose.call_args_list[2].args[1])
                 self.assertIn("Скачивание .conf и QR запрещено", choose.call_args_list[3].args[2])
                 self.assertEqual(choose.call_args_list[3].args[1], ["Подтвердить"])
                 self.assertEqual(lab.call("wg-policy", ref),
-                                 dict(before, apps=["amnezia"], conf=False) if accepted else before)
+                                 dict(before, apps=["amnezia", "incy"], conf=False) if accepted else before)
                 self.assertEqual(lab.call("link")["url"].rsplit("/", 1)[-1], token)
                 self.assertEqual(path.read_bytes(), config)
 
@@ -625,7 +626,7 @@ class Console(unittest.TestCase):
                 self.assertIn("·  Скачивание .conf и QR", choose.call_args_list[1].args[1])
                 preview = choose.call_args_list[2].args[2]
                 self.assertIn("После изменения · AmneziaVPN", preview)
-                self.assertIn("Синхронизировать с карточкой", preview)
+                self.assertIn("Применить настройки клиента", preview)
                 self.assertIn("Подписка INCY содержит ключ", preview)
                 self.assertEqual(lab.call("wg-policy", ref),
                                  dict(before, apps=["amnezia", "incy"]) if accepted else before)
@@ -658,7 +659,7 @@ class Console(unittest.TestCase):
               patch.object(delivery, "apply", return_value=None) as save):
             self.assertEqual(delivery.applications(self.root, card), "")
             self.assertEqual(choose.call_args.args[1][-2:], ["Добавить AWG в подписку INCY", "Обновить права ссылки"])
-            self.assertEqual(choose.call_args.args[3], "К карточке")
+            self.assertEqual(choose.call_args.args[3], "К подключениям")
             request.assert_called_with(self.root, "share", card["id"], "a,v:incy")
             self.assertEqual(save.call_args.args[2:4], ("share-keep", "a,v:incy"))
             self.assertIn("Ключи и адрес страницы останутся прежними.", save.call_args.args[5])
@@ -691,7 +692,7 @@ class Console(unittest.TestCase):
                 self.assertEqual(picker.args[3], "К приложениям")
                 self.assertIn("✓  INCY", draft.args[1])
                 self.assertEqual(first.args[0], last.args[0])
-                self.assertEqual(last.args[3], "К карточке")
+                self.assertEqual(last.args[3], "К подключениям")
                 self.assertEqual(last.kwargs["default"], 1 if accepted else 2)
                 self.assertEqual("Права выдачи сохранены." in last.args[2], accepted)
                 self.assertEqual(save.call_args.args[3], "one:amnezia,incy:off:v2")
@@ -709,7 +710,7 @@ class Console(unittest.TestCase):
             self.assertEqual(delivery.applications(self.root, card), "")
             first, last = choose.call_args_list
             self.assertEqual(first.args[0], last.args[0])
-            self.assertEqual(last.args[3], "К карточке")
+            self.assertEqual(last.args[3], "К подключениям")
             self.assertNotIn("Добавить AWG в подписку INCY", last.args[1])
             self.assertIn("AWG добавлен в подписку INCY", last.args[2])
             self.assertEqual(last.kwargs["default"], 0)
@@ -970,17 +971,17 @@ class Console(unittest.TestCase):
         old = self.v.read_bytes()
         with patch("builtins.input", side_effect=["2", "0", "0"]):
             ui.policy(self.root, self.card(), "access")
-        self.assertEqual(sys.stdout.getvalue().count("Приостановить"), 2)
+        self.assertEqual(sys.stdout.getvalue().count("Убрать общий срок"), 2)
         self.assertNotIn("access", self.card())
-        with patch("builtins.input", side_effect=["2","1","6","1","1","1","6","1"]):
+        with patch("builtins.input", side_effect=["2","1","1","1","1","1"]):
             ui.policy(self.root, self.card(), "access")
             end = self.card()["access"]["until"]
-            ui.policy(self.root, self.card(), "access")
+            ui.edit(self.root, self.card(), "access", "pause")
             self.assertTrue(self.card()["access"]["paused"])
             ui.policy(self.root, self.card(), "access")
             self.assertEqual(self.card()["access"]["until"], end + 7 * 86400)
             self.assertTrue(self.card()["access"]["paused"])
-            ui.policy(self.root, self.card(), "access")
+            ui.edit(self.root, self.card(), "access", "resume")
             self.assertFalse(self.card()["access"]["paused"])
         with patch("builtins.input", side_effect=["4","12,5","1","5","0.5","1","6","1"]):
             ui.policy(self.root, self.card(), "budget")
@@ -1033,29 +1034,112 @@ class Console(unittest.TestCase):
         self.assertEqual(after.args, before.args)
         self.assertEqual(after.kwargs["default"], 3)
 
+    def test_reports_keep_top_five_from_local_stats_without_writing(self):
+        with contextlib.closing(sqlite3.connect(self.base / "stats.db")) as db, db:
+            for i in range(7):
+                db.execute("INSERT INTO peers(pubkey,name) VALUES (?,?)", (str(i), f"office{i}"))
+                db.execute("INSERT INTO totals(pubkey,rx_life) VALUES (?,?)", (str(i), (i + 1) * 1024))
+        before = (self.base / "stats.db").read_bytes()
+        with patch.object(ui, "choose", return_value=0) as menu:
+            ui.reports(self.tasks, self.base, self.root)
+        header, _, hint = menu.call_args.args
+        self.assertEqual(header, "Отчёты")
+        self.assertIn("Топ-5 по трафику", hint)
+        for pos, index in enumerate(range(6, 1, -1), 1):
+            self.assertIn(f"{pos}. office{index}", hint)
+        self.assertNotIn("office1", hint)
+        self.assertEqual((self.base / "stats.db").read_bytes(), before)
+
+    def test_card_live_refresh_keeps_description_and_does_not_change_selection(self):
+        import az_console_card
+        card = self.card()
+        card.update(description="для семьи " + "x" * 140 + " конец", public=False)
+        ref = card["profiles"][0]["ref"]
+        card["traffic"] = {ref: dict(online=True, down=1024, up=0,
+                                    recent=[dict(ip="192.0.2.9", seen=1, location="ISP · Город")])}
+        def pick(title, rows, hint, back, *, default, refresh_hint):
+            self.assertEqual(rows[0], "Выдать доступ")
+            self.assertIn("1 КБ", hint)
+            card["traffic"][ref]["down"] = 4096
+            next_hint = refresh_hint()
+            self.assertIn("4 КБ", next_hint)
+            for label in ("конец", "Только для администратора", "192.0.2.9", "ISP · Город"):
+                self.assertIn(label, next_hint)
+            return 0
+        with (patch.object(hub, "request", return_value=card) as request,
+              patch.object(ui, "choose", side_effect=pick)):
+            az_console_card.show(self.root, self.key)
+        self.assertEqual([c.args[1] for c in request.call_args_list], ["show", "show"])
+
+    def test_live_hint_keeps_arrow_navigation_and_leaves_pipes_alone(self):
+        import tty
+        with (patch.object(ui, "terminal", return_value=True),
+              patch.object(ui.sys, "stdin") as stream, patch.object(tty, "setcbreak"),
+              patch.object(termios, "tcgetattr"), patch.object(termios, "tcsetattr"),
+              patch.object(ui, "keypress", side_effect=["down", "enter"]),
+              patch.object(ui.select, "select", side_effect=[([1], [], []), ([], [], []), ([1], [], [])]),
+              patch.object(ui, "recent_activity", return_value="обновлено") as refresh):
+            stream.fileno.return_value = 1
+            self.assertEqual(ui.choose("Карточка", ["первый", "второй"], refresh_hint=refresh), 2)
+            refresh.assert_called_once_with()
+        with (patch.object(ui, "terminal", return_value=False), patch("builtins.input", return_value="1"),
+              patch.object(ui, "recent_activity") as refresh):
+            self.assertEqual(ui.choose("Карточка", ["назад"], refresh_hint=refresh), 1)
+            refresh.assert_not_called()
+
+    def test_online_checkbox_intersects_search_and_keeps_page_on_return(self):
+        clients = [dict(id=str(n), name=f"office{n:02}", online=n < 12) for n in range(20)]
+        clients.extend([dict(id="guest", name="guest", online=True), dict(id="old", name="officeXX", online=None)])
+        sequence = iter(["[ ] Только онлайн", "Поиск", "Следующая страница", "● office11", "[x] Только онлайн", None])
+        def pick(title, rows, hint, **kwargs):
+            action = next(sequence)
+            self.assertEqual(kwargs["toggles"], (len(rows),))
+            if "[x] Только онлайн" in rows:
+                self.assertNotIn("officeXX", str(rows))
+            if action == "[x] Только онлайн":
+                self.assertIn("стр. 2", title)
+                self.assertIn("office", hint)
+                self.assertEqual(kwargs["default"], 2)
+                self.assertNotIn("guest", str(rows))
+            if action is None:
+                self.assertIn("стр. 1", title)
+                self.assertIn("office", hint)
+                self.assertIn("[ ] Только онлайн", rows)
+                return 0
+            return next(i for i, row in enumerate(rows, 1) if row.startswith(action))
+        with (patch.object(hub, "request", return_value=dict(clients=clients, issues=[])) as request,
+              patch("builtins.input", return_value="office"), patch.object(ui, "choose", side_effect=pick),
+              patch.object(ui, "card_menu", return_value="") as card):
+            ui.clients(self.root)
+        card.assert_called_once_with(self.root, "11")
+        self.assertTrue(all(c.args[1] == "list" and c.kwargs["list_presence"] for c in request.call_args_list))
+
     def test_new_client_and_search(self):
         binary = self.root / "usr/local/bin/az-vless"
         binary.parent.mkdir(parents=True)
         binary.touch(mode=0o755)
         self.assertEqual(list(ui.protocols(self.root)), ["vless"])
         def add(cmd, **kwargs):
-            self.assertEqual(cmd, [binary, "add", "new", "--days", "0"])
+            self.assertEqual(cmd, [binary, "add", "new", "--days", "0", "--initial-mode", "az"])
             record = json.loads(self.v.read_text())
             record["users"]["new"] = dict(az="c", vpn="d", expires=0)
             self.v.write_text(json.dumps(record))
-        with patch("builtins.input", side_effect=["2","new","1","3","1"]), patch.object(ui.subprocess, "run", add):
+        with patch("builtins.input", side_effect=["new","7","1","3","1"]), patch.object(ui.subprocess, "run", add):
             key = ui.create(self.root)
         card = hub.request(self.root, "show", key)
         self.assertTrue(card["temporary"])
+        row, = card["connections"]["rows"]
+        self.assertTrue(row["az"])
+        self.assertFalse(row["vpn"])
         self.assertEqual(card["delete_at"],card["access"]["until"]+3*86400)
-        with patch("builtins.input", side_effect=["3","NEW","1","9","1","1","secret","1","0","0","0","0"]):
+        with patch("builtins.input", side_effect=["3","NEW","1","7","1","1","secret","1","0","0","0","0"]):
             ui.clients(self.root)
         self.assertEqual(hub.request(self.root, "show", key)["description"], "secret")
         self.assertFalse(hub.request(self.root, "show", key)["public"])
         self.assertNotIn("secret", self.v.read_text())
-        with patch("builtins.input", side_effect=["1","NEW"]), self.assertRaises(ValueError):
+        with patch("builtins.input", side_effect=["NEW"]), self.assertRaises(ValueError):
             ui.create(self.root)
-        with patch("builtins.input", side_effect=["1","--help"]), self.assertRaises(ValueError):
+        with patch("builtins.input", side_effect=["--help"]), self.assertRaises(ValueError):
             ui.create(self.root)
 
     def test_dashboard_counts_people_and_ignores_stale_credentials(self):
@@ -1143,7 +1227,7 @@ class Console(unittest.TestCase):
         (self.root / "etc/hostname").write_text("lab\x1b[2J")
         units = {"VLESS":[("az-vless.service","active")]}
         with patch.object(ui.info,"units",return_value=units), patch.object(ui.subprocess,"run") as run, \
-                patch("builtins.input",side_effect=["2","1","2","1","0","0","0","4","0","6","0","0"]):
+                patch("builtins.input",side_effect=["7","1","1","2","1","0","0","0","3","0","0","5","0","0"]):
             ui.console(self.tasks, self.root)
             run.assert_not_called()
         text = sys.stdout.getvalue()
@@ -1192,7 +1276,7 @@ class Console(unittest.TestCase):
               patch.object(cm.proxy, "status", side_effect=states) as status,
               patch.object(cm.proxy, "plan") as plan, patch.object(cm.proxy, "adopt") as adopt,
               patch.object(ui.subprocess, "run") as run,
-              patch("builtins.input", side_effect=["4", "1", "1", "0", "0", "0"])):
+              patch("builtins.input", side_effect=["5", "1", "1", "0", "0", "0"])):
             self.assertNotIn("mtproxyl", cm.inventory(self.root, {})[0])
             present.return_value = True
             self.assertEqual(cm.inventory(self.root, {})[0]["mtproxyl"], "MTProxyL")
@@ -1469,20 +1553,20 @@ class Console(unittest.TestCase):
     def test_card_navigation_and_both_modes(self):
         old = self.v.read_bytes()
         # Profiles, statistics, then cancel the full-VPN preview and abandon the draft.
-        with patch("builtins.input", side_effect="4 1 0 0 7 1 0 0 1 2 3 0 0 0".split()):
+        with patch("builtins.input", side_effect="7 2 1 0 0 0 5 1 0 0 2 2 3 0 0 0".split()):
             ui.card_menu(self.root, self.key)
         self.assertNotIn("access",self.card())
         self.assertNotIn("connection_rules", self.card())
         self.assertIn("К карточке",sys.stdout.getvalue())
         self.assertNotIn("Режимы доступа", sys.stdout.getvalue())
         self.assertIn("Отключить VLESS · Полный VPN", sys.stdout.getvalue())
-        with patch("builtins.input", side_effect="1 2 3 1 0 0".split()):
+        with patch("builtins.input", side_effect="2 2 3 1 0 0".split()):
             ui.card_menu(self.root, self.key)
         self.assertEqual(self.card()["profiles"][0]["disabled_modes"], ["vpn"])
         self.assertIn("× VLESS", sys.stdout.getvalue())
         self.assertIn("ещё не подтверждено",sys.stdout.getvalue())
         self.assertIn("частично",ui.access(hub.request(self.root,"list")["clients"][0])[0])
-        with patch("builtins.input", side_effect="1 2 3 1 0 0".split()):
+        with patch("builtins.input", side_effect="2 2 3 1 0 0".split()):
             ui.card_menu(self.root, self.key)
         self.assertNotIn("access",self.card())
         self.assertNotIn("connection_rules", self.card())
@@ -1508,7 +1592,7 @@ class Console(unittest.TestCase):
         self.assertEqual([r["id"] for r in matrix["rows"]], ["wg", "vless"])
         self.assertIsNone(matrix["rows"][0]["vpn"])
         # Disable the AZ column, re-enable VLESS AZ, disable VLESS VPN. WG VPN doesn't exist.
-        with patch("builtins.input", side_effect="1 5 3 4 6 1 0 0".split()), \
+        with patch("builtins.input", side_effect="2 5 3 4 6 1 0 0".split()), \
                 patch.object(hub, "request", wraps=hub.request) as calls:
             ui.card_menu(self.root, self.key)
         mutations = [c.args for c in calls.call_args_list if c.args[1] == "access"]
@@ -1520,7 +1604,7 @@ class Console(unittest.TestCase):
                          {"wg/antizapret": ["az"], "vless": ["vpn"]})
         self.assertIn("Проверить изменения · 2", sys.stdout.getvalue())
         self.assertIn("Открытые соединения VLESS", sys.stdout.getvalue())
-        with patch("builtins.input", side_effect="4 1 0 2 0 0 0".split()):
+        with patch("builtins.input", side_effect="7 2 1 0 2 0 0 0 0".split()):
             ui.card_menu(self.root, self.key)
         self.assertIn("Пауза · WireGuard", sys.stdout.getvalue())
         self.assertIn("AntiZapret · выключен", sys.stdout.getvalue())
@@ -1577,11 +1661,11 @@ class Console(unittest.TestCase):
         card = self.card()
         self.assertFalse(card["profiles"])
         self.assertTrue(card["devices"])
-        with patch("builtins.input", side_effect="1 0 2 1 0 0 0".split()):
+        with patch("builtins.input", side_effect="1 1 0 0 0".split()):
             ui.card_menu(self.root, self.key)
         text = sys.stdout.getvalue()
-        self.assertIn("Профили и файлы · 0", text)
-        self.assertIn("Нет доступных профилей", text)
+        self.assertNotIn("Профили и ключи · 0", text)
+        self.assertNotIn("Нет доступных профилей", text)
         self.assertIn("К устройствам", text)
         self.assertNotIn("Подключения", text)
         self.assertNotIn("Режимы доступа", text)
@@ -1591,12 +1675,12 @@ class Console(unittest.TestCase):
         import az_console_card as cards
         import az_console_connections as connections
         card = self.card()
-        with (patch.object(ui, "choose", side_effect=[3, 0, 4, 0]) as menu,
+        with (patch.object(ui, "choose", side_effect=[3, 0]) as menu,
               patch.object(connections, "add_profile", return_value="") as add):
             connections.edit(self.root, card)
             self.assertIn("Добавить протокол", menu.call_args_list[0].args[1])
-            self.assertNotIn("Добавить протокол", menu.call_args_list[1].args[1])
-            self.assertEqual(menu.call_args_list[1].args[3], "К подключениям")
+            self.assertNotIn("Профили и ключи", menu.call_args_list[0].args[1])
+            self.assertEqual(menu.call_args_list[1].args[3], "К карточке")
             add.assert_called_once()
             self.assertEqual(add.call_args.args[1]["id"], self.key)
         old = {key: value for key, value in card.items() if key != "connections"}
@@ -1617,23 +1701,46 @@ class Console(unittest.TestCase):
             ui.card_menu(self.root, self.key)
         options = menu.call_args.args[1]
         self.assertIn("Режимы доступа", options)
-        self.assertIn("Протоколы · 1", options)
+        self.assertIn("Управление клиентом", options)
         self.assertNotIn("Подключения", options)
         with patch.object(hub, "request", return_value=dict(card, client_id="replacement")), \
                 self.assertRaisesRegex(ValueError, "изменилась"):
             cards.fresh(self.root, card)
 
+    def test_telegram_binding_has_one_entry_and_returns_to_the_same_card(self):
+        import az_console_card as cards
+        import az_console_components as components
+        for enabled in (False, True):
+            with (self.subTest(enabled=enabled),
+                  patch.object(components, "portal_installed", return_value=True),
+                  patch("az_bot_clients.console_enabled", return_value=enabled),
+                  patch.object(cards, "telegram_binding") as binding):
+                steps = iter(["issue"] + (["telegram"] if enabled else []) + ["back", "back"])
+                def select(title, options, *args, steps=steps, enabled=enabled, **kw):
+                    step = next(steps)
+                    entries = [i for i, label in enumerate(options, 1) if label == "Личный кабинет Telegram"]
+                    self.assertEqual(len(entries), int(enabled and title.startswith("Выдать доступ")))
+                    if step == "telegram":
+                        return entries[0]
+                    if step == "issue":
+                        return options.index("Выдать доступ") + 1
+                    return 0
+                with patch.object(ui, "choose", side_effect=select):
+                    ui.card_menu(self.root, self.key)
+                self.assertEqual(binding.call_count, int(enabled))
+                self.assertEqual(list(steps), [])
+
     def test_card_shortcuts_without_page_and_back_to_parent(self):
         import az_console_delivery as delivery
         with patch.object(delivery, "policy", return_value="") as policy, \
-                patch("builtins.input", side_effect="2 1 0 3 1 0 0 1 3 0 0 0".split()):
+                patch("builtins.input", side_effect="2 4 1 0 1 1 0 0 0".split()):
             ui.card_menu(self.root, self.key)
         policy.assert_called_once()
         self.assertEqual(policy.call_args.args[2]["ref"], self.card()["profiles"][0]["ref"])
         text = sys.stdout.getvalue()
-        self.assertIn("Выдача страниц на сервере отключена", text)
+        self.assertNotIn("Создать страницу подключения", text)
         self.assertIn("К выдаче", text)
-        self.assertIn("К подключениям", text)
+        self.assertIn("К карточке", text)
         self.assertFalse(self.card()["shared"])
 
     def test_card_merge_detach_and_stale_target(self):
@@ -1642,9 +1749,9 @@ class Console(unittest.TestCase):
         wg.parent.mkdir()
         wg.write_text("# Client = one\n[Peer]\nPublicKey = fixture\n")
         original = self.v.read_bytes(),wg.read_bytes()
-        with patch("builtins.input", side_effect="9 2 1 0 0 0".split()):
+        with patch("builtins.input", side_effect="7 4 1 0 0 0".split()):
             ui.card_menu(self.root,self.key)
-        self.assertEqual(sys.stdout.getvalue().count("Дополнительно · one"), 2)
+        self.assertEqual(sys.stdout.getvalue().count("Управление клиентом · one"), 2)
         self.assertEqual(len(self.card()["profiles"]),1)
         other = next(c for c in hub.request(self.root,"list")["clients"] if c["id"]!=self.key)
         def change(*args):
@@ -1654,12 +1761,12 @@ class Console(unittest.TestCase):
         with patch("builtins.input",return_value="1"),patch.object(ui,"confirm",change),self.assertRaises(ValueError):
             cards.grouping(self.root,self.card(),"merge")
         self.assertEqual(len(self.card()["profiles"]),1)
-        with patch("builtins.input",side_effect="9 2 1 1 0".split()):
+        with patch("builtins.input",side_effect="7 4 1 1 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual(len(self.card()["profiles"]),2)
         self.assertEqual(self.card()["description"],"new")
         self.assertIn("★ one",sys.stdout.getvalue())
-        with patch("builtins.input",side_effect="9 3 1 1 0".split()):
+        with patch("builtins.input",side_effect="7 5 1 1 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual(len(hub.request(self.root,"list")["clients"]),2)
         self.assertEqual((self.v.read_bytes(),wg.read_bytes()),original)
@@ -1669,7 +1776,11 @@ class Console(unittest.TestCase):
         binary = self.root / "usr/local/bin/az-vless"
         binary.parent.mkdir(parents=True)
         binary.touch(mode=0o755)
-        with patch("builtins.input",side_effect=["2","1","1","1","Phone","1","0"]):
+        with patch.object(ui, "choose", side_effect=lambda title, rows, *a, **k:
+                          next(i for i, label in enumerate(rows, 1) if label.startswith("Лимит устройств")
+                               or label == "Подтвердить")), patch("builtins.input", return_value="1"):
+            cards.limits(self.root, self.card())
+        with patch("builtins.input", side_effect=["1", "Phone", "1", "0"]):
             cards.devices(self.root,self.key)
         card = self.card()
         self.assertEqual(card["device_limit"],1)
@@ -1695,7 +1806,7 @@ class Console(unittest.TestCase):
         with patch.object(hub,"device_command",issue),patch("builtins.input",side_effect=[
                 "1","1","3","1","3","1","6","0","6","1"]):
             cards.device_menu(self.root,self.key,did)
-        self.assertIn("HWID · ожидается",sys.stdout.getvalue())
+        self.assertIn("Привязка устройства (HWID) · ожидается",sys.stdout.getvalue())
         self.assertIn("Добавить протокол устройству", sys.stdout.getvalue())
         self.assertEqual([cmd[1] for cmd in calls],["add","device-binding","delete"])
         self.assertFalse(self.card()["devices"])
@@ -1735,20 +1846,20 @@ class Console(unittest.TestCase):
                 patch("builtins.input",side_effect=["1","1","1"]),self.assertRaises(ValueError):
             cards.add_profile(self.root,self.card())
         run.assert_not_called()
-        with patch.object(ui.subprocess,"run",issue),patch("builtins.input",side_effect="1 4 1 1 1 1 0 0".split()):
+        with patch.object(ui.subprocess,"run",issue),patch("builtins.input",side_effect="2 3 1 1 1 1 0 0".split()):
             ui.card_menu(self.root,self.key)
         self.assertEqual({p["service"] for p in self.card()["profiles"]},{"vless","antizapret"})
         self.assertEqual(self.v.read_bytes(),old)
 
     def test_uninstall_navigation_and_plan(self):
-        with patch("builtins.input", side_effect=["8", "0", "0"]), patch.object(ui.subprocess, "run") as run:
+        with patch("builtins.input", side_effect=["7", "6", "0", "0", "0"]), patch.object(ui.subprocess, "run") as run:
             ui.console(self.tasks, self.root)
             run.assert_not_called()
-        with patch("builtins.input", side_effect=["8", "1", "", "0", "0"]), patch.object(ui.subprocess, "run") as run:
+        with patch("builtins.input", side_effect=["7", "6", "1", "", "0", "0", "0"]), patch.object(ui.subprocess, "run") as run:
             ui.console(self.tasks, self.root)
             run.assert_called_once_with(["/usr/bin/python3", "-IB", self.base / "az_schedule.py",
                                          "--uninstall", "--plan"], check=True)
-        with patch("builtins.input", side_effect=["8", "2", "", "0"]), patch.object(ui.subprocess, "run") as run, \
+        with patch("builtins.input", side_effect=["7", "6", "2", "", "0", "0"]), patch.object(ui.subprocess, "run") as run, \
                 patch.object(sys.stdin, "isatty", return_value=False):
             ui.console(self.tasks, self.root)
             run.assert_not_called()
@@ -1759,7 +1870,7 @@ class Console(unittest.TestCase):
         launcher = self.base / "az_schedule.py"
         launcher.touch()
         with patch.object(sys.stdin, "isatty", return_value=True), patch.object(ui, "terminal", return_value=False):
-            with patch("builtins.input", side_effect=["8", "2", "", "0"]), \
+            with patch("builtins.input", side_effect=["7", "6", "2", "", "0", "0"]), \
                     patch.object(ui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
                 ui.console(self.tasks, self.root)
                 run.assert_called_once_with(["/usr/bin/python3", "-IB", launcher, "--uninstall"])
@@ -1768,7 +1879,7 @@ class Console(unittest.TestCase):
                 self.assertEqual(cmd[-1], "--uninstall")
                 launcher.unlink()
                 return subprocess.CompletedProcess(cmd, 0)
-            with patch("builtins.input", side_effect=["8", "2"]), patch.object(ui.subprocess, "run", remove):
+            with patch("builtins.input", side_effect=["7", "6", "2"]), patch.object(ui.subprocess, "run", remove):
                 ui.console(self.tasks, self.root)
             self.assertFalse(launcher.exists())
 
@@ -1871,10 +1982,21 @@ class Console(unittest.TestCase):
                 self.assertNotIn("\033[2J", data)
 
     def test_doctor_is_scrollable_outside_menu(self):
+        actions = iter(["Диагностика", "Общая диагностика", None, None])
+
+        def choose(title, rows, *args, **kwargs):
+            label = next(actions)
+            if label is None:
+                return 0
+            items = rows.items() if isinstance(rows, dict) else enumerate(rows, 1)
+            key, = [k for k, text in items if text == label]
+            return key
+
         with patch.object(ui, "terminal", return_value=True), patch.object(ui, "dashboard", return_value=""), \
-                patch.object(ui, "choose", side_effect=[3, 0]), patch("builtins.input", return_value=""), \
-                patch.object(ui.subprocess, "run", side_effect=lambda *a, **kw: print("doctor")):
+                patch.object(ui, "choose", side_effect=choose), patch("builtins.input", return_value=""), \
+                patch.object(ui.subprocess, "run", side_effect=lambda *a, **kw: print("doctor")) as run:
             ui.console(self.tasks, self.root)
+        run.assert_called_once_with([self.root / "usr/local/bin/awg-doctor"], check=True)
         self.assertIn("\033[?1049ldoctor\n\033[?1049h", sys.stdout.getvalue())
 
     def test_real_arrow_keys_and_terminal_restore(self):

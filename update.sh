@@ -59,7 +59,7 @@ update() {
             exit 1
         }
         [[ "$(python3 -IB "$helper" verify "$work/repo" "$ref")" == verified ]] || {
-            echo "Не удалось сверить архив релиза и SHA256SUMS." >&2
+            echo "Не удалось сверить выпуск AZ Hub. Проверьте подпись, SHA256SUMS, SBOM и архив." >&2
             exit 1
         }
         git -C "$work/repo" checkout -b main

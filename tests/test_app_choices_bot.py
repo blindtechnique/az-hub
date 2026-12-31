@@ -1,5 +1,4 @@
 """Telegram application presets, including the original Back path and link controls."""
-import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -10,7 +9,7 @@ BACK = harness.BACK
 HAPP = "Рекомендуемые · Happ и INCY"
 AMNEZIA = "Рекомендуемые · AmneziaVPN"
 APPLY = harness.APPLY
-SYNC = "Синхронизировать с карточкой"
+SYNC = "Применить настройки клиента"
 
 
 class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
@@ -177,12 +176,9 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_confirmation_has_one_claim(self):
         start = self.card_page()
         menu = await self.click(start)
-        await self.click(menu[SYNC])
-        pending = self.lab.data["hub_pending"]
-        calls = [bot.client_sharing.claim_confirmation(self.lab.state, pending) for _ in range(2)]
-        results = await asyncio.gather(*calls, return_exceptions=True)
-        self.assertEqual(results.count(None), 1)
-        self.assertEqual(sum(isinstance(r, ValueError) for r in results), 1)
+        preview = await self.click(menu[SYNC])
+        await self.lab.double_click(preview[APPLY])
+        self.assertEqual(self.writes, [("share-keep", "card", "keep")])
         self.assertNotIn("hub_pending", self.lab.data)
 
     async def test_card_page_creation_and_stale_shortcuts(self):
@@ -234,7 +230,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Роутер · 10", self.lab.text)
         self.assertFalse(self.writes)
         saved = await self.click(preview["Подтвердить"])
-        self.assertEqual(saved[BACK], self.lab.card)
+        self.assertEqual(saved[BACK], self.lab.matrix)
         self.assertIn("Роутер", saved)
         self.assertEqual(self.writes, [("router-policy", "on:" + last, "routers")])
         await self.click(preview["Подтвердить"])
@@ -257,6 +253,20 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         await self.click(picker[BACK])
         await self.click(preview["Подтвердить"])
         self.assertFalse(self.writes)
+
+    async def test_router_buttons_expire_when_last_compatible_connection_is_disabled(self):
+        self.router_policy(router_files=False)
+        apps = await self.click(self.open)
+        menu = await self.click(apps["Роутер"])
+        toggle = menu["▫️ Файлы для роутеров"]
+        draft = await self.click(toggle)
+        self.card["router_disabled"] = True
+        for stale in (draft["Сохранить"], toggle, apps["Роутер"]):
+            current = await self.click(stale)
+            self.assertNotIn("Роутер", current)
+            self.assertIn("⏸ Роутер", self.lab.text)
+            self.assertNotIn("hub_pending", self.lab.data)
+        self.assertFalse(self.writes or self.plans)
 
     async def test_router_drafts_reject_stale_device_and_other_card(self):
         item = "c"*20
@@ -366,11 +376,44 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Подтвердить закрытие", await self.click(failed["Закрыть выдачу в /my"]))
             self.assertTrue(all(call.args[2] == "status" for call in api.await_args_list))
 
+    async def test_vless_disabled_during_edit_and_old_single_profile_button(self):
+        row = self.single("vless")
+        editor = await self.click(self.open)
+        row["app_scope"] = "off"
+        await self.click(editor[HAPP])
+        self.assertNotIn("Сохранить", self.lab.text)
+        self.assertFalse(self.writes or self.plans)
+        self.vless.update(enabled_modes=[])
+        disabled = await self.click(self.open)
+        self.assertIn("Выключено в «Подключениях»", self.lab.text)
+        self.assertEqual(set(disabled), {BACK})
+        old = await self.click("vl:policy:alex")
+        self.assertNotIn(HAPP, old)
+        self.assertFalse(self.writes or self.plans)
+
+    async def test_preview_cancel_returns_to_current_grants_without_sharing(self):
+        self.card["shared"] = True
+        self.options = dict(shared=True, client="alex", card_page=True, card_ready=True,
+                            needs_sync=True, selection_revision="a" * 20,
+                            summary=["AWG · AmneziaVPN"], options={"TEST-token": "Полный VPN"})
+        with patch.object(harness.client_portal, "menu_enabled", return_value=False):
+            target = "hub:preview:" + self.lab.key
+            menu = await self.click(target)
+            self.assertIn("AWG · AmneziaVPN", self.lab.text)
+            self.assertNotIn("Полный VPN", self.lab.text)
+            confirm = await self.click(menu["Сравнить с карточкой"])
+            self.assertIn("VLESS", self.lab.text)
+            self.assertEqual(confirm[BACK], target)
+            self.assertEqual(await self.click(confirm[BACK]), menu)
+            await self.click(confirm[APPLY])
+            self.assertEqual(self.writes, [])
+            self.assertEqual(self.plans, ["card"])
+
     async def test_vless_direct_preview_commit_and_return(self):
         self.single("vless")
         editor = await self.click(self.open)
         self.assertIn("v2rayNG", self.lab.text)
-        self.assertIn("🔌 Подключения", await self.click(editor[BACK]))
+        self.assertEqual((await self.click(editor[BACK]))[BACK], self.lab.card)
         editor = await self.click(self.open)
         draft = await self.click(editor[HAPP])
         self.assertTrue({"✅ Happ и INCY", "▫️ v2rayNG", "▫️ Скачивание JSON"} <= draft.keys())
@@ -380,7 +423,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plans, [("page-policy", "alex", "43", "happ:off")])
         self.assertIn("Happ и INCY", self.lab.text)
         self.assertFalse(self.writes)
-        self.assertIn("🔌 Подключения", await self.click(preview["Применить"]))
+        self.assertEqual((await self.click(preview["Применить"]))[BACK], self.lab.card)
         self.assertEqual(self.writes, [("a" * 32, "43")])
 
     async def test_amnezia_only_requires_json_off_and_keeps_back_route(self):
@@ -397,7 +440,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         preview = await self.click(draft["Сохранить"])
         self.assertEqual(self.plans, [("page-policy", "alex", "43", ":off:amnezia=on")])
         self.assertIn("Приложения · AmneziaVPN", self.lab.text)
-        self.assertIn("🔌 Подключения", await self.click(preview[BACK]))
+        self.assertEqual((await self.click(preview[BACK]))[BACK], self.lab.card)
         self.assertFalse(self.writes)
 
     async def test_independent_amnezia_and_recommended_permissions(self):
@@ -485,7 +528,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         editor = await self.click(self.open)
         draft = await self.click(editor[AMNEZIA])
         preview = await self.click(draft["Сохранить"])
-        self.assertIn("🔌 Подключения", await self.click(preview["Подтвердить"]))
+        self.assertEqual((await self.click(preview["Подтвердить"]))[BACK], self.lab.card)
         self.assertEqual(self.writes, [(choice, "abc")])
 
     async def test_awg_incy_separate_switch_and_legacy_downloads(self):
@@ -512,7 +555,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.wg_after = ["incy"]
         preview = await self.click(draft["Сохранить"])
         self.assertIn("AmneziaVPN → INCY", self.lab.text)
-        self.assertIn("🔌 Подключения", await self.click(preview["Подтвердить"]))
+        self.assertEqual((await self.click(preview["Подтвердить"]))[BACK], self.lab.card)
         self.assertEqual(self.writes, [(row["ref"] + ":incy:off:v2", "abc")])
 
     async def test_turning_off_only_conf_keeps_existing_incy(self):
@@ -529,7 +572,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         await self.click(preview["Подтвердить"])
         self.assertEqual(self.writes, [(row["ref"] + ":awg,incy:off:v2", "abc")])
 
-    async def test_awg_disable_incy_and_recommended_leave_no_implicit_grant(self):
+    async def test_awg_disable_incy_and_explicit_recommended_pair(self):
         row = self.single("vpn")
         self.wg.update(supported=["amnezia", "awg", "incy"], apps=["awg", "incy"], published=["awg", "incy"])
         editor = await self.click(self.open)
@@ -540,11 +583,11 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plans, [row["ref"] + ":awg:on:v2"])
         self.assertIn("AmneziaWG, INCY → AmneziaWG", self.lab.text)
         editor = await self.click(preview[BACK])
-        draft = await self.click(editor[AMNEZIA])
-        self.assertEqual([s for s in draft if s.startswith("✅")], ["✅ AmneziaVPN"])
+        draft = await self.click(editor[AMNEZIA + " и INCY"])
+        self.assertEqual([s for s in draft if s.startswith("✅")], ["✅ AmneziaVPN", "✅ INCY"])
         self.wg_after = []
         await self.click(draft["Сохранить"])
-        self.assertEqual(self.plans[-1], row["ref"] + ":amnezia:off:v2")
+        self.assertEqual(self.plans[-1], row["ref"] + ":amnezia,incy:off:v2")
         self.assertFalse(self.writes)
 
     async def test_awg_incy_narrow_page_and_outdated_shortcut(self):
@@ -615,7 +658,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
             self.options = {setting: value, "incy_independent": True, "selection_revision": "a" * 20}
             menu = await self.click(self.open)
             self.assertIn(button, menu)
-            self.assertEqual(menu[BACK], self.lab.card)
+            self.assertEqual(menu[BACK], self.lab.matrix)
             edit = next(cb for cb in menu.values() if cb.startswith("hub:app:"))
             self.assertEqual((await self.click(edit))[BACK], self.open)
         self.assertFalse(self.plans or self.writes)
@@ -632,7 +675,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         saved = await self.click(preview[APPLY])
         self.assertIn("VLESS и AWG", self.lab.text)
         self.assertNotIn(label, saved)
-        self.assertEqual(saved[BACK], self.lab.card)
+        self.assertEqual(saved[BACK], self.lab.matrix)
         self.assertNotIn("Отправить ссылку и QR", saved)
         self.wg.update(apps=["amnezia", "incy"], published=["amnezia", "incy"])
         editor = await self.click(next(cb for cb in saved.values() if cb.startswith("hub:app:")))
@@ -642,7 +685,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         # A fresh visit from the card can still open the single editor directly.
         direct = await self.click(self.open)
         self.assertIn("✅ INCY", direct)
-        self.assertIn("🔌 Подключения", await self.click(direct[BACK]))
+        self.assertEqual((await self.click(direct[BACK]))[BACK], self.lab.card)
         await self.click(shortcut)
         self.assertNotIn("hub_pending", self.lab.data)
         await self.click(preview[APPLY])
@@ -652,7 +695,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
         row = self.single("vpn")
         self.card.update(profiles=[dict(row, ref=f"{i:020x}") for i in range(11)])
         key = self.lab.key
-        for origin, target, parent in (("c1", self.open + ":1", self.lab.card),
+        for origin, target, parent in (("c1", self.open + ":1", self.lab.matrix),
                                        ("g1", "hub:apps:" + key + ":give:1", "hub:sharing:" + key + ":give"),
                                        ("p1", "hub:apps:" + key + ":1", "hub:sharing:" + key)):
             self.card_page()
@@ -697,7 +740,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
             else:
                 saved = await self.click(preview["Подтвердить"])
                 self.assertIn("2/2", saved)
-                self.assertEqual(saved[BACK], self.lab.card)
+                self.assertEqual(saved[BACK], self.lab.matrix)
                 await self.click(preview["Подтвердить"])
                 self.assertEqual(self.writes, [(f"{10:020x}:amnezia,incy:off:v2", "abc")])
 
@@ -708,7 +751,7 @@ class ApplicationChoices(unittest.IsolatedAsyncioTestCase):
                             restrict_apps=["amnezia", "awg"], enable_incy=True, incy_independent=True, sync_apps=True,
                             selection_revision="a" * 20)
         key = self.lab.key
-        for start, parent in ((self.open, self.lab.card), ("hub:apps:" + key, "hub:sharing:" + key)):
+        for start, parent in ((self.open, self.lab.matrix), ("hub:apps:" + key, "hub:sharing:" + key)):
             menu = await self.click(start)
             cases = [("AWG по ссылке · только AmneziaVPN", ":only-amnezia"),
                      ("AWG по ссылке · только AmneziaWG", ":only-awg"),

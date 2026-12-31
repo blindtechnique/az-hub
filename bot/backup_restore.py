@@ -280,7 +280,7 @@ class BackupRestore:
             if not self.standalone_vless():
                 rows.append([("Прежний архив AWG", "archive:load:awg")])
             rows.append([("📄 Инструкция и переезд", "archive:guide")])
-        return await self.show(c, text, kb(rows + [back()]))
+        return await self.show(c, text, kb(rows + [back("menu:service")]))
 
     def drop_restore(self, uid, expected=None):
         task = self._pending_restore.get(uid)
@@ -379,7 +379,7 @@ class BackupRestore:
         kind = next(iter(task["plans"]))
         path = root/(kind+".tar.gz")
         cmd = (self.bundle_cmd("hub-backup","restore",path,"--apply") if kind=="hub" else
-               [BACKUP_SH,"restore",str(path),"--telegram"])
+               core.legacy_command(BACKUP_SH, path))
         rc, _, _ = await asyncio.to_thread(self.run, cmd, timeout=900)
         if rc:
             raise RecoveryNotice("Завершение не подтверждено. Проверьте Доктор, журнал и состояние служб до повтора.")

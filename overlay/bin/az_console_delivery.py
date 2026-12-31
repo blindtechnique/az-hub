@@ -5,7 +5,7 @@ import subprocess
 import az_clients as hub
 import az_console as ui
 import az_share as share
-from az_console_card import apply, fresh, profile_label
+from az_console_common import apply, fresh, profile_label
 
 APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN",
         "happ": "Happ", "v2rayng": "v2rayNG", "singbox": "sing-box", "incy": "INCY"}
@@ -28,20 +28,21 @@ def pick(title, entries, selected, submit, hint="", *, groups=(), recommended=No
     pos = 1
     draft = set(selected)
     keys = list(entries)
+    defaults = (recommended,) if isinstance(recommended, str) else recommended or ()
     while True:
         rows = [("✓  " if k in draft else "·  ") + label for k, label in entries.items()]
         rows.append(submit)
         details = hint
-        if recommended and draft != {recommended}:
-            rows.append("Рекомендуемые · " + entries[recommended])
+        if defaults and draft != set(defaults):
+            rows.append("Рекомендуемые · " + " и ".join(entries[k] for k in defaults))
             details += "\nНабор «Рекомендуемые» снимет в черновике остальные отметки, включая скачивание."
         pos = ui.choose(title, rows, details, back, default=pos)
         if not pos:
             return None
         if pos == len(keys) + 1:
             return [k for k in keys if k in draft]
-        if recommended and pos == len(keys) + 2:
-            draft = {recommended}
+        if defaults and pos == len(keys) + 2:
+            draft = set(defaults)
             pos = len(keys) + 1
             continue
         key = keys[pos-1]
@@ -93,13 +94,13 @@ def page_summary(data, *, card_apps=False):
         elif data.get("follows_card"):
             lines.append("Страница обновляется вместе с карточкой клиента.")
         if can_enable_incy(data):
-            lines.append(ADD_AWG_INCY + " можно в карточке клиента → «Приложения».")
+            lines.append(ADD_AWG_INCY + " можно в настройках приложений в «Подключениях».")
     elif card_apps and (can_enable_incy(data) or data.get("sync_apps") or data.get("restrict_apps")):
         if data["options"]:
             action = ADD_AWG_INCY if can_enable_incy(data) else "Изменить права ссылки"
-            lines.append(action + " можно в карточке клиента → «Приложения».")
+            lines.append(action + " можно в настройках приложений в «Подключениях».")
     elif data.get("sync_apps") and not can_enable_incy(data):
-        lines.append("На странице доступны не все приложения профилей. Права можно обновить в «Приложениях».")
+        lines.append("На странице доступны не все приложения профилей. Проверьте приложения в «Подключениях».")
     return "\n".join(lines)
 
 
@@ -108,9 +109,10 @@ def applications(root, card):
     data = hub.request(root, "options", card["id"]) if card.get("shared") else {}
     rows = [r for r in card["profiles"] if configurable(r)]
     separate_rules = not data.get("card_page") and (data.get("sync_apps") or data.get("restrict_apps"))
-    if len(rows) == 1 and not card.get("router_capable") and not can_enable_incy(data) and not separate_rules:
+    if (len(rows) == 1 and not rows[0].get("app_scope") and not card.get("router_capable")
+            and not can_enable_incy(data) and not separate_rules):
         fresh(root, card)
-        return policy(root, card, rows[0])
+        return policy(root, card, rows[0], back="К подключениям" if card.get("connections", {}).get("rows") else "К карточке")
     application_list(root, card, data, from_card=True)
     return ""
 
@@ -123,14 +125,21 @@ def reload_apps(root, card, *, options=True):
 
 
 def application_list(root, card, data, *, from_card=False):
-    back = "К карточке" if from_card else "К странице"
+    back = "К подключениям" if from_card and card.get("connections", {}).get("rows") else "К карточке" if from_card else "К странице"
     note, previous = "", ""
     while True:
         # A profile with every app disabled has no page options but must stay editable here.
-        rows = [r for r in card.get("profiles", []) if configurable(r)]
-        choices = [profile_label(card, r) for r in rows]
-        router = from_card and card.get("router_capable")
-        hint = ["Запреты действуют и на старые ссылки." if rows or router else "Нет профилей с настройками приложений."]
+        profiles = [r for r in card.get("profiles", []) if configurable(r)]
+        rows = [r for r in profiles if r.get("app_scope") != "off"]
+        suffix = {"az": " · только AntiZapret", "vpn": " · только полный VPN"}
+        choices = [profile_label(card, r) + suffix.get(r.get("app_scope"), "") for r in rows]
+        router = from_card and card.get("router_capable") and not card.get("router_disabled")
+        hint = ["Запреты действуют и на старые ссылки." if profiles or router else "Нет профилей с настройками приложений."]
+        disabled = [profile_label(card, r) for r in profiles if r.get("app_scope") == "off"]
+        if from_card and card.get("router_disabled"):
+            disabled.append("Роутер")
+        if disabled:
+            hint.append("Выключено в «Подключениях» · " + ", ".join(disabled))
         current = grants(data) if data else []
         selected = data.get("sync_selection") or current
         actions = []
@@ -230,13 +239,13 @@ def card_page_menu(data):
     if not data["shared"] and data["card_ready"]:
         choices["create"] = "Создать страницу"
     if data["shared"] and data["needs_sync"] and data["card_ready"]:
-        choices["sync"] = "Синхронизировать с карточкой"
+        choices["sync"] = "Применить настройки клиента"
     if data["shared"]:
         if data["card_ready"]:
             choices["replace"] = "Заменить ссылку"
         choices["revoke"] = "Отозвать ссылку"
     if not data["card_ready"] and not data.get("blocked_reason"):
-        preview += "\nПроверьте доступ, сроки и раздел «Приложения» в карточке клиента."
+        preview += "\nПроверьте доступ, сроки и настройки приложений в «Подключениях»."
     elif data["card_ready"] and not data["shared"]:
         preview += "\nСтраница получит подключения и приложения из карточки клиента."
     return choices, preview
@@ -260,7 +269,7 @@ def legacy_page_menu(card, data):
             choices["incy"] = ADD_AWG_INCY
     preview = page_summary(data, card_apps=card_apps)
     if not data["options"]:
-        preview += ("\nПроверьте доступ, сроки и раздел «Приложения» в карточке клиента." if card_apps
+        preview += ("\nПроверьте доступ, сроки и настройки приложений в «Подключениях»." if card_apps
                     else "\nПроверьте доступ, сроки и права приложений в профилях.")
     return choices, preview
 
@@ -293,8 +302,9 @@ def page(root, card, *, back="К карточке"):
             if note:
                 card, data = reload_apps(root, card)
         elif action == "link":
-            address = hub.request(root, "link", key)["url"]
-            fresh(root, card)
+            with ui.az_audit.console(root, "link", key):
+                address = hub.request(root, "link", key)["url"]
+                fresh(root, card)
             link(root, name, address)
         elif action == "revoke":
             lines = ["Старая страница и ссылки на её файлы перестанут работать.",
@@ -479,6 +489,8 @@ def names(items):
 
 
 def policy(root, card, row, *, back="К карточке"):
+    if row.get("app_scope") == "off":
+        raise ValueError("Профиль выключен в «Подключениях».")
     vl = row["source"] == "vless"
     key, ref, name = card["id"], row["ref"], row["name"]
     separate_key = False
@@ -522,7 +534,7 @@ def policy(root, card, row, *, back="К карточке"):
     elif "incy" in supported:
         hint += "\nINCY получает ключ по подписке даже без .conf. Для AmneziaWG нужен файл .conf."
     if row["source"].partition("/")[0] in ("awg2", "awg3", "awg31") and "amnezia" in supported:
-        recommended = "amnezia"
+        recommended = tuple(a for a in ("amnezia", "incy") if a in supported)
     saved = current + (["files"] if files else [])
     hint += "\nСохранено · " + (", ".join(entries.get(k) or APPS[k] for k in current) or "нет")
     hint += " · " + label + (" разрешено" if files else " запрещено")
@@ -561,7 +573,9 @@ def policy(root, card, row, *, back="К карточке"):
         lines.append("Прежние ссылки на исключённые форматы перестанут работать.")
         if not ui.approve(title, lines):
             return ""
-        vless(root, "confirm", nonce, "0")
+        fresh(root, card)
+        with ui.az_audit.console(root, "page-policy", key):
+            vless(root, "confirm", nonce, "0")
     else:
         arg = ref + ":" + arg + (":v2" if "incy" in supported else "")
         plan = hub.request(root, "wg-policy", key, arg)
@@ -571,7 +585,7 @@ def policy(root, card, row, *, back="К карточке"):
         if card.get("shared"):
             lines.append("Адрес страницы и ранее выданные ключи сохранятся.")
             if not plan.get("follows_card") and "incy" in apps and "incy" not in plan["after"]:
-                lines.append("Для INCY по прежней ссылке выберите «Страница подключения → Синхронизировать с карточкой».")
+                lines.append("Для INCY по прежней ссылке выберите «Выдать доступ → Ссылка и QR-код → Применить настройки клиента».")
         if not apps or (not download and not {"amnezia", "incy"}.intersection(apps)):
             lines.append("Этот профиль станет недоступен на странице.")
         if not apply(root, card, "wg-policy", arg, title, lines, plan):

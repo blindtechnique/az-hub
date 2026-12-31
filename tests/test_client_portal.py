@@ -130,6 +130,101 @@ class ClientPortal(unittest.TestCase):
         self.assertEqual([c["name"] for c in self.tg(72, "mine")["cards"]], ["boris"])
         self.assertEqual(self.tg(71, "card", handle), before)
 
+    def test_direct_id_is_card_scoped_single_use_and_starts_without_credentials(self):
+        self.toggle()
+        env = self.env.read_bytes()
+        rev = self.tg(43, "status", self.a)["revision"]
+        for value in ("0", "-71", "071", "@anna", str(BOT), str(2**52), "71:72"):
+            with self.assertRaises(PermissionError):
+                self.tg(43, "id-plan", self.a, rev + ":" + value)
+        with self.assertRaises(PermissionError):
+            self.tg(71, "id-plan", self.a, rev + ":71")
+        ticket = self.tg(43, "id-plan", self.a, rev + ":71")["ticket"]
+        self.assertFalse(self.tg(71, "mine")["cards"])
+        for actor, key in ((44, self.a), (43, self.b), (71, self.a)):
+            with self.assertRaises(PermissionError):
+                self.tg(actor, "id-bind", key, ticket)
+        self.assertEqual(self.tg(43, "id-bind", self.a, ticket), dict(saved=True, uid=71))
+        with self.assertRaises(PermissionError):
+            self.tg(43, "id-bind", self.a, ticket)
+        info = self.tg(43, "status", self.a)
+        self.assertFalse(any(info[k] for k in ("hwid_reset", "downloads", "allowed", "mtproxy", "follows_card")))
+        with self.assertRaises(PermissionError):
+            self.tg(43, "id-plan", self.a, info["revision"] + ":72")
+        handle, = (c["handle"] for c in self.tg(71, "mine")["cards"])
+        self.assertEqual(self.tg(71, "card", handle)["name"], "anna")
+        for uid, op in ((72, "card"), (71, "files"), (71, "page")):
+            with self.assertRaises(PermissionError):
+                self.tg(uid, op, handle)
+        self.act("unlink", self.a)
+        with self.assertRaises(PermissionError):
+            self.tg(71, "card", handle)
+        self.assertEqual(self.env.read_bytes(), env)
+
+    def test_direct_id_rejects_replaced_expired_and_competing_plans(self):
+        self.toggle()
+        rev = self.tg(43, "status", self.a)["revision"]
+        def plan(uid):
+            return self.tg(43, "id-plan", self.a, rev + ":" + str(uid))["ticket"]
+        old, new = plan(71), plan(72)
+        with self.assertRaises(PermissionError):
+            self.tg(43, "id-bind", self.a, old)
+        with patch.object(portal.time, "time", return_value=time.time() + 121):
+            with self.assertRaises(PermissionError):
+                self.tg(43, "id-bind", self.a, new)
+        self.act("invite", self.a)
+        with self.assertRaises(PermissionError):
+            self.tg(43, "id-bind", self.a, new)
+        with self.assertRaises(PermissionError):
+            self.tg(43, "id-plan", self.a, self.tg(43, "status", self.a)["revision"] + ":72")
+        self.act("cancel", self.a)
+        self.assertFalse(self.tg(72, "mine")["cards"])
+        current = plan(72)
+        groups = hub.load(self.path)
+        change = hub.request(self.root, "describe", self.a, "changed")
+        hub.request(self.root, "describe", self.a, "changed", change["confirm"])
+        self.assertNotEqual(groups, hub.load(self.path))
+        with self.assertRaises(PermissionError):
+            self.tg(43, "id-bind", self.a, current)
+
+    def test_cli_visibility_does_not_create_or_modify_telegram_database(self):
+        import az_console_card
+        import az_bot_clients as portal
+        import az_console_components as components
+        with patch.object(components, "portal_installed", return_value=True):
+            self.assertFalse(az_console_card.telegram_enabled(self.root))
+            self.assertFalse(self.db.exists())
+            self.toggle()
+            before = self.db.read_bytes()
+            # A writer can keep its reservation during a concurrent card read.
+            with portal.database(self.root):
+                self.assertTrue(az_console_card.telegram_enabled(self.root))
+            self.assertEqual(self.db.read_bytes(), before)
+            self.toggle("disable")
+            self.assertFalse(az_console_card.telegram_enabled(self.root))
+            self.db.chmod(0o644)
+            with self.assertRaises(PermissionError):
+                portal.console_enabled(self.root)
+            self.assertFalse(az_console_card.telegram_enabled(self.root))
+            self.assertEqual(self.db.stat().st_mode & 0o777, 0o644)
+
+    def test_direct_id_console_cancel_bind_and_separate_access(self):
+        import az_console as ui
+        import az_console_card
+        self.toggle()
+        with patch.object(ui, "terminal", return_value=False), patch("builtins.print"):
+            with patch("builtins.input", side_effect=["1", "44", "0", "0"]):
+                az_console_card.telegram_binding(self.root, self.b)
+            self.assertNotIn("uid", self.tg(43, "status", self.b))
+            with patch("builtins.input", side_effect=["1", "44", "1", "0"]):
+                az_console_card.telegram_binding(self.root, self.b)
+            self.assertEqual(self.tg(44, "mine")["cards"][0]["name"], "boris")
+            self.assertFalse(self.tg(43, "status", self.b)["follows_card"])
+            with patch("builtins.input", side_effect=["1", "1", "0"]):
+                az_console_card.telegram_binding(self.root, self.b)
+            self.assertTrue(self.tg(43, "status", self.b)["follows_card"])
+        self.assertEqual(worker.store.configured_ids(self.env.parent), [42, 43, 44])
+
     def test_owner_switch_closed_by_default_and_no_role_changes(self):
         before = self.env.read_bytes()
         self.assertFalse(self.tg(42, "settings")["enabled"])
@@ -176,7 +271,11 @@ class ClientPortal(unittest.TestCase):
             winners = [v for v in pool.map(claim, [71, 72, 73, 71]) if v]
         self.assertEqual(len(winners), 1)
         uid = winners[0]
-        self.assertEqual(self.tg(uid, "mine"), {"cards": []})
+        waiting = self.tg(uid, "mine")
+        self.assertEqual(set(waiting), {"cards", "waiting", "stamp"})
+        self.assertTrue(waiting["waiting"])
+        self.assertEqual(waiting["cards"], [])
+        self.assertEqual(self.tg(74, "mine"), {"cards": []})
         with self.assertRaises(PermissionError):
             self.tg(uid, "card", self.a)
         self.assertIsNone(claim(uid))
@@ -220,6 +319,25 @@ class ClientPortal(unittest.TestCase):
                 self.tg(43, "approve", self.a, old)
             self.assertNotIn("issuer", self.tg(43, "status", self.a))
             self.assertFalse(self.tg(71, "mine")["cards"])
+
+    def test_switcher_counts_only_cards_visible_in_my(self):
+        self.toggle()
+        anna = self.bind(self.a)
+        boris = self.bind(self.b)
+        cards = self.tg(71, "mine")["cards"]
+        self.assertEqual(len(cards), 2)
+        for i, row in enumerate(cards):
+            self.assertEqual(self.tg(71, "card", row["handle"])["menu_index"], i)
+        # A binding survives a temporarily missing peer, but /my omits its empty card.
+        path = self.root / "etc/wireguard/antizapret.conf"
+        original = path.read_text()
+        path.write_text(original.split("# Client = boris")[0])
+        self.assertEqual([r["handle"] for r in self.tg(71, "mine")["cards"]], [anna])
+        self.assertNotIn("menu_index", self.tg(71, "card", anna))
+        with self.assertRaises(PermissionError):
+            self.tg(71, "card", boris)
+        path.write_text(original)
+        self.assertEqual(self.tg(71, "mine")["cards"], cards)
 
     def test_personal_view_and_revoke_old_buttons_after_restore_rebind_merge(self):
         self.toggle()
@@ -321,6 +439,13 @@ class ClientPortal(unittest.TestCase):
         self.assertEqual(data["devices"], ["phone"])
         self.assertEqual(data["traffic"], dict(down=2300, up=100))
         self.assertEqual(data["budget"]["used"], 2400)
+        import az_access
+        with patch.object(az_access, "status", return_value={"quota_checked": 1773332211,
+                                                             "access_warning": "private-note"}) as meter:
+            checked = self.tg(71, "card", handle)
+        self.assertEqual(meter.call_args.args[1], self.a)
+        self.assertEqual(checked.pop("quota_checked"), 1773332211)
+        self.assertEqual(checked, data)
         self.assertEqual(data["speed"], dict(down=20, up=5))
         self.assertEqual(data["profiles"][0]["modes"], ["az"])
         for field in ("private-note", "192.0.2.", "AAA", "BBB", "boris", "marks", "issuer", "ref", "token"):
@@ -376,6 +501,38 @@ class ClientPortal(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.tg(71, "file", old, fid)
         self.assertFalse(self.tg(43, "grants", key)["stored"])
+
+    def test_visible_delivery_uses_current_grants_without_issuing_or_exposing_secrets(self):
+        fixture, key, handle = self.file_fixture()
+        def preview():
+            data = self.tg(43, "status", key, "preview")
+            self.assertEqual(set(data), {"enabled", "visible"})
+            self.assertNotIn(handle, str(data))
+            self.assertNotIn(fixture.pub, str(data))
+            return "\n".join(data["visible"])
+        for user in (71, 72):
+            with self.assertRaises(PermissionError):
+                self.tg(user, "status", key, "preview")
+        self.assertIn("Скачивание файлов · нет", preview())
+        self.assertFalse(fixture.call("options")["shared"])
+        token = fixture.issue()
+        self.assertIn("Страница подключения · нет", preview())
+        self.act("allow", key)
+        grants = self.tg(43, "grants", key)
+        self.tg(43, "grant", key, grants["revision"] + ":" + next(iter(grants["options"])))
+        link = self.tg(71, "page", handle)["url"]
+        before = self.tg(43, "status", key)
+        text = preview()
+        self.assertIn("Страница подключения · доступна", text)
+        self.assertNotIn(token, text)
+        self.assertNotIn(link, text)
+        self.assertIn(next(iter(self.tg(71, "files", handle)["files"].values())), text)
+        self.assertEqual(self.tg(43, "status", key), before)
+        self.assertEqual(self.tg(71, "page", handle)["url"], link)
+        fixture.apply("access", "pause")
+        self.assertEqual(preview(), "Доступ приостановлен.")
+        self.act("unlink", key)
+        self.assertEqual(preview(), "Нет привязанного аккаунта.")
 
     def test_follow_requires_exact_binding_and_preview_and_preserves_a_narrow_page(self):
         fixture, key, handle = self.file_fixture()
@@ -632,7 +789,8 @@ class ClientPortal(unittest.TestCase):
         self.assertIn("vless", {item["fmt"] for item in issued["items"]})
         button = self.tg(71, "card", handle)["mtproxy"]
         revision = grant.call("show")["connections"]["revision"]
-        grant.apply("access", f"matrix:{revision}:vless.vpn.off")
+        # Both modes are revoked. No part of the old VLESS grant may appear.
+        grant.apply("access", f"matrix:{revision}:vless.az.off,vless.vpn.off")
         pending = self.root / "etc/antizapret-vless/pending.json"
         pending.write_bytes(pending.with_name("state.json").read_bytes())
         page = json.loads(az_share.resolve(self.root, token, standalone=True)[1])
@@ -668,7 +826,8 @@ class ClientPortal(unittest.TestCase):
             return json.loads(az_share.resolve(self.root, token, standalone=True)[1])
 
         change("wg.az.off")
-        self.assertEqual(len(page()["bundles"]), 1)
+        original_bundle, = page()["bundles"]
+        self.assertEqual({r[2] for r in original_bundle["choices"]}, {"az", "vpn", "both"})
         change("vless.vpn.off")
         directory = self.root / "etc/antizapret-vless"
         pending = directory / "pending.json"
@@ -678,11 +837,25 @@ class ClientPortal(unittest.TestCase):
             if publishing:
                 pending.touch()
             result = page()
-            self.assertEqual(result["bundles"], [])
+            # A dual-mode feed already contains single-mode credentials.
+            # Only the existing AntiZapret subset may survive before republish.
+            narrow, = result["bundles"]
+            for field in ("choices", "combined"):
+                allowed = [r for r in original_bundle[field] if r[2] == "az"]
+                self.assertTrue(allowed)
+                self.assertEqual(narrow[field], allowed)
+            files = {k: v for k, v in original_bundle["files"].items() if k.endswith("-az")}
+            self.assertTrue(files)
+            self.assertEqual(narrow["files"], files)
+            self.assertTrue(all(set(v) == {"az"} for v in files.values()))
+            self.assertEqual({o["mode"] for o in result["guide"] if o["proto"] == "vless"}, {"az"})
             self.assertNotIn("incy", result)
-            self.assertEqual(result["mtproxy"], dict(link, only=True))
+            self.assertEqual(result["mtproxy"], dict(name="second", link=link["link"]))
             self.assertTrue(self.tg(71, "card", handle)["page"])
-            self.assertEqual(grant.call("options")["summary"], [az_share.PROXY_LABEL])
+            summary = grant.call("options")["summary"]
+            self.assertEqual(len(summary), 2)
+            self.assertIn(az_share.PROXY_LABEL, summary)
+            self.assertTrue(any(label.startswith("second · VLESS · AntiZapret · ") for label in summary))
         feed.write_text("{}")
         self.assertIsNone(az_share.resolve(self.root, token, standalone=True))
         feed.write_bytes(original)
@@ -951,6 +1124,35 @@ class ClientPortal(unittest.TestCase):
         index.write_text(index.read_text().replace("V\t", "R\t"))
         with self.assertRaises(PermissionError):
             self.tg(72, "file", handle, fid)
+
+    def test_awg2_variants_match_page_bytes_and_are_bound_to_live_file_grant(self):
+        fixture, _, _ = self.file_fixture()
+        source = fixture.awg2_page()
+        key = fixture.id
+        token = fixture.issue("card")
+        handle = self.bind(key, who=72)
+        self.act("follow", key)
+        data = self.tg(72, "files", handle)
+        primary, = data["files"]
+        menu = data["presets"][primary]
+        self.assertEqual(set(menu.values()), {"Имитация QUIC", "Имитация DNS", "Случайный пакет"})
+        self.assertEqual(b64decode(self.tg(72, "file", handle, primary)["content"]), source.read_bytes())
+        def resolve(item):
+            return test_hub_share.share.resolve(self.root, item, standalone=True)[1]
+        bundle, = json.loads(resolve(token))["bundles"]
+        for variant, name in menu.items():
+            expected, = [resolve(url) for tag, url in bundle["variants"].items()
+                         if az_bot_files.PRESET_NAMES[tag] == name]
+            self.assertEqual(b64decode(self.tg(72, "file", handle, variant)["content"]), expected)
+            self.assertNotIn(token, repr(data))
+            with self.assertRaises(PermissionError):
+                self.tg(71, "file", handle, variant)
+        ref = fixture.call("show")["profiles"][0]["ref"]
+        fixture.apply("wg-policy", ref + ":amnezia,incy:off:v2")
+        self.assertFalse(self.tg(72, "files", handle)["presets"])
+        for variant in (primary, *menu):
+            with self.assertRaises(PermissionError):
+                self.tg(72, "file", handle, variant)
 
     def test_awg_app_only_or_download_prohibition_hides_files(self):
         fixture, wg, _ = self.file_fixture()

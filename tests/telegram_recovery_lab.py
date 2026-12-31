@@ -99,6 +99,8 @@ async def main(root):
         assert set(transport.files)=={"backup-test.tar.gz.enc","hub-test.tar.gz.enc","restore.txt"}
         transport.files.update(legacy)
         await feed("menu:main")
+        assert "menu:service" in buttons()
+        await feed("menu:service")
         assert "archive:save" in buttons() and not {"archive:restore","upd:menu"}.intersection(buttons())
         first = len(transport.calls)
         await feed("archive:restore")
@@ -106,6 +108,8 @@ async def main(root):
         await feed("hub-test.tar.gz", document=True)
         assert all(m.__api_method__ == "answerCallbackQuery" for m in transport.calls[first:])
         await feed("menu:main", uid=42)
+        assert "menu:service" in buttons()
+        await feed("menu:service", uid=42)
         assert {"archive:restore","upd:menu"} <= set(buttons())
         await feed("archive:restore", uid=42)
         assert {"archive:load:both","archive:load:stock","archive:load:hub"} <= set(buttons())
@@ -133,9 +137,12 @@ async def main(root):
         await feed("notify:set:expiry:0")
         assert "notify:set:expiry:1" in buttons()
         await feed("notify:menu", uid=42)
-        assert "notify:set:expiry:0" in buttons() and "schedule:report" in buttons()
+        assert "notify:set:expiry:0" in buttons() and "schedule:report" not in buttons()
+        with patch.object(b, "stats", return_value="Топ-5"):
+            await feed("menu:reports", uid=42)
+        assert "schedule:report" in buttons()
         await feed("schedule:report", uid=42)
-        assert "notify:menu" in buttons()
+        assert "menu:reports" in buttons()
         await feed("schedule:report:both", uid=42)
         import time
         key = "a"*20

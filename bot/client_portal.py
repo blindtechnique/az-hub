@@ -13,7 +13,7 @@ import bot_jobs
 import quick_keyboard
 import registry_reader
 from bot_keyboard import back, kb
-from client_card import access_reason, access_text, budget_text, card_access, speed_text
+from client_card import access_reason, access_text, budget_text, card_access, card_bytes, remaining_text, speed_text
 from message_format import traffic, utc
 
 _reply = ContextVar("client_reply", default=None)
@@ -55,7 +55,10 @@ async def startup_commands(bot, owner):
 
 def _pending(uid):
     return (f"⏳ Приглашение принято. Ваш Telegram ID · <code>{uid}</code>\n"
-            "Дождитесь подтверждения администратора и откройте /my.")
+            "Ожидаем подтверждения администратора.")
+
+
+CHECK = [[("🔄 Проверить статус", "mine:list:0")]]
 
 
 async def _read(bot, uid, op, key="", argument=""):
@@ -95,7 +98,8 @@ async def authorized(bot, method):
     else:
         if attachment or method.text not in (UNAVAILABLE, EMPTY, LINKED, BUSY, SUPPORT_STALE, _pending(uid)):
             raise bot_admins.Revoked()
-        if method.reply_markup and method.reply_markup != kb([back("mine:list:0")]):
+        if method.reply_markup and method.reply_markup != kb(CHECK if method.text == _pending(uid)
+                                                              else [back("mine:list:0")]):
             raise bot_admins.Revoked()
     return True
 
@@ -133,6 +137,46 @@ def _pages(items, index, prefix):
     return items[start:start + BATCH], [nav] if nav else []
 
 
+def _home_buttons(data, hold):
+    key = data["handle"]
+    inbox = "mine:q:m:" + key
+    active = data.get("requests", [])
+    devices = ("📱 Устройства", f"mine:devices:{key}:0")
+    pending = ("⏳ Посмотреть заявку", inbox)
+    maximum = data["device_limit"]
+    full = maximum and len(data["devices"]) >= maximum
+    rows = []
+    if hold:
+        kind, label = (("access", "Запросить возобновление") if data.get("paused") else
+                       ("term", "Запросить продление") if hold == "общий срок истёк" else
+                       ("budget", "Запросить дополнительный трафик"))
+        rows.append([pending if kind in active else ("📝 " + label, f"mine:q:k:{key}:{kind}")])
+    else:
+        if full:
+            rows.append([("📱 Управление устройствами", devices[1])])
+        # Older readers have no page_proxy flag. Keep the existing page shortcut
+        # alongside the proxy when there are no other setup actions.
+        setup = (data.get("guide") or data.get("downloads") or data.get("page_router")
+                 or (data["page"] and not data.get("page_proxy", data.get("mtproxy"))))
+        if setup:
+            rows.append([("🚀 Подключиться", "mine:connect:" + key)])
+        if data.get("mtproxy"):
+            rows.append([("✈️ Прокси для Telegram", f"mine:mt:{key}:{data['mtproxy']}")])
+            if data["page"] and not setup:
+                rows.append([("🔗 Страница подключения", "mine:page:" + key)])
+        elif data.get("page_proxy"):
+            rows.append([("✈️ Прокси для Telegram", "mine:proxy:" + key)])
+    usage = ("📊 Расход", "mine:usage:" + key)
+    rows.append([usage] if full and not hold else [devices, usage])
+    if not any(cb == inbox for row in rows for _, cb in row):
+        rows.append([pending if active else ("📝 Мои заявки", inbox)])
+    rows.append([("💬 Поддержка", "mine:s:mine:" + key)])
+    rows.append([("⚙️ Подробнее", "mine:details:" + key), ("🔄 Обновить", "mine:card:" + key)])
+    if "menu_index" in data:
+        rows.append([("👤 Сменить профиль", "mine:list:" + str(data["menu_index"] // BATCH))])
+    return rows
+
+
 def _card(data, view, index):
     handle = data["handle"]
     title = "👤 <b>" + escape(data["name"][:200]) + "</b>"
@@ -159,39 +203,52 @@ def _card(data, view, index):
             details.append(line)
     if view == "profiles":
         shown, rows = _pages(details, index, f"mine:{view}:{handle}:")
-        return "\n\n".join([title, *shown]), rows + [back("mine:card:" + handle)]
+        return "\n\n".join([title, *shown]), rows + [back("mine:details:" + handle)]
     status = ("⏸ Доступ приостановлен · " + hold if hold else
               "❔ Статус части подключений неизвестен" if "статус неизвестен" in states else
-              "🟢 Доступен только прокси для Telegram" if all(states) and data.get("mtproxy") else
+              "🟢 Доступен только прокси для Telegram" if all(states) and (data.get("mtproxy") or data.get("page_proxy")) else
               "⏸ Доступ приостановлен" if all(states) else
               "🟡 Доступ открыт частично" if any(states) else "🟢 Доступ открыт")
     count, maximum = len(data["devices"]), data["device_limit"]
     deadline = access_text(data)
     if not data["until"] and any(p.get("expires") and p["service"] != "ovpn" for p in data["profiles"]):
         deadline = "Сроки указаны у протоколов"
-    lines = [title, "", status, "📅 " + deadline, "📦 " + budget_text(budget),
-             "🚦 " + speed_text(data["speed"]), f"📱 Устройства · {count}" + (f" из {maximum}" if maximum else "")]
+    limit = budget.get("limit")
+    balance = ("Осталось " + remaining_text(limit, budget.get("used", 0)) + " из " + card_bytes(limit)
+               if limit else "Трафик без лимита")
+    lines = [title, "", status, "📅 " + deadline, "📊 " + balance,
+             f"📱 Устройства · {count}" + (f" из {maximum}" if maximum else "")]
+    if budget.get("slowed"):
+        lines.append("🚦 Скорость снижена до " + str(budget["throttle"]) + " Мбит/с")
+    if view == "card":
+        return "\n".join(lines), _home_buttons(data, hold)
+    if view == "details":
+        lines.append("🚦 " + speed_text(data["speed"]))
+        return "\n".join(lines), [[("🔌 Протоколы", "mine:profiles:" + handle + ":0")],
+                                  back("mine:card:" + handle)]
+    lines = [title, "", budget_text(budget, data.get("quota_checked"))]
     totals = data["traffic"]
     if "down" in totals:
         lines.extend(["", "📊 <b>Трафик</b>", "Всего    " + traffic(totals["down"], totals["up"])])
         if "today_down" in totals and "today_up" in totals:
             lines.append("Сегодня    " + traffic(totals["today_down"], totals["today_up"]))
-    rows = [[("🔌 Протоколы", "mine:profiles:" + handle + ":0"), ("📱 Устройства", "mine:devices:" + handle + ":0")]]
-    rows.append([("🧭 Помочь подключиться", "mine:g:" + handle)])
-    if data["page"]:
-        rows.append([("🔗 Страница подключения", "mine:page:" + handle)])
-    if data.get("downloads"):
-        rows.append([("📥 Скачать конфиги", "mine:files:" + handle + ":0")])
-    if data.get("mtproxy"):
-        rows.append([("✈️ Прокси для Telegram", f"mine:mt:{handle}:{data['mtproxy']}")])
-    rows.append([("📝 Заявки", "mine:q:m:" + handle)])
-    rows.append([("💬 Написать администратору", "mine:s:mine:" + handle)])
-    rows.append([("🔄 Обновить", "mine:card:" + handle), ("👤 Мой доступ", "mine:list:0")])
-    return "\n".join(lines), rows
+    return "\n".join(lines), [[("🔄 Обновить", "mine:usage:" + handle)], back("mine:card:" + handle)]
+
+
+async def _page(bot, uid, key, fragment=""):
+    data = await _read(bot, uid, "page", key)
+    url = data["url"]
+    if fragment and "#" not in url:
+        url += "#azhub=" + fragment
+        link = f'<a href="{escape(url)}">Открыть страницу подключения</a>'
+    else:
+        link = "<b>Страница подключения</b>\n" + escape(url)
+    return await _reply_to(bot, uid, "🔗 " + link,
+                           proof=("page", key, data["stamp"]))
 
 
 async def _client(bot, uid, action, message_id, *, start=False, sender_name="", shortcuts=None):
-    if action.startswith("mine:g:"):
+    if action.startswith(("mine:g:", "mine:connect:", "mine:ways:", "mine:router:", "mine:manual:", "mine:proxy:")):
         import client_guide
         return await client_guide.client(bot, uid, action, message_id)
     if action.startswith("mine:s:"):
@@ -212,14 +269,25 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
             if start:
                 return
             return await _reply_to(bot, uid, UNAVAILABLE, message_id=message_id)
+        if not result["cards"] and result.get("waiting"):
+            return await _reply_to(bot, uid, "⏳ Администратор ещё не подтвердил привязку.", CHECK,
+                                   message_id=message_id, proof=("mine", "", result["stamp"]))
         if not result["cards"] and result.get("intake"):
+            if result.get("requests"):
+                return await _reply_to(bot, uid, "⏳ Заявка на доступ отправлена.",
+                                       [[("Посмотреть заявку", "mine:q:m:-")]], message_id=message_id,
+                                       proof=("mine", "", result["stamp"]))
             return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nМожно запросить первый доступ. "
                                    "Если у вас уже есть профиль, попросите приглашение у администратора.",
                                    [[("📝 Заявка на доступ", "mine:q:m:-")]], message_id=message_id,
                                    proof=("mine", "", result["stamp"]))
         if not result["cards"]:
             return await _reply_to(bot, uid, EMPTY, message_id=message_id)
-        part, nav = _pages(result["cards"], int(match[2]), f"mine:{match[1]}:")
+        if match[1] == "list" and len(result["cards"]) == 1:
+            return await _client(bot, uid, "mine:card:" + result["cards"][0]["handle"], message_id,
+                                 shortcuts=shortcuts)
+        page = min(int(match[2]), (len(result["cards"]) - 1) // BATCH)
+        part, nav = _pages(result["cards"], page, f"mine:{match[1]}:")
         if match[1] == "help":
             if len(result["cards"]) == 1:
                 import client_support
@@ -230,19 +298,19 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
                                    proof=("mine", "", result["stamp"]))
         rows = [[(item["name"][:60], "mine:card:" + item["handle"])] for item in part]
         if shortcuts:
-            nav.append([await shortcuts.button_for(uid, page=int(match[2]))])
-        return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите карточку.", rows + nav,
+            nav.append([await shortcuts.button_for(uid, page=page)])
+        return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите профиль.", rows + nav,
                                message_id=message_id, proof=("mine", "", result["stamp"]))
-    match = re.fullmatch(r"mine:(card|page|profiles):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
+    match = re.fullmatch(r"mine:(card|page|profiles|details|usage):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
     if not match:
         raise ValueError
     view, key, index = match.groups()
     if view == "page":
-        data = await _read(bot, uid, "page", key)
-        return await _reply_to(bot, uid, "🔗 <b>Страница подключения</b>\n" + escape(data["url"]),
-                               proof=("page", key, data["stamp"]))
+        return await _page(bot, uid, key)
     data = await _read(bot, uid, "card", key)
     text, rows = _card(data, view, int(index or 0))
+    if view == "card" and shortcuts and "menu_index" not in data:
+        rows.append([await shortcuts.button_for(uid, page=0)])
     return await _reply_to(bot, uid, text, rows, message_id=message_id, proof=("card", key, data["stamp"]))
 
 
@@ -253,7 +321,7 @@ async def _claim(bot, uid, secret):
                                reply_markup=kb([[("Проверить привязку", "hub:tg:" + result["key"])]]))
     except (TelegramAPIError, OSError):
         pass  # The pending request is also visible in the administrator's card.
-    await _reply_to(bot, uid, _pending(uid))
+    await _reply_to(bot, uid, _pending(uid), CHECK)
 
 
 async def _visit(bot, event, uid, claim, callback, start, *, shortcuts=None):
@@ -373,6 +441,23 @@ async def _admin(c, panel, op, key="", rev=""):
                                    [panel.bot.id, key, rev])
 
 
+def approval_hint(policy):
+    missing = policy.get("approval_missing")
+    if missing is None:
+        return "\n\nПроверьте подтверждения в консоли сервера через <code>az-hub --approval status</code>."
+    if not missing:
+        return "\n\nПодтверждение через SSH включено для всех категорий."
+    commands = [f"<code>az-hub --approval {alias}:on</code>" for alias in ("roles", "restore") if alias in missing]
+    if commands:
+        tip = ("Рекомендуем подтверждать смену ролей и восстановление через SSH. "
+               "Выполните на сервере от root\n" + "\n".join(commands))
+    else:
+        tip = ("Смена ролей и восстановление уже защищены. Можно добавить обновления и установку компонентов "
+               "командой <code>az-hub --approval on</code> от root.")
+    return ("\n\n🔐 " + tip + "\nДля выбранных действий из Telegram понадобится доступ к консоли. "
+            "Обычные заявки клиентов не изменятся.")
+
+
 async def settings(c, action, panel):
     global _enabled
     if c.from_user.id != panel.owner or not panel.private_admin(c):
@@ -400,6 +485,8 @@ async def settings(c, action, panel):
             "После вашей проверки клиент увидит свой доступ через /my. Права администраторов сохраняются."
             "\n\nПри выключении приглашения отменяются. Подтверждённые привязки сохраняются до повторного включения.")
     rows = [[(label, f"admins:portal:{op}:" + policy["revision"])]]
+    if not enabled or action.startswith("admins:portal:enable:"):
+        text += approval_hint(policy)
     if enabled:
         intake = policy["intake"]
         text += ("\n\nПервый доступ без приглашения · " + ("включён" if intake else "выключен") +
@@ -411,14 +498,62 @@ async def settings(c, action, panel):
     return await panel.show(c, text + warning, kb(rows + [back("component:list")]))
 
 
-async def admin_card(c, key, arg, panel, *, approved_uid=None):
+async def typed_id(m, state, draft, panel):
+    if not panel.private_admin(m) or bot_admins.request_actor() != m.from_user.id:
+        return
+    key, revision = draft
+    base = "hub:tg:" + key
+    value = m.text.strip()
+    if (not re.fullmatch("[1-9][0-9]{0,15}", value) or int(value) >= 2**52 or int(value) == panel.bot.id):
+        return await m.answer("Введите числовой Telegram ID человека. @Имя, номер телефона и ID группы не подходят.",
+                              reply_markup=kb([back(base)]))
+    try:
+        plan = await _admin(m, panel, "id-plan", key, revision + ":" + value)
+    except (ValueError, OSError):
+        await state.clear()
+        return await m.answer("Права или карточка изменились. Проверьте привязку заново.",
+                              reply_markup=kb([back(base)]))
+    target = plan["uid"]
+    label = await panel.label(target)
+    if (await state.get_data()).get("telegram_target") != draft:
+        return
+    known = "\n" + escape(label[:120]) if label != f"Telegram ID {target}" else ""
+    text = (f"💬 <b>{escape(plan['name'][:200])}</b> · Telegram\n\nTelegram ID · <code>{target}</code>{known}"
+            "\n\nСверьте ID с клиентом. В /my будут видны карточка, расход, заявки и поддержка."
+            " Страницу, файлы и прокси можно выдать отдельно после привязки."
+            "\n\nПодтвердите в течение 2 минут.")
+    callback = key + ":id-bind:" + plan["ticket"]
+    await state.clear()
+    await state.update_data(telegram_confirm=callback)
+    return await m.answer(text, parse_mode="HTML", disable_web_page_preview=True,
+                          reply_markup=kb([[("Привязать по ID", "hub:tg:" + callback)], [("Отмена", base)]]))
+
+
+async def visible_delivery(c, panel, key):
+    if not panel.private_admin(c):
+        raise PermissionError
+    data = await _admin(c, panel, "status", key, "preview")
+    return data["visible"] if data.get("enabled") else ["Клиентское меню выключено."]
+
+
+async def admin_card(c, key, arg, panel, *, approved_uid=None, state=None, input_state=None):
     if not panel.private_admin(c):
         return
     base = "hub:tg:" + key
-    to_card = back(("hub:give:" if arg == "give" else "hub:card:") + key)
+    to_card = back("hub:give:" + key)
     if arg == "give":
         arg = ""
     action, _, revision = arg.partition(":")
+    if action == "id":
+        info = await _admin(c, panel, "status", key)
+        if (state is None or not info.get("complete") or info.get("uid") or info.get("expires")
+                or info["revision"] != revision):
+            raise ValueError("Карточка изменилась. Откройте Telegram заново.")
+        await state.set_state(input_state)
+        await state.update_data(telegram_target=(key, revision))
+        return await panel.show(c, "Пришлите числовой Telegram ID клиента для карточки «"
+                                + escape(info["name"][:200]) + "». Сначала сверьте ID с клиентом.",
+                                kb([back(base)]))
     if action == "invite":
         try:
             name = (await panel.bot.me()).username
@@ -434,7 +569,7 @@ async def admin_card(c, key, arg, panel, *, approved_uid=None):
     previews = ("ask-unlink", "ask-follow", "ask-unfollow", "ask-hwid")
     if action and action not in previews:
         # A stale per-page consent must never become consent to the whole card.
-        if action not in ("approve", "approve-follow", "follow", "unfollow",
+        if action not in ("approve", "approve-follow", "follow", "unfollow", "id-bind",
                           "unlink", "cancel", "hwid-on", "hwid-off"):
             raise ValueError("Откройте карточку заново.")
         result = await _admin(c, panel, action, key, revision)
@@ -538,7 +673,7 @@ async def admin_card(c, key, arg, panel, *, approved_uid=None):
             button("✅ Сброс HWID · разрешён", "hwid-off")
         else:
             button("⬜ Сброс HWID · запрещён", "ask-hwid")
-        button("Отвязать аккаунт", "ask-unlink")
+        button("Отвязать аккаунт Telegram", "ask-unlink")
     elif info.get("expires"):
         lines.append("⏳ Приглашение до " + utc(info["expires"]))
         if candidate:
@@ -555,7 +690,8 @@ async def admin_card(c, key, arg, panel, *, approved_uid=None):
     elif not info["complete"]:
         lines.append("Проверьте отсутствующие профили перед выдачей приглашения.")
     else:
-        lines.append("Аккаунт не привязан. Одноразовая ссылка действует 15 минут. "
-                     "После её открытия потребуется ваше подтверждение.")
+        lines.append("Аккаунт не привязан. Укажите известный Telegram ID или отправьте приглашение на 15 минут."
+                     " В обоих случаях вы подтверждаете привязку.")
+        button("Привязать по ID", "id")
         button("Создать приглашение", "invite")
     return await panel.show(c, "\n".join(lines), kb(rows + [to_card]))

@@ -379,8 +379,16 @@ class StateReaders(unittest.TestCase):
         feed = (m.ROOT / "vless/feed.py").read_bytes()
         manage = (m.ROOT / "vless/manage.py").read_bytes()
         old_feed = feed.replace(readers.FEED, readers.REGISTRY).replace(b"str(TOOLS)", b"str(REGISTRY.parent)")
+        # Only speed_refs and project_access had hardcoded paths in 1.5.1.
+        # New UUID checks also use registry_path but never used the old path.
+        old_manage = manage
+        for assignment in (b"registry = ", b"path = "):
+            expr = assignment + b"delivery.registry_path(ETC.parent.parent)"
+            self.assertEqual(old_manage.count(expr), 1)
+            old_manage = old_manage.replace(expr, assignment + readers.ACCESS)
+        self.assertEqual(old_manage.count(readers.ACCESS), 2)
         old = {folder / "feed.py": old_feed, page / "feed.py": old_feed,
-               folder / "manage.py": manage.replace(b"delivery.registry_path(ETC.parent.parent)", readers.ACCESS),
+               folder / "manage.py": old_manage,
                page / "az_clients.py": readers.STORE + b"\ndef load(path):\n    return " + readers.EXPIRY + b"\n",
                page / "page_server.py": b"# server\n"}
         for p, contents in old.items():

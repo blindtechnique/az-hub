@@ -24,6 +24,7 @@ LICENSE     text eol=lf
 
 # Unified diff context has a mandatory space before empty lines and tabs.
 patches/base-install.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+tools/calls_source/xray-vless.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 
 *.png binary
 *.jpg binary

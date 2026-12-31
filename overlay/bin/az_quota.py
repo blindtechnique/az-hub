@@ -1,5 +1,6 @@
 """Card quotas consume deltas from AZ Hub's existing cumulative statistics."""
 import contextlib
+from dataclasses import dataclass, field
 import time
 from datetime import datetime, timezone, timedelta
 import fcntl
@@ -260,7 +261,59 @@ def account(root,groups,inventory,*,baseline=(),rollover=True):
     return changed
 
 
-def refresh(root,path):
+def _signature(group):
+    q = group["budget"]
+    return hub.fingerprint(group.get("client_id"), group.get("generation"), group["refs"],
+                           q["limit"], q["used"], q.get("next_reset"))
+
+
+def checked_at(report, key, group):
+    """Only attest to the measured card. Never infer freshness from the ACL heartbeat."""
+    receipt = report.get("quota")
+    if not isinstance(receipt, dict) or not group.get("budget", {}).get("limit"):
+        return None
+    stamp = receipt.get("time")
+    cards = receipt.get("cards")
+    if (type(stamp) is int and 0 < stamp <= time.time() and isinstance(cards, dict)
+            and cards.get(key) == _signature(group)):
+        return stamp
+    return None
+
+
+def near_limit(budget, advance, seconds):
+    """One extra tick for active transfers within one ordinary poll plus jitter."""
+    left = budget["limit"] - budget["used"]
+    return (left > 0 and advance >= 4096
+            and (left <= 256 * 1024 or left * max(1, seconds) <= advance * 15))
+
+
+@dataclass(repr=False)
+class Cycle:
+    """A single access pass. None of the inventory or scheduling hints goes into the registry."""
+    groups: dict | None = None
+    inventory: dict | None = None
+    interfaces: dict = field(default_factory=dict)
+    receipt: dict | None = None
+    urgent: bool = False
+    vless_hold: bool = False
+
+    def observe(self, before, previous):
+        now = int(time.time())
+        stamp = previous.get("time")
+        elapsed = now - stamp if type(stamp) is int and stamp < now else 10
+        present = {row["ref"] for row in self.inventory["records"]}
+        signatures = {}
+        for key, used in before.items():
+            group = self.groups[key]
+            q = group["budget"]
+            if not hub.missing_refs(group, present):
+                signatures[key] = _signature(group)
+            if not self.urgent and not hub.closed(group, now):
+                self.urgent = near_limit(q, q["used"] - used, elapsed)
+        self.receipt = dict(time=now, cards=signatures)
+
+
+def refresh(root, path, *, cycle=None, previous=None):
     """Never race a device transaction while it temporarily releases the registry lock."""
     errors = []
     try:
@@ -275,10 +328,21 @@ def refresh(root,path):
         fcntl.flock(lock,fcntl.LOCK_EX)
         groups = hub.load(path)
         try:
-            if account(root,groups,hub.inspect(root, with_peer_keys=True),rollover=not errors):
+            inventory = hub.inspect(root, with_peer_keys=True,
+                                    interfaces=cycle.interfaces if cycle is not None else None)
+            if cycle is not None:
+                before = {k:g["budget"]["used"] for k,g in groups.items() if g.get("budget", {}).get("limit")}
+            if account(root,groups,inventory,rollover=not errors):
                 hub.save(path,groups)
         except ValueError as exc:
             errors.append(str(exc))
+        else:
+            if cycle is not None:
+                cycle.groups, cycle.inventory = groups, inventory
+    # Only the private in-memory snapshot is used below. Let the next
+    # operator edit proceed before hashing the public quota state.
+    if cycle is not None and not errors:
+        cycle.observe(before, previous or {})
     return errors
 
 

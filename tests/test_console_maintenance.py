@@ -270,7 +270,7 @@ class Maintenance(unittest.TestCase):
 
     def test_entry_points(self):
         with patch.object(ui, "dashboard", return_value=""), patch.object(menu, "main") as enter, \
-                patch("builtins.input", side_effect=["9", "10", "0"]):
+                patch("builtins.input", side_effect=["7", "2", "5", "0", "0"]):
             ui.console(None, self.d)
             self.assertEqual([x.args[0] for x in enter.call_args_list], [["update"], ["restore"]])
 

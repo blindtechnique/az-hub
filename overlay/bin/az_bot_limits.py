@@ -87,6 +87,10 @@ def limits_request(
     return dict(saved=True, id=request["key"])
 
 
+class ExpiredTicket(PermissionError):
+    """A matching plan has expired. Never expose the ticket to the caller."""
+
+
 def confirmed(
     root: Path, namespace: str, actor: int, request: Payload, token: str, handler: Handler, *,
     alternative: tuple[str, str] | None = None, ttl: int = 120,
@@ -139,12 +143,17 @@ def confirmed(
         choice = record if record["request"] == request else record.get("alternative", {})
         if choice.get("request") != request or not secrets.compare_digest(choice["ticket"], token):
             raise ValueError
+        if time.monotonic() >= record["deadline"]:
+            path.unlink()
+            raise ExpiredTicket
         if guarded:
             az_approval.check(root, namespace, record)
         path.unlink()
 
         def authorize() -> None:
-            if time.monotonic() >= record["deadline"] or grant(root, actor) != record["epoch"]:
+            if time.monotonic() >= record["deadline"]:
+                raise ExpiredTicket
+            if grant(root, actor) != record["epoch"]:
                 raise PermissionError
             # A role write can wait for SQLite and a restore can rebuild its
             # plan. The owner may have changed the CLI policy in the meantime.
@@ -156,11 +165,17 @@ def confirmed(
         if name not in az_audit.LABELS:
             name = namespace if namespace in az_audit.LABELS else "settings"
         target = request.get("target") if namespace == "admin-roles" else request.get("key")
-        with az_audit.action(root, actor, name, target, value=request.get("arg")):
+        if namespace.startswith("rq-"):
+            target = None  # The request ID is not a registry key.
+        with az_audit.action(root, actor, name, target, value=request.get("arg")) as event:
             authorize()
             applied = handler(root, request, choice["confirm"], authorize, directory)
             if not isinstance(applied, dict):
                 raise ValueError
+            if namespace.startswith("rq-"):
+                event.bind(applied.get("card"))
+            elif name in ("profile-new", "template-new", "profile-delete"):
+                event.bind(applied.get("id"))
             return applied
 
 

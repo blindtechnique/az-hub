@@ -59,6 +59,15 @@ def enabled(value: str) -> set[str]:
     return set()
 
 
+def missing(root: Path) -> list[str] | None:
+    """Public category aliases only. Never return the policy nonce over IPC."""
+    try:
+        active = enabled(policy(root))
+    except (OSError, ValueError):
+        return None
+    return [alias for key, (alias, _) in SCOPES.items() if key not in active]
+
+
 def configure(root: Path, action: str, *, initial: bool = False) -> str:
     path = root / POLICY
     # Serialize read/modify/write without locking the file replaced by store().
@@ -72,6 +81,11 @@ def configure(root: Path, action: str, *, initial: bool = False) -> str:
         name, _, setting = action.partition(":")
         if initial and action == "legacy":
             selected = LEGACY.copy()
+        elif action == "add-core":
+            # A console opt-in must not undo existing or concurrent protections.
+            if LEGACY <= selected:
+                return previous
+            selected.update(LEGACY)
         elif action in ("on", "off"):
             selected = set(SCOPES) if action == "on" else set()
         else:
@@ -98,10 +112,14 @@ def prepare(root: Path, scope: str, record: dict, result: dict) -> None:
         result["approval"] = record["approval"] = secrets.token_hex(8)
 
 
+class ApprovalRequired(PermissionError):
+    """The operation still needs approval under the current console policy."""
+
+
 def check(root: Path, scope: str, record: dict) -> None:
     mode = policy(root)
     if mode != record.get("policy", "") or (scope in enabled(mode) and record.get("approved") is not True):
-        raise PermissionError("Требуется новое подтверждение через консоль.")
+        raise ApprovalRequired("Требуется новое подтверждение через консоль.")
 
 
 def summary(actor: int, record: dict, scope: str) -> str:
@@ -121,6 +139,8 @@ def summary(actor: int, record: dict, scope: str) -> str:
             text += f'\nРевизия {plan["sha"]}'
     elif scope == "base-plans":
         text = f'обновить код AntiZapret · ревизия {saved["revision"]}\nПлан SHA-256 {saved["stamp"]}'
+    elif scope == "components" and request.get("action") == "doctor_fix":
+        text = f'Доктор · исправление\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
     elif scope == "components" and request.get("action") == "whatsapp":
         text = f'Звонки WhatsApp\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
     elif scope == "components" and request.get("action") == "mt_selfmask":

@@ -41,9 +41,10 @@
 #   awg3-datapath.sh status    <if>
 set -euo pipefail
 
-AWG_DIR=/etc/amnezia/amneziawg
-SERVICES="$AWG_DIR/services.env"
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
+AWG_DIR=/etc/amnezia/amneziawg
+if [ "$SELF_DIR" = /opt/az-awg-only ]; then AWG_DIR=/etc/az-awg-only; fi
+SERVICES="$AWG_DIR/services.env"
 UAPI="$SELF_DIR/awg3-uapi.py"
 [ -f "$UAPI" ] || UAPI=/opt/antizapret-awg/awg3-uapi.py
 
@@ -53,6 +54,8 @@ err() { printf '\033[1;31m[awg3]\033[0m %s\n' "$*" >&2; }
 IFACE="${2:-}"
 [ -n "$IFACE" ] || { err "не указан интерфейс"; exit 2; }
 CONF="$AWG_DIR/$IFACE.conf"
+QUICK_CONF="$IFACE"
+if [ "$SELF_DIR" = /opt/az-awg-only ]; then QUICK_CONF="$CONF"; fi
 V3="$AWG_DIR/$IFACE.v3"
 IENV="$AWG_DIR/$IFACE.env"
 
@@ -106,13 +109,16 @@ nat_rules() {  # nat_rules -A|-D
 }
 
 cmd_run() {
+    local engine
     [ -f "$CONF" ] || { err "нет $CONF"; exit 1; }
-    command -v amneziawg-go >/dev/null || { err "amneziawg-go не установлен"; exit 1; }
+    # Служба отката без CAP_SYS_PTRACE сверяет путь процесса по argv[0].
+    engine="$(type -P amneziawg-go)" || { err "amneziawg-go не установлен"; exit 1; }
+    [[ "$engine" = /* && -x "$engine" ]] || { err "нужен полный путь к amneziawg-go"; exit 1; }
     # если интерфейс завис с прошлого раза — снимаем, иначе демон не стартует
     ip link del "$IFACE" 2>/dev/null || true
     rm -f "/var/run/amneziawg/$IFACE.sock" 2>/dev/null || true
     # -f: не уходить в фон, чтобы systemd видел процесс и мог его перезапускать
-    exec amneziawg-go -f "$IFACE"
+    exec "$engine" -f "$IFACE"
 }
 
 cmd_configure() {
@@ -125,7 +131,7 @@ cmd_configure() {
     #    падает на любой нераспознанной строке, а systemd в этом случае показывает
     #    только «control process exited with error code» — искать причину долго.
     local stripped; stripped="$(mktemp)"
-    awg-quick strip "$IFACE" | grep -vE '^__AWG3?_OBFUSCATION__$' > "$stripped"
+    awg-quick strip "$QUICK_CONF" | grep -vE '^__AWG3?_OBFUSCATION__$' > "$stripped"
     if grep -q '__AWG' "$stripped"; then
         err "в $CONF остался плейсхолдер обфускации — запусти awg-obfuscation --v3 --regenerate"
     fi
@@ -181,7 +187,7 @@ cmd_reload() {
     load_env
     # syncconf сохраняет живые handshake'и; параметры 3.0 он не трогает,
     # потому что не знает о них (они живут только в UAPI-состоянии демона)
-    awg syncconf "$IFACE" <(awg-quick strip "$IFACE")
+    awg syncconf "$IFACE" <(awg-quick strip "$QUICK_CONF")
     log "$IFACE: peers перечитаны без разрыва соединений"
 }
 

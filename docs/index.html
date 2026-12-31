@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AZ Hub 1.7.1 · Управление VPN на AntiZapret</title>
+<title>AZ Hub 1.8.0 · Управление VPN на AntiZapret</title>
 <link rel="icon" href="assets/az-hub.svg">
-<meta name="description" content="Управляйте VPN-клиентами на своём сервере AntiZapret из Telegram и по SSH. В демо AZ Hub 1.7.1 попробуйте заявки, общую подписку INCY и выдачу прокси для Telegram.">
+<meta name="description" content="Управляйте клиентами AntiZapret из Telegram и по SSH. В демо AZ Hub 1.8.0 попробуйте подобрать подключение, выдать доступ и восстановить службу.">
 <style>
 :root{color-scheme:light dark;--bg:#fafbf8;--card:white;--ink:#132a29;--soft:#516461;--line:#dce4de;--accent:#096453;--tint:#dbf5e9;--cta:#daf8ae;--night:#0d2525}
 *{box-sizing:border-box}
@@ -100,35 +100,35 @@ footer{padding:24px 0 42px;border-top:1px solid var(--line)}
 <main id="top">
 <div class="hero">
 <div>
-<p class="kicker"><span class="version">AZ Hub 1.7.1 · стабильная</span> Telegram · SSH</p>
+<p class="kicker"><span class="version">AZ Hub 1.8.0 · стабильная</span> Telegram · SSH</p>
 <h1>Все VPN-профили<br>в одной карточке</h1>
 <p class="lead">AZ Hub расширяет возможности вашего сервера AntiZapret. Добавьте к OpenVPN и WireGuard профили AmneziaWG и VLESS. Задайте <strong>общий срок, квоту и скорость</strong> для всех устройств клиента. DNS, списки сайтов и маршруты остаются у AntiZapret.</p>
-<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Демо 1.7.1 →</a>
+<a class="cta" href="#start">Установить AZ Hub ↓</a><a class="jump" href="#examples">Демо 1.8.0 →</a>
 <p class="upgrade"><a href="#migration">Уже есть az-awg2? Переход с main или alpha ↓</a></p>
 </div>
 <figure>
 <div class="stage">
 <a href="connect.html"><img alt="Открыть страницу клиента целиком. Из 100 ГБ осталось 62 ГБ" src="assets/connect.png"></a>
 <a hidden href="demo.html"><img alt="Открыть карточку Anna с нижними кнопками владельца в боте" src="assets/bot.png"></a>
-<a hidden href="console.html"><img alt="Открыть консоль с подключениями Анны по действующей ссылке" src="assets/console.png"></a>
+<a hidden href="console.html"><img alt="Открыть консоль с состоянием служб сервера и планом запуска DNS" src="assets/console.png"></a>
 </div>
 <div class="switch" hidden role="group" aria-label="Примеры интерфейса">
 <button aria-pressed="true">Страница</button><button aria-pressed="false">Бот</button><button aria-pressed="false">Консоль</button>
 </div>
-<figcaption aria-live="polite"><a href="connect.html">Открыть страницу клиента · 1.7.1 ↗</a></figcaption>
+<figcaption aria-live="polite"><a href="connect.html">Открыть страницу клиента · 1.8.0 ↗</a></figcaption>
 <nav class="demos" aria-label="Интерактивные примеры"><a href="connect.html">Страница клиента ↗</a><a href="demo.html">Бот ↗</a><a href="console.html">Консоль ↗</a></nav>
 </figure>
 </div>
 <section id="examples">
-<p class="kicker">Демо 1.7.1 · без установки</p>
+<p class="kicker">Демо 1.8.0 · без установки</p>
 <h2>Как это работает у Анны</h2>
-<p class="intro">У Анны два устройства. Из общих 100 ГБ осталось 62. Попробуйте увеличить квоту по её заявке или изменить набор подключений по уже выданной ссылке.</p>
+<p class="intro">У Анны два устройства и 62 ГБ из общих 100 ГБ. Посмотрите, как она выбирает приложение, обращается за помощью и получает доступ.</p>
 <div class="grid examples">
-<a class="tile" href="demo.html"><small>01 / Telegram</small><h3>Заявка на 5 ГБ</h3><p>В /my откройте «Anna → Заявки» и запросите ещё 5 ГБ. В /start нажмите «Показать клавиатуру» и откройте «Заявки» нижней кнопкой. Проверьте расчёт перед ответом.</p><span>Открыть оба чата →</span></a>
-<a class="tile" href="console.html"><small>02 / Консоль</small><h3>Права прежней ссылки</h3><p>Откройте «Клиенты → Anna → Выдать доступ → Страница подключения». Сравните права до и после синхронизации с карточкой. Адрес ссылки сохранится.</p><span>Открыть меню az-hub →</span></a>
-<a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Два протокола в INCY</h3><p>Посмотрите, как добавить VLESS и AWG одной подпиской. Для отдельных ключей выберите AmneziaVPN. В разделе «Роутер» сравните файлы для разных прошивок.</p><span>Открыть страницу →</span></a>
+<a class="tile" href="demo.html"><small>01 / Telegram</small><h3>Вопрос администратору</h3><p>В /my откройте «Anna → Подключиться». Выберите устройство и сеть, затем «Не работает». Отправьте вопрос и примите его в /start через «Заявки».</p><span>Открыть оба чата →</span></a>
+<a class="tile" href="console.html"><small>02 / Консоль</small><h3>Восстановление службы</h3><p>Откройте «Диагностика → Службы сервера». Подтвердите запуск DNS полного VPN. Первый раз увидите откат, при повторе служба ответит.</p><span>Открыть консоль →</span></a>
+<a class="tile" href="connect.html"><small>03 / Страница клиента</small><h3>Подбор приложения</h3><p>Выберите устройство и сравните рекомендации для Wi-Fi и мобильной сети. Нажмите «Другой способ», чтобы попробовать ещё один вариант с теми же правами.</p><span>Открыть страницу →</span></a>
 </div>
-<p class="example-note"><strong>Прокси для Telegram.</strong> В примере владелец уже установил MTProxyL в Docker. Откройте «MTProxyL» в карточке Anna, чтобы выдать прокси и связать его с правилами карточки. В «Компоненты → MTProxyL» можно проверить домен перед включением Selfmask.</p>
+<p class="example-note"><strong>Прокси для Telegram.</strong> В примере владелец уже установил MTProxyL в Docker. В демо бота откройте «Anna → Подключения → Прокси Telegram», чтобы выдать прокси и связать его с правилами карточки. В «Компоненты → MTProxyL» можно проверить домен перед включением Selfmask.</p>
 <p class="example-note"><strong>Обновление AntiZapret.</strong> Сравните «Компоненты → AntiZapret» для <a href="console.html">базы от AZ Hub</a> и <a href="console.html?base=adopt">базы, принятой под управление</a>. Переключатель переподключения WARP есть только в первом случае.</p>
 <p class="example-note">Бот и консоль работают независимо. Кнопка «Открыть страницу Анны» показывает права на момент перехода. В отдельном демо страницы доступны все примеры. Данные вымышлены, подключение к серверу и Telegram не требуется.</p>
 </section>
@@ -182,21 +182,21 @@ cd /root/az-hub-migration &amp;&amp; bash install.sh --update --plan</code></pre
 <p class="kicker">Первое подключение</p>
 <h2>Как выдать доступ</h2>
 <div class="grid">
-<article class="tile"><small>01 / Клиент</small><h3>Создайте карточку</h3><p>В боте или в меню <code>az-hub</code> откройте «Клиенты». Выберите постоянный или временный доступ и задайте имя.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md">Клиенты и устройства →</a></article>
-<article class="tile"><small>02 / Профиль</small><h3>Выберите протокол</h3><p>Для выбранных сайтов используйте AntiZapret. Для всего трафика выберите полный VPN. Укажите срок и общую квоту при необходимости.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/how-it-works.md">Сравнение режимов →</a></article>
-<article class="tile"><small>03 / Ссылка</small><h3>Передайте настройки</h3><p>Если включена страница подключения, проверьте доступные приложения и отправьте личную ссылку. Без страницы передайте конфиг через бота.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients-reference.md">Права на файлы и QR →</a></article>
+<article class="tile"><small>01 / Клиент</small><h3>Создайте карточку</h3><p>В боте или в меню <code>az-hub</code> откройте «Клиенты». Выберите готовый шаблон или задайте срок и параметры вручную. Укажите имя.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md">Клиенты и устройства →</a></article>
+<article class="tile"><small>02 / Профиль</small><h3>Выберите протокол</h3><p>Для выбранных сайтов оставьте AntiZapret. Полный VPN включайте по необходимости. Проверьте приложения и права на файлы.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/how-it-works.md">Сравнение режимов →</a></article>
+<article class="tile"><small>03 / Ссылка</small><h3>Передайте настройки</h3><p>В «Выдать доступ» отправьте личную ссылку или привяжите кабинет Telegram. Старые ссылки сохраняют свои ограничения до подтверждения.</p><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients-reference.md">Права на файлы и QR →</a></article>
 </div>
 </section>
 <section id="guides">
 <p class="kicker">Справочник</p><h2>Работа с сервером</h2>
 <div class="grid">
-<article class="tile"><h3>Настройка</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md#профили-для-роутеров">Роутеры и прошивки</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md">Установка и порты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/awg.md">AmneziaWG</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md">VLESS и домен</a></article>
-<article class="tile"><h3>Управление</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md#журнал-действий">Роли и журнал действий</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/console.md">Консоль az-hub</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/commands.md">Команды CLI</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/operations.md">Статистика и диагностика</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md">Бэкапы по расписанию</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients-reference.md#нагрузка-на-сервер">Скорость и нагрузка</a></article>
+<article class="tile"><h3>Настройка</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md#профили-для-роутеров">Роутеры и прошивки</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/installation.md">Установка и порты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/awg.md">AmneziaWG</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/adminpanel.md#отдельный-awg-для-сторонней-панели">AWG для сторонней панели</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/vless.md">VLESS и домен</a></article>
+<article class="tile"><h3>Управление</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients.md#журнал-действий">Роли и журнал действий</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/console.md">Консоль az-hub</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/commands.md">Команды CLI</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/operations.md">Статистика и диагностика</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/console.md#звонки-whatsapp">Звонки WhatsApp</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md">Бэкапы по расписанию</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/clients-reference.md#нагрузка-на-сервер">Скорость и нагрузка</a></article>
 <article class="tile"><h3>Обслуживание</h3><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/threat-model.md#дополнительное-подтверждение-из-консоли">Подтверждение через SSH</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/operations.md#геолокация-клиентов">Геобазы City и ASN</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/update.md">Безопасное обновление</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/hub-backup.md#если-исходный-vps-потерян">Восстановление на новом VPS</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/development.md">Разработка и тесты</a><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/README.md">Все руководства</a></article>
 </div>
 </section>
 </main>
-<footer><span>AZ Hub · 1.7.1 · GPLv3</span><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/quick-start-en.md" lang="en">English quick start</a><a href="#top">Наверх ↑</a></footer>
+<footer><span>AZ Hub · 1.8.0 · GPLv3</span><a href="https://github.com/blindtechnique/az-hub/blob/main/docs/quick-start-en.md" lang="en">English quick start</a><a href="#top">Наверх ↑</a></footer>
 <script>
 const migration=document.getElementById('migration')
 document.querySelector('a[href="#migration"]').addEventListener('click',()=>{migration.open=true})
@@ -211,7 +211,7 @@ gallery.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{
     link.hidden=i!==j
     if(!link.hidden)previewLink.href=link.href
   })
-  previewLink.textContent=['Открыть страницу клиента','Открыть демо бота','Открыть консоль'][i]+' · 1.7.1 ↗'
+  previewLink.textContent=['Открыть страницу клиента','Открыть демо бота','Открыть консоль'][i]+' · 1.8.0 ↗'
 })
 for(const box of document.querySelectorAll('.shell')){
  const btn=box.querySelector('button'),code=box.querySelector('code')

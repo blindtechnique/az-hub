@@ -160,6 +160,7 @@ def stage(home, store, file, *, plan=False):
     if not issued(store, digest):
         raise ValueError("Нет местной отметки выдачи. Перенос выполняется через SSH")
     check_target(home)
+    check_profiles(file, home.parent)
     if plan:
         return digest
     import awg_archive
@@ -180,36 +181,56 @@ def stage(home, store, file, *, plan=False):
 
 
 def check_profiles(archive, root=Path("/")):
-    """Compare protected material, including revoked certificates, without extracting hooks."""
+    """Compare the live access inventory in both directions. The CRL itself rotates."""
+    conflict = "Архив изменит ключи, профили WG или отзывы сертификатов OpenVPN. Восстановление остановлено."
     pki = root / "etc/openvpn/easyrsa3/pki"
     expected = {"wireguard/" + name: root / "etc/wireguard" / name
                 for name in ("antizapret.conf", "vpn.conf", "key")}
     for name in ("ca.crt", "index.txt", "serial"):
         expected["easyrsa3/pki/" + name] = pki / name
-    prefixes = ("easyrsa3/pki/issued/", "easyrsa3/pki/private/")
-    for prefix in prefixes:
-        for path in (root / "etc/openvpn" / prefix).iterdir():
-            expected[prefix + path.name] = path
+    trees = ("issued", "private", "revoked")
+
+    def inventory(directory):
+        if directory.resolve() != directory or not directory.is_dir():
+            raise ValueError(conflict)
+        for path in directory.iterdir():
+            if path.is_symlink():
+                raise ValueError(conflict)
+            if path.is_dir():
+                inventory(path)
+            else:
+                expected["easyrsa3/pki/" + path.relative_to(pki).as_posix()] = path
+
+    for tree in trees:
+        if tree != "revoked" or os.path.lexists(pki / tree):
+            inventory(pki / tree)
+    prefixes = ("wireguard/",) + tuple("easyrsa3/pki/" + tree + "/" for tree in trees)
     with tarfile.open(archive, "r:gz") as tar:
         seen = set()
         for item in tar:
             name = item.name
+            relative = Path(name)
+            if (not item.isfile() and not item.isdir()) or relative.is_absolute() or (
+                    ".." in relative.parts or relative.as_posix() != name):
+                raise ValueError(conflict)
+            if item.isdir() and name not in expected:
+                continue
             if name not in expected and not name.startswith(prefixes):
                 continue
             if name in seen or name not in expected or not item.isfile():
-                raise ValueError("В архиве другой состав ключей или сертификатов")
+                raise ValueError(conflict)
             path = expected[name]
-            if path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
-                raise ValueError("Архив изменит штатные профили или удостоверяющий центр")
+            if path.resolve() != path or not path.is_file() or path.stat().st_size != item.size:
+                raise ValueError(conflict)
             with tar.extractfile(item) as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != checksum(path):
-                    raise ValueError("Архив изменит штатные профили или удостоверяющий центр")
+                    raise ValueError(conflict)
             seen.add(name)
         if seen != set(expected) or not REQUIRED <= seen:
-            raise ValueError("Не все действующие ключи и сертификаты присутствуют в архиве")
+            raise ValueError(conflict)
 
 
-def restore(home, store, lock, digest, *, preserve=False):
+def restore(home, store, lock, digest):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Неверная сумма")
     from az_job_limits import check_manager
@@ -226,17 +247,18 @@ def restore(home, store, lock, digest, *, preserve=False):
         if checksum(plain) != digest:
             raise ValueError("Архив не подтверждён")
         check_target(home)
+        check_profiles(plain, home.parent)
         check_manager()
         export(home/"antizapret", store, lock, secret)
-        apply_stock(home, lock, digest, plain, preserve, temporary=plain.parent == Path(tmp))
+        apply_stock(home, lock, digest, plain, temporary=plain.parent == Path(tmp))
 
 
-def apply_stock(home, lock, digest, src, preserve, *, temporary=False):
+def apply_stock(home, lock, digest, src, *, temporary=False):
     with lock.open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check_target(home)
-        if preserve:
-            check_profiles(src)
+        # A revoke or key rotation may have completed during the timer or rescue export.
+        check_profiles(src, home.parent)
         from az_job_limits import check_manager
         check_manager()
         from az_restore_guard import Guard, sync
@@ -276,15 +298,12 @@ if __name__ == "__main__":
                 plain = open_stock(path, Path(temp), password() if awg_archive.encrypted_name(path) else "")
                 print(stage(home, store, plain, plan=sys.argv[1] == "check"))
             sys.exit(0)
-        if len(sys.argv) == 3 and sys.argv[1] == "restore":
-            restore(home, store, lock, sys.argv[2])
-            sys.exit(0)
-        if len(sys.argv) == 3 and sys.argv[1] in ("restore-safe", "restore-pair"):
+        if len(sys.argv) == 3 and sys.argv[1] in ("restore", "restore-safe", "restore-pair"):
             with Path("/run/az-hub-components.lock").open("a") as guard:
                 fcntl.flock(guard, fcntl.LOCK_EX)
                 if Path("/var/lib/az-hub/update/pending.json").exists():
                     raise ValueError("Сначала завершите обновление AZ Hub")
-                restore(home, store, lock, sys.argv[2], preserve=True)
+                restore(home, store, lock, sys.argv[2])
                 if sys.argv[1] == "restore-pair":
                     with (store / ".console-resume/stock-ok").open("x") as done:
                         done.write(sys.argv[2])

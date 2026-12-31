@@ -32,10 +32,10 @@ def detail(data, handle, tag):
         lines += ["", "Заявка о потере уже отправлена. Сброс HWID закрыт до решения."]
         if item["pending_loss"]:
             rows.append([("Отменить заявку о потере", "mine:q:c:" + item["pending_loss"])])
-        rows.append([("📝 Заявки", "mine:q:m:" + handle)])
+        rows.append([("📝 Мои заявки", "mine:q:m:" + handle)])
     else:
         if item["reset"]:
-            rows.append([("Сбросить HWID", f"mine:h:p:{handle}:{tag}")])
+            rows.append([("Сбросить привязку устройства", f"mine:h:p:{handle}:{tag}")])
         elif item["hwid"] and data["allowed"] and data["until"]:
             lines.extend(["", "Следующий сброс в этой карточке · " + utc(data["until"])])
             if data["uncertain"]:

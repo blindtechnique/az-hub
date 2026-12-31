@@ -3,6 +3,10 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 from typing import TypedDict
+import csv
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import io
 import os
 import re
 import sqlite3
@@ -20,6 +24,7 @@ LABELS = {
     "tg-enable": "Включение клиентского меню", "tg-disable": "Закрытие клиентского меню",
     "tg-invite": "Приглашение клиента", "tg-cancel": "Отмена приглашения",
     "tg-approve": "Привязка Telegram", "tg-unlink": "Отвязка Telegram",
+    "tg-id-bind": "Привязка клиента по Telegram ID",
     "tg-approve-follow": "Привязка Telegram с доступом по карточке",
     "tg-follow": "Доступ по карточке в Telegram", "tg-unfollow": "Отзыв выдачи в Telegram",
     "tg-allow": "Разрешение выдачи ссылки клиенту", "tg-deny": "Запрет выдачи ссылки клиенту",
@@ -47,7 +52,8 @@ LABELS = {
     "transport": "Транспорт VLESS", "delivery": "Страница подключения", "appearance": "Оформление",
     "components": "Компоненты", "home": "Публичная главная", "update-plans": "Запуск обновления", "base-plans": "Обновление AntiZapret",
     "adopt_mtproxyl": "Подключение MTProxyL",
-    "whatsapp": "Переключение обработки звонков WhatsApp",
+    "whatsapp": "Управление звонками WhatsApp",
+    "doctor_fix": "Доктор · восстановление службы",
     "warp-reconnect": "Переподключение WARP при пересборке",
     "mt_selfmask": "MTProxyL · переключить Selfmask",
     "mt-create": "MTProxyL · создание пользователя", "mt-bind": "MTProxyL · привязка",
@@ -83,40 +89,63 @@ def database(root: Path) -> Iterator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS actions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor INTEGER,
             action TEXT, target TEXT, status TEXT)""")
+        # Older records have only eight display characters. Never infer a
+        # client from those, even when today's registry has just one match.
+        db.execute("CREATE TABLE IF NOT EXISTS action_cards (id INTEGER PRIMARY KEY, digest TEXT NOT NULL)")
         yield db
 
 
+FORMATS = {
+    "doctor_fix": r"(?:kresd@[12]\.service|az-vless\.service|az-hub-page\.socket|az-vless-feed\.socket)",
+    "access": r"(?:mode-(?:az|vpn)-(?:on|off)|pause|resume|unlimited|retain|temporary:\d{1,5}|\+?\d{1,5}[mh]?|\d{4}-\d\d-\d\d)",
+    "speed": r"\d{1,6}(?:/\d{1,6})?",
+    "budget": r"(?:\+?\d{1,9}|reset|period-(?:day|week|month|off)|slow-\d{1,6}|block)",
+    "personal": r"daily|weekly|monthly|off", "vps": r"daily|weekly|monthly|off",
+    "report": r"daily|weekly|both|off",
+}
+
+
+def card_digest(key: str) -> str:
+    if type(key) is not str or not re.fullmatch("[0-9a-f]{20}", key):
+        raise ValueError("Проверьте ID карточки.")
+    return hashlib.sha256(key.encode("ascii")).hexdigest()
+
+
+class Event:
+    """A create operation only learns its registry key after the commit."""
+    key = ""
+
+    def bind(self, key: object) -> None:
+        if isinstance(key, str) and re.fullmatch("[0-9a-f]{20}", key):
+            self.key = key
+
+
 @contextmanager
-def action(root: Path, actor: int, name: str, target: object = None, *, value: object = None) -> Iterator[None]:
+def action(root: Path, actor: int, name: str, target: object = None, *, value: object = None) -> Iterator[Event]:
     if type(actor) is not int or not 0 < actor < 2**52:
         raise ValueError
-    with _record(root, actor, name, target, value):
-        yield
+    with _record(root, actor, name, target, value) as event:
+        yield event
 
 
-def console(root: Path, name: str, target: object = None, value: object = None) -> AbstractContextManager[None]:
+def console(root: Path, name: str, target: object = None, value: object = None) -> AbstractContextManager[Event]:
     # Actor zero is reserved for local administration. Never accepted on IPC.
     return _record(root, 0, name, target, value)
 
 
 @contextmanager
-def _record(root: Path, actor: int, name: str, target: object, value: object) -> Iterator[None]:
+def _record(root: Path, actor: int, name: str, target: object, value: object) -> Iterator[Event]:
     if name not in LABELS:
         raise ValueError
+    event = Event()
     subject = ""
     if type(target) is int and 0 < target < 2**52:
         subject = str(target)
     elif isinstance(target, str) and re.fullmatch("[0-9a-f]{20}", target):
         subject = target[:8]
+        event.bind(target)
     # Only strictly enumerated, non-secret policy arguments may reach the journal.
-    formats = {
-        "access": r"(?:mode-(?:az|vpn)-(?:on|off)|pause|resume|unlimited|retain|temporary:\d{1,5}|\+?\d{1,5}[mh]?|\d{4}-\d\d-\d\d)",
-        "speed": r"\d{1,6}(?:/\d{1,6})?",
-        "budget": r"(?:\+?\d{1,9}|reset|period-(?:day|week|month|off)|slow-\d{1,6}|block)",
-        "personal": r"daily|weekly|monthly|off", "vps": r"daily|weekly|monthly|off",
-        "report": r"daily|weekly|both|off",
-    }
-    if name in formats and isinstance(value, str) and re.fullmatch(formats[name], value, re.ASCII):
+    if name in FORMATS and isinstance(value, str) and re.fullmatch(FORMATS[name], value, re.ASCII):
         subject = (subject + " · " if subject else "") + value
     elif name == "access" and isinstance(value, str) and value.startswith("matrix:"):
         from az_connections import MATRIX_ACTION
@@ -131,9 +160,13 @@ def _record(root: Path, actor: int, name: str, target: object, value: object) ->
         if row is None:
             raise sqlite3.DatabaseError("Не удалось зарегистрировать действие")
         db.execute("DELETE FROM actions WHERE id<=?", (row - LIMIT,))
+        db.execute("DELETE FROM action_cards WHERE id<=?", (row - LIMIT,))
+        if event.key:
+            db.execute("INSERT INTO action_cards VALUES(?,?)", (row, card_digest(event.key)))
+    initial = event.key
     status = "error"
     try:
-        yield
+        yield event
         status = "ok"
     except PermissionError:
         status = "denied"
@@ -141,7 +174,11 @@ def _record(root: Path, actor: int, name: str, target: object, value: object) ->
     finally:
         try:
             with database(root) as db:
-                db.execute("UPDATE actions SET status=? WHERE id=?", (status, row))
+                if event.key and event.key != initial:
+                    subject = event.key[:8]
+                changed = db.execute("UPDATE actions SET status=?, target=? WHERE id=?", (status, subject, row))
+                if changed.rowcount and event.key and event.key != initial:
+                    db.execute("INSERT OR REPLACE INTO action_cards VALUES(?,?)", (row, card_digest(event.key)))
         except (OSError, sqlite3.Error):
             # An operation may already have committed. Never request a retry for an audit error.
             import sys
@@ -153,12 +190,93 @@ class AuditPage(TypedDict):
     rows: list[list[str | int]]
 
 
-def page(root: Path, offset: int) -> AuditPage:
-    if type(offset) is not int or not 0 <= offset < LIMIT:
+def entries(root: Path, key: str, offset: int, count: int, start: int = 0, end: int = 2**40) -> list[tuple]:
+    if type(offset) is not int or not 0 <= offset < LIMIT or type(key) is not str:
         raise ValueError
+    sql = "SELECT at, actor, action, target, status FROM actions WHERE at>=? AND at<?"
+    args: list[str | int] = [start, end]
+    if key:
+        sql += " AND id IN (SELECT id FROM action_cards WHERE digest=?)"
+        args.append(card_digest(key))
     with database(root) as db:
-        rows = db.execute("SELECT at,actor,action,target,status FROM actions ORDER BY id DESC LIMIT ? OFFSET ?",
-                          (PAGE + 1, offset)).fetchall()
+        return db.execute(sql + " ORDER BY id DESC LIMIT ? OFFSET ?", (*args, count, offset)).fetchall()
+
+
+def safe_target(op: str, subject: object, *, export: bool = False) -> str:
+    """Revalidate old rows. No free text, confirmation data or message bodies."""
+    if not isinstance(subject, str) or not subject or len(subject) > 256:
+        return ""
+    label, sep, policy = subject.partition(" · ")
+    if not sep and op in FORMATS and re.fullmatch(FORMATS[op], label, re.ASCII) and not re.fullmatch("[0-9a-f]{8}", label):
+        policy, label = label, ""
+    if op in ("add", "remove", "demote", "promote", "admin-roles", "notifications", "personal", "report", "vps"):
+        if not re.fullmatch("[1-9][0-9]{0,15}", label):
+            label = ""
+        elif export:
+            label = "Аккаунт"
+    elif not re.fullmatch("[0-9a-f]{8}", label):
+        label = ""
+    if policy and not (op in FORMATS and re.fullmatch(FORMATS[op], policy, re.ASCII)):
+        cell = r"[+−](?:wg|awg2|awg3|awg31|openvpn|vless)\.(?:az|vpn)"
+        if op != "access" or not re.fullmatch(cell + "(?: " + cell + "){0,11}", policy):
+            policy = ""
+    return " · ".join(part for part in (label, policy) if part)
+
+
+def page(root: Path, offset: int, key: str = "") -> AuditPage:
+    rows = entries(root, key, offset, PAGE + 1)
     return dict(more=len(rows) > PAGE, rows=[
-        [time.strftime("%d.%m.%Y %H:%M", time.gmtime(at)), actor, LABELS[op], subject, STATUS[status]]
+        [time.strftime("%d.%m.%Y %H:%M", time.gmtime(at)), actor, LABELS[op], safe_target(op, subject), STATUS[status]]
         for at, actor, op, subject, status in rows[:PAGE]])
+
+
+def period(value: str) -> tuple[date, date]:
+    if type(value) is not str or len(value) > 32:
+        raise ValueError
+    if value in ("1", "7", "30"):
+        last = datetime.now(timezone.utc).date()
+        return last - timedelta(days=int(value)-1), last
+    dates = value.split()
+    if len(dates) not in (1, 2) or not all(re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}", d) for d in dates):
+        raise ValueError("Введите одну или две даты в формате ДД.ММ.ГГГГ.")
+    first, last = (datetime.strptime(d, "%d.%m.%Y").date() for d in (dates[0], dates[-1]))
+    if first > last:
+        raise ValueError("Проверьте порядок дат.")
+    return first, last
+
+
+def export(root: Path, key: str, value: str) -> dict[str, str | int]:
+    first, last = period(value)
+    epoch = date(1970, 1, 1)
+    rows = entries(root, key, 0, LIMIT, (first - epoch).days * 86400, ((last - epoch).days + 1) * 86400)
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, delimiter=";")
+    writer.writerow(["Время UTC", "Инициатор", "Действие", "Объект и параметры", "Результат"])
+    actors: dict[int, str] = {}
+    for at, actor, op, subject, status in rows:
+        who = actors.setdefault(actor, f"Telegram {len(actors) + 1}") if actor else "CLI"
+        obj = safe_target(op, subject, export=True)
+        # A fixed prefix also keeps spreadsheets from evaluating formula-like parameters.
+        writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at)), who, LABELS[op],
+                         "· " + obj if obj else "", STATUS[status]])
+    scope = "client" if key else "audit"
+    return dict(name=f"az-hub-{scope}-{first}-{last}.csv", count=len(rows), csv="\ufeff" + out.getvalue())
+
+
+def save_export(root: Path, key: str, value: str) -> str:
+    import tempfile
+    result = export(root, key, value)
+    if not result["count"]:
+        return "За этот период записей нет."
+    folder = root / "var/backups/az-hub-audit"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
+        raise PermissionError("Проверьте права каталога экспорта.")
+    with tempfile.NamedTemporaryFile(dir=folder, suffix="-" + str(result["name"]), delete=False) as out:
+        try:
+            out.write(str(result["csv"]).encode())
+            out.flush()
+        except OSError:
+            Path(out.name).unlink(missing_ok=True)
+            raise
+    return f'Записей {result["count"]} · {out.name}'

@@ -277,8 +277,11 @@ class Cases(unittest.TestCase):
             schedule.main(["--schedule", "report", "both"], self.root)
             with self.assertRaises(ValueError):
                 schedule.main(["--schedule", "report", "monthly"], self.root)
-            with patch("builtins.input", side_effect=["x", "7", "2", "5", "3", "4", "0", "1", "0", "5", "1", "", "0", "0"]):
+            # Maintenance → VPS backups → weekly, Reports → owner → off.
+            answers = ["x", "7", "4", "2", "0", "4", "3", "4", "0", "0"]
+            with patch("builtins.input", side_effect=answers) as prompts:
                 schedule.main(["--menu"], self.root)
+            self.assertEqual(prompts.call_count, len(answers))
         self.assertIn("понедельникам", self.tasks.describe("vps", 0))
         self.assertEqual(self.tasks.describe("report", 42), "Выключено")
         with patch.object(schedule.time, "time", return_value=self.monday), \

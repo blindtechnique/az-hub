@@ -5,6 +5,7 @@ import re
 import secrets
 from typing import TextIO
 
+import az_connections
 import az_identity
 from az_identity import Record
 from az_registry_cards import service
@@ -213,6 +214,8 @@ def apply(root: Path, path: Path, groups: dict[str, Record], view: dict[str, Rec
             forget_key(ref)
     elif op == "device-recover":
         if recovered:
+            if pending == "vless":
+                az_connections.first_vless(group, card["profiles"])
             group["refs"].append(recovered)
             device["refs"].append(recovered)
         device.pop("pending")
@@ -224,6 +227,8 @@ def apply(root: Path, path: Path, groups: dict[str, Record], view: dict[str, Rec
         if found != [receipt] or any(found[0] in g["refs"] for g in groups.values()):
             raise ValueError("Проверьте отдельный профиль " + name + ". Автоматическая привязка невозможна")
         device.pop("pending")
+        if svc == "vless":
+            az_connections.first_vless(group, card["profiles"])
         group["refs"].extend(found)
         device["refs"].extend(found)
     elif op == "device-hwid":

@@ -202,7 +202,7 @@ server {
 def clients():
     for svc in ("antizapret", "vpn", "antizapret3", "vpn3"):
         run("awg-client", "add", "alice", svc, "--ttl", "7d")
-    run("az-vless", "add", "alice", "--days", "7", "--quota", "2")
+    run("az-vless", "add", "alice", "--initial-mode", "both", "--days", "7", "--quota", "2")
 
 
 def bundle(*args):

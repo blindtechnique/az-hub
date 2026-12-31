@@ -11,8 +11,8 @@ from bot_keyboard import back, kb
 import client_portal as portal
 from message_format import utc
 
-KINDS = {"new": "Запросить доступ", "access": "Открыть доступ", "protocol": "Добавить протокол",
-         "budget": "Увеличить квоту", "speed": "Повысить скорость", "term": "Продлить срок"}
+KINDS = {"new": "Запросить доступ", "access": "Открыть доступ", "protocol": "Запросить другой способ подключения",
+         "budget": "Добавить трафик", "speed": "Повысить скорость", "term": "Продлить срок"}
 STATES = {"pending": "⏳ Ожидает решения", "running": "⚙️ Выполняется", "review": "🔎 На проверке",
           "done": "✅ Выполнена", "declined": "Отклонена", "cancelled": "Отменена",
           "skipped": "Не применена", "expired": "Срок заявки истёк"}
@@ -59,8 +59,10 @@ async def notify_client(bot, decision):
 def render(data, handle, step, arg):
     opts = data["options"]
     home = "mine:q:m:" + handle
-    title = "📝 <b>Заявки</b>" + (" · " + escape(data["name"]) if data["name"] else "")
+    title = "📝 <b>Мои заявки</b>" + (" · " + escape(data["name"]) if data["name"] else "")
     reason = data.get("intake_limit")
+    if step == "k" and arg in KINDS and not any(v["kind"] == arg for v in opts.values()):
+        step = "m"  # A shortcut can outlive a policy change or a concurrent submission.
     if step == "p" and handle == "-" and arg == "new" and not opts:
         # A previous keyboard can outlive the last free place in the inbox.
         step = "m"

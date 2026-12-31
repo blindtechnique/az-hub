@@ -86,7 +86,7 @@ async def menu(c, data, *, owner, private_admin, show):
         rows.append([("За вчера", "schedule:report:preview-daily"),
                      ("За неделю", "schedule:report:preview-weekly")])
         note[kind] += " Кнопки внизу показывают образец без изменения расписания."
-    rows.append(back("notify:menu" if kind == "report" else "schedule:menu"))
+    rows.append(back("menu:reports" if kind == "report" else "schedule:menu"))
     return await show(c, f"{title}\n{current}\n\n{note[kind]}\nВремя запуска {schedule.HOURS[kind]:02}:00 UTC.", kb(rows))
 
 
