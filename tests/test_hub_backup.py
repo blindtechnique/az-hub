@@ -93,6 +93,35 @@ class Cases(unittest.TestCase):
         args = ["--stock-sha256", backup.digest(native), "--hub-sha256", backup.digest(self.file)]
         return home.parent, native, args
 
+    def test_calls_pending_forbids_snapshot_and_restore_until_recovery(self):
+        pending = self.a.root / "var/lib/az-hub/components/whatsapp-pending.json"
+        pending.parent.mkdir(exist_ok=True, parents=True)
+        pending.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Звонки WhatsApp"), self.a.locked():
+            self.fail("unexpected write access")
+        with patch("az_stock.export") as export, self.assertRaisesRegex(ValueError, "Звонки WhatsApp"):
+            backup.bundle(self.a, "fixture")
+        export.assert_not_called()
+        pending.unlink()
+        with self.a.locked():
+            self.assertTrue(self.a.writers)
+
+    def test_calls_and_backup_interlock_even_before_first_journal(self):
+        import az_calls
+        root = self.a.root
+        # The first operation has no pre-existing lock from the other subsystem.
+        with az_calls.locked(root):
+            with self.assertRaises(backup.BackupBusy), self.a.locked():
+                self.fail("concurrent backup")
+        with self.b.locked():
+            with self.assertRaisesRegex(az_calls.Refused, "резервного"), az_calls.locked(self.b.root):
+                self.fail("concurrent call switch")
+        for host in (self.a, self.b):
+            with host.locked():
+                self.assertTrue(host.writers)
+            with az_calls.locked(host.root):
+                self.assertFalse((host.root / az_calls.PENDING).exists())
+
     def test_legacy_update_requires_held_components_lock(self):
         import fcntl
         lock = self.root / "components.lock"
@@ -158,24 +187,76 @@ class Cases(unittest.TestCase):
                 r.main(plan, root)
             self.assertFalse((root / "var/lib/az-hub/recovery").exists())
 
+    def issued_stock(self):
+        import az_stock
+        import tarfile
+        home, store = self.a.root / "root", self.a.store
+        home.mkdir()
+        native = self.root / "issued.tar.gz"
+        with tarfile.open(native, "w:gz") as tar:
+            for name in sorted(az_stock.REQUIRED | {"easyrsa3/pki/index.txt", "easyrsa3/pki/serial",
+                                                    "easyrsa3/pki/revoked/certs_by_serial/42.crt"}):
+                base = "etc" if name.startswith("wireguard/") else "etc/openvpn"
+                path = self.a.root / base / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+                tar.add(path, arcname=name)
+        digest = backup.digest(native)
+        receipts = store / ".stock-issued"
+        receipts.mkdir(mode=0o700, parents=True)
+        (receipts / digest).touch()
+        return home, store, native, digest
+
+    def test_late_stock_rechecks_receipt_against_live_access_before_each_write(self):
+        import az_stock
+        home, store, native, digest = self.issued_stock()
+        lock = self.a.root / "run/stock.lock"
+        self.assertEqual(az_stock.stage(home, store, native, plan=True), digest)
+        pki = self.a.root / "etc/openvpn/easyrsa3/pki"
+        wg = self.a.root / "etc/wireguard"
+        for path in (wg / "key", wg / "vpn.conf", pki / "index.txt",
+                     pki / "revoked/certs_by_serial/42.crt", pki / "issued/antizapret-server.crt"):
+            with self.subTest(path=path.name):
+                saved = path.read_bytes()
+                changed = bytes([saved[0] ^ 1]) + saved[1:]
+                path.write_bytes(changed)
+                for plan in (True, False):
+                    with self.assertRaisesRegex(ValueError, "Архив изменит"):
+                        az_stock.stage(home, store, native, plan=plan)
+                self.assertEqual(path.read_bytes(), changed)
+                path.write_bytes(saved)
+        self.assertFalse(list(store.glob("stock-restore-*")))
+        self.assertFalse((self.a.root / "var/lib/az-hub-schedules/vps-password").exists())
+        self.assertEqual(az_stock.stage(home, store, native), digest)
+        # A new certificate after approval must prevent even the rescue export.
+        extra = pki / "issued/new.crt"
+        extra.write_bytes(b"new")
+        with patch.object(az_stock, "export") as rescue, self.assertRaisesRegex(ValueError, "Архив изменит"):
+            az_stock.restore(home, store, lock, digest)
+        rescue.assert_not_called()
+        extra.unlink()
+        # A revoke during rescue must stop before client.sh or any plaintext copy in /root.
+        def revoke(*args):
+            (pki / "index.txt").write_text("R revoked")
+        with (patch.object(az_stock, "export", side_effect=revoke),
+              patch("az_restore_guard.Guard.arm_stock") as arm,
+              self.assertRaisesRegex(ValueError, "Архив изменит")):
+            az_stock.restore(home, store, lock, digest)
+        arm.assert_not_called()
+        self.assertEqual((pki / "index.txt").read_text(), "R revoked")
+        self.assertFalse(list(home.iterdir()))
+
     def test_stock_stage_sealed_and_safety_backup_without_interactive_password(self):
         import az_stock
         import az_schedule
-        self.vless(self.a, fixture())
-        _, native, _ = self.recovery_pair()
-        home = self.a.root/"root"
-        store = self.a.store
-        receipts = store/".stock-issued"
-        receipts.mkdir(mode=0o700,parents=True)
-        digest = backup.digest(native)
-        (receipts/digest).touch()
+        home, store, native, digest = self.issued_stock()
         self.assertEqual(az_stock.stage(home,store,native), digest)
         sealed, = store.glob("stock-restore-*")
         self.assertTrue(sealed.name.endswith(".tar.gz.enc"))
         self.assertTrue(sealed.read_bytes().startswith(backup.awg.MAGIC))
         key = self.a.root/"var/lib/az-hub-schedules/vps-password"
         self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-        def execute(home, lock, expected, plain, preserve, *, temporary):
+        def execute(home, lock, expected, plain, *, temporary):
             self.assertTrue(temporary)
             self.assertEqual(backup.digest(plain), expected)
         with patch.object(az_stock,"export") as rescue, patch.object(az_stock,"apply_stock",side_effect=execute):
@@ -711,6 +792,27 @@ class Cases(unittest.TestCase):
                 self.fail("a partial transfer must not produce an archive")
         self.assertIn("перенос", f.call("awg-backup.sh", "backup", f.file, fail=True).stderr)
 
+    def test_cli_signs_with_key_published_during_first_backup(self):
+        self.page(self.a)
+        link = os.link
+        key = self.a.key
+        published = []
+
+        def finish_install(src, dst):
+            self.assertEqual(dst, key)
+            # The installer wins just before the first CLI backup publishes.
+            with patch.object(os, "link", link):
+                backup.az_paths.prepare_backup_key(self.a.root)
+            published.append(key.read_bytes())
+            link(src, dst)
+
+        with patch.object(os, "link", side_effect=finish_install), patch.dict(os.environ, BACKUP_PASS="fixture-password"):
+            archive = self.cli(self.a, "backup", self.file, "--encrypt")
+        self.assertEqual(published, [key.read_bytes()])
+        self.assertEqual(key.stat().st_nlink, 1)
+        with patch.dict(os.environ, BACKUP_PASS="fixture-password"):
+            self.cli(self.a, "restore", archive, "--plan")
+
     def test_signed_encrypted_and_bundle(self):
         self.page(self.a)
         (self.a.dest / "bot.env").write_text("private")
@@ -1022,6 +1124,8 @@ for name in backup.page_style.SITES:
 
     def test_wal_history_and_style(self):
         self.page(self.a)
+        contact = self.a.style.with_name("support-url")
+        contact.write_text("https://t.me/az_test_support\n")
         self.a.style.write_text('{"heading":"Source","accent":"#aa2200"}')
         db = sqlite3.connect(self.a.db)
         self.addCleanup(db.close)
@@ -1030,15 +1134,20 @@ for name in backup.page_style.SITES:
         db.execute("UPDATE totals SET n=9")
         db.commit()
         self.a.style.write_text('{"heading":"Other"}')
+        contact.write_text("https://t.me/other_support\n")
         self.cli(self.a, "restore", self.file, "--apply")
+        self.assertEqual(contact.read_text().strip(), "https://t.me/other_support")
         self.assertEqual(page_style.read()["heading"], "Source")
         self.assertEqual(db.execute("SELECT n FROM totals").fetchone(), (9,))
         self.page(self.b)
         self.migrate("--plan")
         self.assertFalse(self.b.db.exists() or self.b.style.exists())
+        migrated = self.b.style.with_name("support-url")
+        self.assertFalse(migrated.exists())
         with self.assertRaises(ValueError):
             self.migrate("--apply")
         self.migrate("--apply", "--accept-clients")
+        self.assertEqual(migrated.read_text().strip(), "https://t.me/az_test_support")
         with sqlite3.connect(self.b.db) as restored:
             self.assertEqual(restored.execute("SELECT n FROM totals").fetchone(), (5,))
         with self.assertRaises(ValueError):
@@ -1136,16 +1245,262 @@ for name in backup.page_style.SITES:
         def apply(config):
             if not config["users"]:
                 self.checkpoint(self.b, state, {"user>>>alice@vpn>>>traffic>>>downlink": 17})
+            else:
+                (self.b.dest / "expiry.tsv").write_text("concurrent change")
             self.b.v.write_bytes(m.encode(config))
             self.checkpoint(self.b, config)
 
-        with patch.object(m, "apply", apply), patch.object(backup.Hub, "writer_state", side_effect=[1, 2]):
+        with patch.object(m, "apply", apply):
             with self.assertRaisesRegex(ValueError, "изменились AWG"):
                 self.migrate("--apply", "--accept-clients")
         with closing(sqlite3.connect(self.b.db)) as db:
             self.assertEqual(db.execute("SELECT up,down FROM vless_daily").fetchall(), [(0, 17)])
         with self.assertRaisesRegex(ValueError, "история статистики"):
             self.migrate("--plan")
+
+    def test_relink_vless_requires_same_owner_signed_proof_and_fresh_plan(self):
+        hub = backup.registry
+        h = self.a
+        state = fixture()
+        source = state["users"]["alice"]
+        source.update(page_apps=["happ"], page_json=False,
+                      hub_access=dict(until=0, paused=False, disabled_modes=["vpn"]))
+        self.vless(h, state)
+        counter = "user>>>alice@az>>>traffic>>>uplink"
+        self.checkpoint(h, state, {counter: 120})
+        before = m.device_ref(source)
+        other = self.root / "source/etc/wireguard/antizapret.conf"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("# Client = one\n[Peer]\nPublicKey = AAA\nAllowedIPs = 10.77.1.5/32\n")
+        wg = hub.fingerprint("wg/antizapret", "AAA")
+        key = "a"*20
+        previous = m.traffic_snapshot(state, "", {})["users"]["alice"]["identity"]
+        page = hub.fingerprint(m.mobile_path(state, source, "page-az"))
+        group = dict(refs=[before, wg], description="original", public=[before],
+                     speed=dict(down=8, up=8), connections={"vless": {"vpn": False}},
+                     share=dict(token="e"*64, items=[dict(ref=before, fmt="vless", mode="az", digest=page)]),
+                     budget=dict(limit=10000, used=163, marks={before:120}, vless={before:previous}))
+        hub.save(h.reg, {key:group})
+        os.environ["BACKUP_PASS"] = "local-relink-test"
+        archive = self.cli(h, "backup", self.file, "--encrypt")
+        def relink(*args):
+            os.environ["BACKUP_PASS"] = "local-relink-test"
+            return self.cli(h, "restore", archive, "--relink-vless", "alice", *args)
+        # 10 extra bytes on the old pair, then 25 on the new pair in the same Xray run.
+        self.checkpoint(h, state, {counter:130})
+        new = m.p.new_user()
+        target = dict(source, az=new["az"], vpn=new["vpn"])
+        after = m.device_ref(target)
+        current = dict(state, users={"alice": target})
+        h.v.write_bytes(m.encode(current))
+        self.checkpoint(h, current, {counter:155})
+        saved = h.reg.read_bytes()
+        code = relink("--plan")
+        self.assertEqual(h.reg.read_bytes(), saved)
+        with self.assertRaises(ValueError):
+            relink("--apply", "--confirm-relink", "0"*24)
+        with self.assertRaises(ValueError):
+            relink("--plan", "--recover-stats")
+        for patch_fields in (dict(token=new["token"]), dict(page_json=True), dict(hub_access={}),
+                             dict(az=source["az"], vpn=source["vpn"])):
+            h.v.write_bytes(m.encode(dict(state, users={"alice":dict(target, **patch_fields)})))
+            with self.assertRaises(ValueError):
+                relink("--apply", "--confirm-relink", code)
+            self.assertEqual(h.reg.read_bytes(), saved)
+        h.v.write_bytes(m.encode(current))
+        hub.save(h.reg, {key:dict(group, description="newer")})
+        with self.assertRaisesRegex(ValueError, "План сопоставления"):
+            relink("--apply", "--confirm-relink", code)
+        code = relink("--plan")
+        def ledger():
+            with closing(sqlite3.connect(h.db)) as db:
+                return db.execute("SELECT * FROM vless_daily ORDER BY identity").fetchall()
+        history = ledger()
+        self.assertEqual(len(history), 2)
+        # Reconciliation must also work if the cap was removed or a new
+        # accounting period began during the gap. Test on private copies.
+        from copy import deepcopy
+        import az_vless_relink
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            db = data / h.db.name
+            with closing(sqlite3.connect(h.db)) as source_db, closing(sqlite3.connect(db)) as earlier:
+                source_db.backup(earlier)
+                earlier.execute("DELETE FROM vless_clients WHERE identity<>?", (previous,))
+                earlier.commit()
+            latest = m.traffic_snapshot(current, "", {})["users"]["alice"]["identity"]
+            def account(q):
+                az_vless_relink._account(h, data, key, dict(group, budget=q),
+                                         hub.inspect(h.root), before, after, previous, latest)
+            uncapped = dict(used=163, limit=0, marks={}, vless={})
+            account(uncapped)
+            self.assertEqual(uncapped, dict(used=163, limit=0, marks={}, vless={}))
+            periodic = deepcopy(group["budget"])
+            periodic.update(period="day", next_reset=1, base_limit=periodic["limit"])
+            with self.assertRaisesRegex(ValueError, "сверки периода"):
+                account(periodic)
+            # All sample traffic preceded the start of this synthetic UTC day.
+            now = int(time.time()) + 2 * 86400
+            periodic["next_reset"] = hub.quota_module().bounds("day", now)[1]
+            with patch.object(az_vless_relink.time, "time", return_value=now):
+                account(periodic)
+            self.assertEqual(periodic["used"], 163)
+            self.assertEqual(periodic["marks"], {after:25})
+        relink("--apply", "--confirm-relink", code)
+        linked = hub.load(h.reg)[key]
+        self.assertEqual(linked["client_id"], group["client_id"])
+        self.assertEqual(linked["refs"], [after, wg])
+        self.assertEqual(linked["public"], [after])
+        self.assertEqual(linked["description"], "newer")
+        self.assertEqual(linked["speed"], group["speed"])
+        self.assertEqual(linked["connections"], group["connections"])
+        self.assertEqual(linked["share"]["token"], group["share"]["token"])
+        self.assertEqual(linked["share"]["items"], [dict(ref=after, fmt="vless", mode="az",
+                         digest=hub.fingerprint(m.mobile_path(current, target, "page-az")))])
+        self.assertEqual(linked["budget"]["used"], 198)
+        self.assertEqual(linked["budget"]["marks"], {after:25})
+        self.assertEqual(h.v.read_bytes(), m.encode(current))
+        self.assertEqual(ledger(), history)
+        with self.assertRaises(ValueError):
+            relink("--apply", "--confirm-relink", code)
+        for total, expected in ((155, 198), (165, 208), (165, 208)):
+            self.checkpoint(h, current, {counter:total})
+            hub.quota_module().account(h.root, {key:linked}, hub.inspect(h.root))
+            self.assertEqual(linked["budget"]["used"], expected)
+
+    def test_late_encrypted_restore_keeps_rotated_users_and_only_current_page(self):
+        g = test_hub_share.Grants()
+        g.setUp()
+        self.addCleanup(g.doCleanups)
+        h = backup.Hub(g.root)
+        (g.root / "run").mkdir(exist_ok=True)
+        h.page.parent.mkdir(exist_ok=True)
+        self.page(h)
+        h.style.write_text('{"heading":"Original"}')
+        state = dict(fixture(), base="https://example.org/az")
+        state["users"]["removed"] = m.p.new_user()
+        self.vless(h, state)
+        g.put("root/antizapret/client/amneziawg/antizapret/antizapret-alex-am.conf", g.raw)
+
+        def resolve(token):
+            return test_hub_share.share.resolve(g.root, token, standalone=True)
+
+        old = g.issue()
+        revoked_file = json.loads(resolve(old)[1])["bundles"][0]["file"]
+        admin = g.put("opt/antizapret-awg/bot.env", "AWG_BOT_ADMINS=1,2\n")
+        os.environ["BACKUP_PASS"] = "local-late-test"
+        archive = self.cli(h, "backup", self.file, "--encrypt", "--include-bot")
+        self.assertTrue(archive.read_bytes().startswith(backup.awg.MAGIC))
+
+        def restore(action):
+            os.environ["BACKUP_PASS"] = "local-late-test"
+            self.cli(h, "restore", archive, action)
+
+        h.style.write_text('{"heading":"Later"}')
+        restore("--plan")
+        g.apply("unshare")
+        current = g.issue()
+        self.assertNotEqual(current, old)
+        file = json.loads(resolve(current)[1])["bundles"][0]["file"]
+        ref = g.call("show")["profiles"][0]["ref"]
+        g.apply("wg-policy", ref + ":incy:off:v2")
+        self.assertIsNone(resolve(file))
+        quota = m.meter("alice", 1024, ("a"*32, {}))
+        quota.update(up=80, down=400)
+        live = dict(state, users={"alice": dict(m.p.new_user(3), quota=quota),
+                                  "new": m.p.new_user(1)})
+        h.v.write_bytes(m.encode(live))
+        admin.write_text("AWG_BOT_ADMINS=1\n")
+        before = {p: p.read_bytes() for p in (h.v, h.reg, admin, h.key, g.server, g.wg)}
+        page = resolve(current)
+        self.assertTrue(page)
+        feed = json.loads(page[1])["incy"]
+        profiles = resolve(feed)
+        self.assertEqual(profiles[0], "incy")
+        self.assertEqual([p["type"] for p in json.loads(profiles[1])["profiles"]], ["amneziawg"])
+        for action in ("--apply", "--plan", "--apply"):
+            restore(action)
+            self.assertEqual(page_style.read()["heading"], "Original")
+            for path, data in before.items():
+                self.assertEqual(path.read_bytes(), data, path.name)
+            self.assertEqual(m.read()["users"], live["users"])
+            self.assertEqual(resolve(current), page)
+            self.assertEqual(resolve(feed), profiles)
+            self.assertIsNone(resolve(old))
+            self.assertIsNone(resolve(revoked_file))
+            self.assertIsNone(resolve(file))
+        self.assertEqual(len(list(h.store.glob("*.tar.gz.enc"))), 1)
+
+    def test_late_stats_appearing_during_rescue_survive_refusal(self):
+        self.page(self.a)
+        self.a.style.write_text('{"heading":"Saved"}')
+        with closing(sqlite3.connect(self.a.db)) as db:
+            db.executescript("CREATE TABLE totals(n); INSERT INTO totals VALUES(5);")
+        self.cli(self.a, "backup", self.file)
+        self.a.db.unlink()
+        self.a.style.write_text('{"heading":"Live"}')
+        publish = self.a.publish
+
+        def concurrent(*args):
+            result = publish(*args)
+            with closing(sqlite3.connect(self.a.db)) as db:
+                db.executescript("CREATE TABLE totals(n); INSERT INTO totals VALUES(100);")
+            return result
+
+        with patch.object(self.a, "publish", side_effect=concurrent), self.assertRaisesRegex(ValueError, "статистик"):
+            self.cli(self.a, "restore", self.file, "--recover-stats", "--apply")
+        with closing(sqlite3.connect(self.a.db)) as db:
+            self.assertEqual(db.execute("SELECT n FROM totals").fetchall(), [(100,)])
+        self.assertEqual(page_style.read()["heading"], "Live")
+
+    def test_late_stats_missing_database_with_orphaned_transactions(self):
+        Path(str(self.a.db) + "-shm").write_bytes(bytes(32768))
+        for suffix in ("-wal", "-journal"):
+            path = Path(str(self.a.db) + suffix)
+            path.touch()
+            self.assertTrue(backup.empty_db(self.a.db))
+            path.write_bytes(b"pending transactions")
+            self.assertFalse(backup.empty_db(self.a.db))
+            self.assertEqual(path.read_bytes(), b"pending transactions")
+            path.unlink()
+        self.assertFalse(self.a.db.exists())
+
+    def test_late_empty_registry_is_not_a_lost_registry(self):
+        self.page(self.a)
+        ref = "f" * 64
+        backup.registry.save(self.a.reg, {ref[:20]: dict(refs=[ref], description="private", public=[])})
+        self.cli(self.a, "backup", self.file)
+        backup.registry.save(self.a.reg, {})
+        self.assertTrue(self.a.reg.is_file())
+        self.cli(self.a, "restore", self.file, "--apply")
+        for action in ("--plan", "--apply"):
+            with self.assertRaisesRegex(ValueError, "Реестр существует"):
+                self.cli(self.a, "restore", self.file, "--recover-cards", action)
+        self.assertEqual(backup.registry.load(self.a.reg), {})
+
+    def test_late_vless_change_during_rescue_aborts_before_applying(self):
+        self.page(self.a)
+        self.a.style.write_text('{"heading":"Archived"}')
+        c = fixture()
+        self.vless(self.a, c)
+        self.cli(self.a, "backup", self.file)
+        self.a.style.write_text('{"heading":"Live"}')
+        self.a.v.write_bytes(m.encode(dict(c, update_hours=12)))
+        publish = self.a.publish
+
+        def revoke(*args):
+            result = publish(*args)
+            self.a.v.write_bytes(m.encode(dict(c, users={})))
+            return result
+
+        with (patch.object(self.a, "publish", side_effect=revoke),
+              patch.object(m, "apply") as apply,
+              self.assertRaisesRegex(ValueError, "изменились во время копирования")):
+            self.cli(self.a, "restore", self.file, "--apply")
+        apply.assert_not_called()
+        self.assertFalse(m.read()["users"])
+        self.assertEqual(page_style.read()["heading"], "Live")
 
     def test_vless_rollback_preserves_revocation_and_migration_rotates(self):
         c = fixture()
@@ -1415,6 +1770,63 @@ for name in backup.page_style.SITES:
         self.assertFalse(self.a.reg.exists())
         self.assertFalse(f.profile.exists())
 
+    def test_late_awg_legacy_keeps_live_history_exports_and_pki(self):
+        f = self.awg()
+        pki = f.r / "pki/pki"
+        pki.mkdir(parents=True)
+        index = pki / "index.txt"
+        (pki / "ca.crt").write_bytes(b"fixture")
+        index.write_text("valid")
+        with closing(sqlite3.connect(self.a.db)) as db:
+            db.executescript("CREATE TABLE totals(n); INSERT INTO totals VALUES(5);")
+            f.call("awg-backup.sh", "backup", f.file)
+            db.executescript("UPDATE totals SET n=75;")
+        index.write_text("revoked")
+        # A newer export derivative must not be deleted with the live directory.
+        extra = f.profile.with_suffix(".extra")
+        extra.write_bytes(b"keep")
+        before = {p: p.stat().st_ino for p in (f.profile, f.ledger, self.a.db)}
+        for flag in ("--telegram", "--preserve-profiles"):
+            f.restore(flag, "--plan")
+            f.restore(flag)
+            self.assertEqual(index.read_text(), "revoked")
+            self.assertEqual(extra.read_bytes(), b"keep")
+            self.assertEqual(before, {p: p.stat().st_ino for p in before})
+            with closing(sqlite3.connect(self.a.db)) as db:
+                self.assertEqual(db.execute("SELECT n FROM totals").fetchall(), [(75,)])
+        f.restore()
+        self.assertEqual(index.read_text(), "revoked")
+        with closing(sqlite3.connect(self.a.db)) as db:
+            self.assertEqual(db.execute("SELECT n FROM totals").fetchall(), [(75,)])
+
+    def test_late_awg_export_and_same_name_reissue_stop_before_write(self):
+        f = self.awg()
+        self.page(self.a)
+        self.a.style.write_text('{"heading":"Archived"}')
+        self.cli(self.a, "backup", self.file)
+        self.a.style.write_text('{"heading":"Live"}')
+        self.cli(self.a, "restore", self.file, "--plan")
+        f.restore("--telegram", "--plan")
+        for change in ("endpoint", "reissue"):
+            if change == "endpoint":
+                import client_endpoints
+                f.profile.write_bytes(client_endpoints.change_endpoint(f.profile.read_bytes(), host="later.example"))
+            else:
+                f.call(restore_cases.CLI, "del", "old", f.svc)
+                f.call(restore_cases.CLI, "add", "old", f.svc, "--ttl", "1h")
+            before = {p: p.read_bytes() for p in (f.profile, f.conf, f.ledger, self.a.style)}
+            f.log.write_text("")
+            for action in ("--plan", "--apply"):
+                with self.assertRaisesRegex(ValueError, "AWG"):
+                    self.cli(self.a, "restore", self.file, action)
+            f.restore("--telegram", fail=True)
+            f.restore(fail=True)
+            f.restore("--preserve-profiles", "--plan", fail=True)
+            self.assertNotIn("restart", f.log.read_text())
+            self.assertFalse(f.marker.exists())
+            self.assertFalse(list(self.a.store.glob("*.tar.gz.enc")))
+            self.assertEqual(before, {p: p.read_bytes() for p in before})
+
     def test_awg_restore_scope_and_failure(self):
         f = self.awg()
         foreign = f.e / "foreign.conf"
@@ -1507,21 +1919,11 @@ for name in backup.page_style.SITES:
     def test_stock_revocation_after_copy_leaves_no_plaintext_for_upstream(self):
         import az_job_limits
         import az_stock
-        home = self.root / "root"
-        home.mkdir()
-        pki = self.root / "etc/openvpn/easyrsa3/pki"
-        pki.mkdir(parents=True)
-        (pki / "ca.crt").write_bytes(b"fixture")
-        src = self.root / "fixture.tar.gz"
-        for name in ("private/ca.key", "issued/antizapret-server.crt", "private/antizapret-server.key"):
-            (pki/name).parent.mkdir(exist_ok=True)
-            (pki/name).write_bytes(b"fixture")
-        subprocess.run(["tar", "-czf", src, "-C", pki.parent.parent, "easyrsa3"], check=True)
-        with (patch.object(az_stock, "check_target"),
-              patch.object(az_job_limits, "check_manager", side_effect=[None, PermissionError()]),
+        home, _, src, digest = self.issued_stock()
+        with (patch.object(az_job_limits, "check_manager", side_effect=[None, PermissionError()]),
               patch.object(az_stock.subprocess, "run") as client):
             with self.assertRaises(PermissionError):
-                az_stock.apply_stock(home, self.root / "stock.lock", backup.digest(src), src, False)
+                az_stock.apply_stock(home, self.root / "stock.lock", digest, src)
             client.assert_not_called()
         self.assertEqual(list(home.iterdir()), [])
 
@@ -1772,6 +2174,7 @@ for name in backup.page_style.SITES:
             self.assertFalse(any(c[0]=="systemd-run" for c in calls))
             await click("apply:"+token())
             self.assertEqual(sum(c[0]=="systemd-run" for c in calls),1)
+            self.assertIn("restore-safe", next(c for c in calls if c[0] == "systemd-run"))
             self.assertEqual(bot.archives.resume_file(42).read_bytes(),payload)
             await click("load:resume")
             self.assertNotIn(42,bot.archives._pending_restore)
@@ -1790,9 +2193,9 @@ for name in backup.page_style.SITES:
             cb.data="restore:ask"
             await bot.on_cb(cb,state)
             await upload("old.tgz",legacy.read_bytes())
-            self.assertEqual(calls[-1][-2:],["--telegram","--plan"])
+            self.assertEqual(calls[-1][-2:],["--preserve-profiles","--plan"])
             await click("apply:"+token())
-            self.assertEqual(calls[-1][-1],"--telegram")
+            self.assertEqual(calls[-1][-1],"--preserve-profiles")
         with patch.multiple(bot.archives,show=AsyncMock(),run=run,make_archive=AsyncMock(),component_bundle=lambda:Path(__file__)), \
                 patch.multiple(backup_restore, HUB_ARCHIVES=self.root, BOOT_ID=boot), \
                 patch.multiple(bot, ADMINS={42}, OWNER=42), \

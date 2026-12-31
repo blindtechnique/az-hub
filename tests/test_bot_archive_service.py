@@ -83,6 +83,64 @@ class ArchiveService(unittest.TestCase):
             self.assertFalse(client.recv(1))
             return res
 
+    def test_first_telegram_hub_archive_roundtrip_with_read_only_signer(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import az_backup
+        import az_bot_runtime
+        import bot_upgrade
+
+        worker.az_paths.activate(self.base)
+        hub = az_backup.Hub(self.root)
+        hub.page.parent.mkdir(mode=0o700, parents=True)
+        hub.page.write_text('{"enabled":true,"base":"https://example.org"}')
+
+        # Use the real socket protocol and archive writer on a disposable root.
+        def local(cmd, *, password):
+            self.assertEqual(cmd[3:5], ["hub-backup", "backup"])
+            output = StringIO()
+            with patch.dict(os.environ, BACKUP_PASS=password), redirect_stdout(output):
+                result = az_backup.execute(hub, az_backup.parser().parse_args(cmd[4:]))
+            self.assertTrue(core.sealed(result))
+            self.archive = result.read_bytes()
+            return 0, output.getvalue().strip(), ""
+
+        with patch.dict(os.environ, AZ_HUB_RESTRICTED_WORKER="archive"), patch.object(worker, "run", local):
+            with self.assertRaisesRegex(ValueError, "ключа подписи"):
+                self.exchange(42, "make", "hub")
+        self.assertFalse(hub.key.exists())
+
+        units = self.root / "units"
+        units.mkdir()
+        (self.base / "bot-envs").mkdir(mode=0o700)
+        edits = bot_upgrade.bot_files(az_bot_runtime.ROOT, self.base)
+
+        def deploy():
+            with patch.object(az_bot_runtime, "account"):
+                bot_upgrade.isolated_files(self.base, units, edits, az_bot_runtime.directory(self.base) / "bin/python")
+
+        deploy()
+        key = hub.key.read_bytes()
+        hub.key.chmod(0o400)
+        hub.key.parent.chmod(0o500)
+        try:
+            with (patch.dict(os.environ, AZ_HUB_RESTRICTED_WORKER="archive"),
+                  patch.object(worker, "run", local),
+                  patch.object(os, "link", side_effect=AssertionError("archive worker tried to create a key"))):
+                header = self.exchange(42, "make", "hub")
+        finally:
+            hub.key.parent.chmod(0o700)
+        self.assertEqual(header["digest"], hashlib.sha256(self.archive).hexdigest())
+        self.assertEqual(hub.key.read_bytes(), key)
+        self.assertEqual(hub.key.stat().st_mode & 0o777, 0o400)
+        deploy()
+        self.assertEqual(hub.key.read_bytes(), key)
+        path = self.root / header["name"]
+        path.write_bytes(self.archive)
+        with (patch.dict(os.environ, BACKUP_PASS="dummy-personal-42"), redirect_stdout(StringIO()),
+              patch.object(az_backup.page_style, "CONFIG", hub.style)):
+            az_backup.execute(hub, az_backup.parser().parse_args(["restore", str(path), "--plan"]))
+
     def test_personal_password_schedule_and_revocation(self):
         task = self.make(43, "key-status").tasks
         task.change("personal", 43, "daily", now=86400)
@@ -517,6 +575,24 @@ class ArchiveService(unittest.TestCase):
                 self.exchange(44, "plan", "hub", blobs=dict(hub=b"overlay"))
             run.assert_called_once()
 
+    def test_stock_restore_revoke_after_preview_does_not_schedule_either_part(self):
+        pair = dict(stock=b"native", hub=b"overlay")
+        ticket = self.exchange(42, "plan", "both", blobs=pair)["confirm"]
+        self.commands.clear()
+
+        def recheck(cmd, *args, **kwargs):
+            result = self.run_command(cmd, *args, **kwargs)
+            if "check" in cmd:
+                return 1, "", "private-path\nАрхив изменит ключи, профили WG или отзывы сертификатов OpenVPN."
+            return result
+
+        with patch.object(worker, "run", side_effect=recheck), self.assertRaises(core.RecoveryNotice) as notice:
+            self.exchange(42, "apply", "both", blobs=pair, token=ticket)
+        self.assertIn("OpenVPN", str(notice.exception))
+        self.assertNotIn("private-path", str(notice.exception))
+        self.assertFalse(any("stage" in cmd or "--apply" in cmd or cmd[0] == "systemd-run" for cmd in self.commands))
+        self.assertFalse((self.store / ".resume-42.tar.gz").exists())
+
     def test_stock_timer_does_not_inherit_reissued_role(self):
         import az_job_limits as jobs
         blobs = dict(stock=b"native")
@@ -539,6 +615,7 @@ class ArchiveService(unittest.TestCase):
         token = self.exchange(42,"plan","both",blobs=pair)["confirm"]
         self.exchange(42,"apply","both",blobs=pair,token=token)
         self.assertEqual(self.commands[-1][0],"systemd-run")
+        self.assertIn("restore-safe", self.commands[-1])
         self.assertIn("--property=NoNewPrivileges=yes", self.commands[-1])
         self.assertIn("--property=ProtectKernelModules=yes", self.commands[-1])
         self.assertNotIn("CAP_SYS_PTRACE", str(self.commands[-1]))
@@ -559,7 +636,7 @@ class ArchiveService(unittest.TestCase):
         token = self.exchange(44,"plan","awg",blobs=legacy)["confirm"]
         self.exchange(44,"apply","awg",blobs=legacy,token=token)
         self.assertEqual(self.commands[-1][0],worker.LEGACY)
-        self.assertEqual(self.commands[-1][-1],"--telegram")
+        self.assertEqual(self.commands[-1][-1],"--preserve-profiles")
 
 
 if __name__ == "__main__":

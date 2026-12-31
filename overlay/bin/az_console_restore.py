@@ -78,8 +78,7 @@ def review(files, password):
         lines.append(LABELS[kind].removeprefix("Только ") + " · " + ui.clean(path.name))
         if kind == "stock":
             stock.stage(HOME, BACKUPS, path, plan=True)
-            stock.check_profiles(path)
-            lines.append("Сверены ключи WG, сертификаты и реестр OpenVPN.")
+            lines.append("Сверены ключи и профили WG, выданные и отозванные сертификаты OpenVPN.")
         else:
             lines.extend(checked(command(kind, path), password))
     return lines

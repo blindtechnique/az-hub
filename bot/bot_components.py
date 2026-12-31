@@ -154,6 +154,55 @@ async def mtproxyl(c, state, action, installed, *, call, show):
     return await show(c, title + text, kb(rows))
 
 
+async def whatsapp(c, state, action, *, call, show):
+    target = "component:whatsapp"
+    title = "📞 <b>Звонки WhatsApp</b>\n\n"
+    nav = [[("Обновить статус", target)], back("component:list")]
+    buttons = {"on": "Включить", "off": "Отключить", "prepare": "Скачать пакет"}
+    pending = (await state.get_data()).get("calls_pending")
+    nonce = secrets.token_hex(8)
+    await state.clear()
+    await state.update_data(calls_visit=nonce)
+    try:
+        if action == target:
+            result = await call("whatsapp", mode="", confirm="")
+            mode = result.get("mode")
+            text = html.escape(result["text"])
+            if mode in buttons:
+                nav.insert(0, [(buttons[mode], target + ":" + mode)])
+            if result.get("addon"):
+                nav.insert(0, [("Скачать пакет для UDP /21", target + ":prepare")])
+        elif action in (target + ":" + mode for mode in buttons):
+            mode = action.rsplit(":", 1)[-1]
+            result = await call("whatsapp", mode=mode, confirm="")
+            ticket = result.get("confirm")
+            if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{64}", ticket):
+                raise ValueError("Нет подтверждения. Обновите статус.")
+            if (await state.get_data()).get("calls_visit") != nonce:
+                return
+            await state.update_data(calls_pending=(c.from_user.id, nonce, time.monotonic() + 120, mode, ticket))
+            text = html.escape(result["text"]) + "\n\nПлан действует 2 минуты." + approval_hint(result.get("approval"))
+            nav = [[("Подтвердить", target + ":apply:" + nonce)], [("Отмена", target)]]
+        else:
+            if (not pending or len(pending) != 5 or pending[0] != c.from_user.id
+                    or action != target + ":apply:" + pending[1] or time.monotonic() >= pending[2]):
+                raise ValueError("Подтверждение устарело. Откройте план заново.")
+            loading = pending[3] == "prepare"
+            progress = "Скачиваю и проверяю пакет…" if loading else "Переключаю службы и проверяю DCO…"
+            await show(c, title + progress, kb([back(target)]))
+            result = await call("whatsapp", mode=pending[3], confirm=pending[4])
+            text = html.escape(result["text"])
+            if loading:
+                status = await call("whatsapp", mode="", confirm="")
+                text += "\n\n" + html.escape(status["text"])
+                if status.get("mode") == "on":
+                    nav.insert(0, [(buttons["on"], target + ":on")])
+    except ValueError as exc:
+        text = html.escape(str(exc))
+    if (await state.get_data()).get("calls_visit") == nonce:
+        return await show(c, title + text, kb(nav))
+
+
 async def call_installer(bundle, op, **params):
     def call():
         proc = subprocess.run(
@@ -290,7 +339,8 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
         return await show(c, html.escape(str(exc)), kb([nav]))
 
 
-async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None, portal_settings=False):
+async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None, portal_settings=False,
+               calls_available=False):
     entries = installed.buttons()
     if not owner:
         if action != "component:list":
@@ -310,6 +360,8 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
         if stock:
             text.append("Штатные протоколы · " + ", ".join(stock))
         rows = [[entry] for entry in entries]
+        if calls_available:
+            rows.append([("📞 Звонки WhatsApp", "component:whatsapp")])
         if portal_settings:
             rows.append([("👤 Клиентское меню", "admins:portal")])
         if available is None:
@@ -335,12 +387,12 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
         text = (
             "🌐 <b>Страница подключения</b>\n"
             + status
-            + "\n\nВ карточке клиента выберите «Выдать доступ» → «Страница подключения». "
+            + "\n\nВ карточке клиента откройте «Выдать доступ». "
             "В ссылку войдут только выбранные подключения."
             "\n\nНастройка на сервере из каталога AZ-Hub\n<code>bash install.sh --page</code>"
             "\n\nОтключить новую выдачу и сохранить прежние ссылки\n<code>bash install.sh --page --off</code>"
         )
-        rows = [[("🎨 Оформление", "style:menu")]]
+        rows = [[("🎨 Оформление", "style:menu")], [("💬 Поддержка", "style:support")]]
         return await show(c, text, kb(rows + [back("component:list")]))
     third = action == "component:3"
     suffix = ":3" if third else ""

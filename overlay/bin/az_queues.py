@@ -13,6 +13,10 @@ import az_speed as speed
 NET = Path("/sys/class/net")
 ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError)
 DIRECTIONS = (("egress", "dst_ip"), ("ingress", "src_ip"))
+WG_STANDBY = {
+    "antizapret": ("azwa20old", Path("/run/az-hub-whatsapp-wg/state")),
+    "vpn": ("vpnwa21old", Path("/run/az-hub-whatsapp-wg-vpn/state")),
+}
 
 
 @contextlib.contextmanager
@@ -24,6 +28,19 @@ def network_lock():
         yield
 
 
+CERTIFICATE_ERROR = "Проверьте срок и статус сертификата OpenVPN."
+OPENVPN_SETUP = ("На сервере не включён обработчик скорости OpenVPN. "
+                 "Включите его командой az-hub --ovpn-speed enable. "
+                 "Настройка вступит в силу после перезапуска экземпляров OpenVPN.")
+VLESS_SETUP = "Проверьте настройку ограничения скорости VLESS на сервере."
+MISSING_PROFILES = "Проверьте отсутствующие профили в меню «Протоколы»."
+
+
+def revoked(row):
+    # Keep historical credentials in the ownership digest, never in the selectors.
+    return row["source"] == "openvpn" and row.get("certificate_record") == "R"
+
+
 def unavailable(card):
     """Explain why a single limit cannot cover the whole card."""
     import az_ovpn_speed as ov
@@ -31,19 +48,17 @@ def unavailable(card):
     if card.get("deleting"):
         return "Карточка удаляется."
     if not card["profiles"] or card.get("missing"):
-        return "Проверьте отсутствующие профили в меню «Протоколы»."
-    sources = {p["source"] for p in card["profiles"]}
-    if "openvpn" in sources:
-        if any(p.get("certificate_record") != "V" for p in card["profiles"] if p["source"] == "openvpn"):
-            return "Проверьте срок и статус сертификата OpenVPN."
-        if not ov.configured():
-            return ("На сервере не включён обработчик скорости OpenVPN. "
-                    "Включите его командой az-hub --ovpn-speed enable. "
-                    "Настройка вступит в силу после перезапуска экземпляров OpenVPN.")
+        return MISSING_PROFILES
+    profiles = [p for p in card["profiles"] if not revoked(p)]
+    if not profiles or any(p.get("certificate_record") != "V" for p in profiles if p["source"] == "openvpn"):
+        return CERTIFICATE_ERROR
+    sources = {p["source"] for p in profiles}
+    if "openvpn" in sources and not ov.configured():
+        return OPENVPN_SETUP
     if "vless" in sources:
         import az_vless_speed as vl
         if not vl.configured():
-            return "Проверьте настройку ограничения скорости VLESS на сервере."
+            return VLESS_SETUP
     if any(s.split("/")[0] not in ("wg", "awg2", "awg3", "awg31") for s in sources - {"openvpn", "vless"}):
         return "Один из протоколов пока не поддерживает ограничение скорости."
     return ""
@@ -72,7 +87,7 @@ def selectors(card, interfaces, cache, *, preview=False):
     result = []
     for row in card["profiles"]:
         source = row["source"]
-        if source == "vless":
+        if source == "vless" or revoked(row):
             continue
         if source == "openvpn":
             import az_ovpn_speed
@@ -268,14 +283,38 @@ def clsact(dev, ix):
         path.write_text(dev)
 
 
+def cleanup_device(dev, ix):
+    """The calls worker renames the original WG link without destroying its filters."""
+    if (NET / dev).exists() and index(dev) == ix:
+        return dev
+    if dev not in WG_STANDBY:
+        return None
+    alias, path = WG_STANDBY[dev]
+    if not (NET / alias).exists() or index(alias) != ix:
+        return None
+    from az_calls_assets import trusted_path
+    trusted_path(path.parent, True)
+    trusted_path(path)
+    marker = speed.DIRECTORY / "clsact" / str(ix)
+    trusted_path(marker)
+    state = json.loads(path.read_bytes())
+    if (not isinstance(state, dict) or state.get("switch") is not True
+            or state.get("index") != ix or marker.read_text() != dev):
+        raise ValueError("Не подтверждена принадлежность резервного интерфейса WG")
+    return alias
+
+
 def remove_rules(key, rules, targets):
     for item in rules:
-        dev, ix = item["dev"], item["ix"]
-        if not (NET / dev).exists() or index(dev) != ix:
+        ix = item["ix"]
+        dev = cleanup_device(item["dev"], ix)
+        if not dev:
             continue
         direction = item["dir"]
         installed = filters(dev, direction)
         if any(matches(r, item) for r in installed):
+            if index(dev) != ix:
+                raise ValueError("Интерфейс изменился")
             speed.run("tc", "filter", "del", "dev", dev, direction, "protocol", item["proto"],
                       "pref", str(item["pref"]), "handle", "1", "flower")
         elif any(r.get("pref") == item["pref"] for r in installed):
@@ -290,11 +329,14 @@ def remove_rules(key, rules, targets):
         marker = speed.DIRECTORY / "clsact" / str(ix)
         if not marker.exists() or marker.read_text() != dev:
             continue
-        if (NET / dev).exists() and index(dev) == ix:
-            if any(filters(dev, d) for d, _ in DIRECTIONS):
+        link = cleanup_device(dev, ix)
+        if link:
+            if any(filters(link, d) for d, _ in DIRECTIONS):
                 continue
-            if any(q["kind"] == "clsact" for q in json.loads(speed.run("tc", "-j", "qdisc", "show", "dev", dev))):
-                speed.run("tc", "qdisc", "del", "dev", dev, "clsact")
+            if any(q["kind"] == "clsact" for q in json.loads(speed.run("tc", "-j", "qdisc", "show", "dev", link))):
+                if index(link) != ix:
+                    raise ValueError("Интерфейс изменился")
+                speed.run("tc", "qdisc", "del", "dev", link, "clsact")
         marker.unlink()
 
 

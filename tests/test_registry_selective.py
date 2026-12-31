@@ -63,6 +63,7 @@ class SelectiveCards(unittest.TestCase):
         before = self.path.read_bytes()
         shown = hub.request(self.root, "show", self.key)
         card["profiles"][1]["exhausted"] = True
+        card["profiles"][1]["app_scope"] = "az"
         self.assertEqual({k: shown[k] for k in card}, card)
         with self.assertRaises(ValueError):
             hub.request(self.root, "show", "f"*20)

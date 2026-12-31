@@ -38,34 +38,27 @@ class ClientPresets(unittest.TestCase):
     def test_choices(self):
         for svc in bot.SVC_TITLE:
             for ttl in ("", "6h"):
-                for preset in ("default", "testa", "testb", "testc"):
-                    with self.subTest(svc=svc, ttl=ttl, preset=preset):
-                        asyncio.run(self.choose(svc, ttl, preset))
+                with self.subTest(svc=svc, ttl=ttl):
+                    asyncio.run(self.choose(svc, ttl))
 
-    async def choose(self, svc, ttl, preset):
+    async def choose(self, svc, ttl):
         msg = SimpleNamespace(chat=SimpleNamespace(id=42), message_id=1, text="phone",
                               answer=AsyncMock(), delete=AsyncMock())
         cb = SimpleNamespace(message=msg, answer=AsyncMock(),
                              data=f"tempad:{svc}:{ttl}" if ttl else f"awgsvc:{svc}")
         state = AsyncMock()
         with patch.object(bot, "primary_version", return_value="3.1"), \
-                patch.object(bot, "show", new_callable=AsyncMock) as show, \
+                patch.object(bot, "show", new_callable=AsyncMock), \
                 patch.object(bot, "run", return_value=(0, "", "")) as run, \
                 patch.object(bot.bot, "edit_message_text", AsyncMock(), create=True) as edit, \
                 patch.object(bot, "send_awg_files", new_callable=AsyncMock) as send, \
                 patch.object(bot, "menu_header", return_value="menu"), patch.object(bot, "main_menu"):
-            await bot.on_cb(cb, state)
-            buttons = show.await_args.args[2].inline_keyboard
-            cb.data = f"awgpreset:{svc}:{ttl}:{preset}"
-            self.assertIn(cb.data, [b.callback_data for row in buttons for b in row])
             await bot.on_cb(cb, state)
             state.get_data.return_value = state.set_data.await_args.args[0]
             await bot.on_name(msg, state)
             cmd = [bot.CLIENT_SH, "add", "phone", svc]
             if ttl:
                 cmd += ["--ttl", ttl]
-            if preset != "default":
-                cmd += ["--client-preset", preset]
             run.assert_called_once_with(cmd)
             send.assert_awaited_once_with(42, svc, "phone")
             self.assertEqual([call.args[1:] for call in edit.await_args_list], [(42, 1), (42, 1)])
@@ -75,12 +68,14 @@ class ClientPresets(unittest.TestCase):
         async def check():
             cb = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=42)), answer=AsyncMock())
             with patch.object(bot, "primary_version", return_value="3.0"), \
-                    patch.object(bot, "ask_name", new_callable=AsyncMock) as ask:
+                    patch.object(bot, "ask_name", new_callable=AsyncMock) as ask, \
+                    patch.object(bot, "show", new_callable=AsyncMock) as show:
                 for preset in ("testa", "testb", "testc", "invalid"):
                     cb.data = f"awgpreset:vpn3::{preset}"
                     await bot.on_cb(cb, AsyncMock())
-                cb.data = "awgpreset:vpn::invalid"
+                cb.data = "awgpreset:vpn::testa"
                 await bot.on_cb(cb, AsyncMock())
+                self.assertIn("устарел", show.await_args.args[1])
                 ask.assert_not_awaited()
                 cb.data = "awgsvc:vpn3"
                 await bot.on_cb(cb, AsyncMock())

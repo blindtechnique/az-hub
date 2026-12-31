@@ -5,7 +5,7 @@ import bot_jobs
 import client_sharing
 import vless_delivery
 from bot_keyboard import back, kb
-from client_list import CLIENTS_PER_PAGE
+from client_list import CLIENTS_PER_PAGE, position, remember
 from message_format import heading
 
 
@@ -68,15 +68,15 @@ def download_menu(svc, name, target, *, mobile, keenetic):
     return kb(rows + [back(target)])
 
 
-def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), download=None):
+def client_menu(svc: str, name: str, *, target=None, detail=None, delivery=(), download=None, can_remove=True):
     rows = [
         [("ℹ️ Информация", detail or f"clinfo:{svc}:{name}")],
         [("📥 Скачать конфиг", download or f"cldl:{svc}:{name}")]]
     rows.extend([button] for button in delivery)
-    return kb(rows + [
-        [("🗑 Удалить", f"cldel:{svc}:{name}")],
-        back(target) if target else [("⬅️ К списку", "clients:list")],
-    ])
+    if can_remove:
+        rows.append([("🗑 Удалить", f"cldel:{svc}:{name}")])
+    rows.append(back(target) if target else [("⬅️ К списку", "clients:list")])
+    return kb(rows)
 
 
 def collect(run, stock, client_sh, name_re):
@@ -92,9 +92,11 @@ def collect(run, stock, client_sh, name_re):
     return rows
 
 
-def page(items, number, titles):
+def page(items, number, titles, *, message=None):
     pages = max(1, (len(items) + CLIENTS_PER_PAGE - 1) // CLIENTS_PER_PAGE)
     number = max(0, min(number, pages - 1))
+    if message is not None:
+        remember(message, (number, ""))
     start = number * CLIENTS_PER_PAGE
     chunk = items[start:start + CLIENTS_PER_PAGE]
     tags = {**SVC_TAG, "vanilla": "🅰️", "ovpn": "📄"}
@@ -119,9 +121,11 @@ async def menu(c, state, data, *, show, menu_buttons, read_list, titles, name_re
     if is_list(data):
         await state.clear()
         if data == "clients:menu":
+            remember(c.message, (0, ""))
             return await show(c, heading("👥", "Клиенты"), await asyncio.to_thread(menu_buttons))
         items = await asyncio.to_thread(read_list)
-        return await show(c, *page(items, page_number(data), titles))
+        number = position(c.message)[0] if data == "clients:list" else page_number(data)
+        return await show(c, *page(items, number, titles, message=c.message))
 
     op, _, profile = data.partition(":")
     vendor = ""

@@ -46,7 +46,8 @@ UPDATE_LABELS = {
     "unknown": "⚠️ Нет подтверждения успешного обновления. Проверьте журнал на сервере.",
 }
 FINAL_CODES = {"ok": 0, "aborted": 1, "rolled_back": 2, "recovery_failed": 3}
-STEPS = {"page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
+STEPS = {"speed": "⚠️ Ограничитель скорости OpenVPN не настроен. Проверьте az-hub --ovpn-speed status.",
+         "page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
          "busy": "Другая операция с компонентами ещё выполняется.",
          "checkout": "Проверьте доступ к GitHub, канал и права администратора.",
          "backup": "Не удалось подготовить копию или изменились параметры установки.",
@@ -353,7 +354,7 @@ def upd_menu(owner=None):
         [("📋 Обновить списки АнтиЗапрета", "upd:doall")],
         [("🛡 Безопасное обновление AZ-Hub", "upd:awg")],
         [("📋 Результат обновления", "upd:result")],
-        back(),
+        back("menu:service"),
     ])
 
 
@@ -378,7 +379,7 @@ _plans = {}
 def preview_back(action):
     if action.startswith("upd:plan:"):
         return "upd:channels"
-    return "menu:main" if action == "upd:menu" else "upd:menu"
+    return "menu:service" if action == "upd:menu" else "upd:menu"
 
 
 def default_channel():
@@ -426,7 +427,8 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             _plans[actor] = (apply, expiry, plan)
             return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{display}</code>?\n\n'
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
-                              "Бот перезапустится, возможен краткий перерыв связи."
+                              "Бот перезапустится, возможен краткий перерыв связи. "
+                              "Экземпляры OpenVPN без обработчика скорости перезапустятся. Подключения к ним прервутся."
                               + approval_hint(plan.get("approval")),
                               kb([[("✅ Подтвердить обновление", apply)], back(origin)]))
         if remote is not None:
@@ -691,7 +693,7 @@ async def isolated_menu(c, d, *, show, is_admin, standalone):
                                   *([] if standalone else [[("🔄 Обновление AntiZapret", "upd:base")],
                                                             [("🔎 Проверить код AntiZapret", "upd:upstream")],
                                                             [("📋 Обновить списки АнтиЗапрета", "upd:doall")]]),
-                                  back()]))
+                                  back("menu:service")]))
         return await preview(c, d, branch, remote.get("data"), remote=remote, **args)
     except (OSError, ValueError, KeyError):
         return await show(c, "Действие не подтверждено. Проверьте права и результат обновления.",

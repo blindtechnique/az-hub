@@ -180,26 +180,13 @@ record_kmod_version() {
     fi
 }
 
-install_awg() {
-    python3 "$SIGPATCH" --install-dkms || return 1
-    if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
-        log "amneziawg уже установлен"; record_kmod_version; return
-    fi
-    export DEBIAN_FRONTEND=noninteractive
-    local os_id="ubuntu"
-    [ -r /etc/os-release ] && os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
-    apt-get update -y
-    apt-get install -y ca-certificates curl gnupg2 dkms build-essential \
-        python3-venv || true
-    # kernel headers: имена различаются (Debian cloud vs обычные ядра)
-    ensure_headers "$os_id"
-
+amnezia_repository() {
+    local os_id="$1"
     if [ "$os_id" = "ubuntu" ]; then
-        log "Установка amneziawg (Ubuntu PPA + DKMS)…"
+        log "Подключение репозитория AmneziaWG для Ubuntu…"
         apt-get install -y software-properties-common python3-launchpadlib
         add-apt-repository -y ppa:amnezia/ppa
         apt-get update -y
-        apt-get install -y amneziawg
     else
         # Debian и прочие не-Ubuntu: PPA недоступны. Добавляем репозиторий Amnezia
         # вручную (deb822, Suites: focal — DKMS-исходники дистро-независимы). Ключ с
@@ -223,6 +210,38 @@ Components: main
 Signed-By: /usr/share/keyrings/amnezia.gpg
 EOF
         apt-get update -y
+    fi
+}
+
+# Userspace only. Do not fall back to the kernel metapackage on a clean host.
+install_awg_tools_only() {
+    if command -v awg >/dev/null && command -v awg-quick >/dev/null; then return; fi
+    if ! apt-cache show amneziawg-tools >/dev/null 2>&1; then
+        apt-get update -y
+        apt-get install -y --no-install-recommends ca-certificates curl gnupg2
+        amnezia_repository "$(. /etc/os-release; echo "$ID")"
+    fi
+    apt-get install --no-upgrade --no-remove --no-install-recommends -y amneziawg-tools
+}
+
+install_awg() {
+    python3 "$SIGPATCH" --install-dkms || return 1
+    if command -v awg >/dev/null 2>&1 && modinfo amneziawg >/dev/null 2>&1; then
+        log "amneziawg уже установлен"; record_kmod_version; return
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    local os_id="ubuntu"
+    [ -r /etc/os-release ] && os_id="$(. /etc/os-release; echo "${ID:-ubuntu}")"
+    apt-get update -y
+    apt-get install -y ca-certificates curl gnupg2 dkms build-essential \
+        python3-venv || true
+    # kernel headers: имена различаются (Debian cloud vs обычные ядра)
+    ensure_headers "$os_id"
+
+    amnezia_repository "$os_id"
+    if [ "$os_id" = "ubuntu" ]; then
+        apt-get install -y amneziawg
+    else
         apt-get install -y amneziawg amneziawg-tools
     fi
 

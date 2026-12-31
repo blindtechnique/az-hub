@@ -62,10 +62,10 @@ class Subscription:
         elif not fmt:
             group = vless(snapshot, row, content, mode)
             if not group:
-                return
+                return False
             self.vless.append(group)
         else:
-            return
+            return False
         # Use the first admitted VLESS name to match its Happ subscription.
         # Never include names from rejected or unshared sibling profiles.
         if not self.client or (not fmt and len(self.vless) == 1):
@@ -73,6 +73,7 @@ class Subscription:
         self.modes.update(("az", "vpn") if mode == "both" else (mode,))
         if bundle.get("expires"):
             self.expiry.append(bundle["expires"])
+        return True
 
     def __bool__(self):
         return bool(self.awg or self.vless)

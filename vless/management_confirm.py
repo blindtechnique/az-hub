@@ -22,6 +22,9 @@ def ticket(c: Config, action: str, name: str, admin: int, value: str | None, *,
            change_access: Callable[[Config, str, str, str | None, int], None],
            revision: Callable[[Config], Revision]) -> Config:
     p.require(name in c["users"], "Клиент не найден")
+    if action == "page-policy":
+        blocked = (c["users"][name].get("hub_access") or {}).get("disabled_modes", [])
+        p.require(not {"az", "vpn"}.issubset(blocked), "Профиль выключен в «Подключениях».")
     if action in ("renew", "quota", "reset-quota", "transport", "page-policy"):
         p.require(action == "reset-quota" or value, "Укажите значение")
         change_access({"users": {name: dict(c["users"][name])}}, name, action, value, int(time.time()))

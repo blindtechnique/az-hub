@@ -86,8 +86,8 @@ def fields(obj: Payload, names: str) -> Payload:
 
 
 def card_view(card: Payload) -> Payload:
-    out = fields(card, "id name description missing shared follows_card router_capable router_files "
-                       "mode_access delete_at deleting delete_pending temporary speed_warning")
+    out = fields(card, "id name description missing shared follows_card router_capable router_files router_disabled "
+                       "mode_access delete_at deleting delete_pending temporary speed_warning quota_checked")
     out["public"] = bool(card.get("public"))
     out["names"] = list(card["names"])
     if card.get("missing_labels"):
@@ -95,7 +95,11 @@ def card_view(card: Payload) -> Payload:
     if card.get("access_warning"):
         out["access_warning"] = "Проверьте применение доступа в диагностике."
     if card.get("speed_unavailable"):
-        out["speed_unavailable"] = "Ограничитель скорости недоступен. Проверьте диагностику."
+        import az_queues as queues
+        reason = card["speed_unavailable"]
+        public = (queues.CERTIFICATE_ERROR, queues.OPENVPN_SETUP, queues.VLESS_SETUP, queues.MISSING_PROFILES)
+        out["speed_unavailable"] = (reason if reason in public else
+                                    "Ограничитель скорости недоступен. Проверьте диагностику.")
     out["device_limit"] = int(card.get("device_limit") or 0)
     out["devices"] = {key: dict(fields(dev, "label"), profile_count=len(dev["refs"]),
                                 pending=bool(dev.get("pending")))
@@ -114,6 +118,8 @@ def card_view(card: Payload) -> Payload:
     profiles, traffic = [], {}
     for row in card["profiles"]:
         view = fields(row, "name label service version device expires certificate_record limit_bytes exhausted wg_delivery")
+        if row.get("app_scope") in ("az", "vpn", "off"):
+            view["app_scope"] = row["app_scope"]
         if "disabled_modes" in row:
             view["disabled_modes"] = [m for m in ("az", "vpn") if m in row["disabled_modes"]]
         if row.get("source") in ("wg/antizapret", "wg/vpn"):

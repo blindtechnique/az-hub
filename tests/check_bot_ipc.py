@@ -23,20 +23,22 @@ SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
            "overlay/bin/az_bot_runtime.py", "overlay/bin/az_bot_envs.py")
 # Dispatcher and FSM coverage is collected by runtime122.py with the pinned aiogram.
 SUPPORT_CASES = {
-    "mtproxyl": (),
+    "mtproxyl": (), "whatsapp": ("delivery", "transient_job", "telegram_ipc"),
     "mt_telemt": (), "mt_users": (), "mt_external": (),
     "registry_ipc": (), "message_format": (), "bot_envs": (),
-    "bot_installation": ("bot_only", "running_frontend", "dedicated_account", "foreign_units"),
+    "bot_installation": ("bot_only", "running_frontend", "dedicated_account", "foreign_units",
+                         "gateway_upgrade", "sandbox_and_rollback_inventory"),
     "hub_backup": ("receipt_parts",),
 }
 CONTRACTS = ("vless/management_cli.py", "vless/management_plan.py", "vless/access_policy.py",
              "vless/restore_policy.py", "vless/service_files.py", "bot/client_routes.py",
              "overlay/bin/az_connections.py", "overlay/bin/az_console_connections.py", "bot/client_connections.py",
              "overlay/bin/az_install_checks.py")
-SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_support", "client_hwid", "client_delete",
+SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_support", "console_requests", "client_hwid", "client_delete",
           "bot_limits_service", "bot_profiles_service",
           "bot_archive_service", "bot_delivery_service", "bot_component_service",
-          "bot_settings_service", "bot_geo_service", "bot_maintenance", "registry_reader", "connection_templates")
+          "bot_settings_service", "bot_geo_service", "bot_maintenance", "doctor_guided", "page_support",
+          "registry_reader", "connection_templates")
 
 
 def run(tool: str, *args: str) -> None:
@@ -47,7 +49,8 @@ def check_contracts() -> None:
     run("mypy", "--config-file", "tests/mypy-ipc.ini",
         *(f"overlay/bin/{name}" for name in (*REGISTRY_MODULES, *STATS_MODULES)),
         "vless/management_confirm.py", "vless/profile_delivery.py", "vless/speed_routes.py", "vless/xray_runtime.py")
-    run("mypy", "--config-file", "tests/mypy-ipc.ini", *CONTRACTS)
+    run("mypy", "--config-file", "tests/mypy-ipc.ini", *CONTRACTS,
+        "bot/client_confirm.py", "bot/client_workflow.py", "bot/bot_workers.py", "overlay/bin/az_console_common.py")
     for suite in ("vless", "bot_paging", "install_components", "hub_update",
                   "connection_policy", "client_connections", "amnezia_export", "console"):
         filters = ["-k", "contract_"]
@@ -87,13 +90,13 @@ def main() -> None:
             sys.exit("Нет проверки типов и покрытия для " + ", ".join(sorted(missing)))
         os.environ["COVERAGE_FILE"] = str(Path(work)/".coverage-workers")
         run("mypy", "--config-file", "tests/mypy-ipc.ini", *MODULES, *SUPPORT,
-            "bot/quick_keyboard.py", "bot/dialog_storage.py", "bot/client_support.py", *TEMPLATES)
+            "bot/quick_keyboard.py", "bot/dialog_storage.py", "bot/client_support.py", "overlay/bin/az_console_requests.py", *TEMPLATES)
         for suite in (("registry_reader", "bot_admin_service") if support_only else SUITES):
             # Separate processes keep the Telegram and installed-module stubs isolated.
             run("coverage", "run", "--branch", "--append", f"tests/test_{suite}.py")
         for suite, cases in SUPPORT_CASES.items():
             filters = [item for case in cases for item in ("-k", case)]
-            targets = (*SUPPORT, "overlay/bin/az_bot_components.py") if suite in ("mtproxyl", "mt_users", "mt_external") else SUPPORT
+            targets = (*SUPPORT, "overlay/bin/az_bot_components.py") if suite in ("mtproxyl", "mt_users", "mt_external", "whatsapp") else SUPPORT
             run("coverage", "run", "--branch", "--append", "--include=" + ",".join(targets),
                 f"tests/test_{suite}.py", *filters)
         for module in SUPPORT:

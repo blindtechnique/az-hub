@@ -57,8 +57,15 @@ def decode(raw: bytes) -> tuple[int, str, Any, str]:
                     and value[0] in store.CATEGORIES and type(value[1]) is bool)
         elif op == "threshold":
             require(value is None or (type(value) is int and 1 <= value <= 99))
-        elif op == "history":
-            require(type(value) is int and 0 <= value < 2000)
+        elif op in ("history", "history-export"):
+            part = value
+            if type(value) is list:
+                require(len(value) == 2 and type(value[0]) is str and re.fullmatch("(?:[0-9a-f]{20})?", value[0]))
+                part = value[1]
+            if op == "history":
+                require(type(part) is int and 0 <= part < 2000)
+            else:
+                require(type(value) is list and type(part) is str and 0 < len(part) <= 32)
         elif op == "take":
             require(type(value) is list and len(value) == 4)
             kind, key, stamp, epoch = value
@@ -223,11 +230,13 @@ def respond(root: Path, raw: bytes) -> Payload:
         return az_bot_clients.respond(root, uid, op[3:], value)
     import az_audit
     tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
-    if op == "history":
+    if op in ("history", "history-export"):
         access = manager(root, uid)
-        history = az_audit.page(root, value)
+        key, part = value if isinstance(value, list) else ("", value)
+        history: Payload = (dict(az_audit.page(root, part, key)) if op == "history"
+                            else dict(az_audit.export(root, key, part)))
         require(manager(root, uid) == access)
-        return dict(history)
+        return history
     if op in ACTIONS:
         return roles(root, tasks, uid, op, value, token)
     if op == "take":

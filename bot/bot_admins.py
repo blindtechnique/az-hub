@@ -213,6 +213,7 @@ class AdminMenu:
     private_admin: Callable
     show: Callable
     save: Callable
+    dates_state: object = None
 
     def managers(self):
         return bot_updates.managers(self.owner, self.admins)
@@ -253,39 +254,117 @@ class AdminMenu:
                 kb([[("Подтвердить в течение 2 минут", "admins:apply:" + nonce)], back("admins:list")]))
 
     async def typed_value(self, m, state):
-        if not self.private_admin(m) or m.from_user.id not in self.managers():
+        if not self.private_admin(m):
+            return
+        managers = self.managers()
+        if m.from_user.id not in managers:
             return
         value = m.text.strip()
-        if not re.fullmatch(r"[1-9][0-9]{0,15}", value) or int(value) >= 2**52 or int(value) in self.admins:
-            return await m.answer("Нужен числовой Telegram ID нового администратора.", reply_markup=kb([back("admins:list")]))
-        text, markup = await self.confirmation(state, int(value), True)
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            return await m.answer("Введите числовой Telegram ID без @имени и других символов.",
+                                  reply_markup=kb([back("admins:list")]))
+        if len(value) > 16 or int(value) >= 2**52:
+            return await m.answer("Слишком большой Telegram ID. Проверьте номер и введите его ещё раз.",
+                                  reply_markup=kb([back("admins:list")]))
+        target = int(value)
+        if target in self.admins:
+            role = "суперадминистратор" if target in managers else "администратор"
+            if target == self.owner:
+                role = "владелец бота"
+            return await m.answer(f"Этот пользователь уже {role}. Введите другой Telegram ID.",
+                                  reply_markup=kb([back("admins:list")]))
+        text, markup = await self.confirmation(state, target, True)
         await m.answer(text, reply_markup=markup, parse_mode="HTML")
+
+    async def send_export(self, m, actor, key, period):
+        from aiogram.types import BufferedInputFile
+        nav = kb([back("admins:history:0" + (":" + key if key else ""))])
+        if not isolated() or actor not in self.managers() or request_actor() != actor:
+            return
+        try:
+            result = await asyncio.to_thread(personal, actor, "history-export", [key, period])
+        except ValueError:
+            return await m.answer("Проверьте даты и права доступа. Выберите период заново.", reply_markup=nav)
+        if request_actor() != actor or actor not in self.managers():
+            return
+        if not result["count"]:
+            return await m.answer("За этот период записей нет.", reply_markup=nav)
+        upload = BufferedInputFile(result["csv"].encode("utf-8"), filename=result["name"])
+        caption = ("История карточки" if key else "Журнал действий") + f' · UTC · записей {result["count"]}'
+        await m.answer_document(upload, caption=caption, protect_content=True, reply_markup=nav)
+
+    async def export_dates(self, m, state):
+        if not self.private_admin(m) or not isolated() or m.from_user.id not in self.managers():
+            return
+        ctx = (await state.get_data()).get("audit_dates")
+        await state.clear()
+        if not ctx or ctx[0] != m.from_user.id or time.monotonic() > ctx[2]:
+            return await m.answer("Откройте журнал заново.")
+        return await self.send_export(m, ctx[0], ctx[1], m.text.strip())
+
+    async def history(self, c, state, action):
+        match = re.fullmatch(r"admins:(history|export):([0-9]{1,4}|dates)(?::([a-f0-9]{20}))?", action)
+        if not match:
+            return
+        op, choice, key = match.groups()
+        key = key or ""
+        suffix = ":" + key if key else ""
+        await state.clear()
+        actor = c.from_user.id
+        if op == "export":
+            if choice == "0":
+                prefix = "admins:export:"
+                rows = [[("Сегодня", prefix + "1" + suffix), ("7 дней", prefix + "7" + suffix),
+                         ("30 дней", prefix + "30" + suffix)],
+                        [("Указать даты", prefix + "dates" + suffix)], back("admins:history:0" + suffix)]
+                title = "История этой карточки" if key else "Общий журнал"
+                return await self.show(c, title + " · CSV\nВыберите период по UTC, включая последний день. "
+                                       "В журнале хранится до 2 000 действий на сервере. "
+                                       "Вместо Telegram ID в файле будут номера участников.", kb(rows))
+            if choice == "dates" and self.dates_state is not None:
+                await state.set_state(self.dates_state)
+                await state.update_data(audit_dates=[actor, key, time.monotonic() + 180])
+                return await self.show(c, "Введите одну дату или две через пробел, например 01.12.2026 15.12.2026. "
+                                       "Обе даты входят в период по UTC.", kb([back("admins:export:0" + suffix)]))
+            if choice in ("1", "7", "30"):
+                return await self.send_export(c.message, actor, key, choice)
+            return
+        if not choice.isdigit() or int(choice) >= 2000:
+            return
+        offset = int(choice)
+        result = await asyncio.to_thread(personal, actor, "history", [key, offset] if key else offset)
+        entries = result["rows"]
+        ids = {row[1] for row in entries if row[1]}
+        labels = dict(zip(ids, await asyncio.gather(*(self.label(uid) for uid in ids))))
+        title = "История изменений" if key else "Действия администраторов"
+        lines = [f"📋 <b>{title} · UTC</b>"]
+        if key:
+            lines.append("Старые записи без точного ID остались в общем журнале.")
+        for when, uid, name, target, status in entries:
+            who = html.escape(labels[uid][:64]) if uid else "Консоль"
+            if key:
+                target = target.partition(" · ")[2]
+            lines.append(f"\n{when} · {who}\n{name}" + (" · " + html.escape(target) if target else "") + " · " + status)
+        if not entries:
+            lines.append("Пока нет записей.")
+        arrows = []
+        if offset:
+            arrows.append(("←", f"admins:history:{max(0,offset-7)}" + suffix))
+        if result["more"]:
+            arrows.append(("→", f"admins:history:{offset+7}" + suffix))
+        rows = [arrows] if arrows else []
+        if entries:
+            rows.append([("📥 Экспорт за период", "admins:export:0" + suffix)])
+        rows.append(back("hub:extra:" + key if key else "menu:service"))
+        if self.private_admin(c) and actor in self.managers():
+            return await self.show(c, "\n".join(lines), kb(rows))
 
     async def menu(self, c, state, action):
         if not self.private_admin(c) or c.from_user.id not in self.managers():
             return
         note = ""
-        if action.startswith("admins:history:") and isolated():
-            offset = action.rsplit(":", 1)[-1]
-            if not re.fullmatch(r"[0-9]{1,4}", offset) or int(offset) >= 2000:
-                return
-            offset = int(offset)
-            result = await asyncio.to_thread(personal, c.from_user.id, "history", offset)
-            entries = result["rows"]
-            ids = {row[1] for row in entries if row[1]}
-            labels = dict(zip(ids, await asyncio.gather(*(self.label(uid) for uid in ids))))
-            lines = ["📋 <b>Действия администраторов · UTC</b>"]
-            for when, uid, name, target, status in entries:
-                who = html.escape(labels[uid]) if uid else "Консоль"
-                lines.append(f"\n{when} · {who}\n{name}" + (" · " + target if target else "") + " · " + status)
-            if not entries:
-                lines.append("Пока нет записей.")
-            arrows = []
-            if offset:
-                arrows.append(("← Новее", f"admins:history:{max(0,offset-7)}"))
-            if result["more"]:
-                arrows.append(("Старее →", f"admins:history:{offset+len(entries)}"))
-            return await self.show(c, "\n".join(lines), kb(([arrows] if arrows else []) + [back("admins:list")]))
+        if action.startswith(("admins:history:", "admins:export:")) and isolated():
+            return await self.history(c, state, action)
         if action == "admins:add":
             await state.clear()
             await state.set_state(self.input_state)
@@ -333,9 +412,7 @@ class AdminMenu:
             role = ("Понизить", f"admins:demote:{uid}") if uid in elevated else ("Повысить", f"admins:promote:{uid}")
             rows.append([("Убрать " + label, f"admins:remove:{uid}"), role])
         rows.append([("➕ Добавить администратора", "admins:add")])
-        if isolated():
-            rows.append([("📋 Журнал действий", "admins:history:0")])
-        rows.append(back("info:server"))
+        rows.append(back("menu:settings"))
         owner = html.escape(await self.label(self.owner, c.from_user if c.from_user.id == self.owner else None))
         extra = [html.escape(label) for uid,label in zip(ids,labels) if uid in elevated]
         if extra:

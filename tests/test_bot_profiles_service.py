@@ -335,7 +335,13 @@ class Profiles(unittest.TestCase):
                 self.call("profile-new",arg)
             deliver.assert_called_once()
         created = hub.load(self.path)[saved["id"]]
+        import az_audit
+        history = az_audit.export(self.root, saved["id"], "1")["csv"]
+        self.assertIn("Создание профиля", history)
+        self.assertNotIn("secret-test", history)
         self.assertTrue(created["temporary"])
+        self.assertEqual(created["connections"], {"vless": {"vpn": False}})
+        self.assertFalse(created["router_policy"]["files"])
         self.assertEqual(UUID(created["client_id"]).version, 4)
         self.assertNotIn(created["client_id"], json.dumps(saved))
         self.assertEqual(self.seen,["bob"])
@@ -361,6 +367,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(len(group["refs"]),2)
         self.assertEqual(group["client_id"], original["client_id"])
         self.assertEqual(group["share"],grant)
+        self.assertEqual(group["connections"], {"vless": {"vpn": False}})
         target = json.dumps(["alex","vless"])
         ticket = self.call("profile-delete",target)["confirm"]
         self.state.write_text(self.state.read_text().replace("personal","replacement"))

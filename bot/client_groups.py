@@ -4,8 +4,9 @@ import secrets
 import subprocess
 import time
 
+from client_confirm import confirmation
 from bot_keyboard import approval_hint, back, kb, match_button
-from client_card import budget_text, deletion_date, hub_profile, speed_text
+from client_card import budget_text, deletion_date, description_panel, hub_profile, speed_text
 
 PREVIEWS = {"merge", "publish", "hide", "forget"}
 ACTIONS = PREVIEWS | {"edit", "split", "detach"}
@@ -14,7 +15,6 @@ STALE = "Подтверждение устарело. Откройте карт�
 
 async def preview(state, op, key, arg, call):
     plan = await call(op, key, arg)
-    nonce = secrets.token_hex(8)
     titles = {"describe": "Сохранить описание?", "publish": "Опубликовать описание?",
               "hide": "Скрыть описание?", "merge": "Объединить карточки?", "detach": "Отделить профиль?",
               "forget": "Оставить в карточке только найденные профили? Если остальные вернутся, они появятся отдельно."}
@@ -41,19 +41,22 @@ async def preview(state, op, key, arg, call):
         lines.append("Общие страницы этих карточек и ссылки на файлы WG, AWG и OpenVPN будут отключены.")
     if plan.get("relink_telegram"):
         lines.append("Прежний доступ через /my закроется. Понадобится новая привязка Telegram.")
-    lines.append("Текст увидят владельцы общей страницы и отдельных страниц VLESS этой карточки."
+    lines.append("Текст увидят все, у кого есть ссылка на общую страницу или страницу VLESS этого клиента."
                  if plan["visible"] else "На страницах подключения описание будет скрыто.")
     text = "\n".join(lines)
     if len(text) > 3900:
         raise ValueError("Слишком много профилей для просмотра. Используйте CLI.")
-    await state.clear()
-    await state.update_data(hub_pending=(nonce, time.monotonic()+120, op, key, arg, plan["confirm"]))
-    return text, kb([[("Подтвердить в течение 2 минут", "hub:apply:" + nonce)], back("hub:card:" + key)])
+    apply = await confirmation(state, op, key, arg, plan["confirm"], reset=True)
+    target = "hub:edit:" if op in ("describe", "publish", "hide") else "hub:card:"
+    return text, kb([[("Подтвердить в течение 2 минут", apply)], back(target + key)])
 
 
 async def delete_menu(key, arg, state, call, component):
     """Keep the two worker tickets private and bind the choice to this exact account."""
-    nav = back("hub:card:" + key)
+    from_extra = arg == "extra"
+    if from_extra:
+        arg = ""
+    nav = back(("hub:extra:" if from_extra else "hub:card:") + key)
     proxy = None
     if arg:
         choice = (await state.get_data()).get("delete_choice")
@@ -62,10 +65,9 @@ async def delete_menu(key, arg, state, call, component):
                 or choice[2] != key or command not in choice[4]):
             raise ValueError(STALE)
         binding = choice[3]
+        nav = back("hub:client-delete:" + key + (":extra" if len(choice) > 5 and choice[5] else ""))
         proxy = await component("mt_user", key=key, command=command, user=binding, confirm="")
     plan = await call("client-delete", key)
-    nonce = secrets.token_hex(8)
-    deadline = time.monotonic() + 120
     if arg and plan.get("proxy") != binding:
         raise ValueError(STALE)
     if not arg and plan.get("proxy"):
@@ -76,19 +78,20 @@ async def delete_menu(key, arg, state, call, component):
         if "delete" in view["actions"]:
             choices["delete"] = "Удалить вместе с MTProxyL"
         await state.clear()
-        await state.update_data(delete_choice=(nonce, deadline, key, plan["proxy"], list(choices)))
+        nonce = secrets.token_hex(8)
+        deadline = time.monotonic() + 120
+        await state.update_data(delete_choice=(nonce, deadline, key, plan["proxy"], list(choices), from_extra))
         rows = [[(label, f"hub:client-delete:{key}:{nonce}.{cmd}")] for cmd, label in choices.items()]
         return "Удаление клиента\n\n" + html.escape(view["removal"]), kb(rows + [nav])
     text = html.escape(plan["text"])
-    pending = (nonce, deadline, "client-delete", key, "", plan["confirm"])
+    ticket = None
     if proxy is not None:
         text += "\n\n" + html.escape(proxy["effect"]) + approval_hint(proxy.get("approval"))
-        pending += ((command, binding, proxy["confirm"]),)
+        ticket = (command, binding, proxy["confirm"])
     if len(text) > 3900:
         raise ValueError("Слишком много профилей для просмотра. Используйте CLI.")
-    await state.clear()
-    await state.update_data(hub_pending=pending)
-    return text, kb([[("🗑 Удалить в течение 2 минут", "hub:apply:" + nonce)], nav])
+    apply = await confirmation(state, "client-delete", key, "", plan["confirm"], reset=True, proxy=ticket)
+    return text, kb([[("🗑 Удалить в течение 2 минут", apply)], nav])
 
 
 async def apply_delete(pending, call, component):
@@ -114,12 +117,13 @@ async def menu(op, key, arg, *, state, input_state, call):
     if op in PREVIEWS:
         return await preview(state, op, key, arg, call)
     card = await call("show", key)
-    nav = back("hub:card:" + key)
+    nav = back(("hub:extra:" if card.get("connections") else "hub:card:") + key)
     if op == "edit":
-        await state.set_state(input_state)
-        await state.update_data(hub_edit=key)
-        return ("Введите описание до 400 символов. Минус очищает текст. "
-                "После изменения публикацию нужно подтвердить заново.", kb([nav]))
+        if arg == "text":
+            await state.set_state(input_state)
+            await state.update_data(hub_edit=key)
+        text, rows = description_panel(card, editing=arg == "text")
+        return text, kb(rows)
     if op == "split":
         rows = [r for r in card["profiles"] if not r.get("device")]
         if card["missing"] or len(rows) < 2:

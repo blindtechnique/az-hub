@@ -69,9 +69,14 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
                 for uid in (42, 77, 99):
                     full = uid in (42, 77)
                     home = targets(bot.main_menu(uid))
-                    self.assertTrue({"clients:menu", "notify:menu", "archive:save"} <= home)
-                    self.assertEqual("upd:menu" in home, full)
-                    self.assertEqual("archive:restore" in home, full)
+                    self.assertTrue({"clients:menu", "menu:settings", "menu:service", "menu:reports"} <= home)
+                    await self.click(uid, "menu:settings")
+                    self.assertIn("notify:menu", targets(self.show.await_args.args[2]))
+                    await self.click(uid, "menu:service")
+                    service = targets(self.show.await_args.args[2])
+                    self.assertIn("archive:save", service)
+                    self.assertEqual("upd:menu" in service, full)
+                    self.assertEqual("archive:restore" in service, full)
                     self.assertEqual("component:list" in home, full or not standalone)
                     if "component:list" not in home:
                         continue
@@ -125,7 +130,12 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
 
     async def test_roles_and_revocation(self):
         owner = await self.click(42, "notify:menu")
-        self.assertIn("schedule:report", owner)
+        self.assertNotIn("schedule:report", owner)
+        with patch.object(bot, "stats", return_value="Топ-5"):
+            for uid in (42, 77):
+                await self.click(uid, "menu:reports")
+                actions = [b.callback_data for row in self.show.await_args.args[2].inline_keyboard for b in row]
+                self.assertEqual("schedule:report" in actions, uid == 42)
         self.assertIn("notify:set:ssh:0", owner)
         self.assertIn("notify:set:services:0", await self.click(42, "notify:server"))
         admin = await self.click(77, "notify:menu")
@@ -160,15 +170,17 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
             state.get_data.return_value = {"admin_change": change}
             await bot.on_cb(self.event(actor, "admins:apply:"+change[0]), state)
             self.assertIn("Список обновлён",self.show.await_args.args[1])
-        def main(uid):
-            return {k.callback_data for row in bot.main_menu(uid).inline_keyboard for k in row}
+        async def service(uid):
+            self.assertIn("menu:service", {k.callback_data for row in bot.main_menu(uid).inline_keyboard for k in row})
+            await self.click(uid, "menu:service")
+            return {k.callback_data for row in self.show.await_args.args[2].inline_keyboard for k in row}
 
         original = self.env.read_bytes()
-        self.assertNotIn("upd:menu", main(77))
-        self.assertIn("archive:save", main(77))
+        self.assertNotIn("upd:menu", await service(77))
+        self.assertIn("archive:save", await service(77))
         await change(42,77,"promote")
-        self.assertEqual(main(77),main(42))
-        self.assertIn("archive:restore",main(77))
+        self.assertEqual(await service(77), await service(42))
+        self.assertIn("archive:restore",await service(77))
         self.assertEqual((self.root/".bot-superadmins.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual(bot_updates.configured_managers(),{42,77})
         for actor, target, op in [(77,42,False),(77,42,"demote"),(77,77,"demote"),(99,77,"demote")]:
@@ -196,7 +208,7 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row[0] for row in self.rows("notice_queue") if row[1]=="created"},{77,99})
         await change(99,77,"demote")
         self.assertEqual(self.env.read_bytes(),original)
-        self.assertNotIn("archive:restore", main(77))
+        self.assertNotIn("archive:restore", await service(77))
         self.assertEqual(bot_updates.configured_managers(),{42,99})
         self.assertEqual(notices.personal_threshold(77)[0],34)
         self.assertEqual({row[:3] for row in self.rows("jobs")}, {
@@ -217,7 +229,7 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
                 result = await self.click(42, "schedule:report:preview-"+period)
                 self.assertIn("&lt;ok&gt;", result)
                 self.assertEqual(render.call_args.args[1], period)
-        self.assertIn("notify:menu", await self.click(42, "schedule:report"))
+        self.assertIn("menu:reports", await self.click(42, "schedule:report"))
         await self.click(42, "schedule:report:both")
         self.assertEqual(jobs, self.rows("jobs"))
         self.assertEqual(len(self.tasks.due(False)), 2)

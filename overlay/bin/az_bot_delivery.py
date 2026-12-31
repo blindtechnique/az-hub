@@ -27,7 +27,7 @@ MAX_REQUEST = 7 * 1024 * 1024  # only for a base64-encoded icon, up to 5 MiB
 NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}"
 KEY = "[0-9a-f]{20}"
 PAGE_ARGS = {
-    "options": "", "link": "", "unshare": "", "publish": "", "hide": "",
+    "options": "(?:preview)?", "link": "", "unshare": "", "publish": "", "hide": "",
     "describe": r"[\s\S]{0,400}",
     "share": (KEY + "(?:," + KEY + "){0,31}(?::(?:both|(?:only-)?(?:awg|amnezia)|retain|incy))?"
               "|card"),
@@ -124,8 +124,8 @@ def decode(raw: bytes) -> tuple[int, Payload, str]:
         else:
             flags(op, arg)
     elif op == "appearance":
-        require(key in ("", "heading", "tab", "accent", "reset", "icon"))
-        require(len(arg) <= (256 * 1024 if key == "icon" else 512))
+        require(key in ("", "heading", "tab", "accent", "reset", "icon", "support"))
+        require(len(arg) <= (256 * 1024 if key == "icon" else 1024 if key == "support" else 512))
         if key == "reset":
             require(arg == "false")
         elif not key:
@@ -182,7 +182,21 @@ def initial_vless(name: str) -> Payload:
     return dict(az=data["az"], subscription=link, qr=qr(link) if link else None)
 
 
-def export(root: Path, op: str, key: str, arg: str) -> Payload:
+def audit_owner(root: Path, rows: list[Payload]) -> str:
+    """Names, including hex-looking usernames, are never registry IDs."""
+    try:
+        refs = {r["ref"] for r in rows}
+        if not refs or not all(re.fullmatch("[0-9a-f]{64}", ref) for ref in refs):
+            return ""
+        views = hub.cards(dict(records=rows), hub.load(root / hub.STORE))
+        matches = [key for key, card in views.items() if refs == {r["ref"] for r in card["profiles"]}]
+        return matches[0] if len(matches) == 1 else ""
+    except az_share.ERRORS:
+        # A missing/ambiguous association only belongs to the general journal.
+        return ""
+
+
+def export(root: Path, op: str, key: str, arg: str) -> tuple[Payload, str]:
     svc, *refs = arg.split(":") if op in ("files", "first") else ["vless"]
     rows = current(root, key, svc)
     if op == "first":
@@ -221,7 +235,7 @@ def export(root: Path, op: str, key: str, arg: str) -> Payload:
         if op == "subscriptions" or ("--file-app" not in args and "--android" not in args):
             result["_qr"] = {k:qr(v) for k,v in result.items() if isinstance(v, str)}
     require([r["ref"] for r in rows] == [r["ref"] for r in current(root, key, svc)])
-    return result
+    return result, audit_owner(root, rows)
 
 
 def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
@@ -283,10 +297,16 @@ def page(root: Path, request: Payload, token: str, actor: int) -> Payload:
 
 
 def vless_change(root: Path, actor: int, request: Payload, token: str) -> Payload:
+    profile = request["key"]
+    try:
+        key = audit_owner(root, current(root, profile, "vless"))
+    except az_share.ERRORS:
+        key = ""
+
     def perform(root: Path, intent: Payload, digest: Any, authorize: Authorize | None, directory: Path) -> Outcome:
         if not digest:
             args = [intent["arg"]] if intent["arg"] else []
-            nonce = vless("prepare", intent["op"], intent["key"], str(actor), *args)
+            nonce = vless("prepare", intent["op"], intent["profile"], str(actor), *args)
             require(isinstance(nonce, str) and re.fullmatch("[0-9a-f]{32}", nonce))
             return {}, nonce
         if authorize is None:
@@ -295,7 +315,7 @@ def vless_change(root: Path, actor: int, request: Payload, token: str) -> Payloa
         vless("confirm", digest, str(actor))
         return {"saved": True}
 
-    return confirmed(root, "delivery", actor, request, token, perform)
+    return confirmed(root, "delivery", actor, dict(request, key=key, profile=profile), token, perform)
 
 
 def files(
@@ -373,6 +393,9 @@ def appearance(root: Path, actor: int, request: Payload, token: str) -> Payload:
         return data
 
     key, value = request["key"], request["arg"]
+    if key == "support" and not value:
+        require(not token)
+        return call(key=key, value="")
     if not key:
         require(not token)
         return call(value=value) if request["op"] == "icon" else call()
@@ -401,7 +424,9 @@ def respond(root: Path, raw: bytes) -> Payload:
     stamp = hub.fingerprint("delivery-acl", actor, epoch)
     if op == "recheck":
         return {"valid": request["key"] == stamp}
+    audit_key = ""
     if op in PAGE_ARGS:
+        audit_key = request["key"]
         result = page(root, request, token, actor)
         if result.get("url"):
             result["qr"] = qr(result["url"])
@@ -411,13 +436,13 @@ def respond(root: Path, raw: bytes) -> Payload:
         result = appearance(root, actor, request, token)
     else:
         require(not token)
-        result = export(root, **request)
+        result, audit_key = export(root, **request)
     if grant(root, actor) != epoch:
         raise PermissionError
     if op in ("first", "files", "export", "subscriptions") or result.get("url"):
         if not token:
             import az_audit
-            with az_audit.action(root, actor, "link" if result.get("url") else "export", request.get("key")):
+            with az_audit.action(root, actor, "link" if result.get("url") else "export", audit_key):
                 return {"payload":result, "grant":stamp}
         return {"payload":result, "grant":stamp}
     return result
@@ -430,6 +455,8 @@ def public_reply(root: Path, raw: bytes) -> Payload:
         # Keep actionable validation errors, never CLI output, paths or secret URLs.
         if str(exc) in {
             NO_KEENETIC, NO_ROUTER_WG, NO_VENDOR,
+            "Укажите публичный @username или HTTPS-ссылку на поддержку без логина, пароля и ключей.",
+            "Проверьте файл support-url. Нужен обычный файл с одной публичной HTTPS-ссылкой.",
             "Введите цвет в формате #2563EB.", "Нужна одна строка до 80 символов.",
             "Нужен обычный PNG, JPEG или WebP без анимации, до 16 мегапикселей.",
             "Для иконок установите python3-pil на сервере и повторите загрузку.",

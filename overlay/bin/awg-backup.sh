@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # awg-backup.sh — резервные копии и восстановление
 # awg-backup backup [файл.tar.gz] [--encrypt]
-# awg-backup restore файл [--plan] [--accept-clients] [--restore-bot]
+# awg-backup restore файл [--plan] [--accept-clients] [--restore-bot] [--restore-stock]
 # Перед откатом проверьте состав слоёв и клиентов. Все параметры в restore --help.
 # Старые доверенные .tar.gz и OpenSSL .enc импортируются через SSH.
 set -euo pipefail

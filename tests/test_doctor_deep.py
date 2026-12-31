@@ -40,6 +40,7 @@ class FakeOS:
         self.fail = None
         self.stop_after = None
         self.handshake = "peer-public\t1234\n"
+        self.port = "36196"
         self.configured = None
 
     def run(self, args, **_kwargs):
@@ -52,11 +53,14 @@ class FakeOS:
             self.probe.client.parent.mkdir(parents=True, exist_ok=True)
             self.probe.client.write_text(self.conf)
         elif a[:2] == [str(self.probe.dest / "client-awg.sh"), "del"]:
-            self.probe.client.unlink(missing_ok=True)
+            self.exported = self.probe.client.read_text()
+            self.probe.client.unlink()
         elif a[:5] == ["ip", "-j", "-4", "route", "show"]:
             out = json.dumps(self.routes)
         elif a[:2] == ["awg", "setconf"]:
             self.configured = Path(a[3]).read_text()
+        elif a == ["awg", "show", self.probe.iface, "listen-port"]:
+            out = self.port + "\n"
         elif a[:2] == ["awg", "show"]:
             out = self.handshake
         if self.fail and self.fail(a):
@@ -142,40 +146,48 @@ class DeepTest(unittest.TestCase):
                             self.root / "awg", self.root / "dest", self.root / "run")
         self.os = FakeOS(self.p)
 
-    def run_probe(self, resolve_error=None):
+    def run_probe(self):
         with patch.object(deep.subprocess, "run", side_effect=self.os.run), \
-             patch.object(deep, "resolve_ipv4", return_value="198.51.100.8",
-                          side_effect=resolve_error), \
              patch.object(deep.time, "sleep"):
             return self.p.run()
 
-    def test_domain_resolved_before_namespace_and_only_temp_copy_changed(self):
+    def test_restored_hostname_stays_in_export_but_probe_uses_only_veth(self):
         report = self.run_probe()
         self.assertTrue(any("handshake проходит" in r["text"] for r in report))
         self.assertFalse(any(r["status"] == "FAIL" for r in report), report)
-        self.assertIn("Endpoint = 198.51.100.8:36196", self.os.configured)
+        self.assertIn("Endpoint = 10.199.0.1:36196", self.os.configured)
         self.assertNotIn("DNS =", self.os.configured)
         self.assertNotIn("Address =", self.os.configured)
         self.assertNotIn("MTU =", self.os.configured)
         self.assertIn("PrivateKey = secret-do-not-print", self.os.configured)
         self.assertIn("H1 = 10-20", self.os.configured)
-        self.assertIn("vpn.example.test", self.os.conf)
+        self.assertEqual(self.os.exported, CONF)
+        self.assertNotIn("vpn.example.test", self.os.configured)
+        self.assertTrue(any("внешний адрес" in r["text"] for r in report))
         self.assertNotIn("secret-do-not-print", str(report))
         self.assertFalse(self.p.client.exists())
         self.assertEqual(list(self.p.run_dir.glob("awgdoc-*")), [])
         self.assertTrue(any(c[:3] == ["ip", "netns", "del"] for c in self.os.calls))
-        nat = [c for c in self.os.calls if c[0] == "iptables"]
-        self.assertEqual(len(nat), 2)
-        self.assertEqual(nat[0][6:], nat[1][6:])
-        self.assertIn("198.51.100.8/32", nat[0])
-        self.assertIn(self.p.ns, nat[0])
-        self.assertNotIn("10.199.0.0/24", nat[0])
-        self.assertFalse(any("default" in c for c in self.os.calls))
+        self.assertFalse(any(c[0] in ("iptables", "getent") or "default" in c or "via" in c
+                             for c in self.os.calls))
+        self.assertIn(["awg", "show", self.p.iface, "listen-port"], self.os.calls)
 
-    def test_dns_error_not_reported_as_handshake_failure_and_peer_cleaned(self):
-        report = self.run_probe(deep.ProbeError("Endpoint не разрешается в IPv4 на VPS; клиент не запущен"))
-        failures = [r["text"] for r in report if r["status"] == "FAIL"]
-        self.assertTrue(any("Endpoint не разрешается" in r for r in failures))
+    def test_stale_ip_and_v6_are_not_routed_or_resolved(self):
+        for host in ("198.51.100.8", "[2001:db8::1]", "restored.invalid."):
+            with self.subTest(host=host):
+                self.os.conf = CONF.replace("vpn.example.test", host)
+                self.os.routes = [{"dst": "10.199.0.0/30"}]
+                report = self.run_probe()
+                self.assertFalse(any(r["status"] == "FAIL" for r in report), report)
+                self.assertIn("Endpoint = 10.199.0.5:36196", self.os.configured)
+                self.assertEqual(self.os.exported, self.os.conf)
+                self.assertNotIn(host, str(self.os.calls))
+                self.assertFalse(any("via" in c or "getent" in c for c in self.os.calls))
+
+    def test_mismatched_live_port_fails_before_network_and_removes_peer(self):
+        self.os.port = "40123"
+        report = self.run_probe()
+        self.assertTrue(any("порт Endpoint" in r["text"] for r in report if r["status"] == "FAIL"))
         self.assertFalse(any(c[:3] == ["ip", "netns", "add"] for c in self.os.calls))
         self.assertFalse(self.p.client.exists())
         self.assertNotIn("secret-do-not-print", str(report))
@@ -187,7 +199,7 @@ class DeepTest(unittest.TestCase):
             lambda a: a[:3] == ["ip", "link", "add"],
             lambda a: a[:3] == ["ip", "addr", "add"],
             lambda a: a[:3] == ["ip", "route", "add"],
-            lambda a: a[0] == "iptables" and "-A" in a,
+            lambda a: a[-1] == "listen-port",
             lambda a: a[:2] == ["awg", "setconf"],
         ]
         for fail in cases:
@@ -195,7 +207,6 @@ class DeepTest(unittest.TestCase):
                 self.os.calls.clear()
                 self.p.reports.clear()
                 self.p.namespace_owned = self.p.veth_owned = self.p.client_owned = False
-                self.p.nat = None
                 self.p.cleaning = False
                 self.os.fail = fail
                 report = self.run_probe()
@@ -203,8 +214,6 @@ class DeepTest(unittest.TestCase):
                 self.assertFalse(any("handshake проходит" in r["text"] for r in report))
                 self.assertNotIn("secret-do-not-print", str(report))
                 self.assertFalse(self.p.client.exists())
-                if any(c[0] == "iptables" and "-A" in c and not fail(c) for c in self.os.calls):
-                    self.assertTrue(any(c[0] == "iptables" and "-D" in c for c in self.os.calls))
 
     def test_timeout_after_successful_start_is_not_a_setup_error(self):
         self.os.handshake = "peer-public\t0\n"
@@ -233,15 +242,15 @@ class DeepTest(unittest.TestCase):
         self.assertFalse(self.p.client.exists())
         self.assertFalse(any("add" in c for c in self.os.calls))
 
-    def test_stop_after_nat_add_still_removes_nat_and_peer(self):
-        self.os.stop_after = lambda a: a[0] == "iptables" and "-A" in a
+    def test_stop_after_link_add_still_removes_veth_and_peer(self):
+        self.os.stop_after = lambda a: a[:3] == ["ip", "link", "add"]
         report = self.run_probe()
         self.assertTrue(any("прерван" in r["text"] for r in report))
-        self.assertTrue(any(c[0] == "iptables" and "-D" in c for c in self.os.calls))
+        self.assertTrue(any(c[:3] == ["ip", "link", "del"] for c in self.os.calls))
         self.assertFalse(self.p.client.exists())
 
     def test_cleanup_failure_does_not_skip_remaining_cleanup(self):
-        self.os.fail = lambda a: a[0] == "iptables" and "-D" in a
+        self.os.fail = lambda a: a[:3] == ["ip", "netns", "del"]
         report = self.run_probe()
         self.assertTrue(any("очистить" in r["text"] for r in report))
         self.assertTrue(any(c[:3] == ["ip", "netns", "del"] for c in self.os.calls))
@@ -293,6 +302,7 @@ class DeepTest(unittest.TestCase):
             report = self.run_probe()
         self.assertTrue(any("handshake проходит" in r["text"] for r in report), report)
         self.assertEqual(popen.call_args.args[0][-3:], ["amneziawg-go", "-f", self.p.name])
+        self.assertIn("Endpoint = 10.199.0.1:36196", self.os.configured)
         self.assertIn("random_trailers=1", uapi.call_args.args[0])
         self.assertIn("disable_cookies=0", uapi.call_args.args[0])
         self.assertIn("header_protection_key=" + "00" * 32, uapi.call_args.args[0])
@@ -308,14 +318,13 @@ class DeepTest(unittest.TestCase):
     def test_v3_scalar_supported_and_malformed_ranges_rejected(self):
         source, target = self.root / "source.conf", self.root / "probe.conf"
         source.write_text(CONF.replace("Jc = 5", "ContentPaddingAddition = 17"))
-        with patch.object(deep, "resolve_ipv4", return_value="198.51.100.8"):
-            self.assertEqual(deep.prepare_config(source, target, 3)[3],
-                             ["content_padding_addition=17"])
-            for value in ["127-44", "-1", "1-2-3", "1.2", "1 - 2", "secret"]:
-                source.write_text(CONF.replace("Jc = 5", "RekeyTimeout = " + value))
-                with self.subTest(value=value), self.assertRaises(deep.ProbeError) as error:
-                    deep.prepare_config(source, target, 3)
-                self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(deep.prepare_config(source, target, 3, "10.199.0.1")[3],
+                         ["content_padding_addition=17"])
+        for value in ["127-44", "-1", "1-2-3", "1.2", "1 - 2", "secret"]:
+            source.write_text(CONF.replace("Jc = 5", "RekeyTimeout = " + value))
+            with self.subTest(value=value), self.assertRaises(deep.ProbeError) as error:
+                deep.prepare_config(source, target, 3, "10.199.0.1")
+            self.assertNotIn("secret", str(error.exception))
 
     def test_uapi_requires_complete_positive_ack(self):
         path = self.p.run_dir / "amneziawg" / f"{self.p.name}.sock"
@@ -343,19 +352,14 @@ class DeepTest(unittest.TestCase):
         for service in ('vpn', 'vpn3', 'vpn31', 'antizapret', 'antizapret3', 'antizapret31'):
             self.assertIn(f'probe_tunnel {service} ', doctor)
 
-    def test_dns_lookup_is_bounded_and_numeric_address_needs_no_dns(self):
-        with patch.object(deep.subprocess, "run") as run:
-            self.assertEqual(deep.resolve_ipv4("198.51.100.8"), "198.51.100.8")
-            run.assert_not_called()
-        for result in [subprocess.CompletedProcess([], 2, "", "secret"),
-                       subprocess.CompletedProcess([], 0, "", ""),
-                       subprocess.TimeoutExpired([], 10)]:
-            with patch.object(deep.subprocess, "run", return_value=result,
-                              side_effect=result if isinstance(result, Exception) else None) as run:
-                with self.assertRaises(deep.ProbeError) as error:
-                    deep.resolve_ipv4("vpn.example.test")
-                self.assertNotIn("secret", str(error.exception))
-                self.assertEqual(run.call_args.kwargs["timeout"], 10)
+    def test_local_probe_does_not_hide_invalid_endpoints(self):
+        source, target = self.root / "source.conf", self.root / "probe.conf"
+        for value in ("", "no-port", ":1", "host:0", "999.1.1.1:1", "bad host:1", "e..org:1",
+                      "example.org:65536", "[xyz]:443", "host:1\nEndpoint = other:1"):
+            source.write_text(CONF.replace("vpn.example.test:36196", value))
+            with self.subTest(value=value), self.assertRaises(deep.ProbeError):
+                deep.prepare_config(source, target, 3, "10.199.0.1")
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ import time
 # The management installer also validates this entry point with isolated Python.
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from client_card import NAME_RE, card_access as card_access, card_section, hub_profile, render_card
+from client_card import NAME_RE, NEW_NAME_RE, card_access as card_access, render_card
 from bot_keyboard import back, kb
 import client_groups
 import legacy_clients
@@ -42,6 +42,7 @@ import bot_admins
 import quick_keyboard
 import bot_components
 import bot_doctor
+import doctor_guided
 import bot_jobs
 import bot_info
 import vless_clients
@@ -51,10 +52,10 @@ import profile_files
 import page_appearance
 import profile_status
 import registry_reader
-from profile_files import CLIENT_PRESETS
 import profile_actions
 import client_creation
-import client_connections
+import client_workflow
+import bot_workers
 import client_devices
 import client_list
 import client_sharing
@@ -72,7 +73,9 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
-TOKEN = os.environ.get("AWG_BOT_TOKEN", "")
+LOCAL_TRANSPORT = os.environ.get("AZ_HUB_TELEGRAM_TRANSPORT") == "unix"
+if LOCAL_TRANSPORT and "AWG_BOT_TOKEN" in os.environ:
+    sys.exit("Проверьте изоляцию токена Telegram")
 ADMINS = {int(x) for x in os.environ.get("AWG_BOT_ADMINS", "").replace(" ", "").split(",") if x}
 OWNER = next((int(x) for x in os.environ.get("AWG_BOT_ADMINS", "").split(",") if x.strip()), None)
 CLIENT_SH = os.environ.get("AWG_CLIENT_SH", "/usr/local/bin/awg-client")
@@ -90,7 +93,7 @@ DOALL_SH = os.environ.get("AWG_DOALL_SH", "/root/antizapret/doall.sh")
 SERVICES_ENV = os.environ.get("AWG_SERVICES_ENV", "/etc/amnezia/amneziawg/services.env")
 LOG_DIR = "/var/log"
 
-if not TOKEN or not ADMINS:
+if not ADMINS or (not LOCAL_TRANSPORT and not os.environ.get("AWG_BOT_TOKEN")):
     print("AWG_BOT_TOKEN и AWG_BOT_ADMINS обязательны (systemd Environment=)", file=sys.stderr)
     sys.exit(1)
 
@@ -103,7 +106,12 @@ CLIENT_SH_LOCK_WAIT = 30
 if "bot-envs" in Path(sys.prefix).parts and VENV_PY == "/opt/antizapret-awg/venv/bin/python":
     VENV_PY = sys.executable
 PY = VENV_PY if os.path.exists(VENV_PY) else "python3"
-bot = Bot(TOKEN)
+if LOCAL_TRANSPORT:
+    from telegram_transport import local_bot
+    bot = local_bot()
+else:
+    # Legacy standalone launches and offline tests without the installed unit.
+    bot = Bot(os.environ["AWG_BOT_TOKEN"])
 dp = Dispatcher(storage=DialogStorage())
 
 
@@ -113,6 +121,7 @@ class Flow(StatesGroup):
     hub_input = State()
     notice_percent = State()
     admin_id = State()
+    audit_dates = State()
     archive_password = State()
     name = State()
     azcfg_input = State()
@@ -120,6 +129,7 @@ class Flow(StatesGroup):
     vless_access = State()
     vless_setting = State()
     vless_probe = State()
+    doctor_input = State()
 
 
 # какой config-файл AntiZapret редактирует админ (chat_id → имя файла)
@@ -277,7 +287,9 @@ async def show(c: CallbackQuery, text: str, markup: InlineKeyboardMarkup, stamp:
         if not bot_jobs.current_visit(is_admin) or not is_admin(c.message.chat.id):
             return
         try:
-            return await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+            sent = await c.message.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+            client_list.remember(sent, client_list.position(c.message))
+            return sent
         except (TelegramAPIError, OSError):
             # Delivery may have succeeded. Do not send again or replay the callback.
             logging.getLogger(__name__).warning("Telegram не подтвердил отправку экрана")
@@ -349,23 +361,21 @@ def has_client_menu():
 
 
 def main_menu(uid=None) -> InlineKeyboardMarkup:
-    full = manager(OWNER if uid is None else uid)
     rows = []
-    standalone = standalone_vless()
     if has_client_menu():
         rows.append([(quick_keyboard.CLIENTS, "clients:menu")])
         if registry_reader.isolated():
             import client_portal
             if client_portal.menu_enabled():
                 rows.append([(quick_keyboard.REQUESTS, "rq:list:0")])
-    rows.append([("ℹ️ Информация", "info:server"), ("🩺 Диагностика", "doctor:run")])
-    if full or not standalone:
-        rows.append([("🧩 Компоненты", "component:list")])
-    notices = ("🔔 Уведомления", "notify:menu")
-    rows.append([("🔄 Обновление", "upd:menu"), notices] if full else [notices])
-    if not standalone or bundle_available():
-        backup = ("💾 Бэкап", "archive:save")
-        rows.append([backup, ("♻️ Восстановить", "archive:restore")] if full else [backup])
+    doctor = doctor_guided.HOME if registry_reader.isolated() else "doctor:run"
+    rows.append([("🩺 Диагностика", doctor), ("📊 Отчёты", "menu:reports")])
+    settings = ("⚙️ Настройки", "menu:settings")
+    if manager(OWNER if uid is None else uid) or not standalone_vless():
+        rows.append([("🧩 Компоненты", "component:list"), settings])
+    else:
+        rows.append([settings])
+    rows.append([("🖥 Обслуживание", "menu:service")])
     rows.append([(quick_keyboard.SHOW, quick_keyboard.ADMIN_SHOW)])
     return kb(rows)
 
@@ -385,32 +395,12 @@ async def geo_menu(c, action, state=None):
                                    run=run, show=show, stats_py=STATS_PY)
 
 
+def workers() -> bot_workers.Workers:
+    return bot_workers.Workers(is_admin, manager, component_bundle, hub_script, run, VLESS)
+
+
 async def component_call(op, **params):
-    if registry_reader.isolated():
-        actor = bot_admins.request_actor()
-        if not actor or not manager(actor):
-            raise registry_reader.Restricted()
-        if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user")
-                or (op == "appearance" and params.get("key") == "public")):
-            result = await asyncio.to_thread(registry_reader.component, actor, op, **params)
-            if bot_admins.request_actor() != actor or not manager(actor):
-                raise registry_reader.Restricted()
-            if (op == "start" or (op == "status" and result["state"] in ("ok", "error"))
-                    or (op in ("adopt_mtproxyl", "mt_selfmask", "mt_user") and params.get("confirm"))):
-                bot_jobs.invalidate_reads()
-            return result
-        if op not in ("appearance", "icon"):
-            raise registry_reader.Restricted()
-        value = params.get("value", "")
-        result = await asyncio.to_thread(registry_reader.deliver, actor, op, params.get("key", ""),
-                                         value if isinstance(value, str) else json.dumps(value),
-                                         params["revision"] if params.get("apply") else "")
-        if not manager(actor):
-            raise registry_reader.Restricted()
-        return result
-    if op in ("mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user"):
-        raise registry_reader.Restricted()
-    return await bot_components.call_installer(component_bundle(), op, **params)
+    return await workers().component(op, **params)
 
 
 def appearance_panel():
@@ -631,30 +621,7 @@ VLESS = "/usr/local/bin/az-vless"
 
 
 async def vl_call(*args):
-    if registry_reader.isolated() and args and args[0] != "online":
-        if args == ("settings",):
-            return registry_reader.features()["inputs"]
-        if args in (("list", "--all"), ("list",)):
-            return await registry_reader.snapshot("vless")
-        actor = bot_admins.request_actor()
-        if actor and is_admin(actor):
-            return await registry_reader.vless_delivery(actor, args)
-        raise registry_reader.Restricted()
-    command = [VLESS, *args]
-    if args and args[0] == "online":
-        if registry_reader.enabled():
-            return await registry_reader.vless_online(args[1])
-        rc, out, err = await asyncio.to_thread(run, command + ["--last"], timeout=4)
-        if not rc:
-            return json.loads(out)
-        if "--last" not in (err or ""):
-            raise RuntimeError("VLESS")
-        rc, out, _ = await asyncio.to_thread(run, command, timeout=3)
-    else:
-        rc, out, _ = await asyncio.to_thread(run, command)
-    if rc:
-        raise RuntimeError("VLESS")
-    return json.loads(out) if out else None
+    return await workers().vless(*args)
 
 
 def page_enabled():
@@ -722,6 +689,13 @@ def settings_panel(hub, state, pending=None):
                                    show, Flow.vless_setting, hub)
 
 
+@dp.message(Flow.doctor_input, F.text)
+async def doctor_input(m: Message, state: FSMContext):
+    if private_admin(m) and registry_reader.isolated():
+        async with bot_jobs.activity(bot, m.chat.id):
+            return await doctor_guided.address(m, state, private_admin=private_admin)
+
+
 @dp.message(Flow.vless_probe, F.text)
 async def vl_probe_input(m: Message, state: FSMContext):
     if private_admin(m):
@@ -747,9 +721,15 @@ async def vl_access_input(m: Message, state: FSMContext):
     return await vless_clients.access_input(m, state, vl_call)
 
 
-async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None, profile_apps=False, from_give=False):
+async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None, profile_apps=False, from_give=False, can_remove=True):
     if c.message.chat.type != "private" or c.from_user.id != c.message.chat.id:
         return await c.message.answer("VLESS доступен администратору в личном чате.")
+    async def return_to_apps(event, source, notice):
+        card_id, _, origin = source.partition(":")
+        if origin == "direct":
+            return await registry_screen(event, state, "matrix:" + card_id)
+        return await sharing_panel().applications(event, source, notice)
+
     hub = has_registry()
     op, _, name = action.partition(":")
     if hub and op in ("menu", "page", "add"):
@@ -764,6 +744,12 @@ async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None, 
     target = ("hub:protocols:" + parent) if parent else None
     if hub and apps_key:
         target = "hub:apps:" + apps_key
+        # A previous message may contain the editor for a now disabled mode.
+        if origin and (op == "confirm" or op.startswith(("policy-", "savepolicy-"))):
+            current = await hub_call("show", apps_key.partition(":")[0])
+            if any(row.get("app_scope") == "off" and row["service"] == "vless" and row["name"] == origin[1]
+                   for row in current["profiles"]):
+                return await return_to_apps(c, apps_key, client_sharing.DISABLED_PROFILE)
         if op != "confirm":
             await state.update_data(page_vless=(apps_key, name))
     if device:
@@ -772,7 +758,7 @@ async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None, 
         target = f"hub:protocols:{parent}:give"
     profile = None
     if hub and not apps_key:
-        profile = await vless_clients.profile_navigation(c, state, data, op, name, target, profile_apps)
+        profile = await vless_clients.profile_navigation(c, state, data, op, name, target, profile_apps, can_remove)
     nav = kb([back(target or ("clients:menu" if hub else "vl:menu"))])
     try:
         if op in vless_settings.ACTIONS:
@@ -794,7 +780,7 @@ async def vl_menu(c, state, action, parent=None, *, device=None, apps_key=None, 
         return await show(c, "Операция VLESS не подтверждена. Проверьте список и az-vless doctor.", kb([back()]))
     clients = vless_clients.Clients(
         vl_call, show, Flow.vless_access, vless_downloads(), vl_addresses, stats, browse_list, deleted=client_notice,
-        privileged=manager(c.message.chat.id), applications=sharing_panel().applications)
+        privileged=manager(c.message.chat.id), applications=return_to_apps)
     return await clients.menu(c, state, op, name, hub=hub, target=target, nav=nav, profile=profile)
 
 
@@ -821,7 +807,12 @@ async def save_admins(actor, target, add, *, ticket=""):
 
 
 def admin_panel():
-    return bot_admins.AdminMenu(bot, ADMINS, OWNER, Flow.admin_id, private_admin, show, save_admins)
+    return bot_admins.AdminMenu(bot, ADMINS, OWNER, Flow.admin_id, private_admin, show, save_admins, Flow.audit_dates)
+
+
+@dp.message(Flow.audit_dates, F.text)
+async def audit_period(m: Message, state: FSMContext):
+    return await admin_panel().export_dates(m, state)
 
 
 @dp.message(Flow.admin_id, F.text)
@@ -842,41 +833,7 @@ def hub_script():
 
 
 async def hub_call(op, key="", arg="", confirm=""):
-    if registry_reader.isolated():
-        if op in ("list", "show") and not arg and not confirm:
-            return await registry_reader.snapshot(op, key)
-        if op in registry_reader.PROFILE_OPS or op in registry_reader.PAGE_OPS or op in ("access", "budget", "speed"):
-            actor = bot_admins.request_actor()
-            if actor and is_admin(actor):
-                try:
-                    if op in registry_reader.PAGE_OPS:
-                        worker = registry_reader.deliver
-                    elif op in registry_reader.PROFILE_OPS:
-                        worker = registry_reader.change_profile
-                    else:
-                        worker = registry_reader.change_limits
-                    return await asyncio.to_thread(worker, actor, op, key, arg, confirm)
-                finally:
-                    if confirm:
-                        bot_jobs.invalidate_reads()
-        raise registry_reader.Restricted()
-    # Notes are private. Keep them out of process arguments and error logs.
-    def call():
-        env = {k: v for k, v in os.environ.items() if k not in ("AWG_BOT_TOKEN", "AWG_BOT_ADMINS")}
-        # Генератор QUIC использует системный python3-cryptography.
-        python = "/usr/bin/python3" if op in ("share", "share-keep", "repair-quic") else sys.executable
-        proc = subprocess.run([python, "-IB", str(hub_script()), "request"],
-                              input=json.dumps(dict(op=op, key=key, arg=arg, confirm=confirm)),
-                              capture_output=True, text=True, timeout=900 if op.startswith("device-") or op == "client-delete" else 75 if op in ("access","budget","speed") else 15, env=env)
-        data = json.loads(proc.stdout)
-        if proc.returncode:
-            raise ValueError(data.get("error", "Реестр недоступен"))
-        return data
-    try:
-        return await asyncio.to_thread(call)
-    finally:
-        if confirm:
-            bot_jobs.invalidate_reads()
+    return await workers().registry(op, key, arg, confirm)
 
 
 async def browse_list(op):
@@ -956,21 +913,32 @@ async def hub_input(m: Message, state: FSMContext):
         return
     data = await state.get_data()
     key = data.get("hub_edit")
+    cursor = client_list.position(m, prompt=True)
     try:
         if data.get("new_client"):
             return await creation_flow().typed_value(m, state, data["new_client"])
+        if data.get("telegram_target") and registry_reader.isolated():
+            import client_portal
+            return await client_portal.typed_id(m, state, data["telegram_target"], admin_panel())
         if data.get("budget_input") or data.get("access_input") or data.get("speed_input"):
             text, markup = await client_limits.typed_value(m.text, data, state, hub_call)
         elif data.get("device_input"):
             text, markup = await client_devices.typed_value(m.text, data["device_input"], state, hub_call)
         elif key:
             value = m.text.strip()
+            if not value or len(value) > 400:
+                raise ValueError("Введите от 1 до 400 символов. Для удаления отправьте минус (-).")
             text, markup = await hub_plan(state, "describe", key, "" if value == "-" else value)
         else:
-            text, markup = await client_list.search(m.text, state, menu_list)
+            cursor = (0, m.text.strip()[:100], cursor[2])
+            text, markup = await client_list.search(cursor[1], state, menu_list, online=cursor[2])
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return await m.answer(str(exc) if type(exc) is ValueError else "Реестр недоступен", reply_markup=kb([back("clients:menu")]))
-    await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+        target = "hub:edit:" + key if key else "clients:menu"
+        sent = await m.answer(str(exc) if type(exc) is ValueError else "Реестр недоступен", reply_markup=kb([back(target)]))
+        client_list.remember(sent, cursor)
+        return sent
+    sent = await m.answer(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    client_list.remember(sent, cursor)
 
 
 def sharing_panel():
@@ -1102,7 +1070,7 @@ def creation_flow():
     return client_creation.CreationFlow(
         call=hub_call, show=show, show_card=show_client_card, installed=installed_profiles,
         create=attach_create, deliver=send_created, input_state=Flow.hub_input,
-        name_re=NAME_RE, presets=CLIENT_PRESETS, services=SVC_TITLE, version=primary_version,
+        name_re=NEW_NAME_RE, services=SVC_TITLE,
         created=client_notice, isolated=registry_reader.isolated(),
         mt_enabled=mt_card_available,
     )
@@ -1115,140 +1083,24 @@ async def profile_info(c, svc, name, refresh, target):
 async def registry_screen(c, state, action):
     if not private_admin(c):
         return
+    client_list.remember(c.message, client_list.position(c.message), prompt=True)
     try:
         return await hub_menu(c, state, action)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        # Never replay writes, credential delivery or a stale confirmation.
-        op, _, rest = action.partition(":")
-        key = rest.partition(":")[0]
-        rows = []
-        if op == "page":
-            rows.append([("🔄 Повторить", "clients:menu")])
-        else:
-            if key and op in ("card", "protocols", "stats", "sharing", "choose", "devices", "tg", "matrix", "give", "extra"):
-                rows.append([("🔄 Повторить", f"hub:{op}:{key}")])
-            if key and (op in client_sharing.PAGE_ACTIONS or op in ("merge", "split", "detach", "forget", "client-delete", "matrix", "give", "extra")):
-                rows.append([("👤 К карточке", "hub:card:" + key)])
-            rows.append([("👥 Клиенты", "clients:menu")])
+        rows = client_routes.recovery_actions(action)
         msg = str(exc) if type(exc) is ValueError else "Реестр временно недоступен"
-        return await show(c, html.escape(msg), kb(rows + [back()]))
+        return await show(c, html.escape(msg), kb(rows + [back(client_routes.recovery_parent(action))]))
 
 
 async def hub_menu(c, state, action):
-    op, _, rest = action.partition(":")
-    key, _, arg = rest.partition(":")
-    if op == "mtp":
-        if (not private_admin(c) or not registry_reader.isolated() or not manager(c.from_user.id)
-                or bot_admins.request_actor() != c.from_user.id):
-            return
-        if not mt_card_available():
-            await state.clear()
-            return await show(c, "MTProxyL недоступен.", kb([back("clients:menu")]))
-        import mt_card
-        return await mt_card.menu(c, state, key, arg, call=component_call, show=show, manager=manager)
-    data = await state.get_data()
-    if op == "tpl":
-        # A stale template button must not clear a newer draft or approval.
-        return await creation_flow().menu(c, state, op, key, arg, data)
-    if "page_offer" in data and op in ("address", "apply", "toggle", "more", "issue", "awgapps"):
-        # A pre-upgrade request draft was scoped to one profile and one account.
-        raise ValueError("Подтверждение устарело. Откройте карточку заново.")
-    if op == "address":
-        return await sharing_panel().address(c, state, data.get("share_address"), key, arg)
-    if op == "client-delete":
-        return await show(c, *await client_groups.delete_menu(key, arg, state, hub_call, component_call))
-    if op in ("matrix", "modes"):
-        card = await hub_call("show", key)
-        if op == "matrix" or card.get("connections"):
-            # Old global mode keyboards may outlive per-protocol exceptions.
-            return await client_connections.menu(
-                c, state, key, arg if op == "matrix" else "", card, data.get("matrix"),
-                call=hub_call, show=show, add=creation_flow().attach_menu)
-        await state.clear()
-        return await show(c, *await client_limits.menu(
-            op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
-    if op == "apply":
-        pending = data.get("hub_pending")
-        if not pending or pending[0] != key or pending[1] < time.monotonic():
-            # An old button must not discard the current draft or confirmation.
-            raise ValueError("Подтверждение устарело. Откройте карточку заново.")
-    if op == "apply" and pending[2] == "access" and pending[4].startswith("matrix:"):
-        await client_connections.claim_confirmation(c.from_user.id, state, pending)
-    elif op == "apply" and pending[2] in ("share", "share-keep", "unshare", "router-policy", "wg-policy", "client-delete"):
-        await client_sharing.claim_confirmation(state, pending)
-    else:
-        await state.clear()
-    if op in ("page", "search", "pick"):
-        return await show(c, *await client_list.menu(
-            op, key, arg, data=data, state=state, input_state=Flow.hub_input, call=menu_list))
-    if op == "card":
-        return await show_client_card(c, key)
-    if op in ("give", "extra"):
-        card = await hub_call("show", key)
-        text, rows = card_section(card, op, page_available=page_enabled(), mtproxyl=mt_card_available())
-        return await show(c, text, kb(rows))
-    if op == "tg" and registry_reader.isolated():
-        import client_portal
-        return await client_portal.admin_card(c, key, arg, admin_panel())
-    if op in ("protocols", "stats"):
-        view = "give-files" if op == "protocols" and arg == "give" else op
-        if registry_reader.enabled():
-            text, rows = await registry_reader.card(key, page_available=page_enabled(), view=view)
-            return await show(c, text, kb(rows))
-        card = await bot_jobs.shared_read(hub_call, "show", key)
-        return await show(c, *await hub_card(card, view=view))
-    if op == "apply":
-        if pending[2] == "client-delete":
-            text = await client_groups.apply_delete(pending, hub_call, component_call)
-            return await show(c, text, kb([[("👥 К списку клиентов", "clients:menu")]]))
-        saved = await hub_call(*pending[2:])
-        if pending[2] == "router-policy" and data.get("router_apps", "").partition(":")[0] == pending[3]:
-            return await sharing_panel().applications(c, data["router_apps"], "✅ Настройки роутера сохранены.")
-        if pending[2] == "wg-policy" and data.get("page_wg", "").partition(":")[0] == pending[3]:
-            return await sharing_panel().applications(c, data["page_wg"], "✅ Изменения сохранены.")
-        if pending[2] == "share-keep" and data.get("page_update") == pending[3]:
-            origin = data.get("page_origin", "c0" if data.get("page_from_apps") else "")
-            target = client_sharing.preview_back(pending[3], origin)
-            if target.startswith("hub:apps:"):
-                return await sharing_panel().applications(c, target.removeprefix("hub:apps:"), "✅ Изменения сохранены.")
-            return await sharing_panel().menu(c, state, {}, "sharing", pending[3], origin)
-        if saved.get("url"):
-            return await sharing_panel().deliver(c.message, pending[3], saved)
-        key = saved["id"]
-        op, arg = client_routes.after_save(saved, pending)
-        if op == "matrix":
-            return await client_connections.menu(c, state, key, "", await hub_call("show", key), None,
-                                                 call=hub_call, show=show, add=creation_flow().attach_menu, saved=True)
-        if op == "card" and registry_reader.isolated():
-            return await show_client_card(c, key)
-    if op in client_sharing.PAGE_ACTIONS:
-        if op == "app":
-            return await sharing_panel().open_application(c, state, key, arg)
-        return await sharing_panel().menu(c, state, data, op, key, arg)
-    if op in client_sharing.WG_ACTIONS:
-        return await sharing_panel().wg_menu(c, state, key, arg, data.get("wg_draft"))
-    if op in client_groups.ACTIONS:
-        return await show(c, *await client_groups.menu(
-            op, key, arg, state=state, input_state=Flow.hub_input, call=hub_call))
-    if op in ("new", "attach", "begin", "create", "dissue"):
-        return await creation_flow().menu(c, state, op, key, arg, data)
-    if op in ("devices", "phone") and registry_reader.enabled():
-        card = await registry_reader.snapshot("show", key)
-        return await show(c, *await client_devices.menu(
-            op, arg, card, state=state, input_state=Flow.hub_input, call=hub_call,
-            presence=registry_reader.device_presence))
-    card = await bot_jobs.shared_read(hub_call, "show", key)
-    if op in ("access", "budget", "modes", "speed"):
-        return await show(c, *await client_limits.menu(
-            op, key, arg, card, state=state, input_state=Flow.hub_input, call=hub_call))
-    if op in client_devices.MENU_OPS:
-        return await show(c, *await client_devices.menu(
-            op, arg, card, state=state, input_state=Flow.hub_input, call=hub_call, presence=card_presence))
-    if op in client_routes.PROFILES:
-        return await client_routes.profile(c, state, op, key, arg, card, isolated=registry_reader.isolated(),
-                                           name_re=NAME_RE, label=hub_profile, vl_menu=vl_menu,
-                                           profile_info=profile_info, show=show)
-    return await show_client_card(c, key, card=card)
+    menu = client_workflow.CardMenu(
+        hub_call=hub_call, component_call=component_call, show=show, show_client_card=show_client_card,
+        hub_card=hub_card, menu_list=menu_list, card_presence=card_presence, profile_info=profile_info,
+        vl_menu=vl_menu, private_admin=private_admin, manager=manager, mt_card_available=mt_card_available,
+        page_enabled=page_enabled, creation_flow=creation_flow, sharing_panel=sharing_panel,
+        admin_panel=admin_panel, input_state=Flow.hub_input,
+    )
+    return await menu.handle(c, state, action)
 
 
 async def after_creation(name, service, uid=None):
@@ -1337,6 +1189,17 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
                                       is_admin=is_admin if d == "azcfg:doall" else manager,
                                       owner=OWNER, standalone=standalone_vless())
 
+    if d in ("menu:reports", "menu:settings", "menu:service"):
+        if not private_admin(c):
+            return
+        await state.clear()
+        return await bot_info.section(c, d, stats=stats, manager=manager, show=show,
+                                      backup=not standalone_vless() or bundle_available())
+    if d.startswith("dx:"):
+        if private_admin(c) and registry_reader.isolated():
+            return await doctor_guided.handle(c, state, d, show=show, manager=manager,
+                                              prompt=Flow.doctor_input, component=component_call)
+        return
     if d.startswith("doctor:page:"):
         context = await state.get_data()
         if isinstance(context, dict) and context.get("probe_back") == d:
@@ -1372,6 +1235,10 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
     if d.startswith("component:"):
         if not private_admin(c):
             return
+        if d == "component:whatsapp" or d.startswith("component:whatsapp:"):
+            if not registry_reader.isolated() or not manager(c.from_user.id):
+                return
+            return await bot_components.whatsapp(c, state, d, call=component_call, show=show)
         if d == "component:mtproxyl" or d.startswith("component:mtproxyl:"):
             if not registry_reader.isolated() or not manager(c.from_user.id):
                 return
@@ -1384,6 +1251,7 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
         return await bot_components.menu(c, d, component_inventory(), owner=manager(c.message.chat.id),
                                          bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu,
                                          portal_settings=registry_reader.isolated() and c.from_user.id == OWNER,
+                                         calls_available=registry_reader.isolated(),
                                          available=bundle_available())
 
     if d.startswith(("rq:", "give:")) and registry_reader.isolated():
@@ -1457,7 +1325,8 @@ async def _legacy_callback(c: CallbackQuery, state: FSMContext, d: str):
     if d in ("doctor:run", "doctor:deep", "doctor:selftest"):
         async with bot_jobs.activity(bot, c.message.chat.id):
             return await bot_doctor.overview(c, d, run=run, show=show, standalone=standalone_vless(),
-                                             python=PY, vless_path=VLESS)
+                                             python=PY, vless_path=VLESS,
+                                             target=doctor_guided.HOME if registry_reader.isolated() else "menu:main")
 
     if d == "backup:run":
         return await archives.archive_menu(c, "archive:save")

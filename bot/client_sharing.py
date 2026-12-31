@@ -1,5 +1,4 @@
 """Personal connection pages, router keys and per-profile app permissions."""
-import asyncio
 from dataclasses import dataclass
 import html
 import re
@@ -9,6 +8,7 @@ import time
 from typing import Callable
 
 import bot_jobs
+from client_confirm import confirmation
 import vless_delivery
 from bot_keyboard import back, kb
 from client_card import configurable_profiles
@@ -26,21 +26,14 @@ AWG_PAGE_APPS = {"both": "Оба приложения", "awg": "AmneziaWG", "amn
 WG_CLIENT_APPS = {"wg": "WireGuard", "awg": "AmneziaWG", "amnezia": "AmneziaVPN", "incy": "INCY"}
 AWG_SERVICES = {"antizapret", "vpn", "antizapret3", "vpn3", "antizapret31", "vpn31"}
 STALE_PAGE = "Настройки изменились. Откройте страницу подключения заново."
-_claim = asyncio.Lock()
-
-
-async def claim_confirmation(state, pending):
-    """Consume the exact preview once, even if two callbacks read it before either writes."""
-    async with _claim:
-        if (await state.get_data()).get("hub_pending") != pending or pending[1] < time.monotonic():
-            if pending[2] == "client-delete":
-                raise ValueError("Подтверждение устарело. Откройте карточку заново.")
-            raise ValueError("Подтверждение устарело. Откройте страницу подключения заново.")
-        await state.clear()
+DISABLED_PROFILE = "Подключение выключено. Включите его в разделе «Подключения»."
+MODE_LABEL = {"az": " · только AntiZapret", "vpn": " · только полный VPN"}
 
 
 def preview_back(key: str, origin: str) -> str:
     """Keep the caller on the button itself, independent of other open messages."""
+    if origin == "preview":
+        return "hub:preview:" + key
     if origin in ("", "give", "tg"):
         return "hub:sharing:" + key + (":" + origin if origin else "")
     # Short enough for Telegram's 64-byte limit with a 20-byte key and revision.
@@ -61,7 +54,7 @@ def application_origin(value: str) -> tuple[str, int]:
 def profile_buttons(matches):
     buttons = []
     for key, row in matches:
-        if not row.get("wg_delivery"):
+        if not row.get("wg_delivery") or row.get("app_scope") == "off":
             continue
         label = "Выбор приложений для клиента"
         if len(matches) > 1:
@@ -82,12 +75,6 @@ async def legacy_buttons(service, name, read_cards):
 
 def app_names(values):
     return ", ".join(WG_CLIENT_APPS[a] for a in values) or "нет"
-
-
-async def confirmation(state, op, key, arg, digest):
-    nonce = secrets.token_hex(8)
-    await state.update_data(hub_pending=(nonce, time.monotonic() + 120, op, key, arg, digest))
-    return "hub:apply:" + nonce
 
 
 def page_selection(options, suggestions):
@@ -134,6 +121,47 @@ def profile_rows(items, key, selected, page):
     return rows
 
 
+def visible_delivery(card, page, portal, cursor=""):
+    """Never include capabilities, selection tokens, or prospective grants."""
+    key = card["id"]
+    rows = []
+    lines = ["Страница подключения"]
+    if not page.get("shared"):
+        lines.append("Страница не создана.")
+    elif page.get("proxy_unavailable"):
+        lines.append("Не удалось проверить прокси. Обновите данные позже.")
+    elif page.get("blocked_reason"):
+        lines.append(page["blocked_reason"])
+    else:
+        prefix = card["name"] + " · "
+        visible = page.get("summary", page.get("visible", page.get("current", [])))
+        lines.extend([label.removeprefix(prefix) for label in visible] or ["Нет доступных подключений."])
+        if page.get("delivery_note"):
+            lines.append(page["delivery_note"])
+        if page.get("router_files") is False:
+            lines.append("Файлы для роутера · нет")
+        if page.get("needs_sync"):
+            lines.append("У этой ссылки свои права.")
+            if page.get("card_page") and page.get("card_ready") and page.get("selection_revision"):
+                revision = page["selection_revision"]
+                rows.append([("Сравнить с карточкой", f"hub:psync:{key}:{revision}:preview")])
+    lines.extend(["", "Личный кабинет · /my", *portal])
+    # Split long inventories before escaping HTML. Never store a snapshot in callbacks.
+    pages = [""]
+    for line in lines:
+        if len(pages[-1]) + len(line) > 3200:
+            pages.append("")
+        pages[-1] += line + "\n"
+    pos = min(int(cursor) if re.fullmatch("[0-9]{1,5}", cursor) else 0, len(pages)-1)
+    target = "hub:preview:" + key
+    if len(pages) > 1:
+        rows.append([("←", f"{target}:{(pos-1) % len(pages)}"), (f"{pos+1}/{len(pages)}", f"{target}:{pos}"),
+                     ("→", f"{target}:{(pos+1) % len(pages)}")])
+    rows.extend([[("🔄 Обновить", f"{target}:{pos}")], back("hub:give:" + key)])
+    text = heading("👁", "Что увидит клиент", card["name"][:120]) + "\n\n" + html.escape(pages[pos].strip())
+    return text, kb(rows)
+
+
 def card_page_menu(options, key, origin):
     """Keep the live grant distinct from the card until an administrator confirms sync."""
     suffix = ":" + origin if origin else ""
@@ -145,6 +173,8 @@ def card_page_menu(options, key, origin):
         if options["shared"]:
             rows.append([("Отозвать общую ссылку", "hub:unshare:" + key + suffix)])
         return "\n".join(lines), kb(rows + [back(f"hub:{origin or 'card'}:{key}")])
+    if options.get("delivery_note"):
+        lines.append("\n" + html.escape(options["delivery_note"]))
     if options["shared"]:
         prefix = options["client"] + " · "
         if options["summary"]:
@@ -154,7 +184,7 @@ def card_page_menu(options, key, origin):
                 lines.append("\n" + html.escape(options["incy_hint"]))
             rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
         else:
-            lines.append("\nНа странице пока нет доступных подключений.")
+            lines.append("\n" + html.escape(options.get("blocked_reason", "На странице пока нет доступных подключений.")))
         if options["needs_sync"]:
             lines.append("\nПрава ссылки отличаются от карточки. Перед синхронизацией проверьте, что получит клиент.")
         elif options["follows_card"]:
@@ -162,15 +192,15 @@ def card_page_menu(options, key, origin):
         if options.get("router_files") is False:
             lines.append("Выдача файлов для роутеров отключена.")
         if can_enable_incy(options):
-            lines.append(f"В карточке выберите «Приложения → {ADD_AWG_INCY}».")
+            lines.append(f"В «Подключениях» откройте приложения и выберите «{ADD_AWG_INCY}».")
     else:
-        lines.append("\nСтраница получит доступные подключения и приложения из карточки.")
+        lines.append("\n" + html.escape(options.get("blocked_reason", "Страница получит доступные подключения и приложения из карточки.")))
     if options["card_ready"]:
         if not options["shared"]:
             rows.append([("Создать страницу", f"hub:pnew:{key}:{revision}{suffix}")])
         elif options["needs_sync"]:
-            rows.append([("Синхронизировать с карточкой", f"hub:psync:{key}:{revision}{suffix}")])
-    else:
+            rows.append([("Применить настройки клиента", f"hub:psync:{key}:{revision}{suffix}")])
+    elif not options.get("blocked_reason"):
         lines.append("Проверьте доступ, наличие профилей и разрешённые приложения.")
     if options["shared"]:
         if options["card_ready"]:
@@ -199,10 +229,10 @@ class Sharing:
         card = await bot_jobs.shared_read(self.call, "show", key)
         options = await bot_jobs.shared_read(self.call, "options", key) if card.get("shared", True) else {}
         profiles = self.configurable(card)
-        router = from_card and card.get("router_capable")
+        router = from_card and card.get("router_capable") and not card.get("router_disabled")
         # Do not bypass the controls for an existing link, even for one profile.
         separate_rules = not options.get("card_page") and (options.get("sync_apps") or options.get("restrict_apps"))
-        shortcut = (from_card and len(profiles) == 1 and not router
+        shortcut = (from_card and len(profiles) == 1 and not profiles[0].get("app_scope") and not router
                     and not can_enable_incy(options) and not separate_rules)
         if shortcut and state is not None and suffix == "card":
             return await self.edit_profile(c, state, card, key + ":direct", profiles[0])
@@ -214,13 +244,20 @@ class Sharing:
         path = (":" + origin if origin else "") + (f":{page}" if page or shortcut else "")
         labels = [r["label"] if r["name"] == card["name"] else r["name"] + " · " + r["label"]
                   for r in profiles]
+        disabled = []
         for i, r in enumerate(profiles[page*PAGE_SIZE:(page+1)*PAGE_SIZE], page*PAGE_SIZE):
             label = labels[i]
             if labels.count(label) > 1 and r["service"] in ("antizapret31", "vpn31"):
                 label += " (параллельный)"
+            if r.get("app_scope") == "off":
+                disabled.append("⏸ " + html.escape(label[:120]))
+                continue
+            label += MODE_LABEL.get(r.get("app_scope"), "")
             rows.append([(label, f"hub:app:{key}:{r['ref'][:20]}" + path)])
         if router:
             rows.append([("Роутер", f"hub:routers:{key}" + path)])
+        elif from_card and card.get("router_disabled"):
+            disabled.append("⏸ Роутер")
         text = heading("📱", "Приложения", card["name"])
         if notice:
             text += "\n" + html.escape(notice)
@@ -229,8 +266,10 @@ class Sharing:
                      "\nПрава ранее выданной ссылки расширяются только после подтверждения.")
             if router:
                 text += "\nФайлы для роутеров · " + ("разрешены" if card.get("router_files", True) else "запрещены")
-        else:
+        elif not disabled:
             text += "\nНет профилей с выбором приложений."
+        if disabled:
+            text += "\n\nВыключено в «Подключениях»\n" + "\n".join(disabled)
         if pages > 1:
             prefix = f"hub:apps:{key}:" + (origin + ":" if origin else "")
             rows.append([("⬅️", prefix + str((page-1)%pages)),
@@ -251,7 +290,8 @@ class Sharing:
         if separate_rules:
             for app in options.get("restrict_apps", ()):
                 rows.append([("AWG по ссылке · только " + WG_CLIENT_APPS[app], preview("only" + app))])
-        target = "hub:card:" + key if from_card else preview_back(key, "give" if origin == "give" else "")
+        parent = "matrix" if card.get("connections", {}).get("rows") else "card"
+        target = f"hub:{parent}:{key}" if from_card else preview_back(key, "give" if origin == "give" else "")
         return await self.show(c, text, kb(rows + [back(target)]))
 
     @staticmethod
@@ -266,6 +306,8 @@ class Sharing:
         matches = [r for r in self.configurable(card) if r["ref"][:20] == short]
         if len(matches) != 1:
             raise ValueError("Профиль изменился. Откройте страницу заново.")
+        if matches[0].get("app_scope") == "off":
+            return await self.applications(c, apps_key, DISABLED_PROFILE)
         return await self.edit_profile(c, state, card, apps_key, matches[0])
 
     async def edit_profile(self, c, state, card, apps_key, row):
@@ -281,11 +323,17 @@ class Sharing:
         if len(matches) != 1:
             raise ValueError("Профиль изменился. Откройте карточку заново.")
         row, = matches
+        if row.get("app_scope") == "off":
+            await state.clear()
+            return await self.applications(c, key + ":card", DISABLED_PROFILE)
         ref = row["ref"]
         info = await bot_jobs.shared_read(self.call, "wg-policy", key, ref)
         origin = [key, ref, card.get("revision", info.get("draft")), info]
         current = [a for a in WG_CLIENT_APPS if a in info["apps"] and a in info["supported"]]
-        recommended = row.get("service") in AWG_SERVICES and "amnezia" in info["supported"]
+        recommended = []
+        if row.get("service") in AWG_SERVICES and "amnezia" in info["supported"]:
+            recommended = [a for a in ("amnezia", "incy") if a in info["supported"]]
+        preset = "rec2" if "incy" in recommended else "rec"
         apps, conf = current.copy(), info["conf"]
         if action and draft:
             apps_key = draft.get("apps_key", "")
@@ -308,7 +356,7 @@ class Sharing:
                 if plan.get("follows_card"):
                     text += "\n\n⚠️ Новые права получат все, у кого есть ссылка на страницу клиента."
                 elif card.get("shared") and "incy" in apps and "incy" not in plan["after"]:
-                    text += "\n\nДля INCY по прежней ссылке выберите «Страница подключения → Синхронизировать с карточкой»."
+                    text += "\n\nДля INCY по прежней ссылке выберите «Выдать доступ → Ссылка и QR-код → Применить настройки клиента»."
                 if "incy" in apps and "incy" not in current:
                     text += "\nПодписка INCY содержит ключ подключения."
                 if plan["before"] and not plan["after"]:
@@ -319,8 +367,8 @@ class Sharing:
                 origin_tag = apps_key[len(key):]
                 return await self.show(c, text, kb([[("Подтвердить", apply)],
                                                     back(f"hub:{previous}:{key}:{short}" + origin_tag)]))
-            if action == "rec" and recommended:
-                apps, conf = ["amnezia"], False
+            if action == preset and recommended:
+                apps, conf = recommended, False
             elif action == "conf":
                 conf = not conf
             elif action in info["supported"]:
@@ -334,8 +382,9 @@ class Sharing:
         rows = [[(("✅ " if a in apps else "▫️ ") + label, callback + a)]
                 for a, label in WG_CLIENT_APPS.items() if a in info["supported"]]
         if rows:
-            if recommended and (apps, conf) != (["amnezia"], False):
-                rows.insert(0, [("Рекомендуемые · AmneziaVPN", callback + "rec")])
+            if recommended and (apps, conf) != (recommended, False):
+                title = " и ".join(WG_CLIENT_APPS[a] for a in recommended)
+                rows.insert(0, [("Рекомендуемые · " + title, callback + preset)])
                 text += "\nНабор «Рекомендуемые» снимет остальные отметки, включая скачивание."
             if "incy" in info["supported"]:
                 text += "\nINCY получает ключ по подписке даже без .conf. Для AmneziaWG нужен файл .conf."
@@ -360,7 +409,8 @@ class Sharing:
         revision, _, origin = arg.partition(":")
         shared = options["shared"]
         keep = op == "psync"
-        if (options.get("proxy_unavailable") or origin not in ("give", "tg", "") or revision != options["selection_revision"]
+        if (options.get("proxy_unavailable") or (origin not in ("give", "tg", "") and not (keep and origin == "preview"))
+                or revision != options["selection_revision"]
                 or not options["card_ready"] or shared != (op != "pnew")
                 or (keep and not options["needs_sync"])):
             raise ValueError(STALE_PAGE)
@@ -373,6 +423,9 @@ class Sharing:
                                  update=op, previous=preview_back(key, origin))
 
     async def router_menu(self, c, state, data, op, key, arg):
+        card = await bot_jobs.shared_read(self.call, "show", key)
+        if card.get("router_disabled") or not card.get("router_capable"):
+            return await self.applications(c, key + ":card", DISABLED_PROFILE)
         policy = await self.call("router-policy", key)
         items = policy["router_options"]
         if op == "routers":
@@ -505,6 +558,8 @@ class Sharing:
             on_card = (via_give or arg == "card") and options.get("configurable")
             text = heading("🔗", "Страница подключения", options["client"])
             rows = []
+            if options.get("delivery_note"):
+                text += "\n\n" + html.escape(options["delivery_note"])
             if options["summary"]:
                 prefix = options["client"] + " · "
                 text += "\n\n<b>Что видит клиент</b>\n" + "\n".join(
@@ -513,16 +568,16 @@ class Sharing:
                     text += "\n\n" + html.escape(options["incy_hint"])
                 rows.append([("Отправить ссылку и QR", "hub:link:" + key)])
             elif options["shared"]:
-                text += "\n\nНа странице пока нет доступных подключений."
+                text += "\n\n" + html.escape(options.get("blocked_reason", "На странице пока нет доступных подключений."))
             else:
                 text += "\n\nВыберите подключения, которые получит клиент по одной ссылке."
             if on_card and can_enable_incy(options):
-                text += f"\nВ карточке выберите «Приложения → {ADD_AWG_INCY}»."
+                text += f"\nВ «Подключениях» откройте приложения и выберите «{ADD_AWG_INCY}»."
             elif can_enable_incy(options):
                 origin = ":give" if arg == "give" else ""
                 rows.append([(ADD_AWG_INCY, f"hub:incy:{key}:" + options["selection_revision"] + origin)])
             elif options.get("sync_apps"):
-                text += "\n\nПриложений по ссылке меньше, чем в профилях. Проверьте раздел «Приложения»."
+                text += "\n\nПриложений по ссылке меньше, чем в профилях. Проверьте приложения в «Подключениях»."
             if options["options"]:
                 rows.append([("Изменить подключения" if options["shared"] else "Создать страницу", "hub:choose:" + key + suffix)])
             else:
@@ -675,7 +730,7 @@ class Sharing:
         title = {"share": "Создать новую ссылку?" if plan["replacing"] else "Создать общую страницу?",
                  "share-keep": "Сохранить прежнюю ссылку?", "unshare": "Отозвать общую ссылку?"}
         if update in CARD_ACTIONS:
-            title[op] = {"pnew": "Создать страницу?", "psync": "Синхронизировать с карточкой?",
+            title[op] = {"pnew": "Создать страницу?", "psync": "Применить настройки клиента?",
                          "preplace": "Заменить ссылку?"}[update]
         elif update:
             title[op] = ADD_AWG_INCY + "?" if update == "incy" else "Обновить права прежней ссылки?"

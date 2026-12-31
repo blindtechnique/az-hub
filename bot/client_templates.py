@@ -38,9 +38,14 @@ async def typed(flow: Any, m: Any, state: Any, context: Data) -> Any:
     return await render(flow, m, state, context, context["prompt"], m.text.strip())
 
 
-async def render(flow: Any, event: Any, state: Any, context: Data, action: str, value: str | None = None) -> Any:
+async def render(flow: Any, event: Any, state: Any, context: Data, action: str, value: str | None = None,
+                 *, incoming: bool = False) -> Any:
     origin = context["origin"]
     actor = context["actor"]
+    name = context.get("name", "")
+    if name and not origin and action in ("permanent", "temporary"):
+        await state.clear()
+        return await flow.new_client(event, state, dict(name=name, temporary=action == "temporary"))
     exit_to = "rq:view:" + origin if origin else "hub:new"
     nonce = secrets.token_hex(8)
     actions: dict[str, str] = {}
@@ -51,14 +56,17 @@ async def render(flow: Any, event: Any, state: Any, context: Data, action: str, 
         return title, "hub:tpl:" + nonce + ":" + index
 
     async def show(text: str, rows: list) -> Any:
-        if value is not None:
-            return await event.answer(text, parse_mode="HTML", reply_markup=kb(rows))
+        if value is not None or incoming:
+            from client_list import position, remember
+            sent = await event.answer(text, parse_mode="HTML", reply_markup=kb(rows))
+            remember(sent, position(event, prompt=True))
+            return sent
         return await flow.show(event, text, kb(rows))
 
     async def remember(draft: Data, **extra: Any) -> None:
         await state.clear()
         record = dict(nonce=nonce, actions=actions, draft=draft, actor=actor,
-                      origin=origin, until=time.monotonic() + 300, **extra)
+                      origin=origin, name=name, until=time.monotonic() + 300, **extra)
         if extra.get("prompt"):
             await state.set_state(flow.input_state)
             await state.update_data(new_client=dict(template=record))
@@ -70,13 +78,15 @@ async def render(flow: Any, event: Any, state: Any, context: Data, action: str, 
         saved = await flow.call(op, "", arg, ticket)
         if op == "template-new":
             key = saved["id"]
-            rows = [[("👤 Карточка клиента", "hub:card:" + key)], [("Выдать доступ", "hub:give:" + key)]]
+            rows = [[("🔗 Выдать доступ", "hub:give:" + key)], [("👤 Карточка клиента", "hub:card:" + key)]]
             if saved.get("proxy") and flow.mt_enabled and flow.mt_enabled():
                 rows.append([("Проверить MTProxyL", "hub:mtp:" + key)])
             return await show("✅ Создан клиент · " + escape(json.loads(arg)["name"]), rows + [back("clients:menu")])
         action = "list" if op == "template-delete" else "pick." + saved["id"]
 
     body = dict(draft=context["draft"], action=action, value=value, request=bool(origin))
+    if name and not origin and action == "use":
+        body.update(action="name", value=name)
     view = await flow.call("template-view", "", pack(body))
     if "op" in view:
         op, arg = view["op"], view["arg"]
@@ -106,7 +116,12 @@ async def render(flow: Any, event: Any, state: Any, context: Data, action: str, 
         else:
             rows.append([button(title, command)])
         previous = pair
+    if name and not origin and not view["back"]:
+        rows.append([button("Один протокол · бессрочно", "permanent")])
+        rows.append([button("Один протокол · на время", "temporary")])
     rows.append([button("Назад", view["back"])] if view["back"] else back(exit_to))
     await remember(view["draft"], prompt=view.get("prompt"))
     title, _, hint = view["text"].partition("\n")
+    if name:
+        title = name + " · " + title
     return await show("<b>" + escape(title) + "</b>" + ("\n\n" + escape(hint) if hint else ""), rows)

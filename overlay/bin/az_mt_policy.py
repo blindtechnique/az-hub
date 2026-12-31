@@ -51,7 +51,7 @@ def _apply(root: Path, name: str, binding: users.Payload, command: str) -> None:
             state.apply(root, command, user, plan["digest"], verify, automatic=True)
 
 
-def sync(root: Path, *, allow_resume: bool = True) -> list[str]:
+def sync(root: Path, *, allow_resume: bool = True, skip_resume: frozenset[str] = frozenset()) -> list[str]:
     """Run outside VPN locks. Missing cards, foreign users and manual pauses are never adopted."""
     try:
         if not users.available(root) or not os.path.lexists(root / store.POLICIES):
@@ -80,7 +80,7 @@ def sync(root: Path, *, allow_resume: bool = True) -> list[str]:
             warnings.add(CHECK)
             continue
         closed = cards.closed(group)
-        if closed == (policy["state"] == "held") or (not closed and not allow_resume):
+        if closed == (policy["state"] == "held") or (not closed and (not allow_resume or key in skip_resume)):
             continue
         if time.monotonic() >= deadline:
             warnings.add(CHECK)

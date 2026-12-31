@@ -41,15 +41,26 @@ def matches_proxy(method, current):
 
 
 async def client(bot, uid, action, message_id):
-    if match := re.fullmatch(r"mine:files:([0-9a-f]{20}):([0-9]{1,5})", action):
+    if match := re.fullmatch(r"mine:files:([0-9a-f]{20}):([0-9]{1,5})(?::([0-9a-f]{20}))?", action):
         handle = match[1]
         data = await portal._read(bot, uid, "files", handle)
+        presets = data.get("presets", {})
+        if match[3]:
+            fid = match[3]
+            if fid not in data["files"] or fid not in presets:
+                raise ValueError
+            title = ("📥 <b>" + escape(data["files"][fid]) + "</b>\n\nВыберите вариант. "
+                     "У всех вариантов один ключ. Подключайтесь только через один одновременно.")
+            rows = [[("Выданный вариант", f"mine:file:{handle}:{fid}")]]
+            rows.extend([[(label, f"mine:file:{handle}:{key}")] for key, label in presets[fid].items()])
+            return await portal._reply_to(bot, uid, title, rows + [back(f"mine:files:{handle}:{match[2]}")],
+                                          message_id=message_id, proof=("files", handle, data["stamp"]))
         items, nav = portal._pages(list(data["files"].items()), int(match[2]), f"mine:files:{handle}:")
-        rows = [[(label, f"mine:file:{handle}:{fid}")] for fid, label in items]
+        rows = [[(label, action + ":" + fid if fid in presets else f"mine:file:{handle}:{fid}")] for fid, label in items]
         title = "📥 <b>" + escape(data["name"]) + "</b>\n\nВыберите файл для скачивания."
         if not rows:
             title = "Сейчас нет доступных файлов."
-        return await portal._reply_to(bot, uid, title, rows + nav + [back("mine:card:" + handle)],
+        return await portal._reply_to(bot, uid, title, rows + nav + [back("mine:ways:" + handle)],
                                       message_id=message_id, proof=("files", handle, data["stamp"]))
     match = re.fullmatch(r"mine:(file|mt):([0-9a-f]{20}):([0-9a-f]{20})", action)
     if not match:

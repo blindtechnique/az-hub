@@ -102,7 +102,9 @@ def decision(root: Path, actor: int, request: Payload, token: str, worker: str, 
             row = inbox.ticket(db, bot, rid)
             require(row["state"] == "pending" and row["uid"] != actor)
             if not actor:
-                require(row["kind"] == "new" and selection.startswith("t{") and row["uid"] != portal.identity(root, bot))
+                # Actor zero is local-only. Both IPC decoders reject it.
+                require(root != Path("/") or os.geteuid() == 0)
+                require(row["uid"] != portal.identity(root, bot))
         target, detail = target_for(root, row, worker, selection)
         if authorize is None:
             preview = writer(root, target, "", None, directory)
@@ -139,11 +141,12 @@ def decision(root: Path, actor: int, request: Payload, token: str, worker: str, 
         handle, epoch = row["handle"], row["epoch"]
         try:
             with (az_audit.action(root, actor, target["op"], target["key"], value=target["arg"])
-                  if actor else az_audit.console(root, target["op"])):
+                  if actor else az_audit.console(root, target["op"], target["key"], target["arg"])) as event:
                 guard()
                 saved = writer(root, target, proof["digest"], guard, directory)
                 if not isinstance(saved, dict) or not saved.get("saved"):
                     raise ValueError
+                event.bind(saved["id"])
             key = saved["id"]
             if row["kind"] == "new":
                 from az_bot_profiles import audit
@@ -179,7 +182,7 @@ def decision(root: Path, actor: int, request: Payload, token: str, worker: str, 
 
 
 def pending(root: Path) -> list[Payload]:
-    """Local root can review first-access requests only for this installation."""
+    """Compatibility picker for templates. The full queue uses inbox.respond."""
     if not (root / "var/lib/az-hub-requests/requests.db").is_file():
         return []
     owner, bot = portal.configured_bot(root)
@@ -202,11 +205,34 @@ def pending(root: Path) -> list[Payload]:
     return result
 
 
-def console(root: Path, item: Payload, draft: Payload, confirm: Callable[[str, str], bool]) -> str | None:
+def console_session(root: Path) -> tuple[int, int, str]:
+    """Bind the SSH session to the owner, installation and current client menu."""
+    from az_bot_admin import roster
+    require(root != Path("/") or os.geteuid() == 0)
+    owner, bot = portal.configured_bot(root)
+    roles = roster(root)
+    require(roles["owner"] == owner)
+    with portal.read_database(root) as db:
+        row = db.execute("SELECT epoch FROM portal WHERE bot=? AND enabled=1", (bot,)).fetchone()
+        require(row)
+        return owner, bot, hub.fingerprint(roles["generation"], row["epoch"])
+
+
+def console_apply(root: Path, item: Payload, selection: str,
+                  approve: Callable[[Payload], bool]) -> Payload | None:
+    """Preview and claim through the same writer and reservation as Telegram."""
     from az_bot_profiles import execute
-    require(root != Path("/") or not os.geteuid())
-    req = dict(key=item["id"], arg=str(item["bot"]) + ":t" + az_templates.packed(draft))
-    decide = decision(root, 0, req, "", "profiles", execute)
+    from az_bot_limits import limits_request
+    session = console_session(root)
+    owner, bot, _ = session
+    require(item["bot"] == bot and item.get("session", session) == session)
+    current = inbox.respond(root, owner, "item", [bot, item["id"], ""])
+    require(current["uid"] == item["uid"] != owner and current["valid"] and current["state"] == "pending")
+    require(current["revision"] == item.get("revision", current["revision"]))
+    req = dict(key=item["id"], arg=f"{bot}:{selection}")
+    profiles = current["kind"] in ("new", "protocol", "lost")
+    decide = decision(root, 0, req, "", "profiles" if profiles else "limits",
+                      execute if profiles else limits_request)
     plan = decide(root, req, "", None, root)
     if not isinstance(plan, tuple):
         raise ValueError
@@ -214,13 +240,24 @@ def console(root: Path, item: Payload, draft: Payload, confirm: Callable[[str, s
     deadline = time.monotonic() + 120
 
     def authorize() -> None:
-        require(time.monotonic() < deadline)
+        require(time.monotonic() < deadline and console_session(root) == session)
 
-    if not confirm("Первый доступ · Telegram ID " + str(item["uid"]),
-                   plan[0]["plan"]["text"] + "\nКарточка будет привязана к этому аккаунту."):
+    authorize()
+    if not approve(plan[0]):
         return None
-    with az_audit.console(root, "rq-apply", req["key"]):
+    authorize()
+    with az_audit.console(root, "rq-apply") as event:
         result = decide(root, req, plan[1], authorize, root)
         if not isinstance(result, dict):
             raise ValueError
-        return str(result["card"])
+        event.bind(result["card"])
+        return result
+
+
+def console(root: Path, item: Payload, draft: Payload, confirm: Callable[[str, str], bool]) -> str | None:
+    def approve(plan: Payload) -> bool:
+        return confirm("Первый доступ · Telegram ID " + str(item["uid"]),
+                       plan["plan"]["text"] + "\nКарточка будет привязана к этому аккаунту.")
+
+    result = console_apply(root, item, "t" + az_templates.packed(draft), approve)
+    return str(result["card"]) if result else None

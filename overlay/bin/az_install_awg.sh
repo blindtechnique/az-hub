@@ -85,6 +85,8 @@ awg_layer() {
         report_stage speed
         if python3 -IB "$DEST/az_ovpn_speed.py" --install; then report_stage speed ok
         else report_stage speed warn; log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."; fi
+    else
+        upgrade_ovpn_speed
     fi
     report_stage save
     publish_choices
@@ -115,6 +117,23 @@ configure_endpoints() {
     AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --endpoints
 }
 
+update_overlay_locked() (
+    # A safe update already holds the public lock and supplies a private one.
+    # Do not let a child inherit the descriptor or block the statistics init.
+    exec 9>>"${AWG_LOCK:-/run/antizapret-awg.lock}" || return 1
+    flock -w 15 9 || { log "AWG занят другой операцией. Обновление не начато."; return 1; }
+    if [ -e /var/lib/az-awg2-update/pending.json ] && [ "${AWG_RECOVERY_OWNER:-}" != az-awg2 ]; then
+        log "Сначала завершите откат обновления AWG."
+        return 1
+    fi
+    AWG_DEFER_REVISION=1 AWG_REPO_BRANCH="$REPO_BRANCH" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update 9>&-
+)
+
+upgrade_ovpn_speed() {
+    python3 -IB "$DEST/az_ovpn_speed.py" --install ||
+        log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."
+}
+
 update_layer() {
     base_installed || { log "AntiZapret не установлен — нечего обновлять"; exit 1; }
     if [ ! -f /etc/amnezia/amneziawg/services.env ]; then
@@ -132,9 +151,11 @@ update_layer() {
         fi
     fi
     log "Обновление кода без изменения профилей, портов и клиентов"
-    AWG_REPO_BRANCH="$REPO_BRANCH" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update
+    log "Экземпляры OpenVPN без обработчика скорости перезапустятся. Подключения к ним прервутся."
+    # Commit the revision only once the final locked refresh has succeeded.
+    update_overlay_locked || return 1
     setup_stats
-    AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --refresh-bot
+    AWG_DEFER_REVISION=1 AWG_REPO_BRANCH="$REPO_BRANCH" python3 -B "$REPO_DIR/overlay/bin/parallel31.py" --refresh-bot || return 1
     if [ "$parallel" = 0 ]; then
         log "Сохранён старый режим. Для отдельных адресов и 3.1 нужна миграция --migrate."
     elif [ -t 0 ]; then
@@ -142,6 +163,7 @@ update_layer() {
     fi
     echo
     [ "${AWG_VERIFY_UPDATE:-0}" = 1 ] && return 0
+    upgrade_ovpn_speed
     log "✅ Обновление завершено. Если меняли адрес, проверьте Endpoint на устройствах."
 }
 
@@ -188,6 +210,10 @@ after_first_awg() {
     fi
     report_stage vless skip
     bash "$REPO_DIR/install.sh" --page --first
+    if [ ! -x /usr/local/bin/az-vless ] && [ ! -f "$DEST/.vless-tools" ] && [ -t 0 ]; then
+        python3 -IB "$REPO_DIR/overlay/bin/az_calls.py" --first ||
+            log "Звонки WhatsApp не настроены. Проверьте раздел «Компоненты»."
+    fi
 }
 
 resume_first_awg() {

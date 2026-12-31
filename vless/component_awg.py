@@ -45,15 +45,7 @@ def stock(mode):
     return addr
 
 
-def inspect(kind, host, ports):
-    state = aw.ETC / "services.env"
-    old = aw.read_state(state) if state.exists() else {}
-    require(
-        not any((aw.ETC / f).exists() for f in (".migrate-in-progress", ".restore-in-progress")),
-        "Сначала завершите миграцию или восстановление",
-    )
-    require(not state.exists() or bool(old), "Пустой файл настроек AWG")
-    require(not old or old.get("MODE") in ("parallel", "keep"), "Проверьте режим действующего AWG")
+def stock_settings():
     require(
         (WG / "ips").is_file() and (WG / "ips").read_text().strip(),
         "Нет маршрутов AntiZapret в wireguard/ips",
@@ -70,6 +62,19 @@ def inspect(kind, host, ports):
         pair = export["native_vpn_dns"](BASE, WG)
         require(pair, "Не удалось определить штатный DNS полного VPN")
         dns = ",".join(pair)
+    return az, vpn, dns
+
+
+def inspect(kind, host, ports):
+    state = aw.ETC / "services.env"
+    old = aw.read_state(state) if state.exists() else {}
+    require(
+        not any((aw.ETC / f).exists() for f in (".migrate-in-progress", ".restore-in-progress")),
+        "Сначала завершите миграцию или восстановление",
+    )
+    require(not state.exists() or bool(old), "Пустой файл настроек AWG")
+    require(not old or old.get("MODE") in ("parallel", "keep"), "Проверьте режим действующего AWG")
+    az, vpn, dns = stock_settings()
     two = kind == "awg2"
     primary = old.get("LAYER3") == "1"
     modern = primary and aw.read_profile_flag(aw.ETC / "obfuscation3.env", "RandomTrailers") == "on"
@@ -186,7 +191,8 @@ def profile(two, mtu):
     return gen.to_env(params), native, extra
 
 
-def start(stack, item, mtu, native, extra, envfile, two):
+def start(stack, item, mtu, native, extra, envfile, two, *, etc=None, dest=None):
+    etc = etc or aw.ETC
     iface, unit, port = item["iface"], item["unit"], item["port"]
     gateway = ipaddress.ip_network(item["net"])[1]
     key = aw.run("awg", "genkey").stdout.strip()
@@ -197,11 +203,17 @@ def start(stack, item, mtu, native, extra, envfile, two):
         files[".env"] = f"SUBNET={item['net']}\nPORT={port}\nMTU={mtu}\nNAT=0\nDNS={item['dns']}\n"
         files[".v3"] = extra + "\n"
     for ext, value in files.items():
-        path = aw.ETC / (iface + ext)
+        path = etc / (iface + ext)
         require(not os.path.lexists(path), "Конфигурация уже существует")
         aw.replace(stack, path, value.encode())
     stack.callback(aw.stop_new, unit)
     aw.run("systemctl", "enable", "--now", unit)
+    verify(item, envfile, two, etc, dest or aw.DEST)
+
+
+def verify(item, envfile, two, etc, dest):
+    iface, unit, port = item["iface"], item["unit"], item["port"]
+    gateway = ipaddress.ip_network(item["net"])[1]
     aw.run("systemctl", "is-active", "--quiet", unit)
     require(
         aw.run("awg", "show", iface, "listen-port").stdout.strip() == str(port),
@@ -219,13 +231,47 @@ def start(stack, item, mtu, native, extra, envfile, two):
     if two:
         aw.run(
             sys.executable,
-            aw.DEST / "awg2-verify-profile.py",
+            dest / "awg2-verify-profile.py",
             envfile,
-            aw.ETC / (iface + ".conf"),
+            etc / (iface + ".conf"),
             iface,
         )
     else:
-        aw.run(sys.executable, aw.DEST / "awg3-uapi.py", "verify", iface, aw.ETC / (iface + ".v3"))
+        aw.run(sys.executable, dest / "awg3-uapi.py", "verify", iface, etc / (iface + ".v3"))
+
+
+def provision(undo, plan, mtu, etc, dest):
+    """Create one pair using the same profile, addressing and live checks in either layout."""
+    two = plan["kind"] == "awg2"
+    suffix = plan["suffix"]
+    fields = {
+        "LAYER" + (suffix or "2"): 1,
+        "MTU" + suffix: mtu,
+        "AWG_ENDPOINT" + (suffix or "2"): plan["host"],
+    }
+    env, native, extra = profile(two, mtu)
+    stem = etc / ("obfuscation" + suffix)
+    envfile = stem.with_suffix(".env")
+    aw.replace(undo, envfile, (env + "\n").encode())
+    meta = f"META_PRESET=medium\nMETA_TEMPLATE=\nMETA_FP=chrome\nMETA_HOST=\nMETA_MTU={mtu}\n"
+    aw.replace(undo, stem.with_suffix(".meta"), meta.encode())
+    if not (etc / "server_host").exists():
+        aw.replace(undo, etc / "server_host", (plan["host"] + "\n").encode())
+    for item in plan["services"]:
+        prefix = item["prefix"] + "_"
+        split = int(prefix.startswith("AZ"))
+        for k, v in dict(
+            IFACE=item["iface"],
+            PORT=item["port"],
+            DNS=item["dns"],
+            SPLIT=split,
+            SUBNET=item["net"].rsplit(".", 1)[0],
+        ).items():
+            fields[prefix + k] = v
+        if not split and "," in item["dns"]:
+            fields[prefix + "DNS_AUTO"] = item["dns"]
+        start(undo, item, mtu, native, extra, envfile, two, etc=etc, dest=dest)
+    return fields
 
 
 def install(plan):
@@ -237,11 +283,6 @@ def install(plan):
     aw.ETC.mkdir(mode=0o700, parents=True, exist_ok=True)
     state = aw.ETC / "services.env"
     original = state.read_text() if state.exists() else "MODE=parallel\nLAYER2=0\nLAYER3=0\n"
-    fields = {
-        "LAYER" + (suffix or "2"): 1,
-        "MTU" + suffix: mtu,
-        "AWG_ENDPOINT" + (suffix or "2"): plan["host"],
-    }
     from az_job_limits import check_manager
     check_manager()
     sp.run(["bash", DEPS, "--component-deps", "2" if two else "31"], check=True)
@@ -259,28 +300,7 @@ def install(plan):
                 az_paths.activate(aw.DEST)
                 undo.callback(az_paths.revert, aw.DEST)
         deploy_tools(undo, two)
-        env, native, extra = profile(two, mtu)
-        stem = aw.ETC / ("obfuscation" + suffix)
-        envfile = stem.with_suffix(".env")
-        aw.replace(undo, envfile, (env + "\n").encode())
-        meta = f"META_PRESET=medium\nMETA_TEMPLATE=\nMETA_FP=chrome\nMETA_HOST=\nMETA_MTU={mtu}\n"
-        aw.replace(undo, stem.with_suffix(".meta"), meta.encode())
-        if not (aw.ETC / "server_host").exists():
-            aw.replace(undo, aw.ETC / "server_host", (plan["host"] + "\n").encode())
-        for item in plan["services"]:
-            prefix = item["prefix"] + "_"
-            split = int(prefix.startswith("AZ"))
-            for k, v in dict(
-                IFACE=item["iface"],
-                PORT=item["port"],
-                DNS=item["dns"],
-                SPLIT=split,
-                SUBNET=item["net"].rsplit(".", 1)[0],
-            ).items():
-                fields[prefix + k] = v
-            if not split and "," in item["dns"]:
-                fields[prefix + "DNS_AUTO"] = item["dns"]
-            start(undo, item, mtu, native, extra, envfile, two)
+        fields = provision(undo, plan, mtu, aw.ETC, aw.DEST)
         updated = aw.merge_state(original, fields)
         if suffix == "3" and "LAYER2=" not in original and state.exists():
             updated = aw.merge_state(updated, {"LAYER2": 1})

@@ -13,7 +13,7 @@ import az_clients as hub
 import az_console as ui
 import az_share as share
 import az_router
-from az_console_card import PRESETS, fresh
+from az_console_common import PRESETS, fresh
 from az_console_delivery import APPS, VL, info, vless
 
 TRANSPORTS = {"tcp": ("TCP REALITY", "--tcp"), "xhttp": ("XHTTP REALITY", "--xhttp"),
@@ -288,7 +288,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
             if not pos:
                 return
             label, fmt = items[pos-1][:2]
-            if mobile or fmt != "awg" or row.get("version") != "3.1":
+            if mobile or fmt != "awg" or row.get("version") not in share.PRESET_VERSIONS:
                 break
             n = ui.choose(label, ["Текущий вариант", *PRESETS.values()],
                           "Варианты используют один ключ. Подключайте только один.")
@@ -333,7 +333,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
         try:
             import client_testa
         except ImportError:
-            raise ValueError("Модуль AWG 3.1 не установлен. Выберите текущий вариант.") from None
+            raise ValueError("Модуль вариантов AWG не установлен. Выберите текущий вариант.") from None
         current = client_testa.saved_preset(raw.decode("utf-8-sig").splitlines()) or "default"
         if current != preset:
             variant = share.alternatives(root, row, raw, only=preset).get(preset)
@@ -354,7 +354,7 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
     output(root, label, name + "." + ext, raw, show_qr=show_qr)
 
 
-def profile(root, card, row, title, hint, *, can_remove=False):
+def profile(root, card, row, title, hint, *, can_remove=False, delivery_only=False):
     from az_console_delivery import configurable, policy
     if not row.get("name"):
         ui.choose(title, [], hint + "\nПроверьте имя профиля.")
@@ -364,7 +364,7 @@ def profile(root, card, row, title, hint, *, can_remove=False):
         options["mobile"] = "Мобильный профиль · MTU до 1280"
     if row["source"] == "vless":
         options["link"] = "Подписки и QR"
-    if "connections" not in card and configurable(row):
+    if not delivery_only and "connections" not in card and configurable(row):
         options["policy"] = "Приложения на странице подключения"
     if row["source"].startswith("awg"):
         options["qr"] = "Показать QR · текущий .conf"

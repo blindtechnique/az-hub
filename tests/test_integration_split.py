@@ -33,7 +33,8 @@ class IntegrationSplit(unittest.TestCase):
         helpers = [self.modules / f"az_awg_{name}.sh" for name in ("kernel", "interfaces", "migration")]
         self.payload = [self.modules / name for name in (
             *az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-            "az_clients.py", "awg_stats.py", "awg-doctor.sh", *az_paths.MTPROXYL_MODULES)]
+            "az_clients.py", "awg_stats.py", "awg-doctor.sh", *az_paths.MTPROXYL_MODULES,
+            *az_paths.CALL_MODULES)]
         with zipfile.ZipFile(io.BytesIO(self.bundle)) as archive:
             for path in [self.entry, *helpers, *self.payload]:
                 name = path.relative_to(repo).as_posix()
@@ -124,6 +125,52 @@ apt-get() { exit 90; }
         self.assertIn("load amneziawg", output)
         self.shell(self.entry, "--component-deps", "31")
         self.shell(self.entry, "--component-deps", "invalid", status=2)
+
+    def test_private_go_build_keeps_an_existing_toolchain_and_checkout(self):
+        # Redirect even the system install path to the sandbox on regression.
+        script = self.entry.read_text().replace("/usr/local", str(self.work / "local"))
+        script = script.replace("/etc/profile.d", str(self.work / "profile.d"))
+        script = script.replace("/opt/src", str(self.work / "src"))
+        self.entry.write_text(r"""
+set -eu
+top=$PWD
+export AWG_STAGE_ENGINE="$top/staged/engine" AWG_PRIVATE_BUILD=1
+mkdir -p local/{go/bin,bin} src/amneziawg-go profile.d staged
+echo panel >src/amneziawg-go/keep
+echo panel >profile.d/go.sh
+printf '#!/bin/sh\necho go version go1.19 linux/amd64\n' >local/go/bin/go
+chmod +x local/go/bin/go
+ln -s ../go/bin/go local/bin/go
+export PATH="$top/local/bin:$PATH"
+apt-get(){ :; }
+amneziawg-go(){ echo "amneziawg-go old"; }
+curl(){
+    case "$2" in
+      *VERSION*) echo go1.26.0 ;;
+      *mode=json*) printf '[{"version":"go1.26.0","files":[{"filename":"%s","sha256":"%s"}]}]' \
+        "$tgz" "$(printf fake | sha256sum | cut -d' ' -f1)" ;;
+      *tar.gz) printf fake >"$tgz" ;;
+      *) exit 92 ;;
+    esac
+}
+tar(){
+    [[ $2 == "$top"/staged/build.* ]] || exit 93
+    mkdir -p "$2/go/bin"
+    printf '#!/bin/sh\necho go version go1.26.0 linux/amd64\n' >"$2/go/bin/go"
+    chmod +x "$2/go/bin/go"
+}
+git(){ if [[ $1 == clone ]];then mkdir -p "$SRC/amneziawg-go/.git"; fi; }
+make(){
+    [[ $PWD == "$top"/staged/build.*/amneziawg-go && "$(go version)" == *go1.26.0* ]] || exit 94
+    printf '#!/bin/sh\necho amneziawg-go %s\n' "$AWG_GO_REF" >amneziawg-go
+    chmod +x amneziawg-go
+}
+""" + script)
+        self.shell(self.entry, "--prepare-go31")
+        self.assertTrue((self.work / "staged/engine").is_file())
+        self.assertEqual((self.work / "profile.d/go.sh").read_text(), "panel\n")
+        self.assertEqual((self.work / "src/amneziawg-go/keep").read_text(), "panel\n")
+        self.assertIn("go1.19", (self.work / "local/bin/go").read_text())
 
     def test_existing_profiles_keep_keys_and_peers(self):
         peers = "[Peer]\nPublicKey = prior-peer\nAllowedIPs = 10.1.1.2/32\n"

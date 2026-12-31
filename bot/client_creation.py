@@ -29,9 +29,7 @@ class CreationFlow:
     deliver: Callable
     input_state: object
     name_re: re.Pattern
-    presets: dict
     services: dict
-    version: Callable
     created: Callable | None = None
     isolated: bool = False
     mt_enabled: Callable | None = None
@@ -48,10 +46,13 @@ class CreationFlow:
         if op == "tpl" and self.isolated:
             import client_templates
             return await client_templates.menu(self, c, state, key, arg, data)
+        if op == "new" and self.isolated:
+            await state.set_state(self.input_state)
+            await state.update_data(new_client=dict(choose=True))
+            return await self.show(c, "Введите имя клиента, например ivan.", kb([back("clients:list")]))
         if op == "new":
             return await self.show(c, "Какой доступ нужен клиенту?", kb([
                 [("♾ Постоянный", "hub:begin:permanent"), ("⏳ Временный", "hub:begin:temporary")],
-                *([[("📋 По шаблону", "hub:tpl")]] if self.isolated else []),
                 back("clients:menu")]))
         if op == "begin" and key in ("permanent", "temporary"):
             await state.set_state(self.input_state)
@@ -78,9 +79,13 @@ class CreationFlow:
             draft["term"] = value
         else:
             if not self.name_re.fullmatch(value):
-                raise ValueError("Имя должно содержать от 1 до 32 латинских букв, цифр, дефисов или подчёркиваний.")
+                raise ValueError("Имя от 1 до 32 символов. Латиница, цифры, подчёркивание или дефис внутри имени.")
             draft["name"] = value
         await state.clear()
+        if draft.get("choose") and self.isolated:
+            import client_templates
+            context = dict(actor=m.from_user.id, name=value, origin="", draft={})
+            return await client_templates.render(self, m, state, context, "list", incoming=True)
         return await self.new_client(m, state, draft, incoming=True)
 
 
@@ -92,7 +97,10 @@ class CreationFlow:
         message = event if incoming else event.message
         async def render(text, rows):
             if incoming:
-                return await message.answer(text, parse_mode="HTML", reply_markup=kb(rows))
+                from client_list import position, remember
+                sent = await message.answer(text, parse_mode="HTML", reply_markup=kb(rows))
+                remember(sent, position(message, prompt=True))
+                return sent
             return await self.show(event,text,kb(rows))
 
         inventory = (await self.call("list"))["clients"]
@@ -100,7 +108,7 @@ class CreationFlow:
                    and r.get("certificate_record","V")=="V" for r in card["profiles"])]
         if matches:
             rows = [[("👤 " + c["name"][:65], "hub:card:"+c["id"])] for c in matches[:10]]
-            return await render("Такое имя уже есть. Откройте карточку и выберите «Протоколы → Добавить протокол» "
+            return await render("Такое имя уже есть. Откройте карточку и выберите «Подключения → Добавить протокол» "
                                 "или введите другое имя.", rows+[[("Другое имя",start)],back("clients:menu")])
         installed = await asyncio.to_thread(self.installed)
         svc = draft.get("service")
@@ -125,19 +133,16 @@ class CreationFlow:
             for value,label in NEW_TERMS.items():
                 option(label, term=value)
             option("Другое число дней", custom=True)
-        elif (svc in self.services and not (svc.endswith("3") and (await asyncio.to_thread(self.version))=="3.0")
-              and "preset" not in draft):
-            text = "Выберите маскировку."
-            for value,label in {"default":"Стандартный", **self.presets}.items():
-                option(label, preset=value)
         elif svc=="ovpn" and not temporary and "cert" not in draft:
             text = "На сколько выпустить сертификат OpenVPN?"
             for value,label in (("365","1 год"),("1095","3 года"),("3650","10 лет")):
                 option(label,cert=value)
         elif not draft.get("confirmed"):
             text = html.escape(installed[svc])
-            if "preset" in draft:
-                text += " · " + self.presets.get(draft["preset"],"Стандартный")
+            if svc == "vless":
+                text += "\nТолько AntiZapret · Happ и INCY. Полный VPN можно включить в «Подключениях»."
+            elif svc in self.services and "3.0" not in installed[svc]:
+                text += "\nAmneziaVPN и INCY · без выдачи .conf и файлов для роутера."
             if temporary:
                 term = draft["term"]
                 text += "\nДоступ на " + NEW_TERMS.get(term,term+" дн.")
@@ -147,7 +152,7 @@ class CreationFlow:
                 text += "\nСертификат OpenVPN на " + draft.get("cert","3650") + " дней."
             if self.isolated:
                 arg = json.dumps([name, svc, draft.get("cert", "3650") if svc == "ovpn" else
-                                  "0" if svc == "vless" else "", draft.get("preset", "default"),
+                                  "0" if svc == "vless" else "", "default",
                                   draft.get("term", "") if temporary else ""])
                 plan = await self.call("profile-new", "", arg)
                 option("✅ Создать", confirmed=True, request=arg, ticket=plan["confirm"])
@@ -161,7 +166,7 @@ class CreationFlow:
                     saved = await self.call("profile-new", "", draft["request"], draft["ticket"])
                     key = saved["id"]
                 else:
-                    await self.create(name,svc,draft.get("preset","default"),
+                    await self.create(name,svc,"default",
                                         draft.get("cert","3650") if svc=="ovpn" else "0" if svc=="vless" else "")
                     found = [c for c in (await self.call("list"))["clients"] if any(
                         r["name"]==name and r["service"]==svc and r.get("certificate_record","V")=="V"
@@ -185,7 +190,10 @@ class CreationFlow:
                                     "Проверьте карточку до выдачи.",[back("clients:menu")])
             if self.created:
                 await self.created(event, "created", name, key)
-            await render("✅ Клиент создан.",[[("Открыть карточку","hub:card:"+key)]])
+            ready = [[("👤 Карточка клиента", "hub:card:" + key)]]
+            if self.isolated:
+                ready.insert(0, [("🔗 Выдать доступ", "hub:give:" + key)])
+            await render("✅ Клиент создан.", ready)
             if self.isolated:
                 return await self.deliver(message, name, svc, saved.get("delivery", {}))
             return await self.deliver(message, name, svc)
@@ -264,10 +272,12 @@ class CreationFlow:
             return await self.show(c, "Профиль уже существует или протокол недоступен.", kb([nav]))
         else:
             text = heading("👤", display, installed[svc]) + "\n\n"
-            if choice.get("connection") and svc in ("vanilla", "ovpn", "vless"):
+            if svc == "vless" and not any(r["service"] == "vless" for r in card["profiles"]):
+                text += "Только AntiZapret · Happ и INCY. Полный VPN можно включить в «Подключениях».\n"
+            elif not device and svc in self.services and "3.0" not in installed[svc]:
+                text += "AmneziaVPN и INCY · без выдачи .conf и файлов для роутера.\n"
+            elif choice.get("connection") and svc in ("vanilla", "ovpn"):
                 text += "Этот профиль создаётся сразу для двух режимов. Проверьте права в «Подключениях».\n"
-            presets = {"default": "Стандартный", **self.presets}
-            needs_preset = svc in self.services and not (svc.endswith("3") and (await asyncio.to_thread(self.version)) == "3.0")
             durations = ({"365":"1 год", "1095":"3 года", "3650":"10 лет"} if svc == "ovpn" else
                          {"0":"Бессрочно", "1":"1 день", "7":"7 дней", "30":"30 дней", "365":"1 год"} if svc == "vless" else
                          {"":"Бессрочно"} if svc == "vanilla" else
@@ -278,11 +288,7 @@ class CreationFlow:
                 choice["duration"] = duration
                 if svc != "ovpn":
                     durations[duration] = "По сроку карточки"
-            if needs_preset and "preset" not in choice:
-                text += "Выберите маскировку."
-                for k, label in presets.items():
-                    option(label, preset=k)
-            elif len(durations) > 1 and "duration" not in choice:
+            if len(durations) > 1 and "duration" not in choice:
                 if svc == "ovpn":
                     text += "Срок сертификата OpenVPN. Общий доступ можно приостановить и продлить в пределах этого срока."
                 else:
@@ -293,11 +299,11 @@ class CreationFlow:
                 for k, label in durations.items():
                     option(label, duration=k)
             else:
-                preset, duration = choice.get("preset", "default"), choice.get("duration", "")
+                duration = choice.get("duration", "")
                 if device:
                     return await self.show(c, *await client_devices.issue_plan(
-                        state, card, device, svc, duration, preset, self.call))
-                arg = json.dumps([name, svc, duration, preset, ""] if self.isolated else [name, svc])
+                        state, card, device, svc, duration, "default", self.call))
+                arg = json.dumps([name, svc, duration, "default", ""] if self.isolated else [name, svc])
                 if self.isolated:
                     plan = choice if "confirm" in choice else await self.call("profile-attach", key, arg)
                 else:
@@ -310,14 +316,12 @@ class CreationFlow:
                         if self.isolated:
                             await self.call("profile-attach", key, arg, plan["confirm"])
                         else:
-                            await self.create(name, svc, preset, duration)
+                            await self.create(name, svc, "default", duration)
                             await self.call("attach", key, arg, plan["confirm"])
                     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                         return await self.show(c, "Не удалось подтвердить добавление. Проверьте список клиентов. "
                                           "Если профиль создан отдельно, выберите «Объединить».", kb([nav]))
                     return await self.show_card(c, key, prefix="✅ Подключение добавлено\n\n")
-                if needs_preset:
-                    text += presets[preset] + "\n"
                 text += durations[duration] + "\n\nДобавить подключение в эту карточку?"
                 text += "\nОбщий срок и пауза действуют на новый профиль. Ранее выданные ссылки сохранятся."
                 if card.get("follows_card"):

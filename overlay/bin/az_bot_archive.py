@@ -371,7 +371,7 @@ class Worker:
                     raise core.RecoveryNotice("Запуск не подтверждён. Проверьте az-hub-stock-restore.timer перед повтором.")
             else:
                 cmd = (self.bundle("hub-backup","restore",paths["hub"],"--apply") if "hub" in paths else
-                       [LEGACY, "restore", str(paths["awg"]), "--telegram"])
+                       core.legacy_command(LEGACY, paths["awg"]))
                 if "hub" in paths and os.environ.get("AZ_HUB_RESTRICTED_WORKER") == "archive":
                     from az_job_limits import restore_command
                     cmd = restore_command(paths["hub"])

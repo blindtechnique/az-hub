@@ -208,7 +208,8 @@ def runtime(root: Path, p: Record, *, receiving: bool) -> None:
         require(not failed, "Не удалось применить ограничение скорости карточки")
         if receiving and any(hub.speed_module().desired(p["group"])):
             targets = az_queues.selectors(view[key], interfaces, {})
-            require(az_queues.healthy(view[key], targets), "Не подтверждены очереди скорости")
+            owner = hub.speed_module().queue_card(view[key], groups[key])
+            require(az_queues.healthy(owner, targets), "Не подтверждены очереди скорости")
         else:
             require(not az_queues.file(key).exists(), "Остались очереди скорости")
 

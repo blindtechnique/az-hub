@@ -50,9 +50,11 @@ async def select(c, state, d, *, services, ask_name, show, layers_available, pri
         return await show(c, heading("🛡", f"AmneziaWG {ver}", "Режим подключения"), kb([
             [("🌐 AntiZapret (split)", f"awgsvc:antizapret{suff}")],
             [("🔒 Полный VPN", f"awgsvc:vpn{suff}")], back("awg:menu")]))
-    if d.startswith(("awgsvc:", "tempad:", "awgpreset:")):
+    if d.startswith("awgpreset:"):
+        return await show(c, "Этот выбор устарел. Откройте создание профиля заново.", kb([back("clients:menu")]))
+    if d.startswith(("awgsvc:", "tempad:")):
         parts = d.split(":")
-        if len(parts) != {"awgsvc": 2, "tempad": 3, "awgpreset": 4}[parts[0]]:
+        if len(parts) != {"awgsvc": 2, "tempad": 3}[parts[0]]:
             return
         svc = parts[1]
         ttl = parts[2] if len(parts) >= 3 else ""
@@ -60,22 +62,7 @@ async def select(c, state, d, *, services, ask_name, show, layers_available, pri
             return
         if parts[0] == "tempad" and not ttl:
             return
-        legacy = svc.endswith("3") and primary_version() == "3.0"
-        if parts[0] != "awgpreset" and not legacy:
-            await state.clear()
-            prefix = f"awgpreset:{svc}:{ttl}:"
-            previous = "temptype:" + svc if ttl else "awg:menu"
-            return await show(c, heading("🛡", services[svc], TERMS.get(ttl, "")) +
-                              "\n\nВыберите маскировку нового клиента. "
-                              "Начните со стандартного варианта. Если связь нестабильна, попробуйте другой. "
-                              "Варианты меняют начало подключения. Имитация DNS сохраняет ваш DNS-сервер. Настройки других клиентов не изменятся.",
-                              kb([[("Стандартный", prefix + "default")],
-                                  *[[(label, prefix + key)] for key, label in CLIENT_PRESETS.items()],
-                                  back(previous)]))
-        preset = parts[3] if parts[0] == "awgpreset" else "default"
-        if preset != "default" and (legacy or preset not in CLIENT_PRESETS):
-            return
-        return await ask_name(c, state, kind="temp_awg" if ttl else "awg", svc=svc, ttl=ttl, preset=preset)
+        return await ask_name(c, state, kind="temp_awg" if ttl else "awg", svc=svc, ttl=ttl, preset="default")
 
     if d == "vanilla:add":
         return await ask_name(c, state, kind="vanilla")

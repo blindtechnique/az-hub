@@ -36,7 +36,7 @@ def preset(title: str, modes: dict[str, str], days: int = 0, quota: str = "0", *
            mobile: bool = False, router: bool = False, proxy: bool = False, temporary: bool = False) -> Data:
     return dict(title=title, modes=modes, days=days, quota=quota, speed="0", temporary=temporary,
                 awg=["conf"] if router else ["amnezia", "incy"],
-                vless=["happ", "amnezia"] if mobile else ["happ"],
+                vless=["happ"],
                 mobile=mobile, router=router, proxy=proxy)
 
 

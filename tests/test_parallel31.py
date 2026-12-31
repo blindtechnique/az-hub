@@ -19,6 +19,105 @@ import awg_archive
 
 
 class Independent(unittest.TestCase):
+    def test_direct_update_locks_before_overlay_and_releases_before_stats(self):
+        patches = self.d / "patches"
+        patches.mkdir()
+        (patches / "antizapret-awg-integration.sh").write_text(
+            'set -eu\n[[ $1 == --update && $AWG_DEFER_REVISION == 1 && $AWG_REPO_BRANCH == alpha ]]\n'
+            '[[ ! -e /proc/$$/fd/9 ]]\nif flock -n "$AWG_LOCK" true; then exit 31; fi\n'
+            'echo applied >> "$REPO_DIR/calls-layer"\n')
+        check = """set -eu
+source "$1"
+log() { :; }
+update_overlay_locked
+flock -n "$AWG_LOCK" true
+"""
+        script = ROOT / "bin/az_install_awg.sh"
+        env = dict(os.environ, AWG_LOCK=str(self.d / "lock"), REPO_DIR=str(self.d),
+                   AWG_RECOVERY_OWNER="az-awg2", REPO_BRANCH="alpha")
+        subprocess.run(["bash", "-c", check, "fixture", script], env=env, check=True)
+        self.assertEqual((self.d / "calls-layer").read_text(), "applied\n")
+        refused = check.replace("update_overlay_locked", "flock() { return 1; }\nupdate_overlay_locked")
+        self.assertNotEqual(subprocess.run(["bash", "-c", refused, "fixture", script], env=env).returncode, 0)
+        self.assertEqual((self.d / "calls-layer").read_text(), "applied\n")
+
+        # Redirection itself can fail before flock. The parent must still
+        # receive a failure and be able to handle it without touching the layer.
+        denied = """set -eu
+source "$1"
+if update_overlay_locked; then exit 31; fi
+echo parent-alive
+"""
+        result = subprocess.run(["bash", "-c", denied, "fixture", script], env=dict(env, AWG_LOCK=str(self.d)),
+                                check=True, text=True, capture_output=True)
+        self.assertEqual(result.stdout.strip(), "parent-alive")
+        self.assertEqual((self.d / "calls-layer").read_text(), "applied\n")
+
+    def test_configure_rejects_failed_or_empty_strip_before_setconf(self):
+        launcher = ROOT / "bin/awg3-datapath.sh"
+        definitions, _ = launcher.read_text().rsplit("\ncase ", 1)
+        # No devices or network calls. Stop the positive control at setconf.
+        script = definitions + """
+load_env() { :; }
+UAPI=true
+awg-quick() { echo "$FIXTURE"; return "$STRIP_EXIT"; }
+awg() { echo "$1" > "$TMPDIR/called"; return 1; }
+cmd_configure
+"""
+        for line, code, reached in (("[Interface]", 1, False), ("__AWG3_OBFUSCATION__", 0, False),
+                                    ("[Interface]", 0, True)):
+            with self.subTest(line=line, code=code), tempfile.TemporaryDirectory(dir=self.d) as work:
+                env = dict(os.environ, TMPDIR=work, FIXTURE=line, STRIP_EXIT=str(code))
+                p = subprocess.run(["bash", "-c", script, str(launcher), "configure", "test-awg3"],
+                                   env=env, capture_output=True)
+                self.assertNotEqual(p.returncode, 0)
+                called = Path(work) / "called"
+                self.assertEqual(called.exists(), reached)
+                if reached:
+                    self.assertEqual(called.read_text().strip(), "setconf")
+
+    def test_refresh_waits_for_collector_only_and_times_out_closed(self):
+        path = self.d / "lock"
+        with path.open("a") as owner, path.open("a") as caller:
+            p.fcntl.flock(owner, p.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "AWG занят"):
+                p.acquire_operation_lock(caller, refresh=False)
+            with patch.object(p.time, "monotonic", side_effect=[10, 26]):
+                with self.assertRaisesRegex(ValueError, "AWG занят"):
+                    p.acquire_operation_lock(caller, refresh=True)
+            with patch.object(p.time, "sleep", side_effect=lambda _: owner.close()) as wait:
+                p.acquire_operation_lock(caller, refresh=True)
+                wait.assert_called_once()
+            with path.open("a") as other, self.assertRaises(BlockingIOError):
+                p.fcntl.flock(other, p.fcntl.LOCK_EX | p.fcntl.LOCK_NB)
+
+    def test_refresh_commits_revision_after_bot_only(self):
+        import contextlib
+        import io
+        marker = self.dest / ".layer-rev"
+        branch = self.dest / ".layer-branch"
+        marker.write_bytes(b"old\n")
+        branch.write_bytes(b"main\n")
+        original = self.services.read_bytes()
+        with (patch.dict(os.environ, AWG_LOCK=str(self.d / "refresh.lock"), AWG_REPO_BRANCH="alpha", AWG_DEFER_REVISION="1"),
+              patch.object(sys, "argv", ["parallel31.py", "--refresh-bot", "--defaults"]),
+              patch.object(p.os, "geteuid", return_value=0), patch.object(p.os, "umask"),
+              patch.object(p.signal, "signal"), patch.object(p, "DEST", self.dest),
+              patch.object(p, "UNITS", self.units), patch.object(p.az_paths, "deploy"),
+              patch.object(p.bot_upgrade, "prepare", return_value=[]),
+              patch.object(p.bot_upgrade, "apply", side_effect=ValueError("test")) as apply,
+              patch("az_bot_envs.collect"), patch("component_bundle.revision", return_value=b"a"*40 + b"\nmetadata\n"),
+              contextlib.redirect_stderr(io.StringIO())):
+            with self.assertRaises(SystemExit):
+                p.main()
+            self.assertEqual(marker.read_bytes(), b"old\n")
+            self.assertEqual(branch.read_bytes(), b"main\n")
+            apply.side_effect = None
+            p.main()
+        self.assertEqual(marker.read_bytes(), b"a"*12 + b"\n")
+        self.assertEqual(branch.read_bytes(), b"alpha\n")
+        self.assertEqual(self.services.read_bytes(), original)
+
     def test_refresh_managed_template_without_restart_and_undo(self):
         from contextlib import ExitStack
         current = (ROOT / "systemd/awg3@.service").read_bytes()
@@ -328,8 +427,9 @@ class Independent(unittest.TestCase):
         # Stage all bot modules so the installed-file check below also covers new ones.
         for module in (ROOT.parent / "bot").glob("*.py"):
             shutil.copy(module, repo / "bot")
-        for name in ("awg-expire.service", "awg-expire.timer", "awg-bot.service"):
-            shutil.copy(ROOT.parent / "bot" / name, repo / "bot")
+        for pattern in ("*.service", "*.timer"):
+            for unit in (ROOT.parent / "bot").glob(pattern):
+                shutil.copy(unit, repo / "bot")
         shutil.copytree(ROOT.parent / "vless",repo / "vless",ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("kmod-udp-tunnel-sig.py", "base-install.patch"):
             shutil.copy(ROOT.parent / "patches" / name, repo / "patches")

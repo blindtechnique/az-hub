@@ -39,6 +39,10 @@ def style_summary(info):
     return "\n".join(lines)
 
 
+def contact(value):
+    return "<code>" + html.escape(value) + "</code>" if value else "не задана"
+
+
 def home_summary(info):
     status = "🟢 Включена" if info["settings"]["public"] else "⚪ Выключена"
     lines = [
@@ -80,8 +84,23 @@ class Appearance:
             rows.append([("Выключить", "style:off") if info["settings"]["public"] else ("Включить", "style:on")])
         return await self.show(c, prefix + home_summary(info), kb(rows + [back("component:list")]))
 
+    async def support_menu(self, c, info=None):
+        prefix = ""
+        if info is None:
+            info = await self.call("appearance", key="support", value="")
+        else:
+            prefix = "✅ Сохранено. Обновите страницу в браузере.\n\n"
+        current = info["support"]
+        rows = [[("Изменить" if current else "Задать ссылку", "style:support-edit")]]
+        if current:
+            rows.append([("Убрать", "style:support-remove")])
+        text = ("💬 <b>Поддержка на странице подключения</b>\nСсылка · " + contact(current)
+                + "\n\nОдна кнопка для всех клиентов сервера. Без ссылки кнопка скрыта."
+                "\nОбращения в /my работают отдельно.")
+        return await self.show(c, prefix + text, kb(rows + [back("component:page")]))
+
     async def plan(self, message, state, key, value):
-        target = "component:home" if key == "public" else "style:menu"
+        target = {"public": "component:home", "support": "style:support"}.get(key, "style:menu")
         await state.clear()
         nonce = secrets.token_hex(10)
         await state.update_data(style_preview=nonce)
@@ -94,6 +113,15 @@ class Appearance:
         if (await state.get_data()).get("style_preview") != nonce:
             return
         await state.update_data(style_pending=(nonce, time.time(), key, value, info["revision"]))
+        if key == "support":
+            new = info["support"]
+            return await message.answer(
+                "💬 <b>Поддержка на странице подключения</b>\nСейчас · " + contact(info["previous"])
+                + ("\nНовая ссылка · " + contact(new) if new else "\nКнопка будет скрыта.")
+                + "\n\nПрименить для всех клиентов сервера?",
+                parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=kb([[("Сохранить" if new else "Убрать ссылку", "style:save:" + nonce)],
+                                 [("Отмена", target)]]))
         note = (
             "Сбросить оформление страницы подключения? Публичная главная останется без изменений." if key == "reset" else "Применить для всех клиентов?"
         )
@@ -113,8 +141,19 @@ class Appearance:
             return await self.show(c, "Подтверждение устарело. Откройте настройки заново.", kb([back("style:menu")]))
         await state.clear()
         home = action in ("on", "off") or (action.startswith("save:") and pending and pending[2] == "public")
+        support = action.startswith("support") or (action.startswith("save:") and pending and pending[2] == "support")
         nav = back("component:home" if home else "style:menu")
         try:
+            if action == "support":
+                return await self.support_menu(c)
+            if action == "support-edit":
+                await state.set_state(self.input_state)
+                await state.update_data(style_field="support")
+                return await self.show(c, "Пришлите публичный @username или HTTPS-ссылку на поддержку."
+                                       "\nЕё увидят все клиенты. Не отправляйте ссылку подключения, приглашение или ключ.",
+                                       kb([back("style:support")]))
+            if action == "support-remove":
+                return await self.plan(c.message, state, "support", "-")
             if action.startswith("save:"):
                 if not 0 <= time.time() - pending[1] <= 120:
                     raise ValueError("Подтверждение устарело. Откройте настройки заново.")
@@ -122,6 +161,8 @@ class Appearance:
                     "appearance", key=pending[2], value=pending[3], revision=pending[4], apply=True
                 )
                 bot_jobs.invalidate_reads()
+                if pending[2] == "support":
+                    return await self.support_menu(c, info)
                 if pending[2] == "public":
                     return await self.home_menu(c, "✅ Сохранено.\n\n", info)
                 prefix = "✅ Сохранено. Обновите страницу в браузере.\n\n"
@@ -163,7 +204,8 @@ class Appearance:
                 kb(rows + [[("Сбросить оформление", "style:reset")], back("component:page")]),
             )
         except ValueError as e:
-            return await self.show(c, html.escape(str(e)), kb([back("component:home" if home else "component:page")]))
+            parent = "style:support" if support and action != "support" else "component:home" if home else "component:page"
+            return await self.show(c, html.escape(str(e)), kb([back(parent)]))
 
     async def icon(self, m, state):
         if not self.owns(m):
@@ -203,6 +245,12 @@ class Appearance:
     async def text(self, m, state):
         if self.owns(m):
             key = (await state.get_data()).get("style_field")
+            if key == "support":
+                value = m.text.strip()
+                if value in ("", "-") or len(value) > 1024:
+                    return await m.answer("Пришлите публичный @username или HTTPS-ссылку до 1024 символов.",
+                                          reply_markup=kb([back("style:support")]))
+                return await self.plan(m, state, key, value)
             if key == "icon":
                 if m.text.strip() == "-":
                     return await self.plan(m, state, key, "-")

@@ -98,6 +98,7 @@ import manage, page_setup, management, bot_upgrade
 paths = management.az_paths
 helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
 helpers.update(paths.MTPROXYL_MODULES)
+helpers.update(paths.CALL_MODULES)
 assert helpers <= set(management.SCRIPTS)
 page_setup.APP = Path.cwd() / "isolated-page"
 page_setup.TOOLS = Path.cwd() / "isolated-tools"
@@ -116,7 +117,11 @@ for target in (page_setup.APP, page_setup.TOOLS):
 edits = bot_upgrade.bot_files(repo, page_setup.TOOLS)
 assert helpers <= {path.name for path, _, _ in edits}
 assert page_setup.TOOLS / "bot/mt_card.py" in {path for path, _, _ in edits}
-assert {"client_connections.py", "az_console_connections.py", "az_connections.py"} <= {path.name for path, _, _ in edits}
+for name in ("az_console_common.py", "az_console_connections.py", "az_connections.py"):
+    assert name in management.SCRIPTS
+    assert page_setup.TOOLS / name in {path for path, _, _ in edits}
+for name in ("client_connections.py", "client_confirm.py", "client_workflow.py", "bot_workers.py"):
+    assert page_setup.TOOLS / "bot" / name in {path for path, _, _ in edits}
 assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
 """
         result = subprocess.run([sys.executable, "-IB", "-c", probe, ROOT], cwd=self.root,
@@ -543,6 +548,13 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
             with self.assertRaises(ValueError):
                 tx.verify_plan(new)
 
+    def test_speed_warning_is_separate_from_update_failure(self):
+        def command(*cmd, env):
+            Path(env["AWG_UPDATE_RESULT"]).write_text(json.dumps({"phase": "ok", "step": "speed"}))
+        with patch.object(tx, "command", side_effect=command):
+            self.assertEqual(tx.management(ROOT, self.plan(), self.root), "speed")
+        self.assertIn("--ovpn-speed status", ui.update_text(dict(phase="ok", step="speed"), Mock()))
+
     def test_standalone(self):
         hub.AWG.unlink()
         self.branch.unlink()
@@ -867,7 +879,10 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
                 response = io.BytesIO((digest+"  az-hub-1.2.1.tar.gz\n").encode() if url.endswith("/SHA256SUMS") else body)
                 response.geturl = lambda: url
                 return response
-            with patch.object(hub.urllib.request, "urlopen", side_effect=get):
+            verifier = hub.release_verifier()
+            verifier.LEGACY = {"v1.2.1": git("rev-parse", "HEAD").decode().strip()}
+            with patch.object(hub.urllib.request, "urlopen", side_effect=get), \
+                    patch.object(hub, "release_verifier", return_value=verifier):
                 hub.verify_release(repo,"v1.2.1")
         test(data, hashlib.sha256(data).hexdigest())
         with self.assertRaisesRegex(ValueError,"SHA-256"):
@@ -1169,6 +1184,13 @@ class InterruptedUpdate(unittest.TestCase):
                                      "--xray", old / "xray", "--sha256", recovery.digest(b"binary"))
         self.assertEqual(state.read_bytes(), b'{"usage":777,"revoked":true}')
         self.assertEqual(self.phase(), "rolled_back")
+
+    def test_calls_journal_prevents_update_before_checkout(self):
+        path = self.root / "components/whatsapp-pending.json"
+        path.parent.mkdir()
+        path.write_text("{}")
+        with patch.object(recovery, "ROOT", self.root / "update"), self.assertRaisesRegex(ValueError, "Звонки WhatsApp"):
+            tx.verify_plan({})
 
     def test_prevent_new_update_during_recovery(self):
         with patch.object(ui, "UPDATE_ROOT", self.root):

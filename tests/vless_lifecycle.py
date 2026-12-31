@@ -134,6 +134,26 @@ def install_component(root, tmp, port, binary_args):
     print("VLESS component installed via confirmed bundle", flush=True)
 
 
+def feed_response(command, method, key):
+    # Read concurrently with the writer. A page may exceed both a single
+    # recv and the socket buffer. HTTP/1.0 closes the connection after it.
+    server, client = socket.socketpair()
+    with server, client:
+        client.settimeout(5)
+        client.sendall(f"{method} /{key} HTTP/1.0\r\n\r\n".encode())
+        with subprocess.Popen(command, stdin=server, stdout=server) as process:
+            server.close()
+            try:
+                with client.makefile("rb") as stream:
+                    response = stream.read()
+                if process.wait(timeout=5):
+                    raise subprocess.CalledProcessError(process.returncode, command)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                process.kill()
+                raise
+    return response
+
+
 def exercise(tmp, ips, sessions, app_dns):
     import network as n
     if not Path("/.dockerenv").exists() or os.getenv("AZ_DISPOSABLE_LAB") != "1":
@@ -255,7 +275,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert json.loads(run(ctl, "doctor"))["backend"] == "nft-map"
     print("Installed with empty iptables chains, rejected busy TCP 443, migrated to nft map", flush=True)
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
-    run(ctl, "add", "alice", "--days", "1")
+    run(ctl, "add", "alice", "--initial-mode", "both", "--days", "1")
     # These fixtures exercise all legacy mobile URLs and the generic subscription.
     legacy_apps = "happ,v2rayng,singbox:on"
     assert json.loads(run(ctl, "page-policy", "alice")) == {"apps": ["happ"], "json": False}
@@ -295,12 +315,7 @@ def exercise(tmp, ips, sessions, app_dns):
     assert first == json.loads(run(ctl, "export", "alice"))
     token = first["subscription"].rsplit("/", 1)[1]
     def get(key=token, method="GET"):
-        a, b = socket.socketpair()
-        with a, b:
-            b.sendall((method + " /" + key + " HTTP/1.0\r\n\r\n").encode())
-            subprocess.run(["python3", "-I", "/opt/antizapret-vless/current/feed.py"],
-                           stdin=a, stdout=a, check=True, timeout=5)
-            return b.recv(65536)
+        return feed_response(["python3", "-I", "/opt/antizapret-vless/current/feed.py"], method, key)
     assert json.loads(get().split(b"\r\n\r\n", 1)[1]) == first["az"]
     # Enable the optional listener on a populated installation. Existing links
     # and JSON must survive both transitions byte for byte.
@@ -323,7 +338,7 @@ def exercise(tmp, ips, sessions, app_dns):
     run("systemd-analyze", "verify", *map(str, Path("/etc/systemd/system").glob("az-vless-*")))
     assert get().split(b"\r\n\r\n", 1)[1] == original
     before_export = invocation.read_text()
-    run(ctl, "add", "dual", "--days", "1", "--quota", "0.001")
+    run(ctl, "add", "dual", "--initial-mode", "both", "--days", "1", "--quota", "0.001")
     run(ctl, "page-policy", "dual", legacy_apps)
     plain = json.loads(run(ctl, "export", "dual"))
     dual = json.loads(run(ctl, "export", "dual", "--xhttp"))
@@ -341,7 +356,9 @@ def exercise(tmp, ips, sessions, app_dns):
     ng_pair, ng_vpn = [json.loads(get(k).split(b"\r\n\r\n", 1)[1]) for k in ng_links]
     assert ng_pair[1] == ng_vpn == dual["vpn"]
     page = key_for(json.loads(run(ctl, "subscriptions", "dual", "--page", "both"))["page"])
-    assert b'"usage"' in get(page)
+    headers, page_body = get(page).split(b"\r\n\r\n", 1)
+    assert b"200 OK" in headers and b'"usage"' in page_body
+    assert f"Content-Length: {len(page_body)}".encode() in headers.splitlines()
     assert ng_pair[0] == json.loads(get(key_for(urls["v2rayng"])).split(b"\r\n\r\n", 1)[1])
     login(mobile, True)
     login(plain["az"], True, download=True)
@@ -393,7 +410,7 @@ def exercise(tmp, ips, sessions, app_dns):
     x_profile, = json.loads(get(key_for(x_urls["happ"])).split(b"\r\n\r\n", 1)[1])
     assert x_profile["outbounds"][0]["settings"]["vnext"][0]["port"] == plan["port"]
     login(x_profile, True)
-    run(ctl, "add", "xonly")
+    run(ctl, "add", "xonly", "--initial-mode", "both")
     login(json.loads(run(ctl, "export", "xonly"))["vpn"], True)
     run(ctl, "delete", "xonly")
     run(ctl, "settings", "--port", str(plan["port"]), "--xhttp-port", "24443", "--yes")
@@ -575,7 +592,7 @@ def exercise(tmp, ips, sessions, app_dns):
                                 "SELECT mode, sum(up+down) FROM vless_daily JOIN vless_clients USING(identity) "
                                 "WHERE name='Bob' GROUP BY mode"))
 
-                    run(ctl, "add", "Bob", "--days", "1")
+                    run(ctl, "add", "Bob", "--initial-mode", "both", "--days", "1")
                     run(ctl, "page-policy", "Bob", legacy_apps)
 
                     def bob():
@@ -641,7 +658,7 @@ def exercise(tmp, ips, sessions, app_dns):
                     login(other["vpn"], False)
                     login(other["az"], False)
                     assert first == json.loads(run(ctl, "export", "alice"))
-                    run(ctl, "add", "temporary")
+                    run(ctl, "add", "temporary", "--initial-mode", "both")
                     run(ctl, "page-policy", "temporary", legacy_apps)
                     temp = json.loads(run(ctl, "export", "temporary"))
                     temp_key = urlsplit(temp["subscription"]).path.rsplit("/", 1)[1]
@@ -742,7 +759,7 @@ def exercise(tmp, ips, sessions, app_dns):
     print("Recovered after upstream mapping reload", flush=True)
 
     # Interrupt the real writer after only one of the two credentials is removed.
-    run(ctl, "add", "control")
+    run(ctl, "add", "control", "--initial-mode", "both")
     control = json.loads(run(ctl, "export", "control"))["vpn"]
     login(first["vpn"], True)
     previous = invocation.read_text()
@@ -779,7 +796,7 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     assert invocation.read_text() == before
     run(ctl, "settings", "--fingerprint", "firefox", "--happ-fingerprint", "chrome", "--sniffing", "off")
     assert original == json.loads(run(ctl, "export", "alice"))
-    run(ctl, "add", "custom")
+    run(ctl, "add", "custom", "--initial-mode", "both")
     custom = json.loads(run(ctl, "export", "custom"))
     assert "fp=chrome" in custom["link"]
     assert custom["az"]["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"] == "firefox"
@@ -974,7 +991,18 @@ m.main(m.parser().parse_args(['delete', 'alice']))
     state.write_text(json.dumps(expired))
     run(ctl, "sync")
     assert json.loads(run(ctl, "list")) == {}
-    run(ctl, "restore", backup, "--active-only")
+    # Filtering out even an expired credential withdraws a stored account.
+    # Require explicit review and ensure the archive cannot reactivate it.
+    restricted = [ctl, "restore", backup, "--active-only"]
+    before_restore = state.read_bytes()
+    preview = subprocess.run([*restricted, "--plan"], capture_output=True, text=True, check=True)
+    risk = json.loads(preview.stderr)
+    assert risk["withdraw"] == ["alice"] and risk["grant_or_restore"] == []
+    assert "--accept-clients" in risk["warning"] and token not in preview.stderr
+    fails(*restricted)
+    assert state.read_bytes() == before_restore
+    run(*restricted, "--accept-clients")
+    assert "alice" not in json.loads(state.read_bytes())["users"]
     assert json.loads(run(ctl, "list")) == {}
     print("Unreadable state closes access; expired user stays revoked on restricted restore", flush=True)
     run(ctl, "remove")

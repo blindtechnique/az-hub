@@ -19,7 +19,10 @@ import az_paths
 
 ar = su.archive
 UPGRADE_MODULES = (*az_paths.DOCTOR_MODULES, *az_paths.MTPROXYL_MODULES, "bot/mt_card.py",
-                   "az_connections.py", "az_console_connections.py", "bot/client_connections.py")
+                   "az_connections.py", "az_console_connections.py", "bot/client_connections.py",
+                   "az_console_common.py", "az_share_files.py", "az_share_policy.py",
+                   "az_access_network.py", "az_access_units.py", "bot/bot_workers.py",
+                   "bot/client_workflow.py", "bot/client_confirm.py")
 
 
 class Update(unittest.TestCase):
@@ -150,10 +153,24 @@ class Update(unittest.TestCase):
                 (su.DEST / "clients/old.conf").write_text("modified")
 
     def test_revocation_on_success(self):
-        self.cross_deadline(False)
+        with patch("az_ovpn_speed.after_update", return_value=True) as speed:
+            self.cross_deadline(False)
+            speed.assert_called_once_with(su.DEST)
 
     def test_revocation_on_rollback(self):
-        self.cross_deadline(True)
+        with patch("az_ovpn_speed.after_update") as speed:
+            self.cross_deadline(True)
+            speed.assert_not_called()
+
+    def test_speed_warning_is_reported_only_after_commit(self):
+        def activate(dest):
+            self.assertEqual(dest, su.DEST)
+            self.assertFalse((su.JOURNAL / "pending.json").exists())
+            return False
+        with patch("az_ovpn_speed.after_update", side_effect=activate):
+            su.main(ROOT)
+        result = json.loads((self.root / "result.json").read_text())
+        self.assertEqual((result["phase"], result["step"]), ("ok", "speed"))
 
     def cross_deadline(self, fail):
         # Timer is inactive. Only the update transaction can revoke this key.

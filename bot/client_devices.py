@@ -1,11 +1,11 @@
 """Telegram menus for devices belonging to a client card."""
 import html
-import secrets
 import time
 
+from client_confirm import confirmation
 from bot_keyboard import back, kb
 from message_format import address_lines, heading, presence as status_text
-from client_card import card_age, card_traffic, deletion_date
+from client_card import access_hold, card_age, card_traffic, deletion_date
 
 
 PROMPTS = {
@@ -25,10 +25,11 @@ PAGE_SIZE = 10
 
 async def plan(state, key, op, arg, call):
     result = await call(op, key, arg)
-    nonce = secrets.token_hex(8)
-    await state.clear()
-    await state.update_data(hub_pending=(nonce, time.monotonic() + 120, op, key, arg, result["confirm"]))
-    return heading("📱", "Подтверждение") + "\n\n" + html.escape(result["title"]), kb([[("Подтвердить", "hub:apply:" + nonce)], back("hub:devices:" + key)])
+    apply = await confirmation(state, op, key, arg, result["confirm"], reset=True)
+    target = ("hub:limits:" if op == "device-limit" else "hub:devices:") + key
+    if op not in ("device-add", "device-limit"):
+        target = f"hub:phone:{key}:{arg.partition(' ')[0]}"
+    return heading("📱", "Подтверждение") + "\n\n" + html.escape(result["title"]), kb([[("Подтвердить", apply)], back(target)])
 
 
 async def typed_value(text, pending, state, call):
@@ -66,7 +67,9 @@ def device_list(card, page):
         rows.append(arrows)
     if not card.get("device_limit") or len(devices) < card["device_limit"]:
         rows.append([("➕ Добавить устройство", "hub:dadd:"+key)])
-    rows.extend([[("Лимит устройств", "hub:dlimit:"+key)], back("hub:card:"+key)])
+    if not card.get("connections") or "device_limit" not in card:
+        rows.append([("Лимит устройств", "hub:dlimit:"+key)])
+    rows.append(back("hub:card:" + key))
     return text, kb(rows)
 
 
@@ -91,30 +94,37 @@ async def device_card(card, did, device, presence):
         rows.append([(row["label"], f"hub:dopen:{key}:{row['ref'][:20]}")])
         if row["service"] == "vless":
             mode = row.get("hwid")
-            binding = {"bound": "привязан", "waiting": "ожидается первый запрос"}.get(mode, "выключен")
-            lines.append("HWID · " + binding)
+            binding = {"bound": "включена", "waiting": "ожидается первый запрос"}.get(mode, "выключена")
+            lines.append("Привязка устройства (HWID) · " + binding)
             has_vless = True
             prefix = f"hub:dhwid:{key}:{did}:"
-            rows.append([("Сбросить HWID",prefix+"reset"),("Отключить",prefix+"off")] if mode else
-                        [("Включить HWID",prefix+"bind")])
+            if not device.get("pending"):
+                rows.append([("Сбросить привязку", prefix+"reset"), ("Отключить привязку", prefix+"off")] if mode else
+                            [("Включить привязку", prefix+"bind")])
     if profiles:
         lines.extend(card_traffic(profiles, traffic, compact=True))
         if has_vless:
             lines.extend(["", "<i>HWID проверяется при обновлении подписки VLESS. Нужна поддержка X-HWID. "
                           "При привязке JSON на сайте недоступен. Для замены ключей отзовите устройство.</i>"])
-    else:
-        lines.extend(["", "Добавьте протокол для выпуска отдельного ключа."])
-    if device.get("profile_count", len(device.get("refs", ()))) != len(profiles):
-        lines.append("⚠️ Часть профилей отсутствует. Проверьте диагностику.")
-        rows.append([("Отвязать отсутствующие записи",f"hub:dclean:{key}:{did}")])
     if device.get("pending"):
         lines.append("⚠️ Выпуск был прерван. Проверьте результат перед продолжением.")
-        rows.append([("Проверить выпуск",f"hub:drecover:{key}:{did}")])
-    rows.extend([
-        [("➕ Добавить протокол устройству", f"hub:dissue:{key}:{did}")],
-        [("Переименовать", f"hub:drename:{key}:{did}"), ("Отозвать", f"hub:drevoke:{key}:{did}")],
-        back("hub:devices:" + key),
-    ])
+        rows.append([("Проверить выпуск", f"hub:drecover:{key}:{did}")])
+    else:
+        missing = device.get("profile_count", len(device.get("refs", ()))) != len(profiles)
+        if missing:
+            lines.append("⚠️ Часть профилей отсутствует. Проверьте диагностику.")
+            rows.append([("Отвязать отсутствующие записи", f"hub:dclean:{key}:{did}")])
+        elif not card.get("missing") and not access_hold(card, now):
+            if not profiles:
+                lines.extend(["", "Добавьте протокол для выпуска отдельного ключа."])
+            rows.append([("➕ Добавить протокол устройству", f"hub:dissue:{key}:{did}")])
+        actions = [("Переименовать", f"hub:drename:{key}:{did}")]
+        if not missing:
+            actions.append(("Отозвать", f"hub:drevoke:{key}:{did}"))
+        rows.append(actions)
+    devices = list(card.get("devices", {}))
+    page = devices.index(did) // PAGE_SIZE if did in devices else 0
+    rows.append(back("hub:devices:" + key + (f":{page}" if page else "")))
     return "\n".join(lines), kb(rows)
 
 
@@ -126,7 +136,10 @@ async def menu(op, arg, card, *, state, input_state, call, presence):
         action, prompt = PROMPTS[op]
         await state.set_state(input_state)
         await state.update_data(device_input=(key, action, arg if op == "drename" else ""))
-        return prompt, kb([back("hub:devices:" + key)])
+        target = f"hub:phone:{key}:{arg}" if op == "drename" else "hub:devices:" + key
+        if op == "dlimit" and card.get("connections"):
+            target = "hub:limits:" + key
+        return prompt, kb([back(target)])
     did, _, value = arg.partition(":")
     if did not in card.get("devices", {}):
         raise ValueError("Откройте список устройств заново")

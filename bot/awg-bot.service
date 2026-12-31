@@ -2,8 +2,8 @@
 Description=AZ Hub Telegram frontend
 # Run page repair in parallel so polling never waits for the registry lock.
 Wants=network-online.target az-hub-quic-repair.service
-Requires=az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket
-After=network-online.target antizapret.service az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket
+Requires=az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket az-hub-telegram.socket
+After=network-online.target antizapret.service az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket az-hub-telegram.socket
 
 [Service]
 Type=notify
@@ -15,7 +15,9 @@ LimitCORE=0
 User=az-hub-bot
 Group=az-hub-bot
 EnvironmentFile=/var/lib/az-hub/state/bot.env
+UnsetEnvironment=AWG_BOT_TOKEN
 Environment=AZ_HUB_BOT_ISOLATED=1
+Environment=AZ_HUB_TELEGRAM_TRANSPORT=unix
 # Only immutable code and pinned dependencies are visible inside the namespace.
 BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@SOURCE@:/run/az-hub-frontend
 BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@RUNTIME@:/run/az-hub-frontend/venv
@@ -46,7 +48,7 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=~@mount @reboot @swap @module @raw-io @debug
 SystemCallErrorNumber=EPERM

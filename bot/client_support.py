@@ -36,6 +36,7 @@ class Pending:
     op: str
     key: str
     revision: str
+    context: str = ""
 
 
 _active: ContextVar["Prompts"] = ContextVar("support_prompts")
@@ -65,7 +66,7 @@ class Prompts:
         self.waiting.pop(uid, None)
 
     async def ask(self, bot: Any, uid: int, op: str, key: str, revision: str, *,
-                  invalid: bool = False) -> None:
+                  invalid: bool = False, context: str = "") -> None:
         source = {"new": "mine", "post": "view", "reply": "read"}[op]
         value = await read(bot, uid, source, key)
         if value["revision"] != revision or not revision:
@@ -83,15 +84,21 @@ class Prompts:
                 raise ValueError
             target = "администратору"
         text = PROMPT + (f" №{key[:6]}" if op != "new" else " · "+escape(value["name"]))
+        limit = 600
+        if context:
+            if op != "new":
+                raise ValueError
+            limit -= len(context.encode("utf-16-le")) // 2 + 1
+            text += "\n\nК сообщению будет добавлено\n" + escape(context)
         if invalid:
-            text += "\n\nНужен текст до 600 символов без команд и вложений."
+            text += "\n\nНужен текст без команд и вложений."
         home = "/start" if op == "reply" else "/my"
         text += (f"\n\nОтветьте на это сообщение, чтобы отправить текст {target}. "
-                 "До 600 символов. Не отправляйте пароли, ключи и личные ссылки."
+                 f"До {limit} символов. Не отправляйте пароли, ключи и личные ссылки."
                  f"\n\nНа ответ есть 5 минут. Для отмены откройте {home}.")
         sent = await portal._reply_to(bot, uid, text, prompt=True, proof=("help-"+source, key, value["stamp"]))
         if bot_jobs.current_visit():
-            self.waiting[uid] = Pending(sent.message_id, time.monotonic()+300, op, key, revision)
+            self.waiting[uid] = Pending(sent.message_id, time.monotonic()+300, op, key, revision, context)
             self.waiting.move_to_end(uid)
             if len(self.waiting) > 1024:
                 self.waiting.popitem(last=False)
@@ -106,16 +113,26 @@ class Prompts:
             return await portal._reply_to(bot, uid, portal.SUPPORT_STALE)
         body = (message.text or "").strip()
         try:
-            if (not body or body.startswith("/") or len(body.encode("utf-16-le")) > 1200
+            content = pending.context + "\n" + body if pending.context else body
+            if (not body or body.startswith("/") or len(content.encode("utf-16-le")) > 1200
                     or re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", body)):
-                return await self.ask(bot, uid, pending.op, pending.key, pending.revision, invalid=True)
-            result = await read(bot, uid, pending.op, pending.key, pending.revision+"."+body)
+                return await self.ask(bot, uid, pending.op, pending.key, pending.revision, invalid=True,
+                                      context=pending.context)
+            result = await read(bot, uid, pending.op, pending.key, pending.revision+"."+content)
             await notify(bot, result, pending.op)
             if bot_jobs.current_visit():
                 await show(bot, uid, staff, "read" if staff else "view", result["id"], None)
         except (OSError, ValueError, KeyError):
             if bot_jobs.current_visit():
                 await portal._reply_to(bot, uid, portal.SUPPORT_STALE)
+
+
+async def with_context(bot: Any, uid: int, handle: str, message_id: int, context: str) -> None:
+    """Only an explicit reply to the preview can submit a ticket."""
+    data = await read(bot, uid, "mine", handle)
+    if not data["available"] or data["limited"] or not data["revision"]:
+        return await show(bot, uid, False, "mine", handle, message_id)
+    await _active.get().ask(bot, uid, "new", handle, data["revision"], context=context)
 
 
 async def read(bot: Any, uid: int, op: str, key: str, arg: str = "") -> Data:

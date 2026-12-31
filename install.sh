@@ -46,6 +46,8 @@
 #   --preset X --template Y --fp Z   обфускация без вопросов
 #   --no-bot           не спрашивать про Telegram-бота
 #   --plan             показать, что сделает прогон, и ничего не делать
+#   --awg-only 2|3.1|both       отдельный AWG поверх AntiZapret, без служб AZ Hub
+#   --awg-only update|remove|restore   управление отдельной установкой, доступен --plan
 #   --safe-update     резервная копия, обновление без вопросов и проверка
 #   --update           обновить код/бот/самовосстановление БЕЗ смены обфускации,
 #                      портов и клиентов (существующие клиенты не ломаются)
@@ -77,6 +79,14 @@
 # переустановка / новая обфускация / бот / обновление / удаление. Без
 # терминала (автоматизация) выполняется безопасное обновление (--update).
 set -euo pipefail
+
+# Never hand a standalone request to a full installer, including mixed options.
+for option in "$@"; do
+    if [[ "$option" == --awg-only && "$1" != --awg-only ]]; then
+        echo "Используйте --awg-only первой опцией" >&2
+        exit 2
+    fi
+done
 
 # Do not fall through to bootstrap, migrations or ordinary install with mixed options.
 for option in "$@"; do
@@ -220,6 +230,10 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+if [[ ${1:-} == --awg-only ]]; then
+    shift
+    exec python3 -IB "$REPO_DIR/vless/awg_only.py" "$@"
+fi
 if [[ ${1:-} == --recover ]]; then
     shift
     exec python3 -B "$REPO_DIR/overlay/bin/az_recover.py" "$@"

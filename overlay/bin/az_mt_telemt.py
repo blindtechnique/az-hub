@@ -175,7 +175,7 @@ def _link(config: dict[str, Any], links: dict[str, Any], secret: str, port: int)
 
 def users(root: Path, info: proxy.Snapshot, config: dict[str, Any], *,
           revision: str = "") -> dict[str, dict[str, Any]]:
-    """Return only verified links and active connection counts for the admitted users."""
+    """Return verified links, connections and optional display counters for admitted users."""
     try:
         desired = config["access"]["users"]
         _require(isinstance(desired, dict) and desired
@@ -193,6 +193,11 @@ def users(root: Path, info: proxy.Snapshot, config: dict[str, Any], *,
             _require(name in desired and name not in result and row["enabled"] is True
                      and row["in_runtime"] is True and type(count) is int and 0 <= count < 2**64, _STALE)
             result[name] = dict(link=_link(config, row["links"], desired[name], port), connections=count)
+            # Optional on older builds. No session identity, final checkpoint or
+            # proof that these octets did not already traverse a metered tunnel.
+            octets = row.get("total_octets")
+            if type(octets) is int and 0 <= octets < 2**64:
+                result[name]["total_octets"] = octets
         return result
     except proxy.Refused:
         raise

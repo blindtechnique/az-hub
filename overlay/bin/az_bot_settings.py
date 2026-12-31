@@ -181,6 +181,10 @@ def execute(job: Payload) -> Payload:
                str(HERE / "az_job_limits.py"), "--refresh-lists"]
     else:
         require(op in ("patch","dco") and features(Path("/"))["openvpn"])
+        if op == "dco":
+            import az_calls_linux
+            if az_calls_linux.dco_managed(Path("/")):
+                return dict(ok=False, calls_guard=True)
         cmd = (["/usr/bin/python3", "-IB", str(HERE / "az_job_limits.py"), "--openvpn-patch", value]
                if op == "patch" else ["bash", "/root/antizapret/openvpn-dco.sh", value])
     directory = Path("/var/log/az-hub-dco" if op == "dco" else "/var/log")
@@ -188,7 +192,13 @@ def execute(job: Payload) -> Payload:
     fd = os.open(log, os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_TRUNC, 0o600)
     with os.fdopen(fd,"w+b") as stream:
         require(access(Path("/"),actor,op)==epoch)
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, env=ENV)
+        if op == "dco":
+            with az_calls_linux.manual_dco(Path("/")) as allowed:
+                if not allowed:
+                    return dict(ok=False, calls_guard=True)
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, env=ENV)
+        else:
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, env=ENV)
         if op == "refresh":
             import az_job_limits
             require(access(Path("/"),actor,op)==epoch)
@@ -243,6 +253,10 @@ def respond(root: Path, raw: bytes) -> Payload:
             raise PermissionError
         return True
 
+    if op == "dco":
+        import az_calls_linux
+        if az_calls_linux.dco_managed(root):
+            return dict(ok=False, calls_guard=True)
     job = dict(actor=actor,op=op,value=value,epoch=epoch)
 
     def prepare(root: Path, request: Payload, saved: Any, authorize: Authorize | None, directory: Path) -> Outcome:

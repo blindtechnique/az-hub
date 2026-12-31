@@ -152,17 +152,53 @@ def style(root, home=False):
             note = ui.paint(ui.message(exc), "31")
 
 
+def support(root):
+    note = ""
+    while True:
+        old = call(root, "appearance", key="support", value="")
+        current = ui.clean(old["support"])
+        rows = ["Изменить", "Убрать"] if current else ["Задать ссылку"]
+        hint = ("Ссылка · " + (current or "не задана") + "\nОдна кнопка для всех клиентов сервера."
+                "\nБез ссылки кнопка скрыта. Обращения в /my работают отдельно.")
+        pos = ui.choose("Поддержка на странице подключения", rows, hint + "\n" + note)
+        if not pos:
+            return
+        note = ""
+        value = "-"
+        if pos == 1:
+            print("  Укажите публичный адрес. Не вводите ссылку подключения, приглашение или ключ.")
+            value = input("  @username или HTTPS-ссылка · Enter для отмены › ").strip()
+            if value in ("", "-"):
+                continue
+        try:
+            plan = call(root, "appearance", key="support", value=value)
+            if plan["revision"] != old["revision"]:
+                raise ValueError("Настройки изменились. Откройте меню заново.")
+            lines = ["Сейчас · " + (current or "не задана"),
+                     "Новая ссылка · " + ui.clean(plan["support"]) if plan["support"] else "Кнопка будет скрыта.",
+                     "Применить для всех клиентов сервера?"]
+            if ui.approve("Поддержка", lines):
+                with ui.az_audit.console(root, "appearance"):
+                    call(root, "appearance", key="support", value=value, revision=plan["revision"], apply=True)
+                note = "Сохранено. Обновите страницу в браузере."
+        except ui.ERRORS as exc:
+            note = ui.paint(ui.message(exc), "31")
+
+
 def page(root):
     while True:
         state = call(root, "issuance")
         enabled = state["enabled"]
-        pos = ui.choose(LABELS["page"], ["Оформление", ("Отключить" if enabled else "Включить") + " новую выдачу"],
+        pos = ui.choose(LABELS["page"], ["Оформление", "Поддержка",
+                                        ("Отключить" if enabled else "Включить") + " новую выдачу"],
                         "Новая выдача " + ("включена" if enabled else "выключена") +
                         "\nДля выбора профилей откройте карточку клиента.")
         if not pos:
             return
         if pos == 1:
             style(root)
+        elif pos == 2:
+            support(root)
         elif ui.approve("Новая выдача", ["Выключить выдачу?" if enabled else "Включить выдачу?",
                                        "Ранее выданные ссылки и подписки сохранятся."]):
             call(root, "issuance", enabled=not enabled, revision=state["revision"])
@@ -207,21 +243,45 @@ def portal_policy(root, op="settings", revision=""):
 
 
 def portal(root):
+    import az_approval
+
     note = ""
     while True:
         policy = portal_policy(root)
         enabled, intake = policy["enabled"], policy["intake"]
+        missing = policy.get("approval_missing")
         rows = ["Выключить клиентское меню" if enabled else "Включить клиентское меню"]
         lines = [ui.paint("Включено" if enabled else "Выключено", "32" if enabled else "33"),
                  "В /my клиент видит только свои подтверждённые карточки."]
         if enabled:
             lines.append("Первый доступ без приглашения · " + ("включён" if intake else "выключен"))
             rows.append(("Закрыть" if intake else "Открыть") + " приём заявок на первый доступ")
+            if missing is None:
+                lines.append("Проверьте настройки через az-hub --approval status.")
+            elif missing:
+                rows.append("Настроить подтверждение через SSH")
+                lines.append("Для важных действий из Telegram рекомендуем подтверждение через SSH.")
+            else:
+                lines.append("Подтверждение через SSH включено для всех категорий.")
         if note:
             lines.append(note)
         pos = ui.choose("Клиентское меню", rows, "\n".join(lines))
         if not pos:
             return
+        if pos == 3 and enabled and missing:
+            options = [("Добавить обновления и установку компонентов", "on")]
+            if {"roles", "restore"}.intersection(missing):
+                options = [("Добавить смену ролей и восстановление", "add-core"),
+                           ("Включить все категории, включая обновления и установку компонентов", "on")]
+            pick = ui.choose("Подтверждение через SSH", [name for name, _ in options],
+                             "Понадобится консоль root. Действующие настройки защиты сохранятся.")
+            if pick:
+                name, mode = options[pick-1]
+                if ui.approve(name + "?", ["Запросы подтверждения, открытые ранее, потребуется создать заново.",
+                                          "Локальные команды и заявки клиентов останутся доступны."]):
+                    az_approval.configure(root, mode)
+                    note = "Подтверждение через SSH настроено."
+            continue
         if pos == 1:
             op = "disable" if enabled else "enable"
             changes = [("Приглашения отменятся. Подтверждённые привязки сохранятся." if enabled else
@@ -229,6 +289,8 @@ def portal(root):
                        "Работающий бот ненадолго перезапустится для обновления команд. VPN продолжат работать."]
             if not enabled and intake:
                 changes.append("Возобновится приём заявок без приглашения.")
+            if not enabled and missing:
+                changes.append("После включения можно отдельно настроить подтверждение важных действий через SSH.")
         else:
             op = "intake-off" if intake else "intake-on"
             changes = [("Новые заявки без приглашения будут закрыты." if intake else
@@ -305,6 +367,8 @@ def inventory(root, units):
         entries["vless"] = "VLESS"
     if proxy.present(root):
         entries["mtproxyl"] = "MTProxyL"
+    if (root / ui.BASE.relative_to("/") / "az_calls.py").is_file():
+        entries["whatsapp"] = "Звонки WhatsApp"
     page_config = metadata(root, "page.json")
     appearance = metadata(root, "appearance.json")
     if page_config.get("base"):
@@ -388,6 +452,12 @@ def show(root):
                 portal(root)
             elif op == "mtproxyl":
                 mtproxyl(root)
+            elif op == "whatsapp":
+                import az_calls
+                try:
+                    az_calls.console(root)
+                except az_calls.Refused as exc:
+                    note = ui.paint(str(exc), "31")
             elif op == "ovpn":
                 protocols.openvpn(root)
             elif op.startswith("awg"):

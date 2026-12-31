@@ -79,14 +79,19 @@ class Uninstall(unittest.TestCase):
 
     def test_generated_common_units_and_local_edits(self):
         import az_bot_runtime as bot
-        runtime = u.DEST / "bot-envs" / ("cpython-312-" + "0" * 64 + "-isolated") / "bin/python"
-        with patch.multiple(bot, account=lambda: None, frontend=lambda *_: "frontend-" + "1" * 64, _plans={}), \
-                patch.object(u.az_paths, "data", return_value=Path("/var/lib/az-hub/state")):
-            edits = bot.deployment(u.DEST, self.root, [], runtime)
+        # Deployment now provisions the archive key and component directory.
+        # Keep all of those writes in the fixture, including when CI runs as root.
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        dest = stage / u.DEST.relative_to("/")
+        dest.mkdir(parents=True)
+        u.az_paths.activate(dest)
+        runtime = dest / "bot-envs" / ("cpython-312-" + "0" * 64 + "-isolated") / "bin/python"
+        with patch.multiple(bot, account=lambda: None, frontend=lambda *_: "frontend-" + "1" * 64, _plans={}):
+            edits = bot.deployment(dest, self.root, [], runtime)
         for path, body, _ in edits:
             if path.is_relative_to(self.root):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(body)
+                path.write_bytes(body.replace(str(stage).encode(), b""))
         for name in ("awg-expire.service", "awg-expire.timer", "awg-reintegrate.service"):
             (self.root / name).write_bytes((ROOT / "bot" / name).read_bytes())
         for legacy in (False, True):
@@ -97,7 +102,8 @@ class Uninstall(unittest.TestCase):
             (self.root / (u.speed.UNIT + "@.service")).write_text(u.speed.OLD_WORKER if legacy else u.speed.WORKER)
             plan = self.common_plan()
             self.assertEqual(set(plan.files), {str(p) for p in self.root.rglob("*") if p.is_file()})
-        for name in ("awg-bot.service", "awg-expire.timer", "az-hub-reader@.service", "az-hub-reader.socket"):
+        for name in ("awg-bot.service", "awg-expire.timer", "az-hub-reader@.service", "az-hub-reader.socket",
+                     "az-hub-telegram.service", "az-hub-telegram.socket", "az-hub-access.quota.timer"):
             with self.subTest(name=name):
                 path = self.root / name
                 original = path.read_bytes()

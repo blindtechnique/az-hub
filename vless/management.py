@@ -29,11 +29,11 @@ BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
 SCRIPTS = (
-    *az_paths.MTPROXYL_MODULES,
+    *az_paths.MTPROXYL_MODULES, *az_paths.CALL_MODULES,
     "az_paths.py", "az_state_readers.py", "az_setup_runner.py", "az_base_update.py", "awg_state.py", "awg_archive.py",
     "az_list_guard.py", "az_dns_guard.py", "az_warp.py",
     *az_paths.STATS_MODULES, "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py",
-    "az_console.py", "az_console_info.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py",
+    "az_console.py", "az_console_info.py", "az_console_common.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py",
     *az_paths.REGISTRY_MODULES, "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_incy.py", "az_router.py",
     *az_paths.DOCTOR_MODULES, "awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "awg2-verify-profile.py",
 )
@@ -311,7 +311,7 @@ def install_tools(files, start, original, runtime):
         az_bot_envs.collect(DEST, bot_unit, BACKUPS)
 
 
-def install(args, *, setup_speed=False):
+def install(args):
     az = BIN / "az-vless"
     page_only = getattr(args, "page_tools", False)
     if not page_only:
@@ -323,6 +323,7 @@ def install(args, *, setup_speed=False):
     existing = original is not None
     env = az_paths.data(DEST) / "bot.env"
     print("Общий Доктор и накопительная статистика. Включим ежеминутный сбор.")
+    print("Для настройки скорости экземпляры OpenVPN без обработчика перезапустятся. Подключения к ним прервутся.")
     print("Копия базы и заменяемых файлов будет в", BACKUPS)
     print("Интерфейсы, ключи, клиенты, таймер истечения и ветка AWG сохраняются.")
     if existing:
@@ -377,8 +378,7 @@ def install(args, *, setup_speed=False):
                    "Бот · " + ("обновить с сохранением настроек" if existing else
                                 "запустить" if start else "не устанавливать"),
                    "Действующие профили и ключи сохраняются."]
-        if setup_speed:
-            preview.append("При настройке учёта OpenVPN подключения могут ненадолго прерваться.")
+        preview.append("Для настройки скорости возможен перезапуск OpenVPN с разрывом подключений.")
         if not wizard_ui().review("Проверка инструментов", preview, "Установить инструменты"):
             return
     if start and not env.exists():
@@ -392,13 +392,20 @@ def install(args, *, setup_speed=False):
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         install_tools(files, start, original, runtime)
+    warning = None
     if DEST == Path("/opt/antizapret-awg"):
-        if setup_speed and sp.run(["/usr/bin/python3", "-IB", DEST / "az_ovpn_speed.py", "--install"]).returncode:
+        # The older parent process may have cached the previous speed module.
+        try:
+            speed_ok = not sp.run(["/usr/bin/python3", "-IB", DEST / "az_ovpn_speed.py", "--install"]).returncode
+        except OSError:
+            speed_ok = False
+        if not speed_ok:
+            warning = "speed"
             print("Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status.")
         if sp.run(["/usr/bin/python3", "-IB", DEST / "az_geo.py", "setup"]).returncode:
             print("Геолокация пока недоступна. Остальные инструменты установлены.")
     if page_only:
-        return
+        return warning
     # ingest-vless takes the same lock. Run it only after releasing ours.
     if sp.run([az, "stats", "--record"], capture_output=True, timeout=20).returncode:
         raise ValueError("Инструменты установлены, но первый опрос не удался. Проверьте az-vless stats --record")
@@ -414,7 +421,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         require(os.geteuid() == 0, "Нужен root")
-        install(args, setup_speed=True)
+        install(args)
     except (KeyboardInterrupt, EOFError):
         sys.exit("Ввод прерван")
     except (ValueError, OSError, sqlite3.Error, sp.SubprocessError) as exc:

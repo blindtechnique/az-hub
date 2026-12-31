@@ -15,7 +15,8 @@ import update_recovery as recovery
 BUNDLE = hub.DEST / "components.pyz"
 STATUS = hub.state_dir(hub.DEST) / ".console-update.json"
 UNIT = "az-awg-update"
-PHASE = {"page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
+PHASE = {"speed": "Ограничитель скорости OpenVPN не настроен. Проверьте az-hub --ovpn-speed status.",
+         "page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
          "checkout": "Проверка версии", "backup": "Создание резервных копий",
          "vless": "Обновление VLESS", "web": "Обновление страницы",
          "tools": "Обновление инструментов", "ok": "Обновление завершено",
@@ -59,7 +60,8 @@ def plan_update(target):
     if target == "alpha":
         lines.append("alpha — канал разработки.")
     lines += ["До установки будут проверены оба архива и restore.txt.",
-              "Возможен короткий перерыв связи. База AntiZapret сохранится."]
+              "Возможен короткий перерыв связи. База AntiZapret сохранится.",
+              "Экземпляры OpenVPN без обработчика скорости перезапустятся. Подключения к ним прервутся."]
     return dict(branch=branch, target=target, sha=sha, bot=bot, issued=int(time.time()),
                 fingerprint=version["fingerprint"], display=version["available"]), lines
 

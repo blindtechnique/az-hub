@@ -37,6 +37,7 @@ def parser() -> argparse.ArgumentParser:
                              "Изменить приложения и доступ к файлам можно командой az-vless page-policy.")
             a.add_argument("--days", type=int, default=0)
             a.add_argument("--initial-page-policy", help=argparse.SUPPRESS)
+            a.add_argument("--initial-mode", choices=("az", "vpn", "both"), help="Режим нового профиля, по умолчанию только AntiZapret")
             a.add_argument("--quota", help="Общий лимит обоих режимов в ГБ, например 10 или 500MB")
         if cmd in ("renew", "quota"):
             a.add_argument("value", help="Дни" if cmd == "renew" else "Объём в ГБ. 0 снимает лимит")

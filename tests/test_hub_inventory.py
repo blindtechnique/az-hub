@@ -293,7 +293,7 @@ class Inventory(unittest.TestCase):
                 self.assertIn("VLESS и AWG", text)
                 self.assertNotIn("Добавить AWG в подписку INCY", buttons)
                 self.assertNotIn("Отправить ссылку и QR", buttons)
-                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:matrix:" + key)
                 await click(next(v for v in buttons.values() if v.startswith("hub:app:" + key + ":" + ref[:20])))
                 self.assertIn("✅ INCY", buttons)
                 self.assertEqual(buttons["⬅️ Назад"], apps)
@@ -401,7 +401,7 @@ class Inventory(unittest.TestCase):
                     await click(stale)
                 self.assertIsNotNone(resolve(original["file"]))
                 buttons = await click(current)
-                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:matrix:" + key)
                 buttons = await click(profile)
                 self.assertEqual(buttons["📥 Скачать конфиг"], admin_button)
                 with self.assertRaisesRegex(ValueError, "устарело"):
@@ -440,15 +440,15 @@ class Inventory(unittest.TestCase):
                 buttons = await click(start)
                 self.assertNotIn("Изменить подключения", buttons)
                 self.assertNotIn("📱 Приложения", buttons)
-                self.assertIn("Синхронизировать с карточкой", buttons)
-                buttons = await click(buttons["Синхронизировать с карточкой"])
+                self.assertIn("Применить настройки клиента", buttons)
+                buttons = await click(buttons["Применить настройки клиента"])
                 self.assertEqual(buttons["⬅️ Назад"], start)
                 self.assertIn("WireGuard", display.await_args.args[1])
                 self.assertIn("AmneziaVPN", display.await_args.args[1])
                 self.assertEqual(bundles(), [kept])
                 buttons = await click(buttons["Подтвердить в течение 2 минут"])
                 self.assertEqual(buttons["⬅️ Назад"], "hub:give:" + key)
-                self.assertNotIn("Синхронизировать с карточкой", buttons)
+                self.assertNotIn("Применить настройки клиента", buttons)
                 self.assertTrue(fixture.call("link")["url"].endswith(token))
                 self.assertTrue(fixture.call("options")["follows_card"])
                 self.assertEqual(len(bundles()), 2)
@@ -498,7 +498,7 @@ class Inventory(unittest.TestCase):
                 self.assertIsNotNone(lab.get(router))
                 await click(buttons["Подтвердить"])
                 self.assertIn("Роутер", buttons)
-                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + lab.id)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:matrix:" + lab.id)
                 self.assertIsNone(lab.get(router))
                 self.assertTrue(lab.call("link")["url"].endswith(token))
                 after = lab.page(token)["bundles"]
@@ -543,15 +543,15 @@ class Inventory(unittest.TestCase):
                             standalone_vless=lambda:False, kb=lambda rows:rows):
             menu = bot.main_menu()
             self.assertEqual([[label for label, _ in row] for row in menu], [
-                ["👥 Клиенты"], ["ℹ️ Информация","🩺 Диагностика"], ["🧩 Компоненты"], ["🔄 Обновление","🔔 Уведомления"],
-                ["💾 Бэкап","♻️ Восстановить"], ["⌨️ Показать клавиатуру"]])
+                ["👥 Клиенты"], ["🩺 Диагностика", "📊 Отчёты"], ["🧩 Компоненты", "⚙️ Настройки"],
+                ["🖥 Обслуживание"], ["⌨️ Показать клавиатуру"]])
             self.assertEqual(menu[-1], [("⌨️ Показать клавиатуру", "menu:keyboard")])
             with patch.object(bot, "manager", return_value=False):
                 limited = bot.main_menu(43)
             self.assertEqual(limited[-1], menu[-1])
             self.assertEqual([action for row in limited for _, action in row], [
-                "clients:menu", "info:server", "doctor:run", "component:list",
-                "notify:menu", "archive:save", "menu:keyboard"])
+                "clients:menu", "doctor:run", "menu:reports", "component:list",
+                "menu:settings", "menu:service", "menu:keyboard"])
             with patch.object(bot,"show",AsyncMock()) as show, patch.object(bot.bot_components, "kb", lambda rows: rows):
                 owner = SimpleNamespace(id=42, type="private")
                 cb = SimpleNamespace(message=SimpleNamespace(chat=owner), from_user=owner, answer=AsyncMock())
@@ -561,7 +561,7 @@ class Inventory(unittest.TestCase):
                     asyncio.run(bot.on_cb(cb, AsyncMock()))
                     self.assertIn(expected,str(show.await_args.args[2]))
                     if key == "component:page":
-                        self.assertIn("«Выдать доступ» → «Страница подключения»", show.await_args.args[1])
+                        self.assertIn("«Выдать доступ»", show.await_args.args[1])
                         self.assertNotIn("clients:menu", str(show.await_args.args[2]))
                     self.assertEqual(show.await_args.args[2][-1], bot.back("menu:main" if key=="component:list" else "component:list"))
             self.put("services.env","LAYER2=0\nLAYER3=1\n")
@@ -675,7 +675,8 @@ class Inventory(unittest.TestCase):
         state.update_data.side_effect = lambda **kw: data.update(kw)
         state.clear.side_effect = data.clear
         sender = SimpleNamespace(id=42)
-        message = SimpleNamespace(chat=SimpleNamespace(id=42, type="private"), from_user=sender, answer=AsyncMock())
+        message = SimpleNamespace(chat=SimpleNamespace(id=42, type="private"), from_user=sender,
+                                  message_id=100, answer=AsyncMock())
         callback = SimpleNamespace(message=message, from_user=sender, answer=AsyncMock())
         buttons = {}
 
@@ -693,7 +694,9 @@ class Inventory(unittest.TestCase):
 
         async def enter(value):
             message.text = value
+            message.answer.return_value = SimpleNamespace(chat=message.chat, message_id=message.message_id + 2)
             await bot.hub_input(message, state)
+            message.message_id = message.answer.return_value.message_id
             reply = message.answer.await_args
             return screen(reply.args[0], reply.kwargs["reply_markup"])
         return buttons, data, click, enter
@@ -730,36 +733,41 @@ class Inventory(unittest.TestCase):
             await click(buttons["Проверить изменения · 1"])
             await click(buttons["Подтвердить в течение 2 минут"])
             await click(buttons["⬅️ Назад"])
-            for label, custom, value in (("📅 Доступ и срок", "Другой срок или дата", "31.12.2090"),
-                                         ("📦 Квота", "Свой объём", "12,5")):
-                await click(buttons[label])
+            for label, custom, value in (("📅 Срок ·", "Другой срок или дата", "31.12.2090"),
+                                         ("📦 Трафик ·", "Свой объём", "12,5")):
+                await click(buttons["📅 Срок и лимиты"])
+                await click(next(v for t, v in buttons.items() if t.startswith(label)))
                 await click(buttons[custom])
                 await click(buttons["⬅️ Назад"])
                 await click(buttons[custom])
                 await enter(value)
                 await click(buttons["⬅️ Назад"])
                 self.assertIn(custom, buttons)
-                field = "access" if label == "📅 Доступ и срок" else "budget"
+                field = "access" if label == "📅 Срок ·" else "budget"
                 self.assertNotIn(field, self.call("show", key))
                 self.assertIn("office12", await click(buttons["⬅️ Назад"]))
                 self.assertNotIn("hub_pending", data)
-                await click(buttons[label])
+                await click(next(v for t, v in buttons.items() if t.startswith(label)))
                 await click(buttons[custom])
                 await enter(value)
                 self.assertIn("office12", await click(buttons["Подтвердить в течение 2 минут"]))
-                self.assertEqual(buttons[label].split(":")[-1], key)
-                self.assertEqual(buttons["⬅️ К списку"], "clients:menu")
+                self.assertEqual(buttons["📅 Срок и лимиты"].split(":")[-1], key)
+                self.assertIn("Результаты поиска", await click(buttons["⬅️ К списку"]))
+                self.assertIn("2/2", buttons)
+                await click(buttons["office12"])
             card = self.call("show", key)
             self.assertEqual(card["budget"]["limit"], 25 * 1024**3 // 2)
             self.assertEqual(time.gmtime(card["access"]["until"]).tm_year, 2091)
-            await click(buttons["📦 Квота"])
+            await click(buttons["📅 Срок и лимиты"])
+            await click(next(v for t, v in buttons.items() if t.startswith("📦 Трафик ·")))
             await click(buttons["100 ГБ"])
             nonce, _, *args = data["hub_pending"]
             data["hub_pending"] = (nonce, time.monotonic() - 1, *args)
             self.assertIn("устарело", await click(buttons["Подтвердить в течение 2 минут"]))
             self.assertEqual(self.call("show", key)["budget"], card["budget"])
             await click("hub:card:" + key)
-            await click(buttons["📦 Квота"])
+            await click(buttons["📅 Срок и лимиты"])
+            await click(next(v for t, v in buttons.items() if t.startswith("📦 Трафик ·")))
             await click(buttons["Пополнить"])
             await enter("1,5")
             confirm = buttons["Подтвердить в течение 2 минут"]
@@ -767,13 +775,15 @@ class Inventory(unittest.TestCase):
             self.assertIn("устарело", await click(confirm))
             self.assertEqual(self.call("show", key)["budget"]["limit"], 14 * 1024**3)
             await click("hub:card:" + key)
-            await click(buttons["📦 Квота"])
+            await click(buttons["📅 Срок и лимиты"])
+            await click(next(v for t, v in buttons.items() if t.startswith("📦 Трафик ·")))
             await click(buttons["Период"])
             await click(buttons["⬅️ Назад"])
             await click(buttons["Период"])
             await click(buttons["По понедельникам"])
             await click(buttons["Подтвердить в течение 2 минут"])
-            await click(buttons["📦 Квота"])
+            await click(buttons["📅 Срок и лимиты"])
+            await click(next(v for t, v in buttons.items() if t.startswith("📦 Трафик ·")))
             await click(buttons["После исчерпания"])
             await click(buttons["Своя скорость"])
             await enter("3")
@@ -783,6 +793,10 @@ class Inventory(unittest.TestCase):
             self.assertEqual((policy["period"],policy["throttle"]), ("week",3))
             await click("hub:card:" + key)
             await click(buttons["⬅️ К списку"])
+            self.assertIn("2/2", buttons)
+            self.assertNotIn("guest", buttons)
+            await click(buttons["Сбросить поиск"])
+            self.assertIn("1/2", buttons)
             self.assertIn("guest", buttons)
 
         with patch.object(bot, "hub_script", return_value=Path(__file__)), \
@@ -912,6 +926,43 @@ class Inventory(unittest.TestCase):
         for change in (dict(cookie="foreign"), dict(to="ifb2"), dict(addr="10.1.1.2"), dict(pref=23002)):
             self.assertFalse(queues.matches(rule, dict(entry, **change)))
 
+    def test_speed_releases_only_verified_filters_on_renamed_calls_link(self):
+        import az_queues as queues
+        import az_speed as speed
+
+        marker = self.root / "clsact/7"
+        marker.parent.mkdir()
+        state = self.root / "state"
+        for dev, (alias, _) in list(queues.WG_STANDBY.items()):
+            for name, ix in ((dev, 21), (alias, 7)):
+                (self.root / name).mkdir()
+                (self.root / name / "ifindex").write_text(str(ix))
+            marker.write_text(dev)
+            targets = [[dev, 7, 4, "10.1.1.1"]]
+            item = dict(dev=dev, ix=7, dir="ingress", pref=22001, proto="ip", to="ifb1",
+                        field="src_ip", addr="10.1.1.1", cookie="ours")
+            act = dict(kind="mirred", mirred_action="redirect", direction="egress", to_dev="ifb1", cookie="ours")
+            rule = dict(kind="flower", protocol="ip", pref=22001,
+                        options=dict(handle=1, keys=dict(src_ip="10.1.1.1"), actions=[act]))
+            with (patch.object(queues, "NET", self.root), patch.object(speed, "DIRECTORY", self.root),
+                  patch.dict(queues.WG_STANDBY, {dev: (alias, state)}),
+                  patch.object(queues, "filters", return_value=[rule]) as filters,
+                  patch.object(speed, "run", return_value='[{"kind":"clsact"}]') as run):
+                for ix, active in ((21, True), (7, False)):
+                    state.write_text(json.dumps(dict(index=ix, switch=active)))
+                    with self.assertRaises(ValueError):
+                        queues.remove_rules("card", [item], targets)
+                state.write_text(json.dumps(dict(index=7, switch=True)))
+                with self.assertRaises(ValueError):
+                    queues.remove_rules("card", [dict(item, cookie="foreign")], targets)
+                run.assert_not_called()
+                self.assertEqual(marker.read_text(), dev)
+                filters.side_effect = [[rule], [], []]
+                queues.remove_rules("card", [item], targets)
+                self.assertEqual([a[:5] for a, _ in run.call_args_list if "del" in a], [
+                    ("tc", "filter", "del", "dev", alias), ("tc", "qdisc", "del", "dev", alias)])
+                self.assertFalse(marker.exists())
+
     def test_partial_speed_only_selects_verified_peers(self):
         import az_queues as queues
         import az_speed as speed
@@ -942,6 +993,20 @@ class Inventory(unittest.TestCase):
             self.assertEqual(found, expected)
             self.assertFalse(partial)
             self.assertEqual({row["ref"] for row in binding["profiles"]}, set(mixed["refs"]))
+            live = dict(card, profiles=[active], revision="now")
+            self.assertEqual(speed.identity(speed.queue_card(live, mixed)), speed.identity(binding))
+            self.assertIs(speed.queue_card(live, dict(mixed, refs=mixed["refs"] + ["e"*64])), live)
+            with (patch.object(speed, "binding", return_value=None),
+                  patch.object(queues, "provision") as provision, patch("az_access.ensure_timer")):
+                args = ({live["id"]: mixed}, interfaces, self.fail)
+                plan = speed.change(Path("/"), live, "11/4", "", *args)
+                self.assertEqual(plan["profiles"], [active["ref"]])
+                speed.change(Path("/"), live, "11/4", plan["confirm"], args[0], interfaces, lambda: None)
+                owner, routed, rates = provision.call_args.args
+                self.assertEqual(speed.identity(owner), speed.identity(binding))
+                self.assertEqual(routed, expected)
+                self.assertEqual(rates, (11, 4))
+            self.assertEqual(live["profiles"], [active])
             with self.assertRaises(ValueError):
                 queues.live_subset(card, dict(refs=[active["ref"], "f"*64]), interfaces, {})
             with self.assertRaises(ValueError):
@@ -1035,10 +1100,12 @@ class Inventory(unittest.TestCase):
                   patch.object(bot, "show", AsyncMock()) as show):
                 buttons, _, click, _ = self.navigation(show)
                 await click("hub:card:" + key)
-                text = await click(buttons["🚦 Скорость"])
+                await click(buttons["📅 Срок и лимиты"])
+                text = await click(next(v for t, v in buttons.items() if t.startswith("🚦 Скорость")))
                 self.assertIn("OpenVPN &lt;offline&gt;", text)
+                self.assertNotIn("нужны все протоколы", text)
                 self.assertNotIn("Своя скорость", buttons)
-                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:limits:" + key)
                 await click("hub:budget:" + key + ":action")
                 self.assertIn("Закрыть доступ", buttons)
                 self.assertNotIn("Своя скорость", buttons)
@@ -1047,7 +1114,7 @@ class Inventory(unittest.TestCase):
                 card.update(speed=dict(down=0, up=0))
                 await click(buttons["🔄 Проверить снова"])
                 self.assertIn("Своя скорость", buttons)
-                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                self.assertEqual(buttons["⬅️ Назад"], "hub:limits:" + key)
         asyncio.run(exercise())
 
     def test_speed_confirmation_console_and_bot(self):
@@ -1075,15 +1142,17 @@ class Inventory(unittest.TestCase):
                   patch.object(bot, "show", AsyncMock()) as show):
                 buttons, data, click, enter = self.navigation(show)
                 await click("hub:card:" + key)
-                await click(buttons["🚦 Скорость"])
-                self.assertEqual(buttons["⬅️ Назад"], "hub:card:" + key)
+                await click(buttons["📅 Срок и лимиты"])
+                await click(next(v for t, v in buttons.items() if t.startswith("🚦 Скорость")))
+                self.assertEqual(buttons["⬅️ Назад"], "hub:limits:" + key)
                 await click(buttons["Своя скорость"])
                 await enter("20/5")
                 self.assertEqual(actual, [0, 0])
                 self.assertEqual(buttons["⬅️ Назад"], "hub:speed:" + key)
                 text = await click(buttons["Подтвердить в течение 2 минут"])
                 self.assertIn("↓ 20  ↑ 5 Мбит/с", text)
-                await click(buttons["🚦 Скорость"])
+                await click(buttons["📅 Срок и лимиты"])
+                await click(next(v for t, v in buttons.items() if t.startswith("🚦 Скорость")))
                 await click(buttons["Без ограничений"])
                 await click(buttons["Подтвердить в течение 2 минут"])
                 self.assertEqual(actual, [0, 0])
@@ -1187,7 +1256,7 @@ class Inventory(unittest.TestCase):
                     await click(buttons["VLESS"])
                     self.assertEqual(buttons["⬅️ Назад"], "hub:phone:" + key + ":d")
                     await click(buttons["⬅️ Назад"])
-                    self.assertIn("Включить HWID", buttons)
+                    self.assertIn("Включить привязку", buttons)
                 await click("hub:protocols:" + key)
                 await click(buttons["⚪ OpenVPN"])
                 self.assertEqual(buttons["⬅️ Назад"],"hub:protocols:"+key)
@@ -1231,7 +1300,7 @@ class Inventory(unittest.TestCase):
         first = [row[0].callback_data for row in submenu.inline_keyboard]
         self.assertTrue(any(action.startswith("hub:open:") for action in first))
         self.assertNotIn("hub:new:" + a["id"], first)
-        self.assertIn("hub:budget:"+a["id"],[b.callback_data for row in menu.inline_keyboard for b in row])
+        self.assertIn("hub:limits:"+a["id"],[b.callback_data for row in menu.inline_keyboard for b in row])
         state = AsyncMock()
         plan = dict(limit=1024**3,used=1024**3,exhausted=True,confirm="code")
         with patch.object(bot,"hub_call",AsyncMock(return_value=plan)) as call:
@@ -1641,9 +1710,9 @@ class Inventory(unittest.TestCase):
             listing.side_effect = OSError("down")
             self.assertEqual(await click("vl:menu"), ["clients:menu", "menu:main"])
             for op in ("sharing", "link"):
-                buttons = await click("hub:" + op + ":id")
-                self.assertIn("hub:card:id", buttons)
-                self.assertEqual("hub:" + op + ":id" in buttons, op == "sharing")
+                buttons = await click("hub:" + op + ":" + "a"*20)
+                self.assertIn("hub:card:" + "a"*20, buttons)
+                self.assertEqual("hub:" + op + ":" + "a"*20 in buttons, op == "sharing")
                 self.assertNotIn("vl:menu", buttons)
             self.assertEqual(registry.await_count, 2)
             with patch.object(bot, "hub_script", return_value=self.root / "absent"):
@@ -1735,10 +1804,11 @@ class Inventory(unittest.TestCase):
         async def exercise(show):
             buttons, data, click, enter = self.navigation(show)
             await click("hub:card:" + key)
-            await click(buttons["📱 Устройства · 0"])
-            await click(buttons["Лимит устройств"])
+            await click(buttons["📅 Срок и лимиты"])
+            await click(next(v for t, v in buttons.items() if "Лимит устройств" in t))
             await enter("1")
             await click(buttons["Подтвердить"])
+            await click(buttons["📱 Устройства · 0"])
             await click(buttons["➕ Добавить устройство"])
             await enter("Телефон")
             self.assertFalse(self.call("show", key)["devices"])
@@ -1754,26 +1824,26 @@ class Inventory(unittest.TestCase):
                 text = await click(buttons["OpenVPN UDP · роутер"])
             self.assertIn("Отдельный ключ OpenVPN UDP", text)
             self.assertTrue(data["hub_pending"][4].endswith(" ovpn 3650 default"))
-            await click(buttons["⬅️ Назад"])
-            await click(buttons["Личный"])
+            self.assertIn("Личный", await click(buttons["⬅️ Назад"]))
+            self.assertNotIn("hub_pending", data)
             await click(buttons["➕ Добавить протокол устройству"])
             await click(buttons["VLESS"])
             await click(buttons["1 день"])
             self.assertFalse(calls)
             await click(buttons["Подтвердить"])
             self.assertEqual(calls[-1][1], "add")
-            await click(buttons["Включить HWID"])
+            await click(buttons["Включить привязку"])
             text = await click(buttons["Подтвердить"])
             self.assertIn("ожидается первый запрос", text)
             did, = self.call("show", key)["devices"]
             marker = self.root / "var/lib/az-hub-hwid" / ("1" * 64)
             marker.parent.mkdir(parents=True)
             marker.touch()
-            self.assertIn("HWID · привязан", await click("hub:phone:" + key + ":" + did))
-            await click(buttons["Сбросить HWID"])
+            self.assertIn("Привязка устройства (HWID) · включена", await click("hub:phone:" + key + ":" + did))
+            await click(buttons["Сбросить привязку"])
             self.assertIn("ожидается первый запрос", await click(buttons["Подтвердить"]))
-            await click(buttons["Отключить"])
-            self.assertIn("HWID · выключен", await click(buttons["Подтвердить"]))
+            await click(buttons["Отключить привязку"])
+            self.assertIn("Привязка устройства (HWID) · выключена", await click(buttons["Подтвердить"]))
             await click(buttons["Отозвать"])
             stale = buttons["Подтвердить"]
             await click(buttons["⬅️ Назад"])
@@ -1792,7 +1862,10 @@ class Inventory(unittest.TestCase):
             self.assertEqual([cmd[3] for cmd in calls if cmd[1] == "device-binding"], ["bind", "reset", "off"])
             self.assertEqual(calls[-1], ("az-vless", "delete", "azd" + did))
             self.assertEqual(json.loads(path.read_bytes()), previous)
-            self.assertEqual(self.call("show", key)["profiles"], owner["profiles"])
+            # Adding the first VLESS device records the AZ-only VLESS rule.
+            # The displayed WG profile now has an explicit, empty disabled list.
+            self.assertEqual(self.call("show", key)["profiles"],
+                             [dict(row, disabled_modes=[]) for row in owner["profiles"]])
 
         with patch.object(bot, "hub_script", return_value=Path(__file__)), \
                 patch.object(bot, "hub_call", AsyncMock(side_effect=self.call)), \

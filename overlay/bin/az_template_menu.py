@@ -147,7 +147,7 @@ def view(root: Path, raw: str, manager: bool) -> Data:
     return screen(root, body["draft"], body["action"], body["value"], manager=manager, request=body["request"])
 
 
-def console(root: Path, *, request: Data | None = None) -> str | None:
+def console(root: Path, *, request: Data | None = None, name: str = "") -> str | None:
     import az_audit
     from az_console import choose, confirm
     data: Data = {}
@@ -156,6 +156,8 @@ def console(root: Path, *, request: Data | None = None) -> str | None:
     warning = ""
     while action:
         try:
+            if name and not request and action == "use":
+                action, value = "name", name
             current = screen(root, data, action, value, request=bool(request))
         except t.Error as exc:
             if not data or action == "show" or str(exc) == t.STALE:
@@ -187,9 +189,11 @@ def console(root: Path, *, request: Data | None = None) -> str | None:
                 action = "show"
                 continue
             check(time.monotonic() < deadline, "Время подтверждения истекло. Откройте шаблон заново.")
-            with az_audit.console(root, op):
+            with az_audit.console(root, op) as event:
                 saved = (issuance.create(root, arg, token, lambda: None) if op == "template-new"
                          else t.edit(root, op, arg, token, lambda: None))
+                if op == "template-new":
+                    event.bind(saved["id"])
             if op == "template-new":
                 return finish(root, str(saved["id"]), data)
             action = "list" if op == "template-delete" else "pick." + saved["id"]
@@ -204,8 +208,15 @@ def console(root: Path, *, request: Data | None = None) -> str | None:
         if warning:
             hint, warning = warning + "\n\n" + hint, ""
         rows = current["rows"]
+        if name and not request:
+            hint = "Клиент · " + name + "\n" + hint
+            if not current["back"]:
+                rows.extend([["Один протокол · бессрочно", "permanent"], ["Один протокол · на время", "temporary"]])
         index = choose(title, [label for label, _ in rows], hint)
         action = rows[index - 1][1] if index else current["back"]
+        if name and not request and action in ("permanent", "temporary"):
+            from az_console import manual_create
+            return manual_create(root, name, temporary=action == "temporary")
     return None
 
 

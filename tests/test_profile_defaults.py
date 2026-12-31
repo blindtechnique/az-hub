@@ -40,7 +40,8 @@ class ProfileDefaults(unittest.TestCase):
         hub.register_issued(self.root, card)
         self.assertNotIn("share", hub.load(self.root / hub.STORE)[lab.id])
         policy = lab.call("wg-policy", ref)
-        self.assertEqual(policy["apps"], ["amnezia"])
+        self.assertEqual(policy["apps"], ["amnezia", "incy"])
+        self.assertFalse(lab.call("show")["router_files"])
         self.assertFalse(policy["conf"])
         def direct_files():
             return az_bot_files.catalog(self.root, hub.load(self.root / hub.STORE)[lab.id],
@@ -77,7 +78,8 @@ class ProfileDefaults(unittest.TestCase):
         self.assertEqual(old["share"], group["share"])
         self.assertEqual(share.resolve(self.root, token, standalone=True), previous)
         self.assertEqual(group["wg_delivery"][wg], old["wg_delivery"][wg])
-        self.assertEqual(group["wg_delivery"][ref], dict(apps=["amnezia"], conf=False))
+        self.assertEqual(group["wg_delivery"][ref], dict(apps=["amnezia"], incy=True, conf=False))
+        self.assertNotIn("router_policy", group)
         self.assertEqual(len(lab.call("options")["selected"]), 1)
 
     def test_legacy_page_can_still_serve_awg(self):
@@ -86,14 +88,15 @@ class ProfileDefaults(unittest.TestCase):
         self.lab.id = card["id"]
         hub.register_issued(self.root, card)
         bundle, = self.lab.page(self.lab.issue())["bundles"]
-        self.assertTrue(self.lab.get(bundle["file"])[1].startswith(b"[Interface]"))
+        self.assertNotIn("file", bundle)
+        self.assertTrue(bundle["incyOnly"])
 
     def test_broken_page_config_does_not_orphan_new_key_or_grant_files(self):
         self.page.write_text("{")
         card, _ = self.new_awg()
         hub.register_issued(self.root, card)
         group = hub.load(self.root / hub.STORE)[card["id"]]
-        self.assertEqual(group["wg_delivery"][group["refs"][0]], dict(apps=["amnezia"], conf=False))
+        self.assertEqual(group["wg_delivery"][group["refs"][0]], dict(apps=["amnezia"], incy=True, conf=False))
 
     def test_only_new_independent_awg_refs(self):
         existing = dict(apps=["awg"], conf=True)
@@ -103,8 +106,9 @@ class ProfileDefaults(unittest.TestCase):
                      dict(source="awg3/antizapret", ref="device", device="d")])
         hub.set_initial_apps(self.root, group, rows)
         self.assertEqual(group["wg_delivery"].pop("prior"), existing)
-        self.assertEqual(group["wg_delivery"], {k:dict(apps=["amnezia"], conf=False)
-                                                for k in ("awg2", "awg3", "awg31")})
+        self.assertEqual(group["wg_delivery"].pop("awg3"), dict(apps=["amnezia"], conf=False))
+        self.assertEqual(group["wg_delivery"], {k:dict(apps=["amnezia"], incy=True, conf=False)
+                                                for k in ("awg2", "awg31")})
 
     def test_bot_new_and_attach(self):
         for op, name in (("profile-new", "bob"), ("profile-attach", "alex")):
@@ -126,7 +130,9 @@ class ProfileDefaults(unittest.TestCase):
                         patch.object(worker, "issue", issue):
                     result = bot.apply(op, json.dumps([name, "antizapret", "", "default", ""]))
                 group = hub.load(bot.path)[result["id"]]
-                self.assertEqual(group["wg_delivery"], {group["refs"][-1]:dict(apps=["amnezia"], conf=False)})
+                self.assertEqual(group["wg_delivery"], {group["refs"][-1]:dict(apps=["amnezia"], incy=True, conf=False)})
+                if op == "profile-new":
+                    self.assertEqual(group["router_policy"], dict(files=False, devices=[]))
                 self.assertNotIn("share", group)
 
 

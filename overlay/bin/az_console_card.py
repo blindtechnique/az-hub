@@ -1,151 +1,16 @@
 """Client card navigation. All policy changes go through the shared registry."""
-from datetime import datetime, timezone
 import json
 import re
-import time
 
 import az_audit
 import az_clients as hub
 import az_console as ui
 from az_connections import MODES
 from az_reports import volume
-
-PRESETS = {"default": "Стандартный", "testa": "Имитация QUIC", "testb": "Имитация DNS",
-           "testc": "Случайный пакет"}
-
-
-def profile_label(card, row):
-    prefix = ""
-    if row.get("device"):
-        prefix = card["devices"][row["device"]]["label"]
-    elif len(card["names"]) > 1:
-        prefix = row["name"]
-    return ui.clean((prefix + " · " if prefix else "") + row["label"].replace(" · VPN", " · Полный VPN"))
-
-
-def traffic_lines(counters):
-    lines = []
-    for prefix, title in (("", "Всего"), ("today_", "Сегодня")):
-        if any(prefix+"down" in value or prefix+"up" in value for value in counters):
-            down, up = (sum(value.get(prefix+k) or 0 for value in counters) for k in ("down", "up"))
-            lines.append(f"{title}   ↓ {volume(down)}   ↑ {volume(up)}")
-    return lines
-
-
-def addresses(counters, limit):
-    rows = sorted((item for value in counters for item in value.get("recent", []) if item.get("ip")),
-                  key=lambda item: item.get("seen", 0), reverse=True)
-    by_ip = {}
-    for item in rows:
-        ip = item["ip"]
-        stamp = item.get("seen", 0)
-        age = max(0, int(time.time()-stamp)) if stamp else None
-        seen = ("" if age is None else "сейчас" if age < 60 else f"{age//60} мин назад" if age < 3600
-                else f"{age//3600} ч назад" if age < 86400 else ui.when(stamp))
-        by_ip.setdefault(ip, ui.clean(" · ".join(filter(None, (ip, item.get("location"), seen)))))
-    return list(by_ip.values())[:limit]
-
-
-def activity(card, row, recent):
-    return card.get("traffic", {}).get(row["ref"], {}).get("online", recent.get(row["ref"]))
-
-
-def overview(card, recent):
-    state, color = ui.access(card)
-    flags = [activity(card, row, recent) for row in card["profiles"]]
-    live = ui.paint("● Онлайн", "32") if any(flags) else "○ Офлайн" if False in flags else ""
-    lines = [ui.paint(state, color) + ("   " + live if live else ""),
-             "Срок   " + ui.when(card.get("access", {}).get("until", 0)),
-             "Квота   " + ui.quota(card.get("budget", {}))]
-    if "connections" in card:
-        from az_console_connections import summary
-        lines.extend(summary(card["connections"]["rows"]))
-    elif disabled := card.get("access", {}).get("disabled_modes", []):
-        lines.append("Отключено   " + ", ".join(MODES[m] for m in disabled))
-    if card.get("speed_warning"):
-        lines.append(ui.paint("Проверьте ограничитель скорости", "33"))
-    elif card.get("speed"):
-        lines.append("Скорость   " + ui.speed_label(card["speed"]))
-    if card.get("delete_pending"):
-        lines.append(ui.paint("Удаление не завершено. Проверьте оставшиеся профили.", "31"))
-    elif card.get("delete_at"):
-        lines.append(ui.paint("Автоудаление всей карточки " + ui.when(card["delete_at"]), "31"))
-    if card.get("missing"):
-        lines.append(ui.paint(f"Не найдено профилей · {card['missing']}", "33"))
-    if card.get("access_warning"):
-        lines.append(ui.paint(ui.clean(card["access_warning"]), "33"))
-    if card["description"]:
-        text = ui.clean(card["description"])
-        lines.append("Описание   " + (text[:55] + "…" if len(text) > 56 else text))
-    counters = card.get("traffic", {}).values()
-    lines.extend(traffic_lines(counters))
-    lines.extend("IP   " + item for item in addresses(counters, 1))
-    return "\n".join(lines)
-
-
-def profile_problem(row):
-    end = row.get("expires", 0)
-    if row["service"] == "ovpn":
-        if row.get("certificate_record") != "V":
-            return "Сертификат недействителен"
-        try:
-            fmt = "%Y%m%d%H%M%SZ" if len(end) == 15 else "%y%m%d%H%M%SZ"
-            end = datetime.strptime(end, fmt).replace(tzinfo=timezone.utc).timestamp()
-        except (ValueError, TypeError, OverflowError):
-            return "Проверьте сертификат"
-    if end and end <= time.time():
-        return "Сертификат истёк" if row["service"] == "ovpn" else "Срок профиля истёк"
-    if row.get("exhausted"):
-        return "Квота профиля исчерпана"
-    return ""
-
-
-def profile_info(root, card, row, recent, *, manage=False):
-    lines = [ui.clean(row["name"])]
-    disabled = ui.disabled_modes(card, row)
-    lines += [MODES[m] + (" · выключен" if m in disabled else " · включён") for m in hub.profile_modes(row)]
-    if hub.closed(card):
-        lines.append("Действует общая блокировка")
-    reason = profile_problem(row)
-    if reason:
-        lines.append(ui.paint(reason, "31"))
-    if isinstance(row.get("expires"), int) and row["expires"]:
-        lines.append("Срок профиля   " + ui.when(row["expires"]))
-    if row.get("limit_bytes"):
-        lines.append("Квота профиля   " + volume(row["limit_bytes"]))
-    active = activity(card, row, recent)
-    if active is not None:
-        lines.append("● Онлайн" if active else "○ Офлайн")
-    counters = [card.get("traffic", {}).get(row["ref"], {})]
-    lines += traffic_lines(counters) + addresses(counters, 3)
-    from az_console_files import profile
-    can_remove = (manage and not card.get("deleting") and not card.get("missing")
-                  and not row.get("device") and row.get("certificate_record", "V") == "V")
-    return profile(root, card, row, profile_label(card, row), "\n".join(lines), can_remove=can_remove)
-
-
-def fresh(root, card):
-    current = hub.request(root, "show", card["id"])
-    if (current["revision"] != card["revision"]
-            or card.get("client_id") and current.get("client_id") != card["client_id"]):
-        raise ValueError("Карточка изменилась. Проверьте её заново.")
-    return current
-
-
-def apply(root, card, op, arg, title, lines=None, plan=None):
-    if plan is None:
-        plan = hub.request(root, op, card["id"], arg)
-    if lines is None:
-        lines = [ui.clean(line) for line in plan["title"].splitlines()]
-    fresh(root, card)
-    if not ui.approve(title, lines):
-        return None
-    with az_audit.console(root, op, card["id"], arg):
-        return hub.request(root, op, card["id"], arg, plan["confirm"])
-
-
-def result_note(result):
-    return "\n".join(["Сохранено.", *(ui.clean(w) for w in result.get("speed_warnings", []))])
+from az_console_common import (
+    PRESETS as PRESETS, activity, addresses, apply, can_add_profile, fresh, overview, profile_info, profile_label,
+    profile_names, profile_problem, result_note, traffic_lines,
+)
 
 
 def modes(root, key):
@@ -235,13 +100,13 @@ def grouping(root, card, op):
 
 def add_profile(root, card, did="", *, service_only=""):
     key = card["id"]
-    if card["missing"] or hub.closed(card):
+    if card["missing"] or card.get("deleting") or hub.closed(card):
         raise ValueError("Сначала проверьте доступ и отсутствующие профили.")
     if did:
         name = "azd" + did
         display = card["devices"][did]["label"]
     else:
-        names = [name for name in card["names"] if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}", name)]
+        names = profile_names(card)
         if not names:
             raise ValueError("Нет подходящего имени для нового профиля.")
         n = ui.choose("Имя для нового профиля", names) if len(names) > 1 else 1
@@ -263,14 +128,11 @@ def add_profile(root, card, did="", *, service_only=""):
         return ""
     service = list(options)[n-1]
     label = options[service]
-    preset = "default"
     lines = [ui.clean(display) + " · " + label]
-    if service not in ("vless", "ovpn", "vanilla") and "3.0" not in label:
-        n = ui.choose("Вариант AWG", list(PRESETS.values()))
-        if not n:
-            return ""
-        preset = list(PRESETS)[n-1]
-        lines.append(PRESETS[preset])
+    if service == "vless" and not any(p["source"] == "vless" for p in card["profiles"]):
+        lines.append("Только AntiZapret · Happ и INCY. Полный VPN можно включить в «Подключениях».")
+    elif not did and service not in ("vless", "vanilla", "ovpn") and "3.0" not in label:
+        lines.append("AmneziaVPN и INCY · без выдачи .conf и файлов для роутера.")
     duration = "3650" if service == "ovpn" else "0"
     if did and service == "ovpn":
         lines.append("Отдельный сертификат на 3650 дней. Общая скорость и срок доступа задаются в карточке.")
@@ -293,7 +155,7 @@ def add_profile(root, card, did="", *, service_only=""):
     else:
         lines.append("Состав ранее выданных ссылок не изменится.")
     if did:
-        arg = f"{did} {service} {duration} {preset}"
+        arg = f"{did} {service} {duration} default"
         result = apply(root, card, "device-issue", arg, "Новый ключ устройства", lines)
         return result_note(result) if result else ""
     arg = json.dumps([name, service])
@@ -306,7 +168,7 @@ def add_profile(root, card, did="", *, service_only=""):
         raise ValueError("План изменился. Выберите протокол заново.")
     try:
         with az_audit.console(root, "attach", key):
-            ui.create_profile(root, name, service, duration, preset)
+            ui.create_profile(root, name, service, duration)
             result = hub.request(root, "attach", key, arg, plan["confirm"])
     except ui.ERRORS as exc:
         raise ValueError("Проверьте список клиентов. Если профиль создан отдельно, используйте «Объединить».") from exc
@@ -314,7 +176,7 @@ def add_profile(root, card, did="", *, service_only=""):
 
 
 def profile_title(card):
-    return "Профили и файлы" if "connections" in card else "Протоколы"
+    return "Профили и ключи" if "connections" in card else "Протоколы"
 
 
 def delete_profile(root, card, row):
@@ -367,7 +229,7 @@ def profiles(root, key, stats=False, *, back="К карточке", files_only=F
                 suffix += " · " + reason
             labels.append(dot + profile_label(card, row) + suffix)
         can_add = (not stats and not files_only and not card.get("connections", {}).get("rows")
-                   and not card["missing"] and not hub.closed(card))
+                   and can_add_profile(card))
         if stats:
             counters = card["traffic"].values()
             hint = traffic_lines(counters) + addresses(counters, 3)
@@ -379,14 +241,15 @@ def profiles(root, key, stats=False, *, back="К карточке", files_only=F
                 labels.append("Добавить протокол")
         if note:
             hint.append(note)
-        pos = ui.choose(("Статистика" if stats else profile_title(card)) + " · " + card["name"],
+        title = "Статистика" if stats else "Скачать конфиги себе" if files_only else profile_title(card)
+        pos = ui.choose(title + " · " + card["name"],
                         labels, "\n".join(hint), back, default=pos)
         if not pos:
             return
         note = ""
         if pos <= len(rows):
             row = rows[pos-1]
-            if profile_info(root, card, row, recent, manage=not stats and not files_only) == "delete":
+            if profile_info(root, card, row, recent, manage=not stats, delivery_only=files_only) == "delete":
                 removed, note = delete_profile(root, card, row)
                 if removed:
                     return note
@@ -417,12 +280,13 @@ def device_menu(root, key, did):
             for row in rows:
                 if row["service"] == "vless":
                     mode = row.get("hwid")
-                    hint.append("HWID · " + {"bound": "привязан", "waiting": "ожидается первый запрос"}.get(mode, "выключен"))
+                    binding = {"bound": "включена", "waiting": "ожидается первый запрос"}.get(mode, "выключена")
+                    hint.append("Привязка устройства (HWID) · " + binding)
                     if mode:
-                        items.extend([("Сбросить HWID", "device-hwid", "reset"),
-                                      ("Отключить HWID", "device-hwid", "off")])
+                        items.extend([("Сбросить привязку", "device-hwid", "reset"),
+                                      ("Отключить привязку", "device-hwid", "off")])
                     else:
-                        items.append(("Включить HWID", "device-hwid", "bind"))
+                        items.append(("Включить привязку", "device-hwid", "bind"))
                     break
             items.append(("Переименовать", "device-rename", ""))
             if len(rows) == len(device["refs"]):
@@ -455,7 +319,7 @@ def device_menu(root, key, did):
 
 
 def devices(root, key):
-    note = ""
+    note, previous = "", ""
     while True:
         card = hub.request(root, "show", key)
         devices = card["devices"]
@@ -464,12 +328,15 @@ def devices(root, key):
         items = [(d["label"], did) for did, d in devices.items()]
         if not cap or len(devices) < cap:
             items.append(("Добавить устройство", "device-add"))
-        items.append(("Лимит устройств", "device-limit"))
+        if not card.get("connections"):
+            items.append(("Лимит устройств", "device-limit"))
         n = ui.choose("Устройства · " + card["name"], [i[0] for i in items],
-                      hint + ("\n" + note if note else ""), "К карточке")
+                      hint + ("\n" + note if note else ""), "К карточке",
+                      default=next((i for i, (_, item) in enumerate(items, 1) if item == previous), 1))
         if not n:
             return
         title, op = items[n-1]
+        previous = op
         note = ""
         try:
             if op in devices:
@@ -504,7 +371,7 @@ def mt_delivery(link, *, qr):
     return files.display(encoded[0], allow_save=False)
 
 
-def mtproxyl(root, card):
+def mtproxyl(root, card, *, back="К карточке"):
     import az_mt_users as mt
 
     def request(command, user="", confirm=""):
@@ -538,7 +405,7 @@ def mtproxyl(root, card):
             hint.append(note)
         rows = [(changes.get(op, labels[op]) if view.get("legacy") else labels[op])
                 for op in options] + ["Обновить"]
-        pos = ui.choose("MTProxyL · " + name, rows, "\n".join(hint), "К карточке", default=0,
+        pos = ui.choose("MTProxyL · " + name, rows, "\n".join(hint), back, default=0,
                         colors={i: "31" for i, op in enumerate(options, 1) if op == "delete"})
         if not pos:
             return
@@ -636,48 +503,217 @@ def confirm_delete(root, card, plan, last, proxy_action=None):
     return True
 
 
+def description_menu(root, card):
+    while True:
+        note = card["description"]
+        public = bool(card["public"])
+        text = [ui.clean(line) for line in note.splitlines()]
+        lines = text.copy() if note else ["Описания пока нет."]
+        options = ["Изменить описание" if note else "Добавить описание"]
+        if note:
+            lines.append("Видно на странице подключения." if public else "Видно только администраторам.")
+        if public or (note and not card["missing"] and
+                      (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
+            options.append(("☑" if public else "☐") + " Показывать описание на странице")
+        elif note:
+            lines.append("Для публикации проверьте отсутствующие профили." if card["missing"] else
+                         "Для публикации нужна страница подключения.")
+        pos = ui.choose("Описание · " + card["name"], options, "\n".join(lines), toggles=(2,))
+        if not pos:
+            return card
+        if pos == 1:
+            value = input("  Описание до 400 символов · минус для удаления, Enter для отмены › ").strip()
+            if not value:
+                continue
+            ui.edit(root, fresh(root, card), "describe", "" if value == "-" else value)
+        else:
+            title = "Скрыть описание?" if public else "Опубликовать описание?"
+            effect = ("Описание останется видно только администраторам." if public else
+                      "Текст увидят все, у кого есть ссылка на общую страницу или страницу VLESS этого клиента.")
+            apply(root, card, "hide" if public else "publish", "", title, text + [effect])
+        card = hub.request(root, "show", card["id"])
+
+
+def audit_menu(root, card=None):
+    key = card["id"] if card else ""
+    title = "История изменений · " + card["name"] if card else "Журнал действий"
+    offset = 0
+    while True:
+        data = az_audit.page(root, offset, key)
+        lines = ["Время UTC · последние 2 000 действий на сервере"]
+        if key:
+            lines.append("Старые записи без точного ID доступны только в общем журнале.")
+        for at, actor, label, target, status in data["rows"]:
+            lines.append(" · ".join(str(s) for s in (at, actor or "CLI", label, target, status) if s))
+        if not data["rows"]:
+            lines.append("Нет записей.")
+        actions = {}
+        if data["more"]:
+            actions["next"] = "Раньше"
+        if offset:
+            actions["prev"] = "Позже"
+        if data["rows"]:
+            actions["csv"] = "Экспорт за период · CSV"
+        pos = ui.choose(title, list(actions.values()) or ["Обновить"], "\n".join(lines))
+        if not pos:
+            return
+        if not actions:
+            continue
+        op = list(actions)[pos - 1]
+        if op != "csv":
+            offset += az_audit.PAGE if op == "next" else -az_audit.PAGE
+            continue
+        period = input("  UTC · 1, 7 или 30 дней, одна или две даты ДД.ММ.ГГГГ через пробел · Enter для отмены › ").strip()
+        if period:
+            try:
+                print(az_audit.save_export(root, key, period))
+            except ValueError:
+                print("Проверьте даты и их порядок.")
+            input("  Enter · Назад ")
+
+
 def additional(root, card):
-    options = {"describe": "Описание"}
-    if card["missing"]:
-        options["forget"] = "Отвязать отсутствующие профили"
-    else:
-        options["merge"] = "Объединить"
-        if sum(not r.get("device") for r in card["profiles"]) > 1:
-            options["detach"] = "Отделить профиль"
-    if card["public"]:
-        options["hide"] = "Скрыть на странице"
-    elif (not card["missing"] and card["description"]
-          and (card.get("shared") or any(r["service"] == "vless" for r in card["profiles"]))):
-        options["publish"] = "Показать на странице"
-    if not card.get("deleting"):
-        options["client-delete"] = "Удалить клиента"
     pos = 1
     while True:
-        pos = ui.choose("Дополнительно · " + card["name"], list(options.values()),
-                        ui.clean(card["description"]), "К карточке", default=pos)
+        options = {"describe": "Описание"}
+        if card["profiles"] or (not card.get("connections", {}).get("rows") and can_add_profile(card)):
+            options["profiles"] = f"{profile_title(card)} · {len(card['profiles'])}"
+        options["history"] = "История изменений"
+        if card["missing"]:
+            options["forget"] = "Отвязать отсутствующие профили"
+        else:
+            options["merge"] = "Объединить"
+            if sum(not r.get("device") for r in card["profiles"]) > 1:
+                options["detach"] = "Отделить профиль"
+        if not card.get("deleting"):
+            options["client-delete"] = "Удалить клиента"
+        pos = ui.choose("Управление клиентом · " + card["name"], list(options.values()),
+                        exit_text="К карточке", default=pos)
         if not pos:
             return ""
         op = list(options)[pos-1]
+        if op == "profiles":
+            result = profiles(root, card["id"], back="К управлению клиентом")
+            if result:
+                # The last profile was removed together with the card.
+                return None
+            card = hub.request(root, "show", card["id"])
+            continue
+        if op == "history":
+            audit_menu(root, card)
+            continue
         if op == "client-delete":
             if delete_client(root, card):
                 return None
             continue
-        if op in ("publish", "hide"):
-            lines = [ui.clean(card["description"]),
-                     "Описание увидят на общей странице и отдельных страницах VLESS этой карточки."
-                     if op == "publish" else "Описание останется видно только администраторам."]
-            if apply(root, card, op, "", options[op], lines):
-                return "Изменения сохранены."
-            continue
         if op == "describe":
-            value = input("  Описание · минус для удаления, Enter для отмены › ").strip()
-            if not value:
-                continue
-            result = ui.edit(root, card, "describe", "" if value == "-" else value)
-        else:
-            result = grouping(root, card, op)
+            card = description_menu(root, card)
+            continue
+        result = grouping(root, card, op)
         if result:
             return result
+
+
+def telegram_binding(root, key):
+    import az_bot_clients as portal
+
+    def request(op, expected=""):
+        try:
+            return portal.console_binding(root, op, key, expected)
+        except PermissionError as exc:
+            raise ValueError("Проверьте ID, состояние карточки и права. Откройте Telegram заново.") from exc
+
+    while True:
+        info = request("status")
+        if not info["enabled"]:
+            raise ValueError("Включите «Клиентское меню» в компонентах.")
+        name, revision = info["name"], info["revision"]
+        uid = info.get("uid")
+        actions = {}
+        if uid:
+            active = info["follows_card"] or info["legacy_access"]
+            status = "по карточке" if info["follows_card"] else "прежняя" if active else "выключена"
+            hint = f"Telegram ID · {uid}\nВыдача в /my · {status}"
+            if not info["follows_card"] and info["can_follow"]:
+                actions["follow"] = "Доступ по карточке"
+            if active:
+                actions["unfollow"] = "Закрыть выдачу в /my"
+            actions["unlink"] = "Отвязать аккаунт Telegram"
+        elif info.get("expires"):
+            raise ValueError("Есть действующее приглашение. Завершите или отмените его в боте.")
+        elif not info["complete"]:
+            raise ValueError("Проверьте отсутствующие профили перед привязкой.")
+        else:
+            actions["id-bind"] = "Привязать по ID"
+            hint = "Аккаунт не привязан. Если ID неизвестен, отправьте приглашение через бота."
+        pos = ui.choose("Личный кабинет Telegram · " + name, list(actions.values()), hint, "К выдаче")
+        if not pos:
+            return
+        op = list(actions)[pos - 1]
+        lines = [f"Telegram ID · {uid}"]
+        if op == "id-bind":
+            value = input("  Telegram ID клиента · Enter для отмены › ").strip()
+            if not value:
+                continue
+            if not re.fullmatch("[1-9][0-9]{0,15}", value) or int(value) >= 2**52:
+                raise ValueError("Введите числовой Telegram ID человека.")
+            plan = request("id-plan", revision + ":" + value)
+            revision = plan["ticket"]
+            lines = [f"Telegram ID · {plan['uid']}", "Сверьте ID с клиентом.",
+                     "В /my будут видны карточка, расход, заявки и поддержка.",
+                     "Страница, файлы и прокси останутся закрыты до выдачи доступа."]
+        elif op == "follow":
+            lines.extend([*info["access_summary"], "Дальнейшие изменения карточки будут действовать и в /my."])
+        else:
+            if op == "unlink":
+                lines.append("Аккаунт потеряет доступ к этой карточке и истории обращений в /my.")
+            lines.append("Ранее полученные файлы и ссылки останутся действительными.")
+        if ui.approve(actions[op] + " · " + name, lines):
+            request(op, revision)
+
+
+def telegram_enabled(root):
+    from az_console_components import portal_installed
+    if not portal_installed(root):
+        return False
+    try:
+        from az_bot_clients import console_enabled
+        return console_enabled(root)
+    except (*ui.ERRORS, ImportError):
+        return False
+
+
+def visible_delivery(root, card):
+    import az_console_delivery as delivery
+    key = card["id"]
+    while True:
+        page = hub.request(root, "options", key, "preview") if card.get("shared") else {}
+        lines = ["Страница подключения"]
+        if not page.get("shared"):
+            lines.append("Страница не создана.")
+        elif page.get("proxy_unavailable"):
+            lines.append(delivery.PROXY_UNAVAILABLE)
+        else:
+            lines.append(delivery.page_summary(page))
+        lines.extend(["", "Личный кабинет · /my"])
+        info = {}
+        if telegram_enabled(root):
+            from az_bot_clients import console_binding
+            info = console_binding(root, "status", key, "preview")
+        lines.extend([ui.clean(s) for s in info["visible"]] if info.get("enabled") else ["Клиентское меню выключено."])
+        choices = ["Обновить"]
+        if (page.get("card_page") and page.get("needs_sync") and page.get("card_ready")
+                and not page.get("proxy_unavailable") and page.get("shared")):
+            choices.append("Сравнить с карточкой")
+        pos = ui.choose("Что увидит клиент · " + card["name"], choices, "\n".join(lines), "К выдаче")
+        if not pos:
+            return ""
+        if pos == 2:
+            fresh(root, card)
+            result = delivery.publish_card(root, card, page, "sync")
+            if result:
+                return result
+        card = hub.request(root, "show", key)
 
 
 def issue(root, card):
@@ -685,21 +721,24 @@ def issue(root, card):
     while True:
         options = {}
         if card.get("shared") or delivery.enabled(root):
-            options["page"] = "Страница подключения"
+            options["page"] = "Ссылка и QR-код" if card.get("shared") else "Создать страницу подключения"
+        if telegram_enabled(root):
+            options["telegram"] = "Личный кабинет Telegram"
         if card["profiles"]:
-            options["files"] = "Конфиги и QR для администратора"
-        if not options:
-            return ""
-        hint = ["В боте привяжите аккаунт в разделе «Telegram». Страница и /my используют настройки карточки."]
-        if card.get("shared"):
-            hint.insert(0, "У клиента уже есть страница подключения.")
-        elif "page" not in options:
-            hint.insert(0, "Выдача страниц на сервере отключена.")
-        pos = ui.choose("Выдать доступ · " + card["name"], list(options.values()), "\n".join(hint), "К карточке")
+            options["files"] = "Скачать конфиги себе"
+        options["preview"] = "Что увидит клиент"
+        pos = ui.choose("Выдать доступ · " + card["name"], list(options.values()), exit_text="К карточке")
         if not pos:
             return ""
-        if list(options)[pos-1] == "page":
+        action = list(options)[pos-1]
+        if action == "page":
             saved = delivery.page(root, card, back="К выдаче")
+            if saved:
+                return saved
+        elif action == "telegram":
+            telegram_binding(root, card["id"])
+        elif action == "preview":
+            saved = visible_delivery(root, card)
             if saved:
                 return saved
         else:
@@ -707,48 +746,92 @@ def issue(root, card):
         card = hub.request(root, "show", card["id"])
 
 
+def limits(root, card):
+    previous = ""
+    while True:
+        limit = card.get("budget", {}).get("limit")
+        options = {"access": "Срок · " + ui.when(card.get("access", {}).get("until")),
+                   "budget": "Трафик · " + (volume(limit) if limit else "без лимита")}
+        rate = card.get("normal_speed") or card.get("speed")
+        if card.get("speed_unavailable"):
+            options["speed"] = "Скорость · недоступно"
+        elif rate:
+            options["speed"] = "Скорость · " + ui.speed_label(rate)
+        if "device_limit" in card and card.get("connections"):
+            options["device-limit"] = "Лимит устройств · " + str(card["device_limit"] or "без лимита")
+        pos = ui.choose("Срок и лимиты · " + card["name"], list(options.values()), exit_text="К карточке",
+                        default=list(options).index(previous)+1 if previous in options else 1)
+        if not pos:
+            return ""
+        previous = list(options)[pos-1]
+        if previous == "device-limit":
+            value = input("  Лимит от 0 до 999 · 0 без ограничений › ").strip()
+            if value:
+                result = apply(root, card, previous, value, "Лимит устройств")
+                if result:
+                    return result_note(result)
+        else:
+            note = ui.policy(root, card, previous)
+            if note:
+                return note
+        card = hub.request(root, "show", card["id"])
+
+
+def card_actions(root, card):
+    if card.get("delete_pending"):
+        return {"client-delete": "Продолжить удаление"}
+    options = {}
+    if card["profiles"] or card.get("shared") or telegram_enabled(root):
+        options["issue"] = "Выдать доступ"
+    if card.get("connections", {}).get("rows"):
+        options["connections"] = "Подключения"
+    else:
+        import az_console_delivery as delivery
+        import az_mt_users as mt
+        if card.get("mode_access") and "connections" not in card:
+            options["modes"] = "Режимы доступа"
+        if card["profiles"] and (card.get("router_capable") or any(delivery.configurable(row) for row in card["profiles"])):
+            options["apps"] = "Приложения и файлы"
+        if mt.available(root):
+            options["mtproxyl"] = "Прокси Telegram"
+    options["devices"] = f"Устройства · {len(card['devices'])}"
+    options.update(limits="Срок и лимиты", stats="Статистика")
+    if card.get("access", {}).get("paused"):
+        options["resume"] = "Снять паузу"
+    else:
+        options["pause"] = "Приостановить доступ"
+    options.update(more="Управление клиентом", refresh="Обновить")
+    return options
+
+
 def show(root, key):
-    import az_console_delivery as delivery
-    import az_mt_users as mt
     note, previous = "", ""
     while True:
         card = hub.request(root, "show", key)
-        options = {}
-        if card.get("connections", {}).get("rows"):
-            options["connections"] = "Подключения"
-        if card.get("router_capable") or any(delivery.configurable(row) for row in card["profiles"]):
-            options["apps"] = "Приложения"
-        if card["profiles"] or card.get("shared"):
-            options["issue"] = "Выдать доступ"
-        options.update(profiles=f"{profile_title(card)} · {len(card['profiles'])}",
-                       devices=f"Устройства · {len(card['devices'])}")
-        if "connections" not in card and card.get("mode_access"):
-            options["modes"] = "Режимы доступа"
-        options.update(access="Доступ и срок", stats="Статистика", budget="Общая квота")
-        if card.get("speed") or card.get("speed_unavailable"):
-            options["speed"] = "Скорость"
-        if mt.available(root):
-            options["mtproxyl"] = "MTProxyL"
-        options.update(more="Дополнительно", refresh="Обновить")
-        if card.get("delete_pending"):
-            options = {"client-delete": "Продолжить удаление"}
-        hint = overview(card, ui.recent_activity(root, card))
-        pos = ui.choose(card["name"], list(options.values()), hint + ("\n" + note if note else ""),
-                        "К списку", default=list(options).index(previous)+1 if previous in options else 1)
+        options = card_actions(root, card)
+
+        def details(current, note=note):
+            status = overview(current, ui.recent_activity(root, current))
+            return status + ("\n" + note if note else "")
+
+        pos = ui.choose(card["name"], list(options.values()), details(card), "К списку",
+                        default=list(options).index(previous)+1 if previous in options else 1,
+                        refresh_hint=lambda card=card: details(fresh(root, card)))
         if not pos:
             return
         previous = op = list(options)[pos-1]
         note = ""
         try:
-            if op in ("access", "budget", "speed"):
-                note = ui.policy(root, card, op)
+            if op in ("pause", "resume"):
+                note = ui.edit(root, card, "access", op)
+            elif op == "limits":
+                note = limits(root, card)
             elif op == "connections":
                 import az_console_connections
-                deleted = az_console_connections.edit(root, card)
-                if deleted:
-                    return deleted
+                az_console_connections.edit(root, card)
             elif op == "apps":
-                note = delivery.applications(root, card)
+                import az_console_delivery
+                note = az_console_delivery.applications(root, card)
             elif op == "issue":
                 note = issue(root, card)
             elif op == "mtproxyl":
@@ -760,10 +843,8 @@ def show(root, key):
             elif op == "client-delete":
                 if delete_client(root, card):
                     return "Клиент удалён · " + ui.clean(card["name"])
-            elif op in ("profiles", "stats"):
-                deleted = profiles(root, key, op == "stats")
-                if deleted:
-                    return deleted
+            elif op == "stats":
+                profiles(root, key, stats=True)
             elif op == "devices":
                 devices(root, key)
             elif op == "modes":

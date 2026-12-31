@@ -1,5 +1,6 @@
 """Per-protocol permissions shared by the registry, delivery and network enforcement."""
 import re
+from collections.abc import Iterable
 from typing import Any
 
 Record = dict[str, Any]
@@ -29,6 +30,12 @@ def overrides(record: Record) -> Rules:
     return record.get("connection_rules", {}) if "profiles" in record else record.get("connections", {})
 
 
+def first_vless(group: Record, previous: Iterable[Record]) -> None:
+    """Only the first VLESS credential sets the card-wide default, including device keys."""
+    if not any(origin(row) == "vless" for row in previous):
+        group.setdefault("connections", {}).setdefault("vless", {}).setdefault("vpn", False)
+
+
 def disabled_modes(record: Record, row: Record | str) -> list[str]:
     rule = record.get("access") or {}
     default = rule.get("disabled_modes", ())
@@ -56,6 +63,25 @@ def profile_modes(row: Record) -> tuple[str, ...]:
     if tunnel in ("antizapret", "vpn"):
         return ("az" if tunnel == "antizapret" else "vpn",)
     raise ValueError("Нет обработчика режимов для " + protocol)
+
+
+def app_scope(card: Record, row: Record) -> str:
+    """A WG row is one tunnel. A single VLESS policy covers both modes."""
+    modes = profile_modes(row)
+    blocked = disabled_modes(card, row)
+    available = [mode for mode in modes if mode not in blocked]
+    if not available:
+        return "off"
+    return available[0] if len(available) < len(modes) else ""
+
+
+def router_scope(card: Record) -> str:
+    """An archived certificate cannot keep the router editor available."""
+    capable = [row for row in card["profiles"] if origin(row) in ("wg", "awg2", "awg3", "awg31", "openvpn")
+               and row.get("certificate_record", "V") == "V"]
+    if not capable:
+        return ""
+    return "on" if any(app_scope(card, row) != "off" for row in capable) else "off"
 
 
 def connection_matrix(card: Record) -> Record:

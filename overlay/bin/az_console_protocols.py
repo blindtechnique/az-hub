@@ -194,13 +194,22 @@ def openvpn(root):
         if not pos:
             return
         title, script, unit, options = available[pos-1]
+        if unit == "az-dco":
+            import az_calls_linux
+            if az_calls_linux.dco_managed(root):
+                note = "DCO используется для звонков WhatsApp. Сначала проверьте компонент звонков."
+                continue
         value = select(title, options)
         if value and ui.approve(title, [options[value], "Запустится штатный скрипт AntiZapret.",
                                         "Возможен короткий перерыв соединений OpenVPN."]):
             cmd = (["/usr/bin/python3", "-IB", str(Path(__file__).with_name("az_job_limits.py")),
                     "--openvpn-patch", value] if unit == "az-patch-openvpn"
                    else ["/bin/bash", str(base/script), value])
-            note = job(unit, cmd)
+            if unit == "az-dco":
+                with az_calls_linux.manual_dco(root) as allowed:
+                    note = job(unit, cmd) if allowed else "Проверьте «Звонки WhatsApp» и другие операции с компонентами."
+            else:
+                note = job(unit, cmd)
 
 
 LISTS = {"include-hosts":"Домены через туннель", "exclude-hosts":"Домены мимо туннеля",

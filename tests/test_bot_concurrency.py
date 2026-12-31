@@ -29,7 +29,7 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def callback(uid, action):
         return SimpleNamespace(data=action, from_user=SimpleNamespace(id=uid), answer=AsyncMock(),
-                               message=SimpleNamespace(chat=SimpleNamespace(id=uid, type="private")))
+                               message=SimpleNamespace(chat=SimpleNamespace(id=uid, type="private"), message_id=1))
 
     async def test_update_io_does_not_block_clients(self):
         loop = asyncio.get_running_loop()
@@ -55,8 +55,9 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                     if action == "upd:check":
                         tasks.append(asyncio.create_task(bot.on_cb(self.callback(43, action), AsyncMock())))
                         await asyncio.sleep(0)
-                    await bot.hub_menu(44, AsyncMock(), "page:")
-                    self.assertEqual(display.await_args.args[0], 44)
+                    visitor = self.callback(44, "hub:page:")
+                    await bot.hub_menu(visitor, AsyncMock(), "page:")
+                    self.assertIs(display.await_args.args[0], visitor)
                     self.assertFalse(any(task.done() for task in tasks))
                 finally:
                     release.set()
@@ -387,8 +388,9 @@ class ConcurrentAdmins(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(message=None), AsyncMock(), {"name":"demo", "temporary":False}))
             try:
                 await asyncio.wait_for(started.wait(), 2)
-                await bot.hub_menu(43, AsyncMock(), "page:")
-                self.assertEqual(display.await_args.args[0], 43)
+                visitor = self.callback(43, "hub:page:")
+                await bot.hub_menu(visitor, AsyncMock(), "page:")
+                self.assertIs(display.await_args.args[0], visitor)
                 self.assertFalse(create.done())
             finally:
                 release.set()

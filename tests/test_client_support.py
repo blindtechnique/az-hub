@@ -99,6 +99,12 @@ class Support(unittest.TestCase):
             self.assertTrue(audit)
             self.assertNotIn("Confidential", str(audit))
             self.assertNotIn("Private", str(audit))
+        import az_audit
+        history = az_audit.export(self.root, self.portal.a, "1")["csv"]
+        self.assertIn("Ответ на обращение", history)
+        for private in (ticket, "Confidential", "Private", "second", self.handle):
+            self.assertNotIn(private, history)
+        self.assertNotIn("Ответ на обращение", az_audit.export(self.root, self.portal.b, "1")["csv"])
 
     def race(self, *ops):
         barrier = threading.Barrier(len(ops))

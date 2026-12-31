@@ -22,8 +22,8 @@ TIMERS = ("awg-stats.timer", "awg-expire.timer")
 def targets(dest, *, transferred=None):
     # Include destinations that do not exist yet, so a failed first upgrade
     # also removes newly deployed files. Leave unrelated /opt contents alone.
-    names = {"bot/awg_bot.py", "bot/client_card.py", "bot/client_connections.py", "bot/mt_card.py", "bot/client_portal.py", "bot/client_requests.py", "bot/client_support.py", "bot/request_review.py", "bot/client_downloads.py", "bot/client_hwid.py", "bot/client_creation.py", "bot/client_templates.py", "bot/client_list.py", "bot/client_limits.py",
-             "bot/profile_files.py", "bot/profile_status.py", "bot/client_routes.py", "bot/message_format.py", "bot/bot_info.py", "bot/profile_actions.py", "bot/legacy_clients.py", "bot/client_groups.py", "bot/registry_reader.py", "bot/client_sharing.py", "bot/page_appearance.py", "bot/antizapret_settings.py", "bot/protocol_settings.py", "bot/awg_settings.py", "bot/vless_settings.py", "bot/vless_clients.py", "bot/bot_updates.py", "bot/hub_update.py", "bot/update_install.py", "bot/update_recovery.py", "bot/vless_delivery.py", "bot/archive_core.py", "bot/archive_bridge.py", "bot/dialog_storage.py", "bot/backup_restore.py", "bot/bot_schedule.py", "bot/bot_notifications.py", "bot/notify_sources.py", "bot/telegram_store.py", "bot/bot_admins.py", "components.pyz", "bot/bot_components.py", "bot/bot_doctor.py", "bot/bot_jobs.py", "bot/bot_keyboard.py", "bot/quick_keyboard.py", "bot/client_devices.py", "bot.env", "install-state.env", "expiry.tsv"}
+    names = {"bot/awg_bot.py", "bot/client_card.py", "bot/client_connections.py", "bot/mt_card.py", "bot/client_portal.py", "bot/client_requests.py", "bot/client_support.py", "bot/request_review.py", "bot/client_downloads.py", "bot/client_guide.py", "bot/client_hwid.py", "bot/client_creation.py", "bot/client_templates.py", "bot/client_list.py", "bot/client_limits.py",
+             "bot/profile_files.py", "bot/profile_status.py", "bot/client_routes.py", "bot/client_confirm.py", "bot/client_workflow.py", "bot/bot_workers.py", "bot/message_format.py", "bot/bot_info.py", "bot/profile_actions.py", "bot/legacy_clients.py", "bot/client_groups.py", "bot/registry_reader.py", "bot/client_sharing.py", "bot/page_appearance.py", "bot/antizapret_settings.py", "bot/protocol_settings.py", "bot/awg_settings.py", "bot/vless_settings.py", "bot/vless_clients.py", "bot/bot_updates.py", "bot/hub_update.py", "bot/update_install.py", "bot/update_recovery.py", "bot/vless_delivery.py", "bot/archive_core.py", "bot/archive_bridge.py", "bot/dialog_storage.py", "bot/backup_restore.py", "bot/bot_schedule.py", "bot/bot_notifications.py", "bot/notify_sources.py", "bot/telegram_store.py", "bot/telegram_transport.py", "bot/telegram_gateway.py", "bot/bot_admins.py", "components.pyz", "bot/bot_components.py", "bot/bot_doctor.py", "bot/doctor_guided.py", "bot/bot_jobs.py", "bot/bot_keyboard.py", "bot/quick_keyboard.py", "bot/client_devices.py", "bot.env", "install-state.env", "expiry.tsv"}
     names.update((".layer-branch", ".layer-rev") if AZ else (".branch", ".rev", ".url", "install.sh"))
     for directory in (BIN, BIN.parent / "obfuscation"):
         names.update(p.name for p in directory.iterdir() if p.suffix in (".py", ".sh"))
@@ -48,7 +48,8 @@ def targets(dest, *, transferred=None):
         paths.update(hooks(SYSTEM.parent.parent))
         paths.update(code_dropins(SYSTEM))
         units.update(UNITS)
-        units.update(("az-hub-access.timer", "az-hub-access.service", "az-hub-access.boot.service"))
+        units.update(("az-hub-access.timer", "az-hub-access.quota.timer",
+                      "az-hub-access.service", "az-hub-access.boot.service"))
         if not os.path.lexists(LOCAL / "az-hub") or (LOCAL / "az-hub").is_symlink():
             paths.add(LOCAL / "az-hub")
         units.update(("awg-reintegrate.service", "awg-quick@.service.d/override.conf",

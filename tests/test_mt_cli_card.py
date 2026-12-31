@@ -40,24 +40,37 @@ class ProxyCard(unittest.TestCase):
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.backend = self.enterContext(patch.object(mt, "console", autospec=True))
 
-    def test_only_adopted_component_visible_and_back_to_same_card(self):
-        with patch.object(mt, "available", return_value=False) as installed, \
-                patch.object(ui, "choose", return_value=0) as choose:
-            ui.card_menu(self.root, self.key)
-            self.assertNotIn("MTProxyL", choose.call_args.args[1])
+    def test_only_adopted_component_visible_and_back_via_connections(self):
+        def navigate(*path):
+            steps = iter(path)
+            def choose(title, rows, hint, back, **kwargs):
+                previous, pos = next(steps)
+                self.assertEqual(back, previous)
+                if title == self.card["name"]:
+                    self.assertNotIn("Прокси Telegram", rows)
+                    self.assertNotIn("MTProxyL", rows)
+                if title.startswith("Подключения"):
+                    self.assertEqual("Прокси Telegram" in rows, installed.return_value)
+                return rows.index(pos) + 1 if pos else 0
+            with patch.object(ui, "choose", side_effect=choose) as spy:
+                ui.card_menu(self.root, self.key)
+                self.assertEqual(spy.call_count, len(path))
+                return spy.call_args_list
+
+        with patch.object(mt, "available", return_value=False) as installed:
+            navigate(("К списку", "Подключения"), ("К карточке", ""), ("К списку", ""))
             self.backend.assert_not_called()
             installed.return_value = True
-            ui.card_menu(self.root, self.key)
-            index = choose.call_args.args[1].index("MTProxyL") + 1
-            choose.side_effect = [index, 1, 0, 0]
             self.backend.return_value = view()
-            ui.card_menu(self.root, self.key)
+            calls = navigate(("К списку", "Подключения"), ("К карточке", "Прокси Telegram"),
+                             ("К подключениям", "Обновить"), ("К подключениям", ""),
+                             ("К карточке", ""), ("К списку", ""))
         self.assertEqual(self.backend.call_args_list, [call(self.root, self.key, "view", "", "")] * 2)
-        for args in choose.call_args_list[-3:-1]:
+        for args in calls[2:4]:
             self.assertEqual(args.args[1], ["Обновить"])
-            self.assertEqual(args.args[3], "К карточке")
-        self.assertEqual(choose.call_args.args[0], self.card["name"])
-        self.assertEqual(choose.call_args.kwargs["default"], index)
+        for args, label in ((calls[-2], "Прокси Telegram"), (calls[-1], "Подключения")):
+            self.assertEqual(args.kwargs["default"], args.args[1].index(label) + 1)
+        self.assertEqual(calls[-1].args[0], self.card["name"])
 
     def test_select_unbound_account_by_id_and_confirm_once(self):
         choices = [dict(id="f"*16, name="first"), dict(id=BINDING, name="second")]

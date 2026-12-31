@@ -11,6 +11,33 @@ import profile_status
 from bot_keyboard import back, kb
 
 
+async def section(c, action, *, stats, manager, show, backup):
+    uid = c.from_user.id
+    full = manager(uid)
+    if action == "menu:settings":
+        text = "⚙️ <b>Настройки</b>"
+        rows = [[("🔔 Уведомления", "notify:menu")]]
+        if full:
+            rows.insert(0, [("👤 Администраторы и права", "admins:list")])
+    elif action == "menu:reports":
+        text = await bot_jobs.shared_read(asyncio.to_thread, stats, "server")
+        rows = [[("🔄 Обновить", action)]]
+        if full:
+            rows.append([("📊 Отчёты за период и расписание", "schedule:report")])
+    else:
+        text = "🖥 <b>Обслуживание</b>"
+        rows = [[("ℹ️ Информация о сервере", "info:server")]]
+        if full:
+            rows.append([("🔄 Обновления", "upd:menu")])
+        if backup:
+            rows.append([("💾 Резервные копии", "archive:save")])
+            if full:
+                rows.append([("♻️ Восстановить из копии", "archive:restore")])
+        if full and registry_reader.isolated():
+            rows.append([("📋 Журнал действий", "admins:history:0")])
+    return await show(c, text, kb(rows + [back()]))
+
+
 async def server(c, *, stats, versions, manager, show, stats_py, geo=None):
     body, installed = await asyncio.gather(
         bot_jobs.shared_read(asyncio.to_thread, stats, "server"),
@@ -18,7 +45,6 @@ async def server(c, *, stats, versions, manager, show, stats_py, geo=None):
     )
     rows = [[("🔄 Обновить", "info:server")]]
     if manager(c.message.chat.id):
-        rows.append([("👤 Администраторы", "admins:list")])
         if geo is None:
             geo = Path(stats_py).with_name("az_geo.py").is_file()
         if geo:
@@ -27,7 +53,7 @@ async def server(c, *, stats, versions, manager, show, stats_py, geo=None):
     for row in installed.splitlines():
         name, sep, version = row.partition(" · ")
         lines.append(f"<b>{html.escape(name)}</b>{sep}<i>{html.escape(version)}</i>")
-    return await show(c, "\n".join(lines), kb(rows + [back()]), stamp=True)
+    return await show(c, "\n".join(lines), kb(rows + [back("menu:service")]), stamp=True)
 
 
 async def geo_request(uid, op, token=""):

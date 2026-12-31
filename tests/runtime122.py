@@ -43,7 +43,7 @@ def main():
         old = Path(sp.check_output(cmd, env=env, text=True).strip())
         assert old.is_file()
         assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
-        for script in ("test_dialog_storage.py", "reader_dispatch.py", "portal_dispatch.py", "support_dispatch.py",
+        for script in ("test_telegram_transport.py", "test_dialog_storage.py", "reader_dispatch.py", "portal_dispatch.py", "support_dispatch.py",
                        "keyboard_dispatch.py"):
             sp.run([old, "-IB", ROOT / "tests" / script], check=True)
         if sys.argv[1:] == ["--coverage"]:

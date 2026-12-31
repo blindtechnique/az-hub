@@ -71,9 +71,20 @@ def restore_report(current: Config | None, restored: Config) -> Config:
 
 def review_restore(current: Config | None, restored: Config, args: Namespace) -> Config:
     report = restore_report(current, restored)
-    if report["grant_or_restore"] or report["server_changes"]:
-        report["warning"] = ("Архив может вернуть доступ по отозванным ссылкам, UUID или ключам REALITY. "
-                             "Проверьте список клиентов и изменения сервера. "
+    if current:
+        # A restrictive old policy can also discard a newly issued credential.
+        # Compare paused users and device/app permissions, ignoring usage cursors.
+        changed = sorted(name for name, old in current["users"].items()
+                         if name in restored["users"] and access_policy(old) != access_policy(restored["users"][name]))
+        if changed:
+            report["changed_clients"] = changed
+        if any(current.get(key) != restored.get(key) for key in
+               ("host", "base", "subscription_key", "port", "xhttp_port", "tls_port", "sid", "sni",
+                "old_ids", "next_ids", "old_sni", "old_ports")):
+            report["server_changes"].append("адреса или ключи подключения")
+    if any(report.values()):
+        report["warning"] = ("Архив может отменить текущие права или вернуть доступ по отозванным ссылкам, "
+                             "UUID или ключам REALITY. Проверьте список клиентов и изменения сервера. "
                              "Для подтверждения добавьте --accept-clients.")
     print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
     p.require("warning" not in report or args.plan or args.accept_clients,

@@ -124,8 +124,8 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
         before = self.path.read_bytes()
         card = hub.request(self.root, "show", self.key)
         victim = next(p["ref"] for p in card["profiles"] if p["service"] == "vless")
-        steps = iter(["alex", "Профили и файлы", "VLESS", "Удалить профиль", None,
-                      "VLESS", "Удалить профиль", "Подтвердить", None, None, None])
+        steps = iter(["alex", "Управление клиентом", "Профили и ключи", "VLESS", "Удалить профиль", None,
+                      "VLESS", "Удалить профиль", "Подтвердить", None, None, None, None])
         def choose(title, options, hint="", *args, **kw):
             pick = next(steps)
             if title == "Удалить профиль":
@@ -134,7 +134,7 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(self.alias, hint)
                 self.assertEqual(kw["default"], 0)
                 self.assertEqual(self.path.read_bytes(), before)
-            if self.calls and title.startswith("Профили и файлы"):
+            if self.calls and title.startswith("Профили и ключи"):
                 self.assertIn("Профиль удалён", hint)
                 self.assertNotIn("VLESS", " ".join(options))
             return next(i for i, x in enumerate(options, 1) if pick in x) if pick else 0
@@ -170,7 +170,7 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cards.delete_profile(self.root, neighbor, neighbor["profiles"][0]), (False, ""))
         self.assertEqual(hub.load(self.path)[self.other], self.neighbor)
 
-    def test_last_profile_opened_from_matrix_returns_to_list(self):
+    def test_last_profile_opened_after_matrix_returns_to_list(self):
         for path in (self.awg, self.index, *self.stock):
             path.write_text("")
         groups = hub.load(self.path)
@@ -178,10 +178,14 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
         groups[self.key]["refs"] = [victim]
         groups[self.key].pop("devices")
         hub.save(self.path, groups)
-        steps = iter(["alex", "Подключения", "Профили и файлы", "VLESS", "Удалить профиль",
+        steps = iter(["alex", "Подключения", "back", "Управление клиентом", "Профили и ключи", "VLESS", "Удалить профиль",
                       "Подтвердить", None])
         def choose(title, options, hint="", *args, **kw):
             pick = next(steps)
+            if pick == "back":
+                self.assertIn("Подключения", title)
+                self.assertNotIn("Профили и ключи", options)
+                return 0
             if not pick:
                 self.assertIn("Клиенты", title)
                 self.assertIn("Клиент удалён · alex", hint)
@@ -227,7 +231,7 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
 
     def test_console_real_choices_cancel_then_confirm(self):
         before = self.path.read_bytes()
-        choices = iter(["alex", "Дополнительно", "Удалить клиента", None, "Удалить клиента", "Подтвердить", None])
+        choices = iter(["alex", "Управление клиентом", "Удалить клиента", None, "Удалить клиента", "Подтвердить", None])
         def select(title, options, hint="", *args, **kwargs):
             if title == "Удаление клиента":
                 self.check_preview(hint)
@@ -300,14 +304,14 @@ class Deletion(unittest.IsolatedAsyncioTestCase):
         click, button, show = self.bot_menu()
         await click("clients:menu")
         await click(button("alex"))
-        await click(button("Дополнительно"))
+        await click(button("Управление клиентом"))
         text = await click(button("Удалить клиента"))
         self.check_preview(text)
         self.assertIn("&lt;A&gt;", text)
         stale = button("Удалить в течение")
         await click(button("Назад"))
         self.assertFalse(self.calls)
-        await click(button("Дополнительно"))
+        self.assertIn("hub:edit:", button("Описание"))
         await click(button("Удалить клиента"))
         confirm = button("Удалить в течение")
         self.assertIn("устарело", await click(stale))

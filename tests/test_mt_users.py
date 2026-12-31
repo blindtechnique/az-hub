@@ -599,8 +599,9 @@ class Users(unittest.TestCase):
             self.assertEqual(policy.sync(self.root), [])
             self.set_rule(budget=dict(quota, throttle=1))
             self.assertEqual(policy.sync(self.root, allow_resume=False), [])
+            self.assertEqual(policy.sync(self.root, skip_resume=frozenset({self.key})), [])
             self.assertEqual(self.files(), stopped)
-            self.assertEqual(policy.sync(self.root), [])
+            self.assertEqual(policy.sync(self.root, skip_resume=frozenset({"other"})), [])
             self.assertEqual(self.cli("link", binding), link)
             self.assertEqual(self.files()[:2], before[:2])
         self.apply("disable", binding)
@@ -710,7 +711,7 @@ class Users(unittest.TestCase):
         with patch.object(az_access, "sync", return_value={"errors": []}), patch.object(Path, "is_file", return_value=True), \
                 patch.object(policy, "sync", return_value=[store.ACTIVE]) as sync:
             result = az_access.scheduled_sync(Path("/"), lambda _: [])
-            sync.assert_called_once_with(Path("/"), allow_resume=True)
+            sync.assert_called_once_with(Path("/"), allow_resume=True, skip_resume=frozenset())
             self.assertEqual(result, {"errors": [], "mt_warnings": [store.ACTIVE]})
 
     def test_follow_merging_away_a_card_requires_release_including_after_preview(self):

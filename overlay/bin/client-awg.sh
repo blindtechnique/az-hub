@@ -29,6 +29,13 @@ if [ -f "${CLIENT_DIR%/*}/.state-v1" ]; then
     EXPIRY_FILE=/var/lib/az-hub/state/expiry.tsv
 fi
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
+if [ "$SELF_DIR" = /opt/az-awg-only ]; then
+    AWG_DIR=/etc/az-awg-only
+    STATE_ENV="$AWG_DIR/obfuscation.env"
+    CLIENT_DIR=/var/lib/az-awg-only/clients
+    EXPIRY_FILE=/var/lib/az-awg-only/expiry.tsv
+    [ -s "$AWG_DIR/services.env" ] || exit 1
+fi
 EXPORT="${SELF_DIR}/awg-export.py"
 [ -f "$EXPORT" ] || EXPORT="${SELF_DIR}/../bin/awg-export.py"
 
@@ -103,6 +110,9 @@ resolve_service() {
     # LAYER=2 — kernel-модуль (обычные сервисы), LAYER=3 — userspace-датапас.
     # От него зависят и профиль обфускации, и MTU, и способ перезагрузки peers.
     LAYER=2; PROFILE_SUFFIX=3
+    if [[ "$SELF_DIR" = /opt/az-awg-only && "$LAYER2" != 1 && ( "$svc" = antizapret || "$svc" = vpn ) ]]; then
+        die "AWG 2.0 не установлен"
+    fi
     case "$svc" in
         antizapret)
             IFACE="${AZ_IFACE:-antizapret}"; SUBNET="${AZ_SUBNET:-10.29.8}"
@@ -430,7 +440,7 @@ del_client() {
         # own confirmation and must never manufacture an expiry receipt.
         local ref
         ref="$(device_ref "$svc" "$cpub")" || return 1
-        python3 "$STATE_TOOL" expired "$EXPIRY_FILE" "$name" "$svc" "$3" "$ref" || return 1
+        python3 "$STATE_TOOL" expired "$EXPIRY_FILE" "$name" "$svc" "$3" "$ref" || return "$?"
     fi
     python3 "$STATE_TOOL" expiry "$EXPIRY_FILE" "$name" "$svc" "" || return 1
     python3 "$STATE_TOOL" remove-exports "$base" || return 1
@@ -567,7 +577,7 @@ PY
 # ── проверка и удаление просроченных временных клиентов ──────────────────────
 expire_check() {
     [ -f "$EXPIRY_FILE" ] || return 0
-    local now name svc when rc=0
+    local now name svc when status rc=0
     now="$(date +%s)"
     # del_client атомарно заменяет таблицу только после отзыва.
     while IFS=$'\t' read -r name svc when || [ -n "$name" ]; do
@@ -576,10 +586,33 @@ expire_check() {
             err "Повреждён срок клиента $name"
             rc=1
         elif [ "$now" -ge "$when" ]; then
-            ( del_client "$name" "$svc" "$when" ) </dev/null || rc=1
+            ( del_client "$name" "$svc" "$when" ) </dev/null || {
+                status=$?
+                if [[ $status == 75 && "$rc" != 1 ]]; then rc=75; else rc=1; fi
+            }
         fi
     done < "$EXPIRY_FILE"
     return "$rc"
+}
+
+check_update_pending() {
+    if [[ -f /var/lib/az-awg2-update/pending.json && ${AWG_RECOVERY_OWNER:-} != az-awg2 ]]; then
+        die "Сначала завершите откат обновления AWG (az-awg2-update --recover)"
+    fi
+}
+
+expire_with_retry() {
+    local rc
+    expire_check && return 0
+    rc=$?
+    [[ $rc == 75 ]] || return "$rc"
+    # A registry writer may itself be waiting for AWG. Drop our lock first.
+    # Retry once from the current ledger, never from a cached list of keys.
+    lock_drop
+    sleep 1
+    lock_try "повторная проверка сроков" || return 1
+    check_update_pending
+    expire_check || { err "Не удалось завершить проверку сроков AWG"; return 1; }
 }
 
 device_expected=""
@@ -611,9 +644,7 @@ esac
 # A watchdog may be about to restore the previous roster after a crash.
 case "${1:-}" in
     add|activate|repair-exports|sync-dns|del|regen-all|expire-check)
-        if [[ -f /var/lib/az-awg2-update/pending.json && ${AWG_RECOVERY_OWNER:-} != az-awg2 ]]; then
-            die "Сначала завершите откат обновления AWG (az-awg2-update --recover)"
-        fi ;;
+        check_update_pending ;;
 esac
 
 case "${1:-}" in
@@ -661,7 +692,7 @@ case "${1:-}" in
     list)  list_clients "${2:-antizapret}" ;;
     regen-all) regen_all "${2:-}" ;;
     endpoint-default) server_host ;;
-    expire-check) expire_check ;;
+    expire-check) expire_with_retry ;;
     # Справка — это ШАПКА файла, а не все его комментарии: ниже по файлу
     # идут заметки для читателя кода, и владелец получал их вместо справки,
     # начиная с обрубленного шебанга.
