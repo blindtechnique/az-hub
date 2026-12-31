@@ -46,7 +46,8 @@ UPDATE_LABELS = {
     "unknown": "⚠️ Нет подтверждения успешного обновления. Проверьте журнал на сервере.",
 }
 FINAL_CODES = {"ok": 0, "aborted": 1, "rolled_back": 2, "recovery_failed": 3}
-STEPS = {"page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
+STEPS = {"speed": "⚠️ Ограничитель скорости OpenVPN не настроен. Проверьте az-hub --ovpn-speed status.",
+         "page_check": "Проверьте установку страницы подключения и запуск az-hub-page.socket.",
          "busy": "Другая операция с компонентами ещё выполняется.",
          "checkout": "Проверьте доступ к GitHub, канал и права администратора.",
          "backup": "Не удалось подготовить копию или изменились параметры установки.",
@@ -426,7 +427,8 @@ async def preview(c, d, branch, data, *, owner, standalone, unit_active, run, sh
             _plans[actor] = (apply, expiry, plan)
             return await show(c, f'Обновить AZ Hub из <b>{plan["target"]}</b> · <code>{display}</code>?\n\n'
                               "Сохраню оба архива и инструкцию на VPS. При ошибке запущу откат. "
-                              "Бот перезапустится, возможен краткий перерыв связи."
+                              "Бот перезапустится, возможен краткий перерыв связи. "
+                              "Экземпляры OpenVPN без обработчика скорости перезапустятся. Подключения к ним прервутся."
                               + approval_hint(plan.get("approval")),
                               kb([[("✅ Подтвердить обновление", apply)], back(origin)]))
         if remote is not None:

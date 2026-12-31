@@ -153,10 +153,24 @@ class Update(unittest.TestCase):
                 (su.DEST / "clients/old.conf").write_text("modified")
 
     def test_revocation_on_success(self):
-        self.cross_deadline(False)
+        with patch("az_ovpn_speed.after_update", return_value=True) as speed:
+            self.cross_deadline(False)
+            speed.assert_called_once_with(su.DEST)
 
     def test_revocation_on_rollback(self):
-        self.cross_deadline(True)
+        with patch("az_ovpn_speed.after_update") as speed:
+            self.cross_deadline(True)
+            speed.assert_not_called()
+
+    def test_speed_warning_is_reported_only_after_commit(self):
+        def activate(dest):
+            self.assertEqual(dest, su.DEST)
+            self.assertFalse((su.JOURNAL / "pending.json").exists())
+            return False
+        with patch("az_ovpn_speed.after_update", side_effect=activate):
+            su.main(ROOT)
+        result = json.loads((self.root / "result.json").read_text())
+        self.assertEqual((result["phase"], result["step"]), ("ok", "speed"))
 
     def cross_deadline(self, fail):
         # Timer is inactive. Only the update transaction can revoke this key.

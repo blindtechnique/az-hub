@@ -548,6 +548,13 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
             with self.assertRaises(ValueError):
                 tx.verify_plan(new)
 
+    def test_speed_warning_is_separate_from_update_failure(self):
+        def command(*cmd, env):
+            Path(env["AWG_UPDATE_RESULT"]).write_text(json.dumps({"phase": "ok", "step": "speed"}))
+        with patch.object(tx, "command", side_effect=command):
+            self.assertEqual(tx.management(ROOT, self.plan(), self.root), "speed")
+        self.assertIn("--ovpn-speed status", ui.update_text(dict(phase="ok", step="speed"), Mock()))
+
     def test_standalone(self):
         hub.AWG.unlink()
         self.branch.unlink()

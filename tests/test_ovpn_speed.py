@@ -21,7 +21,7 @@ class OpenVPNSpeed(unittest.TestCase):
         self.root = Path(tmp.name)
         self.dev = "vpn-udp"
         for module, name, value in [(speed,"DIRECTORY",self.root/"speed"), (ov,"SERVER",self.root),
-                                    (ov,"RUNTIME",self.root/"hooks"), (ov,"SYSTEM",self.root/"units")]:
+                                    (ov,"DISABLED",self.root/"disabled"), (ov,"RUNTIME",self.root/"hooks"), (ov,"SYSTEM",self.root/"units")]:
             p = patch.object(module, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -180,6 +180,29 @@ management /run/openvpn-server/vpn-udp.sock unix
             self.assertTrue(out.call_args_list[0].kwargs["flush"])
             ov.setup()
             ctl.assert_called_once()
+
+    def test_manual_opt_out_survives_upgrade_until_reenabled(self):
+        flag = self.root / "disabled"
+        with (patch.object(ov, "DISABLED", flag), patch.object(ov, "SETUP_LOCK", self.root/"lock"),
+              patch.object(ov.os, "geteuid", return_value=0), patch.object(ov, "configure") as config,
+              patch.object(ov, "program", return_value="openvpn") as program,
+              patch.object(ov, "process", return_value=(0, False)), patch.object(ov, "SOCKET"),
+              patch("builtins.print")):
+            ov.manual("disable")
+            ov.setup()
+            program.assert_not_called()
+            self.assertEqual(flag.read_text(), ov.OPT_OUT)
+            ov.manual("enable")
+            self.assertFalse(flag.exists())
+            ov.setup()
+            config.assert_called_with("enable", quiet=True)
+
+    def test_upgrade_uses_installed_worker_and_logs_setup_failure(self):
+        with patch.object(ov.subprocess, "run") as run, patch("builtins.print") as out:
+            run.return_value.returncode = 1
+            ov.after_update(ov.BASE)
+            run.assert_called_once_with(["/usr/bin/python3", "-IB", ov.BASE / "az_ovpn_speed.py", "--install"])
+            self.assertIn("--ovpn-speed status", out.call_args.args[0])
 
     def test_setup_checks_foreign_config_before_writing(self):
         with self.conf.open("a") as out:

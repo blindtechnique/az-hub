@@ -85,6 +85,8 @@ awg_layer() {
         report_stage speed
         if python3 -IB "$DEST/az_ovpn_speed.py" --install; then report_stage speed ok
         else report_stage speed warn; log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."; fi
+    else
+        upgrade_ovpn_speed
     fi
     report_stage save
     publish_choices
@@ -127,6 +129,11 @@ update_overlay_locked() (
     AWG_DEFER_REVISION=1 AWG_REPO_BRANCH="$REPO_BRANCH" bash "$REPO_DIR/patches/antizapret-awg-integration.sh" --update 9>&-
 )
 
+upgrade_ovpn_speed() {
+    python3 -IB "$DEST/az_ovpn_speed.py" --install ||
+        log "Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status."
+}
+
 update_layer() {
     base_installed || { log "AntiZapret не установлен — нечего обновлять"; exit 1; }
     if [ ! -f /etc/amnezia/amneziawg/services.env ]; then
@@ -144,6 +151,7 @@ update_layer() {
         fi
     fi
     log "Обновление кода без изменения профилей, портов и клиентов"
+    log "Экземпляры OpenVPN без обработчика скорости перезапустятся. Подключения к ним прервутся."
     # Commit the revision only once the final locked refresh has succeeded.
     update_overlay_locked || return 1
     setup_stats
@@ -155,6 +163,7 @@ update_layer() {
     fi
     echo
     [ "${AWG_VERIFY_UPDATE:-0}" = 1 ] && return 0
+    upgrade_ovpn_speed
     log "✅ Обновление завершено. Если меняли адрес, проверьте Endpoint на устройствах."
 }
 

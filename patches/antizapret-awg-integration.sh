@@ -189,18 +189,30 @@ install_awg3() {
     fi
     export DEBIAN_FRONTEND=noninteractive GOFLAGS=-buildvcs=false
     apt-get install -y -qq build-essential git make curl ca-certificates >/dev/null
+    # Standalone builds use the caller's private staging directory. Never
+    # replace a panel's Go installation, shell profile or source checkout.
+    local private_go=""
+    if [[ ${PREPARE_GO31:-0} == 1 && ${AWG_PRIVATE_BUILD:-0} == 1 ]]; then
+        local stage_dir
+        stage_dir="$(dirname -- "${AWG_STAGE_ENGINE:?}")"
+        private_go="$(mktemp -d "$stage_dir/build.XXXXXXXX")"
+        local SRC="$private_go"
+        export HOME="$private_go" GOPATH="$private_go/gopath" GOCACHE="$private_go/cache"
+        export GOMODCACHE="$private_go/gopath/pkg/mod" GOENV=off GOWORK=off
+        unset GOROOT
+    fi
     # A systemd system service can start without HOME or Go cache paths.
     export HOME="${HOME:-/root}"
     export GOPATH="${GOPATH:-$HOME/go}" GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
     export GOMODCACHE="${GOMODCACHE:-${GOPATH%%:*}/pkg/mod}"
-    install_go3
+    install_go3 "$private_go"
     export PATH="$PATH:/usr/local/go/bin"
     mkdir -p "$SRC"
     if [ ! -d "$SRC/amneziawg-go/.git" ]; then
         git clone -q https://github.com/amnezia-vpn/amneziawg-go.git "$SRC/amneziawg-go"
     fi
     cd "$SRC/amneziawg-go"; git fetch -q --all --tags; git checkout -q "$AWG_GO_REF"
-    log "Сборка amneziawg-go $AWG_GO_REF (userspace-датапас для 3.0)…"
+    log "Сборка amneziawg-go $AWG_GO_REF…"
     make >/dev/null
     if [[ "$AWG_GO_REF" == v* ]] && ! "$SRC/amneziawg-go/amneziawg-go" --version |
         awk -v ref="$AWG_GO_REF" 'NR==1 {ok=($2==ref)} END {exit !ok}'; then
@@ -273,6 +285,12 @@ for rel in json.load(sys.stdin):
     mkdir -p "$SRC"; cd "$SRC"
     curl -fsSLO "https://go.dev/dl/$tgz"
     echo "$sha  $tgz" | sha256sum -c - >/dev/null || { err "контрольная сумма Go не сошлась"; exit 1; }
+    if [[ -n ${1:-} ]]; then
+        tar -C "$1" -xzf "$tgz" || return 1
+        export PATH="$1/go/bin:$PATH"
+        "$1/go/bin/go" version >/dev/null || return 1
+        return 0
+    fi
     rm -rf /usr/local/go && tar -C /usr/local -xzf "$tgz" && rm -f "$tgz"
     ln -sf /usr/local/go/bin/go /usr/local/bin/go
     echo 'export PATH=$PATH:/usr/local/go/bin' > /etc/profile.d/go.sh
@@ -858,6 +876,7 @@ main() {
                     python3 "$SIGPATCH" --install-dkms || return 1
                 fi
                 modprobe amneziawg ;;
+            only31) install_awg_tools_only ;;
             31) command -v awg >/dev/null || apt-get install -y amneziawg-tools || install_awg ;;
             *) return 2 ;;
         esac

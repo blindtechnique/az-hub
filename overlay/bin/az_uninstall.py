@@ -193,6 +193,7 @@ class Plan:
                 self.add(events.dropin(dev), events.settings(dev))
                 self.add(speed.dropin(dev), *(speed.override(p) for p in speed.PROGRAMS))
                 self.ovpn.append(f"openvpn-server@{dev}.service")
+        self.add(speed.DISABLED, speed.OPT_OUT)
         if not speed.old_hook(speed.HOOK):
             self.add(speed.HOOK, speed.CLIENT)
         else:

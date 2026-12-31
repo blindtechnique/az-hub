@@ -12,6 +12,8 @@ Use an IPv4-accessible server with SSH and a working provider console. Ubuntu 24
 
 ## AntiZapret is already installed
 
+For standalone AmneziaWG on a host with stock WireGuard enabled, see [AWG 2.0 and 3.1 without AZ Hub services](adminpanel.md#отдельный-awg-для-сторонней-панели). Manage those profiles with `az-awg`. The commands below start the full AZ Hub installer.
+
 ```bash
 apt-get update && apt-get install -y git &&
 git clone --branch main --single-branch https://github.com/blindtechnique/az-hub.git /root/az-hub &&

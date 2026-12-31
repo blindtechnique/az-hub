@@ -364,7 +364,7 @@ def main(argv, root=Path("/")):
         return
     if args.ovpn_speed:
         import az_ovpn_speed
-        return az_ovpn_speed.configure(args.ovpn_speed)
+        return az_ovpn_speed.manual(args.ovpn_speed)
     if args.ovpn_events:
         import az_ovpn_events
         return az_ovpn_events.main([args.ovpn_events])

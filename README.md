@@ -154,6 +154,7 @@ MTProxyL нужен только для прокси Telegram. Устанавл�
 | Задача | Куда перейти |
 | --- | --- |
 | Установить AZ Hub рядом с другими службами | [Установка и порты](docs/installation.md) · [Совместимость](docs/coexistence.md) |
+| Установить AWG 2.0, 3.1 или обе версии без служб AZ Hub | [Отдельный AWG и AdminPanelAZ](docs/adminpanel.md#отдельный-awg-для-сторонней-панели) |
 | Удалить AZ Hub и сохранить AntiZapret | [План, резервная копия и удаление](docs/update.md#удаление-az-hub) |
 | Выбрать протокол | [Сравнение и схемы](docs/how-it-works.md) · [VLESS на своём домене](docs/vless.md#только-свой-домен) |
 | Выдать доступ и управлять устройствами | [Telegram и клиенты](docs/clients.md) · [Страница подключения](docs/clients-reference.md) |

@@ -29,6 +29,13 @@ if [ -f "${CLIENT_DIR%/*}/.state-v1" ]; then
     EXPIRY_FILE=/var/lib/az-hub/state/expiry.tsv
 fi
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
+if [ "$SELF_DIR" = /opt/az-awg-only ]; then
+    AWG_DIR=/etc/az-awg-only
+    STATE_ENV="$AWG_DIR/obfuscation.env"
+    CLIENT_DIR=/var/lib/az-awg-only/clients
+    EXPIRY_FILE=/var/lib/az-awg-only/expiry.tsv
+    [ -s "$AWG_DIR/services.env" ] || exit 1
+fi
 EXPORT="${SELF_DIR}/awg-export.py"
 [ -f "$EXPORT" ] || EXPORT="${SELF_DIR}/../bin/awg-export.py"
 
@@ -103,6 +110,9 @@ resolve_service() {
     # LAYER=2 — kernel-модуль (обычные сервисы), LAYER=3 — userspace-датапас.
     # От него зависят и профиль обфускации, и MTU, и способ перезагрузки peers.
     LAYER=2; PROFILE_SUFFIX=3
+    if [[ "$SELF_DIR" = /opt/az-awg-only && "$LAYER2" != 1 && ( "$svc" = antizapret || "$svc" = vpn ) ]]; then
+        die "AWG 2.0 не установлен"
+    fi
     case "$svc" in
         antizapret)
             IFACE="${AZ_IFACE:-antizapret}"; SUBNET="${AZ_SUBNET:-10.29.8}"

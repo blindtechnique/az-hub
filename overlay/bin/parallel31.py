@@ -243,12 +243,13 @@ def branch_name():
     return branch
 
 
-def stage_engine(stack, bindir):
+def stage_engine(stack, bindir, *, private_build=False):
     with tempfile.TemporaryDirectory() as tmp:
         candidate = Path(tmp) / "engine"
         subprocess.run(["bash", ROOT.parent / "patches/antizapret-awg-integration.sh",
                         "--prepare-go31"], check=True,
-                       env=dict(os.environ, NEEDRESTART_MODE="l", AWG_STAGE_ENGINE=str(candidate)))
+                       env=dict(os.environ, NEEDRESTART_MODE="l", AWG_STAGE_ENGINE=str(candidate),
+                                AWG_PRIVATE_BUILD="1" if private_build else "0"))
         if candidate.exists():
             replace(stack, bindir / "amneziawg-go", candidate.read_bytes(), 0o755)
 

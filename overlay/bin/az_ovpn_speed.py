@@ -1,4 +1,5 @@
 """Identify the owner of OpenVPN tunnel addresses before OpenVPN installs a route."""
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -25,6 +26,9 @@ UNIT = "az-hub-ovpn-speed"
 RUNTIME = Path("/run") / UNIT
 SOCKET = RUNTIME / "events.sock"
 BASE = Path("/opt/antizapret-awg")
+DISABLED = Path("/var/lib/az-hub/ovpn-speed.disabled")
+OPT_OUT = "AZ Hub OpenVPN speed disabled by administrator\n"
+SETUP_LOCK = Path("/run/az-hub-ovpn-speed.lock")
 BINARIES = ("openvpn", "/usr/local/sbin/openvpn", "/usr/sbin/openvpn")
 # The calls/DCO launcher passes the instance's arguments to execv unchanged.
 # Match only these complete templates. Never interpolate arbitrary unit arguments.
@@ -345,8 +349,30 @@ def configure(action, *, quiet=False):
         print("Изменения вступят в силу при следующем запуске OpenVPN. Службы VPN не перезапускались.")
 
 
+def manual(action):
+    """Remember an explicit opt-out. Internal rollback/uninstall is not a user preference."""
+    if action == "status":
+        return configure(action)
+    if os.geteuid() or action not in ("enable", "disable"):
+        raise ValueError("Проверьте действие и права root")
+    with SETUP_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        DISABLED.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if DISABLED.is_symlink() or (DISABLED.exists() and DISABLED.read_text() != OPT_OUT):
+            raise ValueError("Неизвестный файл настройки скорости OpenVPN")
+        configure(action)
+        if action == "enable":
+            DISABLED.unlink(missing_ok=True)
+        elif not DISABLED.exists():
+            with DISABLED.open("x") as stream:
+                stream.write(OPT_OUT)
+
+
 def setup(*, remove=False):
     """Installer only. Keep explicit CLI enable/disable deferred as before."""
+    if not remove and os.path.lexists(DISABLED):
+        print("Скорость OpenVPN отключена администратором.")
+        return
     devs = [d for d in TUNNELS if (SERVER/(d+".conf")).exists()]
     if remove:
         devs = [d for d in devs if dropin(d).exists() or HOOK.exists()]
@@ -392,6 +418,20 @@ def setup(*, remove=False):
             raise ValueError("OpenVPN ещё использует обработчик AZ Hub")
     else:
         print("Обработчик скорости OpenVPN настроен.")
+
+
+def after_update(dest) -> bool:
+    """Run the deployed code only once the update has succeeded."""
+    if dest != BASE:
+        return True
+    try:
+        result = subprocess.run(["/usr/bin/python3", "-IB", dest / "az_ovpn_speed.py", "--install"])
+        if not result.returncode:
+            return True
+    except OSError as exc:
+        print(f"Не удалось запустить настройку OpenVPN. {exc}", file=sys.stderr)
+    print("Скорость OpenVPN недоступна. Проверьте az-hub --ovpn-speed status.", file=sys.stderr)
+    return False
 
 
 def serial(value):
@@ -563,7 +603,9 @@ if __name__ == "__main__":
         serve()
     elif sys.argv[1:] in (["--install"], ["--remove"]):
         try:
-            setup(remove=sys.argv[1] == "--remove")
+            with SETUP_LOCK.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                setup(remove=sys.argv[1] == "--remove")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             sys.exit(f"Проверьте обработчик скорости OpenVPN. {exc}")
     else:
