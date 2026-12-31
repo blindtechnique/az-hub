@@ -1982,10 +1982,21 @@ class Console(unittest.TestCase):
                 self.assertNotIn("\033[2J", data)
 
     def test_doctor_is_scrollable_outside_menu(self):
+        actions = iter(["Диагностика", "Общая диагностика", None, None])
+
+        def choose(title, rows, *args, **kwargs):
+            label = next(actions)
+            if label is None:
+                return 0
+            items = rows.items() if isinstance(rows, dict) else enumerate(rows, 1)
+            key, = [k for k, text in items if text == label]
+            return key
+
         with patch.object(ui, "terminal", return_value=True), patch.object(ui, "dashboard", return_value=""), \
-                patch.object(ui, "choose", side_effect=[3, 4, 0, 0]), patch("builtins.input", return_value=""), \
-                patch.object(ui.subprocess, "run", side_effect=lambda *a, **kw: print("doctor")):
+                patch.object(ui, "choose", side_effect=choose), patch("builtins.input", return_value=""), \
+                patch.object(ui.subprocess, "run", side_effect=lambda *a, **kw: print("doctor")) as run:
             ui.console(self.tasks, self.root)
+        run.assert_called_once_with([self.root / "usr/local/bin/awg-doctor"], check=True)
         self.assertIn("\033[?1049ldoctor\n\033[?1049h", sys.stdout.getvalue())
 
     def test_real_arrow_keys_and_terminal_restore(self):

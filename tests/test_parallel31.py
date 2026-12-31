@@ -41,6 +41,41 @@ flock -n "$AWG_LOCK" true
         self.assertNotEqual(subprocess.run(["bash", "-c", refused, "fixture", script], env=env).returncode, 0)
         self.assertEqual((self.d / "calls-layer").read_text(), "applied\n")
 
+        # Redirection itself can fail before flock. The parent must still
+        # receive a failure and be able to handle it without touching the layer.
+        denied = """set -eu
+source "$1"
+if update_overlay_locked; then exit 31; fi
+echo parent-alive
+"""
+        result = subprocess.run(["bash", "-c", denied, "fixture", script], env=dict(env, AWG_LOCK=str(self.d)),
+                                check=True, text=True, capture_output=True)
+        self.assertEqual(result.stdout.strip(), "parent-alive")
+        self.assertEqual((self.d / "calls-layer").read_text(), "applied\n")
+
+    def test_configure_rejects_failed_or_empty_strip_before_setconf(self):
+        launcher = ROOT / "bin/awg3-datapath.sh"
+        definitions, _ = launcher.read_text().rsplit("\ncase ", 1)
+        # No devices or network calls. Stop the positive control at setconf.
+        script = definitions + """
+load_env() { :; }
+UAPI=true
+awg-quick() { echo "$FIXTURE"; return "$STRIP_EXIT"; }
+awg() { echo "$1" > "$TMPDIR/called"; return 1; }
+cmd_configure
+"""
+        for line, code, reached in (("[Interface]", 1, False), ("__AWG3_OBFUSCATION__", 0, False),
+                                    ("[Interface]", 0, True)):
+            with self.subTest(line=line, code=code), tempfile.TemporaryDirectory(dir=self.d) as work:
+                env = dict(os.environ, TMPDIR=work, FIXTURE=line, STRIP_EXIT=str(code))
+                p = subprocess.run(["bash", "-c", script, str(launcher), "configure", "test-awg3"],
+                                   env=env, capture_output=True)
+                self.assertNotEqual(p.returncode, 0)
+                called = Path(work) / "called"
+                self.assertEqual(called.exists(), reached)
+                if reached:
+                    self.assertEqual(called.read_text().strip(), "setconf")
+
     def test_refresh_waits_for_collector_only_and_times_out_closed(self):
         path = self.d / "lock"
         with path.open("a") as owner, path.open("a") as caller:

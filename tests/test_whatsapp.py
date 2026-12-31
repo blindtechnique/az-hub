@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import test_bot_components as fixture
@@ -319,7 +320,10 @@ class Calls(unittest.TestCase):
         with self.assertRaisesRegex(calls.Refused, "откат"):
             self.bot()
         self.health.side_effect = None
-        with patch.object(calls, "Path", return_value=self.root), patch.object(os, "geteuid", return_value=0):
+        # Simulate root only at the CLI boundary. The trust check must still
+        # compare the fixture's owner with the real uid of the test process.
+        caller = SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})
+        with patch.object(calls, "Path", return_value=self.root), patch.object(calls, "os", caller):
             calls.main(["--recover"])
         self.service.assert_called_with("stop", calls.TIMER + ".timer")
         calls.restore(self.root)
