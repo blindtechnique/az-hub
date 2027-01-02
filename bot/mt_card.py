@@ -150,7 +150,8 @@ async def menu(c: Any, state: Any, key: str, arg: str, *, call: Handler, show: H
             photo = None
             if command == "qr":
                 try:
-                    photo = BufferedInputFile(await asyncio.to_thread(qr_png, link), filename="mtproxyl.png")
+                    from telegram_policy import qr_file
+                    photo = qr_file(BufferedInputFile(await asyncio.to_thread(qr_png, link), filename="mtproxyl.png"), link)
                 except (ImportError, OSError, ValueError):
                     raise ValueError("Не удалось создать QR-код. Ссылка не отправлена.") from None
             # Recheck the live manager and binding after image generation, before delivery.

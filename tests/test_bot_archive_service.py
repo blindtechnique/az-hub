@@ -407,6 +407,20 @@ class ArchiveService(unittest.TestCase):
         auth = dict(job=key,stamp=claim["stamp"])
         res = self.exchange(43,"make","stock",**auth)
         self.assertFalse((self.store / res["name"]).exists())
+        import az_bot_admin as admin
+        import az_bot_outbound as outbound
+        acl = admin.roster(self.root)
+        def take(item, uid=43, extra=""):
+            text = core.archive_caption(core.LABEL["stock"], item["name"], 1, 1, item["digest"])
+            document = outbound.document(item["name"],item["digest"],text+extra)
+            outbound.take(self.root,uid,acl,"archive",*document,False)
+        with self.assertRaises(PermissionError):
+            take(res,42)
+        with self.assertRaises(PermissionError):
+            take(res,extra="changed")
+        take(res)
+        with self.assertRaises(PermissionError):
+            take(res)
         self.exchange(43,"finish",arg="ok",**auth)
         self.assertIn("готово", tasks.describe("personal",43))
         self.assertFalse(self.exchange(42,"due")["jobs"])
@@ -415,9 +429,30 @@ class ArchiveService(unittest.TestCase):
         tasks.change("personal",43,"weekly",now=86400)
         key = self.exchange(42,"due")["jobs"][0]["job"]
         self.assertTrue(self.exchange(43,"claim",job=key)["claimed"])
+        pending = self.exchange(43,"make","stock",job=key)
         tasks.change("personal",43,"off")
+        with self.assertRaises(PermissionError):
+            take(pending)
         with self.assertRaises(ValueError):
             self.exchange(43,"make","hub",job=key)
+
+    def test_part_hash_is_bound_to_index_caption_and_recipient(self):
+        import az_bot_admin as admin
+        import az_bot_outbound as outbound
+        with patch.object(core,"ARCHIVE_PART",8):
+            result = self.exchange(43,"make","stock")
+        original = core.MAGIC + b"backup"
+        state = admin.roster(self.root)
+        def redeem(i, part):
+            text = core.archive_caption(core.LABEL["stock"], result["name"], i, 2, result["digest"])
+            item = outbound.document(result["name"] + f".part{i:03}", outbound.sha(part), text)
+            outbound.take(self.root,43,state,"archive",*item,True)
+        with self.assertRaises(PermissionError):
+            redeem(1,original[8:])
+        redeem(1,original[:8])
+        redeem(2,original[8:])
+        with self.assertRaises(PermissionError):
+            redeem(2,original[8:])
 
     def test_manual_and_scheduled_pair_are_personal(self):
         from types import SimpleNamespace
@@ -436,6 +471,10 @@ class ArchiveService(unittest.TestCase):
                 (directory / filename).write_bytes(core.MAGIC + filename.split("-")[0].encode())
             return result
         async def send(uid, file, **kw):
+            import az_bot_admin as admin
+            import az_bot_outbound as outbound
+            document = outbound.document(file.name, outbound.sha(file.read_bytes()), kw["caption"])
+            outbound.take(self.root, uid, admin.roster(self.root), "archive", *document, uid == 42)
             sent.append((uid, file.name, file.read_bytes()))
         bot.send_document.side_effect = send
         event = SimpleNamespace(from_user=SimpleNamespace(id=42), message=AsyncMock())

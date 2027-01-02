@@ -127,6 +127,8 @@ def app_groups(c, data):
                              profiles=[], **profile_options(user))
                 if app == "happ":
                     group["client"] = name
+                    if "subscription_points" in user:
+                        group["subscription_points"] = user["subscription_points"]
                 if "quota" in user:
                     group["usage"] = usage(user["quota"])
                 for mode in modes:
@@ -375,6 +377,8 @@ def mobile_feed(c, classic, feed):
         for target in SUBSCRIPTIONS:
             item = dict(target=target, expires=p.deadline(user), uid=user["az"])
             item.update(profile_options(user))
+            if target in ("happ", "singbox") and "subscription_points" in user:
+                item["subscription_points"] = user["subscription_points"]
             key = "v2rayng" if target == "v2rayng-tun" else target
             if key in user.get("transport", {}):
                 item["transport"] = user["transport"][key]

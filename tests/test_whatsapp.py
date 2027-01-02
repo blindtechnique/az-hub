@@ -47,7 +47,7 @@ class Calls(unittest.TestCase):
         for name in ("antizapret-udp", "vpn-udp"):
             self.rows[name]["dco"] = True
         self.rows["vpn"] = dict(reason="внешняя установка")
-        self.before = dict(services=self.rows, busy=False, driver=linux.STOCK, pack="готов",
+        self.before = dict(kernel=linux.KERNEL, services=self.rows, busy=False, driver=linux.STOCK, pack="готов",
                            nets=sorted(linux.CIDRS), module="ovpn-14.ko", live_dco=["antizapret-udp", "vpn-udp"])
         self.probe = self.stub(linux, "inspect", side_effect=lambda *a: deepcopy(self.before))
         self.stub(calls, "verify")
@@ -200,6 +200,26 @@ class Calls(unittest.TestCase):
             applied = reader.component(42, "whatsapp", mode="on", confirm=request["confirm"])
             self.assertIn("включена", applied["text"])
             self.assertEqual(self.bot()["mode"], "off")
+
+    def test_offer_ssh_on_first_activation_never_changes_other_categories(self):
+        az_approval.configure(self.root, "roles:on")
+        policy = az_approval.policy(self.root)
+        prior = self.bot("on")
+        self.assertIn("az-hub --approval components:on", prior["text"])
+        self.assertEqual(az_approval.policy(self.root), policy)
+        with patch.object(ui, "choose", side_effect=[2, 0]), patch.object(ui, "approve", return_value=True):
+            calls.console(self.root, first=True)
+        self.arm.assert_not_called()
+        saved = az_approval.policy(self.root)
+        self.assertEqual(az_approval.enabled(saved), {"admin-roles", "components"})
+        self.assertEqual(az_approval.configure(self.root, "add-components"), saved)
+        with self.assertRaises((ValueError, PermissionError)):
+            self.bot("on", prior["confirm"])
+        offer = self.bot("on")
+        self.assertIn("approval", offer)
+        self.assertIn("разовое подтверждение по SSH", offer["text"])
+        self.assertNotIn("components:on", offer["text"])
+        self.assertEqual(az_approval.policy(self.root), saved)
 
     def test_rights_independent_approval_and_replay(self):
         for actor in (43, 99):
@@ -760,7 +780,8 @@ class Platform(unittest.TestCase):
 
     def test_changed_lists_at_boot_keep_stock_dco_without_retrying_or_forcing_module(self):
         nets = linux.CIDRS - {"103.4.8.0/22"}
-        with patch.object(linux, "verify"), patch.object(linux, "module_ok", return_value=True), \
+        with patch.object(os, "uname", return_value=Mock(release=linux.KERNEL)), \
+                patch.object(linux, "verify"), patch.object(linux, "module_ok", return_value=True), \
                 patch.object(linux, "boot_policy", return_value=nets), patch.object(linux, "policy", return_value=nets), \
                 patch.object(linux, "driver", return_value=linux.STOCK) as driver, patch.object(linux, "run") as run:
             linux.switch_driver("ovpn-14.ko", True, boot=True)
@@ -934,7 +955,8 @@ class Platform(unittest.TestCase):
         def props(name):
             active = any(name == linux.UNITS[dev][1] for dev in udp)
             return dict(ActiveState="active" if active else "inactive")
-        with patch.object(linux, "properties", side_effect=props), patch.object(os, "geteuid", return_value=0), \
+        with patch.object(os, "uname", return_value=Mock(release=linux.KERNEL, machine="x86_64")), \
+                patch.object(linux, "properties", side_effect=props), patch.object(os, "geteuid", return_value=0), \
                 patch.object(linux, "list_update_busy", return_value=False), \
                 patch.object(linux, "verify"), patch.object(linux, "driver", return_value=linux.STOCK), \
                 patch.object(linux, "policy", return_value=sorted(linux.CIDRS)), \

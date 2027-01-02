@@ -25,12 +25,35 @@ def run(*args, cwd=ROOT, **kw):
     sp.run(args, cwd=cwd, check=True, **kw)
 
 
-def download(tmp, url, digest):
+def download(tmp, url, digest, *, limit=None):
     path = tmp / url.rsplit("/", 1)[1]
-    run("curl", "-fsSL", "--retry", "3", "--max-time", "180", "-o", path, url)
+    bounds = ("--max-filesize", str(limit)) if limit is not None else ()
+    run("curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3", "--max-time", "180", *bounds, "-o", path, url)
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected SHA-256 for {path.name}")
     return path
+
+
+def calls_engine(tmp, context):
+    """Only the verified server binary enters the offline network lab."""
+    sys.path.insert(0, str(ROOT / "overlay/bin"))
+    import az_calls_delivery as package
+    import az_release
+
+    def metadata(name, limit):
+        url = package.URL.rsplit("/", 1)[0] + "/" + name
+        return sp.check_output(["curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3",
+                                "--max-time", "30", "--max-filesize", str(limit), url])
+
+    if az_release.signed_digest(package.TAG, metadata) != package.SHA256:
+        raise ValueError("Unexpected calls release")
+    folder = tmp / "calls"
+    folder.mkdir()
+    with download(tmp, package.URL, package.SHA256, limit=package.SIZE).open("rb") as stream:
+        package.unpack(stream, folder)
+    shutil.copyfile(folder / "xray", context / "xray-calls")
+    with (context / "Dockerfile").open("a", encoding="utf-8") as dockerfile:
+        dockerfile.write("\nCOPY --chmod=755 xray-calls /usr/local/bin/xray-calls\n")
 
 
 def build(tmp, case, *, xhttp=False):
@@ -48,7 +71,7 @@ def build(tmp, case, *, xhttp=False):
                 "tests": ("vless_lab.py", "vless_xhttp.py", "shared_443.py"),
                 "vless": ("profiles.py", "manage.py", "https_socket.py", "management_cli.py", "management_plan.py",
                           "management_confirm.py", "profile_delivery.py", "speed_routes.py", "xray_runtime.py",
-                          "service_files.py", "restore_policy.py", "access_policy.py", "subscription_links.py", "amnezia.py", "disconnect.py", "options.py", "online.py", "entry.py", "feed.py", "network.py", "units.py",
+                          "service_files.py", "restore_policy.py", "access_policy.py", "subscription_links.py", "subscription_points.py", "amnezia.py", "disconnect.py", "options.py", "online.py", "entry.py", "feed.py", "network.py", "units.py",
                           "subscription_port.py", "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "home_site.py", "home-nginx.conf", "home.html", "home-stars.html", "home-clouds.html", "home-coffee.html"),
             }.items():
                 for name in names:
@@ -58,6 +81,8 @@ def build(tmp, case, *, xhttp=False):
     url = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
     with zipfile.ZipFile(download(tmp, url, XRAY)) as archive:
         (context / "xray").write_bytes(archive.read("xray"))
+    if case == "standard" and not xhttp:
+        calls_engine(tmp, context)
     ver, digest = SING[case]
     name = f"sing-box-{ver}-linux-amd64"
     url = f"https://github.com/SagerNet/sing-box/releases/download/v{ver}/{name}.tar.gz"
@@ -91,6 +116,8 @@ def main():
     if args.xhttp:
         docker.extend(["-e", "AZ_TEST_XHTTP=1", "-e", "AZ_TEST_XHTTP_TLS=1"])
     if case == "standard" and not args.xhttp:
+        run(*docker, image, "python3", "-IB", "tests/vless_calls.py",
+            "/usr/local/bin/xray", "/usr/local/bin/xray-calls")
         run(*docker, "-e", "AZ_TEST_SHARED_HTTPS=1", image, "python3", "-B", "tests/vless_lab.py")
         run(*docker, image, "python3", "-B", "tests/page_lab.py")
         run(*docker, "-e", "AZ_HOME_ONLY=1", image, "python3", "-B", "tests/page_lab.py")

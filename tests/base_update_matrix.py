@@ -1,4 +1,4 @@
-"""Offline matrix. Supply OLD and NEW archives, optionally REDIRECT_REV, PREVIOUS and EARLIER."""
+"""Offline matrix. Supply OLD and NEW archives, optionally IPV6_REV, REDIRECT_REV, PREVIOUS and EARLIER."""
 import itertools
 from pathlib import Path
 import subprocess
@@ -139,7 +139,35 @@ def check_warp(root, parsers):
                     assert trace.read_text().splitlines() == (expected if value == "y" and age == "61" else [])
     assert (home / "setup").read_bytes() == before
     assert all(f.read_text() == "fixture" for f in wireguard.iterdir())
+    # Both the upstream and guarded parser should log reconnect only on
+    # success. Failed down must not be followed by up in the periodic parser.
+    for parser, probe in zip(parsers, probes, strict=True):
+        if base.digest(parser) not in (base.PINS[base.PARSE][1], base.GUARDED_PARSE):
+            continue
+        probe = probe.replace(b'echo "$*" >> trace;', b'echo "$*" >> trace; [[ $1 != "$FAIL" ]];')
+        for fail in ("down", "up", ""):
+            trace.write_bytes(b"")
+            run = subprocess.run(["/bin/bash"], cwd=home, input=probe + b"\nexit 0\n",
+                                 env=dict(PATH="", AGE="61", FAIL=fail), capture_output=True, check=True, timeout=5)
+            actions = ("down",) if fail == "down" else ("down", "up")
+            assert trace.read_text().splitlines() == [f"{op} {name}" for name in names for op in actions]
+            assert run.stdout.count(b"Reconnect ") == (0 if fail else 3)
     print("ok WARP on/off and uptime guard, three mock tunnels,", len(probes), "parser versions")
+
+
+def check_watchdog(script):
+    """Only exercise a single failed-ping iteration, with no network or background job."""
+    assert base.digest(script) == base.PINS[base.WATCHDOG][1]
+    block = script[script.index(b"if ! ping "):script.index(b"\n\t\t\tsleep ")]
+    handlers = (b'WARP_INTERFACE=warp-test\nping() { return "$PING"; }\n'
+                b'wg-quick() { echo "$*"; [[ "$1" != "$FAIL" ]]; }\n')
+    for fail in ("down", "up", ""):
+        for ping in ("0", "1"):
+            result = subprocess.run(["/bin/bash"], input=handlers + block, env=dict(PATH="", FAIL=fail, PING=ping),
+                                    capture_output=True, timeout=3, check=True)
+            calls = [line for line in result.stdout.splitlines() if not line.startswith(b"Reconnect ")]
+            assert calls == ([b"down warp-test", b"up warp-test"] if ping == "1" else [])
+    print("ok watchdog retries up even after failed down, no action for healthy tunnel")
 
 
 def check_downloads(root, new, doall, parsers):
@@ -313,7 +341,7 @@ def check_openvpn(root, old, new):
 def check_redirect_upgrade(root, prior, new):
     """Recreate both forms of 9e3a626 with the installer options already applied."""
     expected = base.inspect(root)
-    assert {k for k in prior if prior[k] != new[k]} == set(base.AZ_SERVERS)
+    assert {k for k in prior if prior[k] != new[k]} == {*base.AZ_SERVERS, base.DNS, base.WATCHDOG, base.PARSE}
     for key in base.AZ_SERVERS:
         assert prior[key].replace(base.IPV6_ONLY, base.IPV6_ROUTES) == new[key]
     first, second = base.AZ_SERVERS
@@ -367,7 +395,57 @@ def check_redirect_upgrade(root, prior, new):
     assert base.inspect(root) == expected
 
 
-def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=None, redirect=None):
+def check_resolver_upgrade(root, prior, new, alternate):
+    """52666ec with real installer substitutions and the previous DNS guard."""
+    expected = base.inspect(root)
+    parse, dns, watchdog = base.PARSE, base.DNS, base.WATCHDOG
+    assert {k for k in prior if prior[k] != new[k]} == {parse, dns, watchdog}
+    old_dns = prior[dns].replace(b"local antizapret_dns = 1", b"local antizapret_dns = 6")
+    if alternate:
+        old_dns = old_dns.replace(b"10.", b"172.")
+    custom = b"\n-- local rule\nview:addr('172.29.90.0/24', policy.all(policy.PASS))\n"
+    (root/dns).write_bytes(old_dns + custom)
+    (root/watchdog).write_bytes(prior[watchdog])
+    start = b'if [[ "$RECONNECT_WARP"'
+    script = expected[2][parse]
+    script = script[:script.index(start)] + prior[parse][prior[parse].index(start):]
+    assert base.digest(script) == base.IPV6_GUARDED_PARSE
+    (root/parse).write_bytes(script)
+    hosts = root / base.AZ / "download/include-hosts.txt"
+    hosts.parent.mkdir(exist_ok=True)
+    hosts.write_bytes(b"fixture.example\n")
+    before = base.inspect(root)
+    assert "Файлы · watchdog.sh, parse.sh, kresd.conf" in before[1]
+    assert ("76.76.172.0" in " ".join(before[1])) == alternate
+    args = ["--run", before[0], "42", "valid", str(int(time.time()))]
+
+    def revoke(*_):
+        return "valid" if (root/dns).read_bytes() == before[2][dns] else "lost"
+
+    with patch.object(base, "epoch", side_effect=revoke):
+        try:
+            base.worker(root, args)
+        except base.Stop as exc:
+            assert "Права" in str(exc), exc
+        else:
+            raise AssertionError("role loss after DNS publication was ignored")
+    assert base.inspect(root) == before and not (root/base.STATE/"pending.json").exists()
+    base.worker(root, args)
+    final = base.inspect(root)
+    assert final[0] is None and final[4] == expected[4]
+    assert final[2][dns] == old_dns.replace(base.resolver_block(old_dns), base.resolver_block(new[dns])).replace(
+        b"local alternative_dns = 7", b"local alternative_dns = 8") + custom
+    assert final[2][parse] == expected[2][parse] and final[2][watchdog] == new[watchdog]
+    assert b"76.76.10.0" in final[2][dns] and b"76.76.172.0" not in final[2][dns]
+    assert all(final[2][k] == before[2][k] for k in base.PINS if k not in (dns, parse, watchdog))
+    assert all(final[3][k][1:] == before[3][k][1:] for k in base.PINS)
+    assert hosts.read_bytes() == b"fixture.example\n"
+    (root/dns).write_bytes(expected[2][dns])
+    assert base.inspect(root) == expected
+    print("ok 52666ec DNS, WARP, previous guard, rollback, retry, alternate", alternate)
+
+
+def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=None, redirect=None, ipv6=None):
     def put(name, data):
         file = root/name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -505,6 +583,8 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=
             check_guard_upgrade(root, ordinary)
         if redirect:
             check_redirect_upgrade(root, redirect, new)
+        if ipv6:
+            check_resolver_upgrade(root, ipv6, new, client == "y")
     after = base.inspect(root)
     if not revoke:
         assert "IPv6" in " ".join(before[1])
@@ -514,7 +594,10 @@ def run(root, client, fake, warp, old, new, revoke=False, previous=(), ordinary=
                 assert after[3][name][1:] == before[3][name][1:]
                 if name.endswith(".conf"):
                     assert base.ovpn_settings(after[2][name]) == base.ovpn_settings(before[2][name])
-    assert base.dns_bindings(before[2][base.DNS]) == base.dns_bindings(after[2][base.DNS])
+    expected_dns = before[2][base.DNS]
+    if not revoke:
+        expected_dns = expected_dns.replace(b"local alternative_dns = 7", b"local alternative_dns = 8")
+    assert base.dns_bindings(expected_dns) == base.dns_bindings(after[2][base.DNS])
     assert before[4] == after[4] and not (root/base.STATE/"pending.json").exists()
     assert after[0] == (before[0] if revoke else None)
     print("ok", client, fake, "warp", warp, "revoke", revoke)
@@ -525,6 +608,7 @@ if __name__ == "__main__":
     old = load(cache, base.OLD, [n for n in base.PINS if n != base.WATCHDOG] +
                [base.AZ+n for n in (*base.COMMON, "proxy.py")])
     new = load(cache, base.NEW, base.PINS)
+    ipv6 = load(cache, base.IPV6_REV, base.PINS) if (cache/(base.IPV6_REV+".tar.gz")).is_file() else None
     redirect = None
     if (cache/(base.REDIRECT_REV+".tar.gz")).is_file():
         redirect = load(cache, base.REDIRECT_REV, base.PINS)
@@ -532,13 +616,14 @@ if __name__ == "__main__":
         print(base.REDIRECT_REV[:12], "archive absent, skipping IPv6-only transition")
     with tempfile.TemporaryDirectory() as work:
         check_openvpn(Path(work), old, new)
+        check_watchdog(new[base.WATCHDOG])
         check_spam_filter(Path(work), new[base.PARSE])
     previous = []
     for rev in (base.PREVIOUS, base.EARLIER):
         if (cache/(rev+".tar.gz")).is_file():
             prior = load(cache, rev, base.PINS)
             assert {k for k in prior if prior[k] != new[k]} == {
-                k for k in base.PINS if k == base.PARSE or k.startswith(base.OVPN)}
+                k for k in base.PINS if k in (base.PARSE, base.DNS, base.WATCHDOG) or k.startswith(base.OVPN)}
             previous.append(prior[base.PARSE])
         else:
             print(rev[:12], "archive absent, skipping parser-only transition")
@@ -549,6 +634,7 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as work:
             run(Path(work), *flags, old, new, previous=previous if flags == ("y", "n", True) else (),
                 ordinary=ordinary if flags == ("n", "y", True) else None,
+                ipv6=ipv6 if flags[1:] == ("n", False) else None,
                 redirect=redirect if flags[1:] == ("y", True) else None)
     with tempfile.TemporaryDirectory() as work:
         run(Path(work), "y", "y", True, old, new, revoke=True)

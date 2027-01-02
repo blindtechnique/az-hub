@@ -262,9 +262,11 @@ class Review(unittest.TestCase):
         self.assertEqual(set(runner.PROTECTED_PARSERS),
                          {base.EARLIER_LOCAL_PARSE, base.PREVIOUS_LOCAL_PARSE, base.LOCAL[base.PARSE],
                           base.PRIOR_GUARDED_INITIAL, base.PRIOR_GUARDED_PARSE,
+                          base.IPV6_LOCAL_PARSE, base.IPV6_GUARDED_PARSE,
                           base.GUARDED_INITIAL_PARSE, base.GUARDED_PARSE})
         for old, new in ((base.PRIOR_GUARDED_INITIAL, base.GUARDED_INITIAL_PARSE),
-                         (base.PRIOR_GUARDED_PARSE, base.GUARDED_PARSE)):
+                         (base.PRIOR_GUARDED_PARSE, base.IPV6_GUARDED_PARSE),
+                         (base.IPV6_LOCAL_PARSE, base.IPV6_GUARDED_PARSE)):
             self.assertEqual(runner.PROTECTED_PARSERS[old], runner.PROTECTED_PARSERS[new])
         self.assertEqual(runner.PROTECTED_PARSERS[base.GUARDED_PARSE],
                          runner.PROTECTED_PARSERS[base.LOCAL[base.PARSE]])
@@ -398,7 +400,7 @@ class Transaction(unittest.TestCase):
         (self.root/base.AZ/"setup").write_text("setup")
         base.register(self.root, "install")
         for old, new in (("PRIOR_GUARDED_INITIAL", "GUARDED_INITIAL_PARSE"),
-                         ("PRIOR_GUARDED_PARSE", "GUARDED_PARSE")):
+                         ("PRIOR_GUARDED_PARSE", "IPV6_GUARDED_PARSE")):
             with (self.subTest(variant=old), patch.object(base, old, base.digest(previous)),
                   patch.object(base, new, base.digest(updated)), patch.object(base, "fetch") as fetch):
                 self.assertEqual(base.verified_parser(previous), updated)
@@ -407,11 +409,10 @@ class Transaction(unittest.TestCase):
                     base.verified_parser(previous + b"# local edit\n")
                 with patch.object(base, "dns_helper", return_value=b"changed"), self.assertRaises(base.Stop):
                     base.verified_parser(previous)
-                if new == "GUARDED_PARSE":
+                if new == "IPV6_GUARDED_PARSE":
                     self.assertTrue(base.needs_update(base.PARSE, previous, guarded=True))
-                    self.assertFalse(base.needs_update(base.PARSE, updated, guarded=True))
-                    self.assertEqual(base.prepare(self.root, {base.PARSE: previous}, self.root),
-                                     {base.PARSE: updated})
+                    # Updating only the guard still leaves the older WARP code.
+                    self.assertTrue(base.needs_update(base.PARSE, updated, guarded=True))
                 fetch.assert_not_called()
 
     def test_early_recovery_accepts_only_known_guard_definitions(self):
@@ -492,7 +493,7 @@ class Transaction(unittest.TestCase):
         with self.assertRaises(base.Stop):
             base.rollback(self.root)
         self.assertEqual((self.root/base.PARSE).read_bytes(), self.after[base.PARSE])
-        for revision in (base.PREVIOUS, base.REDIRECT_REV):
+        for revision in (base.PREVIOUS, base.REDIRECT_REV, base.IPV6_REV):
             with self.subTest(revision=revision):
                 if not pending.exists():
                     base.stage(self.root, self.state, self.original, self.meta, self.after, "kit")
@@ -505,8 +506,32 @@ class Transaction(unittest.TestCase):
     def test_already_merged_dns_is_left_alone(self):
         base = self.base
         dns = b"local antizapret_dns = 3\npolicy.PASS = function(state, _)\n\treturn nil\nend\nview:addr(local_rule)\n"
-        with patch.object(base, "fetch", side_effect=AssertionError), patch.object(base.sp, "run", side_effect=AssertionError):
+        block = b"local function upstream(dns)\nreturn dns\nend\n"
+        dns += block + b"local alternative_dns = 8 -- Alternative DNS\n"
+        with (patch.object(base, "fetch", side_effect=AssertionError),
+              patch.object(base.sp, "run", side_effect=AssertionError),
+              patch.object(base, "NEW_RESOLVERS", base.digest(block))):
             self.assertEqual(base.prepare(self.root, {base.DNS: dns}, self.state), {base.DNS: dns})
+            for bad in (dns.replace(b"return dns", b"return 1"), dns.replace(b" = 8", b" = 7"), dns + block):
+                with self.assertRaises(base.Stop):
+                    base.needs_update(base.DNS, bad)
+
+    def test_dns_migration_only_reassigns_stock_opennic(self):
+        base = self.base
+        old_block = b"local function upstream(dns)\nreturn old\nend\n"
+        new_block = old_block.replace(b"old", b"new")
+        previous = (b"local antizapret_dns = 6\nlocal vpn_dns = 2\nlocal proxy_dns = vpn_dns\n"
+                    b"local alternative_dns = 7 -- Alternative DNS\n" + old_block + base.PASS_RULE
+                    + b"\nview:addr(local_rule)\nnet.listen('10.0.0.1')\n")
+        expected = previous.replace(old_block, new_block).replace(b" = 7", b" = 8")
+        with (patch.object(base, "OLD_RESOLVERS", base.digest(old_block)),
+              patch.object(base, "NEW_RESOLVERS", base.digest(new_block)),
+              patch.object(base, "fetch", side_effect=AssertionError)):
+            self.assertEqual(base.upgrade_dns(self.root, self.state, previous, expected), expected)
+            for bad in (previous.replace(b" = 6", b" = 7"), previous.replace(b" = 7", b" = 2"),
+                        previous + b"local rule = upstream(7)\n"):
+                with self.assertRaises(base.Stop):
+                    base.needs_update(base.DNS, bad)
 
     def test_foreign_edit_and_bad_copy_keep_journal(self):
         self.change(self.base.CLIENT)
@@ -534,12 +559,14 @@ class Transaction(unittest.TestCase):
             self.base.fetch(self.root, self.base.CLIENT, 1)
 
     def test_dns_additions_preserve_custom_views_and_warp(self):
-        old = b"one\ntwo\nthree\nfour\n"
-        new = b"one\nnew\ntwo\nthree\nfour\n"
+        block = b"local function upstream(dns)\nreturn dns\nend\n"
+        old = block + b"one\ntwo\nthree\nfour\n"
+        new = old.replace(b"one", b"one\n" + self.base.PASS_RULE)
         current = old.replace(b"four", b"view:addr('172.29.90.0/24')")
-        with patch.object(self.base, "fetch", side_effect=[new, old]):
+        with (patch.object(self.base, "NEW_RESOLVERS", self.base.digest(block)),
+              patch.object(self.base, "fetch", side_effect=[new, old])):
             data = self.base.prepare(self.root, {self.base.DNS:current}, self.state)
-        self.assertEqual(data[self.base.DNS], current.replace(b"one", b"one\nnew"))
+        self.assertEqual(data[self.base.DNS], current.replace(b"one", b"one\n" + self.base.PASS_RULE))
         setup = self.root/self.base.AZ/"setup"
         setup.write_text("WARP_MTU=1360\nALTERNATIVE_CLIENT_IP=y\nALTERNATIVE_FAKE_IP=y\n")
         warp = self.root/"etc/wireguard/warp.conf"
@@ -551,9 +578,11 @@ class Transaction(unittest.TestCase):
         self.assertEqual(setup.read_text().splitlines()[0], "WARP_MTU=1360")
 
     def test_resolver_bindings_cannot_be_shadowed(self):
-        old = b"one\nnet.listen('127.1.1.1', 53)\n"
-        new = b"one\nnet.listen('127.2.2.2', 53)\nnet.listen('127.1.1.1', 53)\n"
-        with patch.object(self.base, "fetch", side_effect=[new, old]):
+        block = b"local function upstream(dns)\nreturn dns\nend\n"
+        old = block + b"one\nnet.listen('127.1.1.1', 53)\n"
+        new = old.replace(b"one", b"one\n" + self.base.PASS_RULE + b"\nnet.listen('127.2.2.2', 53)")
+        with (patch.object(self.base, "NEW_RESOLVERS", self.base.digest(block)),
+              patch.object(self.base, "fetch", side_effect=[new, old])):
             with self.assertRaisesRegex(ValueError, "правила DNS"):
                 self.base.prepare(self.root, {self.base.DNS:old}, self.state)
 

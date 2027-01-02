@@ -68,6 +68,125 @@ def check_wg(text: str, row: Record, mode: str) -> None:
         require(all(n.prefixlen for n in ipaddress.collapse_addresses(v6)))
 
 
+def public_ip(value: str) -> str:
+    """Keep the same address rules in the controller and the isolated page service."""
+    ip = ipaddress.IPv4Address(value)
+    require(str(ip) == value and not ip.is_multicast and not ip.is_reserved
+            and (ip.is_global or any(ip in ipaddress.ip_network(net) for net in
+                                     ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))))
+    return str(ip)
+
+
+def _reserve_timeouts(lines: list[bytes], options: dict[bytes, list[int]], host: bytes) -> bool:
+    """Shorten only the stock client defaults on the copy with a usable second address."""
+    if options.keys() & {b"config", b"connect-timeout", b"connect-retry", b"connect-retry-max",
+                         b"remote-random", b"management-query-remote", b"auth-retry"}:
+        return False
+    expected = (b"client", b"dev tun", b"nobind", b"remote-cert-tls server",
+                b"server-poll-timeout 10", b"resolv-retry infinite")
+    for default in expected:
+        indexes = options.get(default.split()[0], [])
+        if len(indexes) != 1 or lines[indexes[0]].strip().split() != default.split():
+            return False
+    poll = options[b"server-poll-timeout"][0]
+    lines[poll] = lines[poll].replace(b"10", b"2")
+    if not re.fullmatch(rb"[0-9.]+", host):
+        dns = options[b"resolv-retry"][0]
+        lines[dns] = lines[dns].replace(b"infinite", b"3")
+    return True
+
+
+def with_reserve(raw: bytes, group: Record, ref: str, *, root: Path | None = None) -> bytes:
+    """Render a copy after validating the original file and its grant. Never change inline blocks."""
+    via = None
+    if root is not None:
+        import az_entrypoints
+        via = az_entrypoints.relay(root)
+    policy = group.get("reserve_dial") or {}
+    standby = None
+    if policy and policy.get("client") == group.get("client_id") and ref in policy.get("refs", ()):
+        try:
+            standby = public_ip(policy["ip"]).encode("ascii")
+        except (ValueError, TypeError, KeyError):
+            pass
+    # A relay reaches the same server. An inactive standby can reject authentication,
+    # so it must remain behind every route to the primary.
+    if via and via["host"].encode("ascii") != standby:
+        raw = _extra(raw, via["host"].encode("ascii"), via["ports"])
+    return _extra(raw, standby) if standby else raw
+
+
+def _extra(raw: bytes, ip: bytes, ports: Record | None = None) -> bytes:
+    if ports is not None and re.search(rb"(?im)^[ \t]*(?:--)?(?:config|management-query-remote|remote-random)\b", raw):
+        return raw
+    # Do not reinterpret per-connection scripts, client proxies or non-stock syntax.
+    if re.search(rb"(?im)^[ \t]*(?:<connection>|(?:http-proxy|socks-proxy|remote-random-hostname)\b)", raw):
+        return raw
+    block = b""
+    endpoints = []
+    options: dict[bytes, list[int]] = {}
+    lines = raw.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        text = line.removeprefix(b"\xef\xbb\xbf").strip()
+        if block:
+            if text.lower() == block:
+                block = b""
+            continue
+        if re.fullmatch(rb"<[a-zA-Z0-9_-]+>", text):
+            block = b"</" + text[1:].lower()
+            continue
+        if not text or text.startswith((b"#", b";")):
+            continue
+        options.setdefault(text.split(None, 1)[0].removeprefix(b"--").lower(), []).append(index)
+        # remote-cert-tls and remote-cert-ku are distinct directives.
+        if not re.match(rb"(?i)remote(?:\s|$)", text):
+            continue
+        cmd = re.fullmatch(rb"(?i)remote\s+([a-z0-9_.-]+)(?:\s+([0-9]{1,5})(?:\s+(udp[46]?|tcp[46]?(?:-client)?))?)?(?:\s+[#;].*)?", text)
+        if not cmd:
+            return raw
+        host, port, proto = cmd.groups()
+        if port and not 1 <= int(port) <= 65535:
+            return raw
+        endpoints.append((index, host, port, proto))
+    if block or not endpoints:
+        return raw
+    default_proto = b""
+    if ports is not None and b"proto" in options:
+        if len(options[b"proto"]) != 1:
+            return raw
+        match = re.fullmatch(rb"(?i)(?:--)?proto\s+(udp4?|tcp4?(?:-client)?)(?:\s+[#;].*)?",
+                             lines[options[b"proto"][0]].strip())
+        if match:
+            default_proto = match[1]
+    existing = {(port, proto) for _, host, port, proto in endpoints if host == ip}
+    extra = []
+    for port, proto in dict.fromkeys((p, t) for _, _, p, t in endpoints):
+        if (port, proto) in existing:
+            continue
+        if ports is not None:
+            transport = proto or default_proto
+            if not port or not transport or b"6" in transport or int(port) not in ports[transport[:3].decode().lower()]:
+                continue
+        extra.append(b" ".join(part for part in (b"remote", ip, port, proto) if part))
+    if not extra:
+        return raw
+    host = endpoints[0][1]
+    stock = (len(options[b"remote"]) == len(endpoints)
+             and all(h == host and port and proto in (b"udp4", b"tcp4") for _, h, port, proto in endpoints)
+             and _reserve_timeouts(lines, options, host))
+
+    def insert_after(index: int, added: list[bytes]) -> None:
+        newline = b"\r\n" if lines[index].endswith(b"\r\n") else b"\n"
+        lines[index] = lines[index].rstrip(b"\r\n") + newline + newline.join(added) + newline
+
+    if ports is not None and stock:
+        # Try one confirmed relay immediately after the first direct attempt.
+        insert_after(endpoints[0][0], [extra.pop(0)])
+    if extra:
+        insert_after(endpoints[-1][0], extra)
+    return b"".join(lines)
+
+
 def check_openvpn(root: Path, text: str, row: Record) -> None:
     def block(tag: str) -> bytes:
         found = re.findall(r"(?is)<" + tag + r">\s*(.*?)\s*</" + tag + ">", text)

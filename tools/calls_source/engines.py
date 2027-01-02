@@ -5,10 +5,10 @@ import subprocess as sp
 from inputs import ROOT, require, sha
 
 
-def patch(tree, name):
+def patch(tree, name, *, root=ROOT):
     # Preserve the upstream archives. Only the files edited by the historical
     # Windows builders were converted to LF, which also affects Go build IDs.
-    for row in (ROOT / 'patches/normalize.txt').read_text('ascii').splitlines():
+    for row in (root / 'patches/normalize.txt').read_text('ascii').splitlines():
         target, relative = row.split()
         if target == name:
             path = tree / relative
@@ -17,7 +17,7 @@ def patch(tree, name):
     patches = ('xray', 'xray-vless') if name == 'xray' else (name,)
     for item in patches:
         sp.run(['patch', '--batch', '--forward', '--binary', '--fuzz=0', '-s', '-p1',
-                '-i', ROOT / 'patches' / (item + '.patch')], cwd=tree, check=True)
+                '-i', root / 'patches' / (item + '.patch')], cwd=tree, check=True)
 
 
 def check_binary(path, pins):

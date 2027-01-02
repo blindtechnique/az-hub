@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from aiogram.types import BotFullInfo, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from aiogram.types import BotFullInfo, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from portal_dispatch import (BOT, app, az_bot_reader, bot_admins, buttons, client_portal,
@@ -36,6 +36,8 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
         for observer in ("message", "callback_query"):
             getattr(dp, observer).handlers.extend(getattr(app.dp, observer).handlers)
         self.enterContext(patch.object(app, "dp", dp))
+        from dispatch_policy import DispatchPolicy
+        self.gate = DispatchPolicy(bot, portal.root)
         app.install_handlers()
         self.enterContext(patch.object(client_portal, "time", SimpleNamespace(
             time=time.time, monotonic=lambda: float(self.sequence))))
@@ -56,6 +58,7 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
             raise ValueError from None
 
     async def telegram(self, bot, method, **kwargs):
+        await self.gate.send(bot, method)
         if method.__api_method__ == "answerCallbackQuery":
             return True
         self.assertIn(method.__api_method__, ("editMessageText", "editMessageReplyMarkup", "sendMessage"))
@@ -87,7 +90,7 @@ class KeyboardFlow(unittest.IsolatedAsyncioTestCase):
         else:
             update["message"] = message
         before = len(self.sent)
-        await app.dp.feed_update(app.bot, Update.model_validate(update))
+        await self.gate.feed(app.dp, app.bot, update)
         return self.sent[-1] if len(self.sent) > before else None
 
     def layout(self, uid):

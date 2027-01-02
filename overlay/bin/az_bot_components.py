@@ -51,6 +51,10 @@ def decode(raw: bytes) -> tuple[int, Payload]:
         require(type(value) is str and len(value) <= 300 and (not value or value.isprintable()))
     elif op == "view":
         require(data.keys() == {"op","kind"} and data["kind"] in ("vless","2","3","31"))
+    elif op == "ingress":
+        import az_ingress
+        require(data.keys() == {"op","mode","value","confirm"})
+        az_ingress.validate(data["mode"], data["value"], data["confirm"])
     elif op == "doctor_fix":
         from az_diagnosis_repair import UNITS
         require(data.keys() == {"op", "fix", "confirm"})
@@ -223,7 +227,11 @@ def mt_user(root: Path, actor: int, data: Payload, epoch: list[int],
         return users.perform(root, key, command, user, check)
     if command == "link":
         with az_audit.action(root, actor, "mt-link", key):
-            return users.perform(root, key, command, user, check)
+            from az_bot_outbound import assets
+            result = users.perform(root, key, command, user, check)
+            assets(root, actor, result, "mt")
+            check()
+            return result
 
     request = dict(action="mt-" + command, epoch=epoch, key=key, user=user)
 
@@ -347,6 +355,16 @@ def respond(root: Path, raw: bytes) -> Payload:
     def check() -> None:
         if manager(root, actor) != epoch:
             raise PermissionError
+        if op == "ingress" and (telegram_store.configured_ids(az_paths.data(root / BASE)) or [])[:1] != [actor]:
+            raise PermissionError
+
+    if op == "ingress":
+        import az_ingress
+        check()
+        if data["mode"] in az_ingress.VIEWS:
+            result = az_ingress.run(root, data["mode"], "", "")
+            check()
+            return result
 
     if op == "mt_user":
         result = mt_user(root, actor, data, epoch, check)
@@ -381,7 +399,9 @@ def respond(root: Path, raw: bytes) -> Payload:
     # The frontend only retains a one-use ticket. Canonical ports, digest and
     # issue time stay in the root-owned ticket, never supplied by Telegram.
     request = dict(action="install" if op != "home" else "home", epoch=epoch)
-    if op == "home":
+    if op == "ingress":
+        request.update(action=op, mode=data["mode"], value=data["value"])
+    elif op == "home":
         request["enabled"] = data["enabled"]
     elif op == "adopt_mtproxyl":
         request["action"] = op
@@ -398,6 +418,14 @@ def respond(root: Path, raw: bytes) -> Payload:
             authorize()
             check()
 
+        if op == "ingress":
+            import az_ingress
+            if saved:
+                return az_ingress.run(root, data["mode"], data["value"], saved["digest"], approve)
+            plan = az_ingress.run(root, data["mode"], data["value"], "")
+            check()
+            text = "\n".join(plan["lines"])
+            return dict(lines=plan["lines"]), dict(text=text, digest=plan["confirm"])
         if op == "doctor_fix":
             import az_diagnosis_repair as repair
             try:
@@ -405,7 +433,7 @@ def respond(root: Path, raw: bytes) -> Payload:
                     return repair.apply(root, data["fix"], saved["digest"], approve)
                 proposal = repair.preview(root, data["fix"])
                 check()
-                return dict(text=proposal["text"]), proposal
+                return dict(text=proposal["text"], **({"finish": True} if proposal.get("finish") else {})), proposal
             except repair.Refused as exc:
                 raise Refused(str(exc)) from None
         if op == "whatsapp":
@@ -452,7 +480,14 @@ def respond(root: Path, raw: bytes) -> Payload:
 
     try:
         result = confirmed(root, "components", actor, request, data.get("confirm",""), perform)
+    except FileNotFoundError as exc:
+        if (op == "ingress" and data.get("confirm")
+                and exc.filename == str(root / "run/az-hub/components" / str(actor))):
+            raise Refused("План уже использован или устарел. Откройте настройки заново.") from None
+        raise
     except ExpiredTicket:
+        if op == "ingress":
+            raise Refused("План устарел. Откройте настройки заново.") from None
         if op != "doctor_fix":
             raise
         raise Refused("Время подтверждения истекло. Откройте новый план исправления.") from None
@@ -465,9 +500,10 @@ def respond(root: Path, raw: bytes) -> Payload:
 
 
 def reply(root: Path, raw: bytes) -> Payload:
+    import az_ingress
     try:
         return respond(root, raw)
-    except (Refused, az_mtproxyl.Refused, az_calls_linux.Refused) as exc:
+    except (Refused, az_ingress.Refused, az_mtproxyl.Refused, az_calls_linux.Refused) as exc:
         return dict(error="validation", message=str(exc))
 
 

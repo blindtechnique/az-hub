@@ -19,6 +19,7 @@ import aiogram_stub
 aiogram_stub.install()
 import az_bot_reader as service
 import az_clients
+import az_metrics
 import az_bot_presence as live
 import registry_reader as reader
 
@@ -874,7 +875,16 @@ with socket.socket(socket.AF_UNIX) as conn:
                     self.fail(child.communicate()[1])
                 self.assertEqual(child.returncode,0,err)
                 self.assertEqual(output.strip(),"ok")
-        self.assertEqual(before,contents())
+        # The privileged reader records aggregate latency for card reads. The
+        # renderer must not see the samples or modify any of the server files.
+        after = contents()
+        metrics = self.root / az_metrics.DIRECTORY / "local.db"
+        self.assertEqual(metrics.parent.stat().st_mode & 0o077, 0)
+        self.assertEqual(set(az_metrics.totals(self.root)), {"card"})
+        _, samples = after.pop(metrics)
+        for value in (self.key.encode(), b"alex", b"private-test", b"public-test", b"office"):
+            self.assertNotIn(value, samples)
+        self.assertEqual(before, after)
 
 
 CHILD = r"""

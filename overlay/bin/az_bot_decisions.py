@@ -170,6 +170,9 @@ def decision(root: Path, actor: int, request: Payload, token: str, worker: str, 
             require(changed.rowcount == 1)
         authorize()
         result: Payload = dict(saved=True, id=rid, state="done", notify=row["uid"], card=key)
+        if actor:
+            from az_bot_outbound import notify
+            notify(root, actor, row["uid"], "decision", rid)
         if row["kind"] == "lost":
             result["revoked"] = True
         if target["op"] == "template-new":

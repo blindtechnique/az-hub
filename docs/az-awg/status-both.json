@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "service": "antizapret",
+      "version": "2",
+      "mode": "antizapret",
+      "iface": "antizapret-awg",
+      "port": 35233,
+      "clients": [
+        "phone"
+      ]
+    },
+    {
+      "service": "vpn",
+      "version": "2",
+      "mode": "vpn",
+      "iface": "vpn-awg",
+      "port": 35234,
+      "clients": []
+    },
+    {
+      "service": "antizapret3",
+      "version": "3.1",
+      "mode": "antizapret",
+      "iface": "antizapret-awg3",
+      "port": 35235,
+      "clients": [
+        "phone"
+      ]
+    },
+    {
+      "service": "vpn3",
+      "version": "3.1",
+      "mode": "vpn",
+      "iface": "vpn-awg3",
+      "port": 35236,
+      "clients": [
+        "tablet"
+      ]
+    }
+  ]
+}

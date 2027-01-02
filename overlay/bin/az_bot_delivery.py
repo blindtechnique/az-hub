@@ -439,7 +439,13 @@ def respond(root: Path, raw: bytes) -> Payload:
         result, audit_key = export(root, **request)
     if grant(root, actor) != epoch:
         raise PermissionError
+    from az_bot_outbound import assets
+    if op == "icon" and result.get("icon"):
+        assets(root, actor, result, op)
     if op in ("first", "files", "export", "subscriptions") or result.get("url"):
+        assets(root, actor, result, op)
+        if grant(root, actor) != epoch:
+            raise PermissionError
         if not token:
             import az_audit
             with az_audit.action(root, actor, "link" if result.get("url") else "export", audit_key):

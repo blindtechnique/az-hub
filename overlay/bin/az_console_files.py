@@ -329,6 +329,11 @@ def local_file(root, card, row, *, mobile=False, show_qr=False):
         label = "MikroTik · перед импортом проверьте шлюз и пересечения с LAN"
     if raw != current_raw:
         raise ValueError("Файл изменился. Откройте профиль заново.")
+    if fmt == "ovpn" and not vendor:
+        group = hub.load(root / hub.STORE).get(card["id"], {})
+        raw = share.with_reserve(raw, group, row["ref"], root=root)
+    elif fmt in share.WG_FORMATS and not vendor:
+        raw = share.az_entrypoints.wireguard(root, raw)
     if preset:
         try:
             import client_testa

@@ -29,13 +29,13 @@ BACKUPS = Path("/var/backups/az-vless-tools")
 BOT = "awg-bot.service"
 TIMER = "awg-stats.timer"
 SCRIPTS = (
-    *az_paths.MTPROXYL_MODULES, *az_paths.CALL_MODULES,
+    *az_paths.MTPROXYL_MODULES, *az_paths.CALL_MODULES, *az_paths.MOVE_MODULES, *az_paths.NODE_READERS,
     "az_paths.py", "az_state_readers.py", "az_setup_runner.py", "az_base_update.py", "awg_state.py", "awg_archive.py",
     "az_list_guard.py", "az_dns_guard.py", "az_warp.py",
-    *az_paths.STATS_MODULES, "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_reports.py", "az_ovpn_events.py",
+    *az_paths.STATS_MODULES, "awg_stats.py", "az_geo.py", "az_audit.py", "az_approval.py", "az_schedule.py", "az_awg_import.py", "az_reports.py", "az_ovpn_events.py",
     "az_console.py", "az_console_info.py", "az_console_common.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py", "az_identity.py",
     *az_paths.REGISTRY_MODULES, "az_clients.py", "az_access.py", "az_quota.py", "az_speed.py", "az_queues.py", "az_ovpn_speed.py", "az_vless_speed.py", "az_share.py", "az_incy.py", "az_router.py",
-    *az_paths.DOCTOR_MODULES, "awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "awg2-verify-profile.py",
+    *az_paths.DOCTOR_MODULES, "az_kmod.py", "awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "awg2-verify-profile.py",
 )
 # The update journal wraps deploy(files, start_bot, existing). Pass migration
 # state through its existing call without changing the saved rollback API.
@@ -322,6 +322,10 @@ def install(args):
     original = bot_unit.read_bytes() if bot_unit.is_file() else None
     existing = original is not None
     env = az_paths.data(DEST) / "bot.env"
+    node_only = os.environ.get("AZ_HUB_NODE_INSTALL") == "1"
+    if node_only:
+        require(not existing and not env.exists() and not args.bot,
+                "Подключаемый сервер работает без второго бота. Проверьте прежнюю установку.")
     print("Общий Доктор и накопительная статистика. Включим ежеминутный сбор.")
     print("Для настройки скорости экземпляры OpenVPN без обработчика перезапустятся. Подключения к ним прервутся.")
     print("Копия базы и заменяемых файлов будет в", BACKUPS)
@@ -330,6 +334,8 @@ def install(args):
         print("Сохраним настройки бота. При смене кода работающий бот перезапустится, остановленный останется выключенным.")
         current = ctl("is-active", BOT, check=False)
         print("Состояние бота", current)
+    elif node_only:
+        print("Подключаемый сервер · управление через общий бот после приглашения.")
     else:
         print("Можно подключить Telegram-бота отдельно. Для нового бота могут понадобиться python3-venv и зависимости.")
     files = {DEST / name: ((ROOT / "overlay/bin" / name).read_bytes(), 0o755) for name in SCRIPTS}
@@ -366,12 +372,12 @@ def install(args):
             require(all(Path(path) == az_paths.data(DEST) / "stats.db" for path in dbs),
                     "Нестандартная база AWG. Проверьте AWG_STATS_DB до обновления")
     if args.plan:
-        print("Бот", "обновить" if existing else ("подключить" if args.bot else "по выбору"))
+        print("Бот", "на управляющем сервере" if node_only else "обновить" if existing else ("подключить" if args.bot else "по выбору"))
         return
     visual = not args.yes and wizard_ui().interactive()
     if not visual and not args.yes and not confirm("Установить или обновить инструменты?", True):
         return
-    start = not existing and (args.bot or (not args.yes and confirm(
+    start = not existing and not node_only and (args.bot or (not args.yes and confirm(
         "Запустить бота с сохранённым bot.env?" if env.exists() else "Добавить Telegram-бота?", not env.exists())))
     if visual:
         preview = ["Статистика · сбор каждую минуту", "Диагностика · Доктор", f"Резервная копия · {BACKUPS}",

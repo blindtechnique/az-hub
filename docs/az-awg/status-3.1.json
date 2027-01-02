@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "service": "antizapret3",
+      "version": "3.1",
+      "mode": "antizapret",
+      "iface": "antizapret-awg3",
+      "port": 35235,
+      "clients": [
+        "phone"
+      ]
+    },
+    {
+      "service": "vpn3",
+      "version": "3.1",
+      "mode": "vpn",
+      "iface": "vpn-awg3",
+      "port": 35236,
+      "clients": [
+        "tablet"
+      ]
+    }
+  ]
+}

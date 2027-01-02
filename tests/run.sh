@@ -18,7 +18,7 @@ if [ -z "$FILTER" ]; then
     "$PY" tests/preflight.py || exit 1
 fi
 
-pass=0; fail=0; skipped=0
+pass=0; fail=0; skipped=0; selected=0
 FAILED=""
 
 ok()   { printf '  \033[1;32m✔\033[0m %s\n' "$1"; pass=$((pass+1)); }
@@ -40,8 +40,25 @@ run() {  # run <имя> <команда…>
         *"$FILTER"*) ;;
         *) skipped=$((skipped+1)); return 0 ;;
     esac
-    local out rc
+    local out rc suite reason
+    selected=$((selected+1))
     out="$(timeout 300 "$@" 2>&1)"; rc=$?
+    suite="${2:-}"
+    if [[ "$suite" == -u ]]; then
+        suite="${3:-}"
+    elif [[ "$suite" == -m && "${3:-}" == unittest ]]; then
+        suite="tests/${!#}"
+    fi
+    if [[ ( "$rc" == 0 || "$rc" == 5 ) && "$suite" == tests/test_*.py ]]; then
+        if ! reason="$("$PY" tests/check_suites.py --result "$suite" <<<"$out" 2>&1)"; then
+            rc=1
+            out="$out"$'\n'"$reason"
+        fi
+    fi
+    if [[ "$rc" == 0 && "$suite" == tests/test_* && -z "$out" ]]; then
+        rc=1
+        out="Нет результата проверки $suite"
+    fi
     # Аннотации из вывода набора переиздаём ВСЕГДА, а не только при падении.
     # run() захватывает stdout, поэтому `::notice` от набора, который успешно
     # пропустил свою главную часть (нет unshare), до раннера не доходил — и
@@ -70,6 +87,7 @@ done < <(git ls-files '*.sh' 2>/dev/null || find . -name '*.sh' -not -path './.g
 pyc="$("$PY" -m compileall -q bot overlay tests vless 2>&1)"
 if [ -z "$pyc" ]; then ok "py_compile по всем .py"; else bad "py_compile по всем .py"; printf '%s\n' "$pyc" | sed 's/^/      /'; fi
 run "GitHub Actions и Dependabot" "$PY" tests/test_workflows.py
+run "AZ Hub · метрики и полнота CI" "$PY" tests/test_operations.py
 
 head_ "Установщик"
 run "alpha installer" bash tests/test_alpha_install.sh
@@ -90,9 +108,11 @@ run "Модули установщика и совместимость CLI" "$PY
 run "Установка AWG: модульный патч и возобновление" "$PY" tests/test_integration_split.py
 run "Модули Доктора и совместимость CLI" "$PY" tests/test_doctor_modules.py
 run "Доктор · маршруты, причины и откат исправлений" "$PY" tests/test_doctor_guided.py
+run "Доктор · DNS, смена IP, сравнение VPS и восстановление" "$PY" tests/test_doctor_network.py
 run "Страница подключения · ссылка поддержки в боте и CLI" "$PY" tests/test_page_support.py
 run "Full VPN DNS and compact AWG QR" "$PY" tests/test_dns_qr.py
 run "INCY и общие подписки" "$PY" tests/test_incy.py
+run "Выбор входа VLESS и профиль Авто" "$PY" tests/test_subscription_points.py
 run "Ключи AmneziaVPN и ссылки INCY" "$PY" tests/test_amnezia_export.py
 run "VLESS: профили, изоляция, подписки и откат" "$PY" tests/test_vless.py
 run "REALITY и HTTPS на одном порту" "$PY" tests/test_entry.py
@@ -118,7 +138,11 @@ run "AZ Hub: MTProxyL в Docker и темы Selfmask" "$PY" tests/test_mt_extern
 run "AZ Hub: MTProxyL в карточке Telegram" "$PY" tests/test_mt_bot_card.py
 run "AZ Hub: MTProxyL в консоли" "$PY" tests/test_mt_cli_card.py
 run "AZ Hub: доустановка компонентов из бота" "$PY" tests/test_bot_components.py
+run "AZ Hub · отдельная установка AWG 2.0 и 3.1" "$PY" -m unittest discover -s tests -p test_awg_only.py
+run "AZ Hub · формат и адаптер сторонней панели AWG" "$PY" tests/test_awg_panel.py
+run "AZ Hub · проверка имеющегося сертификата" "$PY" tests/test_site_certificate.py
 run "AZ Hub · звонки WhatsApp и сохранение DCO" "$PY" tests/test_whatsapp.py
+run "Доктор · готовность к перезагрузке и модули DCO" "$PY" tests/test_reboot.py
 run "VLESS и общая скорость карточки" "$PY" tests/test_vless_speed.py
 run "OpenVPN и скорость при смене адреса" "$PY" tests/test_ovpn_speed.py
 run "AZ Hub: общая квота и сессии OpenVPN" "$PY" tests/test_hub_quota.py
@@ -131,6 +155,14 @@ run "AZ Hub: карточки, объединение и видимость оп
 run "AZ Hub: совместимость модулей реестра, CLI и старых подтверждений" "$PY" tests/test_registry_split.py
 run "AZ Hub: выборочная сборка карточки и проверка всего реестра" "$PY" tests/test_registry_selective.py
 run "AZ Hub: постоянные идентификаторы клиентов, устройств и серверов" "$PY" tests/test_hub_identity.py
+run "AZ Hub: перенос карточки между VPS в боте и CLI" "$PY" tests/test_move_vps.py
+run "AZ Hub: управление VPS и подготовленный резерв" "$PY" tests/test_nodes.py
+run "AZ Hub: отдельное управление, подключение VPS и создание по шаблону" "$PY" tests/test_nodes_workflow.py
+run "AZ Hub: общий /my, управляющая служба и наблюдение за VPS" "$PY" tests/test_nodes_portal.py
+run "AZ Hub: аварийная копия, изоляция и прежние адреса" "$PY" tests/test_node_recovery.py
+run "AZ Hub: группы резервирования, сверка и удаление VPS" "$PY" tests/test_nodes_groups.py
+run "AZ Hub: внешний вход и пассивный антисканер" "$PY" tests/test_ingress.py
+run "AZ Hub: свой nginx-stream, MTProxyL и сохранность сторонних правил" "$PY" tests/test_relay.py
 run "AZ Hub: перенос VLESS и HWID" "$PY" tests/test_move_vless.py
 run "AZ Hub: привязки Telegram при переносе" "$PY" tests/test_move_telegram.py
 run "AZ Hub: перенос трафика по идентификаторам" "$PY" tests/test_move_traffic.py
@@ -296,6 +328,10 @@ printf '\n\033[1m%s\033[0m\n' "Итог"
 printf '  прошло %d, упало %d' "$pass" "$fail"
 [ "$skipped" -gt 0 ] && printf ', пропущено по фильтру %d' "$skipped"
 printf '\n'
+if [ "$selected" = 0 ]; then
+    printf 'Нет наборов для фильтра %s\n' "$FILTER" >&2
+    exit 1
+fi
 if [ "$fail" != 0 ]; then
     printf '  упавшие:%s\n' "$FAILED"
     exit 1

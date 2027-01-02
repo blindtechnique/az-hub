@@ -256,14 +256,14 @@ async def dispatch(job, archives, admins):
             status = await asyncio.to_thread(call, uid, "key-status", stamp=stamp)
             if not status["saved"]:
                 if await permitted():
-                    await archives.bot.send_message(uid, "🔐 Отправка пропущена. Сохраните личный пароль в разделе «Бэкап». Расписание сохранено.",
+                    await archives.bot.send_message(uid, core.NO_PASSWORD,
                                                     reply_markup=kb([[("🔐 Пароль бэкапов", "archive:key")]]))
                 return
             await archives.scheduled_job(uid, permitted, key, stamp)
         ok = True
     except Exception:
         if await permitted():
-            await archives.bot.send_message(uid, "⚠️ Задание не завершено. Проверьте сервер и повторите вручную.")
+            await archives.bot.send_message(uid, core.JOB_FAILED)
     finally:
         await asyncio.to_thread(call, uid, "finish", job=key, stamp=stamp, arg="ok" if ok else "error")
 

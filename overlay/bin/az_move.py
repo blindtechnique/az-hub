@@ -1,18 +1,21 @@
-"""Root-only, offline single-card transfer agent for two isolated lab VMs.
+"""Root-only, offline single-card transfer agent for two compatible hosts.
 
 Never send a payload to a terminal. The paired controller runs both endpoints
-over pinned local SSH transports and holds both registry writers throughout.
+over pinned SSH transports and holds both registry writers throughout.
 """
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
 import stat
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 if __name__ == "__main__":
@@ -30,7 +33,7 @@ import az_move_vless as vless
 import az_mt_store as mt
 import az_quota
 import az_share
-from move_protocol import IDLE, digest
+from az_move_protocol import IDLE, SENDING, STALE, digest, persistent, plan_digest
 
 Record = dict[str, Any]
 LIVE = Path("/")
@@ -67,8 +70,22 @@ def sync_dir(folder: Path) -> None:
         os.close(fd)
 
 
+def transaction_dir(root: Path) -> Path:
+    # Only a controller explicitly configured for systemd uses this writable
+    # subdirectory. Older agents keep the original private, host-local files.
+    base = root / "var/lib/az-hub"
+    folder = base / "node-control"
+    if not os.path.lexists(folder):
+        return base
+    info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o077 and folder.resolve() == folder)
+    require(not os.path.lexists(base / "card-move.json"), "Завершите подготовку управляющей службы")
+    return folder
+
+
 def journal_path(root: Path) -> Path:
-    return root / "var/lib/az-hub/card-move.json"
+    return transaction_dir(root) / "card-move.json"
 
 
 def journal(root: Path) -> Record:
@@ -80,8 +97,8 @@ def journal(root: Path) -> Record:
     require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
             and meta.st_nlink == 1 and not meta.st_mode & 0o077 and meta.st_size < LIMIT)
     data = json.loads(path.read_bytes())
-    require(data["phase"] in ("outgoing", "withdrawn", "incoming", "sent", "received", "cancelled"))
-    if data["phase"] in ("outgoing", "withdrawn"):
+    require(data["phase"] in (*SENDING, *IDLE[1:], "incoming", "returning", "restoring"))
+    if data["phase"] in (*SENDING, "restoring"):
         require(digest(data["message"]) == data["tx"] and data["route"] == data["message"]["route"])
     return data
 
@@ -89,8 +106,14 @@ def journal(root: Path) -> Record:
 def write_journal(root: Path, phase: str, message: Record) -> None:
     path = journal_path(root)
     data = dict(phase=phase, route=message["route"], tx=digest(message))
-    if phase in ("outgoing", "withdrawn"):
+    if phase in (*SENDING, "restoring"):
         data["message"] = message
+    elif phase == "sent":
+        # A retry may carry the original approval after a lost final response.
+        # Keep only its fingerprint alongside the exact receipt.
+        approval = plan_digest(message)
+        if approval != data["tx"]:
+            data["approval"] = approval
     raw = json.dumps(data, separators=(",", ":")).encode()
     require(len(raw) < LIMIT - 1024, "Карточка превышает допустимый размер")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
@@ -132,13 +155,13 @@ def selection(root: Path, client: str) -> tuple[str, Record, list[str]]:
     require(len(keys) == 1, "Нужна зарегистрированная карточка с указанным ID")
     key = keys[0]
     group = groups[key]
-    card = hub.cards(inventory, groups).get(key)
+    card = hub.cards(inventory, groups).get(key, {})
     require(card and not card["missing"] and not group.get("retired") and not group.get("deleting"),
             "Карточка неполна или ожидает удаления")
     require(all(p["source"] in ("vless", "openvpn") or "/" in p["source"] for p in card["profiles"]),
             "Неизвестный тип профиля в карточке")
     names = sorted(p["name"] for p in card["profiles"] if p["source"] == "vless")
-    require(names, "Для переноса нужна карточка с VLESS")
+    require(group["refs"], "В карточке нет профилей для переноса")
     return key, group, names
 
 
@@ -151,7 +174,9 @@ def verify_scope(p: Record) -> set[str]:
     """Cross-check the manifests before any adapter may mutate files or history."""
     group = p["group"]
     users = p["vless"]["users"]
-    require(sorted(users) == p["names"] and users)
+    require(sorted(users) == p["names"] and group["refs"])
+    if not users:
+        require(p["vless"] == {"users": {}} and not p["traffic"])
     refs = {hub.fingerprint("vless", [u["az"], u["vpn"]]) for u in users.values()}
     require(len(refs) == len(users))
     if "native" in p:
@@ -214,18 +239,21 @@ def runtime(root: Path, p: Record, *, receiving: bool) -> None:
             require(not az_queues.file(key).exists(), "Остались очереди скорости")
 
 
-def capture(root: Path, client: str, *, checkpoint: bool = False) -> Record:
+def capture(root: Path, client: str, *, checkpoint: bool = False, replica: bool = False) -> Record:
+    require(not (checkpoint and replica))
     key, group, names = selection(root, client)
     rows = native_rows(root, group)
     if checkpoint:
-        vless.checkpoint(root)
+        if names:
+            vless.checkpoint(root)
         if rows:
-            native_traffic.checkpoint(root, rows)
+            with wg._locked(root):
+                native_traffic.checkpoint(root, rows)
         groups = hub.load(root / hub.STORE)
         if az_quota.account(root, {key: groups[key]}, hub.inspect(root)):
             hub.save(root / hub.STORE, groups)
         key, group, names = selection(root, client)
-    profiles = vless.export(root, names)
+    profiles = vless.export(root, names) if names else {"users": {}}
     require(profiles)
     require(all(user.get("hub_access") == hub.profile_access(group, "vless") for user in profiles["users"].values()),
             "Сначала выполните сверку прав и квот VLESS с реестром")
@@ -233,7 +261,7 @@ def capture(root: Path, client: str, *, checkpoint: bool = False) -> Record:
                      telegram=telegram.export(root, key, group), traffic=traffic.export(root, profiles["users"]))
     if rows:
         p["native"] = dict(wg=wg.export(root, [r for r in rows if "/" in r["source"]]),
-                           ovpn=ovpn.export(root, [r for r in rows if r["source"] == "openvpn"]),
+                           ovpn=ovpn.export(root, [r for r in rows if r["source"] == "openvpn"], replica=replica),
                            traffic=native_traffic.export(root, rows))
     verify_scope(p)
     return p
@@ -255,6 +283,9 @@ def page_tokens(group: Record) -> set[str]:
 
 
 def validate_target(root: Path, payload: Record, retry: bool) -> None:
+    if "route_cache" in payload:
+        from az_recovery_network import checked
+        checked(root, payload)
     key, group, names = payload["key"], payload["group"], payload["names"]
     check_local_proxy(root, group["client_id"])
     groups = hub.load(root / hub.STORE)
@@ -280,8 +311,9 @@ def validate_target(root: Path, payload: Record, retry: bool) -> None:
             for dev in az_ovpn_speed.TUNNELS:
                 if (az_ovpn_speed.SERVER / (dev + ".conf")).exists():
                     az_ovpn_speed.active(dev)
-        az_vless_speed.targets([{"ref": hub.fingerprint("vless", [u["az"], u["vpn"]]), "name": name}
-                                for name, u in payload["vless"]["users"].items()], {}, preview=True)
+        if names:
+            az_vless_speed.targets([{"ref": hub.fingerprint("vless", [u["az"], u["vpn"]]), "name": name}
+                                    for name, u in payload["vless"]["users"].items()], {}, preview=True)
     require(not group.get("deleting") and not group.get("retired"))
     tokens = page_tokens(group)
     resident_pages: set[str] = set()
@@ -299,10 +331,11 @@ def validate_target(root: Path, payload: Record, retry: bool) -> None:
         if (row["name"] or "").casefold() in taken_names or row["ref"] in refs:
             require(retry and current == group and row["ref"] in refs, "На втором узле уже есть этот профиль")
     require(page_base(root, group) == payload["page"], "Не совпадает адрес страницы подключения")
-    require(retry or not vless.export(root, names), "Профили уже активны на втором узле")
+    require(retry or not names or not vless.export(root, names), "Профили уже активны на втором узле")
     # Standalone pages use /connect. Only shared /az routes compete with VLESS.
     incoming_pages = set() if (group.get("share") or {}).get("standalone") else tokens
-    vless.check(root, names, payload["vless"], incoming_pages=incoming_pages, resident_pages=resident_pages)
+    if names or incoming_pages:
+        vless.check(root, names, payload["vless"], incoming_pages=incoming_pages, resident_pages=resident_pages)
     traffic.check_cursors(root, payload["vless"]["users"])
     hist = traffic.export(root, payload["vless"]["users"])
     require(not hist or (retry and hist == payload["traffic"]), "Конфликт истории трафика")
@@ -326,11 +359,11 @@ def registry(root: Path, payload: Record, add: bool) -> None:
 
 def matches(current: Record, planned: Record) -> bool:
     return (telegram.matches(current["telegram"], planned["telegram"])
-            and current == dict(planned, telegram=current["telegram"]))
+            and current == dict(persistent(planned), telegram=current["telegram"]))
 
 
 def verify_withdrawn(root: Path, p: Record, *, received: bool = False) -> None:
-    require(not vless.export(root, p["names"]) and not traffic.export(root, p["vless"]["users"])
+    require((not p["names"] or not vless.export(root, p["names"])) and not traffic.export(root, p["vless"]["users"])
             and not telegram.export(root, p["key"], p["group"]) and p["key"] not in hub.load(root / hub.STORE))
     if native := p.get("native"):
         if received:
@@ -348,8 +381,7 @@ def verify_withdrawn(root: Path, p: Record, *, received: bool = False) -> None:
 def withdraw(root: Path, data: Record) -> None:
     p = data["payload"]
     check_local_proxy(root, data["route"]["client"])
-    users = p["vless"]["users"]
-    if vless.export(root, p["names"]):
+    if (vless.export(root, p["names"]) if p["names"] else journal(root)["phase"] == "outgoing"):
         # A previous controller may have disconnected after prepare. A fresh
         # sample must still match before the first destructive step.
         current = capture(root, data["route"]["client"], checkpoint=True)
@@ -357,34 +389,89 @@ def withdraw(root: Path, data: Record) -> None:
             # VLESS is always withdrawn first. If still fully present, no
             # withdrawal has begun and the old confirmation can be retired.
             write_journal(root, "cancelled", data)
-            raise Conflict("Карточка или расход изменились. Сформируйте план заново")
-    vless.replace(root, p["names"], p["vless"], {})
+            raise Conflict(STALE)
+        if not p["names"]:
+            write_journal(root, "removing", data)
+    unpublish(root, p)
+    write_journal(root, "withdrawn", data)
+
+
+def unpublish(root: Path, p: Record) -> None:
+    users = p["vless"]["users"]
+    if p["names"]:
+        vless.replace(root, p["names"], p["vless"], {})
     if native := p.get("native"):
-        ovpn.replace(root, native["ovpn"], {})
-        wg.replace(root, native["wg"], {})
-        native_traffic.replace(root, native["traffic"], {})
+        with wg._locked(root):
+            ovpn.replace(root, native["ovpn"], {})
+            wg.replace(root, native["wg"], {})
+            from az_recovery_network import apply_cache
+            apply_cache(root, p, remove=True)
+            native_traffic.replace(root, native["traffic"], {})
     traffic.replace(root, users, p["traffic"], {})
     telegram.replace(root, p["key"], p["group"], p["telegram"], {})
     registry(root, p, False)
     runtime(root, p, receiving=False)
     verify_withdrawn(root, p)
-    write_journal(root, "withdrawn", data)
 
 
-def receive(root: Path, data: Record) -> None:
+def receive(root: Path, data: Record, *, restoring: bool = False) -> None:
     p = data["payload"]
     registry(root, p, True)
     traffic.replace(root, p["vless"]["users"], {}, p["traffic"])
     if native := p.get("native"):
-        native_traffic.replace(root, {}, native["traffic"])
-        wg.replace(root, {}, native["wg"])
-        ovpn.verify_access(native["ovpn"], hub.profile_access(p["group"], "openvpn"))
-        ovpn.replace(root, {}, native["ovpn"])
-    vless.replace(root, p["names"], {}, p["vless"])
+        with wg._locked(root):
+            from az_recovery_network import apply_cache
+            apply_cache(root, p)
+            native_traffic.replace(root, {}, native["traffic"])
+            wg.replace(root, {}, native["wg"])
+            ovpn.verify_access(native["ovpn"], hub.profile_access(p["group"], "openvpn"))
+            ovpn.replace(root, {}, native["ovpn"])
+    if p["names"]:
+        vless.replace(root, p["names"], {}, p["vless"])
     runtime(root, p, receiving=True)
     telegram.replace(root, p["key"], p["group"], {}, p["telegram"])
     require(matches(capture(root, data["route"]["client"]), p), "Проверьте данные на узле назначения")
-    write_journal(root, "received", data)
+    if not restoring:
+        from az_reserve import receipt_path
+        receipt_path(root, data["route"]["client"]).unlink(missing_ok=True)
+    write_journal(root, "cancelled" if restoring else "received", data)
+
+
+def abort(root: Path, node: str, state: Record, data: Record) -> None:
+    """Fence this admission on the receiver, even when receive never arrived."""
+    route, p, tx = data["route"], data["payload"], digest(data)
+    require(node == route["destination"])
+    verify_scope(p)
+    check_local_proxy(root, route["client"])
+    if state["tx"] == tx:
+        require(state["route"] == route and state["phase"] in ("incoming", "returning", "cancelled"),
+                "Приёмник уже активировал карточку. Для возврата нужен новый план")
+        if state["phase"] != "cancelled":
+            # Never erase a new grant, profile or counter during compensation.
+            validate_target(root, p, retry=True)
+            write_journal(root, "returning", data)
+            unpublish(root, p)
+    else:
+        require(state["phase"] in IDLE and state["tx"] == data["previous"][1])
+    verify_withdrawn(root, p, received=True)
+    write_journal(root, "cancelled", data)
+
+
+def restore(root: Path, state: Record, receipt: Record | None) -> None:
+    route, data = state["route"], state["message"]
+    require(receipt == dict(server=route["destination"], phase="cancelled", tx=state["tx"], route=route),
+            "Нет подтверждения отмены с принимающего VPS")
+    p = data["payload"]
+    if state["phase"] == "outgoing" and (not p["names"] or vless.export(root, p["names"])):
+        # No destructive step yet. Keep any more recent source policy and usage.
+        capture(root, route["client"])
+        write_journal(root, "cancelled", data)
+        return
+    if state["phase"] == "withdrawn":
+        verify_withdrawn(root, p)
+    validate_target(root, p, retry=state["phase"] != "withdrawn")
+    write_journal(root, "restoring", data)
+    receive(root, data, restoring=True)
 
 
 def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Record | None = None) -> Record:
@@ -392,7 +479,13 @@ def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Rec
     state = journal(root)
     phase = state["phase"]
     if op == "status":
-        return dict(server=node, phase=phase, tx=state["tx"], route=state["route"])
+        status = dict(server=node, phase=phase, tx=state["tx"], route=state["route"])
+        if phase == "sent" and "approval" in state:
+            status["approval"] = state["approval"]
+        return status
+    if op == "standby-status":
+        from az_reserve import receipt
+        return receipt(root, client)
     if op == "certificates":
         require(phase in IDLE)
         _, group, _ = selection(root, client)
@@ -404,11 +497,16 @@ def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Rec
                     compatibility=next(iter(certs.values()))["compatibility"])
     if op == "read":
         require(phase in IDLE)
-        return capture(root, client)
-    if op in ("withdraw", "finish", "resume"):
-        require(phase in ("outgoing", "withdrawn") and tx == state["tx"] and state["route"]["source"] == node)
+        from az_recovery_network import snapshot
+        return snapshot(root, capture(root, client))
+    if op in ("withdraw", "finish", "resume", "restore"):
+        require(phase in (*SENDING, "restoring") and tx == state["tx"] and state["route"]["source"] == node)
+        if op == "restore":
+            restore(root, state, message)
+            return {}
         if op == "resume":
             return state["message"]
+        require(phase in SENDING)
         if op == "finish":
             require(phase == "withdrawn")
             if message is not None:
@@ -416,7 +514,7 @@ def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Rec
                                         tx=tx, route=state["route"]), "Конфликт квитанций переноса")
                 verify_withdrawn(root, state["message"]["payload"], received=True)
             write_journal(root, "sent", state["message"])
-        elif phase == "outgoing":
+        elif phase in ("outgoing", "removing"):
             withdraw(root, state["message"])
         else:
             verify_withdrawn(root, state["message"]["payload"])
@@ -432,21 +530,34 @@ def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Rec
         require(rows and all(g["client_id"] != route["client"] and set(g["refs"]).isdisjoint(
             r["ref"] for r in rows) for g in hub.load(root / hub.STORE).values()))
         require(message["compatibility"] == ovpn.server_context(root), "Не совпадают настройки серверов OpenVPN")
-        ovpn.reserve(root, rows)
+        with wg._locked(root):
+            ovpn.reserve(root, rows)
         return {}
     p = message["payload"]
     require(route["source"] != route["destination"] and route["client"] == p["group"]["client_id"])
-    if op == "prepare":
+    if op == "abort":
+        abort(root, node, state, message)
+    elif op == "prepare":
         require(node == route["source"] and phase in IDLE
                 and message["previous"][0] == state["tx"])
-        require(capture(root, route["client"], checkpoint=True) == p,
-                "Обновлены счётчики или права. Сформируйте план заново")
+        current = capture(root, route["client"], checkpoint=True)
+        require(current == persistent(p), STALE)
+        if "route_cache" in p:
+            from az_recovery_network import checked, snapshot
+            observed = checked(root, snapshot(root, current))
+            for key, (real, until) in checked(root, p).items():
+                target, expires = observed.get(key, ("", 0))
+                require(target == real and until <= expires + 2, STALE)
         write_journal(root, "outgoing", message)
-    elif op in ("check", "receive"):
+    elif op in ("check", "receive", "standby"):
         retry = phase == "incoming" and state["tx"] == tx
         require(node == route["destination"] and (retry or
                 (phase in IDLE and message["previous"][1] == state["tx"])))
         validate_target(root, p, retry)
+        if op == "standby":
+            from az_reserve import stamp
+            require(not retry)
+            return stamp(root, message, tx)
         if op == "receive":
             write_journal(root, "incoming", message)
             receive(root, message)
@@ -455,25 +566,142 @@ def request(root: Path, op: str, *, client: str = "", tx: str = "", message: Rec
     return {}
 
 
-def serve() -> None:
+@contextlib.contextmanager
+def locked(root: Path) -> Iterator[None]:
+    # Quota sampling starts before the registry lock. Drain that short
+    # write without holding the native lock needed by the VLESS child.
+    # A single attempt must not block a concurrent reverse move.
+    window = native_traffic.stats.poll_window(transfer=True) if root == LIVE else contextlib.nullcontext()
+    with window, hub.writer(root / hub.STORE, blocking=False):
+        if root == LIVE:
+            import az_diagnosis_operations as ops
+            require(not ops.blocked(root) and not ops.exists(root, ops.FIX),
+                    "Завершите обновление, исправление или восстановление")
+        yield
+
+
+@contextlib.contextmanager
+def paired_lock(root: Path) -> Iterator[None]:
+    """Wait briefly for a quota writer before the first paired request, never retry a request."""
+    deadline = time.monotonic() + 1.5
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(locked(root))
+                break
+            except BlockingIOError:
+                # The failed context has released both the poll gate and the
+                # action lock. Do not retain them while waiting for the writer.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.05, remaining))
+        yield
+
+
+def paired_request(root: Path, op: str, **args: Any) -> Record:
+    if op.startswith("dr-"):
+        import az_recovery
+        return az_recovery.request(root, op, **args)
+    if op == "inventory":
+        from az_nodes import inventory
+        require(not args)
+        return inventory(root)
+    if root == LIVE:
+        if op in ("prepare", "check", "standby", "withdraw", "receive", "restore", "abort"):
+            data = (args.get("message") or {}).get("payload") or journal(root).get("message", {}).get("payload", {})
+            if data.get("names"):
+                require(not subprocess.check_output(
+                    ["ip", "netns", "exec", "az-vless", "ss", "-tnH", "state", "established"],
+                    timeout=8, stderr=subprocess.DEVNULL).strip(),
+                    "Дождитесь завершения сеансов VLESS на обоих VPS")
+        if op == "finish":
+            require(args.get("message"), "Приёмник не подтвердил активацию")
+    return request(root, op, **args)
+
+
+def serve(*, paired: bool = False, observe: bool = False, managed: str = "") -> None:
     require(os.geteuid() == 0 and sys.flags.isolated)
     os.umask(0o077)
-    with hub.writer(LIVE / hub.STORE):
-        while line := sys.stdin.buffer.readline(LIMIT):
+    serve_stream(LIVE, paired=paired, observe=observe, managed=managed)
+
+
+def serve_stream(root: Path, *, paired: bool, observe: bool = False, managed: str = "") -> None:
+    require(not observe or paired)
+    if managed:
+        import az_nodes_join
+        require(paired and not observe)
+        az_nodes_join.agent(root, managed)
+    guard = contextlib.nullcontext() if observe else (paired_lock(root) if paired else hub.writer(root / hub.STORE))
+    channel = ""
+    with contextlib.ExitStack() as stack:
+        while True:
+            if paired:
+                signal.alarm(180)
+            line = sys.stdin.buffer.readline(LIMIT)
+            if paired:
+                signal.alarm(0)
+            if not line:
+                break
             try:
                 require(line.endswith(b"\n") and len(line) < LIMIT)
                 with contextlib.redirect_stdout(sys.stderr):
-                    maintenance()
-                    result = request(LIVE, **json.loads(line))
+                    query = json.loads(line)
+                    if managed and query.get("op") != "enrol":
+                        require(az_nodes_join.agent(root, managed)["active"] is True)
+                    if not channel and managed and query.get("op") == "enrol":
+                        channel = "done"
+                        query.pop("op")
+                        result = az_nodes_join.activate(root, managed, query)
+                    elif not channel and managed and query.get("op") == "manage":
+                        import az_nodes_admin
+                        require(len(line) <= 4096 and query.keys() == {"op", "body"})
+                        channel = "done"
+                        result = az_nodes_admin.respond(root, query["body"])
+                    elif not channel and paired and query == {"op": "health"}:
+                        import az_nodes_monitor
+                        result = az_nodes_monitor.health(root)
+                        channel = "done"
+                    elif not channel and paired and not observe and query == {"op": "portal-status"}:
+                        import az_nodes_portal
+                        result = az_nodes_portal.hello(root)
+                        channel = "portal"
+                    elif channel == "portal":
+                        channel = "done"
+                        require(len(line) <= 2048 and query.keys() == {"op", "request"} and query["op"] == "portal")
+                        result = az_nodes_portal.answer(root, query["request"])
+                    elif observe:
+                        channel = "observe"
+                        require(query in ({"op": "status"}, {"op": "inventory"}))
+                        if query["op"] == "status":
+                            result = dict(server=az_identity.server_id(root))
+                        else:
+                            # A watcher cannot hold both registry locks while waiting for input.
+                            with locked(root):
+                                result = paired_request(root, "inventory")
+                    else:
+                        if not channel:
+                            stack.enter_context(guard)
+                            channel = "agent"
+                        if paired:
+                            result = paired_request(root, **query)
+                        else:
+                            maintenance()
+                            result = request(root, **query)
                 reply = dict(ok=True, result=result)
             except (Conflict, ovpn.Gate, telegram.OpenConversation) as exc:
                 reply = dict(ok=False, error=str(exc))
             except Exception as exc:
                 reply = dict(ok=False, error=f"Перенос остановлен ({type(exc).__name__}). Проверьте состояние обеих ВМ")
             print(json.dumps(reply, separators=(",", ":")), flush=True)
-            if not reply["ok"]:
+            if channel == "done" or (not reply["ok"] and (not paired or not channel)):
                 break
 
 
 if __name__ == "__main__":
-    serve()
+    if len(sys.argv) == 3 and sys.argv[1] == "--managed-v1":
+        require(sys.argv[2])
+        serve(paired=True, managed=sys.argv[2])
+    else:
+        require(sys.argv[1:] in ([], ["--paired-v1"], ["--observe-v1"]))
+        serve(paired=bool(sys.argv[1:]), observe=sys.argv[1:] == ["--observe-v1"])

@@ -19,6 +19,8 @@ from message_format import traffic, utc
 _reply = ContextVar("client_reply", default=None)
 UNAVAILABLE = "Доступ не подтверждён или данные изменились. Откройте /my или обратитесь к администратору."
 EMPTY = "Нет подтверждённых привязок. Попросите приглашение у администратора."
+PARTIAL = "Не все серверы ответили. Обновите /my через минуту."
+LOCAL_HELP = "💬 Поддержка\n\nПо профилю на другом сервере обратитесь к своему администратору."
 LINKED = "✅ Привязка подтверждена. Откройте /my."
 BUSY = "Повторите через несколько секунд."
 SUPPORT_STALE = ("Обращение недоступно или уже изменилось. Проверьте историю через /my или «Заявки» "
@@ -150,7 +152,8 @@ def _home_buttons(data, hold):
         kind, label = (("access", "Запросить возобновление") if data.get("paused") else
                        ("term", "Запросить продление") if hold == "общий срок истёк" else
                        ("budget", "Запросить дополнительный трафик"))
-        rows.append([pending if kind in active else ("📝 " + label, f"mine:q:k:{key}:{kind}")])
+        if not data.get("remote"):
+            rows.append([pending if kind in active else ("📝 " + label, f"mine:q:k:{key}:{kind}")])
     else:
         if full:
             rows.append([("📱 Управление устройствами", devices[1])])
@@ -168,9 +171,10 @@ def _home_buttons(data, hold):
             rows.append([("✈️ Прокси для Telegram", "mine:proxy:" + key)])
     usage = ("📊 Расход", "mine:usage:" + key)
     rows.append([usage] if full and not hold else [devices, usage])
-    if not any(cb == inbox for row in rows for _, cb in row):
-        rows.append([pending if active else ("📝 Мои заявки", inbox)])
-    rows.append([("💬 Поддержка", "mine:s:mine:" + key)])
+    if not data.get("remote"):
+        if not any(cb == inbox for row in rows for _, cb in row):
+            rows.append([pending if active else ("📝 Мои заявки", inbox)])
+        rows.append([("💬 Поддержка", "mine:s:mine:" + key)])
     rows.append([("⚙️ Подробнее", "mine:details:" + key), ("🔄 Обновить", "mine:card:" + key)])
     if "menu_index" in data:
         rows.append([("👤 Сменить профиль", "mine:list:" + str(data["menu_index"] // BATCH))])
@@ -247,6 +251,16 @@ async def _page(bot, uid, key, fragment=""):
                            proof=("page", key, data["stamp"]))
 
 
+def choices(data, help_menu):
+    cards = data["cards"]
+    return [card for card in cards if not card.get("remote")] if help_menu else cards
+
+
+def choose_text(data):
+    text = "👤 <b>Мой доступ</b>\n\nВыберите профиль."
+    return text + ("\n\n" + PARTIAL if data.get("partial") else "")
+
+
 async def _client(bot, uid, action, message_id, *, start=False, sender_name="", shortcuts=None):
     if action.startswith(("mine:g:", "mine:connect:", "mine:ways:", "mine:router:", "mine:manual:", "mine:proxy:")):
         import client_guide
@@ -269,6 +283,8 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
             if start:
                 return
             return await _reply_to(bot, uid, UNAVAILABLE, message_id=message_id)
+        if not result["cards"] and result.get("partial"):
+            return await _reply_to(bot, uid, PARTIAL, CHECK, message_id=message_id, proof=("mine", "", result["stamp"]))
         if not result["cards"] and result.get("waiting"):
             return await _reply_to(bot, uid, "⏳ Администратор ещё не подтвердил привязку.", CHECK,
                                    message_id=message_id, proof=("mine", "", result["stamp"]))
@@ -283,13 +299,17 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
                                    proof=("mine", "", result["stamp"]))
         if not result["cards"]:
             return await _reply_to(bot, uid, EMPTY, message_id=message_id)
-        if match[1] == "list" and len(result["cards"]) == 1:
+        if match[1] == "list" and len(result["cards"]) == 1 and not result.get("partial"):
             return await _client(bot, uid, "mine:card:" + result["cards"][0]["handle"], message_id,
                                  shortcuts=shortcuts)
-        page = min(int(match[2]), (len(result["cards"]) - 1) // BATCH)
-        part, nav = _pages(result["cards"], page, f"mine:{match[1]}:")
+        cards = choices(result, match[1] == "help")
+        if not cards:
+            return await _reply_to(bot, uid, LOCAL_HELP, [back("mine:list:0")], message_id=message_id,
+                                   proof=("mine", "", result["stamp"]))
+        page = min(int(match[2]), (len(cards) - 1) // BATCH)
+        part, nav = _pages(cards, page, f"mine:{match[1]}:")
         if match[1] == "help":
-            if len(result["cards"]) == 1:
+            if len(cards) == 1:
                 import client_support
                 return await client_support.menu(bot, uid, "mine:s:mine:" + part[0]["handle"], message_id, staff=False)
             rows = [[(item["name"][:60], "mine:s:mine:" + item["handle"])] for item in part]
@@ -299,7 +319,7 @@ async def _client(bot, uid, action, message_id, *, start=False, sender_name="", 
         rows = [[(item["name"][:60], "mine:card:" + item["handle"])] for item in part]
         if shortcuts:
             nav.append([await shortcuts.button_for(uid, page=page)])
-        return await _reply_to(bot, uid, "👤 <b>Мой доступ</b>\n\nВыберите профиль.", rows + nav,
+        return await _reply_to(bot, uid, choose_text(result), rows + nav,
                                message_id=message_id, proof=("mine", "", result["stamp"]))
     match = re.fullmatch(r"mine:(card|page|profiles|details|usage):([0-9a-f]{20})(?::([0-9]{1,5}))?", action)
     if not match:

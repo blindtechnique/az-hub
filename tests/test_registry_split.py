@@ -43,6 +43,19 @@ class RegistryCompatibility(unittest.TestCase):
         self.assertEqual(proc.returncode, status, proc.stderr or proc.stdout)
         return json.loads(proc.stdout)
 
+    def test_role_revoked_before_publish_and_missing_metrics(self):
+        import az_metrics
+        from unittest.mock import Mock
+        check = Mock(side_effect=[None, PermissionError("revoked")])
+        with self.assertRaisesRegex(PermissionError, "revoked"):
+            hub.request(self.root, "merge", WG, VLESS, MERGE, authorize=check)
+        self.assertEqual(check.call_count, 2)
+        self.assertFalse((self.root / hub.STORE).exists())
+        with patch.object(az_metrics, "_path", side_effect=OSError):
+            self.assertEqual(hub.request(self.root, "show", WG)["name"], "alice")
+        self.assertFalse((self.root / hub.STORE).exists())
+        self.assertEqual(self.configs, {p: p.read_bytes() for p in self.configs})
+
     def test_old_bot_plan_confirmed_by_cli_once(self):
         self.assertEqual(self.cli("list"), hub.request(self.root, "list"))
         self.assertEqual(self.cli("request", data={"op": "merge", "key": WG, "arg": VLESS})["confirm"], MERGE)
@@ -96,14 +109,19 @@ class RegistryCompatibility(unittest.TestCase):
         for p in sources:
             shutil.copyfile(p, code / p.name)
         self.assertEqual(self.cli("list", entry=code/"az_clients.py"), hub.request(self.root, "list"))
+        self.assertEqual(self.cli("show", WG, entry=code/"az_clients.py"), hub.request(self.root, "show", WG))
+        self.assertNotIn("az_awg_import.py", names)
+        (code / "az_schedule.py").touch()
         (code / "awg_stats.py").touch()
         names = [p.name for p in az_paths._state_consumers(BIN, code)]
+        self.assertLess(names.index("az_awg_import.py"), names.index("az_schedule.py"))
         for deps, entry in [(az_paths.REGISTRY_MODULES, "az_clients.py"), (az_paths.STATS_MODULES, "awg_stats.py")]:
             self.assertTrue(set(deps) <= set(names[:names.index(entry)]))
 
     def test_legacy_awg_install_includes_every_split_helper(self):
         script = (ROOT / "patches/antizapret-awg-integration.sh").read_text()
-        for name in (*az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES):
+        for name in (*az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
+                     *az_paths.CALL_MODULES, *az_paths.MOVE_MODULES, "az_awg_import.py"):
             self.assertIn(f'"$OVERLAY/bin/{name}"', script)
             self.assertTrue((BIN/name).is_file())
 

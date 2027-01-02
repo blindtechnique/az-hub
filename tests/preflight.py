@@ -10,7 +10,7 @@ import sys
 def main():
     missing = []
     for module, package in (("segno", "python3-segno"), ("qrcode", "python3-qrcode"),
-                            ("PIL.PngImagePlugin", "python3-pil"), ("cryptography", "python3-cryptography")):
+                            ("jsonschema", "python3-jsonschema"), ("PIL.PngImagePlugin", "python3-pil"), ("cryptography", "python3-cryptography")):
         try:
             importlib.import_module(module)
         except (ImportError, OSError):

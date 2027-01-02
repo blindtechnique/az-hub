@@ -2,6 +2,8 @@
 [Unit]
 Description=AZ Hub Telegram API transport
 PartOf=awg-bot.service
+Requires=az-hub-outbound.socket
+After=az-hub-outbound.socket
 BindsTo=az-hub-telegram.socket
 After=az-hub-telegram.socket
 
@@ -13,6 +15,7 @@ LoadCredential=bot.env:/var/lib/az-hub/state/bot.env
 # Only immutable code and pinned dependencies are visible inside the namespace.
 BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@SOURCE@:/run/az-hub-frontend
 BindReadOnlyPaths=/opt/antizapret-awg/bot-envs/@RUNTIME@:/run/az-hub-frontend/venv
+BindReadOnlyPaths=/run/az-hub-outbound/check.sock:/run/az-hub-verify.sock
 ExecStartPre=/usr/bin/test -x /run/az-hub-frontend/venv/bin/python
 ExecStart=/run/az-hub-frontend/venv/bin/python -IB /run/az-hub-frontend/bot/telegram_gateway.py
 WorkingDirectory=/run/az-hub-frontend

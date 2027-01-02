@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from portal_dispatch import (BOT, app, az_bot_reader, bot_jobs, buttons, client_portal,
-                             dispatch, json, registry_reader, Update, User)
+                             dispatch, json, registry_reader, User)
 import test_client_portal
 import client_support
 from aiogram.types import ForceReply, ReplyKeyboardMarkup, ReplyKeyboardRemove
@@ -34,6 +34,19 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
         lost, block = set(), set()
         number = 0
 
+        # Both independent reads must see the same synthetic connection choices.
+        import az_bot_clients
+        original = az_bot_clients.respond
+
+        def service(root, who, op, *args, **kwargs):
+            result = original(root, who, op, *args, **kwargs)
+            if op == "card" and who == 71:
+                import az_guide
+                result["guide"] = [az_guide.offer("vless", "az", "happ", kind="tls", slot=0),
+                                   az_guide.offer("awg", "az", "amnezia", version="3.1", slot=1)]
+            return result
+        self.enterContext(patch.object(az_bot_clients, "respond", side_effect=service))
+
         def exchange(path, req, timeout):
             who, op = req["actor"], req["op"]
             if path == registry_reader.SOCKET:
@@ -43,10 +56,6 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
             calls.append((who, op))
             try:
                 result = dispatch(root, **req)
-                if op == "tg-card" and who == 71:
-                    import az_guide
-                    result["guide"] = [az_guide.offer("vless", "az", "happ", kind="tls", slot=0),
-                                       az_guide.offer("awg", "az", "amnezia", version="3.1", slot=1)]
                 if op in lost:
                     lost.remove(op)
                     raise TimeoutError
@@ -54,7 +63,11 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
             except PermissionError:
                 raise ValueError from None
 
+        from dispatch_policy import DispatchPolicy
+        gate = DispatchPolicy(bot, root)
+
         async def mock_api(bot, method, **kwargs):
+            await gate.send(bot, method)
             if method.__api_method__ == "answerCallbackQuery":
                 return True
             self.assertIn(method.__api_method__, ("editMessageText", "sendMessage"))
@@ -102,7 +115,7 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
             else:
                 update["message"] = message
             start = len(sent)
-            await dp.feed_update(bot, Update.model_validate(update))
+            await gate.feed(dp, bot, update)
             return next((m for m in reversed(sent[start:]) if m.chat_id == uid), None)
 
         async def click(uid, message, label):

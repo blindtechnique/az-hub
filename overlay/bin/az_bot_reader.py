@@ -186,6 +186,7 @@ def features(root: Path) -> Payload:
                  and not path.is_symlink() and path.is_file()]
     pending = (state_dir/".isolated-update-results.json").is_file() or az_paths.late_receipt(base, state_dir)
     return dict(inputs=inputs, endpoints=endpoints, update_pending=pending,
+                controller=(root / "var/lib/az-hub/controller-only").is_file(),
                 selftest=(base/"awg-selftest.py").is_file(), resumable=resumable, bundle=(base/"components.pyz").is_file(), geo=(base/"az_geo.py").is_file(),
                 page=bool(page.get("enabled") and page.get("base")),
                 page_configured=(etc/"az-hub/page.json").is_file(),
@@ -274,6 +275,13 @@ def read_view(root: Path, raw: bytes) -> Payload:
     actor, op, key = decode(raw)
     epoch = grant(root, actor)
     result = view(root, op, key)
+    if op == "features" and result.get("controller"):
+        import az_nodes
+        try:
+            az_nodes.scope(root, az_nodes.load(root), actor)
+            result["server_access"] = True
+        except (ValueError, OSError):
+            result["server_access"] = False
     # Live probes can outlast the grant that started the request.
     if grant(root, actor) != epoch:
         raise PermissionError
@@ -312,10 +320,10 @@ def serve(conn: socket.socket, uid: int, root: Path = Path("/")) -> None:
 
 def serve_request(
     conn: socket.socket, uid: int, root: Path, handler: Callable[[Path, bytes], Payload],
-    max_request: int,
+    max_request: int, *, root_only: bool = False,
 ) -> None:
     """One bounded JSON request per accepted Unix stream. No caller-supplied UID or paths."""
-    if conn.family != socket.AF_UNIX or uid <= 0:
+    if conn.family != socket.AF_UNIX or (uid != 0 if root_only else uid <= 0):
         return
     _, peer, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if peer != uid:

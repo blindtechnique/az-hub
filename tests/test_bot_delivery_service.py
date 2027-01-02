@@ -518,7 +518,7 @@ class Delivery(unittest.TestCase):
                 card = self.call("show")
                 self.assertEqual(reader.card_view(card)["profiles"][0]["version"], version)
                 expected = raw.replace("MTU = 1380", "MTU = 1280")
-                with patch.object(worker, "qr", return_value="png") as qr:
+                with patch.object(worker, "qr", return_value="cG5n") as qr:
                     item, = self.rpc("files", svc+":mobile", key="alex")["files"]
                     qr.assert_called_once_with(expected)
                 self.assertTrue(item["mobile"])

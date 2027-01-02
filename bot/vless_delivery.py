@@ -97,7 +97,9 @@ async def send_link(message, field, label, value, *, png=None):
         except (ImportError, OSError, ValueError):
             await message.answer("QR недоступен. Ссылка отправлена выше.")
         else:
-            await message.answer_photo(FSInputFile(str(path)), caption=label, protect_content=False)
+            from telegram_policy import qr_file
+            photo = qr_file(FSInputFile(str(path)), "" if png else value)
+            await message.answer_photo(photo, caption=label, protect_content=False)
 
 
 async def send_document(message, filename, profile, caption):

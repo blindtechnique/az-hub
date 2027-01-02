@@ -611,11 +611,14 @@ class Profiles(unittest.TestCase):
         c = self.c
         self.assertEqual(n.allocate(ipaddress.ip_network("172.29.0.0/16"), [ipaddress.ip_network(c["az"])], "az"), "172.29.239.0/24")
 
+    @staticmethod
+    def dns_dnat(cidr, dst="127.1.1.1"):
+        return "".join(f"-A PREROUTING -s {cidr} -p {proto} -m {proto} --dport 53 "
+                       f"-j DNAT --to-destination {dst}:53\n" for proto in ("tcp", "udp"))
+
     def test_pool_roles_and_conflicts(self):
         net = ipaddress.ip_network
-        def dns(cidr, dst="127.1.1.1"):
-            return "".join(f"-A PREROUTING -s {cidr} -p {proto} -m {proto} --dport 53 "
-                           f"-j DNAT --to-destination {dst}:53\n" for proto in ("tcp", "udp"))
+        dns = self.dns_dnat
         def pools(nat):
             return upstream.client_pools(net("10.74.0.0/17"), net("172.22.0.0/20"), nat)
         az = dns("10.74.0.0/18")
@@ -636,6 +639,70 @@ class Profiles(unittest.TestCase):
         self.assertEqual(n.allocate(pool, [net("10.74.3.1"), net("10.74.0.0/23")], "az"), "10.74.2.0/24")
         with self.assertRaises(ValueError):
             n.allocate(pool, [pool], "az")
+
+    def test_vpn_dns_2_requires_one_unconditional_combined_nat(self):
+        net = ipaddress.ip_network
+        az = net("172.29.0.0/16")
+        dns = self.dns_dnat(az)
+        shared = "-A POSTROUTING -s 172.28.0.0/15 -o eth0.7 -j MASQUERADE\n"
+        warp = "-A POSTROUTING -m mark --mark 0x4/0x6 -o warp-vpn -j MASQUERADE\n"
+
+        def pools(nat, fake="198.18.0.0/15"):
+            return upstream.client_pools(az, net(fake), dns + nat)
+
+        self.assertEqual(pools(warp + shared), {"az": az, "vpn": net("172.28.0.0/16")})
+        explicit = self.dns_dnat("172.28.64.0/18", "127.2.2.2")
+        self.assertEqual(pools(shared + explicit)["vpn"], net("172.28.64.0/18"))
+        for bad in ("", warp, shared * 2, shared.replace("/15", "/16"), shared.replace("/15", "/14"),
+                    shared.replace("-o", "-p udp -o"), shared.replace("-o", "-m mark --mark 4 -o"),
+                    shared.replace("eth0.7", "eth+"), shared.replace("MASQUERADE", "SNAT"),
+                    shared.replace("MASQUERADE", "SNAT --to-source 192.0.2.1:53"),
+                    shared.replace("MASQUERADE", "SNAT --to-source 127.0.0.1"),
+                    shared + explicit.splitlines()[0]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pools(bad)
+        with self.assertRaises(ValueError):
+            pools(shared, fake="172.28.0.0/16")
+
+    def test_vpn_dns_2_update_keeps_configuration_and_routes(self):
+        # Older iptables installations map Fake IP only for AZ. Full VPN has no DNS DNAT.
+        self.c.update(az="10.29.240.0/24", vpn="10.28.240.0/24", fake="10.30.0.0/15")
+        nat = (":ANTIZAPRET-MAPPING - [0:0]\n" + self.dns_dnat("10.29.0.0/16") +
+               "-A PREROUTING -s 10.29.0.0/16 -d 10.30.0.0/15 -j ANTIZAPRET-MAPPING\n"
+               "-A POSTROUTING -s 10.28.0.0/15 -o ens3 -j SNAT --to-source 192.0.2.7\n")
+        base = dict(family="ip", table="nat")
+        entry = dict(base, chain="PREROUTING", handle=1, expr=[
+            {"match": {"left": upstream.field("saddr"), "op": "==", "right": "10.29.0.0/16"}},
+            {"match": {"left": upstream.field("daddr"), "op": "==", "right": self.c["fake"]}},
+            {"jump": {"target": upstream.CHAIN}}])
+        items = [{"chain": dict(base, name="PREROUTING", type="nat", hook="prerouting", prio=-100)},
+                 {"chain": dict(base, name=upstream.CHAIN)}, {"rule": entry}]
+        replies = {("nft", "-j", "-n", "--terse", "list", "ruleset"): json.dumps({"nftables": items}),
+                   ("iptables-save", "-t", "nat"): nat,
+                   ("ip", "-j", "-4", "route", "show", "table", "all"): "[]",
+                   ("ip", "-j", "-4", "rule", "show"): "[]"}
+        discover = n.discover
+        with self.rollback_fixture() as (root, _, _, _):
+            before = {path: path.read_bytes() for path in (m.STATE, m.SERVER, m.FEED)}
+            (root/"ips").write_text(self.c["fake"])
+            (root/"services").write_text("AZ_SUBNET=10.29.9\nVPN_SUBNET=10.28.9\n")
+            (root/"forward").write_text("1")
+            with (patch.multiple(n, discover=discover, IPS=root/"ips", SERVICES=root/"services"),
+                  patch.object(n, "Path", return_value=root/"forward"),
+                  patch.object(n, "run", side_effect=lambda *args: replies[args])):
+                report = {}
+                self.assertEqual(discover(m.read(), report=report), [self.c["fake"]])
+                self.assertEqual(report["source_pool"], "10.29.0.0/16")
+                self.assertEqual(report["pools"], {"az": "10.29.0.0/16", "vpn": "10.28.0.0/16"})
+                with patch.dict(replies, {("ip", "-j", "-4", "route", "show", "table", "all"):
+                                          json.dumps([{"dst": self.c["vpn"], "dev": "vpn-awg"}])}):
+                    with self.assertRaisesRegex(ValueError, "Конфликт сети VLESS vpn"):
+                        m.apply(m.read(), root/"next")
+                    self.assertEqual(m.CURRENT.readlink(), root/"release")
+                    self.assertEqual(before, {path: path.read_bytes() for path in before})
+                m.apply(m.read(), root/"next")
+                self.assertEqual(m.CURRENT.readlink(), root/"next")
+                self.assertEqual(before, {path: path.read_bytes() for path in before})
 
     def test_dynamic_mapping_validation(self):
         def match(field, value):
@@ -729,6 +796,26 @@ class Profiles(unittest.TestCase):
             self.assertFalse(n.redirected(rule, 8443))
         self.assertFalse(n.redirected("udp dport 443 redirect to :50443", 443))
         self.assertIn("38443", units.units(self.c)[m.ENTRY])
+
+    def test_reserve_awg_dnat_requires_exact_scope(self):
+        location = ("ip", "azhub_recovery", "fallback")
+        chain = dict(type="nat", hook="prerouting", prio=-48)
+        mapping = {"map": {"family":"ip", "table":"azhub_recovery", "name":"cached",
+                           "type":["ipv4_addr", "ipv4_addr"], "map":"ipv4_addr", "flags":["timeout"]}}
+        iface = {"match": {"op":"==", "left":{"meta":{"key":"iifname"}}, "right":"antizapret-awg3"}}
+        prefix = {"match":{"op":"==", "left":upstream.field("daddr"),
+                           "right":{"prefix":{"addr":"10.30.0.0", "len":15}}}}
+        dest = {"dnat":{"addr":{"map":{"key":{"concat":[upstream.field("saddr"), upstream.field("daddr")]},
+                                      "data":"@cached"}}}}
+        rule = dict(family="ip", table="azhub_recovery", chain="fallback", handle=7, expr=[iface, prefix, dest])
+        def verify():
+            return upstream.recovery_aliases([mapping], {location:chain}, [rule], ipaddress.ip_network("10.30.0.0/15"))
+        n.ports.check(None, 443, [{"rule":rule}], verify())
+        for field, key, wrong in ((iface["match"], "right", "eth0"), (prefix["match"], "op", "!="),
+                                  (chain, "prio", -51), (dest["dnat"], "port", 443),
+                                  (mapping["map"], "type", ["ipv4_addr"])):
+            with patch.dict(field, {key: wrong}), self.assertRaises(ValueError):
+                n.ports.check(None, 443, [{"rule":rule}], verify())
 
     def test_nat_scope_and_sets(self):
         rule = dict(family="ip", table="antizapret", chain="mapping_hook", handle=12, expr=[

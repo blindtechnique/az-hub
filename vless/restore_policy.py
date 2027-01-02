@@ -30,6 +30,8 @@ def restores_client(current: Config, restored: Config, name: str, user: Config) 
         return True
     if not restored["base"]:
         return False
+    if user.get("subscription_points") and old.get("subscription_points") != user["subscription_points"]:
+        return True
     old_apps, old_files = p.effective_page_policy(old)
     new_apps, new_files = p.effective_page_policy(user)
     if (set(new_apps) - set(old_apps) or (new_files and not old_files)

@@ -164,7 +164,14 @@ class Plan:
                             f"Проверьте изменённую службу {current}")
                     self.unit(name, current.read_bytes())
             else:
-                self.unit(name, (SRC / "overlay/systemd" / name).read_bytes())
+                template = (SRC / "overlay/systemd" / name).read_bytes()
+                if name == "az-hub-reader@.service":
+                    # Exact template before volatile timing counters, never a partial policy.
+                    previous = template.replace(b"RuntimeDirectory=az-hub/metrics\nRuntimeDirectoryMode=0700\n"
+                                                b"RuntimeDirectoryPreserve=yes\n", b"")
+                    self.unit(name, template, previous)
+                else:
+                    self.unit(name, template)
         for path in sorted((SRC / "bot").glob("awg-*.*")):
             if path.suffix in (".service", ".timer"):
                 current = SYSTEM / path.name

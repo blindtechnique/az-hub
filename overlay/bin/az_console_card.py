@@ -544,7 +544,8 @@ def audit_menu(root, card=None):
         if key:
             lines.append("Старые записи без точного ID доступны только в общем журнале.")
         for at, actor, label, target, status in data["rows"]:
-            lines.append(" · ".join(str(s) for s in (at, actor or "CLI", label, target, status) if s))
+            who = "Клиент" if actor is None else (actor or "CLI")
+            lines.append(" · ".join(str(s) for s in (at, who, label, target, status) if s))
         if not data["rows"]:
             lines.append("Нет записей.")
         actions = {}
@@ -616,6 +617,8 @@ def additional(root, card):
 
 def telegram_binding(root, key):
     import az_bot_clients as portal
+    from az_nodes_portal import RECEIVER
+    remote = (root / RECEIVER).exists()
 
     def request(op, expected=""):
         try:
@@ -645,7 +648,8 @@ def telegram_binding(root, key):
             raise ValueError("Проверьте отсутствующие профили перед привязкой.")
         else:
             actions["id-bind"] = "Привязать по ID"
-            hint = "Аккаунт не привязан. Если ID неизвестен, отправьте приглашение через бота."
+            hint = ("Для общего /my сверьте числовой ID с клиентом." if remote else
+                    "Аккаунт не привязан. Если ID неизвестен, отправьте приглашение через бота.")
         pos = ui.choose("Личный кабинет Telegram · " + name, list(actions.values()), hint, "К выдаче")
         if not pos:
             return
@@ -660,7 +664,8 @@ def telegram_binding(root, key):
             plan = request("id-plan", revision + ":" + value)
             revision = plan["ticket"]
             lines = [f"Telegram ID · {plan['uid']}", "Сверьте ID с клиентом.",
-                     "В /my будут видны карточка, расход, заявки и поддержка.",
+                     ("В общем /my будут видны карточка, расход и устройства." if remote else
+                      "В /my будут видны карточка, расход, заявки и поддержка."),
                      "Страница, файлы и прокси останутся закрыты до выдачи доступа."]
         elif op == "follow":
             lines.extend([*info["access_summary"], "Дальнейшие изменения карточки будут действовать и в /my."])
@@ -674,7 +679,8 @@ def telegram_binding(root, key):
 
 def telegram_enabled(root):
     from az_console_components import portal_installed
-    if not portal_installed(root):
+    from az_nodes_portal import RECEIVER
+    if not (root / RECEIVER).is_file() and not portal_installed(root):
         return False
     try:
         from az_bot_clients import console_enabled

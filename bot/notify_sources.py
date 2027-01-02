@@ -107,6 +107,7 @@ def units(now):
     fields = "Id,LoadState,UnitFileState,ActiveState,Result,ExecMainExitTimestampMonotonic"
     output = run("systemctl", "show", "--property="+fields, "antizapret.service", "az-vless.service",
                  "az-hub-access.timer", "az-hub-access.service", "awg-stats.timer",
+                 "az-hub-whatsapp-wg.service", "az-hub-whatsapp-wg-vpn.service", "az-hub-whatsapp-dco.service",
                  "awg-quick@*.service", "awg3@*.service", "wg-quick@*.service", "openvpn-server@*.service")
     rows = {}
     for block in output.strip().split("\n\n"):
@@ -396,6 +397,81 @@ def doctor_events(db, recipients, now, root):
                        ((uid, label, now) for label in current))
 
 
+def calls_driver(root):
+    """Cheap live evidence only. A successful loader oneshot also permits native fallback."""
+    if root != Path("/"):
+        return None
+    try:
+        import az_calls as calls
+        import az_calls_linux as linux
+        if os.path.lexists(root / calls.PENDING):
+            return None
+        spec = calls.read(root, calls.STATE)
+        if not spec or not spec.get("module"):
+            return "off"
+        devs = [d for d in spec["devices"] if linux.UNITS[d][0] == "ovpn"]
+        if not devs or not set(devs).issubset(linux.devices()):
+            return None
+        if linux.dco_ready(spec["module"]):
+            return "calls"
+        if linux.native_dco(linux.driver()):
+            return "stock"
+    except (ImportError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def driver_change(old, new):
+    if (old, new) == ("calls", "stock"):
+        return "OpenVPN работает со штатным DCO без обработки звонков. Проверьте «Диагностика → Звонки WhatsApp»."
+    if (old, new) == ("stock", "calls"):
+        return "OpenVPN снова использует DCO с обработкой звонков."
+    return ""
+
+
+# One observation per worker tick. A restart, a missing reading or a burst of
+# requests must never count as a series of independent measurements.
+LOAD_LIMITS = {"cpu": (150, 100, "нагрузка на ядро"), "ram": (90, 80, "занято памяти")}
+
+
+def load_events(db, owner, now, boot, values):
+    db.execute("DELETE FROM notice_queue WHERE kind='load' AND uid<>?", (owner,))
+    if not allowed(db, owner, "load"):
+        db.execute("DELETE FROM notice_state WHERE name IN ('load-cpu','load-ram')")
+        db.execute("DELETE FROM notice_queue WHERE kind='load'")
+        return
+    for name, (high, low, label) in LOAD_LIMITS.items():
+        key = "load-" + name
+        row = db.execute("SELECT value FROM notice_state WHERE name=?", (key,)).fetchone()
+        try:
+            previous, last, active, streak = json.loads(row[0]) if row else (None, 0, False, 0)
+            if type(last) is not int or type(active) is not bool or type(streak) is not int:
+                raise ValueError
+        except (ValueError, TypeError):
+            previous, last, active, streak = None, 0, False, 0
+        if previous != [owner, boot]:
+            active, streak = False, 0
+            db.execute("DELETE FROM notice_queue WHERE kind='load' AND stamp LIKE ?", (key + ":%",))
+        elif 0 <= now-last < 45:
+            continue
+        elif not 0 < now-last <= 150:
+            streak = 0
+        value = values.get(name)
+        changed = value is not None and (value <= low if active else value >= high)
+        streak = streak + 1 if changed else 0
+        if streak >= (2 if active else 3):
+            active, streak = not active, 0
+            stale = db.execute("DELETE FROM notice_queue WHERE kind='load' AND stamp LIKE ?",
+                               (key + ":%",)).rowcount
+            if active or not stale:
+                title = "⚠️ Высокая нагрузка" if active else "✅ Нагрузка снизилась"
+                reading = f"{value/100:.2f}" if name == "cpu" else f"{value}%"
+                queue(db, owner, "load", f"{key}:{now}:{int(active)}",
+                      f"{title} · {label} {reading}\nДиагностика → Нагрузка сервера\n{utc(now)}", now=now)
+        saved = json.dumps([[owner, boot], now, active, streak])
+        db.execute("INSERT OR REPLACE INTO notice_state VALUES (?,?)", (key, saved))
+
+
 def server_events(tasks, owner, now, managers=None, *, root=Path("/")):
     recipients = {owner} if managers is None else managers
     with tasks.connect() as db:
@@ -414,6 +490,12 @@ def server_events(tasks, owner, now, managers=None, *, root=Path("/")):
     else:
         now_ssh = now
     status = health(now)
+    driver = calls_driver(root)
+    try:
+        from az_metrics import pressure
+        loads = pressure(root)
+    except ImportError:
+        loads = {}
     with tasks.connect() as db:
         def save(key, val):
             db.execute("INSERT OR REPLACE INTO notice_state VALUES (?,?)", (key,str(val)))
@@ -424,9 +506,25 @@ def server_events(tasks, owner, now, managers=None, *, root=Path("/")):
         db.execute("DELETE FROM notice_queue WHERE created<?", (now-DAY,))
         db.execute("DELETE FROM notice_seen WHERE created<? AND kind NOT IN ('quota','warning','doctor')",
                    (now-7*DAY,))
+        if owner in recipients:
+            load_events(db, owner, now, boot, loads)
         doctor_events(db, recipients, now, root)
-        if state.get("boot",boot) != boot:
-            broadcast("boot",boot,"🔄 Сервер перезагружен · " + utc(now))
+        changed = ""
+        if driver is not None:
+            if state.get("calls-boot", boot) != boot:
+                changed = driver_change(state.get("calls-driver"), driver)
+            if state.get("calls-driver") != driver or state.get("calls-boot") != boot:
+                save("calls-driver", driver)
+                save("calls-boot", boot)
+        if state.get("boot", boot) != boot:
+            for uid in recipients:
+                lines = ["🔄 Сервер перезагружен · " + utc(now)]
+                if uid == owner and changed:
+                    lines.append(changed)
+                queue(db, uid, "boot", boot, "\n".join(lines), now=now)
+        elif changed and owner in recipients:
+            # DCO was still starting when the generic boot notice went out.
+            queue(db, owner, "boot", "calls-" + boot, changed + "\n" + utc(now), now=now)
         save("boot",boot)
         save("ssh",now_ssh)
         for cursor, body in ssh:
@@ -441,4 +539,4 @@ def server_events(tasks, owner, now, managers=None, *, root=Path("/")):
             if state.get(name) != value:
                 save(name,value)
         return [dict(row) for row in db.execute("SELECT * FROM notice_queue ORDER BY created")
-                if row["uid"] in recipients]
+                if row["uid"] in recipients and (row["kind"] != "load" or row["uid"] == owner)]

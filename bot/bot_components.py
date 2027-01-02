@@ -256,8 +256,74 @@ async def preview(message, state, kind, value, *, call):
     )
 
 
-async def typed_input(message, state, *, call):
+ENTRY = "component:ingress"
+ENTRY_TITLE = "🛡 Ретранслятор и антисканер"
+ENTRY_INPUTS = {
+    "relay": "Введите публичный IPv4 готового ретранслятора nginx-stream. "
+             "Вторым адресом через пробел можно указать IP этого VPN (IPv4 или IPv6).",
+    "exclude": "Введите IP, который не нужно учитывать в отчёте. Он заменит прежнее исключение.",
+}
+
+
+async def entry_screen(uid, state, call, mode, value="", ticket=""):
+    await state.clear()
+    visit = secrets.token_hex(8)
+    await state.update_data(entry_visit=visit)
+    rows = [back(ENTRY if mode else "component:list")]
+    try:
+        result = await call("ingress", mode=mode, value=value, confirm=ticket)
+        if (await state.get_data()).get("entry_visit") != visit:
+            return
+        text = html.escape("\n".join(result["lines"]))
+        if not mode:
+            rows = [[(label, ENTRY + ":" + key)] for key, label in result["choices"]] + rows
+        elif mode not in ("report", "ports") and not ticket:
+            token = result.get("confirm")
+            if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
+                raise ValueError("Нет подтверждения. Откройте настройки заново.")
+            await state.update_data(entry_plan=(uid, visit, time.monotonic() + 120, mode, value, token))
+            text += "\n\nПлан действует 2 минуты." + approval_hint(result.get("approval"))
+            rows = [[("Подтвердить", ENTRY + ":apply:" + visit)], [("Отмена", ENTRY)]]
+    except ValueError as exc:
+        text = html.escape(str(exc))
+    if (await state.get_data()).get("entry_visit") == visit:
+        return f"<b>{ENTRY_TITLE}</b>\n\n" + text, kb(rows)
+
+
+async def ingress(c, state, action, *, call, show, input_state):
+    uid = c.from_user.id
+    mode = "" if action == ENTRY else action.removeprefix(ENTRY + ":")
+    if mode in ENTRY_INPUTS:
+        await state.clear()
+        await state.set_state(input_state)
+        await state.update_data(entry_input=(uid, mode, time.monotonic() + 120))
+        return await show(c, ENTRY_INPUTS[mode], kb([back(ENTRY)]))
+    value = ticket = ""
+    if mode.startswith("apply:"):
+        plan = (await state.get_data()).get("entry_plan")
+        if (not plan or plan[0] != uid or mode != "apply:" + plan[1] or time.monotonic() >= plan[2]):
+            return await show(c, "План устарел. Откройте настройки заново.", kb([back(ENTRY)]))
+        mode, value, ticket = plan[3:]
+    screen = await entry_screen(uid, state, call, mode, value, ticket)
+    if screen:
+        return await show(c, *screen)
+
+
+async def typed_input(message, state, *, call, entry_owner=False):
     data = await state.get_data()
+    prompt = data.get("entry_input")
+    if prompt:
+        uid = message.from_user.id
+        await state.clear()
+        if not entry_owner or uid != prompt[0]:
+            return
+        value = message.text.strip()
+        if not value or len(value) > 64 or not value.isprintable() or time.monotonic() >= prompt[2]:
+            return await message.answer("Откройте ввод адреса заново.", reply_markup=kb([back(ENTRY)]))
+        screen = await entry_screen(uid, state, call, prompt[1], value)
+        if screen:
+            return await message.answer(screen[0], parse_mode="HTML", reply_markup=screen[1])
+        return
     kind = data.get("component_kind")
     if kind in COMPONENTS:
         value = message.text.strip()
@@ -289,7 +355,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
             if kind in ("page", "home") and (installed.existing_https or installed.page):
                 return await preview(c.message, state, kind, "", call=call)
             if kind == "home":
-                prompt = "Введите домен заглушки, например site.example.org. Потребуются HTTPS 443 и TCP 80 для сертификата."
+                prompt = "Введите домен заглушки, например site.example.org. Нужны свободные TCP 443 и TCP 80. Проверю имеющийся сертификат."
             elif kind == "page":
                 prompt = (
                     "Введите домен страницы. Порт HTTPS по умолчанию 8443. Пример · vpn.example.org 8443"
@@ -340,7 +406,7 @@ async def install(c, state, action, *, owner, inventory, input_state, call, show
 
 
 async def menu(c, action, installed, *, owner, bundle, show, home_menu, available=None, portal_settings=False,
-               calls_available=False, profile=None):
+               calls_available=False, profile=None, entry_available=False):
     entries = installed.buttons()
     if not owner:
         if action != "component:list":
@@ -362,6 +428,8 @@ async def menu(c, action, installed, *, owner, bundle, show, home_menu, availabl
         rows = [[entry] for entry in entries]
         if calls_available:
             rows.append([("📞 Звонки WhatsApp", "component:whatsapp")])
+        if entry_available:
+            rows.append([(ENTRY_TITLE, ENTRY)])
         if portal_settings:
             rows.append([("👤 Клиентское меню", "admins:portal")])
         if available is None:

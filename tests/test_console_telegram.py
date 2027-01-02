@@ -204,10 +204,22 @@ class ConsoleTelegram(unittest.TestCase):
         with self.assertRaises(ValueError):
             tg.delivery(self.root, self.tasks, 42, "owner", "vps", "test")
 
+    def test_load_toggle_only_owner_and_role_change_during_choice(self):
+        for uid, role in ((77, "super"), (99, "admin"), (42, "owner")):
+            with patch.object(tg.ui, "choose", return_value=0) as menu:
+                tg.notifications(self.root, self.tasks, uid, role, "fixture")
+            self.assertEqual("Нагрузка сервера" in str(menu.call_args.args[1]), role == "owner")
+        def select(_, rows, *args, **kwargs):
+            self.env.write_text(self.env.read_text().replace("42,77,99", "77,42,99"))
+            return next(i for i, label in enumerate(rows, 1) if "Нагрузка сервера" in label)
+        with patch.object(tg.ui, "choose", side_effect=select), self.assertRaises(ValueError):
+            tg.notifications(self.root, self.tasks, 42, "owner", "fixture")
+        self.assertNotIn("load", store.options(self.tasks, 42))
+
     def test_main_release_settings_keep_last_seen(self):
         path = store.alert_path(self.base, 77)
         store.write_json(path, dict(owner=77, enabled=True, last="v1.2.0"))
-        self.menu(6, 2, 1, len(store.CATEGORIES)+2, 0, 0, 0, 0)
+        self.menu(6, 2, 1, len(store.CATEGORIES.keys() - {"load"})+2, 0, 0, 0, 0)
         self.assertEqual(store.alerts(self.base, 77), dict(owner=77, enabled=False, last="v1.2.0"))
         self.assertTrue(store.alerts(self.base, 42)["enabled"])
 

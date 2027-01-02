@@ -1372,6 +1372,39 @@ class ClientPortal(unittest.TestCase):
         self.assertEqual(self.tg(71, "file", handle, fid)["content"], old["content"])
         self.assertEqual(fixture.get(direct)[1], fixture.wg.read_bytes())
 
+    def test_guide_history_only_via_gateway_and_current_grant(self):
+        import az_audit
+        import az_bot_outbound
+        fixture, key, handle = self.file_fixture()
+        token = fixture.issue()
+        self.act("allow", key)
+        stamp = self.tg(71, "card", handle)["stamp"]
+
+        def log(name, actor=71, ref=handle, proof=stamp):
+            raw = json.dumps([BOT, actor, "guide", [ref, name, proof]]).encode()
+            return az_bot_outbound.respond(self.root, raw)
+
+        for who, ref, name, proof in ((72, handle, "guide-save", stamp), (71, key, "guide-save", stamp),
+                                      (71, handle, "remove", stamp), (71, handle, "guide-save", "wrong")):
+            with self.assertRaises((ValueError, PermissionError)):
+                log(name, who, ref, proof)
+        with self.assertRaises((ValueError, PermissionError)):
+            self.tg(71, "guide", handle, stamp)
+        for name in az_audit.GUIDE:
+            self.assertEqual(log(name), {"ok": True})
+        log(name)
+        rows = [r for r in az_audit.entries(self.root, key, 0, 100) if r[2] in az_audit.GUIDE]
+        self.assertEqual(len(rows), len(az_audit.GUIDE))
+        self.assertEqual({r[1] for r in rows}, {0})
+        self.assertFalse(any(r[2] in az_audit.GUIDE for r in az_audit.entries(self.root, self.b, 0, 100)))
+        csv = az_audit.export(self.root, key, "1")["csv"]
+        self.assertIn("Клиент;Помощник", csv)
+        for secret in (stamp, token, handle):
+            self.assertNotIn(secret, csv)
+        self.act("deny", key)
+        with self.assertRaises(PermissionError):
+            log("guide-open")
+
     def test_existing_page_requires_separate_permission_and_tracks_original_grant(self):
         fixture, key, handle = self.file_fixture()
         with self.assertRaises(PermissionError):

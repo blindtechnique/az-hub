@@ -69,6 +69,21 @@ class Grants(unittest.TestCase):
     def page(self,token):
         return json.loads(self.get(token)[1])
 
+    def test_permission_lost_before_reusing_previous_address(self):
+        from unittest.mock import Mock
+        token = self.issue()
+        args = "card"
+        old = self.page(token)
+        path = self.root / hub.STORE
+        saved = {p: p.read_bytes() for p in (path, self.wg, self.server)}
+        preview = self.call("share-keep", args)
+        check = Mock(side_effect=[None, PermissionError("revoked")])
+        with self.assertRaisesRegex(PermissionError, "revoked"):
+            hub.request(self.root, "share-keep", self.id, args, preview["confirm"], authorize=check)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(self.page(token), old)
+        self.assertEqual(saved, {p: p.read_bytes() for p in saved})
+
     def test_reconciled_neighbour_preserves_existing_limited_grant_and_config(self):
         import az_access
         self.apply("access", "7")

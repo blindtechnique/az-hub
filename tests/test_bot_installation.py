@@ -145,6 +145,8 @@ class IsolatedInstall(unittest.TestCase):
         files = {path: (data, mode) for path, data, mode in self.edits}
         self.assertEqual(files[self.dest / "bot/doctor_guided.py"][0], (ROOT / "bot/doctor_guided.py").read_bytes())
         for name in ("awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
+                     "az_boot.py", "az_diagnosis_reboot.py", "az_calls_kernels.py",
+                     "az_metrics.py", "az_diagnosis_net.py", "az_diagnosis_compare.py", "az_diagnosis_operations.py",
                      "az_diagnosis_route.py", "az_diagnosis.py", "az_diagnosis_ip.py", "az_diagnosis_repair.py", "az_console_doctor.py",
                      "awg-doctor.sh", "awg-doctor-deep.py", "awg-doctor-vless.py", "az_kmod.py"):
             self.assertEqual(files[self.dest / name],
@@ -183,6 +185,8 @@ import az_base_update, az_list_guard, az_dns_guard, az_warp
 assert callable(az_dns_guard.refresh)
 assert az_warp.base is az_base_update and callable(az_list_guard.refresh)
 import az_bot_components, az_mtproxyl
+import az_ingress, az_entrypoints, az_scan_watch
+assert az_ingress.entry is az_entrypoints and az_ingress.az_scan_watch is az_scan_watch
 assert az_bot_components.az_mtproxyl is az_mtproxyl and callable(az_mtproxyl.adopt)
 import az_calls, az_calls_assets, az_calls_delivery, az_calls_linux
 assert az_calls.delivery is az_calls_delivery and callable(az_calls_delivery.download)
@@ -253,8 +257,21 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         self.assertIn("CapabilityBoundingSet=\n", gateway)
         self.assertIn("-/run/az-hub-bot-ipc", gateway)
         self.assertIn("-/var/lib/az-hub-bot", gateway)
-        self.assertEqual([x for x in unit.splitlines() if x.startswith("BindReadOnlyPaths=")],
+        gate = "BindReadOnlyPaths=/run/az-hub-outbound/check.sock:/run/az-hub-verify.sock"
+        self.assertEqual([x for x in unit.splitlines() if x.startswith("BindReadOnlyPaths=")] + [gate],
                          [x for x in gateway.splitlines() if x.startswith("BindReadOnlyPaths=")])
+        self.assertNotIn(gate, unit)
+        source_gateway = (ROOT / "bot" / runtime.TRANSPORT).read_text()
+        normalized = gateway.replace(str(self.dest / "bot.env"), "/var/lib/az-hub/state/bot.env")
+        normalized = normalized.replace(str(self.dest), "/opt/antizapret-awg")
+        prior = normalized.replace("Requires=az-hub-outbound.socket\nAfter=az-hub-outbound.socket\n", "")
+        self.assertTrue(runtime.matches(source_gateway, prior.replace(gate + "\n", "")))
+        self.assertFalse(runtime.matches(source_gateway, prior))
+        self.assertFalse(runtime.matches(source_gateway, normalized.replace(gate + "\n", "")))
+        self.assertIn("Requires=az-hub-outbound.socket", gateway.splitlines())
+        self.assertIn("DirectoryMode=0700", deployed[self.units / "az-hub-outbound.socket"].decode())
+        self.assertIn(self.dest / "az_bot_outbound.py", deployed)
+        self.assertIn(self.dest / "bot/telegram_policy.py", {path for path, _, _ in self.edits})
         template = (ROOT / "bot/awg-bot.service").read_text()
         self.assertTrue(runtime.matches(template, unit.replace(str(self.dest), "/opt/antizapret-awg")))
         isolated = "InaccessiblePaths=-/opt/mtproxyl\n"
@@ -278,6 +295,9 @@ assert {"view", "readonly"} <= set(inspect.signature(awg_stats.server_info).para
         self.assertNotIn("isolated-lab", unit)
         self.assertIn(str(self.python.parents[1]), unit)
         sockets = {n for n in runtime.UNITS if n.endswith(".socket")}
+        # Only the transport may require this private endpoint.
+        self.assertNotIn("az-hub-outbound.socket", unit)
+        sockets.remove("az-hub-outbound.socket")
         self.assertEqual(set(unit.split("Requires=")[1].splitlines()[0].split()), sockets)
         with patch.object(awg_rollback, "SYSTEM", self.units):
             targets = set(awg_rollback.targets(self.dest))

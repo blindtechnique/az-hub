@@ -8,7 +8,7 @@ import az_clients
 import az_share
 from az_diagnosis_route import Refused
 
-PAGE = 5
+PAGE = 3
 NAMES = {"wg": "WG", "am": "AWG 1.5", "ovpn": "OpenVPN", "vless": "VLESS"}
 KINDS = {"ip": "IP", "dns": "домен", "unknown": "проверить вручную"}
 
@@ -84,16 +84,20 @@ def vless_hosts(root):
         hosts = {base} if state.get("tls_port") else set()
         if state.get("port") or state.get("xhttp_port") or not hosts:
             hosts.add(kind(state.get("host")))
-        return hosts, base
+        detail = ""
+        if len(hosts) > 1:
+            detail = "REALITY · " + KINDS[kind(state.get("host"))] + " · XHTTP TLS · " + KINDS[base]
+        return hosts, base, detail
     except az_share.ERRORS:
-        return {"unknown"}, "unknown"
+        return {"unknown"}, "unknown", ""
 
 
-def page_uses_incy(card, group):
+def incy_profiles(card, group):
     """The mixed subscription shares the page base. Respect both policy ceilings."""
     grant = group["share"]
     allowed = group.get("wg_delivery", {})
     profiles = {r["ref"]: r for r in card["profiles"]}
+    result = set()
     for item in grant.get("items", ()):
         row = profiles.get(item["ref"])
         if not row or not item.get("file") or item["fmt"] not in az_share.AWG_FORMATS:
@@ -101,8 +105,54 @@ def page_uses_incy(card, group):
         if item["mode"] in az_clients.disabled_modes(group, row):
             continue
         if "incy" in az_share.delivery_apps(item, bool(grant.get("standalone")), allowed.get(item["ref"])):
-            return True
-    return False
+            result.add((item["ref"], item["fmt"], item["mode"]))
+    return result
+
+
+def page_uses_incy(card, group):
+    return bool(incy_profiles(card, group))
+
+
+def proxy_addresses(root):
+    # Inspect the address type from the recorded grant, never generate a link.
+    from az_diagnosis_net import data
+    rows = data(root, "var/lib/az-hub/components/mt-users.json")
+    result = {}
+    for value in rows.values():
+        if not isinstance(value, dict) or type(value.get("client")) is not str or not value["client"]:
+            continue
+        kinds = result.setdefault(value["client"], set())
+        grants = value.get("grants")
+        if isinstance(grants, dict):
+            for channel in ("page", "menu"):
+                grant = grants.get(channel)
+                if isinstance(grant, dict):
+                    kinds.add(kind(grant.get("host")))
+        if not kinds:
+            kinds.add("unknown")
+    return result
+
+
+def advice(modes, incy):
+    urls = {"страница", "подписка VLESS", "адрес INCY"}
+    direct = modes["ip"] - urls
+    if modes["dns"]:
+        yield "После обновления DNS · оставьте подключения с доменом."
+    if modes["ip"] & urls:
+        yield "Новая ссылка · " + ", ".join(sorted(modes["ip"] & urls)) + "."
+    if "MTProxyL" in direct:
+        yield "Заново добавьте прокси по новой ссылке."
+    files = direct - {"MTProxyL", "VLESS"}
+    if files:
+        yield "Повторный импорт · файлы и ключи с IP."
+    if "VLESS" in direct:
+        yield "VLESS · заново импортируйте разовый ключ или файл с IP."
+        if "подписка VLESS" in modes["dns"]:
+            yield "VLESS по подписке · обновите её в приложении."
+    if files.intersection(incy) and "адрес INCY" in modes["dns"]:
+        yield "AWG через INCY · обновите группу по прежней ссылке."
+    if modes["unknown"]:
+        yield "Сверьте с профилем на устройстве."
 
 
 def report(root, page):
@@ -121,14 +171,23 @@ def report(root, page):
              "По текущим файлам на сервере. Сохранённые копии на устройствах могут отличаться."]
     if inventory["issues"]:
         lines.append("Часть источников недоступна. Список может быть неполным.")
-    vless, feed = vless_hosts(root)
+    vless, feed, details = vless_hosts(root)
+    proxy = proxy_addresses(root)
     bases = {}
     for card in cards[start:start + PAGE]:
         group = groups.get(card["id"], {})
         grant = group.get("share")
         modes = {k: set() for k in KINDS}
+        eligible = incy_profiles(card, group) if grant else set()
+        incy = set()
+        for address in proxy.get(card.get("client_id"), ()):
+            modes[address].add("MTProxyL")
         for row in card["profiles"]:
             formats, options = az_share.formats(row)
+            disabled = az_clients.disabled_modes(group, row)
+            options = [mode for mode in options if mode not in disabled]
+            if not options:
+                continue
             for fmt in formats:
                 label = NAMES.get(fmt, "AWG " + row.get("version", ""))
                 if fmt == "vless":
@@ -137,8 +196,11 @@ def report(root, page):
                     modes[feed].add("подписка VLESS")
                     continue
                 for mode in options:
+                    profile = label + (" AZ" if mode == "az" else " VPN")
                     for k in local_file(root, row, fmt, mode):
-                        modes[k].add(label + (" AZ" if mode == "az" else " VPN"))
+                        modes[k].add(profile)
+                    if (row["ref"], fmt, mode) in eligible:
+                        incy.add(profile)
         if grant:
             standalone = bool(grant.get("standalone"))
             if standalone not in bases:
@@ -147,17 +209,20 @@ def report(root, page):
                 except az_share.ERRORS:
                     bases[standalone] = "unknown"
             modes[bases[standalone]].add("страница")
-            if page_uses_incy(card, group):
+            if eligible:
                 modes[bases[standalone]].add("адрес INCY")
-        if card.get("missing") or not card["profiles"]:
+        if card.get("missing") or (not card["profiles"] and not any(modes.values())):
             modes["unknown"].add("отсутствующий профиль")
         lines.append("\n" + card["name"][:64])
         for kind_id, title in KINDS.items():
             if modes[kind_id]:
                 lines.append(title + " · " + ", ".join(sorted(modes[kind_id])))
-    lines.extend(["", "Если прежний IP перестанет работать, обновите адрес на сервере. Файлы и ключи "
-                  "со старым IP импортируйте заново. Для страницы или подписки со старым IP нужна новая ссылка.",
-                  "Если домен остаётся, обновите DNS и проверьте HTTPS. При прежних портах и ключах профиль "
-                  "с доменом можно оставить. В Happ и INCY обновите подписку и сверьте состав.",
-                  "У прокси Telegram отдельно проверьте адрес в выданной ссылке."])
+        if details and any("VLESS" in labels for labels in modes.values()):
+            lines.append(details)
+        if not any(modes.values()):
+            lines.append("Нет включённых подключений.")
+        lines.extend("→ " + note for note in advice(modes, incy))
+    lines.extend(["", "Прогноз на случай отключения старого IP при прежних портах, ключах и правах. "
+                  "Сначала измените адрес на сервере, обновите DNS и проверьте HTTPS. "
+                  "Для ссылки с IP нужна новая ссылка. Учитывайте способ импорта на устройстве."])
     return dict(text="\n".join(lines), more=start + PAGE < len(cards))

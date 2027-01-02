@@ -1,6 +1,8 @@
 """Client-card navigation after private-chat authentication and callback acknowledgement."""
 from collections.abc import Callable
 from dataclasses import dataclass
+import html
+import re
 from typing import Any
 
 import bot_admins
@@ -17,6 +19,25 @@ import client_routes
 from client_routes import Handler
 import client_sharing
 import registry_reader
+
+
+def move_owner(event: Any, owner: int | None, private_admin: Callable[[Any], bool]) -> bool:
+    return bool(owner and registry_reader.isolated() and private_admin(event)
+                and owner == event.from_user.id == bot_admins.request_actor())
+
+
+async def move_preview(uid: int) -> tuple[str, Any]:
+    """Only the live console can offer one specific operation to the owner."""
+    buttons = [back("clients:list")]
+    try:
+        result = await registry_reader.move(uid, "pending", "")
+    except (ValueError, OSError):
+        text = "Нет доступного плана. Проверьте сеанс в консоли."
+    else:
+        text = html.escape("\n".join(result["lines"]))
+        callback = f"hub:move:{result['key']}:{result['ticket']}"
+        buttons.insert(0, [("Подтвердить · " + result["button"], callback)])
+    return "↔️ <b>Перенос между VPS</b>\n\n" + text, kb(buttons)
 
 
 @dataclass(frozen=True)
@@ -38,10 +59,27 @@ class CardMenu:
     sharing_panel: Callable[[], Any]
     admin_panel: Callable[[], Any]
     input_state: Any
+    owner: int | None = None
+
+    async def move_panel(self, c: Any, key: str, ticket: str) -> Any:
+        # Old card and list buttons must not issue a ticket for a newer offer.
+        if not re.fullmatch(r"[a-f0-9]{20}", key) or not re.fullmatch(r"[a-f0-9]{24}", ticket):
+            raise ValueError("Откройте план переноса заново.")
+        try:
+            result = await registry_reader.move(c.from_user.id, key, ticket)
+        except (ValueError, OSError):
+            text = "Подтверждение недоступно. Проверьте результат в консоли через <code>az-hub --move-vps</code>."
+        else:
+            text = html.escape(result["message"])
+        return await self.show(c, "↔️ <b>Перенос между VPS</b>\n\n" + text, kb([back("clients:list")]))
 
     async def handle(self, c: Any, state: Any, action: str) -> Any:
         op, _, rest = action.partition(":")
         key, _, arg = rest.partition(":")
+        if op == "move":
+            if not move_owner(c, self.owner, self.private_admin):
+                return
+            return await self.move_panel(c, key, arg)
         if op == "mtp":
             if (not self.private_admin(c) or not registry_reader.isolated() or not self.manager(c.from_user.id)
                     or bot_admins.request_actor() != c.from_user.id):
@@ -81,8 +119,9 @@ class CardMenu:
             return await self.apply(c, state, key, arg, data)
         await state.clear()
         if op in ("page", "search", "pick"):
-            return await self.show(c, *await client_list.menu(
-                op, key, arg, message=c.message, state=state, input_state=self.input_state, call=self.menu_list))
+            text, markup = await client_list.menu(
+                op, key, arg, message=c.message, state=state, input_state=self.input_state, call=self.menu_list)
+            return await self.show(c, text, markup)
         if op == "card":
             return await self.show_client_card(c, key)
         if op == "preview" and self.private_admin(c):

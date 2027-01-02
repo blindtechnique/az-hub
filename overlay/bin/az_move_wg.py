@@ -6,6 +6,7 @@ server key or run syncconf: the only live mutation is a set for the selected pee
 from __future__ import annotations
 
 import base64
+from contextvars import ContextVar
 from contextlib import ExitStack, contextmanager
 import fcntl
 import ipaddress
@@ -43,8 +44,14 @@ def _require(ok: object, reason: str = "Проверьте состав и кл�
         raise ValueError(reason)
 
 
+_held: ContextVar[tuple[Path, ...]] = ContextVar("move_native_locks", default=())
+
+
 @contextmanager
 def _locked(root: Path) -> Iterator[None]:
+    if root in _held.get():
+        yield
+        return
     _require(root.resolve() == root)
     run = root / "run"
     _require(run.resolve() == run)
@@ -55,7 +62,11 @@ def _locked(root: Path) -> Iterator[None]:
             lock = stack.enter_context(os.fdopen(fd, "a"))
             _require(stat.S_ISREG(os.fstat(fd).st_mode) and os.fstat(fd).st_nlink == 1)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        token = _held.set((*_held.get(), root))
+        try:
+            yield
+        finally:
+            _held.reset(token)
 
 
 def _read(path: Path) -> bytes | None:

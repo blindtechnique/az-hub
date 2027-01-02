@@ -2,6 +2,8 @@
 Description=AZ Hub Telegram frontend
 # Run page repair in parallel so polling never waits for the registry lock.
 Wants=network-online.target az-hub-quic-repair.service
+Wants=az-hub-nodes.service
+ConditionPathExists=!/var/lib/az-hub/node-portal.json
 Requires=az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket az-hub-telegram.socket
 After=network-online.target antizapret.service az-hub-reader.socket az-hub-limits.socket az-hub-profiles.socket az-hub-delivery.socket az-hub-archive.socket az-hub-components.socket az-hub-settings.socket az-hub-doctor.socket az-hub-updates.socket az-hub-admin.socket az-hub-geo.socket az-hub-telegram.socket
 

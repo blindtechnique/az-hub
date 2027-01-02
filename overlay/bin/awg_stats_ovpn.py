@@ -43,6 +43,13 @@ def ovpn_rows(tunnel: str, text: str) -> Iterator[dict]:
             if fields[:1] == ["CLIENT_LIST"]:
                 cn, remote, raw_rx, raw_tx, since = (fields[header[k]] for k in
                     ("Common Name","Real Address","Bytes Received","Bytes Sent","Connected Since"))
+                # status 2/3 can expose a certificate CN and TLS byte counts
+                # before CCD admission. A denied probe on the standby must not
+                # create an unowned session that blocks the later transfer.
+                # Older status formats without address columns stay readable.
+                if "Virtual Address" in header and not fields[header["Virtual Address"]].strip():
+                    if "Virtual IPv6 Address" not in header or not fields[header["Virtual IPv6 Address"]].strip():
+                        continue
                 epoch = fields[header["Connected Since (time_t)"]] if "Connected Since (time_t)" in header else ""
                 cid = fields[header["Client ID"]] if "Client ID" in header else ""
             elif legacy and len(fields) >= 5:

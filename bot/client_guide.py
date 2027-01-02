@@ -82,7 +82,8 @@ def _fallback(data, reason):
         blocked = {card_access(row, time.time())[0] for row in data["profiles"]}
         reason = (next(iter(blocked)) if len(blocked) == 1 else "") or "Нет доступных способов подключения."
     if not rows:
-        rows.append([("📝 Мои заявки", "mine:q:m:" + key)])
+        if not data.get("remote"):
+            rows.append([("📝 Мои заявки", "mine:q:m:" + key)])
     return reason[:1].upper() + reason[1:], rows
 
 
@@ -202,8 +203,9 @@ def _assist(data, uid, os_id, mode, net, action, target, previous):
             rows.append(alternate)
         if data.get("page") or data.get("downloads"):
             rows.append([("⚙️ Все способы подключения", "mine:ways:" + key)])
-        text += "\n\nК вопросу можно приложить\n" + _summary(item, platform, net, i)
-        rows.append([("💬 Задать вопрос с этими данными", current + ":ask" + str(i) + pick)])
+        if not data.get("remote"):
+            text += "\n\nК вопросу можно приложить\n" + _summary(item, platform, net, i)
+            rows.append([("💬 Задать вопрос с этими данными", current + ":ask" + str(i) + pick)])
         return text, rows, current + ":help" + pick
     rows = [[start]]
     if alternate:
@@ -235,7 +237,7 @@ def screen(data, uid, match):
             raise ValueError
         if not modes:
             text = f"Для {platform} нет подходящего варианта."
-            rows = [[("📝 Мои заявки", "mine:q:m:" + key)]]
+            rows = [] if data.get("remote") else [[("📝 Мои заявки", "mine:q:m:" + key)]]
         elif not mode and len(modes) > 1:
             text = f"{platform} · Что направлять через VPN?"
             rows = [[(PURPOSES[m], prefix + ":" + m)] for m in modes]
@@ -251,7 +253,9 @@ def screen(data, uid, match):
                 rows = [[(name, f"{prefix}:{mode}:{n}") for n, name in NETWORKS.items()]]
             else:
                 text, rows, previous = _assist(data, uid, os_id, mode, net, action, target, previous)
-    rows.extend([[("💬 Поддержка", "mine:s:mine:" + key)], back(previous)])
+    if not data.get("remote"):
+        rows.append([("💬 Поддержка", "mine:s:mine:" + key)])
+    rows.append(back(previous))
     return title + "\n\n" + text, rows
 
 
@@ -280,6 +284,8 @@ async def client(bot, uid, action, message_id):
             if not data.get("page"):
                 raise ValueError
             return await portal._page(bot, uid, key, _fragment(item, platform, mode, net))
+        if data.get("remote"):
+            raise ValueError
         import client_support
         return await client_support.with_context(bot, uid, key, message_id,
                                                  _summary(item, platform, net, int(op[-1])))

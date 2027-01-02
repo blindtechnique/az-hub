@@ -21,7 +21,7 @@ PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
 ReadOnlyPaths=/opt/antizapret-awg
-StateDirectory=az-hub/components
+StateDirectory=az-hub/components az-hub/ingress
 StateDirectoryMode=0700
 # The bundle serializes installs with the CLI and uses a separate transient
 # systemd unit for the actual installation. It never accepts a unit from the bot.

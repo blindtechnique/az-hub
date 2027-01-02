@@ -48,6 +48,23 @@ def is_reply(bot: Any, message: Any) -> bool:
                 and parent.chat.id == message.chat.id and (parent.text or "").startswith(PROMPT))
 
 
+def prompt_text(value: Data, key: str, op: str, context: str, invalid: bool, target: str) -> str:
+    text = PROMPT + (f" №{key[:6]}" if op != "new" else " · "+escape(value["name"]))
+    limit = 600
+    if context:
+        if op != "new":
+            raise ValueError
+        limit -= len(context.encode("utf-16-le")) // 2 + 1
+        text += "\n\nК сообщению будет добавлено\n" + escape(context)
+    if invalid:
+        text += "\n\nНужен текст без команд и вложений."
+    home = "/start" if op == "reply" else "/my"
+    text += (f"\n\nОтветьте на это сообщение, чтобы отправить текст {target}. "
+             f"До {limit} символов. Не отправляйте пароли, ключи и личные ссылки."
+             f"\n\nНа ответ есть 5 минут. Для отмены откройте {home}.")
+    return text
+
+
 class Prompts:
     """Keep only short-lived routing metadata. A restart invalidates all drafts."""
 
@@ -83,19 +100,7 @@ class Prompts:
             if value["state"] != "answered":
                 raise ValueError
             target = "администратору"
-        text = PROMPT + (f" №{key[:6]}" if op != "new" else " · "+escape(value["name"]))
-        limit = 600
-        if context:
-            if op != "new":
-                raise ValueError
-            limit -= len(context.encode("utf-16-le")) // 2 + 1
-            text += "\n\nК сообщению будет добавлено\n" + escape(context)
-        if invalid:
-            text += "\n\nНужен текст без команд и вложений."
-        home = "/start" if op == "reply" else "/my"
-        text += (f"\n\nОтветьте на это сообщение, чтобы отправить текст {target}. "
-                 f"До {limit} символов. Не отправляйте пароли, ключи и личные ссылки."
-                 f"\n\nНа ответ есть 5 минут. Для отмены откройте {home}.")
+        text = prompt_text(value, key, op, context, invalid, target)
         sent = await portal._reply_to(bot, uid, text, prompt=True, proof=("help-"+source, key, value["stamp"]))
         if bot_jobs.current_visit():
             self.waiting[uid] = Pending(sent.message_id, time.monotonic()+300, op, key, revision, context)

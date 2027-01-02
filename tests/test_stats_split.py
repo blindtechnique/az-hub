@@ -45,6 +45,31 @@ class StatsSplit(unittest.TestCase):
     def dump(rx):
         return {"test0": f"interface\nkey\t-\t(none)\t-\t0\t{rx}\t2\t0\n", "test1": "interface\n"}
 
+    def test_denied_standby_handshake_is_not_a_session_or_unowned_traffic(self):
+        stats = self.load("standby")
+        status = Path(stats.AWG_DIR) / "vpn-udp-status.log"
+        head = ("HEADER,CLIENT_LIST,Common Name,Real Address,Virtual Address,Virtual IPv6 Address,"
+                "Bytes Received,Bytes Sent,Connected Since,Connected Since (time_t),Client ID\n")
+        row = "CLIENT_LIST,standby,udp4:192.0.2.1:1111,,,3173,3088,now,123,7\n"
+        for sep in (",", "\t"):
+            status.write_text((head + row).replace(",", sep))
+            activity = {}
+            stats.poll(self.dump(1), fast=True, activity=activity)
+            self.assertEqual(activity["ovpn"], 0)
+            with closing(stats.db()) as db:
+                for table in ("peers", "totals", "daily", "samples", "connections", "ovpn_started", "ovpn_owner"):
+                    self.assertIsNone(db.execute(f"SELECT 1 FROM {table} WHERE pubkey LIKE 'ovpn:%'").fetchone())
+                self.assertIsNone(db.execute("SELECT 1 FROM ovpn_sessions").fetchone())
+        # A later admitted session includes its original bytes exactly once.
+        for addr in ("10.29.0.2,", ",fd00::2"):
+            status.write_text(head + row.replace(",,,", "," + addr + ","))
+            activity = {}
+            stats.poll(self.dump(1), fast=True, activity=activity)
+            self.assertEqual(activity["ovpn"], 1)
+        with closing(stats.db()) as db:
+            self.assertEqual(db.execute("SELECT rx_life,tx_life FROM totals WHERE pubkey LIKE 'ovpn:%'").fetchall(),
+                             [(3173, 3088)])
+
     def test_scoped_configs_and_idempotent_sampling(self):
         first, second = self.load("one"), self.load("two")
         for module, name, rx in ((second, "two", 7), (first, "one", 9)):

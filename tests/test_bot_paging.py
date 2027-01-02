@@ -48,6 +48,103 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             _, markup = legacy_clients.page(self.items[:total], 0, bot.SVC_TITLE)
             self.assertEqual("clients:list:1" in buttons(markup), total > 10)
 
+    async def test_nodes_opt_in_private_menu_and_ticket(self):
+        token = "b" * 24
+        offered = dict(lines=["Первый & Второй"], buttons=[["Посмотреть VPS", token]])
+        with (patch.object(bot, "private_admin", return_value=True) as private,
+              patch.object(bot.registry_reader, "isolated", return_value=True),
+              patch.object(bot.bot_admins, "request_actor", return_value=42) as actor,
+              patch.object(bot.registry_reader, "nodes", AsyncMock(return_value=offered)) as request,
+              patch.object(bot, "show", AsyncMock()) as show):
+            route = bot._dispatch_callback
+            with patch.object(Path, "is_socket", return_value=False):
+                await route(self.cb, self.state, "menu:service")
+                self.assertNotIn("nodes:list", buttons(show.await_args.args[2]))
+            with patch.object(Path, "is_socket", return_value=True):
+                request.return_value = {"allowed": True}
+                await route(self.cb, self.state, "menu:service")
+                self.assertIn("nodes:list", buttons(show.await_args.args[2]))
+                request.assert_awaited_once_with(42, "access")
+            request.return_value = offered
+            await route(self.cb, self.state, "nodes:list")
+            self.assertIn("Первый &amp; Второй", show.await_args.args[1])
+            self.assertEqual(buttons(show.await_args.args[2]), ["nodes:" + token, "menu:service"])
+            await route(self.cb, self.state, "nodes:" + token)
+            request.assert_awaited_with(42, token)
+            request.reset_mock()
+            await route(self.cb, self.state, "nodes:commit:untrusted")
+            actor.return_value = 43
+            await route(self.cb, self.state, "nodes:" + token)
+            actor.return_value = 42
+            private.return_value = False
+            await route(self.cb, self.state, "nodes:" + token)
+            request.assert_not_awaited()
+
+    async def test_move_only_live_owner_and_opaque_preview(self):
+        key = "a" * 20
+        card = dict(id=key, name="demo", profiles=[{"service": "vless"}], missing=[], connections={"rows": []})
+        token = "b" * 24
+        route = f"move:{key}"
+        offered = dict(key=key, ticket=token, lines=["Квота · 1245 Б"], button="Перенести карточку")
+        message = SimpleNamespace(chat=self.cb.message.chat, from_user=self.cb.from_user, text="/start move_vps",
+                                  answer=AsyncMock())
+        with (patch.object(bot, "private_admin", return_value=True),
+              patch.object(bot, "is_admin", return_value=True),
+              patch.object(bot, "reset_navigation", AsyncMock()),
+              patch.object(bot, "main_menu", return_value=bot.kb([])),
+              patch.object(bot, "menu_header", return_value="Главное меню"),
+              patch.object(bot.bot_jobs, "current_visit", return_value=True),
+              patch.object(bot, "menu_list", AsyncMock(return_value=dict(clients=[card], issues=[]))),
+              patch.object(bot, "manager", return_value=True),
+              patch.object(bot, "page_enabled", return_value=False),
+              patch.object(bot, "mt_card_available", return_value=False),
+              patch.object(bot, "hub_call", AsyncMock(return_value=card)),
+              patch.object(bot.registry_reader, "isolated", return_value=True),
+              patch.object(bot.bot_admins, "request_actor", return_value=42) as actor,
+              patch.object(bot.registry_reader, "move", AsyncMock(return_value=offered)) as move,
+              patch.object(bot, "show", AsyncMock()) as show):
+            await bot.hub_menu(self.cb, self.state, "extra:" + key)
+            self.assertNotIn("hub:" + route, buttons(show.await_args.args[2]))
+            self.assertIn("admins:history:0:" + key, buttons(show.await_args.args[2]))
+            with patch.object(bot.registry_reader, "MOVE_SOCKET", __file__):
+                await bot.hub_menu(self.cb, self.state, "page:")
+                self.assertFalse(any(b.startswith("hub:move:") for b in buttons(show.await_args.args[2])))
+            for old in (route, "move:pending"):
+                with self.assertRaises(ValueError):
+                    await bot.hub_menu(self.cb, self.state, old)
+            move.assert_not_awaited()
+            await bot.cmd_start(message, self.state)
+            move.assert_awaited_once_with(42, "pending", "")
+            self.assertIn("1245", message.answer.await_args.args[0])
+            callback = buttons(message.answer.await_args.kwargs["reply_markup"])[0]
+            self.assertEqual(callback, "hub:" + route + ":" + token)
+            self.assertTrue(bot.requires_manager(callback))
+            actor.return_value = None
+            await bot.hub_menu(self.cb, self.state, callback[4:])
+            actor.return_value = 43
+            self.cb.from_user.id = 43
+            await bot.cmd_start(message, self.state)
+            self.assertEqual(message.answer.await_args.args[0], "Главное меню")
+            await bot.hub_menu(self.cb, self.state, "extra:" + key)
+            self.assertNotIn("hub:" + route, buttons(show.await_args.args[2]))
+            await bot.hub_menu(self.cb, self.state, callback[4:])
+            self.assertEqual(move.await_count, 1)
+            actor.return_value = 42
+            self.cb.from_user.id = 42
+            move.return_value = dict(message="Готово")
+            await bot.hub_menu(self.cb, self.state, callback[4:])
+            move.assert_awaited_with(42, key, token)
+            self.assertEqual(buttons(show.await_args.args[2]), ["clients:list"])
+            move.side_effect = OSError("private")
+            await bot.cmd_start(message, self.state)
+            self.assertIn("Нет доступного плана", message.answer.await_args.args[0])
+            self.assertEqual(buttons(message.answer.await_args.kwargs["reply_markup"]), ["clients:list"])
+            await bot.hub_menu(self.cb, self.state, callback[4:])
+            self.assertIn("az-hub --move-vps", show.await_args.args[1])
+            self.assertNotIn("private", show.await_args.args[1])
+            with self.assertRaises(ValueError):
+                await bot.hub_menu(self.cb, self.state, route + ":bad")
+
     async def test_contract_profile_paths_and_access(self):
         routes = bot.client_routes
         self.assertEqual(routes.registry_action("clients:list:2"), "page:2")

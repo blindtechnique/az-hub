@@ -223,6 +223,44 @@ class Incy(unittest.TestCase):
                 self.assertTrue(any("combined" in row for row in bundles))
                 self.assertFalse(client.call("options")["needs_sync"])
 
+    def test_points_reuse_only_the_live_grant_once_per_mode(self):
+        manual = self.profiles()
+        self.user["subscription_points"] = dict(via=[dict(host="192.0.2.12", label="West")], auto=True)
+        for transport in ("tcp", "tls", "xhttp"):
+            self.cfg["primary"] = transport
+            self.build()
+            shown = self.profiles()
+            self.assertEqual(len(shown), 15)
+            self.assertEqual(shown[-1], manual[-1])
+            autos = [p for p in shown if "observatory" in p]
+            self.assertEqual(len(autos), 2)
+            for mode, auto in zip(("az", "vpn"), autos):
+                exits = [o for o in auto["outbounds"] if o["protocol"] == "vless"]
+                self.assertEqual(len(exits), 2)
+                self.assertEqual({o["settings"]["vnext"][0]["users"][0]["id"] for o in exits}, {self.user[mode]})
+                self.assertEqual(exits[0]["settings"]["vnext"][0]["port"],
+                                 m.p.inputs(self.cfg)[transport])
+                self.assertEqual(auto["routing"]["balancers"][0]["fallbackTag"], exits[0]["tag"])
+                self.assertFalse(any(r.get("outboundTag") == "proxy" for r in auto["routing"]["rules"]))
+                if mode == "az":
+                    self.assertEqual(auto["dns"], manual[0]["dns"])
+                    self.assertEqual(auto["routing"]["rules"][0]["balancerTag"], "az-pick")
+                else:
+                    self.assertNotIn("direct", str(auto["routing"]))
+            self.assertEqual(self.key, self.lab.page(self.page)["incy"])
+        selected = self.awg + "," + self.az
+        self.call("share-keep", selected, self.call("share", selected)["keep_confirm"])
+        subset = self.profiles()
+        self.assertEqual(len(subset), 8)
+        self.assertNotIn(self.user["vpn"], str(subset))
+        self.user.pop("subscription_points")
+        self.put("etc/antizapret-vless/state.json",json.dumps(self.cfg))
+        self.assertNotIn("192.0.2.12", str(self.profiles()))
+        self.build()
+        self.assertEqual(len(self.profiles()), 4)
+        self.lab.issue(self.awg)
+        self.assertIsNone(self.lab.get(self.key))
+
     def test_exact_profiles_refresh_and_rotation(self):
         self.assertNotIn("PrivateKey", json.dumps(self.lab.page(self.page)))
         self.assertNotEqual(self.page,self.key)

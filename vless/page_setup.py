@@ -15,6 +15,7 @@ import management
 import home_site
 import page_style
 import subscription_port as https
+import site_certificate
 
 SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC.parent / "overlay/bin"))
@@ -22,6 +23,13 @@ import host_guard
 from management import az_paths
 import az_prompt
 import az_install_report as report
+
+# The installed 1.8 updater imports this checkout before calling its own
+# preflight. Newer updaters call the preflight API directly.
+if __name__ == "page_setup" and (SRC / "update_preflight.py").is_file():
+    import update_preflight
+    update_preflight.attach_180()
+
 APP = Path("/opt/az-hub-page")
 TOOLS = Path("/opt/antizapret-awg")
 POLICY = Path("/etc/az-hub/page.json")
@@ -246,7 +254,7 @@ def yes(label, default=True):
     return az_prompt.confirm(label, default)
 
 
-def home_install(host="", *, plan=False):
+def home_install(host="", *, plan=False, expected=""):
     """Provision just the public root. Do not start a client page or issue access."""
     policy = page_style.home_policy()
     if policy.get("base"):
@@ -259,10 +267,12 @@ def home_install(host="", *, plan=False):
             url = urlsplit(policy["base"])
             require(url.port and BASE.read_text().strip() == f"https://{domain}:{url.port}/az",
                     "Проверьте адрес незавершённой установки HTTPS.")
-            print("Продолжение выпуска сертификата для", domain, "с принятием условий Let’s Encrypt.")
+            certificate = site_certificate.plan(domain, expected)
+            print(certificate.text)
             if plan:
-                return
-            run("bash",str(SRC/"https.sh"),"--page-site","--host",domain,"--port",str(url.port))
+                return certificate
+            run("bash", str(SRC/"https.sh"), "--page-site", "--host", domain, "--port", str(url.port),
+                "--expected-cert", certificate.token)
     else:
         require(host and re.fullmatch(r"[a-z0-9.-]+", host) and "." in host, "Введите домен заглушки.")
         require(not Path("/etc/nginx").exists() and not BASE.parent.exists(),
@@ -274,13 +284,15 @@ def home_install(host="", *, plan=False):
         port = 8443 if shared else 443
         for n in (80, port):
             require(not page_style.command("ss", "-Hlnt", "sport = :"+str(n)).strip(), f"TCP {n} занят.")
-        print(f"HTTPS · {host} · TCP 443. Для сертификата нужен TCP 80.")
+        certificate = site_certificate.plan(host, expected)
+        print(f"HTTPS · {host} · TCP 443.")
         if shared:
             print("REALITY останется на 443. Базовый HTTPS займёт также TCP 8443.")
-        print("Потребуются nginx и Certbot. Продолжая, вы принимаете условия Let's Encrypt.")
+        print(certificate.text)
         if plan:
-            return
-        run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port))
+            return certificate
+        run("bash", str(SRC/"https.sh"), "--page-site", "--host", host, "--port", str(port),
+            "--expected-cert", certificate.token)
         policy = page_style.home_policy()
     assets = managed_guide(policy)
     assets.update({APP/name:(SRC/name).read_bytes() for name in page_style.SITES})
@@ -406,7 +418,9 @@ def home_main(argv):
     group.add_argument("--on", action="store_true", help="Установить и включить")
     group.add_argument("--off", action="store_true", help="Выключить, сохранив шаблон")
     parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--expected-cert", default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    expected = args.expected_cert
     require(args.plan or os.geteuid()==0, "Нужен root")
     policy = page_style.home_policy()
     old = page_style.read()
@@ -440,8 +454,10 @@ def home_main(argv):
         domain = urlsplit(policy["base"]).hostname if policy.get("base") else host
         lines = [f"Публичный сайт · https://{domain}/", "TCP 443 · без данных клиентов"]
         if not policy.get("base") or (policy.get("managed") and not https.SITE.exists()):
-            home_install(host, plan=True)
-            lines.append("Для выпуска сертификата нужны TCP 80 и согласие с условиями Let's Encrypt.")
+            certificate = home_install(host, plan=True, expected=expected)
+            if certificate:
+                expected = certificate.token
+                lines.append(certificate.text)
             if not policy.get("base") and page_style.VLESS.exists():
                 if 443 in page_style.reality_ports(json.loads(page_style.VLESS.read_bytes())):
                     lines.append("REALITY остаётся на 443. HTTPS также займёт 8443.")
@@ -458,7 +474,7 @@ def home_main(argv):
             if active and args.on:
                 refresh_home(policy)
             elif not active and policy.get("managed"):
-                home_install(host)
+                home_install(host, expected=expected)
             elif not active:
                 install_guide(guide_assets(), lambda: set_home(True))
                 print("Для своего nginx проверьте настройки и перечитайте конфигурацию.")
@@ -467,7 +483,9 @@ def home_main(argv):
             print("Заглушка включена ·", page_style.action({})["root"])
         return
     if args.plan or (not visual and not args.on and (not policy.get("base") or (policy.get("managed") and not https.SITE.exists()))):
-        home_install(host, plan=True)
+        certificate = home_install(host, plan=True, expected=expected)
+        if certificate:
+            expected = certificate.token
         if args.plan or not yes("Настроить HTTPS и включить заглушку?"):
             return
     if policy.get("managed") is False:
@@ -475,7 +493,7 @@ def home_main(argv):
         set_home(True)
         print("Подключите /opt/az-hub-page/home-nginx.conf в свободном корне HTTPS-сайта на 443.")
     else:
-        home_install(host)
+        home_install(host, expected=expected)
     print("Заглушка включена ·", page_style.action({})["root"])
 
 
@@ -500,6 +518,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host")
     parser.add_argument("--port",type=int)
+    parser.add_argument("--expected-cert", default="", help=argparse.SUPPRESS)
     parser.add_argument("--external-base",help="https://example.org/connect для своего nginx")
     parser.add_argument("--yes",action="store_true")
     parser.add_argument("--no-home",action="store_true",help="Пропустить установку заглушки")
@@ -553,7 +572,7 @@ def main():
         base = site.removesuffix("/az")+"/connect"
         if not https.SITE.exists() and not old.get("base") and (BASE.parent/"guard/standalone.conf").exists():
             fresh, host, port = True, url.hostname, url.port
-            print("Продолжение настройки HTTPS с подтверждением условий Let's Encrypt.")
+            print("Продолжение настройки HTTPS.")
     else:
         fresh = True
         host = args.host or ("" if args.yes or args.plan else az_prompt.field(
@@ -566,8 +585,11 @@ def main():
             return
         port = args.port or (8443 if args.yes or args.plan else int(az_prompt.choice("TCP-порт HTTPS", "8443")))
         base = f"https://{host}:{port}/connect"
-        print("Для выпуска сертификата Let's Encrypt нужны DNS-запись домена и TCP 80.")
-        print("Будут настроены nginx и Certbot. Установка означает согласие с условиями Let's Encrypt.")
+    if fresh:
+        certificate = site_certificate.plan(host, args.expected_cert)
+        provision = ("bash", str(SRC/"https.sh"), "--page-site", "--host", host, "--port", str(port),
+                     "--expected-cert", certificate.token)
+        print(certificate.text)
     require(not old.get("base") or (old.get("managed") and not external and not fresh) or old["base"]==base,
             "Сначала сохраните доступ по прежнему адресу")
     display = base
@@ -580,7 +602,7 @@ def main():
     policy = dict(base=base,managed=not bool(external),enabled=True)
     if args.plan:
         if fresh:
-            run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port),"--plan")
+            run(*provision, "--plan")
         else:
             files(policy)
         print((SRC/"page-nginx.conf").read_text() if external else "Без изменения VPN и клиентов")
@@ -588,11 +610,10 @@ def main():
     home_choice = None
     if visual:
         if fresh:
-            run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port),"--plan")
+            run(*provision, "--plan")
         preview = [f"Адрес · {display}", "Ссылки и профили клиентов сохраняются."]
         if fresh:
-            preview.extend([f"HTTPS · TCP {port} · DNS и TCP 80 для выпуска сертификата",
-                            "Установка nginx и Certbot означает согласие с условиями Let's Encrypt."])
+            preview.extend([f"HTTPS · TCP {port}", certificate.text])
         if external:
             preview.append("Свой nginx · подключите nginx.conf вручную.")
         if not args.no_home and not old.get("base") and not page_style.CONFIG.exists():
@@ -610,7 +631,7 @@ def main():
             management.replace(POLICY,encode(dict(old,enabled=False)),0o600)
             return
         report.mark("https")
-        run("bash",str(SRC/"https.sh"),"--page-site","--host",host,"--port",str(port))
+        run(*provision)
         report.mark("https", "ok")
     page_result = "warn" if external else "ok"
     from az_job_limits import check_manager

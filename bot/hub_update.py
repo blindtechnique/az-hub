@@ -348,7 +348,7 @@ def switch_blocker(dest, tag):
     if version > (1, 5, 1):
         return ""
     if (dest / ".state-v1").exists():
-        return "Этот релиз не поддерживает отдельный каталог данных AZ Hub."
+        return "Этот релиз не поддерживает отдельный каталог данных AZ Hub. Останьтесь на текущей версии. Для возврата к старой системе восстановите согласованный снимок ВМ на отдельном стенде и сверьте права, ключи и расход. Не удаляйте .state-v1."
     try:
         dest = state_dir(dest)
         registry = dest / "client-registry.json"
@@ -356,7 +356,7 @@ def switch_blocker(dest, tag):
             raise ValueError
         groups = json.loads(registry.read_bytes())["groups"] if registry.exists() else {}
         if any("connections" in group for group in groups.values()):
-            return "Релиз не поддерживает отдельные права подключений."
+            return "Релиз не поддерживает отдельные права подключений. Останьтесь на текущей версии, чтобы сохранить ограничения клиентов."
         if not legacy_release(tag):
             return ""
         for group in groups.values():

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "service": "antizapret",
+      "version": "2",
+      "mode": "antizapret",
+      "iface": "antizapret-awg",
+      "port": 35233,
+      "clients": [
+        "phone"
+      ]
+    },
+    {
+      "service": "vpn",
+      "version": "2",
+      "mode": "vpn",
+      "iface": "vpn-awg",
+      "port": 35234,
+      "clients": []
+    }
+  ]
+}

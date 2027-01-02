@@ -1,4 +1,5 @@
 """AntiZapret profiles for sing-box."""
+import copy
 import hashlib
 
 
@@ -54,6 +55,42 @@ def mobile_handshake(cfg):
     cfg["route"]["rules"].insert(0, dict(inbound=["hello"], action="route", outbound="entry",
                                          override_address=host, override_port=port,
                                          tls_record_fragment=True))
+
+
+def with_selector(cfg, points):
+    """Keep the original route and DNS detour tag. No control port on the client."""
+    first = cfg["outbounds"][0]
+    original = first["tag"]
+    first["tag"] = "Основной"
+    hello = next((i for i in cfg["inbounds"] if i["tag"] == "hello"), None)
+    if hello:
+        rule = cfg["route"]["rules"][0]
+        host = rule["override_address"]
+    else:
+        host = first["server"]
+    choices = [first]
+    for index, point in enumerate(points, 1):
+        if host.lower() == point["host"]:
+            continue
+        proxy = copy.deepcopy(first)
+        proxy["tag"] = point["label"]
+        if hello:
+            # Each fragmented handshake must dial its own destination.
+            tag = f"hello-{index}"
+            port = hello["listen_port"] + index
+            proxy["server_port"] = port
+            cfg["inbounds"].append(dict(hello, tag=tag, listen_port=port))
+            cfg["route"]["rules"].insert(0, dict(rule, inbound=[tag], override_address=point["host"]))
+        else:
+            proxy["server"] = point["host"]
+        choices.append(proxy)
+    if len(choices) == 1:
+        first["tag"] = original
+        return cfg
+    selector = dict(type="selector", tag=original, default=first["tag"],
+                    outbounds=[v["tag"] for v in choices])
+    cfg["outbounds"][:1] = [selector, *choices]
+    return cfg
 
 
 def config(az, pool, fingerprint="safari", split=True):

@@ -86,6 +86,9 @@ def device_action(root: Path, path: Path, groups: dict[str, Record], view: dict[
     )
 
 
+SPEED_BUSY = "Сверка скорости отложена до завершения операции"
+
+
 def speed_sync(root: Path) -> list[str]:
     import fcntl
     if root != Path("/"):
@@ -100,7 +103,7 @@ def speed_sync(root: Path) -> list[str]:
             for stream in (actions, lock):
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return ["Сверка скорости отложена до завершения операции"]
+            return [SPEED_BUSY]
         groups = load(path)
         if not any(needs_speed(g) for g in groups.values()) and not any(
                 Path("/run/az-hub/speed/owned").glob("*.json")) and not any(
@@ -118,6 +121,222 @@ def speed_sync(root: Path) -> list[str]:
             az_ovpn_speed.prune(snapshots)
             failed = az_queues.sync(groups, view, interfaces)
         return ["Скорость не подтверждена для карточек: " + ", ".join(failed)] if failed else []
+
+
+def _prepare_view(root: Path, path: Path, groups: Record, inventory: Record, op: str,
+                  key: str, arg: str, confirm: str) -> Record:
+    if confirm and op in ("budget","merge","detach","forget","device-clean","device-revoke"):
+        affected = {k:g for k,g in groups.items() if k==key or (op=="merge" and k==arg)}
+        try:
+            changed = quota_module().account(root,affected,inventory)
+        except ValueError:
+            # A missing stats database must not prevent release or revocation.
+            if not ((op=="budget" and arg=="0") or op=="device-revoke"):
+                raise
+        else:
+            if changed:
+                save(path,groups)
+    view = cards(inventory, groups, only=key) if op in ("show", "client-delete") else cards(inventory, groups)
+    # On the first edit of a standalone VLESS profile, keep the same
+    # default the user saw in the matrix, including for non-ACL edits.
+    if op not in ("list", "show", "client-delete", "repair-quic"):
+        for ref_key in ((key, arg) if op == "merge" else (key,)):
+            entry = view.get(ref_key, {})
+            if ref_key not in groups and entry.get("connection_rules"):
+                groups[ref_key] = dict(refs=[entry["profiles"][0]["ref"]], description="", public=[],
+                                       connections=entry["connection_rules"])
+    return view
+
+
+def _card_details(root: Path, path: Path, key: str, view: Record, groups: Record,
+                  inventory: Record, quotas: dict[str, bool | None]) -> Record:
+    if key not in view:
+        raise ValueError("Карточка недоступна")
+    view[key]["connections"] = connection_matrix(view[key])
+    routers = router_scope(view[key])
+    if routers:
+        view[key]["router_capable"] = True
+        if routers == "off":
+            view[key]["router_disabled"] = True
+        view[key]["router_files"] = groups.get(key, {}).get("router_policy", {}).get("files", True)
+    for row in view[key]["profiles"]:
+        if "connection_rules" in view[key]:
+            row["disabled_modes"] = disabled_modes(view[key], row)
+        if row.get("wg_delivery") or row["source"] == "vless":
+            scope = app_scope(view[key], row)
+            if scope:
+                row["app_scope"] = scope
+        if row["source"] == "vless":
+            row["exhausted"] = quotas.get(row["traffic_id"])
+    info = access_module().status(path, key, groups.get(key, {})) if ((path.parent / "access-status.json").exists()
+        or "access" in view[key] or "connection_rules" in view[key] or view[key].get("budget",{}).get("limit")) else {}
+    if root == Path("/"):
+        group = groups.get(key, {})
+        info.update(speed_module().details(root, view[key], group.get("speed"), group=group))
+    if view[key]["missing"]:
+        # Inventory may already have changed since the last timer tick.
+        if "access_checked" in info or "quota_checked" in info:
+            info.pop("access_checked", None)
+            info.pop("quota_checked", None)
+            info.setdefault("access_warning", access_module().MISSING_PROFILES)
+        info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
+    return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
+
+
+def _edit_limits(root: Path, path: Path, op: str, key: str, arg: str, confirm: str,
+                 groups: Record, view: Record, inventory: Record, interfaces: dict[str, tuple[str, str]] | None,
+                 authorize: Callable[[], None] | None) -> Record:
+    def save_policy() -> None:
+        # The speed backend uses this callback inside its rollback guard.
+        if authorize:
+            authorize()
+        save(path, groups)
+
+    if op == "speed":
+        if key not in view:
+            raise ValueError("Откройте карточку заново")
+        module = speed_module()
+        if root == Path("/") and confirm:
+            import az_queues
+            with az_queues.network_lock():
+                import az_ovpn_speed
+                if authorize:
+                    authorize()
+                result = module.change(root, view[key], arg, confirm, groups, interfaces, save_policy)
+                az_ovpn_speed.refresh_limits(groups, view)
+                return result
+        return module.change(root, view[key], arg, confirm, groups, interfaces, save_policy)
+    if op == "budget":
+        if key not in view:
+            raise ValueError("Откройте карточку заново")
+        result = quota_module().change(root,groups,inventory,view[key],arg,confirm)
+        if root == Path("/") and arg.startswith("slow-"):
+            speed_module()
+            import az_queues
+            az_queues.selectors(view[key], interfaces, {}, preview=True)
+            if confirm:
+                with az_queues.network_lock():
+                    if authorize:
+                        authorize()
+                    if az_queues.sync(groups, view, interfaces, only={key}):
+                        raise ValueError("Не удалось подготовить ограничение скорости. Проверьте подключения и свободную память.")
+                    try:
+                        save_policy()
+                    except (OSError,ValueError,TypeError):
+                        az_queues.sync(load(path), view, interfaces, only={key})
+                        raise
+                    import az_ovpn_speed
+                    az_ovpn_speed.refresh_limits(groups, view)
+                    return result
+        if confirm:
+            save_policy()
+        return result
+    if key not in view:
+        raise ValueError("Откройте карточку заново")
+    result = access_module().change(Path(root).resolve(), groups, view[key], arg, confirm)
+    if confirm:
+        save_policy()
+    return result
+
+
+_DELIVERY = ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy",
+             "router-policy", "wg-native-files")
+
+
+def _delivery(root: Path, path: Path, op: str, key: str, arg: str, confirm: str,
+              groups: Record, view: Record, inventory: Record,
+              authorize: Callable[[], None] | None) -> Record:
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import az_share
+    if op == "wg-native-files":
+        # Private local export for the admin's existing stock WG download.
+        result = {}
+        for row in inventory["records"]:
+            if (row["name"] != arg or row["source"] not in ("wg/antizapret", "wg/vpn")
+                    or not az_share.allowed(row, inventory["issues"])):
+                continue
+            mode = "az" if row["source"] == "wg/antizapret" else "vpn"
+            try:
+                _, raw, _ = az_share.source(root, row, "wg", mode, {})
+            except az_share.ERRORS:
+                continue
+            result[mode] = raw.decode("utf-8")
+        return result
+    if op == "repair-quic":
+        count = az_share.repair_quic(Path(root).resolve(), groups, inventory)
+        if count:
+            if authorize:
+                authorize()
+            save(path, groups)
+        return dict(repaired=count)
+    # Revocation must still work after the last underlying peer disappears.
+    if op == "unshare" and key not in view and groups.get(key, {}).get("share"):
+        view[key] = dict(id=key, profiles=[], revision=fingerprint(groups[key]))
+    if key not in view:
+        raise ValueError("Откройте карточку заново")
+    if op == "router-policy":
+        plan = az_share.router_policy(root, groups, view[key], arg, confirm, inventory["issues"])
+    elif op == "wg-policy":
+        plan = az_share.wg_policy(root, groups, view[key], arg, confirm, inventory["issues"])
+    else:
+        plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
+        if op == "options" and arg == "preview":
+            from az_share_policy import landing_summary
+            page = az_share.landing(root, key, groups.get(key, {}), inventory)
+            keep = ("shared", "blocked_reason", "proxy_unavailable", "card_ready",
+                    "card_page", "needs_sync", "selection_revision")
+            return dict({field: plan[field] for field in keep if field in plan}, summary=landing_summary(page))
+    if confirm:
+        if authorize:
+            authorize()
+        save(path, groups)
+    return plan
+
+
+def _edit_membership(root: Path, path: Path, op: str, key: str, arg: str, confirm: str,
+                     groups: Record, view: Record, inventory: Record, short_ref: bool,
+                     authorize: Callable[[], None] | None) -> tuple[Record, bool]:
+    previous = {}
+    sync_access = False
+    baseline: set[str] = set()
+    if op=="merge" and confirm and arg in view and key in view:
+        for item in (view[key],view[arg]):
+            if not item.get("budget",{}).get("limit"):
+                baseline.update(r["ref"] for r in item["profiles"])
+    # Resolve the isolated reader's display ID in the same inventory
+    # that supplies the plan and its revision. CLI uses full references.
+    value = arg
+    if short_ref:
+        if op != "detach" or not re.fullmatch("[0-9a-f]{20}", arg):
+            raise ValueError("Профиль изменился")
+        matches = [r["ref"] for r in view.get(key, {}).get("profiles", []) if r["ref"].startswith(arg)]
+        if len(matches) != 1:
+            raise ValueError("Профиль изменился")
+        value = matches[0]
+    if op == "merge" and arg in view and arg != key:
+        from az_registry_store import check_proxy_detach
+        check_proxy_detach(root, arg, view[arg]["client_id"])
+    if confirm and op in ("merge", "detach", "forget"):
+        previous = {k: groups[k] for k in ([key, arg] if op == "merge" else [key])
+                    if groups.get(k, {}).get("telegram_anchor")}
+    plan = change(groups, view, op, key, value, confirm)
+    if confirm and op in ("merge", "detach") and (
+            groups[key].get("connections") or view[key].get("connection_rules")):
+        sync_access = True
+    if baseline and groups[key].get("budget",{}).get("limit"):
+        quota_module().account(root,{key:groups[key]},inventory,baseline=baseline)
+    if confirm:
+        if authorize:
+            authorize()
+        if previous:
+            import az_registry_delete
+            az_registry_delete.save_unlinked(root, path, groups, previous)
+        else:
+            save(path, groups)
+    return plan, sync_access
 
 
 def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: str = "", *,
@@ -142,7 +361,6 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
     def execute(lock: TextIO | None = None) -> Record:
         nonlocal sync_access
         quotas: dict[str, bool | None] = {}
-        previous = {}
         interfaces: dict[str, tuple[str, str]] | None = (
             {} if op == "speed" or (op == "budget" and arg.startswith("slow-")) else None)
         inventory = inspect(root, interfaces=interfaces, quota_state=quotas if op == "show" else None,
@@ -155,26 +373,7 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
         # Recheck after quota sampling, inventory and waiting for both registry locks.
         if authorize:
             authorize()
-        if confirm and op in ("budget","merge","detach","forget","device-clean","device-revoke"):
-            affected = {k:g for k,g in groups.items() if k==key or (op=="merge" and k==arg)}
-            try:
-                changed = quota_module().account(root,affected,inventory)
-            except ValueError:
-                # A missing stats database must not prevent release or revocation.
-                if not ((op=="budget" and arg=="0") or op=="device-revoke"):
-                    raise
-            else:
-                if changed:
-                    save(path,groups)
-        view = cards(inventory, groups, only=key) if op in ("show", "client-delete") else cards(inventory, groups)
-        # On the first edit of a standalone VLESS profile, keep the same
-        # default the user saw in the matrix, including for non-ACL edits.
-        if op not in ("list", "show", "client-delete", "repair-quic"):
-            for ref_key in ((key, arg) if op == "merge" else (key,)):
-                entry = view.get(ref_key, {})
-                if ref_key not in groups and entry.get("connection_rules"):
-                    groups[ref_key] = dict(refs=[entry["profiles"][0]["ref"]], description="", public=[],
-                                           connections=entry["connection_rules"])
+        view = _prepare_view(root, path, groups, inventory, op, key, arg, confirm)
         if op == "client-delete":
             import az_registry_delete
             if arg or key not in view:
@@ -186,94 +385,14 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
             return dict(clients=sorted(view.values(), key=lambda c: (c["name"].casefold(), c["id"])),
                         issues=inventory["issues"])
         if op == "show":
-            if key not in view:
-                raise ValueError("Карточка недоступна")
-            view[key]["connections"] = connection_matrix(view[key])
-            routers = router_scope(view[key])
-            if routers:
-                view[key]["router_capable"] = True
-                if routers == "off":
-                    view[key]["router_disabled"] = True
-                view[key]["router_files"] = groups.get(key, {}).get("router_policy", {}).get("files", True)
-            for row in view[key]["profiles"]:
-                if "connection_rules" in view[key]:
-                    row["disabled_modes"] = disabled_modes(view[key], row)
-                if row.get("wg_delivery") or row["source"] == "vless":
-                    scope = app_scope(view[key], row)
-                    if scope:
-                        row["app_scope"] = scope
-                if row["source"] == "vless":
-                    row["exhausted"] = quotas.get(row["traffic_id"])
-            info = access_module().status(path, key, groups.get(key, {})) if ((path.parent / "access-status.json").exists()
-                or "access" in view[key] or "connection_rules" in view[key] or view[key].get("budget",{}).get("limit")) else {}
-            if root == Path("/"):
-                group = groups.get(key, {})
-                info.update(speed_module().details(root, view[key], group.get("speed"), group=group))
-            if view[key]["missing"]:
-                # Inventory may already have changed since the last timer tick.
-                if "access_checked" in info or "quota_checked" in info:
-                    info.pop("access_checked", None)
-                    info.pop("quota_checked", None)
-                    info.setdefault("access_warning", access_module().MISSING_PROFILES)
-                info["missing_labels"] = missing_peer_labels(root, view[key], groups[key])
-            return dict(view[key], mode_access=True, traffic=traffic(root, view[key], inventory["peer_keys"]), **info)
+            return _card_details(root, path, key, view, groups, inventory, quotas)
         if groups.get(key, {}).get("deleting") == "manual":
             import az_registry_delete
             raise ValueError(az_registry_delete.INCOMPLETE)
         if groups.get(key, {}).get("deleting"):
             raise ValueError("Удаление уже началось. Проверьте журнал az-hub-prune.service")
-        def save_policy() -> None:
-            # The speed backend uses this callback inside its rollback guard.
-            if authorize:
-                authorize()
-            save(path, groups)
-
-        if op == "speed":
-            if key not in view:
-                raise ValueError("Откройте карточку заново")
-            module = speed_module()
-            if root == Path("/") and confirm:
-                import az_queues
-                with az_queues.network_lock():
-                    import az_ovpn_speed
-                    if authorize:
-                        authorize()
-                    result = module.change(root, view[key], arg, confirm, groups, interfaces, save_policy)
-                    az_ovpn_speed.refresh_limits(groups, view)
-                    return result
-            return module.change(root, view[key], arg, confirm, groups, interfaces, save_policy)
-        if op == "budget":
-            if key not in view:
-                raise ValueError("Откройте карточку заново")
-            result = quota_module().change(root,groups,inventory,view[key],arg,confirm)
-            if root == Path("/") and arg.startswith("slow-"):
-                speed_module()
-                import az_queues
-                az_queues.selectors(view[key], interfaces, {}, preview=True)
-                if confirm:
-                    with az_queues.network_lock():
-                        if authorize:
-                            authorize()
-                        if az_queues.sync(groups, view, interfaces, only={key}):
-                            raise ValueError("Не удалось подготовить ограничение скорости. Проверьте подключения и свободную память.")
-                        try:
-                            save_policy()
-                        except (OSError,ValueError,TypeError):
-                            az_queues.sync(load(path), view, interfaces, only={key})
-                            raise
-                        import az_ovpn_speed
-                        az_ovpn_speed.refresh_limits(groups, view)
-                        return result
-            if confirm:
-                save_policy()
-            return result
-        if op == "access":
-            if key not in view:
-                raise ValueError("Откройте карточку заново")
-            result = access_module().change(Path(root).resolve(), groups, view[key], arg, confirm)
-            if confirm:
-                save_policy()
-            return result
+        if op in ("speed", "budget", "access"):
+            return _edit_limits(root, path, op, key, arg, confirm, groups, view, inventory, interfaces, authorize)
         if op in ("attach", "device-issue", "share", "share-keep", "link") and closed(groups.get(key, {})):
             raise ValueError("Сначала возобновите доступ в карточке")
         if op in DEVICE_OPS:
@@ -288,92 +407,25 @@ def request(root: Path | str, op: str, key: str = "", arg: str = "", confirm: st
                     import az_share
                     az_share.extend_card(root, groups[key], issued)
                 sync_access = bool(groups[key].get("access") or groups[key].get("connections"))
+                if authorize:
+                    authorize()
                 save(path, groups)
             return result
-        if op in ("options", "share", "share-keep", "link", "unshare", "repair-quic", "wg-policy", "router-policy", "wg-native-files"):
-            import sys
-            here = str(Path(__file__).resolve().parent)
-            if here not in sys.path:
-                sys.path.insert(0, here)
-            import az_share
-            if op == "wg-native-files":
-                # Private local export for the admin's existing stock WG download.
-                result = {}
-                for row in inventory["records"]:
-                    if (row["name"] != arg or row["source"] not in ("wg/antizapret", "wg/vpn")
-                            or not az_share.allowed(row, inventory["issues"])):
-                        continue
-                    mode = "az" if row["source"] == "wg/antizapret" else "vpn"
-                    try:
-                        _, raw, _ = az_share.source(root, row, "wg", mode, {})
-                    except az_share.ERRORS:
-                        continue
-                    result[mode] = raw.decode("utf-8")
-                return result
-            if op == "repair-quic":
-                count = az_share.repair_quic(Path(root).resolve(), groups, inventory)
-                if count:
-                    save(path, groups)
-                return dict(repaired=count)
-            # Revocation must still work after the last underlying peer disappears.
-            if op == "unshare" and key not in view and groups.get(key, {}).get("share"):
-                view[key] = dict(id=key, profiles=[], revision=fingerprint(groups[key]))
-            if key not in view:
-                raise ValueError("Откройте карточку заново")
-            if op == "router-policy":
-                plan = az_share.router_policy(root, groups, view[key], arg, confirm, inventory["issues"])
-            elif op == "wg-policy":
-                plan = az_share.wg_policy(root, groups, view[key], arg, confirm, inventory["issues"])
-            else:
-                plan = az_share.issue(Path(root).resolve(), groups, view[key], op, arg, confirm, inventory["issues"])
-                if op == "options" and arg == "preview":
-                    from az_share_policy import landing_summary
-                    page = az_share.landing(root, key, groups.get(key, {}), inventory)
-                    keep = ("shared", "blocked_reason", "proxy_unavailable", "card_ready",
-                            "card_page", "needs_sync", "selection_revision")
-                    return dict({field: plan[field] for field in keep if field in plan}, summary=landing_summary(page))
-        else:
-            baseline: set[str] = set()
-            if op=="merge" and confirm and arg in view and key in view:
-                for item in (view[key],view[arg]):
-                    if not item.get("budget",{}).get("limit"):
-                        baseline.update(r["ref"] for r in item["profiles"])
-            # Resolve the isolated reader's display ID in the same inventory
-            # that supplies the plan and its revision. CLI uses full references.
-            value = arg
-            if short_ref:
-                if op != "detach" or not re.fullmatch("[0-9a-f]{20}", arg):
-                    raise ValueError("Профиль изменился")
-                matches = [r["ref"] for r in view.get(key, {}).get("profiles", []) if r["ref"].startswith(arg)]
-                if len(matches) != 1:
-                    raise ValueError("Профиль изменился")
-                value = matches[0]
-            if op == "merge" and arg in view and arg != key:
-                from az_registry_store import check_proxy_detach
-                check_proxy_detach(root, arg, view[arg]["client_id"])
-            if confirm and op in ("merge", "detach", "forget"):
-                previous = {k: groups[k] for k in ([key, arg] if op == "merge" else [key])
-                            if groups.get(k, {}).get("telegram_anchor")}
-            plan = change(groups, view, op, key, value, confirm)
-            if confirm and op in ("merge", "detach") and (
-                    groups[key].get("connections") or view[key].get("connection_rules")):
-                sync_access = True
-            if baseline and groups[key].get("budget",{}).get("limit"):
-                quota_module().account(root,{key:groups[key]},inventory,baseline=baseline)
-        if confirm:
-            if authorize:
-                authorize()
-            if previous:
-                import az_registry_delete
-                az_registry_delete.save_unlinked(root, path, groups, previous)
-            else:
-                save(path, groups)
+        if op in _DELIVERY:
+            return _delivery(root, path, op, key, arg, confirm, groups, view, inventory, authorize)
+        plan, sync_access = _edit_membership(root, path, op, key, arg, confirm, groups, view, inventory,
+                                             short_ref, authorize)
         return plan
+
     if op=="merge" and confirm and any(g.get("budget",{}).get("limit") for k,g in load(path).items() if k in (key,arg)):
         quota_module().sample(root)
     if op=="budget" and confirm and arg!="0":
         quota_module().sample(root)
     if not confirm and op != "repair-quic":
+        if op == "show":
+            import az_metrics
+            with az_metrics.measure(root, "card"):
+                return execute()
         return execute()
     with writer(path) as lock:
         result = execute(lock)

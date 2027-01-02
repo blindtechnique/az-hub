@@ -132,7 +132,14 @@ install_components() {
     fi
     local hint
     local -a items=("1:AmneziaWG 2.0" "2:AmneziaWG 3.1" "3:AmneziaWG 2.0 и 3.1")
-    if [ "$installed" = 1 ]; then
+    if [[ ${AZ_HUB_NODE_INSTALL:-} == 1 ]]; then
+        if [ "$installed" = 1 ]; then
+            items+=("4:Настроить VLESS" "5:Статистика и Доктор для VLESS")
+        else
+            items+=("4:Только VLESS · со статистикой и Доктором")
+        fi
+        hint="Подключаемый сервер. После установки подключите VPN к управляющему боту по приглашению."
+    elif [ "$installed" = 1 ]; then
         items+=("4:Настроить VLESS" "5:Бот, статистика и Доктор для VLESS")
         hint="VLESS установлен. Добавление AWG сохранит его настройки."
     else

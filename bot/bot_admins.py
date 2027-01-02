@@ -336,12 +336,12 @@ class AdminMenu:
         entries = result["rows"]
         ids = {row[1] for row in entries if row[1]}
         labels = dict(zip(ids, await asyncio.gather(*(self.label(uid) for uid in ids))))
-        title = "История изменений" if key else "Действия администраторов"
+        title = "История изменений" if key else "Журнал действий"
         lines = [f"📋 <b>{title} · UTC</b>"]
         if key:
             lines.append("Старые записи без точного ID остались в общем журнале.")
         for when, uid, name, target, status in entries:
-            who = html.escape(labels[uid][:64]) if uid else "Консоль"
+            who = html.escape(labels[uid][:64]) if uid else ("Клиент" if uid is None else "Консоль")
             if key:
                 target = target.partition(" · ")[2]
             lines.append(f"\n{when} · {who}\n{name}" + (" · " + html.escape(target) if target else "") + " · " + status)

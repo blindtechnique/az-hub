@@ -202,10 +202,16 @@ class Worker:
         self.authorize()
         size = path.stat().st_size
         require(0 < size <= core.MAX_ARCHIVE)
+        import az_bot_outbound
+        # Register parts as we stream, without rereading the archive or holding it in RAM.
+        count = (size + core.ARCHIVE_PART - 1) // core.ARCHIVE_PART
+        part = hashlib.sha256()
+        sent = 0
+        parts: list[tuple[str, str]] = []
         with path.open("rb") as stream:
             core.send_header(conn, dict(name=path.name, digest=digest, stamp=self.stamp, size=size))
             conn.settimeout(30)
-            while block := stream.read(256 * 1024):
+            while block := stream.read(min(256 * 1024, core.ARCHIVE_PART - sent % core.ARCHIVE_PART)):
                 # The peer may have blocked on a previous chunk while the
                 # operator was removed, re-added or the scheduled job cancelled.
                 try:
@@ -214,6 +220,18 @@ class Worker:
                     # No second JSON header inside a partial archive.
                     conn.shutdown(socket.SHUT_WR)
                     raise
+                part.update(block)
+                sent += len(block)
+                if sent == size or sent % core.ARCHIVE_PART == 0:
+                    index = len(parts) + 1
+                    name = path.name if count == 1 else f"{path.name}.part{index:03}"
+                    caption = core.archive_caption(core.LABEL[self.kind], path.name, index, count, digest)
+                    parts.append(az_bot_outbound.document(name, part.hexdigest(), caption))
+                    part = hashlib.sha256()
+                if sent == size:
+                    self.authorize()
+                    require(len(parts) == count)
+                    az_bot_outbound.issue(self.root, self.uid, "archive", parts, self.req["job"])
                 conn.sendall(block)
 
     def job(self) -> Payload:
@@ -426,6 +444,23 @@ class Worker:
             else:
                 result = self.schedule()
             self.authorize()
+            if self.op in ("report", "guide", "current"):
+                import az_bot_outbound as outbound
+                from telegram_policy import background, buttons
+                if self.op == "current":
+                    errors = [("", background(core.JOB_FAILED))]
+                    if self.job()["kind"] == "personal" and not self.key():
+                        errors.append(("", background(core.NO_PASSWORD, buttons([[("🔐 Пароль бэкапов", "archive:key")]]))))
+                    outbound.issue(self.root, self.uid, "job-error", errors, self.req["job"])
+                elif self.op == "report":
+                    outbound.issue(self.root, self.uid, "report",
+                                   [("", background(message_format.headings(result["text"]), mode="HTML"))], self.req["job"])
+                else:
+                    records = json.loads(self.req["arg"])[0]
+                    filename = "restore.txt" if set(records) == {"stock", "hub"} else "instructions.txt"
+                    outbound.issue(self.root, self.uid, "archive",
+                                   [outbound.document(filename, outbound.sha(result["text"]),
+                                                      core.guide_caption(filename))], self.req["job"])
             core.send_header(conn, dict(result, stamp=self.stamp))
 
 

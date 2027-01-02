@@ -258,6 +258,9 @@ def validate(c):
         page_policy(user)
         enabled_modes(user)
         transports(user)
+        if "subscription_points" in user:
+            from subscription_points import validate as validate_points
+            validate_points(user["subscription_points"])
         if "quota" in user:
             q = user["quota"]
             require(isinstance(q, dict) and type(q.get("limit")) is int and q["limit"] > 0

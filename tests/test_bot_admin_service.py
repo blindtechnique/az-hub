@@ -46,6 +46,36 @@ class Administration(unittest.TestCase):
         ticket = self.call(actor, op, target)["confirm"]
         return self.call(actor, op, target, ticket)
 
+    def test_outbound_role_epoch_recipient_digest_expiry_and_replay(self):
+        import az_bot_outbound as outbound
+        self.env.write_text(self.env.read_text().replace("secret-fixture", "123456:offline"))
+        def deliver(uid, text, bot=123456, op="take"):
+            req = [bot,uid,op,["message", "", outbound.sha(text), False]]
+            return outbound.respond(self.root, json.dumps(req).encode())
+        def issue():
+            outbound.issue(self.root, 43, "notice", [("",outbound.sha("fixture notice"))])
+        issue()
+        for uid, text, opts in ((42, "fixture notice", {}), (43, "changed", {}),
+                                (43, "fixture notice", dict(bot=123457)),
+                                (43, "fixture notice", dict(op="add"))):
+            with self.assertRaises(PermissionError):
+                deliver(uid, text, **opts)
+        self.assertTrue(deliver(43, "fixture notice")["ok"])
+        with self.assertRaises(PermissionError):
+            deliver(43, "fixture notice")
+        issue()
+        self.change(42, "remove", 43)
+        with self.assertRaises(PermissionError):
+            deliver(43, "fixture notice")
+        self.change(42, "add", 43)
+        with self.assertRaises(PermissionError):
+            deliver(43, "fixture notice")
+        issue()
+        with patch.object(outbound.time, "monotonic", return_value=time.monotonic()+3601):
+            with self.assertRaises(PermissionError):
+                deliver(43, "fixture notice")
+        self.assertNotIn(b"fixture notice", (self.root/outbound.ROOT/"outbound.sqlite").read_bytes())
+
     def test_late_151_update_receipt_matches_exact_operation_once(self):
         import az_bot_reader as reader
         import az_bot_updates as broker
@@ -273,6 +303,45 @@ class Administration(unittest.TestCase):
             self.assertIn("не соответствует", src.modules()["kernel", target][1])
             result = None
             self.assertFalse(src.modules()["kernel", target][0])
+
+    def test_owner_load_streaks_recovery_and_forged_settings(self):
+        import az_metrics
+        src = service.sources
+        for uid in (43, 44):
+            with self.assertRaises(PermissionError):
+                self.call(uid, "set", ["load", False])
+            with self.assertRaises(PermissionError):
+                service.epoch(self.root, uid, "load")
+        now = int(time.time())
+        with (patch.object(src, "health", return_value={}),
+              patch.object(src, "ssh_events", return_value=[]),
+              patch.object(az_metrics, "pressure") as pressure):
+            def poll(i, **values):
+                pressure.return_value = values
+                return src.server_events(self.tasks, 42, now + 60*i, {42, 44}, root=self.root)
+
+            for i in (0, 0, 1, 5, 6):
+                self.assertEqual(poll(i, cpu=183), [])
+            rows = poll(7, cpu=170)
+            self.assertEqual([(r["uid"], r["kind"]) for r in rows], [(42, "load")])
+            self.assertIn("1.70", rows[0]["body"])
+            self.assertEqual(poll(8, cpu=180), rows)
+            stamp = rows[0]["stamp"]
+            self.assertTrue(src.claim_event(self.tasks, 42, "load", "", stamp, True))
+            self.assertFalse(src.claim_event(self.tasks, 42, "load", "", stamp, True))
+            for i, reading in enumerate((90, None, 88, 123, 80), 9):
+                self.assertFalse(poll(i, cpu=reading))
+            self.assertIn("снизилась", poll(14, cpu=79)[0]["body"])
+            self.call(42, "set", ["load", False])
+            for i in range(15, 20):
+                self.assertFalse(poll(i, ram=96))
+            self.call(42, "set", ["load", True])
+            self.assertFalse(poll(20, ram=96))
+            self.assertFalse(poll(21, ram=95))
+            self.assertIn("94%", poll(22, ram=94)[0]["body"])
+            poll(23, ram=65)
+            # If the high alert was never claimed, drop both rather than sending a stale pair.
+            self.assertFalse(poll(24, ram=70))
 
     def test_owner_receives_blocked_load_and_recovery_only_once(self):
         src = service.sources

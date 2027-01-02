@@ -54,8 +54,25 @@ def ranges(expr):
     return src, dst
 
 
+def combined_nat_pool(az, nat):
+    """Older AntiZapret maps Fake IP only for AZ. Confirm the shared egress pool."""
+    pool = az.supernet()
+    prefix = f"-A POSTROUTING -s {pool} "
+    rules = [line[len(prefix):] for line in nat.splitlines() if line.startswith(prefix)]
+    # Only the two stock iptables-save forms cover both halves unconditionally.
+    # Marked WARP, Docker and port-specific rules do not establish a client pool.
+    error = "Не удалось подтвердить общую сеть AZ и VPN по правилам SNAT или MASQUERADE"
+    require(len(rules) == 1 and private(pool), error)
+    rule = re.fullmatch(r"-o [\w.-]{1,15} -j (?:MASQUERADE|SNAT --to-source ([0-9.]+))", rules[0])
+    require(rule, error)
+    if rule[1]:
+        target = IPv4Address(rule[1])
+        require(not (target.is_unspecified or target.is_loopback or target.is_multicast or target.is_reserved), error)
+    return pool
+
+
 def client_pools(source, fake, nat):
-    """Infer roles from the DNS rules, independently of address order."""
+    """Infer roles from live AntiZapret rules, independently of address order."""
     found = {"az": set(), "vpn": set()}
     for line in nat.splitlines():
         if not line.startswith("-A PREROUTING ") or "--to-destination 127." not in line:
@@ -97,11 +114,12 @@ def client_pools(source, fake, nat):
     if found["vpn"]:
         vpn = both("vpn")
     else:
-        # Stock AntiZapret can omit full-VPN DNS interception. Only a
-        # single complementary half of the mapping source is unambiguous.
-        require(az.prefixlen == source.prefixlen + 1,
+        # VPN_DNS=2 omits full-VPN DNS interception. The mapping source
+        # covers both pools on newer bases, but only AZ on older ones.
+        combined = combined_nat_pool(az, nat) if source == az else source
+        require(az.prefixlen == combined.prefixlen + 1,
                 "Нельзя определить сеть VPN без DNS DNAT и однозначной второй половины сети")
-        vpn, = source.address_exclude(az)
+        vpn, = combined.address_exclude(az)
     require(private(vpn) and vpn.prefixlen <= 24 and not vpn.overlaps(az)
             and not vpn.overlaps(fake), "Небезопасная или пересекающаяся сеть VPN")
     return {"az": az, "vpn": vpn}
@@ -119,6 +137,32 @@ def validate_saved(nat, source, pool):
         m = re.fullmatch(r"-A ANTIZAPRET-MAPPING -d ([0-9.]+)(?:/32)? -j DNAT --to-destination ([0-9.]+)", line)
         require(m and IPv4Address(m[1]) in pool, "Нестандартный DNAT в ANTIZAPRET-MAPPING")
         IPv4Address(m[2])
+
+
+def recovery_aliases(items, chains, rules, pool):
+    """Only a peer-specific Fake IP translation with no port or wildcard DNAT."""
+    location = ("ip", "azhub_recovery", "fallback")
+    chain = chains.get(location, {})
+    if (chain.get("type"), chain.get("hook"), chain.get("prio")) != ("nat", "prerouting", -48):
+        return set()
+    if not any((m.get("family"), m.get("table"), m.get("name")) == (*location[:2], "cached")
+               and m.get("type") == ["ipv4_addr", "ipv4_addr"] and m.get("map") == "ipv4_addr"
+               and "timeout" in m.get("flags", ()) for row in items if (m := row.get("map"))):
+        return set()
+    verified = set()
+    for rule in rules:
+        if key(rule) != location or len(rule["expr"]) != 3:
+            continue
+        device, address, translation = rule["expr"]
+        iface = device.get("match", {}).get("right")
+        if (isinstance(iface, str) and re.fullmatch(r"antizapret-awg(?:3|31)?", iface)
+                and device == {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": iface}}
+                and address == {"match": {"op": "==", "left": field("daddr"), "right": {"prefix": {
+                    "addr": str(pool.network_address), "len": pool.prefixlen}}}}
+                and translation == {"dnat": {"addr": {"map": {
+                    "key": {"concat": [field("saddr"), field("daddr")]}, "data": "@cached"}}}}):
+            verified.add(rule_id(rule))
+    return verified
 
 
 def detect(items, nat):
@@ -143,7 +187,7 @@ def detect(items, nat):
         require(any(m.get("family") == "ip" and m.get("table") == "antizapret"
                     and m.get("name") == "mapping" and m.get("type") == m.get("map") == "ipv4_addr"
                     for row in items if (m := row.get("map"))), "Нет карты IPv4 mapping")
-        return "nft-map", source, str(pool), {rule_id(entry)}
+        return "nft-map", source, str(pool), {rule_id(entry)} | recovery_aliases(items, chains, rules, pool)
 
     require(key(entry)[2] == "PREROUTING" and expr[2] == {"jump": {"target": CHAIN}}
             and COMPAT in chains and "hook" not in chains[COMPAT], "Неизвестный переход в ANTIZAPRET-MAPPING")
@@ -161,7 +205,7 @@ def detect(items, nat):
             require(set(target) == {"addr"}, "Ожидался DNAT одного адреса без изменения порта")
             IPv4Address(target["addr"])
         verified.add(rule_id(rule))
-    return "iptables-chain", source, str(pool), verified
+    return "iptables-chain", source, str(pool), verified | recovery_aliases(items, chains, rules, pool)
 
 
 def snat_present(nat, device, source, mark):

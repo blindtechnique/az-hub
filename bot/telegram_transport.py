@@ -1,5 +1,7 @@
 """aiogram transport for the unprivileged AZ Hub frontend."""
 import http.client
+from contextvars import ContextVar
+import json
 import os
 from pathlib import Path
 import re
@@ -16,12 +18,36 @@ SOCKET = "/run/az-hub-bot-ipc/telegram.sock"
 API = TelegramAPIServer(base="http://localhost/api/{method}", file="http://localhost/file/{path}")
 
 
+_update = ContextVar("telegram_event", default=None)
+
+
+async def event_context(handler, event, data):
+    token = _update.set(event.update_id)
+    try:
+        return await handler(event, data)
+    finally:
+        _update.reset(token)
+
+
 class LocalSession(AiohttpSession):
     """Keep aiogram's multipart codec, response types and session middleware."""
 
     def __init__(self, path):
         super().__init__(api=API)
         self.path = path
+
+    def build_form_data(self, bot, method):
+        form = super().build_form_data(bot, method)
+        if method.__api_method__.startswith(("send", "editMessage", "deleteMessage", "answerCallback")):
+            import client_portal
+            scope = client_portal._reply.get()
+            proof = scope[2] if scope and scope[0] is method else None
+            file = getattr(method, "photo", None) or getattr(method, "document", None)
+            if getattr(file, "_az_source", None):
+                form.add_field("az_qr", json.dumps(file._az_source, ensure_ascii=False))
+            # Hints only. The gateway independently knows the sender, ACL and allowed output.
+            form.add_field("az_context", json.dumps([_update.get(), proof], separators=(",", ":")))
+        return form
 
     async def create_session(self):
         if self._session is None or self._session.closed:

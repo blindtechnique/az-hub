@@ -420,6 +420,10 @@ def respond(root: Path, raw: bytes) -> Payload:
             handler = base_notices if op.startswith("base-") else notices
             result = handler(root, uid, op, value, token, epoch)
     require(manager(root, uid) == epoch)
+    if op in ("release", "pending", "base-release") and result:
+        import az_bot_outbound as outbound
+        import telegram_policy
+        outbound.issue(root, uid, "update", [("", telegram_policy.update_delivery(op, result))])
     return result
 
 

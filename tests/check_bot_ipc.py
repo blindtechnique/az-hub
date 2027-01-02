@@ -5,12 +5,14 @@ import subprocess
 import sys
 import tempfile
 
+from check_suites import checked_run
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"overlay/bin"))
 from az_bot_runtime import WORKERS
 from az_paths import REGISTRY_MODULES, STATS_MODULES
 
-MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "presence", "clients", "requests", "support", "decisions", "files", "hwid")]
+MODULES = [f"overlay/bin/az_bot_{name}.py" for name in (*WORKERS, "outbound", "presence", "clients", "requests", "support", "decisions", "files", "hwid")]
 TEMPLATES = ("overlay/bin/az_templates.py", "overlay/bin/az_template_issue.py",
              "overlay/bin/az_template_menu.py", "bot/client_templates.py")
 SUPPORT = ("bot/message_format.py", "overlay/bin/restore_guide.py",
@@ -42,7 +44,11 @@ SUITES = ("bot_admin_service", "client_portal", "client_requests", "client_suppo
 
 
 def run(tool: str, *args: str) -> None:
-    subprocess.run([sys.executable, "-m", tool, *args], cwd=ROOT, check=True)
+    command = [sys.executable, "-m", tool, *args]
+    if tool == "coverage" and args[0] == "run":
+        checked_run(command, cwd=ROOT)
+    else:
+        subprocess.run(command, cwd=ROOT, check=True)
 
 
 def check_contracts() -> None:

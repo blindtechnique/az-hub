@@ -57,9 +57,57 @@ def wait_ready(directory, timeout=8):
         time.sleep(.1)
 
 
+def reserve_index(groups):
+    """Only hashes of opted-in VLESS IDs, never the customer catalogue in the unprivileged process."""
+    result = {}
+    for group in groups:
+        policy = group.get("reserve_dial")
+        if not policy or not group.get("client_id") or group["client_id"] != policy.get("client"):
+            continue
+        if group.get("retired") or group.get("deleting"):
+            continue
+        for uid in policy["ids"]:
+            result[uid] = policy["ip"] if uid not in result else ""
+    return result
+
+
+def with_reserve(item, index):
+    # The existing subscription already determined all allowed modes, transports
+    # and apps. No additional UUID or profile from any other URL is consulted.
+    if not index or item.get("target") not in ("happ", "singbox") or "subscription_points" in item:
+        return item
+    ids = {spec["uid"] for spec in item.get("profiles", [])}
+    ids.update(item[k] for k in ("uid", "vpn") if item.get(k))
+    hosts = {index.get(hashlib.sha256(uid.encode()).hexdigest()) for uid in ids}
+    if len(hosts) != 1 or not (ip := hosts.pop()):
+        return item
+    try:
+        import ipaddress
+        from subscription_points import check_host
+        check_host(str(ipaddress.IPv4Address(ip)))
+    except (ImportError, ValueError, TypeError):
+        return item
+    return dict(item, subscription_points=dict(via=[dict(label="Резерв", host=ip)], auto=True))
+
+
 def page_descriptions(data, registry=REGISTRY):
     """Only explicitly published text crosses into the public response."""
     pages = data.get("pages", {})
+    data.pop("_reserve_dials", None)
+    data.pop("_nginx_stream", None)
+    if registry == REGISTRY and TOOLS.is_dir():
+        # Read only the published relay before dropping privileges. Standalone
+        # VLESS must also work without the optional management package.
+        try:
+            sys.path.insert(0, str(TOOLS))
+            import az_entrypoints
+            via = az_entrypoints.relay(Path("/"))
+            if via:
+                data["_nginx_stream"] = via
+        except (ImportError, OSError, ValueError):
+            pass
+        finally:
+            sys.path.pop(0)
     for page in pages.values():
         page.pop("description", None)
     try:
@@ -79,6 +127,8 @@ def page_descriptions(data, registry=REGISTRY):
         for page in pages.values():
             if page.get("_ref") in visible:
                 page["description"] = visible[page["_ref"]]
+        if points := reserve_index(saved["groups"].values()):
+            data["_reserve_dials"] = points
         return any(group.get("share") for group in saved["groups"].values())
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # An unavailable registry must not break existing links.
@@ -218,6 +268,38 @@ def render(data, item):
     if item.get("scope") == "both":
         return [result, render_full(data, item)]
     return result
+
+
+def render_subscription(data, item, *, user_agent=""):
+    item = with_reserve(item, data.get("_reserve_dials"))
+    profile = render(data, item)
+    originals = profile
+    if "subscription_points" in item:
+        from subscription_points import expand
+        profile = expand(profile, item)
+    via = data.get("_nginx_stream")
+    if via and item.get("target") == "happ":
+        from subscription_points import alternate
+        # Preserve manual entries and Auto's selected set. Only duplicate an
+        # already authorized transport when that exact TCP port is forwarded.
+        existing = item.get("subscription_points", {}).get("via", [])
+        if not any(point["host"] == via["host"] or point["label"].casefold() == "nginx" for point in existing):
+            extra = []
+            for base in originals:
+                endpoint = base["outbounds"][0]["settings"]["vnext"][0]
+                if endpoint["address"] != via["host"] and endpoint["port"] in via["ports"]["vless"]:
+                    extra.append(alternate(base, dict(host=via["host"], label="Через ретранслятор")))
+            profile = [*profile, *extra]
+    # OneXray's default UA starts with v2rayN and also names OneXray.
+    # This is content negotiation *after* authorization, not an app grant.
+    if item.get("target") == "happ" and re.search(r"(?:^|\s)OneXray(?:/|\s|$)", user_agent, re.I):
+        for config in profile:
+            for out in config["outbounds"]:
+                if out["protocol"] == "vless":
+                    dest, = out["settings"]["vnext"]
+                    account, = dest["users"]
+                    out["settings"] = dict(address=dest["address"], port=dest["port"], **account)
+    return profile
 
 
 def render_full(data, item):
@@ -410,7 +492,8 @@ class Feed(Response):
                 return self.send_error(404)
             if not authorized(self):
                 return self.send_error(404)
-            return self.send_profile(render(self.server, group), group["target"], group["expires"],
+            result = render_subscription(self.server, group, user_agent=self.headers.get("User-Agent", ""))
+            return self.send_profile(result, group["target"], group["expires"],
                                      self.server["titles"], group.get("usage"), group["scope"], client=group.get("client", ""))
         download = self.server.get("downloads", {}).get(self.path)
         if download:
@@ -477,7 +560,11 @@ class Feed(Response):
         client = item.get("client", "") if item.get("target") == "happ" else ""
         titles = self.server.get("titles" if client or not kind else kind + "_titles")
         scope = "vpn" if item.get("target") == "happ" and "uid" not in item else item.get("scope")
-        self.send_profile(render(self.server, item), item.get("target"), item["expires"], titles,
+        # A second dial address does not turn an AZ-only URL into a VPN grant.
+        if item.get("target") == "happ" and scope is None:
+            scope = "both" if "vpn" in item else "az"
+        result = render_subscription(self.server, item, user_agent=self.headers.get("User-Agent", ""))
+        self.send_profile(result, item.get("target"), item["expires"], titles,
                           item.get("usage"), scope, client=client, kind=kind)
 
 

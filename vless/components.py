@@ -17,6 +17,7 @@ from pathlib import Path
 import component_awg as awg
 import management
 import profiles
+import site_certificate
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bot"))
@@ -38,10 +39,6 @@ LABEL = {
     "page": "Страница подключения",
     "home": "Заглушка",
 }
-CERT = (
-    "Для нового HTTPS нужны A-запись домена и открытые TCP 80 и порт HTTPS. "
-    "Будут установлены nginx и Certbot. Подтверждая, вы принимаете условия Let's Encrypt."
-)
 
 
 class Refused(ValueError):
@@ -92,7 +89,16 @@ def free_tcp(n):
     check(not run(["ss", "-Hlnt", "sport = :" + n], preview=True).strip(), "Занят TCP " + n)
 
 
-def web_plan(host, tls, page):
+def certificate_args(host, lines):
+    try:
+        cert = site_certificate.plan(host)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    lines.append(cert.text)
+    return ["--expected-cert", cert.token]
+
+
+def web_plan(host, tls, page, lines):
     check("." in host and not host.replace(".", "").isdigit(), "Для HTTPS нужен домен.")
     check(tls not in ("80", "22", "18089"), "Выберите другой порт HTTPS.")
     check(
@@ -104,6 +110,7 @@ def web_plan(host, tls, page):
     check(run(["getent", "ahostsv4", host], preview=True).strip(), "Нет A-записи домена.")
     if not page:
         cmd = ["bash", str(ROOT / "vless/https.sh"), "--prepare-site", "--host", host, "--port", tls]
+        cmd.extend(certificate_args(host, lines))
         run(cmd + ["--plan"], preview=True)
         return cmd
 
@@ -126,7 +133,8 @@ def plan(bundle, kind, value):
             check("." in host and not host.replace(".", "").isdigit(), "Для HTTPS нужен домен.")
             check(run(["getent","ahostsv4",host],preview=True).strip(), "Нет A-записи домена.")
             cmd += ["--host", host]
-            lines.extend([f"https://{host}/", CERT])
+            lines.append(f"https://{host}/")
+            cmd.extend(certificate_args(host, lines))
         lines.append(run(cmd + ["--plan"], preview=True).strip())
         lines.append("Заглушка включится на HTTPS 443. Шаблон выбирается один раз. Доступ клиентам не выдаётся.")
         result["commands"].append(cmd)
@@ -142,9 +150,10 @@ def plan(bundle, kind, value):
             check(len(args) in (1, 2), "Введите домен и, при необходимости, порт HTTPS.")
             host = profiles.hostname(args[0])
             tls = port(args[1] if len(args) > 1 else "8443")
-            web_plan(host, tls, True)
+            web_plan(host, tls, True, lines)
             cmd += ["--host", host, "--port", tls]
-            lines.extend([f"https://{host}:{tls}/connect/", CERT])
+            lines.append(f"https://{host}:{tls}/connect/")
+            cmd.extend(certificate_args(host, lines))
         run(cmd + ["--plan"], preview=True)
         result["commands"].append(cmd + ["--yes", "--no-home"])
         lines.append("Заглушка управляется отдельно в меню компонентов.")
@@ -174,9 +183,8 @@ def plan(bundle, kind, value):
             check(not base, "Уже есть HTTPS. Укажите только адрес и порт REALITY.")
             tls = port(args[2])
             check(tcp not in ("80", tls), "Для REALITY и HTTPS нужны разные порты.")
-            result["commands"].append(web_plan(host, tls, False))
+            result["commands"].append(web_plan(host, tls, False, lines))
             base = f"https://{host}:{tls}/az"
-            lines.append(CERT)
         cmd = [
             sys.executable,
             str(ROOT / "vless/manage.py"),

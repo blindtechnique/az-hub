@@ -1,5 +1,5 @@
 """Linux probes and narrowly scoped service actions for WhatsApp call support."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -12,10 +12,13 @@ import time
 
 from az_calls_assets import HASHES, PACK, UDP21_HASHES, UDP21_PACK, XRAY, list_update_busy, sha, trusted_path, verify
 
+import az_calls_kernels as kernels
+
 PROGRAM = "/opt/antizapret-awg/az_calls.py"
 LOADER = "az-hub-whatsapp-dco.service"
 STOCK = "3626993d73e8360908f1dbfdf4c6e7913fde50c449063070b40cd01de1a02c25"
 KERNEL = "7.0.0-44-generic"
+STOCK_FILE = "cb4767798ec2ce4f3f5c48a2abfc01aa93579b337101e5c3a1da688a27719c57"
 IMAGE = "b9bf9d1463a63a53512e473f3589e66097eb6d40981d6059af231b6ef251a3b9"
 MODULES = {
     "ovpn-14.ko": "256da19fbc0a200133312d49cad1d5fd61c936fbfc2e9bb05fd80d5d906997ec",
@@ -126,9 +129,22 @@ def variant(nets, *, udp21=False):
     return ""
 
 
-def module_path(module):
+def module_path(module, kernel=None):
     need(module in MODULES)
-    return Path("/") / (UDP21_PACK if module in UDP21_HASHES else PACK) / module
+    kernel = kernel or os.uname().release
+    need(kernel == KERNEL or kernel in kernels.EXTRA)
+    if kernel == KERNEL:
+        return Path("/") / (UDP21_PACK if module in UDP21_HASHES else PACK) / module
+    return kernels.directory(Path("/"), kernel) / module
+
+
+def builds(kernel=None):
+    """Only build IDs of the target ABI may authorize a live driver swap."""
+    kernel = kernel or os.uname().release
+    if kernel == KERNEL:
+        return STOCK, MODULES
+    entry = kernels.EXTRA.get(kernel)
+    return (entry.stock, entry.notes) if entry else ("", {})
 
 
 def driver():
@@ -137,23 +153,29 @@ def driver():
 
 
 def dco_ready(module):
-    return (module in MODULES and driver() == MODULES[module]
+    notes = builds()[1]
+    return (module in notes and driver() == notes[module]
             and Path("/sys/module/ovpn/parameters/az_calls").read_text().strip() == "Y")
 
 
 def native_dco(build: str) -> bool:
     """Identify a fallback after reboot. This never authorizes unloading a new driver."""
-    if build == STOCK:
-        return True
-    if not build or build in MODULES.values() or os.uname().release == KERNEL:
+    stock, _ = builds()
+    if stock:
+        return build == stock
+    if not build or build in MODULES.values() or any(build in k.notes.values() for k in kernels.EXTRA.values()):
         return False
     try:
         # A newer kernel has its own build ID. Never treat an out-of-tree
         # module as the kernel default, even if it is also called ovpn.
         folder = Path("/sys/module/ovpn")
+        options = []
+        if os.environ.get("AZ_HUB_MODINFO_VIEW") == "1":
+            from az_kmod import VIEW
+            options = ["-b", str(VIEW)]
         return (not (folder / "parameters/az_calls").exists()
                 and "O" not in (folder / "taint").read_text()
-                and run("modinfo", "-F", "intree", "ovpn") == "Y")
+                and run("modinfo", *options, "-F", "intree", "ovpn") == "Y")
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -168,10 +190,11 @@ def retained_driver(spec: dict, before: dict) -> str:
     return marked.pop()
 
 
-def compatibility_issue():
-    if os.uname().release != KERNEL:
+def compatibility_issue(kernel=None):
+    kernel = kernel or os.uname().release
+    if kernel != KERNEL and kernel not in kernels.EXTRA:
         return "для этого ядра нет совместимого модуля звонков"
-    if sha(Path("/boot/vmlinuz-" + KERNEL)) != IMAGE:
+    if sha(Path("/boot/vmlinuz-" + kernel)) != (IMAGE if kernel == KERNEL else kernels.EXTRA[kernel].image):
         return "образ ядра отличается от проверенного"
     if Path("/proc/sys/kernel/modules_disabled").read_text().strip() != "0":
         return "изменение модулей ядра запрещено"
@@ -182,14 +205,38 @@ def compatibility_issue():
     return ""
 
 
-def module_ok(module):
-    if module not in MODULES or os.uname().release != KERNEL:
-        return False
-    path = module_path(module)
-    if module in UDP21_HASHES:
+def module_issue(module, kernel, view=None):
+    if module not in MODULES:
+        return "нет варианта для этих маршрутов"
+    problem = compatibility_issue(kernel)
+    if problem:
+        return problem
+    path = module_path(module, kernel)
+    if kernel in kernels.EXTRA:
+        if not path.parent.is_dir():
+            return "не установлен комплект звонков для " + kernel
+        kernels.check(Path("/"), kernel)
+    elif module in UDP21_HASHES:
         verify(path.parent, hashes=UDP21_HASHES)
-    return (not compatibility_issue()
-            and run("modinfo", "-F", "vermagic", path) == run("modinfo", "-F", "vermagic", "ovpn"))
+    else:
+        trusted_path(path)
+        need(sha(path) == HASHES[module])
+    options = ["-b", str(view)] if view else []
+    # A local DKMS override can have the same vermagic as Ubuntu's ovpn.
+    stock_file = STOCK_FILE if kernel == KERNEL else kernels.EXTRA[kernel].native_file
+    native_path = Path(run("modinfo", *options, "-k", kernel, "-F", "filename", "ovpn"))
+    base = (view or Path("/")) / "lib/modules" / kernel
+    if (not native_path.is_absolute() or not native_path.resolve().is_relative_to(base.resolve())
+            or not native_path.is_file() or sha(native_path) != stock_file):
+        return "файл штатного ovpn отличается от проверенного"
+    native = run("modinfo", *options, "-k", kernel, "-F", "vermagic", "ovpn")
+    if not native.startswith(kernel + " ") or run("modinfo", "-F", "vermagic", path) != native:
+        return "версия модуля не совпадает с ядром"
+    return ""
+
+
+def module_ok(module):
+    return not module_issue(module, os.uname().release)
 
 
 def devices():
@@ -202,9 +249,14 @@ def switch_driver(module, enable, *, boot=False):
     need(module in MODULES)
     if enable:
         # The pinned previous WG binaries do not affect the DCO payload.
-        verify(Path("/") / PACK, allow_previous=True)
-        supported = module_ok(module) and variant(boot_policy() if boot else policy(),
-                                                  udp21=module in UDP21_HASHES) == module
+        try:
+            verify(Path("/") / PACK, allow_previous=True)
+            supported = module_ok(module) and variant(boot_policy() if boot else policy(),
+                                                      udp21=module in UDP21_HASHES) == module
+        except PROBE_ERRORS:
+            if not boot:
+                raise
+            supported = False
         if not supported and boot and (not driver() or native_dco(driver())):
             # A change in routing policy must not prevent ordinary OpenVPN boot.
             # Status checks use the active driver, never this oneshot's exit code.
@@ -215,9 +267,11 @@ def switch_driver(module, enable, *, boot=False):
             return
     if not Path("/sys/module/ovpn").exists():
         run("modprobe", "ovpn")
-    if not enable and driver() == STOCK:
+    stock, notes = builds()
+    need(stock and module in notes)
+    if not enable and driver() == stock:
         return
-    need(driver() == (STOCK if enable else MODULES[module]))
+    need(driver() == (stock if enable else notes[module]))
     need(not devices() and not list(Path("/sys/module/ovpn/holders").iterdir())
          and Path("/sys/module/ovpn/refcnt").read_text().strip() == "0", "Драйвер DCO занят другой службой.")
     run("rmmod", "ovpn")
@@ -227,7 +281,7 @@ def switch_driver(module, enable, *, boot=False):
             need(dco_ready(module))
         else:
             run("modprobe", "ovpn")
-            need(driver() == STOCK)
+            need(driver() == stock)
     finally:
         if not Path("/sys/module/ovpn").exists():
             run("modprobe", "ovpn")
@@ -643,7 +697,8 @@ def inspect(root, owned):
         try:
             mod_id = driver()
             managed = bool(set(owned).intersection(dco))
-            expected = MODULES.get(module) if managed else STOCK
+            stock, notes = builds()
+            expected = notes.get(module) if managed else stock
             live_dco = devices()
             if managed and native_dco(mod_id):
                 # The boot loader declined a replacement. Only remove our
@@ -655,7 +710,7 @@ def inspect(root, owned):
             need(not os.path.lexists(root / "etc/systemd/system/az-ovpn-dco.service"))
             if set(owned).intersection(dco):
                 need(dco_ready(module))
-            if wide and not (root / UDP21_PACK).is_dir():
+            if wide and os.uname().release == KERNEL and not (root / UDP21_PACK).is_dir():
                 for d in wide:
                     if not services[d]["reason"]:
                         services[d]["reason"] = "нет дополнения для UDP /21, DCO сохранится"
@@ -664,6 +719,8 @@ def inspect(root, owned):
         except PROBE_ERRORS:
             try:
                 issue = compatibility_issue()
+                if not issue and os.uname().release in kernels.EXTRA and module:
+                    issue = module_issue(module, os.uname().release)
             except PROBE_ERRORS:
                 issue = "не удалось проверить ядро"
             for d in dco:
@@ -672,8 +729,9 @@ def inspect(root, owned):
                         services[d]["reason"] = "работает штатный DCO, " + (issue or "обработка звонков отключена")
                     else:
                         services[d]["reason"] = "DCO сохранится, " + (issue or "проверьте драйвер, сети и интерфейсы")
-    return dict(services=services, nets=nets, pack=pack, module=module, driver=mod_id, live_dco=live_dco,
-                needs_udp21=bool(wide) and not os.path.lexists(root / UDP21_PACK),
+    return dict(kernel=os.uname().release, services=services, nets=nets, pack=pack, module=module,
+                driver=mod_id, live_dco=live_dco,
+                needs_udp21=bool(wide) and os.uname().release == KERNEL and not os.path.lexists(root / UDP21_PACK),
                 busy=Path("/var/lib/az-hub/update/pending.json").exists()
                 or Path("/var/lib/az-hub-base-update/pending.json").exists()
                 or list_update_busy(run))
@@ -708,7 +766,8 @@ def check_after(spec, before, enabled):
         if keep:
             need(driver() == keep and native_dco(keep), "Во время операции изменился драйвер DCO.")
         else:
-            need(dco_ready(spec["module"]) if enabled else driver() == STOCK)
+            stock, _ = builds()
+            need(dco_ready(spec["module"]) if enabled else stock and driver() == stock)
         active = devices()
         need(active == sorted(d for d in spec["devices"] if UNITS[d][0] == "ovpn"))
         for dev in active:
@@ -740,6 +799,33 @@ def check_after(spec, before, enabled):
             running(dev, p, enabled)
     if enabled and not keep:
         need(policy() == spec["nets"])
+
+
+def wait_wg(directory=Path("/run"), seconds=25):
+    """Wait for a quiet start window. The signed controller still takes all locks itself."""
+    deadline = time.monotonic() + seconds
+    while True:
+        # access-sync can release the client locks between cards. Wait for the
+        # whole oneshot rather than picking a gap before its next acquisition.
+        if properties("az-hub-access.service").get("ActiveState") in ("activating", "reloading"):
+            need(time.monotonic() < deadline, "Сверка доступа ещё выполняется. Проверьте службы.")
+            time.sleep(.25)
+            continue
+        try:
+            with ExitStack() as held:
+                for name in ("az-hub-components", "antizapret-client", "antizapret-awg"):
+                    try:
+                        fd = os.open(directory / (name + ".lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except FileNotFoundError:
+                        continue
+                    held.callback(os.close, fd)
+                    flag = fcntl.LOCK_SH if name == "az-hub-components" else fcntl.LOCK_EX
+                    fcntl.flock(fd, flag | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            # Release every earlier lock before waiting for a quota/expiry pass.
+            need(time.monotonic() < deadline, "Не завершена другая операция с WG. Проверьте службы.")
+            time.sleep(.2)
 
 
 def service_files(spec):
@@ -775,10 +861,12 @@ def service_files(spec):
             # Both launchers take the same client lock until READY=1. Serialize
             # their boot jobs without pulling an unselected interface into use.
             after = " " + wg_unit("antizapret") if dev == "vpn" and "antizapret" in selected else ""
+            # Preserve the exact old unit during checks, removal and rollback.
+            wait = f"ExecStartPre=/usr/bin/python3 -IB {PROGRAM} --wait-wg\n" if spec.get("wait_wg") else ""
             results[target] = (
                 f"[Unit]\nAfter=network-online.target antizapret.service {name}{after}\nRequires={name}\nPartOf={name}\n"
                 "StartLimitIntervalSec=300\nStartLimitBurst=3\n[Service]\nType=notify\n"
-                f"ExecStart=/usr/bin/python3 -IB /{PACK}/{runner} run\n"
+                f"{wait}ExecStart=/usr/bin/python3 -IB /{PACK}/{runner} run\n"
                 f"ExecStopPost=/usr/bin/python3 -IB /{PACK}/{runner} restore\n"
                 "WatchdogSec=35s\nTimeoutStartSec=90s\nTimeoutStopSec=45s\nRestartForceExitStatus=75\n"
                 "RestartSec=3s\nEnvironment=GOMEMLIMIT=200MiB\nLimitCORE=0\nUMask=0077\n"

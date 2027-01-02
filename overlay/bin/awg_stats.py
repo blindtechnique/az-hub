@@ -32,7 +32,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 # The collector also runs with python -I and under importlib by file path.
@@ -105,6 +105,31 @@ def state_lock():
 
 class BusyError(Exception):
     """Состояние слоя занято другой операцией — тик пропускается."""
+
+
+@contextmanager
+def poll_window(*, transfer=False):
+    """Keep automatic peer samples outside a paired snapshot, not out of the preview wait.
+
+    Always take this before the native lock. Final OpenVPN events and Xray
+    checkpoints still use the native lock directly, even during a transfer.
+    """
+    import fcntl
+    fd = os.open(os.fspath(AWG_LOCK) + ".poll", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as gate:
+        mode = fcntl.LOCK_EX if transfer else fcntl.LOCK_SH
+        deadline = None
+        while True:
+            try:
+                fcntl.flock(gate, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if deadline is None:
+                    deadline = time.monotonic() + 3
+                if time.monotonic() >= deadline:
+                    raise BusyError("Сбор статистики занят. Повторите позже.") from None
+                time.sleep(0.05)
+        yield
 
 
 def snapshot_lock(wait):
@@ -594,7 +619,7 @@ def main():
     if cmd == "quota-poll":
         # Xray records into the same DB through a child command taking state_lock.
         # Release that lock before requesting its snapshot.
-        with snapshot_lock(3):
+        with poll_window(), snapshot_lock(3):
             missing = poll(fast=True)
             # Timer ticks stay bounded. A new baseline must not move old
             # disconnects into the next billing period after a timer outage.
@@ -644,16 +669,17 @@ def main():
         # Пропустить тик безопасно: следующий придёт через минуту, а счётчики
         # берутся из ядра нарастающим итогом, не из разницы с прошлым тиком.
         try:
-            fh = state_lock()
+            with poll_window():
+                fh = state_lock()
+                try:
+                    activity = {}
+                    poll(activity=activity)
+                finally:
+                    if fh is not None:
+                        fh.close()
         except BusyError:
             print("[awg-stats] состояние слоя занято — пропускаю тик", file=sys.stderr)
             return
-        try:
-            activity = {}
-            poll(activity=activity)
-        finally:
-            if fh is not None:
-                fh.close()
         if os.path.isfile(VLESS) and not warning:
             poll_addresses()
         if os.path.realpath(__file__) == "/opt/antizapret-awg/awg_stats.py":

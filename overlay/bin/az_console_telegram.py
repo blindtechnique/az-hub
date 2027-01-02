@@ -196,7 +196,7 @@ def notifications(root, tasks, uid, expected, name):
             cats["threshold"] = "Порог остатка"
     if expected != "admin":
         cats.update(store.AUDIT)
-        cats.update(store.SERVER)
+        cats.update({key: title for key, title in store.SERVER.items() if key != "load" or expected == "owner"})
         cats["release"] = "Релизы main"
         if (root/"root/antizapret").is_dir():
             cats["base"] = "Версии AntiZapret"
@@ -235,7 +235,8 @@ def notifications(root, tasks, uid, expected, name):
                 store.write_json(store.alert_path(base, uid), prefs)
         else:
             with az_audit.console(root, "notifications", uid):
-                store.options(tasks, uid, key, enabled)
+                store.options(tasks, uid, key, enabled,
+                              authorize=lambda key=key: require_role(root, uid, expected, key not in store.PERSONAL))
 
 
 def account(root, tasks, uid, expected, name):

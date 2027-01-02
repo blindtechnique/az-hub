@@ -6,6 +6,7 @@
 # после перезагрузки. Если AntiZapret уже работает, пропустите этот шаг.
 # bash install.sh позволяет выбрать AWG 2.0, AWG 3.1 и VLESS Reality
 #   --menu                      консоль AZ Hub
+#   --role single|controller|node|relay   обычный VPS, управление, VPN или nginx-stream
 #   --schedule                  расписания и отчёты
 #   --backup                    оба архива и restore.txt для переноса
 #   --recover                   восстановить чистый VPS из двух архивов в /root
@@ -46,6 +47,7 @@
 #   --preset X --template Y --fp Z   обфускация без вопросов
 #   --no-bot           не спрашивать про Telegram-бота
 #   --plan             показать, что сделает прогон, и ничего не делать
+#   --check-awg ФАЙЛ [--json]   локальная проверка клиентского .conf, без установки
 #   --awg-only 2|3.1|both       отдельный AWG поверх AntiZapret, без служб AZ Hub
 #   --awg-only update|remove|restore   управление отдельной установкой, доступен --plan
 #   --safe-update     резервная копия, обновление без вопросов и проверка
@@ -82,6 +84,14 @@ set -euo pipefail
 
 # Never hand a standalone request to a full installer, including mixed options.
 for option in "$@"; do
+    if [[ "$option" == --role && ( "$1" != --role || $# -gt 2 || ( $# == 2 && ! "${2:-}" =~ ^(single|controller|node|relay)$ ) ) ]]; then
+        echo "Запустите --role отдельно с одним из значений single, controller, node или relay." >&2
+        exit 2
+    fi
+    if [[ "$option" == --check-awg && "$1" != --check-awg ]]; then
+        echo "Используйте --check-awg первой опцией" >&2
+        exit 2
+    fi
     if [[ "$option" == --awg-only && "$1" != --awg-only ]]; then
         echo "Используйте --awg-only первой опцией" >&2
         exit 2
@@ -105,6 +115,10 @@ done
 
 # Dispatch before any AWG setup, downloads, migration or service management.
 case "${1:-}" in
+    --check-awg)
+        shift
+        exec python3 -IB "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_awg_import.py" "$@"
+        ;;
     --menu|--schedule|--identities)
         exec python3 -IB "$(dirname "${BASH_SOURCE[0]}")/overlay/bin/az_schedule.py" "$@"
         ;;
@@ -230,6 +244,49 @@ if [ ! -f "$SELF_DIR/patches/antizapret-awg-integration.sh" ]; then
     exec env AWG_NO_BOOTSTRAP=1 bash "$BOOT_DIR/repo/install.sh" "$@"
 fi
 REPO_DIR="$SELF_DIR"
+SERVER_ROLE=single
+if [[ ${1:-} == --role ]]; then
+    if [[ $# == 1 ]]; then
+        [[ -t 0 ]] || { echo "Укажите роль single, controller, node или relay." >&2; exit 2; }
+        echo "  1. Обычный сервер · VPN и бот на одном VPS"
+        echo "  2. Управляющий сервер · один бот для нескольких VPS, без VPN"
+        echo "  3. Подключаемый сервер · VPN без второго бота"
+        echo "  4. Ретранслятор · отдельный nginx-stream без VPN и бота"
+        read -r -p "Выберите роль [1] › " role_choice
+        case ${role_choice:-1} in
+            1) set -- --role single ;;
+            2) set -- --role controller ;;
+            3) set -- --role node ;;
+            4) set -- --role relay ;;
+            *) echo "Установка отменена."; exit 2 ;;
+        esac
+    fi
+    SERVER_ROLE=$2
+    shift 2
+    if [[ "$SERVER_ROLE" == relay ]]; then
+        exec python3 -IB "$REPO_DIR/overlay/bin/az_relay_agent.py" --install
+    elif [[ -e /var/lib/az-hub-relay/server-id ]]; then
+        echo "Здесь уже установлен ретранслятор. Используйте az-hub --status." >&2
+        exit 2
+    elif [[ "$SERVER_ROLE" == controller ]]; then
+        exec python3 -IB "$REPO_DIR/overlay/bin/az_controller_install.py" "$REPO_BRANCH"
+    elif [[ "$SERVER_ROLE" == node ]]; then
+        if [[ -e /etc/systemd/system/awg-bot.service || -e "$DATA_DIR/bot.env" || -e /var/lib/az-hub/controller-only ]]; then
+            echo "На этом сервере уже есть бот. Его настройки сохранены. Для подключения откройте az-hub --nodes." >&2
+            exit 2
+        fi
+        NO_BOT=1
+        export AZ_HUB_NODE_INSTALL=1
+        echo "Подключаемый сервер · VPN без второго бота. После установки выполните команду из раздела «Серверы»."
+    fi
+fi
+if [[ -e /var/lib/az-hub-relay/server-id ]]; then
+    echo "На этом VPS установлен отдельный ретранслятор. Используйте az-hub --status." >&2
+    exit 2
+fi
+if [[ -e /var/lib/az-hub/controller-only && $# == 0 ]]; then
+    exec /usr/local/bin/az-hub --nodes
+fi
 if [[ ${1:-} == --awg-only ]]; then
     shift
     exec python3 -IB "$REPO_DIR/vless/awg_only.py" "$@"
@@ -475,7 +532,11 @@ main() {
         log ""
         log "Для чистого VPS начни с bash install.sh --check-base. Установи AntiZapret по docs/installation.md и проверь SSH."
         log "затем, после перезагрузки:"
-        log "    bash install.sh                     # выбор AWG и VLESS Reality"
+        if [[ "$SERVER_ROLE" == node ]]; then
+            log "    bash install.sh --role node         # VPN без второго бота"
+        else
+            log "    bash install.sh                     # выбор AWG и VLESS Reality"
+        fi
         exit 1
     fi
     log "AntiZapret обнаружен"

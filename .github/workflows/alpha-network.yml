@@ -37,5 +37,5 @@ jobs:
           sudo modprobe tun
           sudo modprobe veth
           test -c /dev/net/tun
-      - name: Run isolated AWG and VLESS tests
+      - name: Run isolated AWG and VLESS tests (including calls on standard)
         run: python3 tests/netlab/run.py "${{ matrix.case }}"

@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import sys
 import time
-from typing import Iterator
+from typing import BinaryIO, Iterator
 from urllib.parse import urlsplit
 
 import az_approval
@@ -17,7 +17,6 @@ import az_bot_files
 import az_clients as registry
 import az_paths
 import az_share
-from az_bot_components import manager, telegram_store
 from az_bot_reader import CODE, Payload, fields, grant
 
 TTL = 15 * 60
@@ -27,6 +26,7 @@ SETTINGS = {"settings", "enable", "disable", "intake-on", "intake-off"}
 ADMIN = SETTINGS | {"status", "invite", "approve", "cancel", "unlink", "allow", "deny", "grants", "grant",
                     "hwid-on", "hwid-off", "follow", "unfollow", "approve-follow", "id-plan", "id-bind"}
 READS = {"mine", "card", "page", "files", "file", "devices", "mt"}
+CONSOLE_BINDINGS = {"status", "id-plan", "id-bind", "unlink", "follow", "unfollow"}
 
 
 def require(ok: object) -> None:
@@ -166,8 +166,21 @@ def settings(db: sqlite3.Connection, bot: int, op: str, enabled: bool, epoch: st
     return dict(enabled=enabled, intake=bool(nonce), revision=registry.fingerprint(bot, acl, epoch, nonce)[:20])
 
 
+def manager(root: Path, actor: int) -> list[int]:
+    # A tokenless receiver has no Telegram frontend or administrator worker.
+    from az_bot_components import manager as authorize
+    return authorize(root, actor)
+
+
 def configured_bot(root: Path) -> tuple[int, int]:
     base = az_paths.data(root / CODE)
+    if not os.path.lexists(base / "bot.env"):
+        from az_nodes_portal import receiver, RECEIVER
+        if os.path.lexists(root / RECEIVER):
+            agent = receiver(root)
+            return agent["owner"], agent["bot"]
+        raise PermissionError
+    from az_bot_components import telegram_store
     ids = telegram_store.configured_ids(base)
     if not ids:
         raise PermissionError
@@ -443,7 +456,7 @@ def _proxy_policy(root: Path, uid: int, client: str, group: Payload, handle: str
     if enabled or page:
         try:
             authority = manager(root, uid)
-        except PermissionError:
+        except (ImportError, PermissionError):
             authority = None
     return dict(ready=True, card=enabled, menu=menu, page=page, manager=authority, revision=revision)
 
@@ -646,7 +659,7 @@ def console_settings(root: Path, op: str, expected: str) -> Payload:
 
 
 def console_binding(root: Path, op: str, key: str, expected: str = "") -> Payload:
-    require(op in ("status", "id-plan", "id-bind", "unlink", "follow", "unfollow"))
+    require(op in CONSOLE_BINDINGS)
     owner, bot = configured_bot(root)
     return respond(root, owner, op, [bot, key, expected], console=True)
 
@@ -655,7 +668,12 @@ def console_binding(root: Path, op: str, key: str, expected: str = "") -> Payloa
 def registry_locks(root: Path, *, write: bool, wait: bool) -> Iterator[None]:
     path = root / registry.STORE
     # Match the registry lock order. Each socket worker serves a single request.
-    with path.with_suffix(".actions.lock").open("a") as actions, path.with_suffix(".lock").open("a") as lock:
+    def guard(suffix: str) -> BinaryIO:
+        target = path.with_suffix(suffix)
+        # Shared locks also work inside the outbound verifier's read-only mount.
+        return target.open("rb") if not write and target.is_file() else target.open("ab")
+
+    with guard(".actions.lock") as actions, guard(".lock") as lock:
         # A boot-time access reconciliation can briefly own either lock.
         # Wait only for reads, before touching the database or starting an action.
         deadline = time.monotonic() + (0.4 if wait else 0)
@@ -672,12 +690,25 @@ def registry_locks(root: Path, *, write: bool, wait: bool) -> Iterator[None]:
         yield
 
 
-def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False) -> Payload:
+def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False,
+            guide_event: tuple[str, str] | None = None) -> Payload:
     validate(op, value)
+    if guide_event is not None:
+        require(op == "card" and not console and guide_event[0] in az_audit.GUIDE)
     bot, key, expected = value
     owner = identity(root, bot)
     admin = op in ADMIN
-    acl = registry.fingerprint(grant(root, uid)) if admin else ""
+    def authorization() -> str:
+        if not os.path.lexists(az_paths.data(root / CODE) / "bot.env"):
+            # Only the local console of an enrolled agent can manage a binding.
+            # No impersonation via either IPC decoder or the paired wire protocol.
+            from az_nodes_portal import receiver, offline
+            require(console and op in CONSOLE_BINDINGS and uid == owner and (root != Path("/") or os.geteuid() == 0))
+            offline(root)
+            return registry.fingerprint("receiver-console", receiver(root))
+        return registry.fingerprint(grant(root, uid))
+
+    acl = authorization() if admin else ""
     write = op in ("approve", "approve-follow", "id-bind")
     wait = op in READS or op in ("status", "settings", "grants")
     with registry_locks(root, write=write, wait=wait):
@@ -702,5 +733,18 @@ def respond(root: Path, uid: int, op: str, value: list, *, console: bool = False
                 result = manage(root, db, bot, uid, op, key, expected, epoch, acl)
             require(identity(root, bot) == owner)
             if admin:
-                require(registry.fingerprint(grant(root, uid)) == acl)
+                require(authorization() == acl)
+            if guide_event is not None:
+                # The public handle is not the card ID. Resolve it in the same transaction
+                # as the live ownership, grant and revision check above.
+                name, stamp = guide_event
+                require(result.get("guide") and result["stamp"] == stamp)
+                binding = db.execute("SELECT card FROM bindings WHERE bot=? AND uid=? AND handle=?",
+                                     (bot, uid, key)).fetchone()
+                require(binding is not None)
+                try:
+                    az_audit.guide(root, binding["card"], name)
+                except (OSError, sqlite3.Error):
+                    print("Недоступен журнал помощника", file=sys.stderr)
+                return {"ok": True}
             return result

@@ -7,11 +7,25 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import tempfile
+from typing import NamedTuple
 
 from engines import check_binary, patch
 from inputs import ROOT, require, sha
 
 KERNEL = "7.0.0-44-generic"
+
+
+class Target(NamedTuple):
+    release: str
+    symvers: str
+    image: str
+    stock: str
+
+
+ORIGINAL = Target(KERNEL,
+                  'de7d0e3907744a7be3412ae7b16b8f8357dbc9616b3ab9111e032fae912bc3d9',
+                  'b9bf9d1463a63a53512e473f3589e66097eb6d40981d6059af231b6ef251a3b9',
+                  '3626993d73e8360908f1dbfdf4c6e7913fde50c449063070b40cd01de1a02c25')
 SOURCE = '8c93f137574fb4398ca905f99d03cf6adb4a34eb7b314d9a4e7ac4f5ad337829'
 # The original ELF files contain absolute __FILE__ strings from the HWE headers.
 # Never reuse an existing path, including a symlink or another concurrent build.
@@ -19,8 +33,8 @@ HEADERS_ROOT = {21: Path('/tmp/az-wa22.tf8iaoz3'), 22: Path('/var/tmp/az-wa22.Zf
 
 
 @contextmanager
-def directory(prefix):
-    base = HEADERS_ROOT[prefix]
+def directory(prefix, *, paths=HEADERS_ROOT):
+    base = paths[prefix]
     try:
         base.mkdir(mode=0o700)
     except FileExistsError as exc:
@@ -33,8 +47,8 @@ def directory(prefix):
             shutil.rmtree(base)
 
 
-def destinations(out, count):
-    ranges = [ipaddress.IPv4Network(line) for line in (ROOT / 'patches/ranges.txt').read_text().splitlines()]
+def destinations(out, count, root=ROOT):
+    ranges = [ipaddress.IPv4Network(line) for line in (root / 'patches/ranges.txt').read_text().splitlines()]
     require(len(set(ranges)) == len(ranges) == 14 and all(n.prefixlen >= 14 and n.is_global for n in ranges),
             'Check the destination list')
     if count == 13:
@@ -53,7 +67,7 @@ def field(name, ko):
     return sp.check_output(['modinfo', '-F', name, ko], text=True).strip()
 
 
-def prepare(base, deps, prefix):
+def prepare(base, deps, prefix, target=ORIGINAL):
     hwe = base / 'hwe'
     host = base / 'tree'
     for deb in deps:
@@ -65,10 +79,9 @@ def prepare(base, deps, prefix):
         root = hwe if compiler or deb.name.startswith('linux-') else host
         sp.run(['dpkg-deb', '-x', deb, root], check=True)
 
-    hdr = hwe / 'usr/src' / ('linux-headers-' + KERNEL)
-    require(sha(hdr / 'Module.symvers') == 'de7d0e3907744a7be3412ae7b16b8f8357dbc9616b3ab9111e032fae912bc3d9'
-            and sha(hwe / 'boot' / ('vmlinuz-' + KERNEL)) ==
-            'b9bf9d1463a63a53512e473f3589e66097eb6d40981d6059af231b6ef251a3b9', 'Wrong HWE kernel')
+    hdr = hwe / 'usr/src' / ('linux-headers-' + target.release)
+    require(sha(hdr / 'Module.symvers') == target.symvers
+            and sha(hwe / 'boot' / ('vmlinuz-' + target.release)) == target.image, 'Wrong HWE kernel')
     env = dict(PATH=f'{hwe}/usr/bin:{host}/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                LD_LIBRARY_PATH=str(host / 'usr/lib/x86_64-linux-gnu'),
                HOME=str(base), TMPDIR=str(base), LANG='C', TZ='UTC',
@@ -79,15 +92,15 @@ def prepare(base, deps, prefix):
         sp.run(['zstd', '-dqc', zst], env=env, stdout=f, check=True)
     note = base / 'stock.note'
     sp.run(['objcopy', '-O', 'binary', '-j', '.note.gnu.build-id', stock, note], check=True)
-    require(sha(note) == '3626993d73e8360908f1dbfdf4c6e7913fde50c449063070b40cd01de1a02c25'
+    require(sha(note) == target.stock
             and field('srcversion', stock) == '0136D146086CE59186CD64A', 'Wrong stock module')
     return hdr, stock, env
 
 
-def build_pair(prefix, base, work, deps, dest, pins):
-    hdr, stock, env = prepare(base, deps, prefix)
+def build_pair(prefix, base, work, deps, dest, pins, *, target=ORIGINAL, root=ROOT):
+    hdr, stock, env = prepare(base, deps, prefix, target)
     abi = {r.split()[1]: r.split()[0] for r in (hdr / 'Module.symvers').read_text().splitlines()}
-    source = ROOT / 'upstream/linux/drivers/net/ovpn'
+    source = root / 'upstream/linux/drivers/net/ovpn'
     manifest = ''.join(f'{sha(f)}  original/{f.name}\n' for f in sorted(source.iterdir()))
     require(hashlib.sha256(manifest.encode()).hexdigest() == SOURCE, "Wrong Linux driver")
 
@@ -103,13 +116,14 @@ def build_pair(prefix, base, work, deps, dest, pins):
         suffix = 'sdd' if count == 14 else 'inf'
         folder = work / (f'pool-{count}' if prefix == 21 else 'candidate-' + suffix)
         shutil.copytree(source, folder)
-        patch(folder, 'ovpn')
+        patch(folder, 'ovpn', root=root)
         flags = []
         if prefix == 21:
-            patch(folder, 'ovpn-udp21')
+            patch(folder, 'ovpn-udp21', root=root)
+        if prefix == 21 or target != ORIGINAL:
             flags = [f'KCFLAGS=-g0 -ffile-prefix-map={work}=/build/ovpn -ffile-prefix-map={base}=/build/hwe',
                      'LDFLAGS_MODULE=-S']
-        destinations(folder, count)
+        destinations(folder, count, root)
         ko = make(folder, *flags)
         sp.run(['strip', '--strip-debug', ko], check=True)
         imported = symbols(ko)
@@ -117,7 +131,7 @@ def build_pair(prefix, base, work, deps, dest, pins):
                 and all(field(k, ko) == field(k, stock) for k in ('name', 'vermagic', 'depends')),
                 'Patched module ABI mismatch')
         rel = f'udp21/ovpn-{count}-udp21.ko' if prefix == 21 else f'ovpn-{count}.ko'
-        output = dest / rel
+        output = dest / (rel if target == ORIGINAL else Path(rel).name)
         output.parent.mkdir(exist_ok=True)
         shutil.copyfile(ko, output)
         check_binary(output, pins)

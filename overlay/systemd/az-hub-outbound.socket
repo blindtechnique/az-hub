@@ -1,0 +1,16 @@
+# Managed by AZ Hub Telegram
+[Unit]
+Description=AZ Hub protected Telegram delivery verification
+StopWhenUnneeded=yes
+
+[Socket]
+ListenStream=/run/az-hub-outbound/check.sock
+DirectoryMode=0700
+SocketUser=root
+# Only the gateway sees the socket via its private mount. The worker also
+# enforces the dynamic service uid using the credentials of the Unix peer.
+SocketMode=0666
+Accept=yes
+MaxConnections=12
+Backlog=32
+RemoveOnStop=yes

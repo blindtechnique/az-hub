@@ -7,6 +7,8 @@ import subprocess as sp
 import sys
 import tempfile
 
+from check_suites import checked_run
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -21,7 +23,7 @@ def measure_dialogs(python: Path, work: Path) -> None:
     for module, suite in (("bot/dialog_storage.py", "tests/test_dialog_storage.py"),
                           ("bot/client_support.py", "tests/support_dispatch.py"),
                           ("bot/quick_keyboard.py", "tests/keyboard_dispatch.py")):
-        sp.run([*command, "run", "--branch", "--include=" + module, suite], cwd=ROOT, env=env, check=True)
+        checked_run([*command, "run", "--branch", "--include=" + module, suite], cwd=ROOT, env=env)
         sp.run([*command, "report", "--precision=1", "--fail-under=75", module], cwd=ROOT, env=env, check=True)
 
 
@@ -45,7 +47,7 @@ def main():
         assert sp.check_output(cmd, env=env, text=True).strip() == str(old)
         for script in ("test_telegram_transport.py", "test_dialog_storage.py", "reader_dispatch.py", "portal_dispatch.py", "support_dispatch.py",
                        "keyboard_dispatch.py"):
-            sp.run([old, "-IB", ROOT / "tests" / script], check=True)
+            checked_run([old, "-IB", ROOT / "tests" / script])
         if sys.argv[1:] == ["--coverage"]:
             measure_dialogs(old, base)
         original = lock.read_text()

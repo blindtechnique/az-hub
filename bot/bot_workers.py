@@ -34,13 +34,13 @@ class Workers:
     async def component(self, op: str, **params: Any) -> Any:
         if registry_reader.isolated():
             actor = actor_for(self.manager)
-            if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp", "doctor_fix")
+            if (op in ("plan", "start", "status", "view", "mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp", "doctor_fix", "ingress")
                     or (op == "appearance" and params.get("key") == "public")):
                 result = await asyncio.to_thread(registry_reader.component, actor, op, **params)
                 if actor_for(self.manager) != actor:
                     raise registry_reader.Restricted()
                 if (op == "start" or (op == "status" and result["state"] in ("ok", "error"))
-                        or (op in ("adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp", "doctor_fix") and params.get("confirm"))):
+                        or (op in ("adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp", "doctor_fix", "ingress") and params.get("confirm"))):
                     bot_jobs.invalidate_reads()
                 return result
             if op not in ("appearance", "icon"):
@@ -52,7 +52,7 @@ class Workers:
             if actor_for(self.manager) != actor:
                 raise registry_reader.Restricted()
             return result
-        if op in ("mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp"):
+        if op in ("mtproxyl", "adopt_mtproxyl", "mt_selfmask", "mt_user", "whatsapp", "ingress"):
             raise registry_reader.Restricted()
         return await bot_components.call_installer(self.component_bundle(), op, **params)
 

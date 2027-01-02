@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Host-side console for a transfer between two local SSH forwards."""
 import argparse
-from contextlib import contextmanager, suppress
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-from threading import Thread
-from typing import Any, Iterator, NoReturn
+from typing import NoReturn
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from move_protocol import reserve_openvpn, transfer
+import az_move_transport as transport
 
 
 LIMIT = 16 * 1024 * 1024
@@ -63,85 +62,17 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _ssh(args: argparse.Namespace, port: int) -> list[str]:
-    # No hostnames, SSH configuration, agents, proxies or remote shell
-    # fragments come from the payload. Pin both loopback host:port pairs.
-    return [
-        "/usr/bin/ssh", "-4", "-F", "/dev/null", "-T",
-        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-        "-o", "PreferredAuthentications=publickey", "-o", "ForwardAgent=no",
-        "-o", "ProxyCommand=none", "-o", "ClearAllForwardings=yes",
-        "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-        "-o", f'UserKnownHostsFile="{args.known_hosts}"', "-o", "UpdateHostKeys=no",
-        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
-        "-i", args.identity, "-p", str(port), "root@127.0.0.1", REMOTE,
-    ]
+    return transport.ssh("127.0.0.1", port, args.identity, args.known_hosts, REMOTE)
 
 
-class Node:
+class Node(transport.Node):
     def __init__(self, process: subprocess.Popen[bytes]) -> None:
-        self.process = process
-
-    def __call__(self, op: str, **kwargs: Any) -> dict[str, Any]:
-        data = json.dumps(dict(op=op, **kwargs), separators=(",", ":"), allow_nan=False).encode() + b"\n"
-        if len(data) >= LIMIT:
-            raise ValueError("Данные карточки превышают предел переноса")
-        process = self.process
-        response: list[bytes] = []
-
-        def exchange() -> None:
-            assert process.stdin is not None and process.stdout is not None
-            with suppress(OSError, ValueError):
-                process.stdin.write(data)
-                process.stdin.flush()
-                response.append(process.stdout.readline(LIMIT + 1))
-
-        # Bound both the write and the reply. A lost acknowledgement must
-        # never trigger an implicit retry or an automatic reverse operation.
-        io = Thread(target=exchange, daemon=True)
-        io.start()
-        try:
-            io.join(RPC_TIMEOUT)
-            if io.is_alive():
-                raise ValueError("Истекло время ожидания ВМ. Для продолжения сохраните прежнее подтверждение")
-        except BaseException:
-            # Interrupt a blocked pipe writer before closing its buffered stdin.
-            process.kill()
-            io.join(timeout=5)
-            raise
-        if not response or not response[0]:
-            raise ValueError("Нет ответа ВМ. Проверьте SSH, ключи и состояние обработчика")
-        line = response[0]
-        if len(line) > LIMIT or not line.endswith(b"\n"):
-            raise ValueError("Неполный или слишком большой ответ ВМ")
-        try:
-            reply = json.loads(line.decode("utf-8"))
-        except ValueError:
-            raise ValueError("Некорректный ответ ВМ") from None
-        if isinstance(reply, dict):
-            if reply.get("ok") is True and isinstance(reply.get("result"), dict):
-                return reply["result"]
-            error = reply.get("error")
-            if (reply.get("ok") is False and isinstance(error, str)
-                    and error.isprintable() and 0 < len(error) <= 500):
-                # Only this field is explicitly public in the VM protocol.
-                raise ValueError(error)
-        raise ValueError("Неизвестный ответ ВМ")
+        super().__init__(process)
+        self.limit, self.timeout = LIMIT, RPC_TIMEOUT
 
 
-@contextmanager
-def connection(args: argparse.Namespace, port: int) -> Iterator[Node]:
-    with subprocess.Popen(_ssh(args, port), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as process:
-        try:
-            yield Node(process)
-        finally:
-            assert process.stdin is not None
-            with suppress(OSError):
-                process.stdin.close()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
+def connection(args: argparse.Namespace, port: int):
+    return transport.connection(_ssh(args, port), Node)
 
 
 def main(argv: list[str] | None = None) -> int:

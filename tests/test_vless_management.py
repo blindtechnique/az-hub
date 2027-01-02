@@ -160,6 +160,18 @@ class Tools(unittest.TestCase):
         self.assertEqual((m.DEST/"bot.env").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.states[m.BOT], ("enabled", "active"))
 
+    def test_managed_vless_without_a_second_bot(self):
+        with patch.dict(os.environ, AZ_HUB_NODE_INSTALL="1"):
+            self.assertRaises(ValueError, self.apply, bot=True)
+            self.apply()
+        self.assertFalse((m.UNITS / m.BOT).exists())
+        self.assertFalse((m.DEST / "bot.env").exists())
+        self.assertNotIn(m.BOT, self.states)
+        code = ("import sys; sys.path.insert(0,sys.argv[1]); "
+                "import az_move,az_nodes_join,az_nodes_admin,az_nodes_console,az_bot_clients,az_bot_reader")
+        subprocess.run([sys.executable, "-IB", "-c", code, str(m.DEST)], check=True)
+        self.assertEqual(self.states[m.TIMER], ("enabled", "active"))
+
     def test_plan_and_decline(self):
         self.apply(plan=True)
         with patch("builtins.input", return_value="нет"):
@@ -177,7 +189,8 @@ class Tools(unittest.TestCase):
             self.apply()
             state = self.r / "var/lib/az-hub/state"
             self.assertEqual(m.az_paths.data(m.DEST), state)
-            for name in (*m.az_paths.DOCTOR_MODULES, "awg-doctor.sh", *m.az_paths.MTPROXYL_MODULES):
+            for name in (*m.az_paths.DOCTOR_MODULES, *m.az_paths.CALL_MODULES, *m.az_paths.MOVE_MODULES, "az_kmod.py",
+                         "awg-doctor.sh", *m.az_paths.MTPROXYL_MODULES):
                 self.assertEqual((m.DEST / name).read_bytes(), (m.ROOT / "overlay/bin" / name).read_bytes())
             self.assertEqual((state / "bot.env").read_bytes(), b"secret")
             self.assertTrue((state / "stats.db").is_file())

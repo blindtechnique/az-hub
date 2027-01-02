@@ -375,6 +375,23 @@ main
         self.assertNotIn("Профиль 2.0", out)
         self.assertEqual(trace, ["choose 3", "awg"])
 
+    def test_role_node_skips_second_bot(self):
+        out, trace = self.terminal("3\n2\n8 9\n1\n", "--role")
+        self.assertIn("Подключаемый сервер", out)
+        self.assertNotIn("@BotFather", out)
+        self.assertNotIn("Telegram-бот ·", out)
+        self.assertEqual(trace, ["choose 3", "awg"])
+        self.assertIn("AWG_BOT_INSTALL='0'", self.state.read_text())
+
+    def test_role_default_and_mixed_options(self):
+        out, trace = self.terminal("0\n", "--role", "single")
+        self.assertNotIn("Выберите роль", out)
+        self.assertIn("Установка поверх AntiZapret", out)
+        self.assertEqual(trace, [])
+        out, trace = self.terminal("", "--role", "node", "--install-bot", expected=2)
+        self.assertIn("Запустите --role отдельно", out)
+        self.assertEqual(trace, [])
+
     def test_cli_options_are_visible_and_preserved(self):
         out, trace = self.terminal("4\n1\n", "--awg", "3.1", "--no-bot", "--preset3", "high",
                                    "--template3", "web", "--fp", "firefox", "--awg31", "--awg3-mtu", "1280")

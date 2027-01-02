@@ -27,6 +27,13 @@ async def section(c, action, *, stats, manager, show, backup):
     else:
         text = "🖥 <b>Обслуживание</b>"
         rows = [[("ℹ️ Информация о сервере", "info:server")]]
+        if registry_reader.isolated() and Path(registry_reader.NODES_SOCKET).is_socket():
+            try:
+                available = await registry_reader.nodes(uid, "access")
+            except (OSError, ValueError):
+                available = {}
+            if available.get("allowed") is True:
+                rows.append([("🖥 Серверы", "nodes:list")])
         if full:
             rows.append([("🔄 Обновления", "upd:menu")])
         if backup:
@@ -36,6 +43,55 @@ async def section(c, action, *, stats, manager, show, backup):
         if full and registry_reader.isolated():
             rows.append([("📋 Журнал действий", "admins:history:0")])
     return await show(c, text, kb(rows + [back()]))
+
+
+async def node_screen(uid, token, state, prompt, text=None):
+    standalone = registry_reader.features().get("controller")
+    home = not token
+    try:
+        result = await registry_reader.nodes(uid, token, text)
+        home = home or result.get("home", False)
+        lines = []
+        for line in result["lines"]:
+            safe = html.escape(line)
+            lines.append("<code>" + safe + "</code>" if line.startswith("az-hub --join ") else safe)
+        body = "\n".join(lines)
+        rows = [[(label, "nodes:" + key)] for label, key in result["buttons"]]
+        if result.get("input"):
+            await state.set_state(prompt)
+            await state.update_data(node_token=result["input"])
+        if any(line.startswith("az-hub --join ") for line in result["lines"]):
+            rows = [[("Обновить список", "nodes:list")]]
+    except (OSError, ValueError, KeyError):
+        body = ("Экран устарел или управление недоступно. После изменения проверьте список серверов. "
+                "Не повторяйте подтверждение.")
+        rows = [[("Обновить сводку", "nodes:list")]]
+    if home:
+        rows.append(back("menu:main" if standalone else "menu:service"))
+    return "🖥 <b>Серверы</b>\n\n" + body, kb(rows)
+
+
+async def node_name(message, state, prompt):
+    uid = message.from_user.id
+    data = await state.get_data()
+    token = data.get("node_token")
+    if not token or bot_admins.request_actor() != uid:
+        return
+    await state.clear()
+    title, markup = await node_screen(uid, token, state, prompt, message.text.strip())
+    if bot_admins.request_actor() == uid and bot_jobs.current_visit():
+        await message.answer(title, parse_mode="HTML", reply_markup=markup)
+
+
+async def nodes(c, action, *, show, state, prompt):
+    uid = c.from_user.id
+    if not registry_reader.isolated() or bot_admins.request_actor() != uid:
+        return
+    token = action.partition(":")[2]
+    if token != "list" and (len(token) != 24 or any(ch not in "0123456789abcdef" for ch in token)):
+        return
+    title, markup = await node_screen(uid, "" if token == "list" else token, state, prompt)
+    return await show(c, title, markup)
 
 
 async def server(c, *, stats, versions, manager, show, stats_py, geo=None):

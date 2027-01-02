@@ -49,8 +49,8 @@ def _write(path, data):
 BASE_COMMIT = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 BASE_TREE = "106a2c14050d744106b5832845f1549903154a37"
 # The latest reviewed transition is distinct from the initial install pin.
-REVIEWED_COMMIT = "52666ec856656ab6be36fa7147116dd1b8fd2dd1"
-REVIEWED_TREE = "82b6cfb71b9e02e452d439d14651ed31c055dfaa"
+REVIEWED_COMMIT = "8ebf3cfee61efd5b990b65d8458c22d9d23c8da3"
+REVIEWED_TREE = "f614540c7016da9474b4f58c0a98e030bb81a8b1"
 LIST_PATH = re.compile(r"setup/root/antizapret/download/[A-Za-z0-9._-]+\.txt")
 DOC_PATH = re.compile(r"(?:[^/]+\.(?:md|markdown|rst)|docs/(?:[^/]+/)*[^/]+\.(?:md|markdown|rst|txt))", re.I)
 API = "https://api.github.com/repos/GubernievS/AntiZapret-VPN/"
@@ -64,6 +64,8 @@ STOCK_CONNECT_BLOB = "f6974e511d2faa462ae3888c7e4d9f58e0decebf"
 # Read-only identification: exact SHA256 of each MTU-preserving variant
 # maps to its own upstream Git blob. Never normalize arbitrary edits.
 PROTECTED_PARSERS = {
+    "61a2bd3eeab4d6a582c6db82a012aa531ff6d64a7042c25f126c4018e1de24cd": "a2b77da020d248be5e3045ccea6356f7d908c8fe",
+    "cf1193d2ab3bbf44301043c6ccb5fc43c7ff189e72a058e346c8b15e4ec2dbda": "a2b77da020d248be5e3045ccea6356f7d908c8fe",
     "0a26ce45b0408a1788f83c05fa1d7a81acf5b79a0c6fedbf5a961c701452cd98": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",
     "14ee877c830f433aaedd93c163df68c935502379c00dc0dce21e95db0c5ffd42": "8ded6d5f5921c7e00a873905b288f3b9529f9e03",
     "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4": "a5bab1f23adf0e0011d4dd397307346cd191ec7d",

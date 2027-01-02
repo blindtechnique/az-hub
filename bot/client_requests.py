@@ -41,16 +41,21 @@ async def notify_admin(bot, admin, text, rows):
         pass  # The worker already saved it in the inbox.
 
 
+def decision_text(result):
+    name = " · " + escape(result["name"]) if result["name"] else ""
+    status = STATES[result["state"]]
+    if result["kind"] == "lost" and result["state"] == "done":
+        status = "✅ Старые ключи отозваны. Новые ключи администратор выдаст отдельно."
+    text = ("📝 <b>" + escape(result["title"]) + "</b>" + name + "\n" + status +
+            "\n\nПроверить доступ · /my")
+    return text
+
+
 async def notify_client(bot, decision):
     uid, rid = decision["notify"], decision["id"]
     try:
         result = await portal._read(bot, uid, "rq-result", rid)
-        name = " · " + escape(result["name"]) if result["name"] else ""
-        status = STATES[result["state"]]
-        if result["kind"] == "lost" and result["state"] == "done":
-            status = "✅ Старые ключи отозваны. Новые ключи администратор выдаст отдельно."
-        text = ("📝 <b>" + escape(result["title"]) + "</b>" + name + "\n" + status +
-                "\n\nПроверить доступ · /my")
+        text = decision_text(result)
         await portal._reply_to(bot, uid, text, proof=("rq-result", rid, result["stamp"]))
     except (OSError, ValueError, TelegramAPIError):
         pass  # Do not retry a decision when the account or delivery changed.

@@ -341,9 +341,9 @@ def change(root: Path, raw: bytes) -> Payload:
     if request["op"] in ("template-view", "template-save", "template-delete"):
         return catalog(root, actor, request, token)
     if request["op"] == "my-hwid":
-        import az_bot_hwid
+        import az_nodes_gateway
         bot, tag = request["arg"].split(":")
-        return az_bot_hwid.reset(root, int(bot), actor, request["key"], tag, token)
+        return az_nodes_gateway.read(root, actor, "my-hwid", [int(bot), request["key"], tag], [token])
     if request["op"] == "rq-apply":
         import az_bot_decisions
         return az_bot_decisions.change(root, actor, request, token, "profiles", execute)

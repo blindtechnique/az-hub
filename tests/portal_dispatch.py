@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, User
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove, User
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bot"), str(ROOT / "overlay/bin"), str(ROOT / "tests")]
@@ -236,7 +236,11 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             except PermissionError:
                 raise ValueError("unavailable") from None
 
+        from dispatch_policy import DispatchPolicy
+        gate = DispatchPolicy(bot, root)
+
         async def mock_api(bot, method, **kwargs):
+            await gate.send(bot, method)
             if method.__api_method__ == "setMyCommands":
                 commands.append([cmd.command for cmd in method.commands])
                 return True
@@ -278,7 +282,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
             else:
                 update["message"] = message
             start = len(sent)
-            await dp.feed_update(bot, Update.model_validate(update))
+            await gate.feed(dp, bot, update)
             return next((m for m in reversed(sent[start:]) if m.chat_id == uid), None)
 
         self.enterContext(patch.object(registry_reader, "exchange", side_effect=exchange))
@@ -627,6 +631,7 @@ class PersonalMenu(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         root = fixture.root
+        gate = DispatchPolicy(bot, root)
         fresh = root / "opt/antizapret-awg/bot.env"
         fresh.parent.mkdir(parents=True, exist_ok=True)
         fresh.write_bytes(original)

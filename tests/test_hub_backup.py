@@ -662,6 +662,23 @@ class Cases(unittest.TestCase):
             self.assertEqual(m.read()[key],new[key])
         self.assertEqual(m.read()["users"]["alice"]["az"],c["users"]["alice"]["az"])
 
+    def test_late_geo_change_preserved_and_previous_settings_rolled_back(self):
+        from contextlib import ExitStack
+        path = self.b.page.with_name("geo-mode")
+        period = path.with_name("geo-period")
+        edits = [(period, b"weekly\n", None), (path, b"local\n", b"https\n")]
+        path.write_bytes(b"off\n")
+        with self.assertRaisesRegex(ValueError, "Параметры геолокации изменились"), ExitStack() as undo:
+            self.b._apply_local_settings(undo, None, edits, None)
+        self.assertFalse(period.exists())
+        self.assertEqual(path.read_bytes(), b"off\n")
+        path.write_bytes(b"https\n")
+        with ExitStack() as undo:
+            self.b._apply_local_settings(undo, None, edits, None)
+            self.assertEqual(path.read_bytes(), b"local\n")
+        self.assertFalse(period.exists())
+        self.assertEqual(path.read_bytes(), b"https\n")
+
     def test_geo_files_excluded_and_consent_not_migrated(self):
         import tarfile
         self.page(self.a)
@@ -1868,7 +1885,9 @@ for name in backup.page_style.SITES:
         def verify():
             if f.profile.exists():
                 raise PermissionError("revoked")
-        with patch.object(az_job_limits, "check_manager", side_effect=verify):
+        import az_metrics
+        with (patch.object(az_job_limits, "check_manager", side_effect=verify),
+              patch.object(az_metrics, "_path", side_effect=PermissionError("read-only metrics"))):
             with self.assertRaisesRegex(PermissionError, "revoked"):
                 self.migrate("--apply", "--accept-clients")
         self.assertFalse(f.profile.exists() or f.marker.exists())

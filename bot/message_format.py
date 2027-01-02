@@ -160,3 +160,16 @@ def headings(text: str) -> str:
         ssh = line.startswith("🔑 Вход по SSH")
         lines.append(safe)
     return "\n".join(lines)
+
+
+def notice_rows(kind: str, key: str) -> list[list[tuple[str, str]]]:
+    rows = []
+    if kind == "doctor":
+        rows = [[("🩺 Открыть диагностику", "doctor:run")]]
+    elif kind == "load":
+        rows = [[("Нагрузка сервера", "dx:load")]]
+    elif kind == "geo":
+        rows = [[("🌍 Геолокация", "geo:status")]]
+    elif key or kind in ("created", "deleted"):
+        rows = [[("👤 Открыть карточку", "notify:card:"+key if key else "notify:missing")]]
+    return rows

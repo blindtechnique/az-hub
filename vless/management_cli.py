@@ -29,6 +29,14 @@ def parser() -> argparse.ArgumentParser:
     a = sub.add_parser("device-binding")
     a.add_argument("name")
     a.add_argument("value", choices=("bind","reset","off"))
+    a = sub.add_parser("points", help="Точки входа в подписках одного профиля VLESS")
+    a.add_argument("name")
+    change = a.add_mutually_exclusive_group()
+    change.add_argument("--via", action="append", metavar="ИМЯ=АДРЕС",
+                        help="Заменить список дополнительных входов. Повторите для каждой точки")
+    change.add_argument("--clear", action="store_true", help="Оставить только основной вход")
+    a.add_argument("--auto", action="store_true", help="Добавить в INCY профиль «Авто» с проверками связи")
+    a.add_argument("--confirm", metavar="ПЛАН", help="Подтвердить показанные изменения")
     for cmd in ("add", "delete", "export", "subscriptions", "rotate", "renew", "quota", "reset-quota", "transport", "page-policy"):
         a = sub.add_parser(cmd)
         a.add_argument("name")

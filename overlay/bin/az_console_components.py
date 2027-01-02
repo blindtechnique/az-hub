@@ -369,6 +369,9 @@ def inventory(root, units):
         entries["mtproxyl"] = "MTProxyL"
     if (root / ui.BASE.relative_to("/") / "az_calls.py").is_file():
         entries["whatsapp"] = "Звонки WhatsApp"
+    if (root / ui.BASE.relative_to("/") / "az_ingress.py").is_file():
+        import az_ingress
+        entries["ingress"] = az_ingress.TITLE
     page_config = metadata(root, "page.json")
     appearance = metadata(root, "appearance.json")
     if page_config.get("base"):
@@ -452,6 +455,9 @@ def show(root):
                 portal(root)
             elif op == "mtproxyl":
                 mtproxyl(root)
+            elif op == "ingress":
+                import az_ingress
+                az_ingress.console(root)
             elif op == "whatsapp":
                 import az_calls
                 try:

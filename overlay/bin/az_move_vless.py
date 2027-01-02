@@ -144,9 +144,13 @@ def _validate(root: Path, m: Any, c: Record, names: list[str], payload: Record) 
 def check(root: Path, names: list[str], payload: Record, *, incoming_pages: set[str] | None = None,
           resident_pages: set[str] | None = None) -> None:
     with _locked(root) as (m, c):
-        current = _snapshot(root, m, c, names)
-        _require(not current or current == payload)
-        paths = _validate(root, m, c, names, payload)
+        if names:
+            current = _snapshot(root, m, c, names)
+            _require(not current or current == payload)
+            paths = _validate(root, m, c, names, payload)
+        else:
+            _require(payload == {"users": {}} and incoming_pages)
+            paths = _unique(m, c)
         if root != LIVE and not (incoming_pages or resident_pages):
             return
         prospective = deepcopy(c)

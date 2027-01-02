@@ -162,13 +162,20 @@ class Hub:
             if fd is not None:
                 reserve_backup(stack.enter_context(os.fdopen(fd, "rb")))
             require(not os.path.lexists(components / "whatsapp-pending.json"),
-                    "Сначала завершите откат компонента «Звонки WhatsApp».")
+                    "Сначала завершите откат компонента «Звонки WhatsApp». Дождитесь автоматического восстановления. Если оно не завершилось, проверьте службы и выполните по SSH python3 -IB /opt/antizapret-awg/az_calls.py --recover. Не удаляйте журнал отката.")
             require(not os.path.lexists(self.code / az_paths.TRANSFER) and az_paths.data(self.code) == self.dest,
                     "Сначала завершите перенос данных AZ Hub и повторите операцию")
             if self.page.parent.exists():
                 lock(self.style.with_suffix(".lock"))
             if self.dest.exists():
                 lock(self.reg.with_suffix(".actions.lock"))
+            if any(os.path.lexists(self.root / "var/lib/az-hub" / sub / "card-move.json")
+                   for sub in ("", "node-control")):
+                # The action lock is held. Never snapshot, restore or uninstall
+                # an intermediate state where a profile may exist on neither VPS.
+                import az_move
+                require(az_move.journal(self.root)["phase"] in az_move.IDLE,
+                        "Сначала завершите перенос карточки через az-hub --move-vps")
             lock(self.root / "run/az-vless.lock")
             require(not (self.v.parent / "pending.json").exists() and
                     not (self.etc / ".restore-in-progress").exists() and
@@ -455,15 +462,7 @@ class Hub:
             snapshot = manage.traffic_snapshot(manage.read(), *manage.quota_sample())
             awg_stats.ingest_vless(snapshot, staging=database)
 
-    def restore(self, stage, args):
-        data = stage / "hub"
-        if getattr(args, "map_host", None):
-            require(args.migrate, "Замена адреса доступна только при переносе")
-            import recovery_info
-            recovery_info.remap(stage, recovery_info.mapping(args.map_host), self.code, args.keep_links)
-        require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
-                "Неподдерживаемый формат AZ-Hub")
-        cards = self.cards_plan(data, args)
+    def _catalog_and_hints(self, data, cards):
         catalog = None
         if cards is not None and (data / self.templates.name).is_file():
             import az_templates
@@ -479,9 +478,10 @@ class Hub:
             hints = mt.references(data / mt.REFERENCES)
             log(f"Подсказок о прежних привязках MTProxyL — {len(hints)}. "
                 "Ключи и права прокси не переносятся. Привязку подтвердите в карточке вручную.")
-        stats = data / self.db.name
-        require(not args.recover_stats or stats.exists(), "В копии нет статистики")
-        transfer = (args.migrate or args.recover_stats) and stats.exists()
+        return catalog, hints
+
+    def _local_settings_plan(self, data, args):
+        """Keep local consent and record the precise bytes to restore on failure."""
         privacy = self.page.with_name("no-geo")
         disable_geo = (data / "no-geo").exists() and not privacy.exists()
         period_file = privacy.with_name("geo-period")
@@ -522,6 +522,137 @@ class Hub:
                 log("Локальные геобазы в архив не входят. После восстановления их можно скачать "
                     "в боте через Информация → Геолокация → Обновить сейчас или по SSH командой "
                     "python3 -IB /opt/antizapret-awg/az_geo.py update")
+        edits = []
+        if saved_support:
+            edits.append((contact, (saved_support + "\n").encode(), None))
+        if saved_period:
+            edits.append((period_file, saved_period + b"\n", None))
+        if new_mode:
+            edits.append((mode_file, new_mode, previous_mode))
+        if disable_geo:
+            edits.append((privacy, b"", None))
+        return edits
+
+    def _apply_local_settings(self, undo, catalog, edits, style_plan):
+        if catalog is not None:
+            require(not self.templates.exists() and not self.templates.is_symlink(),
+                    "Шаблоны изменились. Проверьте план повторно.")
+            atomic(self.templates, catalog)
+            undo.callback(self.templates.unlink)
+        for target, content, previous in edits:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if previous is None:
+                require(not os.path.lexists(target),
+                        "Ссылка поддержки изменилась. Проверьте план повторно." if target.name == "support-url"
+                        else "Параметры геолокации изменились. Проверьте план повторно.")
+            else:
+                require(not target.is_symlink() and target.read_bytes() == previous,
+                        "Параметры геолокации изменились. Проверьте план повторно.")
+            atomic(target, content)
+            if previous is None:
+                undo.callback(target.unlink)
+            else:
+                undo.callback(atomic, target, previous)
+        if style_plan:
+            policy, host, old, new = style_plan
+            page_style.publish(policy, host, old, new)
+            undo.callback(page_style.publish, policy, host, new, old)
+
+    def _restore_database(self, before):
+        original = before / "hub" / self.db.name
+        if original.exists():
+            db_copy(original, self.db)
+        else:
+            self.remove_new_db()
+
+    def _restore_vless(self, undo, vless, args, transfer, access_before, before):
+        from az_job_limits import check_manager
+        import manage
+        restore, previous, accounts = vless
+
+        def undo_vless():
+            self.run_vless(manage.apply, previous)
+            # The final checkpoint runs with the writer locks released.
+            # Recheck under lock and keep any traffic seen during undo.
+            if transfer and args.migrate and accounts and empty_db(self.db, accounts=accounts):
+                self._restore_database(before)
+
+        check_manager()
+        restore.plan = False
+        self.run_vless(manage.main, restore)
+        undo.callback(undo_vless)
+        require(self.writer_state() == access_before and not (self.etc / ".restore-in-progress").exists(),
+                "Во время запуска VLESS изменились AWG или карточки. Повторите проверку плана")
+        if transfer:
+            require(empty_db(self.db, accounts=accounts, after_start=True),
+                    "Во время запуска VLESS появилась статистика. Перезапись запрещена")
+
+    def _restore_statistics(self, stage, args, cards, stats, vless, undo, before):
+        self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if args.migrate:
+            reset_moved_counters(stats, stage / "amneziawg")
+        elif args.recover_stats and not cards:
+            groups = registry.load(self.reg)
+            if any(g.get("budget", {}).get("limit") for g in groups.values()):
+                adjusted = registry.quota_module().reconcile_restore(
+                    self.root, groups, registry.inspect(self.root, with_peer_keys=True),
+                    stats, self.sample_restored_stats)
+                if adjusted:
+                    log(f"Расход квоты сохранён. Профилей с поправкой счётчика — {adjusted}.")
+        # The rescue snapshot and live quota sample can take time.
+        # Do not arm a rollback that would overwrite a newer ledger.
+        require(empty_db(self.db, accounts=vless[2] if vless else frozenset(), after_start=bool(vless)),
+                "Во время восстановления появилась статистика. Перезапись запрещена")
+        undo.callback(self._restore_database, before)
+        db_copy(stats, self.db)
+
+    def _restore_cards(self, args, cards, opts, hints, undo):
+        if hints:
+            import az_mt_store as mt
+            target = self.root / mt.HINTS
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            require(target.parent.resolve() == target.parent, "Проверьте каталог данных AZ Hub")
+            if not os.path.lexists(target):
+                atomic(target, json.dumps(sorted(hints)).encode())
+                undo.callback(target.unlink, missing_ok=True)
+            else:
+                log("Сохранены прежние подсказки MTProxyL на сервере.")
+        if cards and opts:
+            # Both the plan and the final pass may prune expired
+            # peers. Only retire their exact original references.
+            for (service, pubkey), deadline in opts.expired_awg.items():
+                match = re.fullmatch(r"(antizapret|vpn)(3|31)?", service)
+                require(match and 0 < deadline <= time.time(), "Проверьте срок AWG в архиве")
+                ref = registry.fingerprint(f"awg{match[2] or '2'}/{match[1]}", pubkey)
+                for group in cards.values():
+                    if ref in group["refs"]:
+                        group.setdefault("expired_awg", {})[ref] = deadline
+        if cards:
+            require(not registry.load(self.reg) and (args.migrate or not os.path.lexists(self.reg)),
+                    "Во время восстановления изменились карточки. Перезапись запрещена")
+            self.publish_cards(cards)
+
+    def restore(self, stage, args):
+        if not args.apply:
+            return self._restore(stage, args)
+        import az_metrics
+        with az_metrics.measure(self.root, "restore"):
+            return self._restore(stage, args)
+
+    def _restore(self, stage, args):
+        data = stage / "hub"
+        if getattr(args, "map_host", None):
+            require(args.migrate, "Замена адреса доступна только при переносе")
+            import recovery_info
+            recovery_info.remap(stage, recovery_info.mapping(args.map_host), self.code, args.keep_links)
+        require((stage / "MANIFEST").read_text().splitlines()[0] == FORMAT and data.is_dir(),
+                "Неподдерживаемый формат AZ-Hub")
+        cards = self.cards_plan(data, args)
+        catalog, hints = self._catalog_and_hints(data, cards)
+        stats = data / self.db.name
+        require(not args.recover_stats or stats.exists(), "В копии нет статистики")
+        transfer = (args.migrate or args.recover_stats) and stats.exists()
+        edits = self._local_settings_plan(data, args)
         vless = self.vless_plan(data, args)
         if transfer:
             # Only migration verifies an empty registry AND no live VLESS users.
@@ -544,8 +675,7 @@ class Hub:
             log("Только план. При применении права страниц повторно проверяются по восстановленным профилям.")
             return
         require(not args.migrate or args.accept_clients, "Для переезда подтвердите --accept-clients")
-        if not any((cards, catalog, transfer, style_plan, opts, vless, disable_geo, new_mode,
-                    saved_support, saved_period, hints)):
+        if not any((cards, catalog, transfer, style_plan, opts, vless, edits, hints)):
             log("Изменений нет.")
             return
         from az_job_limits import check_manager
@@ -569,108 +699,17 @@ class Hub:
                 if transfer:
                     require(empty_db(self.db, accounts=retry_accounts),
                             "Во время восстановления появилась статистика. Перезапись запрещена")
-                if catalog is not None:
-                    require(not self.templates.exists() and not self.templates.is_symlink(),
-                            "Шаблоны изменились. Проверьте план повторно.")
-                    atomic(self.templates, catalog)
-                    undo.callback(self.templates.unlink)
-                if saved_support:
-                    contact.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    require(not os.path.lexists(contact), "Ссылка поддержки изменилась. Проверьте план повторно.")
-                    atomic(contact, (saved_support + "\n").encode())
-                    undo.callback(contact.unlink)
-                if saved_period:
-                    period_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    atomic(period_file, saved_period + b"\n")
-                    undo.callback(period_file.unlink)
-                if new_mode:
-                    mode_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    atomic(mode_file, new_mode)
-                    if previous_mode is None:
-                        undo.callback(mode_file.unlink)
-                    else:
-                        undo.callback(atomic, mode_file, previous_mode)
-                if disable_geo:
-                    privacy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    atomic(privacy, b"")
-                    undo.callback(privacy.unlink)
-                if style_plan:
-                    policy, host, old, new = style_plan
-                    page_style.publish(policy, host, old, new)
-                    undo.callback(page_style.publish, policy, host, new, old)
-                def restore_database():
-                    original = before / "hub" / self.db.name
-                    if original.exists():
-                        db_copy(original, self.db)
-                    else:
-                        self.remove_new_db()
-
+                self._apply_local_settings(undo, catalog, edits, style_plan)
                 if vless:
-                    import manage
-                    restore, previous, accounts = vless
-
-                    def undo_vless():
-                        self.run_vless(manage.apply, previous)
-                        # The final checkpoint runs with the writer locks released.
-                        # Recheck under lock and keep any traffic seen during undo.
-                        if transfer and args.migrate and accounts and empty_db(self.db, accounts=accounts):
-                            restore_database()
-
-                    check_manager()
-                    restore.plan = False
-                    self.run_vless(manage.main, restore)
-                    undo.callback(undo_vless)
-                    require(self.writer_state() == access_before and not (self.etc / ".restore-in-progress").exists(),
-                            "Во время запуска VLESS изменились AWG или карточки. Повторите проверку плана")
-                    if transfer:
-                        require(empty_db(self.db, accounts=accounts, after_start=True),
-                                "Во время запуска VLESS появилась статистика. Перезапись запрещена")
+                    self._restore_vless(undo, vless, args, transfer, access_before, before)
 
                 def finish():
+                    # AWG must still be able to roll back when a later check fails.
                     check_manager()
-                    # Publish capabilities only after transport validation. Run inside AWG undo.
                     if transfer:
-                        self.dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        if args.migrate:
-                            reset_moved_counters(stats, stage / "amneziawg")
-                        elif args.recover_stats and not cards:
-                            groups = registry.load(self.reg)
-                            if any(g.get("budget", {}).get("limit") for g in groups.values()):
-                                adjusted = registry.quota_module().reconcile_restore(
-                                    self.root, groups, registry.inspect(self.root, with_peer_keys=True),
-                                    stats, self.sample_restored_stats)
-                                if adjusted:
-                                    log(f"Расход квоты сохранён. Профилей с поправкой счётчика — {adjusted}.")
-                        # The rescue snapshot and live quota sample can take time.
-                        # Do not arm a rollback that would overwrite a newer ledger.
-                        require(empty_db(self.db, accounts=vless[2] if vless else frozenset(), after_start=bool(vless)),
-                                "Во время восстановления появилась статистика. Перезапись запрещена")
-                        undo.callback(restore_database)
-                        db_copy(stats, self.db)
+                        self._restore_statistics(stage, args, cards, stats, vless, undo, before)
                     check_manager()
-                    if hints:
-                        target = self.root / mt.HINTS
-                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        require(target.parent.resolve() == target.parent, "Проверьте каталог данных AZ Hub")
-                        if not os.path.lexists(target):
-                            atomic(target, json.dumps(sorted(hints)).encode())
-                            undo.callback(target.unlink, missing_ok=True)
-                        else:
-                            log("Сохранены прежние подсказки MTProxyL на сервере.")
-                    if cards and opts:
-                        # Both the plan and the final pass may prune expired
-                        # peers. Only retire their exact original references.
-                        for (service, pubkey), deadline in opts.expired_awg.items():
-                            match = re.fullmatch(r"(antizapret|vpn)(3|31)?", service)
-                            require(match and 0 < deadline <= time.time(), "Проверьте срок AWG в архиве")
-                            ref = registry.fingerprint(f"awg{match[2] or '2'}/{match[1]}", pubkey)
-                            for group in cards.values():
-                                if ref in group["refs"]:
-                                    group.setdefault("expired_awg", {})[ref] = deadline
-                    if cards:
-                        require(not registry.load(self.reg) and (args.migrate or not os.path.lexists(self.reg)),
-                                "Во время восстановления изменились карточки. Перезапись запрещена")
-                        self.publish_cards(cards)
+                    self._restore_cards(args, cards, opts, hints, undo)
 
                 if opts:
                     opts.plan = False
@@ -742,7 +781,7 @@ def bundle(hub, password=None, *, old_update=False):
     import az_stock
     import restore_guide
     require(not os.path.lexists(hub.root / "var/lib/az-hub/components/whatsapp-pending.json"),
-            "Сначала завершите откат компонента «Звонки WhatsApp».")
+            "Сначала завершите откат компонента «Звонки WhatsApp». Дождитесь автоматического восстановления. Если оно не завершилось, проверьте службы и выполните по SSH python3 -IB /opt/antizapret-awg/az_calls.py --recover. Не удаляйте журнал отката.")
     az_stock.private_directory(hub.store)
     lock = Path(os.environ.get("AWG_CLIENT_SH_LOCK", str(hub.root / "run/antizapret-client.lock")))
     password = password or az_stock.password()

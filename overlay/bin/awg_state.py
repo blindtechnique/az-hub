@@ -116,8 +116,8 @@ def remove_exports(base):
         target.unlink(missing_ok=True)
 
 
-def activate(conf, server, iface, ledger, name, service):
-    """Idempotently apply only a still-authorized peer from the saved roster."""
+def saved_peer(text, server, ledger, name, service):
+    """Check a snapshot without changing the saved or live peer."""
     import subprocess
     import time
     def fields(block):
@@ -128,7 +128,7 @@ def activate(conf, server, iface, ledger, name, service):
             user, svc, end = row.split("\t")
             if (user, svc) == (name, service) and int(end) <= time.time():
                 raise ValueError("Срок клиента истёк")
-    client = fields(conf.read_text())
+    client = fields(text)
     key = subprocess.check_output(["awg", "pubkey"], input=client["PrivateKey"], text=True).strip()
     peers = [fields(x) for x in re.split(r"(?m)^\s*\[Peer\]", server.read_text())[1:]]
     matches = [x for x in peers if x.get("PublicKey") == key]
@@ -136,8 +136,15 @@ def activate(conf, server, iface, ledger, name, service):
     if (not key or len(matches) != 1 or matches[0].get("AllowedIPs") != ip
             or matches[0].get("PresharedKey") != client["PresharedKey"]):
         raise ValueError("Клиент не совпадает с записью сервера")
+    return key, ip, client["PresharedKey"]
+
+
+def activate(conf, server, iface, ledger, name, service):
+    """Idempotently apply only a still-authorized peer from the saved roster."""
+    import subprocess
+    key, ip, psk = saved_peer(conf.read_text(), server, ledger, name, service)
     subprocess.run(["awg", "set", iface, "peer", key, "preshared-key", "/dev/stdin",
-                    "allowed-ips", ip], input=client["PresharedKey"] + "\n", text=True, check=True)
+                    "allowed-ips", ip], input=psk + "\n", text=True, check=True)
     rows = subprocess.check_output(["awg", "show", iface, "allowed-ips"], text=True)
     if not any(line.split() == [key, ip] for line in rows.splitlines()):
         raise ValueError("Интерфейс не подтвердил ключ и адрес")

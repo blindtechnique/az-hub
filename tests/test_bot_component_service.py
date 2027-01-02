@@ -76,6 +76,20 @@ class ComponentsService(unittest.TestCase):
     def plan(self, actor=42, kind="awg2", value="entry.example.org"):
         return self.call(actor,"plan",kind=kind,value=value)
 
+    def test_owner_only_ingress_and_single_use_ticket(self):
+        import az_entrypoints as entry
+        def call(mode, confirm="", actor=42):
+            return self.call(actor, "ingress", mode=mode, value="", confirm=confirm)
+        for actor in (43, 44):
+            self.assertRaises(PermissionError, call, "", actor=actor)
+        self.assertIn("Антисканер", str(call("")))
+        plan = call("watch")
+        self.assertFalse((self.root / entry.PATH).exists())
+        self.assertIn("сохранены", str(call("watch", plan["confirm"])))
+        self.assertGreater(entry.read(self.root)["current"]["since"], 0)
+        self.assertRaisesRegex(worker.Refused, "уже использован", call, "watch", plan["confirm"])
+        self.invoke.assert_not_called()
+
     def test_exact_schema_and_peer(self):
         valid = dict(actor=42,op="plan",kind="awg31",value="site.example.org")
         for extra in (dict(op="worker"),dict(value="line\nline"),dict(value="a"*301),

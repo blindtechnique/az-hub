@@ -24,6 +24,8 @@ from client_card import render_card
 from client_list import hub_list
 
 SOCKET = "/run/az-hub-bot-ipc/registry.sock"
+MOVE_SOCKET = "/run/az-hub-bot-ipc/move.sock"
+NODES_SOCKET = "/run/az-hub-bot-ipc/nodes.sock"
 PROFILES_SOCKET = "/run/az-hub-bot-ipc/profiles.sock"
 LIMITS_SOCKET = "/run/az-hub-bot-ipc/limits.sock"
 MAX_REPLY = 1024 * 1024
@@ -184,6 +186,8 @@ def component(actor: int, op: str, **params: Any) -> Payload:
         request = dict(op=op, confirm=params["confirm"])
     elif op in ("mt_selfmask", "whatsapp"):
         request = dict(op=op, mode=params["mode"], confirm=params["confirm"])
+    elif op == "ingress":
+        request = dict(op=op, mode=params["mode"], value=params["value"], confirm=params["confirm"])
     elif op == "doctor_fix":
         if params.keys() != {"fix", "confirm"}:
             raise Restricted()
@@ -331,6 +335,25 @@ def change_limits(actor: int, op: str, key: str, arg: str, confirm: str) -> Payl
     elif not result.get("confirm"):
         raise ValueError("Не удалось подготовить изменение. Проверьте значение и обновите карточку.")
     return result
+
+
+async def nodes(actor: int, token: str, text: str | None = None) -> Payload:
+    if not isolated() or actor != _actor.get():
+        raise PermissionError
+    request: Payload = dict(actor=actor, token=token)
+    if text is not None:
+        if not 1 <= len(text) <= 64 or not text.isprintable():
+            raise ValueError
+        request["text"] = text
+    return await asyncio.to_thread(exchange, NODES_SOCKET, request,
+                                   2 if token == "access" else 300)
+
+
+async def move(actor: int, key: str, ticket: str) -> Payload:
+    if not isolated() or actor != _actor.get():
+        raise PermissionError
+    return await asyncio.to_thread(exchange, MOVE_SOCKET, dict(actor=actor, key=key, ticket=ticket),
+                                   300 if ticket else 5)
 
 
 def exchange(path: str, request: Mapping[str, object], timeout: float) -> Payload:

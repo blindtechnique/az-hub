@@ -17,6 +17,7 @@ import az_calls_delivery as calls
 import az_release as trust
 import hub_update
 import package_release
+import check_recovery_release as recovery
 import package_calls_source as source
 import release_sbom
 
@@ -59,7 +60,10 @@ class SignedRelease(unittest.TestCase):
             path = self.repo / name
             path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / name, path)
-        (self.repo / "overlay/bin/az_release.py").write_bytes(b'KEY = b"""' + self.public + b'"""')
+        pins = b'PUBLIC_KEY = b"""' + self.public + b'"""\n'
+        if hasattr(self, "previous"):
+            pins += b'PREVIOUS_KEY = b"""' + self.previous + b'"""\n'
+        (self.repo / "overlay/bin/az_release.py").write_bytes(pins)
         def git(*args):
             return sp.check_output(["git", "-C", self.repo, *args])
         git("init", "-b", "main")
@@ -96,6 +100,52 @@ class SignedRelease(unittest.TestCase):
                 hub_update.verify_release(self.repo, self.tag)
             with self.assertRaisesRegex(ValueError, "Старый тег"):
                 hub_update.verify_release(self.repo, "v1.7.1")
+
+    def test_transition_skipped_version_and_loss_of_signing_profile(self):
+        # The old signing workstation is represented only by disposable files.
+        old = self.root / "profile-a"
+        old.mkdir()
+        self.key = old / "signing.key"
+        shutil.copyfile(type(self).key, self.key)
+        new_key = self.root / "profile-b.key"
+        sp.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
+                "-out", new_key], check=True, capture_output=True)
+        new_public = sp.check_output(["openssl", "pkey", "-in", new_key, "-pubout"])
+        pem = self.root / "public-b.pem"
+        pem.write_bytes(new_public)
+        fingerprint = hashlib.sha256(sp.check_output(
+            ["openssl", "pkey", "-pubin", "-in", pem, "-outform", "DER"])).hexdigest()
+        self.previous = trust.PUBLIC_KEY
+        self.public = new_public
+        self.build()  # A signs the bridge containing B.
+        trust.verify_directory(self.out, self.tag)
+        with patch.object(hub_update.urllib.request, "urlopen", self.open):
+            hub_update.verify_release(self.repo, self.tag)
+        installed = trust.PUBLIC_KEY
+        self.assertNotEqual(installed, new_public)
+        self.key.unlink()
+        old.rmdir()
+        with self.assertRaises(sp.CalledProcessError):
+            sp.run(["openssl", "pkey", "-in", self.key, "-pubout"], check=True, capture_output=True)
+        self.assertFalse(self.key.exists())
+        self.repo, self.out, self.key = self.root/"next", self.root/"after", new_key
+        self.tag = "v9.8.8"
+        del self.previous
+        with patch.object(trust, "PUBLIC_KEY", new_public):
+            self.build()
+        # A host missing the bridge must not accept a replacement supplied by a release.
+        with patch.object(hub_update.urllib.request, "urlopen", self.open):
+            with self.assertRaisesRegex(ValueError, "подпись"):
+                hub_update.verify_release(self.repo, self.tag)
+            with patch.object(trust, "PUBLIC_KEY", new_public):
+                hub_update.verify_release(self.repo, self.tag)
+        with self.assertRaisesRegex(ValueError, "Отпечаток"):
+            recovery.verify(self.out, self.tag, pem, "0"*64)
+        recovery.verify(self.out, self.tag, pem, fingerprint)
+        self.assertEqual(trust.PUBLIC_KEY, installed)
+        (self.out / (trust.file_name(self.tag) + ".cdx.json")).write_text("{}")
+        with self.assertRaises(ValueError):
+            recovery.verify(self.out, self.tag, pem, fingerprint)
 
     def test_missing_corrupt_wrong_key_and_wrong_tag_never_fall_back(self):
         path, _ = self.build()

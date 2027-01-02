@@ -309,7 +309,8 @@ def client(root: Path, db: sqlite3.Connection, bot: int, uid: int, op: str, key:
                (rid, bot, uid, key, card, epoch, choice["kind"], code, choice["title"], choice["policy"],
                 "pending", now, now, None, ""))
     require(context(root, bot, uid, key)[:2] == (epoch, card))
-    return dict(id=rid, admins=portal.telegram_store.configured_ids(root / hub.STORE.parent))
+    from az_bot_components import telegram_store
+    return dict(id=rid, admins=telegram_store.configured_ids(root / hub.STORE.parent))
 
 
 def review(root: Path, row: sqlite3.Row, actor: int, acl: list[int]) -> Payload:

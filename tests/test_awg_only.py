@@ -138,3 +138,7 @@ class SeparateAWG(unittest.TestCase):
             call.assert_not_called()
             client.main(["del", "phone", "vpn3", "--device-key", "b"*64])
             self.assertEqual(call.call_args.args[0][1:], ["--device-key", "b"*64, "del", "phone", "vpn3"])
+
+
+if __name__ == "__main__":
+    unittest.main()

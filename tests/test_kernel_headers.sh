@@ -46,3 +46,4 @@ touch "$work/built"
 kernel_warning=0
 check_next_kernel
 [[ $kernel_warning == 0 ]]
+echo "Заголовки и проверка следующего ядра · OK"

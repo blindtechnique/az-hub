@@ -21,7 +21,8 @@ TRANSFER = ".state-transfer-v1"
 # An older updater reads the target lists via az_install_manifest.checkout_paths.
 # The standalone page needs only the registry. Install dependencies before entry points.
 REGISTRY_MODULES = (
-    "az_access_units.py", "az_access_network.py", "az_share_files.py", "az_share_policy.py",
+    "az_entrypoints.py",
+    "az_metrics.py", "az_access_units.py", "az_access_network.py", "az_share_files.py", "az_share_policy.py",
     "az_connections.py", "az_guide.py", "az_registry_store.py", "az_registry_inventory.py", "az_registry_cards.py",
     "az_registry_devices.py", "az_registry_delete.py", "az_registry_traffic.py", "az_registry_page.py",
     "az_templates.py", "az_template_issue.py", "az_template_menu.py",
@@ -29,14 +30,33 @@ REGISTRY_MODULES = (
 STATS_MODULES = (
     "awg_stats_wg.py", "awg_stats_ovpn.py", "az_openvpn_status.py", "awg_stats_vless.py", "awg_stats_views.py",
 )
-DIAGNOSIS_MODULES = ("az_diagnosis_route.py", "az_diagnosis.py", "az_diagnosis_ip.py",
+DIAGNOSIS_MODULES = ("az_boot.py", "az_diagnosis_reboot.py",
+                     "az_diagnosis_net.py", "az_diagnosis_compare.py", "az_diagnosis_operations.py",
+                     "az_diagnosis_route.py", "az_diagnosis.py", "az_diagnosis_ip.py",
                      "az_diagnosis_repair.py", "az_console_doctor.py")
 DOCTOR_MODULES = (
     *DIAGNOSIS_MODULES,
     "awg-doctor-endpoints.sh", "awg-doctor-profiles.sh", "awg-doctor-kernel.sh",
 )
 BASE_UPDATE_MODULES = ("az_list_guard.py", "az_dns_guard.py", "az_base_update.py", "az_warp.py")
-CALL_MODULES = ("az_release.py", "az_calls_assets.py", "az_calls_delivery.py", "az_calls_linux.py", "az_calls.py")
+NODE_CORE_READERS = ("az_bot_reader.py", "az_bot_presence.py")
+NODE_READERS = (*NODE_CORE_READERS, "az_bot_clients.py",
+                "az_bot_files.py", "az_bot_hwid.py", "az_bot_requests.py")
+MOVE_MODULES = (
+    "az_move_protocol.py", "az_move_transport.py", "az_move_traffic.py",
+    "az_move_native_traffic.py", "az_move_telegram.py", "az_move_wg.py",
+    "az_move_ovpn.py", "az_move_vless.py", "az_move.py",
+    "az_move_session.py", "az_move_console.py",
+    "az_nodes.py", "az_reserve.py", "az_nodes_menu.py", "az_nodes_console.py",
+    "az_nodes_monitor.py", "az_nodes_portal.py", "az_nodes_gateway.py",
+    "az_nodes_join.py", "az_nodes_admin.py", "az_nodes_workflow.py",
+    "az_nodes_groups.py", "az_nodes_group_menu.py",
+    "az_nodes_keys.py", "az_relay_stream.py", "az_relay.py", "az_relay_menu.py",
+    "az_ingress.py", "az_scan_watch.py",
+    "az_recovery.py", "az_recovery_address.py", "az_recovery_control.py", "az_recovery_console.py",
+    "az_recovery_network.py", "az_recovery_doctor.py",
+)
+CALL_MODULES = ("az_release.py", "az_calls_assets.py", "az_calls_delivery.py", "az_calls_kernels.py", "az_calls_linux.py", "az_calls.py")
 MT_DELIVERY_MODULES = (
     "az_mtproxyl.py", "az_mt_telemt.py", "az_mt_store.py", "az_mt_delivery.py",
     "az_mt_docker.py",
@@ -355,24 +375,34 @@ def _state_consumers(directory: Path, base: Path) -> list[Path]:
         required.extend(BASE_UPDATE_MODULES)
     if any((base / name).is_file() for name in ("bot_upgrade.py", "parallel31.py")):
         required.append("az_install_manifest.py")
+    if (base / "az_schedule.py").is_file():
+        required.append("az_awg_import.py")
     proxy = any((base / name).is_file() for name in (
         "az_console_components.py", "az_console_card.py", "az_bot_reader.py",
         "az_bot_components.py", "az_schedule.py", "az_mtproxyl.py",
     ))
+    if any((base / name).is_file() for name in ("az_backup.py", "az_audit.py", "az_access.py", "az_diagnosis.py")):
+        required.append("az_metrics.py")
     if proxy or (base / "az_clients.py").is_file():
         required.extend(REGISTRY_MODULES)
     if (base / "az_console_card.py").is_file():
         required.extend(("az_console_common.py", "az_console_connections.py"))
     if proxy:
-        required.extend(("az_approval.py", "az_audit.py", *MTPROXYL_MODULES, *CALL_MODULES))
+        # A partial pre-layout console has no client menu. It needs the strict
+        # JSON reader, but must not gain Telegram handlers during this migration.
+        has_cards = any((base / name).is_file() for name in (
+            "az_console_card.py", "az_bot_components.py", "az_nodes_console.py", "az_move.py", *NODE_READERS,
+        ))
+        readers = NODE_READERS if has_cards else NODE_CORE_READERS
+        required.extend(("az_approval.py", "az_audit.py", *MTPROXYL_MODULES, *CALL_MODULES, *MOVE_MODULES, *readers))
     elif (base / "az_share.py").is_file():
-        required.extend(MT_DELIVERY_MODULES)
+        required.extend(("az_entrypoints.py", *MT_DELIVERY_MODULES))
     if (base / "awg_stats.py").is_file():
         required.extend(STATS_MODULES)
     if (base / "awg-doctor.sh").is_file():
-        required.extend(DOCTOR_MODULES)
+        required.extend(("az_kmod.py", *DOCTOR_MODULES))
     elif proxy or (base / "az_console.py").is_file():
-        required.extend(DIAGNOSIS_MODULES)
+        required.extend(("az_kmod.py", *DIAGNOSIS_MODULES))
     sources = [directory / name for name in dict.fromkeys(required)] + [
         path for path in sorted(directory.iterdir())
         if path.suffix in (".py", ".sh") and path.name not in required and (base / path.name).is_file()

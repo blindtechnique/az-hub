@@ -94,6 +94,10 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
         bot_updates.write_json(self.root/".bot-superadmins.json", dict(owner=42, ids=[77]))
         for uid in (42,77):
             self.assertIn("notify:set:doctor:0", await self.click(uid, "notify:server"))
+        self.assertIn("notify:set:load:0", await self.click(42, "notify:server"))
+        self.assertNotIn("notify:set:load:0", await self.click(77, "notify:server"))
+        self.assertFalse(await self.click(77, "notify:set:load:0"))
+        self.assertIn("notify:set:load:1", await self.click(42, "notify:set:load:0"))
         self.assertIn("notify:set:doctor:1", await self.click(77, "notify:set:doctor:0"))
         self.assertIn("notify:set:doctor:0", await self.click(42, "notify:server"))
         self.assertFalse(await self.click(99, "notify:set:doctor:0"))
@@ -413,6 +417,33 @@ class Notifications(unittest.IsolatedAsyncioTestCase):
         with patch("builtins.print") as log:
             await notices.deliver(self.api, self.admins, 42, 77, "expiry", KEY, "stamp", "private")
             log.assert_called_once_with("AZ Hub notice accepted", "expiry", "admin", "card", flush=True)
+
+    async def test_dco_change_after_boot_owner_only_once_when_confirmed(self):
+        def poll(status, stamp):
+            with (patch.object(sources, "health", return_value={}),
+                  patch.object(sources, "ssh_events", return_value=[]),
+                  patch.object(sources, "calls_driver", return_value=status)):
+                return notices.server_events(42, self.now + stamp, {42, 77})
+        def reboot():
+            with self.tasks.connect() as db:
+                db.execute("DELETE FROM notice_queue")
+                db.execute("UPDATE notice_state SET value='previous' WHERE name IN ('boot', 'calls-boot')")
+        self.assertFalse(poll("calls", 0))
+        reboot()
+        self.assertEqual(len(poll(None, 1)), 2)
+        result = poll("stock", 2)
+        self.assertEqual([r["uid"] for r in result if "штатным DCO" in r["body"]], [42])
+        self.assertIn("Диагностика → Звонки WhatsApp", next(r["body"] for r in result if "штатным DCO" in r["body"]))
+        self.assertEqual(len(poll("stock", 3)), 3)
+        reboot()
+        result = poll("calls", 4)
+        self.assertEqual(len(result), 2)
+        self.assertEqual([r["uid"] for r in result if "снова" in r["body"]], [42])
+        reboot()
+        self.assertFalse(any("DCO" in r["body"] for r in poll("calls", 5)))
+        notices.options(42, "boot", False)
+        reboot()
+        self.assertEqual([r["uid"] for r in poll("stock", 6)], [77])
 
     async def test_server_sources_and_reboot(self):
         unit = "Id=az-vless.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=failed"

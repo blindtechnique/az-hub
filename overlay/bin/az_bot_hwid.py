@@ -70,7 +70,9 @@ def devices(root: Path, db: sqlite3.Connection, row: sqlite3.Row, epoch: str, ca
 
 
 def notify(root: Path, key: str, name: str, label: str, ticket: str, now: int) -> None:
-    store = portal.telegram_store
+    if not (portal.az_paths.data(root / portal.CODE) / "bot.env").exists():
+        return  # Tokenless node. The local audit remains authoritative.
+    from az_bot_components import telegram_store as store
     tasks = az_schedule.Schedules(root / "var/lib/az-hub-schedules")
     body = (f"📱 Клиент {name[:150]} сбросил HWID подписки VLESS\nУстройство · {label[:48]}\n"
             + time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(now)))

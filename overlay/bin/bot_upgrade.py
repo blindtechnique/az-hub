@@ -86,13 +86,17 @@ def bot_files(repo, dest):
     from az_install_manifest import checkout_paths
     az_paths = checkout_paths(repo)
     helpers = (*az_paths.REGISTRY_MODULES, *az_paths.STATS_MODULES, *az_paths.DOCTOR_MODULES,
-               *az_paths.MTPROXYL_MODULES, *az_paths.CALL_MODULES, *WORKER_LIBRARIES)
-    names = ("archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "telegram_transport.py", "telegram_gateway.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "doctor_guided.py", "bot_jobs.py", "bot_keyboard.py", "quick_keyboard.py", "client_card.py", "client_connections.py", "mt_card.py", "client_portal.py", "client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_guide.py", "client_hwid.py", "client_creation.py", "client_templates.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "client_confirm.py", "client_workflow.py", "bot_workers.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py", "awg_bot.py")
+               *az_paths.MTPROXYL_MODULES, *az_paths.CALL_MODULES, *az_paths.MOVE_MODULES, *WORKER_LIBRARIES)
+    if dest.parts[-2:] == ("opt", "antizapret-awg") and (dest.parent.parent / "var/lib/az-hub/controller-only").is_file():
+        # A separate controller has no installer for local protocols to supply
+        # these imports of the transfer agent. No VPN units or profiles.
+        helpers += ("awg_state.py", "az_ovpn_events.py", "az_speed.py", "az_queues.py")
+    names = ("archive_core.py", "archive_bridge.py", "dialog_storage.py", "backup_restore.py", "bot_schedule.py", "bot_notifications.py", "notify_sources.py", "telegram_store.py", "telegram_transport.py", "telegram_gateway.py", "telegram_policy.py", "bot_admins.py", "bot_components.py", "bot_doctor.py", "doctor_guided.py", "bot_jobs.py", "bot_keyboard.py", "quick_keyboard.py", "client_card.py", "client_connections.py", "mt_card.py", "client_portal.py", "client_requests.py", "client_support.py", "request_review.py", "client_downloads.py", "client_guide.py", "client_hwid.py", "client_creation.py", "client_templates.py", "client_devices.py", "client_list.py", "client_limits.py", "profile_files.py", "profile_status.py", "client_routes.py", "client_confirm.py", "client_workflow.py", "bot_workers.py", "message_format.py", "bot_info.py", "profile_actions.py", "legacy_clients.py", "client_groups.py", "registry_reader.py", "client_sharing.py", "page_appearance.py", "antizapret_settings.py", "protocol_settings.py", "awg_settings.py", "vless_settings.py", "vless_clients.py", "bot_updates.py", "hub_update.py", "update_install.py", "update_recovery.py", "vless_delivery.py", "awg_bot.py")
     return [(dest / "bot" / name, (repo / "bot" / name).read_bytes(),
              0o755 if name == "awg_bot.py" else 0o644) for name in names] + [
         (dest / name, (repo / "overlay/bin" / name).read_bytes(), 0o755)
         for name in (*helpers, "az_setup_runner.py", "az_base_update.py", "az_list_guard.py", "az_dns_guard.py", "az_warp.py",
-                     "az_schedule.py", "az_reports.py", "az_console.py", "az_console_info.py", "az_console_common.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py")]
+                     "az_schedule.py", "az_awg_import.py", "az_reports.py", "az_console.py", "az_console_info.py", "az_console_common.py", "az_console_card.py", "az_console_connections.py", "az_console_delivery.py", "az_console_files.py", "az_console_components.py", "az_console_protocols.py", "az_job_limits.py")]
 
 
 def legacy_service(dest, text):
@@ -220,13 +224,13 @@ def apply(edits, stack, replace, run, *, enable=False):
     restart(install=True)
 
 
-def install(dest, units, branch):
+def install(dest, units, branch, *, credentials=None, initialize_portal=None):
     from contextlib import ExitStack
     from parallel31 import replace, run
     from component_bundle import build
     import az_bot_runtime as runtime
 
-    token, admins = sys.stdin.read().splitlines()
+    token, admins = credentials if credentials is not None else sys.stdin.read().splitlines()
     if not re.fullmatch("[0-9]+:[A-Za-z0-9_-]+", token):
         raise ValueError("Проверьте токен")
     ids(admins)
@@ -237,6 +241,8 @@ def install(dest, units, branch):
     import az_paths
     env = az_paths.data(dest) / "bot.env"
     config = env.read_text() if env.exists() else (REPO / "bot/bot.env.template").read_text()
+    if initialize_portal is not None:
+        config = assign(config, "AZ_HUB_CONTROLLER_ONLY", "1")
     for key, value in (("AWG_BOT_TOKEN", token), ("AWG_BOT_ADMINS", admins), ("AWG_VENV_PY", str(python))):
         config = assign(config, key, value)
     if not field(config, "AWG_INSTALL_SH_URL"):
@@ -248,6 +254,8 @@ def install(dest, units, branch):
         if not bot_dir.exists():
             bot_dir.mkdir(mode=0o700)
             stack.callback(bot_dir.rmdir)
+        if initialize_portal is not None:
+            initialize_portal()
         apply(edits, stack, replace, run, enable=True)
         stack.pop_all()
     import az_bot_envs
@@ -266,7 +274,10 @@ def remove(dest, units):
         path = units / name
         if not path.exists():
             continue
-        if path.is_symlink() or path.read_bytes() != (REPO / "overlay/systemd" / name).read_bytes():
+        template = REPO / ("bot" if name == runtime.TRANSPORT else "overlay/systemd") / name
+        if path.is_symlink() or not path.is_file() or not (
+                runtime.matches(template.read_text(), path.read_text()) if name == runtime.TRANSPORT
+                else path.read_bytes() == template.read_bytes()):
             raise ValueError(f"Изменена служба {path}. Проверьте её перед удалением.")
         paths.append(path)
     run("systemctl", "disable", "--now", "awg-bot")
@@ -274,8 +285,10 @@ def remove(dest, units):
         path.unlink()
     (units / "awg-bot.service").unlink()
     run("systemctl", "daemon-reload")
+    from az_install_manifest import checkout_paths
+    readers = checkout_paths(REPO).NODE_READERS
     for name in runtime.SCRIPTS:
-        if not name.startswith("az_bot_"):
+        if not name.startswith("az_bot_") or name in readers:
             continue  # restore_guide is also used by the CLI.
         path = dest / name
         if path.is_file() and path.read_bytes() == (REPO / "overlay/bin" / name).read_bytes():

@@ -184,12 +184,15 @@ def plan(root, mode=""):
         selected = ready if snapshot["nets"] and snapshot["pack"] == "готов" else []
         module = snapshot["module"] if any(UNITS[d][0] == "ovpn" for d in selected) else ""
         spec = dict(version=1, devices=selected, nets=snapshot["nets"], module=module)
+        if any(UNITS[d][0] == "wg" for d in selected):
+            spec["wait_wg"] = True
         if module in linux.UDP21_HASHES:
             spec["udp21"] = [d for d in selected if d.endswith("-udp") and services[d].get("prefix") == 21]
         if selected:
             own_files(root, spec, False)
     keep = (linux.retained_driver(spec, services) if saved and spec["module"]
             and all(d in services and services[d].get("dco") for d in selected if UNITS[d][0] == "ovpn") else "")
+    stock, notes = linux.builds(snapshot.get("kernel"))
     blocked = ""
     if snapshot["busy"]:
         blocked = "Дождитесь окончания обновления AntiZapret или AZ Hub."
@@ -198,7 +201,7 @@ def plan(root, mode=""):
     elif (saved and spec["module"] and
           snapshot["live_dco"] != sorted(d for d in selected if UNITS[d][0] == "ovpn")):
         blocked = "Состав интерфейсов DCO изменился. Автоматическая замена запрещена."
-    elif (saved and spec["module"] and snapshot["driver"] not in (linux.STOCK, linux.MODULES[spec["module"]])
+    elif (saved and spec["module"] and (not stock or snapshot["driver"] not in (stock, notes.get(spec["module"])))
           and not (keep and keep == snapshot["driver"])):
         blocked = "Загружен другой драйвер. Автоматическая замена запрещена."
     elif not saved and snapshot["pack"] != "готов":
@@ -255,6 +258,19 @@ def plan(root, mode=""):
     elif mode:
         lines.extend(["", *warnings(spec, mode == "on", keep_dco=bool(keep),
                                     keep_core=services.get("vless", {}).get("retain_core", False))])
+    if mode == "on" and not saved:
+        import az_approval
+        missing = az_approval.missing(root)
+        lines.append("")
+        if missing is None:
+            lines.append("Не удалось проверить подтверждение по SSH. Проверьте az-hub --approval status.")
+        elif "components" in missing:
+            lines.extend(["🔐 Подтверждение компонентов по SSH выключено.",
+                          "Чтобы дополнительно проверять действия из Telegram, выполните по SSH",
+                          "az-hub --approval components:on",
+                          "Затем откройте план заново. Остальные настройки сохранятся."])
+        else:
+            lines.append("🔐 Для изменения компонентов из Telegram нужно разовое подтверждение по SSH.")
     stamp = digest([mode, spec, snapshot])
     addon = not (saved or mode or snapshot["busy"]) and snapshot.get("needs_udp21", False)
     return dict(text="\n".join(lines), mode=next_mode, digest=stamp, spec=spec, before=services, addon=addon, keep_dco=bool(keep))
@@ -462,9 +478,20 @@ def console(root, *, first=False, notice=""):
     options = [BUTTONS[m] if not first or m != "on" else "Посмотреть условия" for m in modes]
     if data["addon"]:
         options[0] = "Скачать пакет для UDP /21"
+    import az_approval
+    can_protect = ("on" in modes and "components" in (az_approval.missing(root) or []))
+    if can_protect:
+        options.append("Включить подтверждение компонентов по SSH")
     choice = ui.choose(TITLE, options, text, "Пропустить" if first else "Назад", default=0 if first else 1)
     if not choice or not modes:
         return
+    if can_protect and choice == len(options):
+        if not ui.approve(TITLE, ["При изменении компонентов через Telegram понадобится доступ к SSH.",
+                                  "Это касается и других компонентов. Настройки остальных категорий сохранятся.",
+                                  "Для локальной консоли подтверждение по SSH не требуется."]):
+            return
+        az_approval.configure(root, "add-components")
+        return console(root, first=first, notice="Подтверждение включено. Звонки пока не включались.")
     mode = modes[choice - 1]
     offer = preview(root, mode)
     if ui.approve(TITLE, offer["text"].splitlines()):
@@ -489,7 +516,9 @@ def offline_pack():
 def main(argv):
     root = Path("/")
     need(os.geteuid() == 0, "Нужен root.")
-    if argv == ["--boot-dco"]:
+    if argv == ["--wait-wg"]:
+        linux.wait_wg()
+    elif argv == ["--boot-dco"]:
         current = read(root, STATE)
         if not current and read(root, PENDING):
             return  # Activation already loaded and verified the driver before the restart.
@@ -504,6 +533,15 @@ def main(argv):
             if os.path.lexists(root / PENDING):
                 restore(root)
                 disarm(root)
+    elif len(argv) == 3 and argv[0] == "--prepare-kernel":
+        with locked(root):
+            need(not os.path.lexists(root / PENDING), RECOVER)
+            need(argv[1] in linux.kernels.EXTRA, "Нет проверенного комплекта для этого ядра.")
+            try:
+                linux.kernels.install(root, argv[1], Path(argv[2]))
+            except linux.PROBE_ERRORS:
+                raise Refused("Проверьте пакет calls-4, состав и контрольные суммы дополнения.") from None
+        print("Проверены модули для " + argv[1] + ". Работающие службы не переключались.")
     elif argv == ["--prepare"]:
         source = offline_pack()
         if source is not None:

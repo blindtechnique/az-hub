@@ -145,9 +145,10 @@ def prepare(dest: Path) -> Path:
 USER = "az-hub-bot"
 WORKERS = "reader limits profiles delivery archive components settings doctor updates admin geo".split()
 TRANSPORT = "az-hub-telegram.service"
-UNITS = ("az-hub-quic-repair.service", "az-hub-telegram.socket", TRANSPORT, *(f"az-hub-{w}{suffix}" for w in WORKERS
+UNITS = ("az-hub-quic-repair.service", "az-hub-nodes.service", "az-hub-telegram.socket", TRANSPORT,
+         "az-hub-outbound.socket", "az-hub-outbound@.service", *(f"az-hub-{w}{suffix}" for w in WORKERS
                                          for suffix in (".socket", "@.service")))
-SCRIPTS = ("az_audit.py", "az_approval.py", "restore_guide.py", "az_bot_presence.py",
+SCRIPTS = ("az_bot_outbound.py", "az_audit.py", "az_approval.py", "restore_guide.py", "az_bot_presence.py",
            "az_bot_clients.py", "az_bot_requests.py", "az_bot_support.py", "az_bot_decisions.py",
            "az_bot_files.py", "az_bot_hwid.py", "az_console_requests.py",
            *(f"az_bot_{w}.py" for w in WORKERS))
@@ -196,6 +197,11 @@ def verify_frontend(dest: Path, edits: Iterable[Edit], proc: Path = Path("/proc"
             raise ValueError(f"Запущенный Telegram-бот использует другую версию файла {name}")
     if main_pid() != pid:
         raise ValueError("Во время проверки Telegram-бот перезапустился")
+    if dest == Path("/opt/antizapret-awg") and os.path.lexists("/var/lib/az-hub/nodes.enabled"):
+        import az_nodes_monitor
+        az_nodes_monitor.verify(Path("/"))
+        if os.path.lexists("/var/lib/az-hub/nodes.json"):
+            az_nodes_monitor.migrate_catalog(Path("/"))
     parent = dest / "bot-envs"
     plan = _plans.pop(parent, None)
     if plan:
@@ -242,7 +248,12 @@ def frontend(dest: Path, edits: Iterable[Edit]) -> str:
 
 def matches(template: str, service: str) -> bool:
     if "LoadCredential=bot.env:" in template:
-        return matches_mounts(template, service)
+        # Permit upgrade from the exact 1.8 transport, never a partial policy.
+        old = template.replace('Requires=az-hub-outbound.socket\nAfter=az-hub-outbound.socket\n', "").replace(
+            'BindReadOnlyPaths=/run/az-hub-outbound/check.sock:/run/az-hub-verify.sock\n', "")
+        return matches_mounts(template, service) or matches_mounts(old, service)
+    if "Wants=az-hub-nodes.service\n" not in service:
+        template = template.replace("Wants=az-hub-nodes.service\nConditionPathExists=!/var/lib/az-hub/node-portal.json\n", "")
     if "UnsetEnvironment=AWG_BOT_TOKEN\n" in template and "UnsetEnvironment=" not in service:
         # Exact pre-transport unit only. Do not accept partially disabled protection.
         template = (template.replace("UnsetEnvironment=AWG_BOT_TOKEN\n", "")

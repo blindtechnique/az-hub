@@ -298,6 +298,10 @@ def status(tasks, base):
 def main(argv, root=Path("/")):
     cli = argparse.ArgumentParser(description="AZ Hub · консоль и расписания", allow_abbrev=False)
     options = cli.add_mutually_exclusive_group(required=True)
+    options.add_argument("--check-awg", metavar="ФАЙЛ", help="Проверить структуру клиентского .conf локально, доступен --json")
+    if argv[:1] == ["--check-awg"]:
+        import az_awg_import
+        raise SystemExit(az_awg_import.main(argv[1:]))
     options.add_argument("--uninstall", action="store_true", help="Удаление AZ Hub. Для просмотра добавьте --plan")
     if argv[:1] == ["--uninstall"]:
         here = Path(__file__).resolve().parent
@@ -311,6 +315,12 @@ def main(argv, root=Path("/")):
                          help="MTProxyL · состояние, подключение, Selfmask, откат или снятие потерянной привязки")
     options.add_argument("--approval", help="Подтверждения Telegram · on | off | status | номер запроса | "
                          "категория:on или :off (roles, restore, hub, base, components)")
+    options.add_argument("--nodes", nargs="?", const="menu", choices=("menu", "bot", "status"),
+                         help="Серверы и резервирование · меню, доступ из Telegram или сводка")
+    options.add_argument("--join", metavar="КОД", help="Подключить этот VPN к управляющему серверу")
+    options.add_argument("--accept", metavar="КОД", help="Сверить и добавить сервер по ответу на приглашение")
+    # Keep explicit single-pair recovery available even without a controller.
+    options.add_argument("--move-vps", nargs="?", const="", metavar="ID", help=argparse.SUPPRESS)
     options.add_argument("--audit", action="store_true", help="Журнал действий администраторов, UTC")
     cli.add_argument("--card", help="Для --audit · ID карточки")
     cli.add_argument("--export", help="Для --audit · CSV за 1, 7, 30 дней или за даты «ДД.ММ.ГГГГ ДД.ММ.ГГГГ» UTC")
@@ -324,10 +334,23 @@ def main(argv, root=Path("/")):
     options.add_argument("--schedule", nargs="*", metavar="ПАРАМЕТР",
                          help="status | vps daily/weekly/monthly/off | report daily/weekly/both/off")
     args = cli.parse_args(argv)
+    if args.check_awg is not None:
+        cli.error("Используйте --check-awg ФАЙЛ отдельной командой")
     if not args.audit and (args.card is not None or args.export is not None):
         cli.error("--card и --export доступны только с --audit")
     if args.card is not None and not re.fullmatch("[0-9a-f]{20}", args.card):
         cli.error("Укажите полный локальный ID карточки из az-hub --identities.")
+    if args.join is not None or args.accept is not None:
+        import az_nodes_join
+        return az_nodes_join.terminal(root, args.join, args.accept)
+    if args.nodes:
+        import az_nodes_console
+        az_nodes_console.main(root, args.nodes)
+        return
+    if args.move_vps is not None:
+        import az_move_console
+        az_move_console.menu(root, args.move_vps)
+        return
     if args.identities:
         import json
         import az_clients
@@ -358,7 +381,8 @@ def main(argv, root=Path("/")):
         for offset in range(0, az_audit.LIMIT, az_audit.PAGE):
             data = az_audit.page(root, offset, args.card or "")
             for row in data["rows"]:
-                print(" · ".join(str(item) for item in [row[0], row[1] or "CLI", *row[2:]] if item))
+                who = "Клиент" if row[1] is None else (row[1] or "CLI")
+                print(" · ".join(str(item) for item in [row[0], who, *row[2:]] if item))
             if not data["more"]:
                 break
         return
@@ -371,6 +395,9 @@ def main(argv, root=Path("/")):
     base = root / BASE.relative_to("/")
     tasks = Schedules(root / STATE.relative_to("/"))
     if args.menu:
+        if (root / "var/lib/az-hub/controller-only").exists():
+            import az_nodes_console
+            return az_nodes_console.main(root, "menu")
         from az_console import console
         return console(tasks, root)
     if len(args.schedule) == 2 and args.schedule[0] in ("vps", "report"):
@@ -386,7 +413,7 @@ def main(argv, root=Path("/")):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    if os.geteuid() and "--help" not in sys.argv:
+    if os.geteuid() and "--help" not in sys.argv and sys.argv[1:2] != ["--check-awg"]:
         sys.exit("Нужен root")
     try:
         if sys.argv[1:] == ["run-vps"]:

@@ -102,6 +102,16 @@ class Uninstall(unittest.TestCase):
             (self.root / (u.speed.UNIT + "@.service")).write_text(u.speed.OLD_WORKER if legacy else u.speed.WORKER)
             plan = self.common_plan()
             self.assertEqual(set(plan.files), {str(p) for p in self.root.rglob("*") if p.is_file()})
+        reader = self.root / "az-hub-reader@.service"
+        current = reader.read_bytes()
+        previous = b"".join(line for line in current.splitlines(True) if not line.startswith(b"RuntimeDirectory"))
+        self.assertNotEqual(current, previous)
+        reader.write_bytes(previous)
+        self.assertIn(str(reader), self.common_plan().files)
+        reader.write_bytes(current.replace(b"RuntimeDirectoryMode=0700\n", b""))
+        with self.assertRaisesRegex(ValueError, "az-hub-reader"):
+            self.common_plan()
+        reader.write_bytes(current)
         for name in ("awg-bot.service", "awg-expire.timer", "az-hub-reader@.service", "az-hub-reader.socket",
                      "az-hub-telegram.service", "az-hub-telegram.socket", "az-hub-access.quota.timer"):
             with self.subTest(name=name):

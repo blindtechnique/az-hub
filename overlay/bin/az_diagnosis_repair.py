@@ -213,8 +213,68 @@ def stable(root, item):
     return dict(state, sha256=digest)
 
 
+def completion(root, requested=None):
+    """Only acknowledge a proven outcome. Never retry a start or stop after a crash."""
+    from az_calls_assets import trusted_path
+    from az_diagnosis_operations import blocked
+    if blocked(root):
+        raise Refused("Сначала завершите другие операции в разделе «Операции и восстановление».")
+    try:
+        trusted_path(root / STORE, True)
+        records, stamps = [], []
+        for rel in (BACKUP, PENDING):
+            path = root / rel
+            trusted_path(path)
+            st = path.lstat()
+            if (path.resolve() != path.absolute() or st.st_size > 8192 or st.st_nlink != 1
+                    or st.st_mode & 0o077):
+                raise ValueError
+            records.append(json.loads(path.read_bytes()))
+            stamps.append((st.st_ino, st.st_mtime_ns))
+        before, pending = records
+        if not isinstance(before, dict) or not isinstance(pending, dict):
+            raise ValueError
+        instances = pending.pop("instances", None)
+        item = next(k for k, unit in UNITS.items() if unit == before.get("unit"))
+        members = [item, "xray_dns"] if item == "vless" else [item]
+        if (requested is not None and item != requested or before != pending
+                or set(before) != {"unit", "state", "substate", "enabled", "inactive", "digest", "timestamp"}
+                or before["state"] != "inactive" or before["substate"] != "dead" or before["enabled"] is not True
+                or before["inactive"] != [SERVICES[k] for k in members] or type(before["timestamp"]) is not int
+                or not re.fullmatch("[a-f0-9]{64}", before["digest"])):
+            raise ValueError
+        if instances is not None and (not isinstance(instances, dict) or set(instances) != set(members)
+                                      or not all(re.fullmatch("[0-9a-f]{32}", v) and v != "0"*32
+                                                 for v in instances.values())):
+            raise ValueError
+        states = {key: inspect(root, key) for key in members}
+        for key, state in states.items():
+            check_reload(state)
+            if (state.get("Job") or state.get("NeedDaemonReload") != "no"
+                    or state.get("UnitFileState") != ("static" if key == "xray_dns" else "enabled")
+                    or not stock_override(root, key, state)):
+                raise ValueError
+        if all(s.get("ActiveState") == "inactive" and s.get("SubState") == "dead"
+               and not s.get("InvocationID") and s.get("MainPID", "0") == "0" for s in states.values()):
+            outcome = "Подтверждён возврат к исходному состоянию. Служба остановлена."
+        elif instances and all(s.get("InvocationID") == instances[k] and healthy(root, k, s)
+                               for k, s in states.items()):
+            outcome = "Работает именно запущенный Доктором экземпляр. Проверка прошла."
+        else:
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, RecursionError, subprocess.SubprocessError):
+        raise Refused(RECOVER) from None
+    stamp = json.dumps(["complete", before, instances, stamps, states], sort_keys=True)
+    return dict(fix=item, finish=True, digest=hashlib.sha256(stamp.encode()).hexdigest(),
+                text=f"Завершить проверку · {TITLES[item]}\n{outcome}\n"
+                "После повторной сверки закроется только запись о незавершённой операции Доктора. "
+                "Исходная копия сохранится. Службы останутся в текущем состоянии.")
+
+
 def services(root):
     """Read-only server inventory. A failed check must not hide the other services."""
+    from az_diagnosis_operations import blocked
+    in_progress = blocked(root)
     pending = os.path.lexists(root / PENDING)
     reload_needed = False
     lines, options = [], []
@@ -249,12 +309,20 @@ def services(root):
             summary = "не удалось проверить состояние"
         lines.append(f"{title} · {summary}")
     if pending:
-        lines.append("\n" + RECOVER)
+        try:
+            proposal = completion(root)
+            lines.append("\nПроверьте итог прерванного запуска. Повторный запуск заблокирован.")
+            options.append(dict(fix=proposal["fix"], title=TITLES[proposal["fix"]], finish=True))
+        except Refused as exc:
+            lines.append("\n" + str(exc))
+    elif in_progress:
+        options.clear()
+        lines.append("\nСначала проверьте раздел «Операции и восстановление».")
     elif reload_needed:
         lines.append("\n" + RELOAD_HINT)
-    if options:
+    if options and not pending:
         lines.append("\nЗапуск общей службы затронет всех, кто ей пользуется.")
-    elif not pending and not reload_needed:
+    elif not pending and not reload_needed and not in_progress:
         lines.append("\nНет служб, которые можно безопасно запустить.")
     return dict(text="\n".join(lines), options=options)
 
@@ -262,6 +330,11 @@ def services(root):
 def preview(root, item):
     if not isinstance(item, str) or item not in UNITS:
         raise Refused(STALE)
+    if os.path.lexists(root / PENDING):
+        return completion(root, item)
+    from az_diagnosis_operations import blocked
+    if blocked(root):
+        raise Refused("Сначала проверьте «Операции и восстановление».")
     state = stable(root, item)
     unit = UNITS[item]
     stamp = json.dumps(["start", unit, state], sort_keys=True)
@@ -334,8 +407,16 @@ def apply(root, item, digest, authorize):
     from az_calls import write
     with locked(root):
         authorize()
-        if preview(root, item)["digest"] != digest:
+        proposal = preview(root, item)
+        if proposal["digest"] != digest:
             raise Refused(STALE)
+        if proposal.get("finish"):
+            authorize()
+            if completion(root, item)["digest"] != digest:
+                raise Refused(STALE)
+            authorize()
+            write(root, PENDING, None)
+            return dict(text="Проверка завершена. Рабочие службы, настройки и исходная копия сохранены.")
         unit = UNITS[item]
         members = [item, "xray_dns"] if item == "vless" else [item]
         before = dict(unit=unit, state="inactive", substate="dead", enabled=True,

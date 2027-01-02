@@ -10,6 +10,7 @@ import sys
 import zipfile
 
 import options
+import site_certificate
 import profiles as p
 
 ROOT = Path(__file__).resolve().parent
@@ -184,7 +185,7 @@ def install():
     except ValueError:
         domain = host
     https = None
-    if own or yes("Настроить HTTPS-подписку с автопродлением на сервере без nginx?", bool(domain) and not Path("/etc/nginx").exists()):
+    if own or yes("Настроить HTTPS-подписку на сервере без nginx?", bool(domain) and not Path("/etc/nginx").exists()):
         from urllib.parse import urlsplit
         existing = urlsplit(options.MANAGED.read_text().strip()) if options.MANAGED.is_file() else None
         name = ask("Домен подписки", existing.hostname if existing else domain).lower()
@@ -200,18 +201,19 @@ def install():
             p.require(shared in ("0", "1", "2"), "Выберите 0, 1 или 2")
             if shared != "0":
                 p.require(name != sni.lower().rstrip("."), "Домен подписки должен отличаться от SNI REALITY")
-                print("После выпуска сертификата включится XHTTP TLS. Для ACME оставьте TCP 80.")
+                print("После настройки HTTPS включится XHTTP TLS.")
         if own:
             cmd.extend(["--base", f"https://{name}:{tls}/az"])
         p.require(not {int(port), xhttp}.intersection({80, int(tls)}), "Для ACME, подписки и входов REALITY нужны разные TCP-порты")
-        https = ["bash", str(ROOT / "https.sh"), "--host", name, "--port", tls]
+        certificate = site_certificate.plan(name)
+        https = ["bash", str(ROOT / "https.sh"), "--host", name, "--port", tls, "--expected-cert", certificate.token]
         subprocess.run([*https, "--plan"], check=True, stdout=subprocess.DEVNULL)
         resume = options.MANAGED.is_file() and options.MANAGED.read_text().strip() == f"https://{name}:{tls}/az"
         p.require(resume or not Path("/etc/nginx").exists(), "Для существующего nginx используйте --vless-https --plan")
         for n in ([] if resume else ["80", tls]) + ([str(own)] if own and own != int(tls) else []):
             p.require(not subprocess.check_output(["ss", "-Hlnt", "sport = :" + n]).strip(), "Занят TCP " + n)
         print(f"Подписка https://{name}:{tls}/az/ требует публичной DNS-записи и TCP 80.")
-        print("Будут установлены nginx и Certbot. Подтверждение означает согласие с условиями Let's Encrypt.")
+        print(certificate.text)
     selective = choose_xray()
     if selective:
         cmd.append("--disconnect")
@@ -232,8 +234,7 @@ def install():
         if https:
             endpoint = "443" if shared == "2" else f"443 и {tls}" if shared == "1" else tls
             summary.extend([f"HTTPS · {name} · TCP {endpoint}",
-                            "Для сертификата нужны публичная DNS-запись и TCP 80.",
-                            "Установка nginx и Certbot означает согласие с условиями Let's Encrypt."])
+                            certificate.text])
         else:
             summary.append("HTTPS-подписка · не настраивается")
         labels = {"--fingerprint": "uTLS", "--happ-fingerprint": "uTLS Happ", "--sniffing": "Анализ",
@@ -258,7 +259,7 @@ def install():
     subprocess.run(cmd, check=True)
     report.mark("vless", "ok")
     if https and not own:
-        print("VLESS установлен. Если выпуск сертификата прервётся, повторите только", *https)
+        print("VLESS установлен. Если настройка HTTPS прервётся, повторите только", *https[:-2])
         print("Для отдельной настройки бота, статистики и Доктора используйте bash install.sh --vless-tools.")
         report.mark("https")
         subprocess.run(https, check=True)
@@ -270,8 +271,11 @@ def install():
             subprocess.run(["az-vless", "settings", "--shared-443", "only", "--yes"], check=True)
         report.mark("share", "ok")
     if os.environ.get("AZ_VLESS_TOOLS_INSTALLED") != "1":
-        print("VLESS установлен. Теперь можно добавить общую статистику, Доктор и Telegram-бота.")
-        print("Этот шаг можно повторить отдельно через bash install.sh --vless-tools.")
+        if os.environ.get("AZ_HUB_NODE_INSTALL") == "1":
+            print("VLESS установлен. Для подключения к управляющему серверу нужны статистика и Доктор.")
+        else:
+            print("VLESS установлен. Теперь можно добавить общую статистику, Доктор и Telegram-бота.")
+            print("Этот шаг можно повторить отдельно через bash install.sh --vless-tools.")
         report.mark("tools")
         subprocess.run([sys.executable, str(ROOT / "management.py")], check=True)
         report.mark("tools", "ok")
@@ -287,7 +291,10 @@ def install():
         result = subprocess.run([sys.executable, "-IB", str(ROOT.parent / "overlay/bin/az_calls.py"), "--first"])
         if result.returncode:
             print("Звонки WhatsApp не настроены. Проверьте раздел «Компоненты».")
-    print("Готово. Создайте клиента в боте или командой az-vless add ИМЯ.")
+    if os.environ.get("AZ_HUB_NODE_INSTALL") == "1":
+        print("Для подключения выполните команду приглашения из раздела «Серверы» управляющего бота.")
+    else:
+        print("Готово. Создайте клиента в боте или командой az-vless add ИМЯ.")
 
 
 def configure():

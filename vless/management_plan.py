@@ -75,7 +75,10 @@ def settings(c: Config, a: Namespace, binary: Path,
     report = options.summary(target)
     if a.certificate:
         p.require(c == target and not a.rotate_keys, "Проверяйте HTTPS отдельно")
-        report["certificate"] = options.certificate(c)
+        notes: list[str] = []
+        report["certificate"] = options.certificate(c, notes=notes)
+        if notes:
+            report.setdefault("notes", []).extend(notes)
     elif target != c or a.rotate_keys:
         if (target["port"] or target.get("xhttp_port")) and (target["sni"] != c["sni"] or not (c["port"] or c.get("xhttp_port"))):
             report["target_check"] = options.check_sni(target["sni"], target.get("old_sni", []))

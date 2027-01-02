@@ -31,6 +31,16 @@ class ServiceCode(unittest.TestCase):
             self.assertNotIn(path, {"/", "/opt", CODE, "/var/lib/az-hub"})
             self.assertFalse(path.startswith(CODE + "/"), path)
 
+    def test_reader_metrics_are_volatile_and_do_not_grant_state_or_code_writes(self):
+        unit = Path(__file__).resolve().parents[1] / "overlay/systemd/az-hub-reader@.service"
+        lines = unit.read_text().splitlines()
+        self.assertIn("RuntimeDirectoryMode=0700", lines)
+        self.assertIn("RuntimeDirectoryPreserve=yes", lines)
+        self.assertEqual([s for s in lines if s.startswith("RuntimeDirectory=")], ["RuntimeDirectory=az-hub/metrics"])
+        self.assertFalse(any(s.startswith(("ReadWritePaths=", "BindPaths=", "StateDirectory=")) for s in lines))
+        self.assertIn("ProtectSystem=strict", lines)
+        self.assertIn("CapabilityBoundingSet=", lines)
+
     def test_installed_code_and_units(self):
         self.assertEqual(jobs.code_paths(), "ReadOnlyPaths=" + CODE)
         for path in services():

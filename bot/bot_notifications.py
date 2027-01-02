@@ -118,6 +118,8 @@ async def menu(c, data, *, owner, private_admin, show, show_card, state, input_s
             data = "notify:server"
         if len(parts) == 4 and parts[1] == "set":
             kind, value = parts[2:]
+            if kind == "load" and uid != owner:
+                return
             if value not in ("0","1") or kind not in (CATEGORIES if mine else PERSONAL):
                 return
             settings = await asyncio.to_thread(options, uid, kind, value=="1")
@@ -129,7 +131,7 @@ async def menu(c, data, *, owner, private_admin, show, show_card, state, input_s
         if not private_admin(c):
             return
         if data == "notify:server":
-            rows = [button(k, settings) for k in SERVER]
+            rows = [button(k, settings) for k in SERVER if k != "load" or uid == owner]
             enabled = ((await bot_updates.remote_call(uid, "alerts"))["enabled"]
                        if registry_reader.isolated() else bot_updates.alerts(uid).get("enabled", True))
             rows.append([(("🔔 " if enabled else "🔕 ")+"Релизы main", f"notify:release:{int(not enabled)}")])
@@ -196,6 +198,8 @@ def claim(uid, owner, kind, key, stamp, queued, minimum=None):
     ids = bot_updates.configured_ids()
     if not ids or uid not in ids or (kind not in PERSONAL and (ids[0] != owner or uid not in bot_updates.managers(owner, ids))):
         return False
+    if kind == "load" and uid != owner:
+        return False
     return sources.claim_event(bot_schedule.tasks, uid, kind, key, stamp, queued, minimum)
 
 
@@ -208,13 +212,7 @@ async def deliver(bot, admins, owner, uid, kind, key, stamp, body, *, queued=Fal
 
 
 async def send_notice(bot, uid, owner, kind, key, body):
-    rows = []
-    if kind == "doctor":
-        rows = [[("🩺 Открыть диагностику", "doctor:run")]]
-    elif kind == "geo":
-        rows = [[("🌍 Геолокация", "geo:status")]]
-    elif key or kind in ("created", "deleted"):
-        rows = [[("👤 Открыть карточку", "notify:card:"+key if key else "notify:missing")]]
+    rows = message_format.notice_rows(kind, key)
     try:
         text = message_format.headings(f"🖥 AZ Hub · {socket.gethostname()[:64]}\n\n{body}")
         sent = await bot.send_message(uid, text, reply_markup=kb(rows) if rows else None, parse_mode="HTML")

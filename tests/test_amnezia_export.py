@@ -20,10 +20,11 @@ import manage as m
 from test_vless import fixture
 
 
-def fetch(data, token, method="GET"):
+def fetch(data, token, method="GET", *, agent=""):
     a, b = socket.socketpair()
     with a, b:
-        b.sendall(f"{method} /{token} HTTP/1.0\r\n\r\n".encode())
+        extra = f"User-Agent: {agent}\r\n" if agent else ""
+        b.sendall(f"{method} /{token} HTTP/1.0\r\n{extra}\r\n".encode())
         feed.Feed(a, ("127.0.0.1", 0), data)
         a.shutdown(socket.SHUT_WR)
         with b.makefile("rb") as response:

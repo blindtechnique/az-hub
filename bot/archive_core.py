@@ -14,6 +14,23 @@ import tempfile
 MAX_ARCHIVE = 2 * 1024**3
 MAX_HEADER = 65536
 MAGIC = b"AWG-ENC-1\n"
+ARCHIVE_PART = 18 * 1024 * 1024
+JOB_FAILED = "⚠️ Задание не завершено. Проверьте сервер и повторите вручную."
+NO_PASSWORD = "🔐 Отправка пропущена. Сохраните личный пароль в разделе «Бэкап». Расписание сохранено."
+
+
+def archive_caption(label, name, index, count, digest):
+    caption = label + " · " + name
+    if count > 1:
+        caption += f" · часть {index} из {count}\nСоберите все части по порядку перед восстановлением."
+    caption += "\n🔐 Архив зашифрован. Храните пароль отдельно от копии."
+    return caption + "\nSHA256 всего архива\n<code>" + digest + "</code>"
+
+
+def guide_caption(name):
+    if name == "restore.txt":
+        return "Сохраните restore.txt вместе с обоими архивами. Мастер сам проверит их при переносе."
+    return "Инструкция для ручного восстановления."
 
 
 def sealed(path):

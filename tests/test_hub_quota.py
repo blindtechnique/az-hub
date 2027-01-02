@@ -417,6 +417,7 @@ class Budget(unittest.TestCase):
 
     def test_snapshot_timeout_and_lock_errors_do_not_start_poll(self):
         with patch.object(sys, "argv", ["stats", "quota-poll"]), patch.object(stats, "poll") as poll, \
+                patch.object(stats, "AWG_LOCK", str(self.root / "writer.lock")), \
                 patch.object(stats, "state_lock", side_effect=stats.BusyError), \
                 patch.object(stats.time, "monotonic", side_effect=[10, 10.01, 13]), \
                 patch.object(stats.time, "sleep") as sleep:
@@ -428,6 +429,39 @@ class Budget(unittest.TestCase):
             with self.assertRaises(OSError):
                 stats.snapshot_lock(3)
             lock.assert_called_once()
+
+    def test_move_serializes_both_timers_without_holding_the_xray_lock(self):
+        wait = threading.Event()
+        sleep = time.sleep
+
+        def delayed(seconds):
+            wait.set()
+            sleep(seconds)
+
+        for cmd in ("poll", "quota-poll"):
+            with (self.subTest(cmd=cmd), patch.object(sys, "argv", ["stats", cmd]),
+                  patch.object(stats, "AWG_LOCK", str(self.root / "writer.lock")),
+                  patch.object(stats, "VLESS", str(self.root / "no-xray")),
+                  patch.object(stats, "poll", return_value=[]) as poll,
+                  patch.object(stats.time, "sleep", delayed), ThreadPoolExecutor(1) as pool):
+                wait.clear()
+                with stats.poll_window(transfer=True):
+                    job = pool.submit(stats.main)
+                    self.assertTrue(wait.wait(2))
+                    poll.assert_not_called()
+                    with stats.snapshot_lock(0):
+                        pass
+                job.result(timeout=5)
+                poll.assert_called_once()
+
+    def test_move_does_not_enter_during_a_stalled_poll(self):
+        with patch.object(stats, "AWG_LOCK", str(self.root / "writer.lock")), stats.poll_window(), \
+                patch.object(stats.time, "monotonic", side_effect=[10, 14]):
+            with self.assertRaises(stats.BusyError), stats.poll_window(transfer=True):
+                self.fail("overlapping snapshot")
+        # A timed out acquisition must not leak the lock.
+        with stats.poll_window(transfer=True):
+            pass
 
     def test_failed_snapshot_does_not_spend_confirmation(self):
         self.apply("budget", "1")

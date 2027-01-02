@@ -116,6 +116,7 @@ dp = Dispatcher(storage=DialogStorage())
 
 
 class Flow(StatesGroup):
+    node_name = State()
     style_input = State()
     component_input = State()
     hub_input = State()
@@ -336,6 +337,9 @@ def standalone_vless():
 def menu_header() -> str:
     if registry_reader.isolated():
         features = registry_reader.features()
+        if features.get("controller"):
+            return ("🖥 <b>AZ Hub · Управление серверами</b>" if features.get("server_access", True)
+                    else "🖥 <b>AZ Hub</b>\nПока нет доступных серверов. Обратитесь к владельцу.")
         address = endpoint_header(features.get("awg2"), bool(features.get("third_version")))
     else:
         address = endpoint_header(*layers_available()) if has_awg_layer() else ""
@@ -357,11 +361,21 @@ def component_inventory():
 
 
 def has_client_menu():
+    if registry_reader.isolated() and registry_reader.features().get("controller"):
+        return False
     return not standalone_vless() or has_registry()
 
 
 def main_menu(uid=None) -> InlineKeyboardMarkup:
     rows = []
+    if registry_reader.isolated() and registry_reader.features().get("controller"):
+        if registry_reader.features().get("server_access", True):
+            rows.append([("🖥 Серверы", "nodes:list")])
+        if manager(OWNER if uid is None else uid):
+            rows.append([("👤 Администраторы и права", "admins:list")])
+            rows.append([("📋 Журнал действий", "admins:history:0")])
+        rows.append([(quick_keyboard.SHOW, quick_keyboard.ADMIN_SHOW)])
+        return kb(rows)
     if has_client_menu():
         rows.append([(quick_keyboard.CLIENTS, "clients:menu")])
         if registry_reader.isolated():
@@ -545,7 +559,13 @@ async def cmd_start(m: Message, state: FSMContext, shortcuts=None, command=None)
         return await shortcuts.request(uid)
     await reset_navigation(uid, state)
     try:
-        if text == quick_keyboard.CLIENTS and has_client_menu():
+        if registry_reader.isolated() and registry_reader.features().get("controller"):
+            title, markup = menu_header(), main_menu(uid)
+        elif text == "/start move_vps" and client_workflow.move_owner(m, OWNER, private_admin):
+            title, markup = await client_workflow.move_preview(uid)
+            if not client_workflow.move_owner(m, OWNER, private_admin):
+                return
+        elif text == quick_keyboard.CLIENTS and has_client_menu():
             if has_registry():
                 title, markup = hub_list(await menu_list("list"))
             else:
@@ -569,6 +589,16 @@ async def cmd_start(m: Message, state: FSMContext, shortcuts=None, command=None)
 
 # ── ввод имени клиента ───────────────────────────────────────────────────────
 
+@dp.message(Flow.node_name, F.text)
+async def on_node_name(m: Message, state: FSMContext):
+    if not private_admin(m) or not registry_reader.isolated() or m.from_user.id != OWNER:
+        return
+    if (getattr(m, "forward_origin", None) or getattr(m, "via_bot", None)
+            or getattr(m, "business_connection_id", None) or m.from_user.is_bot):
+        return
+    await bot_info.node_name(m, state, Flow.node_name)
+
+
 @dp.message(Flow.archive_password, F.text)
 async def archive_password(m: Message, state: FSMContext):
     if registry_reader.isolated() and private_admin(m):
@@ -589,7 +619,8 @@ async def style_input(m: Message, state: FSMContext):
 @dp.message(Flow.component_input, F.text)
 async def component_input(m: Message, state: FSMContext):
     if private_admin(m) and manager(m.from_user.id):
-        return await bot_components.typed_input(m, state, call=component_call)
+        return await bot_components.typed_input(m, state, call=component_call,
+                                                entry_owner=registry_reader.isolated() and m.from_user.id == OWNER)
 
 
 @dp.message(Flow.name, F.text)
@@ -693,7 +724,7 @@ def settings_panel(hub, state, pending=None):
 async def doctor_input(m: Message, state: FSMContext):
     if private_admin(m) and registry_reader.isolated():
         async with bot_jobs.activity(bot, m.chat.id):
-            return await doctor_guided.address(m, state, private_admin=private_admin)
+            return await doctor_guided.address(m, state, private_admin=private_admin, manager=manager)
 
 
 @dp.message(Flow.vless_probe, F.text)
@@ -1098,7 +1129,7 @@ async def hub_menu(c, state, action):
         hub_card=hub_card, menu_list=menu_list, card_presence=card_presence, profile_info=profile_info,
         vl_menu=vl_menu, private_admin=private_admin, manager=manager, mt_card_available=mt_card_available,
         page_enabled=page_enabled, creation_flow=creation_flow, sharing_panel=sharing_panel,
-        admin_panel=admin_panel, input_state=Flow.hub_input,
+        admin_panel=admin_panel, input_state=Flow.hub_input, owner=OWNER,
     )
     return await menu.handle(c, state, action)
 
@@ -1169,6 +1200,10 @@ async def on_cb(c: CallbackQuery, state: FSMContext, shortcuts=None):
 
 async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
     """Route only callbacks validated by on_cb. Workers also recheck permissions."""
+    if (registry_reader.isolated() and registry_reader.features().get("controller")
+            and not d.startswith(("nodes:", "admins:"))):
+        await state.clear()
+        return await show(c, menu_header(), main_menu(c.message.chat.id))
     if registry_reader.isolated() and d.startswith(("cldel:", "clconfirm:", "vl:delete:", "vl:confirm:delete-")):
         return await profile_actions.isolated_delete(
             c, state, d, show=show, hub_call=hub_call, private_admin=private_admin,
@@ -1189,6 +1224,11 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
                                       is_admin=is_admin if d == "azcfg:doall" else manager,
                                       owner=OWNER, standalone=standalone_vless())
 
+    if d.startswith("nodes:"):
+        if private_admin(c) and registry_reader.isolated():
+            await state.clear()
+            return await bot_info.nodes(c, d, show=show, state=state, prompt=Flow.node_name)
+        return
     if d in ("menu:reports", "menu:settings", "menu:service"):
         if not private_admin(c):
             return
@@ -1235,6 +1275,11 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
     if d.startswith("component:"):
         if not private_admin(c):
             return
+        if d == "component:ingress" or d.startswith("component:ingress:"):
+            if not registry_reader.isolated() or c.from_user.id != OWNER:
+                return
+            return await bot_components.ingress(c, state, d, call=component_call, show=show,
+                                                input_state=Flow.component_input)
         if d == "component:whatsapp" or d.startswith("component:whatsapp:"):
             if not registry_reader.isolated() or not manager(c.from_user.id):
                 return
@@ -1258,6 +1303,7 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
                                          bundle=component_bundle(), show=show, home_menu=appearance_panel().home_menu,
                                          portal_settings=registry_reader.isolated() and c.from_user.id == OWNER,
                                          calls_available=registry_reader.isolated(),
+                                         entry_available=registry_reader.isolated() and c.from_user.id == OWNER,
                                          available=bundle_available())
 
     if d.startswith(("rq:", "give:")) and registry_reader.isolated():
@@ -1361,6 +1407,9 @@ archives = ArchiveHandler(bot=bot, run=run, show=show, component_bundle=componen
 
 
 def install_handlers():
+    if os.environ.get("AZ_HUB_TELEGRAM_TRANSPORT") == "unix":
+        from telegram_transport import event_context
+        dp.update.outer_middleware(event_context)
     dp.message.filter(private_admin)
     dp.callback_query.filter(private_admin)
     shortcuts = quick_keyboard.Keyboard(bot, dp.fsm.storage, is_admin, has_client_menu)
@@ -1407,6 +1456,14 @@ async def main():
     else:
         await bot.set_my_commands([BotCommand(command="start", description="Меню"), quick_keyboard.command()])
     print(f"AntiZapret-AWG bot up. Administrators: {len(ADMINS)}", flush=True)
+    if registry_reader.isolated() and os.environ.get("AZ_HUB_CONTROLLER_ONLY") == "1":
+        # The controller has its own persistent node monitor. It must not
+        # schedule VPN backups, run local VPN checks or notify about a missing base.
+        try:
+            await dp.start_polling(bot)
+        finally:
+            await bot_jobs.stop_cards()
+        return
     # в фоне: ретраи ожидания сети не должны задерживать старт polling
     monitor = asyncio.create_task(bot_notifications.doctor_loop(OWNER, ADMINS))
     if registry_reader.isolated():

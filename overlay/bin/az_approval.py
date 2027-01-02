@@ -81,6 +81,10 @@ def configure(root: Path, action: str, *, initial: bool = False) -> str:
         name, _, setting = action.partition(":")
         if initial and action == "legacy":
             selected = LEGACY.copy()
+        elif action == "add-components":
+            if "components" in selected:
+                return previous
+            selected.add("components")
         elif action == "add-core":
             # A console opt-in must not undo existing or concurrent protections.
             if LEGACY <= selected:
@@ -143,6 +147,8 @@ def summary(actor: int, record: dict, scope: str) -> str:
         text = f'Доктор · исправление\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
     elif scope == "components" and request.get("action") == "whatsapp":
         text = f'Звонки WhatsApp\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
+    elif scope == "components" and request.get("action") == "ingress":
+        text = f'Ретранслятор и антисканер\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
     elif scope == "components" and request.get("action") == "mt_selfmask":
         text = f'MTProxyL · Selfmask\n{saved["text"]}\nПлан SHA-256 {saved["digest"]}'
     elif scope == "components" and request.get("action") == "adopt_mtproxyl":

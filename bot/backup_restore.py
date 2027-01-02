@@ -28,7 +28,7 @@ from archive_core import LABEL, RecoveryNotice, archive_type
 
 BACKUP_SH = os.environ.get("AWG_BACKUP_SH", "/usr/local/bin/awg-backup")
 HUB_ARCHIVES = Path("/var/backups/az-hub")
-ARCHIVE_PART = 18 * 1024 * 1024  # Each part must also fit Telegram getFile.
+ARCHIVE_PART = core.ARCHIVE_PART  # Each part must also fit Telegram getFile.
 RESTORE_ERRORS = (OSError, ValueError, EOFError, zlib.error, tarfile.TarError, TelegramAPIError, asyncio.TimeoutError, subprocess.TimeoutExpired)
 _outgoing = ContextVar("outgoing", default=None)
 RESTORE_BACK = "archive:restore"
@@ -100,11 +100,7 @@ class BackupRestore:
                     await asyncio.to_thread(write_backup_part, source, part, min(ARCHIVE_PART, size - source.tell()))
                 if not await self.allowed(c, permitted):
                     raise PermissionError("Administrator access revoked")
-                caption = label + " · " + path.name
-                if count > 1:
-                    caption += f" · часть {i+1} из {count}\nСоберите все части по порядку перед восстановлением."
-                caption += "\n🔐 Архив зашифрован. Храните пароль отдельно от копии."
-                caption += "\nSHA256 всего архива\n<code>" + digest + "</code>"
+                caption = core.archive_caption(label, path.name, i+1, count, digest)
                 await self.bot.send_document(c if permitted else c.from_user.id, FSInputFile(part, filename=part.name),
                                         caption=caption, parse_mode="HTML", request_timeout=300)
                 if count > 1:
@@ -136,8 +132,7 @@ class BackupRestore:
             if not await self.allowed(c, permitted):
                 raise PermissionError
             await self.bot.send_document(c if permitted else c.from_user.id, FSInputFile(path, filename=path.name),
-                                    caption=("Сохраните restore.txt вместе с обоими архивами. Мастер сам проверит их при переносе."
-                                             if path.name == "restore.txt" else "Инструкция для ручного восстановления."))
+                                    caption=core.guide_caption(path.name))
 
     async def make_archive(self, kind):
         cmd = core.backup_command(self.bundle_cmd, kind, _outgoing.get())

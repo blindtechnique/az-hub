@@ -189,6 +189,10 @@ def catalog(root: Path, group: Payload, card: Payload, issues: Any, handle: str,
                     else:
                         digest, raw, _ = share.source(root, row, fmt, mode, pages)
                         require(digest == choice["digest"])
+                        if fmt == "ovpn":
+                            raw = share.with_reserve(raw, group, row["ref"], root=root)
+                        elif fmt in share.WG_FORMATS:
+                            raw = share.az_entrypoints.wireguard(root, raw)
                         if alternate:
                             raw = share.variant(raw, *alternate)
                     require(0 < len(raw) <= MAX_FILE)

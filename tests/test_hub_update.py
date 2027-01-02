@@ -23,6 +23,7 @@ import bot_updates as ui
 import hub_update as hub
 import update_install as tx
 import update_recovery as recovery
+import update_preflight as dns2
 import page_setup as page
 import manage
 
@@ -99,6 +100,7 @@ paths = management.az_paths
 helpers = set(paths.REGISTRY_MODULES + paths.STATS_MODULES + paths.DOCTOR_MODULES)
 helpers.update(paths.MTPROXYL_MODULES)
 helpers.update(paths.CALL_MODULES)
+helpers.update(paths.MOVE_MODULES)
 assert helpers <= set(management.SCRIPTS)
 page_setup.APP = Path.cwd() / "isolated-page"
 page_setup.TOOLS = Path.cwd() / "isolated-tools"
@@ -442,6 +444,16 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
             tx.verify_plan(plan)
         self.assertEqual(self.branch.read_text(), "alpha")
 
+    def test_separated_state_never_allows_legacy_channel_or_marker_removal(self):
+        marker = self.dest / ".state-v1"
+        marker.write_text("test state")
+        for tag in ("v1.5.1", "v1.5.0"):
+            reason = hub.switch_blocker(self.dest, tag)
+            self.assertIn("снимок ВМ", reason)
+            self.assertIn("Не удаляйте .state-v1", reason)
+        self.assertFalse(hub.switch_blocker(self.dest, "v1.8.0"))
+        self.assertEqual(marker.read_text(), "test state")
+
     def test_switch_does_not_drop_matrix_on_legacy_layout(self):
         registry = self.dest / "client-registry.json"
         registry.write_text('{"groups":{"c":{"connections":{"wg":{"vpn":false}}}}}')
@@ -717,6 +729,96 @@ assert sys.modules["az_paths"] is old and old.PROGRAM == "old"
         self.assertEqual(worker.call_count, 6)
         self.assertTrue(all(call.args == ("/usr/local/bin/az-vless", "doctor")
                             for call in worker.call_args_list))
+
+    def test_dns2_rechecks_installed_doctor_and_never_ignores_other_failures(self):
+        def error(text, status=1):
+            return subprocess.CalledProcessError(status, ["az-vless", "doctor"], stderr=text)
+        worker = Mock()
+        for failure in (error("nginx"), error(dns2.REASON + "\nnginx"), error(dns2.REASON, 2),
+                        subprocess.TimeoutExpired("doctor", 120)):
+            with self.assertRaises(type(failure)):
+                dns2.preflight(Mock(side_effect=failure), worker, self.root)
+        dns2.preflight(Mock(return_value=None), worker, self.root)
+        worker.assert_not_called()
+        doctor = Mock(side_effect=[error((dns2.REASON + "\n").encode()), error("nginx")])
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            dns2.preflight(doctor, worker, self.root)
+        self.assertEqual(caught.exception.stderr, "nginx")
+        self.assertEqual(doctor.call_count, 2)
+        worker.assert_called_once()
+        self.assertEqual(worker.call_args.args[-1], self.root)
+
+    def test_dns2_legacy_adapter_is_one_shot_and_only_for_pinned_workers(self):
+        source = b"installed installer"
+        with patch.object(dns2, "OLD_INSTALLER", recovery.digest(source)):
+            for name in ("update_install", "__main__"):
+                check = Mock()
+                loader = Mock()
+                worker = SimpleNamespace(lock_fd=None, __file__="bot/update_install.py",
+                                         __loader__=loader, check_vless=check, command=Mock(), hub=hub)
+                with patch.dict(sys.modules, {name: worker}):
+                    dns2.attach_180()
+                    self.assertIs(worker.check_vless, check)
+                    worker.lock_fd = 7
+                    loader.get_data.return_value = b"unknown"
+                    dns2.attach_180()
+                    self.assertIs(worker.check_vless, check)
+                    loader.get_data.return_value = source
+                    dns2.attach_180()
+                    check.assert_not_called()
+                    self.assertIsNot(worker.check_vless, check)
+                    worker.check_vless()
+                    check.assert_called_once()
+                    self.assertIs(worker.check_vless, check)
+                    worker.command.assert_not_called()
+
+    def test_dns2_pins_both_detectors_and_refuses_drift_or_pending(self):
+        old = hub.CURRENT.resolve(strict=True)
+        target = old / "upstream.py"
+        target.write_bytes(b"old")
+        target.chmod(0o644)
+        journal = self.root / "journal"
+        pending = self.root / "pending"
+        with (patch.multiple(dns2, CURRENT=hub.CURRENT, JOURNAL=journal, PENDING=pending,
+                             OLD_DETECTOR=recovery.digest(b"old")),
+              patch.object(dns2, "OWNER", target.stat().st_uid)):
+            journal.write_text('{"step":"backup"}')
+            with self.assertRaises(ValueError):
+                dns2.validate(old)
+            journal.write_text('{"step":"vless","has_vless":true}')
+            fixed = (manage.SRC / "upstream.py").read_bytes()
+            self.assertEqual(dns2.validate(old), (target, fixed))
+            pending.touch()
+            with self.assertRaises(ValueError):
+                dns2.validate(old)
+            pending.unlink()
+            target.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                dns2.validate(old)
+            self.assertEqual(target.read_bytes(), b"changed")
+
+    def test_dns2_closed_core_requires_failed_sync_and_intact_configuration(self):
+        runtime = Mock(CORE="xray", TIMER="timer")
+        runtime.live.side_effect = lambda name: name == runtime.TIMER
+        runtime.system.return_value = "success"
+        with self.assertRaises(ValueError):
+            dns2.reconcile_closed(runtime)
+        runtime.system.side_effect = lambda *a: "exit-code" if "Result" in a else "1"
+        runtime.net.discover.side_effect = lambda c, report: report.update(warp=None)
+        runtime.net.healthy.return_value = True
+        config = self.root / "server.json"
+        config.write_bytes(b"live")
+        runtime.build.return_value = {config: b"other"}
+        with self.assertRaises(ValueError):
+            dns2.reconcile_closed(runtime)
+        runtime.sync.assert_not_called()
+        runtime.build.return_value = {config: b"live"}
+        dns2.reconcile_closed(runtime)
+        runtime.sync.assert_called_once_with()
+        runtime.live.side_effect = None
+        runtime.live.return_value = True
+        dns2.reconcile_closed(runtime)
+        runtime.sync.assert_called_once_with()
 
     def test_vless_shared_nginx_rollback_before_old_renderer(self):
         old = hub.CURRENT.resolve()

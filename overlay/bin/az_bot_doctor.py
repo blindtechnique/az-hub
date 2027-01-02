@@ -14,6 +14,8 @@ from az_bot_limits import grant
 from az_bot_reader import Payload, features, serve_request, unique_fields
 
 MAX_REQUEST = 1024
+MAX_COMPARE = 3328
+MANAGER_REPORTS = ("ip_change", "doctor_operations", "doctor_compare", "doctor_snapshot", "doctor_reserve")
 DOCTOR = "/usr/local/bin/awg-doctor"
 SELFTEST = "/opt/antizapret-awg/awg-selftest.py"
 DOMAIN = re.compile(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}")
@@ -39,19 +41,23 @@ def decode(raw: bytes) -> tuple[int, str, str]:
 
 
 def respond(root: Path, raw: bytes) -> Payload:
-    if not 0 < len(raw) <= MAX_REQUEST:
+    if not 0 < len(raw) <= MAX_COMPARE:
         raise ValueError
     data = json.loads(raw.decode(), object_pairs_hook=unique_fields)
-    if isinstance(data, dict) and data.get("op") in ("diagnose", "doctor_profiles", "doctor_services", "ip_change"):
+    if len(raw) > MAX_REQUEST and (not isinstance(data, dict) or data.get("op") != "doctor_compare"):
+        raise ValueError
+    if isinstance(data, dict) and data.get("op") in (
+            "diagnose", "doctor_profiles", "doctor_services", "doctor_reboot", "doctor_calls", "doctor_load",
+            "doctor_network", *MANAGER_REPORTS):
         import az_diagnosis
         from az_bot_components import manager
         uid = data.pop("actor", None)
         if type(uid) is not int or not 0 < uid < 2**52:
             raise ValueError
-        authorize = manager if data["op"] == "ip_change" else grant
+        authorize = manager if data["op"] in MANAGER_REPORTS else grant
         initial = authorize(root, uid)
         try:
-            report: Payload = az_diagnosis.read(root, data)
+            report: Payload = az_diagnosis.read(root, data, actor=uid)
         except az_diagnosis.Refused as exc:
             report = dict(error="validation", message=str(exc))
         if authorize(root, uid) != initial:
@@ -115,4 +121,4 @@ def respond(root: Path, raw: bytes) -> Payload:
 
 if __name__ == "__main__":
     with socket.socket(fileno=0) as accepted:
-        serve_request(accepted, pwd.getpwnam("az-hub-bot").pw_uid, Path("/"), respond, MAX_REQUEST)
+        serve_request(accepted, pwd.getpwnam("az-hub-bot").pw_uid, Path("/"), respond, MAX_COMPARE)

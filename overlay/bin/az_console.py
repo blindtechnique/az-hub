@@ -815,6 +815,9 @@ def maintenance(tasks, base, root):
     while True:
         rows = ["Информация о сервере", "Обновление и канал", "Создать резервные копии",
                 "Расписание копий на VPS", "Восстановить из архива", "Удалить AZ Hub"]
+        if any((root / "var/lib/az-hub" / file).is_file() for file in (
+                "nodes.json", "node-control/nodes.json", "nodes.enabled", "managed-by.json")):
+            rows.append("Серверы и резервирование")
         pos = choose("Обслуживание", rows, exit_text="Главное меню", default=pos, colors={6: "31"})
         if not pos:
             return False
@@ -834,6 +837,9 @@ def maintenance(tasks, base, root):
             schedule_menu(tasks, base, "vps", root)
         elif pos == 6 and uninstall_menu(base):
             return True
+        elif pos == 7:
+            import az_nodes_console
+            az_nodes_console.main(root, "menu")
 
 
 @menu_screen()

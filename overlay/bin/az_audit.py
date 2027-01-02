@@ -14,7 +14,17 @@ import time
 
 LIMIT = 2000
 PAGE = 7
+GUIDE = {"guide-save": "Помощник · выбор сохранён", "guide-forget": "Помощник · выбор сброшен",
+         "guide-open": "Помощник · запрошена ссылка", "guide-issue": "Помощник · выбрана проблема",
+         "guide-support": "Помощник · открыт ввод вопроса"}
 LABELS = {
+    **GUIDE,
+    "card-move": "Перенос карточки на VPS", "card-return": "Возврат карточки с VPS",
+    "card-reserve": "Подготовка OpenVPN на принимающем VPS",
+    "card-standby": "Проверка резервного VPS для карточки",
+    "card-protect": "Аварийная копия карточки",
+    "card-recover": "Восстановление после потери VPS",
+    "nodes-config": "Настройки управления VPS",
     "tg-intake-on": "Приём заявок на первый доступ", "tg-intake-off": "Закрытие приёма заявок на первый доступ",
     "rq-apply": "Выполнение заявки клиента", "rq-decline": "Отклонение заявки клиента",
     "rq-done": "Сверка заявки · выполнена", "rq-skip": "Сверка заявки · не выполнена",
@@ -53,6 +63,7 @@ LABELS = {
     "components": "Компоненты", "home": "Публичная главная", "update-plans": "Запуск обновления", "base-plans": "Обновление AntiZapret",
     "adopt_mtproxyl": "Подключение MTProxyL",
     "whatsapp": "Управление звонками WhatsApp",
+    "ingress": "Ретранслятор и антисканер",
     "doctor_fix": "Доктор · восстановление службы",
     "warp-reconnect": "Переподключение WARP при пересборке",
     "mt_selfmask": "MTProxyL · переключить Selfmask",
@@ -111,9 +122,38 @@ def card_digest(key: str) -> str:
     return hashlib.sha256(key.encode("ascii")).hexdigest()
 
 
+def _trim(db: sqlite3.Connection) -> None:
+    # IDs may have gaps after pruning client events. Bound the number of rows,
+    # otherwise a flood of clicks would also displace administrative history.
+    db.execute("DELETE FROM actions WHERE id <= (SELECT id FROM actions ORDER BY id DESC LIMIT 1 OFFSET ?)",
+               (LIMIT,))
+    db.execute("DELETE FROM action_cards WHERE id NOT IN (SELECT id FROM actions)")
+
+
+def guide(root: Path, key: str, name: str) -> None:
+    """The trusted gateway has checked the private button and the current binding."""
+    digest = card_digest(key)
+    if name not in GUIDE:
+        raise ValueError
+    with database(root) as db:
+        db.execute("BEGIN IMMEDIATE")
+        now = int(time.time())
+        last = db.execute("SELECT at,action FROM actions JOIN action_cards USING(id) "
+                          "WHERE digest=? ORDER BY id DESC LIMIT 1", (digest,)).fetchone()
+        if last and last[1] == name and 0 <= now-last[0] < 30:
+            return
+        row = db.execute("INSERT INTO actions(at,actor,action,target,status) VALUES(?,0,?,?,'ok')",
+                         (now, name, key[:8])).lastrowid
+        db.execute("INSERT INTO action_cards VALUES(?,?)", (row, digest))
+        db.execute("DELETE FROM actions WHERE id IN (SELECT id FROM actions WHERE action LIKE 'guide-%' "
+                   "ORDER BY id DESC LIMIT -1 OFFSET 100)")
+        _trim(db)
+
+
 class Event:
     """A create operation only learns its registry key after the commit."""
     key = ""
+    reverted = False
 
     def bind(self, key: object) -> None:
         if isinstance(key, str) and re.fullmatch("[0-9a-f]{20}", key):
@@ -135,7 +175,7 @@ def console(root: Path, name: str, target: object = None, value: object = None) 
 
 @contextmanager
 def _record(root: Path, actor: int, name: str, target: object, value: object) -> Iterator[Event]:
-    if name not in LABELS:
+    if name not in LABELS or name in GUIDE:
         raise ValueError
     event = Event()
     subject = ""
@@ -159,15 +199,16 @@ def _record(root: Path, actor: int, name: str, target: object, value: object) ->
                          (int(time.time()), actor, name, subject)).lastrowid
         if row is None:
             raise sqlite3.DatabaseError("Не удалось зарегистрировать действие")
-        db.execute("DELETE FROM actions WHERE id<=?", (row - LIMIT,))
-        db.execute("DELETE FROM action_cards WHERE id<=?", (row - LIMIT,))
+        _trim(db)
         if event.key:
             db.execute("INSERT INTO action_cards VALUES(?,?)", (row, card_digest(event.key)))
+    import az_metrics
+    started = time.perf_counter_ns()
     initial = event.key
     status = "error"
     try:
         yield event
-        status = "ok"
+        status = "error" if event.reverted else "ok"
     except PermissionError:
         status = "denied"
         raise
@@ -183,11 +224,12 @@ def _record(root: Path, actor: int, name: str, target: object, value: object) ->
             # An operation may already have committed. Never request a retry for an audit error.
             import sys
             print("Не удалось обновить статус в журнале действий", file=sys.stderr)
+        az_metrics.record(root, "action", (time.perf_counter_ns()-started+999999)//10**6, status)
 
 
 class AuditPage(TypedDict):
     more: bool
-    rows: list[list[str | int]]
+    rows: list[list[str | int | None]]
 
 
 def entries(root: Path, key: str, offset: int, count: int, start: int = 0, end: int = 2**40) -> list[tuple]:
@@ -226,7 +268,7 @@ def safe_target(op: str, subject: object, *, export: bool = False) -> str:
 def page(root: Path, offset: int, key: str = "") -> AuditPage:
     rows = entries(root, key, offset, PAGE + 1)
     return dict(more=len(rows) > PAGE, rows=[
-        [time.strftime("%d.%m.%Y %H:%M", time.gmtime(at)), actor, LABELS[op], safe_target(op, subject), STATUS[status]]
+        [time.strftime("%d.%m.%Y %H:%M", time.gmtime(at)), None if op in GUIDE else actor, LABELS[op], safe_target(op, subject), STATUS[status]]
         for at, actor, op, subject, status in rows[:PAGE]])
 
 
@@ -255,6 +297,8 @@ def export(root: Path, key: str, value: str) -> dict[str, str | int]:
     actors: dict[int, str] = {}
     for at, actor, op, subject, status in rows:
         who = actors.setdefault(actor, f"Telegram {len(actors) + 1}") if actor else "CLI"
+        if op in GUIDE:
+            who = "Клиент"
         obj = safe_target(op, subject, export=True)
         # A fixed prefix also keeps spreadsheets from evaluating formula-like parameters.
         writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at)), who, LABELS[op],

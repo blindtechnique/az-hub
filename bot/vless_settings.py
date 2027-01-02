@@ -100,7 +100,7 @@ def vl_overview(info):
         lines.extend(["", "HTTPS подписки · " + (cert["domain"] or "не настроен")])
         if cert["managed"]:
             lines.extend(["Срок · " + (cert["expires"] or "не определён"),
-                          "Автопродление · " + ("включено" if cert["automatic"] else "проверьте Certbot")])
+                          "Автопродление · " + ("включено" if cert["automatic"] else "не подтверждено")])
         else:
             lines.append("Нет сертификата под управлением установщика.")
     lines.extend(info.get("notes", []))

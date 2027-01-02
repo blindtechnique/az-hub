@@ -74,9 +74,9 @@ XR = CURRENT / "xray"
 SRC = Path(__file__).resolve().parent
 FILES = ("manage.py", "management_cli.py", "management_plan.py", "management_confirm.py",
          "profile_delivery.py", "speed_routes.py", "xray_runtime.py", "service_files.py", "restore_policy.py",
-         "access_policy.py", "subscription_links.py", "amnezia.py", "profiles.py", "network.py", "units.py",
+         "access_policy.py", "subscription_links.py", "subscription_points.py", "amnezia.py", "profiles.py", "network.py", "units.py",
          "feed.py", "ports.py", "probe.py", "upstream.py", "android_profile.py", "singbox.py", "options.py",
-         "disconnect.py", "setup_vless.py", "online.py", "entry.py", "subscription_port.py",
+         "disconnect.py", "setup_vless.py", "site_certificate.py", "online.py", "entry.py", "subscription_port.py",
          "subscription-tls.conf.in", "connect.html", "lean-qr.js", "page_style.py", "https_socket.py")
 CORE = "az-vless.service"
 NETWORK = "az-vless-net.service"
@@ -1086,6 +1086,9 @@ def main(a):
         if service_files.order_legacy_recovery(UNIT, SRC):
             system("daemon-reload")
         apply(c, release, recovering=recovering)
+    elif cmd == "points":
+        import subscription_points
+        subscription_points.configure(c, a, apply)
     elif cmd == "settings":
         settings(c, a)
     elif cmd == "remove":

@@ -322,18 +322,25 @@ def check_sni(name, previous=()):
     return dict(target=name, address=address, tls="TLS 1.3", alpn="h2", group="X25519", warnings=warnings)
 
 
-def certificate(c):
+def certificate(c, *, notes=None):
     base = c["base"]
     domain = urlsplit(base).hostname if base else None
     managed = bool(domain and MANAGED.is_file() and MANAGED.read_text().strip() == base)
     info = dict(managed=managed, domain=domain or "", expires="", automatic=False)
     if managed:
         p.hostname(domain)
-        cert = Path("/etc/letsencrypt/live") / domain / "cert.pem"
-        if cert.is_file():
-            info["expires"] = subprocess.check_output(
-                ["openssl", "x509", "-in", str(cert), "-noout", "-enddate"], text=True, timeout=5
-            ).strip().removeprefix("notAfter=")
-        info["automatic"] = all(subprocess.run(["systemctl", op, "--quiet", "certbot.timer"],
-                                               timeout=5).returncode == 0 for op in ("is-active", "is-enabled"))
+        import site_certificate
+        try:
+            cert = site_certificate.plan(domain)
+        except ValueError as exc:
+            info["expires"] = site_certificate.public_expiry(domain)
+            if notes is not None:
+                notes.append(str(exc))
+            return info
+        if not cert.expires and notes is not None:
+            notes.append("Файлы сертификата HTTPS не найдены.")
+        info["expires"] = cert.expires
+        info["automatic"] = cert.renew and all(
+            subprocess.run(["systemctl", op, "--quiet", "certbot.timer"], timeout=5).returncode == 0
+            for op in ("is-active", "is-enabled"))
     return info

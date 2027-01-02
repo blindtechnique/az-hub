@@ -872,6 +872,53 @@ class MTProxyL(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(buttons["Подтвердить"].encode()), 64)
         return buttons["Подтвердить"]
 
+    async def test_ingress_owner_preview_and_expired_keyboard(self):
+        target = "component:ingress"
+        self.assertEqual((await self.click("component:list"))["🛡 Ретранслятор и антисканер"], target)
+        for uid in (43, 44):
+            self.assertNotIn(target, str(await self.click("component:list", uid)))
+            self.assertFalse(await self.click(target, uid))
+        self.exchange.return_value = dict(lines=["Антисканер"], choices=[["watch","Включить"]])
+        buttons = await self.click(target)
+        self.exchange.return_value = dict(lines=["План <проверить>"], confirm="c"*64)
+        preview = await self.click(buttons["Включить"])
+        self.assertNotIn("c"*64, str(preview))
+        self.assertIn("План &lt;проверить&gt;", self.text)
+        self.exchange.return_value = dict(lines=["Готово"])
+        await self.click(preview["Подтвердить"])
+        self.assertIn("Готово", self.text)
+        self.exchange.reset_mock()
+        await self.click(preview["Подтвердить"])
+        self.exchange.assert_not_called()
+        self.assertIn("устарел", self.text)
+
+    async def test_ingress_ports_are_a_read_only_screen(self):
+        target = "component:ingress"
+        self.exchange.return_value = dict(lines=["Параметры nginx-stream", "--ports 'udp:51443'"], choices=[])
+        buttons = await self.click(target + ":ports")
+        self.assertEqual(buttons, {"⬅️ Назад":target})
+        self.assertIn("udp:51443", self.text)
+        self.assertNotIn("Подтвердить", self.text)
+
+    async def test_ingress_typed_relay_cancel_keeps_ticket_out_of_telegram(self):
+        target = "component:ingress"
+        await self.click(target + ":relay")
+        user = SimpleNamespace(id=42, type="private")
+        message = SimpleNamespace(chat=user, from_user=user, text="192.0.2.33", answer=AsyncMock())
+        self.exchange.return_value = dict(lines=["Порты"], confirm="c"*64)
+        await bot.component_input(message, self.state)
+        self.assertIn("Порты", message.answer.await_args.args[0])
+        buttons = message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+        apply = buttons[0][0].callback_data
+        self.assertNotIn("192.0.2.33", apply)
+        self.assertNotIn("c"*64, apply)
+        self.exchange.return_value = dict(lines=["Настройки"], choices=[])
+        await self.click(buttons[1][0].callback_data)
+        self.exchange.reset_mock()
+        await self.click(apply)
+        self.exchange.assert_not_called()
+        self.assertIn("устарел", self.text)
+
     async def test_roles_inventory_and_legacy_bot(self):
         for uid in (42, 44):
             self.assertEqual((await self.click("component:list", uid))["✈️ MTProxyL"], self.target)

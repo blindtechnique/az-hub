@@ -20,7 +20,7 @@ Handler = Callable[..., Awaitable[Any]]
 def requires_manager(data: str) -> bool:
     # Old keyboards remain clickable after demotion or a restart.
     if data.startswith("dx:"):
-        return data == "dx:begin:repair" or data.startswith("dx:ip:") or ":preview" in data or data.endswith(":apply")
+        return data in ("dx:begin:repair", "dx:reserve") or data.startswith(("dx:ip:", "dx:vps:", "dx:ops")) or ":preview" in data or data.endswith(":apply")
     if data.startswith("archive:"):
         return not data.startswith("archive:key") and data != "archive:save" and data not in CHAT_COPIES
     if data.startswith("azcfg:"):
@@ -30,7 +30,7 @@ def requires_manager(data: str) -> bool:
         return data.split(":", 2)[1] in vless_settings.ACTIONS
     if data.startswith("component:"):
         return data != "component:list"
-    return data.startswith(("hub:mtp:", "upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
+    return data.startswith(("hub:move:", "hub:mtp:", "upd:", "updawg:", "style:", "geo:", "admins:", "obf:", "reconf:",
                             "reconf3:", "parallel31:", "restore:", "schedule:vps", "schedule:report"))
 
 

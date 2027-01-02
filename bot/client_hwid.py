@@ -32,7 +32,8 @@ def detail(data, handle, tag):
         lines += ["", "Заявка о потере уже отправлена. Сброс HWID закрыт до решения."]
         if item["pending_loss"]:
             rows.append([("Отменить заявку о потере", "mine:q:c:" + item["pending_loss"])])
-        rows.append([("📝 Мои заявки", "mine:q:m:" + handle)])
+        if not data.get("remote"):
+            rows.append([("📝 Мои заявки", "mine:q:m:" + handle)])
     else:
         if item["reset"]:
             rows.append([("Сбросить привязку устройства", f"mine:h:p:{handle}:{tag}")])
@@ -53,6 +54,18 @@ async def change(bot, uid, handle, tag, ticket=""):
     request = dict(actor=uid, op="my-hwid", key=handle, arg=f"{bot.id}:{tag}", confirm=ticket)
     return await asyncio.to_thread(registry_reader.exchange, registry_reader.PROFILES_SOCKET, request,
                                    120 if ticket else 20)
+
+
+def preview(item, handle, tag, plan):
+    loss = "обратитесь к администратору." if item.get("remote") else "отправьте заявку на отзыв."
+    text = ("🔐 <b>Сброс HWID</b> · " + escape(item["label"][:48]) +
+            "\n\nИспользуйте после переустановки приложения. Остановите обновление подписки на старом устройстве. "
+            "Первое приложение, обновившее подписку по прежней ссылке, займёт привязку."
+            "\n\nСкачанные ключи продолжат работать. При потере устройства " + loss +
+            "\n\nОдин сброс за 24 часа на всю карточку. Подтвердите в течение 2 минут.")
+    suffix = f":{handle}:{tag}:" + plan["confirm"]
+    rows = [[("Подтвердить сброс", "mine:h:r" + suffix)], [("Отмена", "mine:h:c" + suffix)]]
+    return text, rows
 
 
 async def client(bot, uid, action, message_id):
@@ -84,13 +97,7 @@ async def client(bot, uid, action, message_id):
             plan = await change(bot, uid, handle, tag)
             if plan["stamp"] != data["stamp"]:
                 raise ValueError
-            text = ("🔐 <b>Сброс HWID</b> · " + escape(item["label"][:48]) +
-                    "\n\nИспользуйте после переустановки приложения. Остановите обновление подписки на старом устройстве. "
-                    "Первое приложение, обновившее подписку по прежней ссылке, займёт привязку."
-                    "\n\nСкачанные ключи продолжат работать. При потере устройства отправьте заявку на отзыв."
-                    "\n\nОдин сброс за 24 часа на всю карточку. Подтвердите в течение 2 минут.")
-            suffix = f":{handle}:{tag}:" + plan["confirm"]
-            rows = [[("Подтвердить сброс", "mine:h:r" + suffix)], [("Отмена", "mine:h:c" + suffix)]]
+            text, rows = preview(item, handle, tag, plan)
         else:
             body, rows = detail(data, handle, tag)
             text = note + body

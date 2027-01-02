@@ -15,6 +15,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile
 
 import bot_jobs
+from telegram_policy import amnezia_qr_parts, qr_file
 
 
 def vanilla_file_base(name: str) -> str:
@@ -81,24 +82,6 @@ def endpoint_note(path: str) -> str:
             if match:
                 return "\nEndpoint = " + match[1]
     return ""
-
-
-def amnezia_qr_parts(uri):
-    """AmneziaVPN qrCodeUtils framing, big-endian QDataStream QByteArray."""
-    import base64
-    import struct
-    if not uri.startswith("vpn://"):
-        return []
-    data = base64.urlsafe_b64decode(uri[6:] + "=" * (-len(uri[6:]) % 4))
-    count = (len(data) + 849) // 850
-    if not 1 <= count <= 10:
-        return []  # Keep the file and URI for very large configurations.
-    parts = []
-    for index in range(count):
-        block = data[index * 850:(index + 1) * 850]
-        header = struct.pack(">hBBI", 1984, count, index, len(block))
-        parts.append(base64.urlsafe_b64encode(header + block).rstrip(b"=").decode())
-    return parts
 
 
 @dataclass(frozen=True)
@@ -171,11 +154,12 @@ class ProfileDelivery:
                     pass
                 if fmt == "awg":
                     await self.send_snapshot(chat, svc, name, str(path), str(qr), str(vpn),
-                                             mobile=mobile, unchanged=item.get("unchanged", False))
+                                             mobile=mobile, unchanged=item.get("unchanged", False),
+                                             qr_text="" if item.get("qr") else item["text"])
                     continue
                 await self.bot.send_document(chat, FSInputFile(path), caption=f"📄 {name} · AmneziaWG 1.5 · {label}")
                 if qr.exists():
-                    await self.bot.send_photo(chat, FSInputFile(qr), caption=f"📱 {name} · {label} · QR для AmneziaWG")
+                    await self.bot.send_photo(chat, qr_file(FSInputFile(qr), "" if item.get("qr") else item["text"]), caption=f"📱 {name} · {label} · QR для AmneziaWG")
                 else:
                     await self.bot.send_message(chat, f"ℹ️ {label} · Для импорта используйте файл .conf.")
                 uri = item.get("uri", "")
@@ -218,10 +202,10 @@ class ProfileDelivery:
             for i, part in enumerate(parts, 1):
                 image = Path(tmp) / f"amnezia-{i}.png"
                 await asyncio.to_thread(save_part, part, image)
-                await self.bot.send_photo(chat, FSInputFile(image),
+                await self.bot.send_photo(chat, qr_file(FSInputFile(image), uri, i),
                                      caption=f"{name} · AmneziaVPN · QR {i}/{len(parts)}. Сканируйте по порядку в одном сеансе.")
 
-    async def send_snapshot(self, chat, svc, name, conf, qr, vpn, *, mobile=False, unchanged=False):
+    async def send_snapshot(self, chat, svc, name, conf, qr, vpn, *, mobile=False, unchanged=False, qr_text=""):
         note = ""
         if mobile:
             name += " · Мобильный"
@@ -245,14 +229,14 @@ class ProfileDelivery:
             # for dense profiles and fall back to a document if the photo is refused.
             original = os.path.isfile(conf) and os.path.getsize(conf) > 2953
             try:
-                await self.bot.send_photo(chat, FSInputFile(qr),
+                await self.bot.send_photo(chat, qr_file(FSInputFile(qr), qr_text),
                                      caption=f"📱 {name} · QR для AmneziaWG")
             except TelegramBadRequest:
                 original = True
             if original:
                 try:
                     await self.bot.send_document(
-                        chat, FSInputFile(qr, filename=f"{name}-QR.png"),
+                        chat, qr_file(FSInputFile(qr, filename=f"{name}-QR.png"), qr_text),
                         caption=f"{name} · QR без сжатия. Если фото не читается, откройте этот PNG в полном размере. "
                                 "Он содержит приватный ключ, как и файл .conf.")
                 except TelegramBadRequest:

@@ -56,7 +56,7 @@ class PageUnavailable(ValueError):
 
 def verify_plan(plan):
     require(not os.path.lexists(recovery.ROOT.parent / "components/whatsapp-pending.json"),
-            "Сначала завершите откат компонента «Звонки WhatsApp».")
+            "Сначала завершите откат компонента «Звонки WhatsApp». Дождитесь автоматического восстановления. Если оно не завершилось, проверьте службы и выполните по SSH python3 -IB /opt/antizapret-awg/az_calls.py --recover. Не удаляйте журнал отката.")
     require(plan["target"] in hub.CHANNELS and re.fullmatch("[a-f0-9]{40}", plan["sha"]),
             "Неверная версия")
     current = hub.inventory(hub.DEST, plan["branch"])
@@ -190,7 +190,12 @@ def update_vless(module, undo):
     sha = hashlib.sha256((old / "xray").read_bytes()).hexdigest()
     require(sha in (module.disconnect.CLIENT, module.disconnect.BINARY),
             "Нестандартный Xray. Проверьте обновление через SSH")
-    check_vless()
+    # Older downgrade targets do not ship the VPN_DNS=2 migration.
+    if (module.SRC / "update_preflight.py").is_file():
+        import update_preflight
+        update_preflight.preflight(check_vless, command, old)
+    else:
+        check_vless()
     if all((old / name).is_file() and (old / name).read_bytes() == (module.SRC / name).read_bytes()
            for name in module.FILES):
         return

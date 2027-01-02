@@ -669,6 +669,25 @@ class Guided(unittest.TestCase):
         self.assertFalse(self.operations)
         self.assertFalse((self.root / repair.STORE).exists())
 
+    def test_reboot_reports_require_current_admin_and_no_client_or_kernel(self):
+        for op in ("doctor_reboot", "doctor_calls", "doctor_load"):
+            with self.assertRaises(PermissionError):
+                worker.respond(self.root, encode(op=op, actor=999))
+            for extra in (dict(key="alice"), dict(kernel="7.0.0-56-generic"), dict(confirm=True)):
+                with self.assertRaises(ValueError):
+                    worker.respond(self.root, encode(op=op, actor=43, **extra))
+            with patch.object(worker, "grant", side_effect=[1, 2]):
+                with self.assertRaises(PermissionError):
+                    worker.respond(self.root, encode(op=op, actor=43))
+        with (patch.object(ui, "choose", side_effect=[5, 6, 10, 0]),
+              patch.object(doctor, "read", return_value={"text": "OK"}) as read,
+              patch("builtins.input", side_effect=["2", "1", "", "", ""]),
+              patch.object(hub, "request", side_effect=AssertionError), redirect_stdout(io.StringIO())):
+            cli.menu(self.root)
+        self.assertEqual([c.args[1]["op"] for c in read.call_args_list],
+                         ["doctor_reboot", "doctor_calls", "doctor_calls", "doctor_calls", "doctor_load"])
+        self.assertFalse(self.operations)
+
     def test_console_preview_cancel_confirm_and_cli_compatibility(self):
         with (patch.object(hub, "request", side_effect=AssertionError),
               patch.object(ui, "choose", side_effect=[2, 1, 1, 1, 0, 0]) as menus,
@@ -738,6 +757,22 @@ class Guided(unittest.TestCase):
             _, home = await open_screen(bot.HOME)
             self.assertEqual(home.inline_keyboard[0][0].callback_data, "doctor:run")
             self.assertFalse(fixture.bot.requires_manager(bot.SERVICES))
+            self.assertEqual(button(home, "Готовность к перезагрузке"), bot.REBOOT)
+            self.assertEqual(button(home, "Звонки WhatsApp"), bot.CALLS)
+            with (patch.object(hub, "request", side_effect=AssertionError),
+                  patch.object(bot.registry_reader, "snapshot", side_effect=AssertionError)):
+                title, markup = await open_screen(button(home, "Нагрузка сервера"))
+                self.assertIn("Нагрузка сервера", title)
+                self.assertEqual(button(markup, "Проверить ещё раз"), bot.LOAD)
+                self.assertEqual(button(markup, "Назад"), bot.HOME)
+                for entry, other in ((bot.REBOOT, bot.CALLS), (bot.CALLS, bot.REBOOT)):
+                    self.assertFalse(fixture.bot.requires_manager(entry))
+                    title, markup = await open_screen(entry)
+                    self.assertIn("установленном сервере", title)
+                    self.assertEqual(button(markup, "Проверить ещё раз"), entry)
+                    self.assertEqual(button(markup, "Назад"), bot.HOME)
+                    self.assertEqual(button(markup, bot.SYSTEM_REPORTS[other][0]), other)
+                    self.assertFalse(state.data)
             self.assertEqual(button(home, "Службы сервера"), bot.SERVICES)
             with (patch.object(bot.registry_reader, "snapshot", side_effect=AssertionError),
                   patch.object(hub, "request", side_effect=AssertionError)):

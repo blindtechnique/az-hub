@@ -86,7 +86,7 @@ def template(version):
 
 def payload(choice):
     """The manifest may check this allowlist, never extend it with arbitrary paths."""
-    scripts = ["awg_state.py", "client-awg.sh", "awg-export.py", "client_testa.py"]
+    scripts = ["awg_state.py", "client-awg.sh", "awg-export.py", "client_testa.py", "az_awg_import.py"]
     files = {CLI: ((layer.TOOLS / "az_awg_only_client.py").read_bytes(), 0o700)}
     if "2" in versions(choice):
         scripts.append("awg2-verify-profile.py")
@@ -177,6 +177,19 @@ def check_access_rules():
             "Остались правила доступа AZ Hub. Проверьте прежнюю установку, правила сохранены")
 
 
+def verified_payload(action, record, files):
+    # A v1.8 manifest has no validator. Only that one missing entry can be
+    # introduced by update, and only at an unused path. Removal never adopts it.
+    known = dict(files)
+    validator = CODE / "az_awg_import.py"
+    if str(validator) not in record["files"]:
+        known.pop(validator)
+        if action == "update":
+            require(not os.path.lexists(validator), "Путь занят " + str(validator))
+    require(record["files"] == fingerprints(known), "Файлы отдельного AWG изменены. Операция отменена")
+    return known if action == "remove" else files
+
+
 def preflight(args):
     require(not any(os.path.lexists(path) for path in
                     (aw.ETC / "services.env", aw.ETC / ".migrate-in-progress", aw.ETC / ".restore-in-progress",
@@ -201,7 +214,7 @@ def preflight(args):
         check_access_rules()
         host_guard.check_targets(record["services"])
     else:
-        require(record["files"] == fingerprints(files), "Файлы отдельного AWG изменены. Операция отменена")
+        files = verified_payload(args.action, record, files)
     if args.action != "remove":
         require(record["base"] == host_guard.check_awg_base(), "Изменились адреса AntiZapret")
         if not fresh:
@@ -289,7 +302,7 @@ def apply(action, record, files):
                     stack.callback(directory.rmdir)
         stack.callback(reload_units)
         for path, (body, mode) in files.items():
-            if writing:
+            if writing or str(path) not in record["files"]:
                 require(not os.path.lexists(path), "Путь занят " + str(path))
             else:
                 require(digest(path) == record["files"][str(path)], "Изменился файл " + str(path))

@@ -319,7 +319,7 @@ def reserve(root: Path, rows: list[Record]) -> None:
         _write(path, old, new)
 
 
-def export(root: Path, rows: list[Record]) -> Record:
+def export(root: Path, rows: list[Record], *, replica: bool = False) -> Record:
     if not rows:
         return {}
     context = server_context(root)
@@ -332,7 +332,7 @@ def export(root: Path, rows: list[Record]) -> Record:
         payload[ref] = dict(name=name, compatibility=context, index=names[_stem(name)],
                             files={rel: _file(root / rel) for rel in sorted(_paths(root, name, serial))},
                             ccd={folder: _read(root / SERVER / folder / name) for folder in CCDS})
-    _plan(root, payload, "full")
+    _plan(root, payload, "replica" if replica else "full")
     return payload
 
 
@@ -379,12 +379,14 @@ def _plan(root: Path, payload: Record, phase: str) -> tuple[dict, dict, tuple[Fi
             path = root / SERVER / folder / name
             old = _read(path)
             blocked = _marker(ref)
-            _require(old in (original, blocked))
+            # A blank receiver may lack both CCD files. Only the read-only
+            # preflight may reach the reservation prompt in this state.
+            _require(old in (original, blocked) or (phase == "blank" and old is None))
             guards[path] = old, blocked, original
 
     complete = not missing and all(old == data for old, data in files.values())
     blocked_all = all(old == block for old, block, _ in guards.values())
-    if phase == "full":
+    if phase in ("full", "replica"):
         _require(complete and all(old == original for old, _, original in guards.values()))
     elif phase in ("blank", "withdrawn"):
         if not blocked_all and not present:
@@ -392,7 +394,9 @@ def _plan(root: Path, payload: Record, phase: str) -> tuple[dict, dict, tuple[Fi
         _require(blocked_all and not present and all(old is None for old, _ in files.values()))
     else:
         _require(complete or blocked_all)
-    _idle(root, {row["name"] for row in payload.values()}, _addresses(root, payload))
+    addresses = _addresses(root, payload)
+    if phase != "replica":
+        _idle(root, {row["name"] for row in payload.values()}, addresses)
     without = "".join(line for line in index[1].splitlines(keepends=True) if line not in present)
     return files, guards, (index, [index[0], without], [index[0], index[1] + "".join(missing)])
 

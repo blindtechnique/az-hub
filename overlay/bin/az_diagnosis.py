@@ -283,7 +283,30 @@ def diagnosis(root, data):
     return dict(text="\n".join(lines))
 
 
-def read(root, data):
+def read(root, data, *, actor=None):
+    if data == {"op": "doctor_reserve"}:
+        import az_recovery_doctor
+        return az_recovery_doctor.report(root, actor)
+    if data == {"op": "doctor_operations"}:
+        import az_diagnosis_operations
+        return az_diagnosis_operations.report(root, actor)
+    if data == {"op": "doctor_snapshot"}:
+        import az_diagnosis_compare
+        return az_diagnosis_compare.snapshot(root)
+    if data.keys() == {"op", "snapshot"} and data["op"] == "doctor_compare":
+        import az_diagnosis_compare
+        return az_diagnosis_compare.compare(root, data["snapshot"])
+    if data.keys() == {"op", "page"} and data["op"] == "doctor_network":
+        import az_diagnosis_net as net
+        if type(data["page"]) is not int or not 0 <= data["page"] < 100:
+            raise ValueError
+        return net.paginate(net.lines(net.inspect(root)), data["page"])
+    if data in ({"op": "doctor_reboot"}, {"op": "doctor_calls"}):
+        import az_diagnosis_reboot
+        return az_diagnosis_reboot.report(root, detail=data["op"] == "doctor_calls")
+    if data == {"op": "doctor_load"}:
+        import az_metrics
+        return dict(text=az_metrics.report(root))
     if data == {"op": "doctor_services"}:
         return server.services(root)
     if data.keys() == {"op", "page"} and data["op"] == "ip_change":

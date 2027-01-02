@@ -326,6 +326,25 @@ def _early_checks(cycle):
 
 
 def scheduled_sync(root, sync_speed):
+    import az_metrics
+    with az_metrics.measure(root, "access") as counts:
+        result = _scheduled_sync(root, sync_speed)
+        # Optional AWG continuity comes after enforcement, outside the registry lock.
+        if root == Path("/") and (root / "var/lib/az-hub/recovery-awg.json").is_file():
+            try:
+                import az_recovery_network
+                az_recovery_network.restore_missing(root)
+            except (OSError, ValueError, TypeError, KeyError, ImportError, subprocess.SubprocessError):
+                print("Проверьте правила AWG в разделе «Готовность резерва».", file=sys.stderr)
+        speed = result.get("speed_warnings", ())
+        counts["errors"] = int(bool(result.get("errors") or result.get("mt_warnings"))
+                               or any(w != registry.SPEED_BUSY for w in speed))
+        counts["deferred"] = (len(result.get("pending") or ()) + int(result.get("waiting_since") is not None)
+                              + int(registry.SPEED_BUSY in speed))
+        return result
+
+
+def _scheduled_sync(root, sync_speed):
     """Apply ready profiles immediately. Retry incomplete boot passes without holding locks."""
     deadline = time.monotonic() + 35
     for attempt in range(11):

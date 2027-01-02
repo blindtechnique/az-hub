@@ -148,6 +148,8 @@ def roles(root: Path, tasks: az_schedule.Schedules, actor: int, op: str, target:
 
 
 def epoch(root: Path, uid: int, kind: str) -> str:
+    if kind == "load" and uid != roster(root)["owner"]:
+        raise PermissionError
     current = grant(root, uid) if kind in store.PERSONAL else manager(root, uid)
     return hashlib.sha256(json.dumps(current).encode()).hexdigest()
 
@@ -214,6 +216,13 @@ def take(root: Path, tasks: az_schedule.Schedules, uid: int, value: list[str]) -
     if not sources.claim_event(tasks, uid, kind, key, stamp, queued, minimum):
         return {}
     require(epoch(root, uid, kind) == expected)
+    import az_bot_outbound as outbound
+    import message_format
+    text = message_format.headings(f"🖥 AZ Hub · {socket.gethostname()[:64]}\n\n{body}")
+    import telegram_policy
+    rows = message_format.notice_rows(kind, key)
+    digest = telegram_policy.background(text, telegram_policy.buttons(rows) if rows else None, "HTML")
+    outbound.issue(root, uid, "notice", [("", digest)])
     return dict(body=body, key=key)
 
 
@@ -221,13 +230,37 @@ def respond(root: Path, raw: bytes) -> Payload:
     uid, op, value, token = decode(raw)
     if op.startswith("tg-help-"):
         import az_bot_support
-        return az_bot_support.respond(root, uid, op[8:], value, roster)
+        import az_bot_outbound as outbound
+        result = az_bot_support.respond(root, uid, op[8:], value, roster)
+        for recipient in result.get("notify", []):
+            outbound.notify(root, uid, recipient, "tg-help-transfer" if op in ("tg-help-owner", "tg-help-super") else op,
+                            [result["id"], result["version"]])
+        return result
     if op.startswith("tg-rq-"):
         import az_bot_requests
-        return az_bot_requests.respond(root, uid, op[6:], value)
+        import az_bot_outbound as outbound
+        result = az_bot_requests.respond(root, uid, op[6:], value)
+        if op == "tg-rq-submit":
+            for recipient in result["admins"]:
+                if recipient != uid:
+                    outbound.notify(root, uid, recipient, op, result["id"])
+        elif result.get("notify"):
+            outbound.notify(root, uid, result["notify"], "decision", result["id"])
+        return result
     if op.startswith("tg-"):
         import az_bot_clients
-        return az_bot_clients.respond(root, uid, op[3:], value)
+        if op[3:] in az_bot_clients.READS or op == "tg-hwid-cancel":
+            import az_nodes_gateway
+            return az_nodes_gateway.read(root, uid, op[3:], value)
+        result = az_bot_clients.respond(root, uid, op[3:], value)
+        import az_bot_outbound as outbound
+        if op == "tg-claim":
+            outbound.notify(root, uid, result["issuer"], op, result["key"])
+        elif result.get("notify"):
+            outbound.notify(root, uid, result["notify"], "linked", "")
+        if op == "tg-invite":
+            outbound.issue(root, uid, "asset", [("invite", outbound.sha(result["invitation"]))])
+        return result
     import az_audit
     tasks = az_schedule.Schedules(root/"var/lib/az-hub-schedules")
     if op in ("history", "history-export"):
@@ -236,6 +269,12 @@ def respond(root: Path, raw: bytes) -> Payload:
         history: Payload = (dict(az_audit.page(root, part, key)) if op == "history"
                             else dict(az_audit.export(root, key, part)))
         require(manager(root, uid) == access)
+        if op == "history-export" and history["count"]:
+            import az_bot_outbound as outbound
+            from telegram_policy import audit_document
+            receipt = audit_document(key, history)
+            outbound.issue(root, uid, "audit", [(history["name"], receipt)])
+            require(manager(root, uid) == access)
         return history
     if op in ACTIONS:
         return roles(root, tasks, uid, op, value, token)
@@ -254,6 +293,8 @@ def respond(root: Path, raw: bytes) -> Payload:
     access = check(root, uid)
 
     def authorize() -> None:
+        if op == "set" and value[0] == "load" and uid != roster(root)["owner"]:
+            raise PermissionError
         # A concurrent role change can commit while SQLite waits for BEGIN IMMEDIATE.
         require(check(root, uid) == access)
 
@@ -266,7 +307,12 @@ def respond(root: Path, raw: bytes) -> Payload:
         import az_geo
         result = dict(text=az_geo.status())
     else:
-        allowed = store.CATEGORIES if uid in roster(root)["managers"] else store.PERSONAL
+        recipients = roster(root)
+        allowed = set(store.CATEGORIES if uid in recipients["managers"] else store.PERSONAL)
+        if uid != recipients["owner"]:
+            allowed.discard("load")
+            if op == "set" and value[0] == "load":
+                raise PermissionError
         from contextlib import nullcontext
         with az_audit.action(root, uid, "notifications") if op == "set" else nullcontext():
             options = store.options(tasks, uid, *(value or []), authorize=authorize)

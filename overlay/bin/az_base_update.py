@@ -16,7 +16,8 @@ OLD = "caee9eb71f15b3ad6beba5a7a82769faa658e33f"
 EARLIER = "f85b39f23fccbe03b1cbe18770a20479a466b49f"
 PREVIOUS = "57031f4245e82c53e20c1438b50f8e28c0e8fb32"
 REDIRECT_REV = "9e3a6261e2b40e37f8edd8df42ea037a6a13f9c4"
-NEW = "52666ec856656ab6be36fa7147116dd1b8fd2dd1"
+IPV6_REV = "52666ec856656ab6be36fa7147116dd1b8fd2dd1"
+NEW = "8ebf3cfee61efd5b990b65d8458c22d9d23c8da3"
 ROUTE_WARNING = ("⚠️ Ручное обновление AntiZapret может нарушить маршрутизацию. "
                  "Сохраните прежние подсети CLIENT IP и FAKE IP, DNS клиентов и настройки WARP.")
 HOME = Path("/opt/antizapret-awg")
@@ -47,15 +48,15 @@ OVPN_DCO_OFF = OVPN_CIPHERS + b"disable-dco\n"
 # Initial installation and current target, before local DNS and WARP preservation.
 # Keep the order stable: the standalone recovery journal numbers files in this order.
 PINS = {
-    WATCHDOG: (None, "6982a197c67b39b9bea1b87ad5d73aa703f325bd731f7c3ddfd597b4d348db52"),
+    WATCHDOG: (None, "95d5fa904820eefb552e259da0c51ccef7a5fd62c9376a8430c9d217936d4435"),
     CLIENT: ("36ffa9695057a26cfab52a09499afed4c5cc9ed5308e2f8526beac960f4c8c03",
              "b57838eef1856fd0b6124574582a24ebc95d897b57d86f2036c7541209019abf"),
     UPDATE: ("e3f8460ee1926913308de20120dfb8e011e61594e879b6216b01dafb785d257b",
              "e3f8460ee1926913308de20120dfb8e011e61594e879b6216b01dafb785d257b"),
     PARSE: ("b0b2cb36facb98edfabe4c4a31a2de69dec0f9df0364f642b95b7519250345ce",
-            "4098c9335450ea3739e57b1e1eec006c6243ee2782795b1f071f34dfaaf7b497"),
+            "1d48327cc5805854a85a4f48b47549017519e59491e51bd7ee0db0913a670a6f"),
     DNS: ("114356e23388b991066c1eea9defd8930d3df26c660a8e0749d2bffaafbc8931",
-          "636c851ba046fd7caf2f92596837e8638f7296f2395c9e642426cf7c95f75d7a"),
+          "dc906b2bb527092f84ec85a08dc7235834cd32df308e15fdcb73b074e90b76fb"),
     UNIT: ("ce6f8b495dde6b8246e89f83793aab0f615cac38073ee2f14d5542cf3a1ba45f",
            "7c67349fd0ff4804a9cb4d8f0efa87ed9e45754e3de8100b93f50861ca05d5d7"),
     # Install the dual-generation hook before editing the server configurations.
@@ -72,7 +73,7 @@ PINS = {
 }
 LOCAL = {UPDATE: "3939fe51c316b80107ceb9b78a197f10d88582397697cb4129bce0c02e0b8d81",
          CONNECT: "9b442d5133f9a0a69e208bd567d32a48f76e0a061223bd474eed1f69f1f0eaef",
-         PARSE: "a7f3aa8d2ed1c030635922b612ed82f229c371ad369698e041bf085b6a04a0cd"}
+         PARSE: "cf1193d2ab3bbf44301043c6ccb5fc43c7ff189e72a058e346c8b15e4ec2dbda"}
 # A stock list refresh can advance parse.sh independently of the rest of the base.
 EARLIER_PARSE = "f20c7c3bd2e06deca529e9e82e21e764f71e97f9053b5f1c38d6d04bb63979f3"
 EARLIER_LOCAL_PARSE = "cc7fcacd3595edd2958c1eb6fcb21b93a3e4d4c061d4732213614d1bdaec0082"
@@ -82,7 +83,18 @@ GUARDED_UPDATE = "99fc22ea323f3e24658b150b062f44640becd6a6d5b1e1de7764a3d2a6936d
 PRIOR_GUARDED_INITIAL = "2c8eabd375478277061edec4772b44b081332dd1b5f17f408424504f7d3c4ee4"
 PRIOR_GUARDED_PARSE = "c9660a8dcdb05aa7c7b4e97e6fa207554fa06165e02cffe8b1edd7ba3507104a"
 GUARDED_INITIAL_PARSE = "0a26ce45b0408a1788f83c05fa1d7a81acf5b79a0c6fedbf5a961c701452cd98"
-GUARDED_PARSE = "14ee877c830f433aaedd93c163df68c935502379c00dc0dce21e95db0c5ffd42"
+IPV6_WATCHDOG = "6982a197c67b39b9bea1b87ad5d73aa703f325bd731f7c3ddfd597b4d348db52"
+IPV6_PARSE = "4098c9335450ea3739e57b1e1eec006c6243ee2782795b1f071f34dfaaf7b497"
+IPV6_LOCAL_PARSE = "a7f3aa8d2ed1c030635922b612ed82f229c371ad369698e041bf085b6a04a0cd"
+IPV6_GUARDED_PARSE = "14ee877c830f433aaedd93c163df68c935502379c00dc0dce21e95db0c5ffd42"
+GUARDED_PARSE = "61a2bd3eeab4d6a582c6db82a012aa531ff6d64a7042c25f126c4018e1de24cd"
+OLD_RESOLVERS = "28d3848079db20191ae0a3d81852324c34139dd911cfbced0c1c919ef2832b37"
+NEW_RESOLVERS = "3b813a07cbec122a87940ca13124e58a036b7be30b959d341f52dc7e2f817273"
+# The stock global 10. -> 172. substitution also rewrote a public
+# Control D upstream. Recognize only the two exact installer outputs.
+OLD_ALT_RESOLVERS = "69d2a9a75af91ae53b3f81096a617f603eed814023bdd594b07852744e472381"
+NEW_ALT_RESOLVERS = "34693c94fc3f161185b4f15ee3a5b8424cf005ce12103c103090302d59735212"
+PASS_RULE = b"policy.PASS = function(state, _)\n\treturn nil\nend"
 COMMON = {"up.sh": "03269e69693f3fe9cb233190665c81a08ad08ad9d3d7467f5f0fbe0e427df157",
           "down.sh": "207b12d1821ffecc2b75ae9cf262e5ca8d6cacfd6cd5f8cd6f0bad8361853a18",
           "doall.sh": "0aae03bf23ca959318eaabe58a6d656e4186e0fa9a4768286a0fea1337f85489"}
@@ -152,6 +164,54 @@ def dns_bindings(raw):
     """Preserve resolver selectors, listeners and client views, including their order."""
     return [line.strip() for line in raw.splitlines() if re.match(
         rb"^\s*(?:local\s+\w*dns\w*\s*=|net\.listen\s*\(|view:addr\s*\()", line, re.I)]
+
+
+ALT_SELECTOR = re.compile(rb"(?m)^(local alternative_dns = )7( -- Alternative DNS)$")
+
+
+def resolver_block(raw: bytes) -> bytes:
+    """Only migrate the reviewed upstream() function, never individual address matches."""
+    blocks = re.findall(rb"(?ms)^local function upstream\(dns\)\n.*?^end\n", raw)
+    check(len(blocks) == 1 and digest(blocks[0]) in
+          (OLD_RESOLVERS, NEW_RESOLVERS, OLD_ALT_RESOLVERS, NEW_ALT_RESOLVERS),
+          "Список резолверов Knot Resolver изменён вручную. Сверьте функцию upstream в kresd.conf.")
+    if digest(blocks[0]) in (OLD_RESOLVERS, OLD_ALT_RESOLVERS):
+        # 7 previously meant OpenNIC. A custom binding of 7 must never
+        # silently start using Dagami. Only migrate the stock selector.
+        rest = ALT_SELECTOR.sub(b"", raw)
+        check(len(ALT_SELECTOR.findall(raw)) == 1 and not re.search(
+            rb"(?i)(?:\w*dns\w*\s*=\s*[78]\b|upstream\s*\(\s*[78]\s*\))", rest),
+            "Нестандартный выбор DNS. Проверьте прежний номер OpenNIC в kresd.conf.")
+    else:
+        check(not ALT_SELECTOR.search(raw), "Проверьте номер DNS альтернативных зон в kresd.conf.")
+    return blocks[0]
+
+
+def upgrade_dns(root: Path, directory: Path, before: bytes, stock: bytes) -> bytes:
+    """Apply the exact resolver change, then merge earlier additions if still missing."""
+    target = resolver_block(stock)
+    check(digest(target) == NEW_RESOLVERS and PASS_RULE in stock)
+
+    def migrate(raw: bytes) -> bytes:
+        block = resolver_block(raw)
+        if block == target:
+            return raw
+        return ALT_SELECTOR.sub(rb"\g<1>8\g<2>", raw.replace(block, target, 1))
+
+    current = migrate(before)
+    if PASS_RULE in current:
+        return current
+    old = migrate(fetch(root, DNS, 0))
+    for key, value in (("current", current), ("old", old), ("new", stock)):
+        atomic(directory/key, value)
+    merged = sp.run(["git", "merge-file", "-p", "current", "old", "new"], cwd=directory,
+                    stdout=sp.PIPE, env=ENV, timeout=15)
+    lines = iter(merged.stdout.splitlines())
+    check(not merged.returncode and PASS_RULE in merged.stdout
+          and all(line in lines for line in current.splitlines()), "Конфликт настроек DNS. Установка отменена.")
+    check(dns_bindings(current) == dns_bindings(merged.stdout),
+          "При обновлении изменятся адреса или правила DNS. Установка отменена.")
+    return merged.stdout
 
 
 def ovpn_template(name: str, data: bytes) -> bytes:
@@ -360,9 +420,11 @@ def guarded_parser(data: bytes) -> bytes:
 
 def verified_parser(data: bytes) -> bytes:
     sha = digest(data)
-    if sha in (GUARDED_INITIAL_PARSE, GUARDED_PARSE):
+    if sha in (GUARDED_INITIAL_PARSE, IPV6_GUARDED_PARSE, GUARDED_PARSE):
         return data
     expected = GUARDED_INITIAL_PARSE if sha in (PINS[PARSE][0], PRIOR_GUARDED_INITIAL) else GUARDED_PARSE
+    if sha == PRIOR_GUARDED_PARSE:
+        expected = IPV6_GUARDED_PARSE
     if sha in (PRIOR_GUARDED_INITIAL, PRIOR_GUARDED_PARSE):
         # A reviewed script already contains the guard. Replace only its body.
         marker = b"<<'AZ_DNS_GUARD' || exit 1\n"
@@ -401,9 +463,7 @@ def needs_update(name: str, data: bytes | None, *, guarded: bool = False) -> boo
     if name == PARSE and guarded:
         return digest(data) != GUARDED_PARSE
     if name == DNS:
-        # Both reviewed targets have the same resolver patch. Do not fetch
-        # or re-merge the resolver when the plan only changes list processing.
-        return not data or b"policy.PASS = function(state, _)\n\treturn nil\nend" not in data
+        return not data or digest(resolver_block(data)) != NEW_RESOLVERS or PASS_RULE not in data
     return digest(data) != LOCAL.get(name, PINS[name][1])
 
 
@@ -433,6 +493,7 @@ def _review(root):
     proxy = read(root/AZ/"proxy.py")
     check(proxy is not None and review._proxy_blob(proxy, cfg) == "d40b6ed4d868aec49e1444448417d015aa39667c", "Проверьте proxy.py и подсеть Fake IP.")
     raw, meta, changed = {}, {}, []
+    repair_public_dns = False
     generations = set()
     for name, pins in PINS.items():
         raw[name], meta[name] = snapshot(root/name)
@@ -444,14 +505,20 @@ def _review(root):
         elif name == DNS:
             check(raw[name] and b"local antizapret_dns" in raw[name] and b"view:addr(" in raw[name],
                   "Неизвестный формат kresd.conf.")
+            repair_public_dns = digest(resolver_block(raw[name])) in (OLD_ALT_RESOLVERS, NEW_ALT_RESOLVERS)
+            check(not repair_public_dns or flags[0] == "y", "Сверьте подсети и адреса резолверов в kresd.conf.")
         else:
             accepted = (*pins, LOCAL.get(name, pins[1]))
+            if name == WATCHDOG:
+                accepted += (IPV6_WATCHDOG,)
             if name == UPDATE and guarded:
                 accepted += (GUARDED_UPDATE,)
             if name == PARSE:
-                accepted += (EARLIER_PARSE, EARLIER_LOCAL_PARSE, PREVIOUS_PARSE, PREVIOUS_LOCAL_PARSE)
+                accepted += (EARLIER_PARSE, EARLIER_LOCAL_PARSE, PREVIOUS_PARSE, PREVIOUS_LOCAL_PARSE,
+                             IPV6_PARSE, IPV6_LOCAL_PARSE)
                 if guarded:
-                    accepted += (PRIOR_GUARDED_INITIAL, PRIOR_GUARDED_PARSE, GUARDED_INITIAL_PARSE, GUARDED_PARSE)
+                    accepted += (PRIOR_GUARDED_INITIAL, PRIOR_GUARDED_PARSE, GUARDED_INITIAL_PARSE,
+                                 IPV6_GUARDED_PARSE, GUARDED_PARSE)
             check(sha in accepted, "Неизвестная версия или локальная правка " + Path(name).name)
         if needs_update(name, raw[name], guarded=guarded):
             changed.append(name)
@@ -469,6 +536,13 @@ def _review(root):
             lines.append("Защита списков · проверка загрузки до замены, в том числе по таймеру.")
         if guarded and PARSE in changed:
             lines.append("Защита DNS · проверка и поэтапная загрузка правил без перезапуска Knot Resolver.")
+        if DNS in changed:
+            lines.append("DNS · обновятся адреса RTComm и GeoHide. Выбор DNS сохранится. "
+                         "OpenNIC для альтернативных зон теперь №8, Dagami автоматически не включается.")
+            if repair_public_dns:
+                lines.append("Исправление адреса Control D после замены подсети · 76.76.172.0 → 76.76.10.0.")
+        if WATCHDOG in changed:
+            lines.append("При потере связи сторож WARP попробует поднять интерфейс даже при ошибке отключения.")
         lines += ["Файлы · " + ", ".join(Path(k).name for k in changed),
                   "Сначала проверим два зашифрованных архива. Клиенты и настройки сохранятся.",
                   "Списки продолжат обновляться. Код скриптов будет обновляться отдельно через AZ Hub.",
@@ -515,26 +589,14 @@ def prepare(root, raw, directory):
         if name == UPDATE and guarded:
             after[name] = verified_guard(before)
             continue
-        if name == PARSE and guarded and digest(before) in (LOCAL[PARSE], PRIOR_GUARDED_PARSE):
+        if name == PARSE and guarded and digest(before) == LOCAL[PARSE]:
             after[name] = verified_parser(before)
             continue
         data = before if digest(before) == PINS[name][1] else fetch(root, name, 1)
         if name.startswith(OVPN):
             data = ovpn_upgrade(name, before, data)
         elif name == DNS:
-            old = fetch(root, name, 0)
-            for key, value in (("current", before), ("old", old), ("new", data)):
-                atomic(directory/key, value)
-            merged = sp.run(["git", "merge-file", "-p", "current", "old", "new"], cwd=directory,
-                            stdout=sp.PIPE, env=ENV, timeout=15)
-            # The reviewed DNS change consists solely of additions. Reject even
-            # one lost or reordered local line, including custom AWG views.
-            lines = iter(merged.stdout.splitlines())
-            check(not merged.returncode and all(line in lines for line in before.splitlines()),
-                  "Конфликт настроек DNS. Установка отменена.")
-            check(dns_bindings(before) == dns_bindings(merged.stdout),
-                  "При обновлении изменятся адреса или правила DNS. Установка отменена.")
-            data = merged.stdout
+            data = upgrade_dns(root, directory, before, data)
         elif name == PARSE:
             data = re.sub(rb"(?m)^sed -i .*WARP_MTU=.*1280.*\n", b"", data)
         elif name == UPDATE:
@@ -581,7 +643,8 @@ def rollback(root):
         return
     journal = json.loads(pending)
     records = journal["files"]
-    check(journal["target"] in (EARLIER, PREVIOUS, REDIRECT_REV, NEW) and records and records.keys() <= PINS.keys())
+    check(journal["target"] in (EARLIER, PREVIOUS, REDIRECT_REV, IPV6_REV, NEW)
+          and records and records.keys() <= PINS.keys())
     todo = []
     for i, key in reversed(list(enumerate(PINS))):
         if key not in records:

@@ -1,4 +1,4 @@
-"""Opt-in local test. Run in a new network namespace with loopback only.
+"""CI and local network test. Run in a new namespace with loopback only.
 
 unshare --map-root-user --net python3 -IB tests/vless_calls.py STOCK_XRAY CALLS_XRAY
 """
@@ -261,7 +261,10 @@ def exercise(stock, core, folder):
         proc = stack.enter_context(process(core, "run", "-c", path, AZ_RELAY_CIDRS=RELAY + "/32"))
         wait(10085, proc)
         used = set()
-        for kind in p.inputs(config):
+        transports = tuple(p.inputs(config))
+        assert set(transports) == {"tcp", "xhttp", "tls"} and len(transports) == 3
+        completed = set()
+        for kind in transports:
             for mode, name in (("az", "alice"), ("az", "bob"), ("vpn", "alice"), ("az", "legacy")):
                 print(kind, name, mode, end=" ", flush=True)
                 legacy = name == "legacy"
@@ -288,7 +291,10 @@ def exercise(stock, core, folder):
                         assert addr == (p.addr(config, "vpn") if mode == "vpn" else OTHER), addr
                     with socks() as udp:
                         assert exchange(udp, fake, b"ordinary fake IP")[0] == p.addr(config, mode)
+                completed.add((kind, mode, name))
                 print("OK", flush=True)
+        if len(completed) != 12:
+            raise RuntimeError(f"VLESS calls · выполнено {len(completed)} из 12 сценариев")
 
 
 if __name__ == "__main__":

@@ -41,6 +41,10 @@ def vless(snapshot, row, page, mode):
         specs = group["profiles"]
         if ({p["mode"] for p in specs} == modes
                 and all(p["uid"] == user[p["mode"]] for p in specs)):
+            if group.get("subscription_points") != user.get("subscription_points"):
+                # During a refresh keep the original endpoint, never a removed secondary.
+                group = dict(group)
+                group.pop("subscription_points", None)
             return group
     return None
 
@@ -55,7 +59,7 @@ class Subscription:
         self.client = ""
         self.modes = set()
 
-    def add(self, snapshot, row, bundle, mode, content, *, allow_awg=False):
+    def add(self, snapshot, row, bundle, mode, content, *, allow_awg=False, card=None):
         fmt = bundle.get("format")
         if fmt in ("awg", "am") and allow_awg:
             self.awg.append((bundle["label"], content))
@@ -63,6 +67,9 @@ class Subscription:
             group = vless(snapshot, row, content, mode)
             if not group:
                 return False
+            if card and card.get("reserve_dial"):
+                import feed
+                group = feed.with_reserve(group, feed.reserve_index([card]))
             self.vless.append(group)
         else:
             return False
@@ -81,9 +88,12 @@ class Subscription:
     def response(self, snapshot, account):
         profiles = []
         if self.vless:
-            from feed import render
+            import feed
             for group in self.vless:
-                profiles.extend(render(snapshot["feed"], group))
+                if group.get("subscription_points") or snapshot["feed"].get("_nginx_stream"):
+                    profiles.extend(feed.render_subscription(snapshot["feed"], group))
+                else:
+                    profiles.extend(feed.render(snapshot["feed"], group))
         if self.awg:
             servers = [dict(name=name, config=base64.urlsafe_b64encode(raw).decode().rstrip("="))
                        for name, raw in self.awg]
