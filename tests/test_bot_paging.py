@@ -70,7 +70,7 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Первый &amp; Второй", show.await_args.args[1])
             self.assertEqual(buttons(show.await_args.args[2]), ["nodes:" + token, "menu:service"])
             await route(self.cb, self.state, "nodes:" + token)
-            request.assert_awaited_with(42, token)
+            request.assert_awaited_with(42, token, None)
             request.reset_mock()
             await route(self.cb, self.state, "nodes:commit:untrusted")
             actor.return_value = 43
@@ -336,14 +336,17 @@ class Lists(unittest.IsolatedAsyncioTestCase):
               patch.object(bot.registry_reader, "features", return_value={"resumable": [42]}) as features):
             for isolated in (False, True):
                 with patch.object(bot.registry_reader, "isolated", return_value=isolated):
+                    features.reset_mock()
                     await bot._dispatch_callback(self.cb, self.state, "archive:both")
+                    self.assertEqual(features.call_count, int(isolated))
+                    features.reset_mock()
                     expected = dict(state=self.state, key_state=bot.Flow.archive_password) if isolated else {}
                     menu.assert_awaited_with(self.cb, "archive:both", **expected)
                     await bot._dispatch_callback(self.cb, self.state, "archive:save")
+                    self.assertEqual(features.call_count, int(isolated))
                     menu.assert_awaited_with(self.cb, "archive:save", **({"resumable": True} if isolated else {}))
             self.assertEqual(activity.call_count, 2)
             self.assertEqual(self.state.clear.await_count, 4)
-            features.assert_called_once_with()
 
     async def test_card_returns_to_its_own_list_even_after_refresh_and_removal(self):
         from client_card import card_actions

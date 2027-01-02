@@ -389,9 +389,22 @@ class StateReaders(unittest.TestCase):
             path.chmod(0o755)
         link = folder.parent / "current"
         link.symlink_to(folder.name)
-        feed = (m.ROOT / "vless/feed.py").read_bytes()
+        # 1.5.1 imported az_share at exactly two sites. Newer readers also
+        # import relay settings and cannot stand in for the old source.
+        old_feed = readers.REGISTRY + b"""
+def page_descriptions(data, registry=REGISTRY):
+    return data
+
+def share_worker(channel, standalone=False):
+    if channel:
+        sys.path.insert(0, str(REGISTRY.parent))
+        import az_share
+    if not standalone:
+        sys.path.insert(0, str(REGISTRY.parent))
+    import az_share
+"""
+        feed = old_feed.replace(readers.REGISTRY, readers.FEED).replace(b"str(REGISTRY.parent)", b"str(TOOLS)")
         manage = (m.ROOT / "vless/manage.py").read_bytes()
-        old_feed = feed.replace(readers.FEED, readers.REGISTRY).replace(b"str(TOOLS)", b"str(REGISTRY.parent)")
         # Only speed_refs and project_access had hardcoded paths in 1.5.1.
         # New UUID checks also use registry_path but never used the old path.
         old_manage = manage
@@ -416,6 +429,10 @@ class StateReaders(unittest.TestCase):
                 self.assertEqual(readers.edits(self.root), [])
                 raise RuntimeError("cancel")
         self.assertEqual({p: p.read_bytes() for p in old}, old)
+        (folder / "feed.py").write_bytes(old_feed + b"\nsys.path.insert(0, str(REGISTRY.parent))\n")
+        with self.assertRaises(ValueError):
+            readers.edits(self.root)
+        (folder / "feed.py").write_bytes(old_feed)
         link.unlink()
         link.symlink_to("../az-hub-page")
         with self.assertRaises(ValueError):

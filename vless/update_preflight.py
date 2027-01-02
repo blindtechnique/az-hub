@@ -15,7 +15,7 @@ OWNER = 0
 JOURNAL = Path("/var/lib/az-hub/update/pending.json")
 OLD_INSTALLER = "2b7e26153a892151d7d38cb8a30cf0850c4d70cef53dbba417ab7e7388d9ba8e"
 OLD_DETECTOR = "a300c021c9f89d7dbb1969801e6e1cca11b644b7d4aa7724570ef1867989c7ef"
-FIXED_DETECTOR = "7f6e91eba3045a5a35d68f3b23a1d54186b836610a8d787d9e70d9cf386d082b"
+FIXED_DETECTOR = "9b678877e3ab5eefa3784ec0336567d7b2ac343ad1039b51461fdcd53e25cc20"
 REASON = "Нельзя определить сеть VPN без DNS DNAT и однозначной второй половины сети"
 
 

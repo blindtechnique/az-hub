@@ -36,16 +36,17 @@ class SupportFlow(unittest.IsolatedAsyncioTestCase):
 
         # Both independent reads must see the same synthetic connection choices.
         import az_bot_clients
-        original = az_bot_clients.respond
+        original = az_bot_clients.personal
 
-        def service(root, who, op, *args, **kwargs):
-            result = original(root, who, op, *args, **kwargs)
+        def service(root, db, bot_id, who, op, *args, **kwargs):
+            result = original(root, db, bot_id, who, op, *args, **kwargs)
             if op == "card" and who == 71:
                 import az_guide
                 result["guide"] = [az_guide.offer("vless", "az", "happ", kind="tls", slot=0),
                                    az_guide.offer("awg", "az", "amnezia", version="3.1", slot=1)]
+                result["stamp"] = az_bot_clients.registry.fingerprint(result["stamp"], result["guide"])
             return result
-        self.enterContext(patch.object(az_bot_clients, "respond", side_effect=service))
+        self.enterContext(patch.object(az_bot_clients, "personal", side_effect=service))
 
         def exchange(path, req, timeout):
             who, op = req["actor"], req["op"]

@@ -1200,8 +1200,9 @@ async def on_cb(c: CallbackQuery, state: FSMContext, shortcuts=None):
 
 async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
     """Route only callbacks validated by on_cb. Workers also recheck permissions."""
-    if (registry_reader.isolated() and registry_reader.features().get("controller")
-            and not d.startswith(("nodes:", "admins:"))):
+    isolated = registry_reader.isolated()
+    capabilities = registry_reader.features() if isolated else {}
+    if capabilities.get("controller") and not d.startswith(("nodes:", "admins:")):
         await state.clear()
         return await show(c, menu_header(), main_menu(c.message.chat.id))
     if registry_reader.isolated() and d.startswith(("cldel:", "clconfirm:", "vl:delete:", "vl:confirm:delete-")):
@@ -1260,8 +1261,8 @@ async def _dispatch_callback(c: CallbackQuery, state: FSMContext, d: str):
         await state.clear()
     if d.startswith("archive:"):
         return await route_archive(c, d, state, bot=bot, menu=archives.archive_menu,
-                                   key_state=Flow.archive_password, isolated=registry_reader.isolated(),
-                                   features=registry_reader.features)
+                                   key_state=Flow.archive_password, isolated=isolated,
+                                   features=lambda: capabilities)
 
     if d.startswith("geo:"):
         return await geo_menu(c, d[4:], state)
