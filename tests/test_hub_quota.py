@@ -455,13 +455,13 @@ class Budget(unittest.TestCase):
                 poll.assert_called_once()
 
     def test_move_does_not_enter_during_a_stalled_poll(self):
-        with patch.object(stats, "AWG_LOCK", str(self.root / "writer.lock")), stats.poll_window(), \
-                patch.object(stats.time, "monotonic", side_effect=[10, 14]):
-            with self.assertRaises(stats.BusyError), stats.poll_window(transfer=True):
-                self.fail("overlapping snapshot")
-        # A timed out acquisition must not leak the lock.
-        with stats.poll_window(transfer=True):
-            pass
+        with patch.object(stats, "AWG_LOCK", str(self.root / "writer.lock")):
+            with stats.poll_window(), patch.object(stats.time, "monotonic", side_effect=[10, 14]):
+                with self.assertRaises(stats.BusyError), stats.poll_window(transfer=True):
+                    self.fail("overlapping snapshot")
+            # Reacquire the same gate after timeout, once the reader is gone.
+            with stats.poll_window(transfer=True):
+                pass
 
     def test_failed_snapshot_does_not_spend_confirmation(self):
         self.apply("budget", "1")
